@@ -673,6 +673,55 @@ fn map_outcome_kind(action: Action) -> ConsentOutcomeKind {
     }
 }
 
+/// Records the consent-wall acceptance diff (witnessing `VendorStateChange`
+/// when cookies/storage changed) and writes the mandatory Audit log entry
+/// (ADR 0048; #2380).
+async fn record_accepted_wall(
+    shared: &Shared,
+    frame: &Frame,
+    url: &str,
+) -> Option<(Option<String>, goodfetch_protocol::settings::SettingsLayer)> {
+    let approval = shared.approval.as_ref()?;
+    let domain = approval.covers(url).or_else(|| domain_key(url));
+    if let Some(domain_name) = &domain {
+        if record_accepted_consent_diff(shared, domain_name).await {
+            shared.navigation_provenance.record_witness(
+                &frame.navigation,
+                RunnerInterventionWitness::VendorStateChange {
+                    frame_id: frame.id.clone(),
+                    detail: format!("storage_diff:{domain_name}"),
+                },
+            );
+        }
+        let origin = Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: Some(approval.layer),
+            run_id: Some(shared.identity.id().clone()),
+        };
+        let now =
+            Timestamp::try_from(shared.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
+        if let Err(error) = shared
+            .audit
+            .record(
+                &origin,
+                &CONSENT_WALL_ACCEPTED,
+                json!({
+                    "domain": domain_name,
+                    "key": CONSENT_DOMAINS.name,
+                    "layer": approval.layer,
+                    "url": url,
+                }),
+                now,
+            )
+            .await
+        {
+            tracing::warn!(%error, "could not record consent wall acceptance in Audit log");
+        }
+    }
+    Some((domain, approval.layer))
+}
+
 /// Records `outcome`, what the runner did with a prompt of `frame`'s
 /// document, in the Run trace's Provenance through the canonical C4 owner
 /// (`navigation_provenance`), preserving Audit log and Run index obligations
@@ -684,48 +733,7 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
     let mut wall_rule: Option<&'static str> = None;
     match outcome.action {
         Action::Accepted => {
-            if let Some(approval) = &shared.approval {
-                let domain = approval
-                    .covers(&outcome.url)
-                    .or_else(|| domain_key(&outcome.url));
-                if let Some(domain_name) = &domain {
-                    if record_accepted_consent_diff(shared, domain_name).await {
-                        shared.navigation_provenance.record_witness(
-                            &frame.navigation,
-                            RunnerInterventionWitness::VendorStateChange {
-                                frame_id: frame.id.clone(),
-                                detail: format!("storage_diff:{domain_name}"),
-                            },
-                        );
-                    }
-                    let origin = Origin {
-                        actor: Actor::Engine,
-                        surface: None,
-                        layer: Some(approval.layer),
-                        run_id: Some(shared.identity.id().clone()),
-                    };
-                    let now = Timestamp::try_from(shared.identity.point_in_time())
-                        .unwrap_or(Timestamp::UNIX_EPOCH);
-                    if let Err(error) = shared
-                        .audit
-                        .record(
-                            &origin,
-                            &CONSENT_WALL_ACCEPTED,
-                            json!({
-                                "domain": domain_name,
-                                "key": CONSENT_DOMAINS.name,
-                                "layer": approval.layer,
-                                "url": outcome.url,
-                            }),
-                            now,
-                        )
-                        .await
-                    {
-                        tracing::warn!(%error, "could not record consent wall acceptance in Audit log");
-                    }
-                }
-                accepted_meta = Some((domain, approval.layer));
-            }
+            accepted_meta = record_accepted_wall(shared, frame, &outcome.url).await;
         }
         Action::Wall => {
             let rule = outcome

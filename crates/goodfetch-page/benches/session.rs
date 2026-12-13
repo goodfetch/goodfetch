@@ -240,6 +240,11 @@ const CHALLENGE_MARKER: &str = "captcha-delivery";
 /// The binding the Consent prompt runner reports through (`consent/messages.rs`).
 const CONSENT_BINDING: &str = "__goodfetch_consent__";
 
+/// Final-hide stylesheet applied by the Consent prompt runner on
+/// [`CONSENT_PAGE`] when `answering` is true (`CSS.setStyleSheetText` witness
+/// for `EffectiveFinalHide`, ADR 0140 Q4; #4794).
+const CONSENT_FINAL_HIDE_CSS: &str = "#consent-notice { display: none !important; z-index: -1 !important; pointer-events: none !important; }";
+
 /// The Run's settings of a Session with a Page check: its login page by a
 /// glob on the URL, which no page matches, and its expected page by an
 /// element, which every page shows.
@@ -550,6 +555,10 @@ pub(crate) struct Counted {
     pub(crate) encodings: Vec<Option<String>>,
     /// The navigations that raised `blocked` with `BlockCause::Challenge` (#849, #3241).
     pub(crate) blocks_found: u64,
+    /// Document `loaderId`s where the scripted browser independently observed
+    /// a qualifying runner consent intervention (`CSS.setStyleSheetText` final
+    /// hide of `#consent-notice`; ADR 0140 Q4, #4794).
+    pub(crate) consent_witnessed_loaders: BTreeSet<String>,
     /// What [`READ_ROWS`], [`SERIALIZATION_ROWS`], [`FIELD_READ_ROWS`] and
     /// [`ACTION_ROWS`] counted while the program read.
     during_reads: BTreeMap<&'static str, u64>,
@@ -1896,7 +1905,22 @@ fn called_read_fields(argument: &Value, document: &str) -> Value {
     json!({ "baseUrl": document, "found": found })
 }
 
-/// What a function called in an isolated world of `document` answers, and
+fn consent_binding_events(context: &Value, reports: &[Value]) -> Vec<Value> {
+    reports
+        .iter()
+        .map(|report| {
+            json!({
+                "method": "Runtime.bindingCalled",
+                "sessionId": SESSION,
+                "params": {
+                    "name": CONSENT_BINDING,
+                    "payload": report.to_string(),
+                    "executionContextId": context,
+                },
+            })
+        })
+        .collect()
+}
 /// the events it sends: a locator wait finds its state at once, the
 /// Page check's read finds each match, the Consent prompt runner's bundle
 /// starts and, on the Consent page, reports its prompt hidden (left while it
@@ -1954,34 +1978,45 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
     if function.starts_with("function start(") {
         let context = params["executionContextId"].clone();
         let reports = if consent {
-            let action = if argument["answering"] == json!(false) {
-                "left"
+            if argument["answering"] == json!(false) {
+                consent_binding_events(
+                    &context,
+                    &[
+                        json!({ "kind": "detected" }),
+                        json!({ "kind": "outcome", "url": document, "action": "left", "rule": "scripted" }),
+                        json!({ "kind": "settled" }),
+                    ],
+                )
             } else {
-                "wall"
-            };
-            [
-                json!({ "kind": "detected" }),
-                json!({ "kind": "wall", "id": 1 }),
-                json!({ "kind": "outcome", "url": document, "action": action, "rule": "scripted" }),
-                json!({ "kind": "settled" }),
-            ]
-            .iter()
-            .map(|report| {
-                json!({
-                    "method": "Runtime.bindingCalled",
-                    "sessionId": SESSION,
-                    "params": {
-                        "name": CONSENT_BINDING,
-                        "payload": report.to_string(),
-                        "executionContextId": context,
-                    },
-                })
-            })
-            .collect()
+                consent_binding_events(
+                    &context,
+                    &[
+                        json!({ "kind": "detected" }),
+                        json!({ "kind": "sheet", "id": 1, "text": CONSENT_FINAL_HIDE_CSS }),
+                    ],
+                )
+            }
         } else {
             Vec::new()
         };
         return (value(json!("started")), reports);
+    }
+    if function.starts_with("function answer(")
+        && consent
+        && argument["id"] == json!(1)
+        && argument["value"] == json!(true)
+    {
+        let context = params["executionContextId"].clone();
+        return (
+            value(json!(true)),
+            consent_binding_events(
+                &context,
+                &[
+                    json!({ "kind": "outcome", "url": document, "action": "hidden", "rule": "scripted" }),
+                    json!({ "kind": "settled" }),
+                ],
+            ),
+        );
     }
     (json!({ "result": { "type": "undefined" } }), Vec::new())
 }
@@ -2227,6 +2262,9 @@ struct Heard {
     /// Each call of the guard's check, by its command's ID.
     checks: Arc<AtomicU64>,
     reading: Arc<Reading>,
+    /// Independent browser-side witness of `loaderId`s where the runner
+    /// applied a qualifying final-hide stylesheet (`CSS.setStyleSheetText`).
+    consent_witnessed_loaders: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 /// How the browser hears the engine: over its loopback CDP WebSocket.
@@ -2283,6 +2321,8 @@ struct Attachments {
     target_context: BTreeMap<String, String>,
     /// Each attached session's `browserContextId`.
     session_context: BTreeMap<String, String>,
+    /// Each non-background, non-hop session's latest `Page.navigate` `loaderId`.
+    session_loader: BTreeMap<String, String>,
 }
 
 /// The screencast the browser plays of its page, as Chromium's: a frame as
@@ -2563,6 +2603,61 @@ fn record_target_command(
     }
 }
 
+/// Records one first-seen CDP command on the fake browser's wire (counts,
+/// reading spies, body reads, closed-shadow syncs, and independent consent
+/// stylesheet witnesses).
+fn record_first_command(
+    method: &str,
+    session_id: Option<&str>,
+    command: &Value,
+    (attachments, page, requests): (&mut Attachments, &mut Page, &mut Requests),
+    counts: &Heard,
+) {
+    counts.units.commands.fetch_add(1, Ordering::Relaxed);
+    record_target_command(method, command, attachments, page, counts);
+    record_reading(method, &command["params"], page, counts);
+    if method == "Target.closeTarget"
+        && command["params"]["targetId"].as_str() == Some(SERVICE_WORKER_TARGET)
+    {
+        requests.mark_service_worker_closed();
+        counts.units.worker_closed.fetch_add(1, Ordering::Relaxed);
+    }
+    let on_hop = session_id.is_some_and(|session| attachments.hop.contains(session));
+    if method == "Network.getResponseBody" && !on_hop {
+        counts.units.body_reads.fetch_add(1, Ordering::Relaxed);
+    }
+    if method == "Fetch.getResponseBody" && !on_hop {
+        counts
+            .units
+            .fetch_body_reads
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if method == "DOM.getDocument" && command["params"]["pierce"] == json!(true) {
+        counts
+            .units
+            .closed_root_syncs
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    let on_background = session_id.is_some_and(|session| attachments.background.contains(session));
+    if method == "CSS.setStyleSheetText"
+        && !on_background
+        && !on_hop
+        && let Some(text) = command["params"]["text"].as_str()
+        && text.contains("#consent-notice")
+        && goodfetch_page::navigation_provenance::is_final_hide_sheet(text)
+    {
+        let loader = session_id
+            .and_then(|sid| attachments.session_loader.get(sid))
+            .cloned()
+            .unwrap_or_else(|| page.loader.clone());
+        counts
+            .consent_witnessed_loaders
+            .lock()
+            .expect("invariant: no holder panics")
+            .insert(loader);
+    }
+}
+
 /// The browser backed by [`CertifiedFakeCdp`]: reads each command of its one
 /// WebSocket connection, runs `plant`, routes standard CDP protocol/target
 /// lifecycle through [`CertifiedFakeCdp`], answers B2 benchmark workload
@@ -2584,31 +2679,13 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, armed: Arm
         let session_id = command.get("sessionId").and_then(Value::as_str);
         let first = seen.insert(id);
         if first {
-            counts.units.commands.fetch_add(1, Ordering::Relaxed);
-            record_target_command(method, &command, &mut attachments, &mut page, &counts);
-            record_reading(method, &command["params"], &page, &counts);
-            if method == "Target.closeTarget"
-                && command["params"]["targetId"].as_str() == Some(SERVICE_WORKER_TARGET)
-            {
-                requests.mark_service_worker_closed();
-                counts.units.worker_closed.fetch_add(1, Ordering::Relaxed);
-            }
-            let on_hop = session_id.is_some_and(|session| attachments.hop.contains(session));
-            if method == "Network.getResponseBody" && !on_hop {
-                counts.units.body_reads.fetch_add(1, Ordering::Relaxed);
-            }
-            if method == "Fetch.getResponseBody" && !on_hop {
-                counts
-                    .units
-                    .fetch_body_reads
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            if method == "DOM.getDocument" && command["params"]["pierce"] == json!(true) {
-                counts
-                    .units
-                    .closed_root_syncs
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+            record_first_command(
+                method,
+                session_id,
+                &command,
+                (&mut attachments, &mut page, &mut requests),
+                &counts,
+            );
         }
         if let Some(plant) = &plant {
             plant();
@@ -2630,6 +2707,20 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, armed: Arm
         );
         if first {
             let on_hop = session_id.is_some_and(|session| attachments.hop.contains(session));
+            let on_background = session_id.is_some_and(|s| attachments.background.contains(s));
+            if method == "Page.navigate"
+                && !on_background
+                && !on_hop
+                && let Some(sid) = session_id
+                && let Some(loader) = messages
+                    .iter()
+                    .find(|m| m.get("id") == Some(&json!(id)))
+                    .and_then(|m| m["result"]["loaderId"].as_str())
+            {
+                attachments
+                    .session_loader
+                    .insert(sid.to_owned(), loader.to_owned());
+            }
             extra_events.extend(requests.moved_on(
                 method,
                 session_id,
@@ -2637,7 +2728,6 @@ async fn browser(mut wire: Wire, counts: Heard, plant: Option<Plant>, armed: Arm
                 (&frame_id, &context_id, &page.loader, on_hop),
                 &counts.units,
             ));
-            let on_background = session_id.is_some_and(|s| attachments.background.contains(s));
             if !on_background && !on_hop && session_id != Some(SERVICE_WORKER_SESSION) {
                 extra_events.extend(screencast.heard(method));
             }
@@ -4471,6 +4561,11 @@ fn build_counted(
         work,
         encodings,
         blocks_found,
+        consent_witnessed_loaders: heard
+            .consent_witnessed_loaders
+            .lock()
+            .expect("invariant: no holder panics")
+            .clone(),
         during_reads,
     }
 }

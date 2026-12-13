@@ -57,6 +57,15 @@ pub(super) struct FirstLoad<'a> {
     pub(super) consent_observed: ConsentObserved,
 }
 
+/// The second load's judged document returned by [`Pages::judged_again_opt`].
+struct RetriedLoad {
+    response: PageResponse,
+    loader: Option<String>,
+    judged: Result<(), CallError>,
+    block: Option<Block>,
+    consent_observed: ConsentObserved,
+}
+
 impl Pages {
     /// Answers the navigation of the page `page_id` whose first load is
     /// `first`: loaded once more with blocking off when blocking may have
@@ -78,10 +87,18 @@ impl Pages {
             touched,
             ..
         } = &first;
-        let loader_id = PageEvents::loader_of(&response.request_id);
+        let loader_id = match &first.consent_observed {
+            ConsentObserved::Detected {
+                loader: Some(loader),
+            } => loader.clone(),
+            _ => page.owner.events().document().map_or_else(
+                || PageEvents::loader_of(&response.request_id).to_owned(),
+                |(loader, _, _)| loader,
+            ),
+        };
         let loaded = |domain| Loaded {
             page_id,
-            loader_id,
+            loader_id: &loader_id,
             session: &page.session,
             url: &response.url,
             domain,
@@ -95,7 +112,7 @@ impl Pages {
                 }
             }
             Lists::LearnedOff(domain) => {
-                let key = NavigationKey::new(page_id.clone(), loader_id);
+                let key = NavigationKey::new(page_id.clone(), loader_id.clone());
                 page.run
                     .navigation_provenance
                     .record_filter_list_learned(&key);
@@ -158,13 +175,16 @@ impl Pages {
         drop(lists_off);
         let reason = Reason::Challenge(block.clone());
         let passed = match &loaded {
-            Ok(Some((_, judged, retry_block, _))) => {
-                judged.is_ok() && passed(&reason, judged, retry_block.as_ref())
+            Ok(Some(retried)) => {
+                retried.judged.is_ok() && passed(&reason, &retried.judged, retried.block.as_ref())
             }
             _ => false,
         };
         let retry_loader = match &loaded {
-            Ok(Some((response, _, _, _))) => PageEvents::loader_of(&response.request_id).to_owned(),
+            Ok(Some(retried)) => retried
+                .loader
+                .clone()
+                .unwrap_or_else(|| PageEvents::loader_of(&retried.response.request_id).to_owned()),
             _ => page
                 .owner
                 .events()
@@ -175,7 +195,14 @@ impl Pages {
         self.retried(page_id, page, &retry_loader, first_url, reason, passed)
             .await;
         match loaded {
-            Ok(Some((response, judged, retry_block, consent_observed))) => {
+            Ok(Some(retried)) => {
+                let RetriedLoad {
+                    response,
+                    judged,
+                    block: retry_block,
+                    consent_observed,
+                    ..
+                } = *retried;
                 if passed {
                     Ok(ChallengeRetryResult::Cleared {
                         response,
@@ -205,15 +232,7 @@ impl Pages {
         again: Destination<'_>,
         navigated: NavigationArrived,
         events: Option<&Events>,
-    ) -> Result<
-        Option<(
-            PageResponse,
-            Result<(), CallError>,
-            Option<Block>,
-            ConsentObserved,
-        )>,
-        CallError,
-    > {
+    ) -> Result<Option<Box<RetriedLoad>>, CallError> {
         let NavigationArrived {
             arrived: landed,
             read_encoding,
@@ -248,7 +267,13 @@ impl Pages {
             )
             .await?;
         let judged = recovery::judge_with_read(&judging_ctx, &response, read).await;
-        Ok(Some((response, judged, block, consent_observed)))
+        Ok(Some(Box::new(RetriedLoad {
+            response,
+            loader,
+            judged,
+            block,
+            consent_observed,
+        })))
     }
 
     /// Loads the page `page_id` once more with its Filter lists off, since
@@ -298,11 +323,14 @@ impl Pages {
         };
         drop(lists_off);
         let passed = match &loaded {
-            Ok(Some((_, judged, block, _))) => passed(&reason, judged, block.as_ref()),
+            Ok(Some(retried)) => passed(&reason, &retried.judged, retried.block.as_ref()),
             _ => false,
         };
         let retry_loader = match &loaded {
-            Ok(Some((response, _, _, _))) => PageEvents::loader_of(&response.request_id).to_owned(),
+            Ok(Some(retried)) => retried
+                .loader
+                .clone()
+                .unwrap_or_else(|| PageEvents::loader_of(&retried.response.request_id).to_owned()),
             _ => PageEvents::loader_of(&first.response.request_id).to_owned(),
         };
         self.retried(
@@ -314,9 +342,16 @@ impl Pages {
             passed,
         )
         .await;
-        let Some((response, judged, block, consent_observed)) = loaded? else {
+        let Some(retried) = loaded? else {
             return Ok((Navigated { response: None }, ConsentObserved::None));
         };
+        let RetriedLoad {
+            response,
+            judged,
+            block,
+            consent_observed,
+            ..
+        } = *retried;
         judged?;
         if let Some(block) = block {
             let received = self
@@ -344,15 +379,7 @@ impl Pages {
         again: Destination<'_>,
         navigated: NavigationArrived,
         events: &Events,
-    ) -> Result<
-        Option<(
-            PageResponse,
-            Result<(), CallError>,
-            Option<Block>,
-            ConsentObserved,
-        )>,
-        CallError,
-    > {
+    ) -> Result<Option<Box<RetriedLoad>>, CallError> {
         self.judged_again_opt(page_id, page, again, navigated, Some(events))
             .await
     }

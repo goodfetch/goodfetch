@@ -49,7 +49,11 @@ use std::sync::Arc;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::home::Home;
 use goodfetch_engine::metrics::Metrics;
+use goodfetch_page::navigation_provenance::{
+    ParsedProvenanceSummary, parse_provenance_entries, verify_records_q4,
+};
 use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use serde_json::{Map, Value, json};
 
 /// One cell: a name, the browsers its pages open in, whether a viewer
@@ -191,13 +195,15 @@ fn cells() -> Vec<Cell> {
             counts_none_of: LIVE_VIEW_FRAME,
         },
         // The Consent prompt runner still starts and looks with its handling
-        // at `detect` (ADR 0048), so its reads and its entry stay.
+        // at `detect` (ADR 0048), so its detection reads stay, while passive
+        // `Left` claims the ordinary C4 slot with zero extra consent entry
+        // (ADR 0140 Q4; #4794).
         Cell {
             name: "consent_handling_detect",
             browsers: session::Browsers::Borrowed,
             viewer: session::Viewer::Off,
             settings: json!({ "consent": { "handling": "detect" } }),
-            removes: &[],
+            removes: &[Row::NavigationProvenanceEntries],
             counts_none_of: &[],
         },
         // With its handling `off`, nothing of the runner is registered or
@@ -534,8 +540,30 @@ struct Counted {
     /// Stored response body files on disk for `CACHE_REVALIDATE`
     /// (counted independently of `Fetch.getResponseBody`).
     stored_responses: u64,
+    /// Per-navigation Provenance summary parsed from `trace/provenance.jsonl`
+    /// for independent ADR 0140 Q4 verification (#4794).
+    provenance: ParsedProvenanceSummary,
     removes: &'static [Row],
     counts_none_of: &'static [Row],
+}
+
+/// Parses `trace/provenance.jsonl` written under `home` for `session::RUN`
+/// into per-navigation Q4 and Filter-list retry accounting (#4794).
+fn read_provenance_summary(home: &Path) -> ParsedProvenanceSummary {
+    let version = ProductVersion::parse("0.0.0").expect("invariant: literal version");
+    let path = Home::new(home.to_path_buf())
+        .runs(&version)
+        .join(session::RUN)
+        .join(RUN_TRACE_PROVENANCE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return ParsedProvenanceSummary::default();
+    };
+    let entries: Vec<Value> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("invariant: provenance line is valid JSON"))
+        .collect();
+    parse_provenance_entries(&entries)
 }
 
 /// Counts committed recorded responses in the Run's SQLite state
@@ -633,6 +661,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
     } else {
         0
     };
+    let provenance = read_provenance_summary(home.path());
     Counted {
         name: cell.name,
         browsers: cell.browsers,
@@ -640,6 +669,7 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
         session,
         recorded_responses,
         stored_responses,
+        provenance,
         removes: cell.removes,
         counts_none_of: cell.counts_none_of,
     }
@@ -1282,6 +1312,57 @@ fn main() {
     }
 }
 
+/// Enforces ADR 0140 Q4 per-navigation Provenance bounds on `cell` against the
+/// scripted browser's independent intervention witnesses (`CSS.setStyleSheetText`
+/// final hide), reconciles total C4 entries with `Row::NavigationProvenanceEntries`,
+/// and checks Filter-list retries separately (#4794).
+fn provenance_q4_checked(cell: &Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    let summary = &cell.provenance;
+    let witnessed = &session.consent_witnessed_loaders;
+    let expects_consent_action = !matches!(
+        cell.name,
+        "consent_handling_off" | "consent_handling_detect" | "block_classification_off"
+    );
+    assert_eq!(
+        witnessed.len(),
+        usize::from(expects_consent_action),
+        "the cell {} witnessed {} independent consent interventions (expected {}, loaders={witnessed:?})",
+        cell.name,
+        witnessed.len(),
+        usize::from(expects_consent_action),
+    );
+    verify_records_q4(&summary.by_navigation, |key, _| {
+        witnessed.contains(&key.loader_id)
+    })
+    .unwrap_or_else(|violations| {
+        panic!(
+            "the cell {} violated ADR 0140 Q4 per-navigation Provenance bounds: {violations:?}",
+            cell.name
+        )
+    });
+    if planted != Some(Row::NavigationProvenanceEntries.name()) {
+        let counted = session.work.read(Row::NavigationProvenanceEntries);
+        assert_eq!(
+            summary.total_c4_entries, counted,
+            "the cell {} wrote {} C4 Provenance entries to trace/provenance.jsonl vs {} counted on C4.provenance_entries",
+            cell.name, summary.total_c4_entries, counted
+        );
+    }
+    let expects_filter_list_retry = !matches!(
+        cell.name,
+        FILTER_LISTS_OFF | CLEAN_POOL | SERVICE_WORKERS_BLOCK | "block_classification_off"
+    );
+    assert_eq!(
+        summary.total_filter_list_retries,
+        u64::from(expects_filter_list_retry),
+        "the cell {} recorded {} Filter-list retries separately from C4 (expected {})",
+        cell.name,
+        summary.total_filter_list_retries,
+        u64::from(expects_filter_list_retry),
+    );
+}
+
 fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Option<&str>) {
     let session = &cell.session;
     assert!(
@@ -1321,6 +1402,7 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
     );
     encodings_read(cell);
     blocks_classified(cell);
+    provenance_q4_checked(cell, planted);
     page_events_counted(cell, planted);
     closed_ticket_rows_checked(cell, planted);
     assert_eq!(

@@ -288,7 +288,7 @@ fn multi_frame_ordered_outcomes_failed_then_hidden_and_multiple_interventions_ca
     assert_eq!(snap[&nav].consent_extra_entries, 1);
     assert_eq!(snap[&next_nav].ordinary_entries, 1);
     assert_eq!(snap[&next_nav].consent_extra_entries, 0);
-    assert!(snap[&next_nav].outcomes.is_empty());
+    assert_eq!(snap[&next_nav].outcomes, []);
     assert!(ledger.verify_q4().is_ok());
 }
 

@@ -100,7 +100,7 @@ fn navigated_rejects_stale_document_registration_from_prior_loader() {
 
 /// Subframes and out-of-process iframes pin their owning main-frame navigation
 /// key (`page_id`, main `loader_id`) at commit time, so reusing a Page for a
-/// new PageId / loader cannot reassign an older frame's evidence to the next
+/// new `PageId` / loader cannot reassign an older frame's evidence to the next
 /// document.
 #[test]
 fn frames_pin_owning_main_navigation_across_iframes_and_page_reuse() {

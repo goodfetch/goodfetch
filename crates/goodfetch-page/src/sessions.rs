@@ -488,6 +488,211 @@ struct Session {
     /// alongside the latest browser observation, serialized per Session so
     /// concurrent navigations cannot overwrite newer state with older state.
     saved_state: Arc<Mutex<SavedState>>,
+    /// Session-wide gate held while a Lent page's detach cleanup and
+    /// restoration run so concurrent calls on sibling tabs or the Session wait
+    /// until restoration completes (ADR 0089; #921, #4786).
+    lend_teardown: LendTeardownGate,
+    /// Set when shared browser-context restoration after a Lent page attach
+    /// failed or was cancelled, quarantining the shared Session across all tabs
+    /// and `session.save_identity` until restoration succeeds or the Session
+    /// closes (#4786).
+    lend_quarantine: Arc<crate::sync::Mutex<Option<LendQuarantine>>>,
+}
+
+impl Session {
+    /// Refuses reuse of this Session when shared post-lend restoration is
+    /// uncertain (#4786).
+    pub(super) fn check_usable(&self, session: &SessionId) -> Result<(), CallError> {
+        if let Some(quarantine) = self.lend_quarantine.lock().as_ref() {
+            return Err(session_quarantined_error(session, &quarantine.reason));
+        }
+        Ok(())
+    }
+}
+
+/// Reason a Session or Page is quarantined after incomplete lend restoration
+/// (#4786).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LendQuarantine {
+    pub(crate) reason: String,
+}
+
+/// Scope of an incomplete or failed post-lend restoration (#4786).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LendRestorationScope {
+    /// Shared browser-context settings (such as permissions) could not be
+    /// confirmed restored, quarantining the whole Session.
+    Shared,
+    /// Shared browser-context settings were confirmed restored, and only the
+    /// lent Page's own overrides (emulation or fingerprint) failed to restore.
+    PageLocal,
+}
+
+impl LendRestorationScope {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::PageLocal => "page_local",
+        }
+    }
+}
+
+/// Truthful result of restoring Session and Page state when a Lent page's
+/// attach ends (#4786).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LendRestorationOutcome {
+    /// Shared settings and (when the Page is still open) Page-local overrides
+    /// were confirmed restored.
+    Restored,
+    /// Restoration failed at `scope`.
+    Failed {
+        scope: LendRestorationScope,
+        error: String,
+    },
+    /// Restoration was cancelled before finishing at `scope`.
+    Cancelled { scope: LendRestorationScope },
+}
+
+impl LendRestorationOutcome {
+    /// Whether restoration fully succeeded.
+    pub(crate) const fn reapplied(&self) -> bool {
+        matches!(self, Self::Restored)
+    }
+
+    /// Whether the shared Session is quarantined as a result of this outcome.
+    pub(crate) const fn session_quarantined(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed {
+                scope: LendRestorationScope::Shared,
+                ..
+            } | Self::Cancelled {
+                scope: LendRestorationScope::Shared,
+            }
+        )
+    }
+
+    /// Whether only the lent Page is quarantined as a result of this outcome.
+    pub(crate) const fn page_quarantined(&self) -> bool {
+        matches!(
+            self,
+            Self::Failed {
+                scope: LendRestorationScope::PageLocal,
+                ..
+            } | Self::Cancelled {
+                scope: LendRestorationScope::PageLocal,
+            }
+        )
+    }
+
+    /// Converts a non-restored outcome into the caller-facing [`CallError`].
+    pub(crate) fn to_call_error(&self, session: &SessionId, page_id: &PageId) -> Option<CallError> {
+        match self {
+            Self::Restored => None,
+            Self::Failed {
+                scope: LendRestorationScope::Shared,
+                error,
+            } => Some(session_quarantined_error(session, error)),
+            Self::Failed {
+                scope: LendRestorationScope::PageLocal,
+                error,
+            } => Some(page_quarantined_error(session, page_id, error)),
+            Self::Cancelled {
+                scope: LendRestorationScope::Shared,
+            } => Some(session_quarantined_error(
+                session,
+                "restoration was cancelled before shared settings were confirmed",
+            )),
+            Self::Cancelled {
+                scope: LendRestorationScope::PageLocal,
+            } => Some(page_quarantined_error(
+                session,
+                page_id,
+                "restoration was cancelled before page-local overrides were confirmed",
+            )),
+        }
+    }
+}
+
+fn session_quarantined_error(session: &SessionId, reason: &str) -> CallError {
+    CallError::new(
+        &goodfetch_protocol::page::lend::SESSION_RESERVED,
+        format!(
+            "session `{}` is quarantined because shared settings could not be confirmed restored after lending ({reason}); retry `cdp_endpoint.close` to restore it or call `session.close`",
+            session.0
+        ),
+        &goodfetch_protocol::page::lend::SessionReservedDetails {
+            session_id: session.clone(),
+        },
+    )
+}
+
+fn page_quarantined_error(session: &SessionId, page_id: &PageId, reason: &str) -> CallError {
+    CallError::new(
+        &goodfetch_protocol::page::lend::SESSION_RESERVED,
+        format!(
+            "page `{}` in session `{}` is quarantined because its page-local overrides could not be confirmed restored after lending ({reason}); sibling pages remain usable, or retry `cdp_endpoint.close` / close this page",
+            page_id.0, session.0
+        ),
+        &goodfetch_protocol::page::lend::SessionReservedDetails {
+            session_id: session.clone(),
+        },
+    )
+}
+
+/// Ensures that dropping a restoration future mid-await leaves the appropriate
+/// scope quarantined so no caller can reuse uncertain state (#4786).
+struct RestoreCancelGuard {
+    session_quarantine: Arc<crate::sync::Mutex<Option<LendQuarantine>>>,
+    page_quarantine: Option<Arc<crate::sync::Mutex<Option<LendQuarantine>>>>,
+    scope: LendRestorationScope,
+    armed: bool,
+}
+
+impl RestoreCancelGuard {
+    fn new(
+        session_quarantine: Arc<crate::sync::Mutex<Option<LendQuarantine>>>,
+        page_quarantine: Option<Arc<crate::sync::Mutex<Option<LendQuarantine>>>>,
+    ) -> Self {
+        Self {
+            session_quarantine,
+            page_quarantine,
+            scope: LendRestorationScope::Shared,
+            armed: true,
+        }
+    }
+
+    fn shared_confirmed(&mut self) {
+        self.scope = LendRestorationScope::PageLocal;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RestoreCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.scope {
+            LendRestorationScope::Shared => {
+                *self.session_quarantine.lock() = Some(LendQuarantine {
+                    reason: "restoration cancelled before shared settings were confirmed"
+                        .to_owned(),
+                });
+            }
+            LendRestorationScope::PageLocal => {
+                if let Some(page_quarantine) = &self.page_quarantine {
+                    *page_quarantine.lock() = Some(LendQuarantine {
+                        reason: "restoration cancelled before page-local overrides were confirmed"
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Immutable open-time source metadata retained on [`Session`] so
@@ -856,9 +1061,15 @@ pub(crate) struct OpenPageInner {
     /// `js_injection`'s fingerprint script, so re-apply after a Lent page
     /// detaches replaces it without duplicating scripts (#921).
     pub(crate) fingerprint_script: Arc<crate::sync::Mutex<Option<String>>>,
-    /// Blocks subsequent engine actions on this page while a Lent page's
-    /// detach cleanup and Identity profile re-apply are running (ADR 0089; #921).
+    /// Session-wide gate blocking subsequent engine actions on any page of the
+    /// Session while a Lent page's detach cleanup and restoration are running
+    /// (ADR 0089; #921, #4786).
     pub(crate) lend_teardown: LendTeardownGate,
+    /// Shared reference to the owning Session's post-lend quarantine (#4786).
+    pub(super) session_quarantine: Arc<crate::sync::Mutex<Option<LendQuarantine>>>,
+    /// Page-local post-lend quarantine set when shared restoration succeeded
+    /// and only this Page's overrides failed or were cancelled (#4786).
+    pub(super) page_quarantine: Arc<crate::sync::Mutex<Option<LendQuarantine>>>,
     /// Last web origin (`http://` or `https://`) captured on this page, so
     /// cross-origin navigations triggered by clicks or scripts refresh the
     /// departed origin's `localStorage` without adding a capture per click
@@ -866,43 +1077,69 @@ pub(crate) struct OpenPageInner {
     pub(crate) last_origin: Arc<crate::sync::Mutex<Option<String>>>,
 }
 
-/// Gate held while a Lent page's detach cleanup and re-apply run so the next
-/// engine action on the page waits until re-apply finishes (ADR 0089; #921).
-#[derive(Clone)]
-pub(crate) struct LendTeardownGate {
-    tx: Arc<tokio::sync::watch::Sender<bool>>,
+impl OpenPage {
+    /// Refuses reuse of this Page if either its shared Session or this Page
+    /// alone is quarantined after incomplete lend restoration (#4786).
+    pub(super) fn check_usable(&self, page_id: &PageId) -> Result<(), CallError> {
+        if let Some(quarantine) = self.session_quarantine.lock().as_ref() {
+            return Err(session_quarantined_error(&self.session, &quarantine.reason));
+        }
+        if let Some(quarantine) = self.page_quarantine.lock().as_ref() {
+            return Err(page_quarantined_error(
+                &self.session,
+                page_id,
+                &quarantine.reason,
+            ));
+        }
+        Ok(())
+    }
 }
 
-/// Releases [`LendTeardownGate`] when dropped, even on task cancellation.
+/// Reference-counted gate held while a Lent page's detach cleanup and
+/// restoration run so any concurrent or subsequent engine action on the
+/// Session (including sibling tabs) waits until restoration finishes
+/// (ADR 0089; #921, #4786).
+#[derive(Clone)]
+pub(crate) struct LendTeardownGate {
+    tx: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+/// Releases one hold on [`LendTeardownGate`] when dropped, even on task
+/// cancellation.
 pub(crate) struct LendTeardownGuard {
-    tx: Arc<tokio::sync::watch::Sender<bool>>,
+    tx: Arc<tokio::sync::watch::Sender<usize>>,
 }
 
 impl Drop for LendTeardownGuard {
     fn drop(&mut self) {
-        let _ = self.tx.send(false);
+        self.tx.send_modify(|active| {
+            *active = active.saturating_sub(1);
+        });
     }
 }
 
 impl LendTeardownGate {
     pub(super) fn new() -> Self {
-        let (tx, _) = tokio::sync::watch::channel(false);
+        let (tx, _) = tokio::sync::watch::channel(0);
         Self { tx: Arc::new(tx) }
     }
 
     pub(crate) fn begin(&self) -> LendTeardownGuard {
-        let _ = self.tx.send(true);
+        self.tx.send_modify(|active| *active += 1);
         LendTeardownGuard {
             tx: Arc::clone(&self.tx),
         }
     }
 
     pub(crate) async fn wait(&self) {
-        let mut rx = self.tx.subscribe();
-        if !*rx.borrow() {
+        if *self.tx.borrow() == 0 {
             return;
         }
-        let _ = rx.wait_for(|busy| !*busy).await;
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow() == 0 {
+            return;
+        }
+        let _ = rx.wait_for(|active| *active == 0).await;
     }
 }
 
@@ -1744,6 +1981,8 @@ impl Sessions {
                 reimport_source: resolved_source.reimport_source.clone(),
                 recorded_source_base,
                 saved_state,
+                lend_teardown: LendTeardownGate::new(),
+                lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
             });
             if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
                 open.pages.mark_login_held();
@@ -2196,6 +2435,8 @@ impl Sessions {
                 reimport_source: resolved.reimport_source.clone(),
                 recorded_source_base,
                 saved_state,
+                lend_teardown: LendTeardownGate::new(),
+                lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
             });
             if carried.is_some() || held.is_profile_directory || held.borrowed_source.is_some() {
                 held.pages.mark_login_held();
@@ -2256,7 +2497,9 @@ impl Sessions {
         }
         let settings = page_settings(settings, &open.run, context)?;
         let settings = extractor_installed(settings, &open.run, context).await?;
+        open.lend_teardown.wait().await;
         open.life.call().await?;
+        open.check_usable(session)?;
         let run = Arc::clone(&open.run);
         if let Some(proxy) = &open.proxy {
             proxy.warn_if_outlived(&run.warnings, session).await;
@@ -2490,6 +2733,8 @@ impl Sessions {
                 reimport_source: None,
                 recorded_source_base: RecordedSourceBase::default(),
                 saved_state: Arc::default(),
+                lend_teardown: LendTeardownGate::new(),
+                lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
             });
             runs.borrowed_contexts.insert(browser_context_id, position);
             open.pages.mark_login_held();
@@ -2612,6 +2857,19 @@ impl Sessions {
                 },
             ));
         }
+        if let Some(quarantine) = open.lend_quarantine.lock().as_ref() {
+            return Err(CallError::new(
+                &goodfetch_protocol::page::session::SESSION_NOT_SAVABLE,
+                format!(
+                    "A Session whose shared settings could not be confirmed restored after lending cannot be saved as a Saved identity ({}); restore it via `cdp_endpoint.close` or close the Session instead (#4786).",
+                    quarantine.reason
+                ),
+                &goodfetch_protocol::page::session::SessionNotSavableDetails {
+                    source: "lent_restoration_uncertain".to_owned(),
+                    alternative: "close_session".to_owned(),
+                },
+            ));
+        }
         let is_recipe_run = open.run.identity.is_recipe_run();
         if context.surface().acts_for_model() || is_recipe_run {
             let domains: Vec<String> = open
@@ -2653,6 +2911,7 @@ impl Sessions {
     ) -> Result<goodfetch_protocol::page::session::IdentitySaved, CallError> {
         let name = crate::saved_identity::validate_name(name)?;
         let open = self.session(session_id, context).await?;
+        open.lend_teardown.wait().await;
         open.life.call().await?;
         self.check_savable_and_approve(&open, session_id, &name, context)
             .await?;
@@ -2757,7 +3016,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<Vec<goodfetch_protocol::page::storage::Cookie>, CallError> {
         let open = self.session(session_id, context).await?;
+        open.lend_teardown.wait().await;
         open.life.call().await?;
+        open.check_usable(session_id)?;
         open.seat.get_cookies().await
     }
 
@@ -2769,7 +3030,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<(), CallError> {
         let open = self.session(session_id, context).await?;
+        open.lend_teardown.wait().await;
         open.life.call().await?;
+        open.check_usable(session_id)?;
         open.seat.add_cookies(cookies).await?;
         let carried = Box::pin(capture_session_carried(&open)).await;
         Box::pin(self.persist_carried(&open, carried)).await;
@@ -2788,7 +3051,9 @@ impl Sessions {
         F: Fn(&goodfetch_protocol::page::storage::Cookie) -> bool + Sync,
     {
         let open = self.session(session_id, context).await?;
+        open.lend_teardown.wait().await;
         open.life.call().await?;
+        open.check_usable(session_id)?;
         open.seat.clear_cookies(clear_all, should_delete).await?;
         let carried = Box::pin(capture_session_carried(&open)).await;
         Box::pin(self.persist_carried(&open, carried)).await;
@@ -2814,7 +3079,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<bool, CallError> {
         let open = self.session(session_id, context).await?;
+        open.lend_teardown.wait().await;
         open.life.call().await?;
+        open.check_usable(session_id)?;
         let Some((source, layer)) = open.reimport_source.clone() else {
             return Ok(false);
         };
@@ -3203,10 +3470,12 @@ impl Sessions {
         &self,
         session: &SessionId,
     ) -> Result<Arc<SessionInterception>, CallError> {
-        self.index
+        let open = self
+            .index
             .session(session)
-            .map(|open| Arc::clone(&open.interception))
-            .ok_or_else(|| self.closed_session(session))
+            .ok_or_else(|| self.closed_session(session))?;
+        open.check_usable(session)?;
+        Ok(Arc::clone(&open.interception))
     }
 
     /// Retires the Session a crawl's Session pool names `pooled` in the
@@ -3803,14 +4072,41 @@ impl Sessions {
         )
     }
 
+    /// The open page `page_id` without waiting on lend teardown or checking
+    /// quarantine, for close and enclosing-lease inspection (#4786).
+    pub(crate) fn page_raw(&self, page_id: &PageId) -> Option<OpenPage> {
+        self.index.page(page_id)
+    }
+
+    /// The open page `page_id` for closing/teardown paths, bypassing lend
+    /// teardown wait and post-lend quarantine so a quarantined Page or Session
+    /// can always be closed (#4786).
+    pub(super) async fn page_for_close(&self, page_id: &PageId) -> Result<OpenPage, CallError> {
+        if let Some(page) = self.index.page(page_id) {
+            return Ok(page);
+        }
+        Err(self
+            .state
+            .lock()
+            .await
+            .crashed
+            .get(page_id)
+            .map_or_else(|| page_closed(page_id), |(_, life)| life.crashed()))
+    }
+
     /// The page `page_id` this engine holds; `page_crashed` again for a
     /// crashed one a close released, else `closed`. Waits if a Lent page's
-    /// detach cleanup and re-apply are in progress so the next engine action
-    /// always runs after re-apply (ADR 0089; #921).
+    /// Session-wide detach cleanup and restoration are in progress so the next
+    /// engine action on any tab of the Session always runs after restoration,
+    /// and rejects reuse if the shared Session or this Page is quarantined
+    /// (ADR 0089; #921, #4786).
     pub(crate) async fn page(&self, page_id: &PageId) -> Result<OpenPage, CallError> {
         if let Some(page) = self.index.page(page_id) {
             page.lend_teardown.wait().await;
-            return Ok(page);
+            if let Some(page) = self.index.page(page_id) {
+                page.check_usable(page_id)?;
+                return Ok(page);
+            }
         }
         // A page that ends goes into the ended pages before it leaves its
         // Session, so one no longer held is found there.
@@ -3824,14 +4120,16 @@ impl Sessions {
     }
 
     /// Transitions `session` from `Open` to `Lent` for `page.lend()` (ADR 0089).
-    /// Refuses a `stealth` Session without `stealth.allow_runtime` with
-    /// `capability_unavailable` and a second concurrent lend on the same
-    /// Session with `session_reserved`.
+    /// Refuses a quarantined Session with `session_reserved`, a `stealth`
+    /// Session without `stealth.allow_runtime` with `capability_unavailable`,
+    /// and a second concurrent lend on the same Session with
+    /// `session_reserved`.
     pub(crate) fn begin_lend(&self, session: &SessionId) -> Result<(), CallError> {
         let open = self
             .index
             .session(session)
             .ok_or_else(|| session_closed(session))?;
+        open.check_usable(session)?;
         if let Some(refusal) = open
             .fingerprint
             .as_ref()
@@ -3844,60 +4142,256 @@ impl Sessions {
         Ok(())
     }
 
-    /// Re-applies `session`'s state (emulation, permissions, identity locale,
-    /// and stealth Fingerprint method overrides) to `page` after a CDP session
-    /// detaches from a Lent page (ADR 0089; #921).
+    /// Rolls back `Lent -> Open` when `lending::start` fails before a listener
+    /// ever binds (so no external attachment could have acted).
+    pub(crate) fn abort_lend(&self, session: &SessionId) {
+        if let Some(open) = self.index.session(session) {
+            let _ = open.life.apply(SessionEvent::AttachEnded, None);
+        }
+    }
+
+    /// Re-applies `session`'s shared browser-context state (permissions) and
+    /// then `page`'s Page-local state (emulation, identity locale, and stealth
+    /// Fingerprint method overrides) after a CDP session detaches from a Lent
+    /// page (ADR 0089; #921, #4786).
+    ///
+    /// On shared failure or cancellation, quarantines the shared Session across
+    /// all tabs and `session.save_identity`. When shared restoration succeeds
+    /// and only Page-local restoration fails or is cancelled, clears Session
+    /// quarantine so sibling tabs stay usable and quarantines only `page`.
     pub(crate) async fn reapply_lent_page(
         &self,
         session: &SessionId,
         page_id: &PageId,
         page: &OpenPage,
-    ) {
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> LendRestorationOutcome {
         let Some(open) = self.index.session(session) else {
-            return;
+            return LendRestorationOutcome::Restored;
         };
-        if let Err(error) = open.seat.reapply_after_attach(&page.driver).await {
-            tracing::debug!(
-                %error,
-                session_id = %session.0,
-                "could not re-apply Session state after lend ended"
-            );
+        self.reapply_session_and_page(&open, session, page_id, Some(page), cancel)
+            .await
+    }
+
+    /// Re-applies shared and Page-local state after a Lent page's attach ends
+    /// and transitions `session` from `Lent` to `Open` (keeping `lend_quarantine`
+    /// set whenever shared restoration is uncertain; ADR 0089; #921, #4786).
+    pub(crate) async fn end_lend(
+        &self,
+        session: &SessionId,
+        page_id: &PageId,
+        page: &OpenPage,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> LendRestorationOutcome {
+        let outcome = self.reapply_lent_page(session, page_id, page, cancel).await;
+        if let Some(open) = self.index.session(session) {
+            let _ = open.life.apply(SessionEvent::AttachEnded, None);
         }
-        if let Some(fingerprint) = &open.fingerprint {
-            let cdp_page = crate::cdp::CdpPage::of(&page.driver);
-            let previous_script = page.fingerprint_script.lock().clone();
-            match fingerprint
-                .reapply(
-                    &cdp_page,
-                    (&open.run, session, page_id),
-                    &open.injections,
-                    previous_script.as_deref(),
-                )
-                .await
-            {
-                Ok(new_script) => {
-                    if let Some(id) = new_script {
-                        *page.fingerprint_script.lock() = Some(id);
+        outcome
+    }
+
+    /// Retries post-lend restoration for a previously quarantined Session or
+    /// Page while holding the Session-wide `lend_teardown` gate (#4786).
+    /// Returns `None` when the Session has already closed.
+    pub(crate) async fn retry_lend_restore(
+        &self,
+        session: &SessionId,
+        page_id: &PageId,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Option<(Arc<BrowserRun>, LendRestorationOutcome)> {
+        let open = self.index.session(session)?;
+        let _teardown = open.lend_teardown.begin();
+        let page = self.index.page(page_id);
+        let outcome = self
+            .reapply_session_and_page(&open, session, page_id, page.as_ref(), cancel)
+            .await;
+        let _ = open.life.apply(SessionEvent::AttachEnded, None);
+        Some((Arc::clone(&open.run), outcome))
+    }
+
+    async fn reapply_session_and_page(
+        &self,
+        open: &Session,
+        session: &SessionId,
+        page_id: &PageId,
+        page: Option<&OpenPage>,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> LendRestorationOutcome {
+        let mut cancel_guard = RestoreCancelGuard::new(
+            Arc::clone(&open.lend_quarantine),
+            page.map(|p| Arc::clone(&p.page_quarantine)),
+        );
+
+        if let Some(failed) = self.reapply_shared_scope(open, session, page, cancel).await {
+            cancel_guard.disarm();
+            return failed;
+        }
+        cancel_guard.shared_confirmed();
+
+        // Phase 2: Page-local restoration (emulation, identity locale, and
+        // stealth Fingerprint overrides). If the lent page has already closed,
+        // no live target remains to restore or reuse.
+        let Some(page) = page.filter(|_| self.index.page(page_id).is_some()) else {
+            cancel_guard.disarm();
+            return LendRestorationOutcome::Restored;
+        };
+
+        let outcome = self
+            .reapply_page_local_scope(open, session, page_id, page, cancel)
+            .await;
+        cancel_guard.disarm();
+        outcome
+    }
+
+    async fn reapply_shared_scope(
+        &self,
+        open: &Session,
+        session: &SessionId,
+        page: Option<&OpenPage>,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Option<LendRestorationOutcome> {
+        let shared_result = {
+            let shared_fut = open
+                .seat
+                .reapply_shared_after_attach(page.map(|p| &p.driver));
+            tokio::select! {
+                biased;
+                () = open.owner.cancelled() => None,
+                () = async {
+                    match cancel {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending().await,
                     }
-                }
-                Err(error) => {
-                    tracing::debug!(
-                        %error,
-                        session_id = %session.0,
-                        "could not re-apply fingerprint overrides after lend ended"
-                    );
-                }
+                } => None,
+                result = shared_fut => Some(result),
+            }
+        };
+        match shared_result {
+            None => {
+                *open.lend_quarantine.lock() = Some(LendQuarantine {
+                    reason: "restoration cancelled before shared settings were confirmed"
+                        .to_owned(),
+                });
+                Some(LendRestorationOutcome::Cancelled {
+                    scope: LendRestorationScope::Shared,
+                })
+            }
+            Some(Err(error))
+                if error.code() == goodfetch_protocol::connection::CALL_CANCELLED.name =>
+            {
+                *open.lend_quarantine.lock() = Some(LendQuarantine {
+                    reason: error.to_string(),
+                });
+                Some(LendRestorationOutcome::Cancelled {
+                    scope: LendRestorationScope::Shared,
+                })
+            }
+            Some(Err(error)) => {
+                tracing::debug!(
+                    %error,
+                    session_id = %session.0,
+                    "could not re-apply shared Session state after lend ended; quarantining Session"
+                );
+                let message = error.to_string();
+                *open.lend_quarantine.lock() = Some(LendQuarantine {
+                    reason: message.clone(),
+                });
+                Some(LendRestorationOutcome::Failed {
+                    scope: LendRestorationScope::Shared,
+                    error: message,
+                })
+            }
+            Some(Ok(())) => {
+                *open.lend_quarantine.lock() = None;
+                None
             }
         }
     }
 
-    /// Re-applies `session`'s state (emulation, permissions, identity locale,
-    /// and stealth fingerprint overrides) to `page` and transitions `session`
-    /// back from `Lent` to `Open` when its attach ends (ADR 0089; #921).
-    pub(crate) async fn end_lend(&self, session: &SessionId, page_id: &PageId, page: &OpenPage) {
-        self.reapply_lent_page(session, page_id, page).await;
-        if let Some(open) = self.index.session(session) {
-            let _ = open.life.apply(SessionEvent::AttachEnded, None);
+    async fn reapply_page_local_scope(
+        &self,
+        open: &Session,
+        session: &SessionId,
+        page_id: &PageId,
+        page: &OpenPage,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> LendRestorationOutcome {
+        let page_local_result = {
+            let page_fut = async {
+                open.seat
+                    .reapply_page_local_after_attach(&page.driver)
+                    .await?;
+                if let Some(fingerprint) = &open.fingerprint {
+                    let cdp_page = crate::cdp::CdpPage::of(&page.driver);
+                    let previous_script = page.fingerprint_script.lock().clone();
+                    let new_script = fingerprint
+                        .reapply(
+                            &cdp_page,
+                            (&open.run, session, page_id),
+                            &open.injections,
+                            previous_script.as_deref(),
+                        )
+                        .await?;
+                    if let Some(id) = new_script {
+                        *page.fingerprint_script.lock() = Some(id);
+                    }
+                }
+                Ok::<(), CallError>(())
+            };
+            tokio::select! {
+                biased;
+                () = open.owner.cancelled() => None,
+                () = page.owner.tasks().owner().cancelled() => None,
+                () = async {
+                    match cancel {
+                        Some(token) => token.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => None,
+                result = page_fut => Some(result),
+            }
+        };
+
+        match page_local_result {
+            None => {
+                *page.page_quarantine.lock() = Some(LendQuarantine {
+                    reason: "restoration cancelled before page-local overrides were confirmed"
+                        .to_owned(),
+                });
+                LendRestorationOutcome::Cancelled {
+                    scope: LendRestorationScope::PageLocal,
+                }
+            }
+            Some(Err(error))
+                if error.code() == goodfetch_protocol::connection::CALL_CANCELLED.name =>
+            {
+                *page.page_quarantine.lock() = Some(LendQuarantine {
+                    reason: error.to_string(),
+                });
+                LendRestorationOutcome::Cancelled {
+                    scope: LendRestorationScope::PageLocal,
+                }
+            }
+            Some(Err(error)) => {
+                tracing::debug!(
+                    %error,
+                    session_id = %session.0,
+                    page_id = %page_id.0,
+                    "could not re-apply Page-local overrides after lend ended; quarantining Page only"
+                );
+                let message = error.to_string();
+                *page.page_quarantine.lock() = Some(LendQuarantine {
+                    reason: message.clone(),
+                });
+                LendRestorationOutcome::Failed {
+                    scope: LendRestorationScope::PageLocal,
+                    error: message,
+                }
+            }
+            Some(Ok(())) => {
+                *page.page_quarantine.lock() = None;
+                LendRestorationOutcome::Restored
+            }
         }
     }
 
@@ -5205,6 +5699,8 @@ async fn reopened_session(
         reimport_source,
         recorded_source_base,
         saved_state,
+        lend_teardown: LendTeardownGate::new(),
+        lend_quarantine: Arc::new(crate::sync::Mutex::new(None)),
     })
 }
 

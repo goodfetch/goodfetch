@@ -451,7 +451,7 @@ fn enclosing_handler(pages: &Pages) -> Enclose {
                 };
                 return enclosing.bound(&clock, answer, observe).await;
             }
-            let Ok(page) = sessions.page(&page_id).await else {
+            let Some(page) = sessions.page_raw(&page_id) else {
                 return answer.await;
             };
             // Past its lease, the page refuses the call itself with

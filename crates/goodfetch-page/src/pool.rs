@@ -1854,10 +1854,31 @@ impl Seat {
         answered.await.unwrap_or(false)
     }
 
-    /// Re-applies this Session's device emulation, permissions, and identity
-    /// overrides to `page` after a Lent page's attach ends (ADR 0089).
-    pub(crate) async fn reapply_after_attach(&self, page: &PageDriver) -> Result<(), CallError> {
-        page.reapply_after_attach(&self.shared.emulation).await
+    /// Re-applies this Session's shared browser-context settings (permissions)
+    /// after a Lent page's attach ends (ADR 0089; #4786). When `page` is
+    /// absent (for example after the lent target closed), restores directly
+    /// against the seated browser context.
+    pub(crate) async fn reapply_shared_after_attach(
+        &self,
+        page: Option<&PageDriver>,
+    ) -> Result<(), CallError> {
+        if let Some(page) = page {
+            return page
+                .reapply_shared_after_attach(&self.shared.emulation)
+                .await;
+        }
+        let (_number, driver, _opening) = self.shared.seated(None).await?;
+        driver.reapply_shared_after_attach().await
+    }
+
+    /// Re-applies this Session's Page-local emulation and identity overrides
+    /// to `page` after a Lent page's attach ends (ADR 0089; #4786).
+    pub(crate) async fn reapply_page_local_after_attach(
+        &self,
+        page: &PageDriver,
+    ) -> Result<(), CallError> {
+        page.reapply_page_local_after_attach(&self.shared.emulation)
+            .await
     }
 
     /// Captures the Session's current cookies and `localStorage` from its

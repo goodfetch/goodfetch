@@ -8,19 +8,20 @@ use goodfetch_engine::governor::PageHold;
 use goodfetch_engine::runs::ExternalDriverGuard;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::audit::LENT_PAGE_ATTACHED;
-use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::lend::{
     CDP_ENDPOINT_CLOSE, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointId,
     CdpEndpointOpened, PAGE_LEND, PageLendParams,
 };
+use goodfetch_protocol::page::{PageId, SessionId};
 use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
 use super::{Pages, check_chromium_family, check_lease, in_call};
 use crate::approvals::record_login_audit;
 use crate::cdp::driver::OtherCodeGuard;
 use crate::lending::{self, AsyncCallback, DetachedCallback, LendEndpoint, LendHandle, LendStart};
 use crate::pool::Hold;
-use crate::sessions::OpenPage;
+use crate::sessions::{LendRestorationOutcome, OpenPage};
 use crate::sync::Mutex;
 use crate::trace;
 
@@ -44,15 +45,57 @@ impl<T> Default for LendRegistry<T> {
     }
 }
 
+struct NeedsRestore {
+    session_id: SessionId,
+    page_id: PageId,
+    last_outcome: LendRestorationOutcome,
+    restore_cancel: CancellationToken,
+    restoring: bool,
+}
+
 enum LendSlot<T> {
     /// `lend_page` inserted the endpoint and its guards; `finalizing` becomes
     /// `true` once `finish_lend` starts teardown while keeping the handle
     /// visible to concurrent `close_lend` calls until teardown completes.
-    Active { open: T, finalizing: bool },
+    Active {
+        open: T,
+        finalizing: bool,
+        restore_cancel: CancellationToken,
+    },
     /// `finish_lend` started before `lend_page` could insert `OpenLend`; the
-    /// late `insert_unless_finalized` removes this tombstone and drops its
-    /// `OpenLend` instead of leaking guards.
-    FinalizedBeforeInsert,
+    /// late `insert_unless_finalized` removes this tombstone (promoting any
+    /// failed restoration to `NeedsRestore`) and drops its `OpenLend` instead
+    /// of leaking guards.
+    FinalizedBeforeInsert {
+        pending_restore: Option<NeedsRestore>,
+    },
+    /// The endpoint is revoked and its guards are dropped, but restoration
+    /// failed or was cancelled; calling `cdp_endpoint.close` again retries
+    /// restoration until it succeeds or the Session closes (#4786).
+    NeedsRestore(NeedsRestore),
+}
+
+enum CloseAction {
+    Active {
+        handle: LendHandle,
+        restore_cancel: CancellationToken,
+    },
+    NeedsRestore,
+    AlreadyClosed,
+}
+
+enum RetryClaim {
+    Claimed {
+        session_id: SessionId,
+        page_id: PageId,
+        restore_cancel: CancellationToken,
+    },
+    InProgress {
+        session_id: SessionId,
+        page_id: PageId,
+        restore_cancel: CancellationToken,
+    },
+    NotNeeded,
 }
 
 impl<T> LendRegistry<T> {
@@ -61,9 +104,26 @@ impl<T> LendRegistry<T> {
         CdpEndpointId(format!("{}.lend-{}", page_id.0, self.next_id))
     }
 
-    fn insert_unless_finalized(&mut self, id: CdpEndpointId, open: T) -> bool {
-        if matches!(self.lends.get(&id), Some(LendSlot::FinalizedBeforeInsert)) {
-            self.lends.remove(&id);
+    fn insert_unless_finalized(
+        &mut self,
+        id: CdpEndpointId,
+        open: T,
+        restore_cancel: CancellationToken,
+    ) -> bool {
+        if let Some(LendSlot::FinalizedBeforeInsert {
+            pending_restore, ..
+        }) = self.lends.get(&id)
+        {
+            let promote = pending_restore.is_some();
+            if let Some(LendSlot::FinalizedBeforeInsert {
+                pending_restore: Some(pending),
+                ..
+            }) = self.lends.remove(&id)
+            {
+                self.lends.insert(id, LendSlot::NeedsRestore(pending));
+            } else if !promote {
+                // Already removed above.
+            }
             return false;
         }
         self.lends.insert(
@@ -71,48 +131,145 @@ impl<T> LendRegistry<T> {
             LendSlot::Active {
                 open,
                 finalizing: false,
+                restore_cancel,
             },
         );
         true
     }
 
+    #[cfg(test)]
     fn get(&self, id: &CdpEndpointId) -> Option<&T> {
         match self.lends.get(id) {
             Some(LendSlot::Active { open, .. }) => Some(open),
-            Some(LendSlot::FinalizedBeforeInsert) | None => None,
+            Some(LendSlot::FinalizedBeforeInsert { .. } | LendSlot::NeedsRestore(_)) | None => None,
         }
     }
 
-    fn begin_finalize(&mut self, id: &CdpEndpointId) -> bool {
+    fn begin_finalize(&mut self, id: &CdpEndpointId) -> Option<CancellationToken> {
         match self.lends.get_mut(id) {
-            Some(LendSlot::Active { finalizing, .. }) => {
+            Some(LendSlot::Active {
+                finalizing,
+                restore_cancel,
+                ..
+            }) => {
                 if *finalizing {
-                    return false;
+                    return None;
                 }
                 *finalizing = true;
-                true
+                Some(restore_cancel.clone())
             }
-            Some(LendSlot::FinalizedBeforeInsert) => false,
+            Some(LendSlot::FinalizedBeforeInsert { .. } | LendSlot::NeedsRestore(_)) => None,
             None => {
-                self.lends
-                    .insert(id.clone(), LendSlot::FinalizedBeforeInsert);
-                true
+                let restore_cancel = CancellationToken::new();
+                self.lends.insert(
+                    id.clone(),
+                    LendSlot::FinalizedBeforeInsert {
+                        pending_restore: None,
+                    },
+                );
+                Some(restore_cancel)
             }
         }
     }
 
-    fn finish_remove(&mut self, id: &CdpEndpointId) -> Option<T> {
-        if matches!(self.lends.get(id), Some(LendSlot::Active { .. }))
-            && let Some(LendSlot::Active { open, .. }) = self.lends.remove(id)
-        {
-            return Some(open);
+    fn finish_remove(
+        &mut self,
+        id: &CdpEndpointId,
+        session_id: SessionId,
+        page_id: PageId,
+        outcome: LendRestorationOutcome,
+    ) -> Option<T> {
+        let pending = (!outcome.reapplied()).then(|| NeedsRestore {
+            session_id,
+            page_id,
+            last_outcome: outcome,
+            restore_cancel: CancellationToken::new(),
+            restoring: false,
+        });
+        match self.lends.get_mut(id) {
+            Some(LendSlot::Active { .. }) => {
+                let Some(LendSlot::Active { open, .. }) = self.lends.remove(id) else {
+                    return None;
+                };
+                if let Some(pending) = pending {
+                    self.lends
+                        .insert(id.clone(), LendSlot::NeedsRestore(pending));
+                }
+                Some(open)
+            }
+            Some(LendSlot::FinalizedBeforeInsert {
+                pending_restore, ..
+            }) => {
+                *pending_restore = pending;
+                None
+            }
+            Some(LendSlot::NeedsRestore(_)) | None => {
+                if let Some(pending) = pending {
+                    self.lends
+                        .insert(id.clone(), LendSlot::NeedsRestore(pending));
+                }
+                None
+            }
         }
-        None
     }
 
     fn abort_uninserted(&mut self, id: &CdpEndpointId) {
-        if matches!(self.lends.get(id), Some(LendSlot::FinalizedBeforeInsert)) {
+        if matches!(
+            self.lends.get(id),
+            Some(LendSlot::FinalizedBeforeInsert { .. })
+        ) {
             self.lends.remove(id);
+        }
+    }
+
+    fn outcome_after_close(
+        &self,
+        id: &CdpEndpointId,
+    ) -> Option<(SessionId, PageId, LendRestorationOutcome)> {
+        match self.lends.get(id) {
+            Some(LendSlot::NeedsRestore(pending)) => Some((
+                pending.session_id.clone(),
+                pending.page_id.clone(),
+                pending.last_outcome.clone(),
+            )),
+            Some(LendSlot::Active { .. } | LendSlot::FinalizedBeforeInsert { .. }) | None => None,
+        }
+    }
+
+    fn claim_retry(&mut self, id: &CdpEndpointId) -> RetryClaim {
+        let Some(LendSlot::NeedsRestore(pending)) = self.lends.get_mut(id) else {
+            return RetryClaim::NotNeeded;
+        };
+        if pending.restoring {
+            return RetryClaim::InProgress {
+                session_id: pending.session_id.clone(),
+                page_id: pending.page_id.clone(),
+                restore_cancel: pending.restore_cancel.clone(),
+            };
+        }
+        pending.restoring = true;
+        pending.restore_cancel = CancellationToken::new();
+        RetryClaim::Claimed {
+            session_id: pending.session_id.clone(),
+            page_id: pending.page_id.clone(),
+            restore_cancel: pending.restore_cancel.clone(),
+        }
+    }
+
+    fn finish_retry(&mut self, id: &CdpEndpointId, outcome: Option<LendRestorationOutcome>) {
+        match outcome {
+            None => {
+                self.lends.remove(id);
+            }
+            Some(outcome) if outcome.reapplied() => {
+                self.lends.remove(id);
+            }
+            Some(outcome) => {
+                if let Some(LendSlot::NeedsRestore(pending)) = self.lends.get_mut(id) {
+                    pending.last_outcome = outcome;
+                    pending.restoring = false;
+                }
+            }
         }
     }
 }
@@ -136,26 +293,99 @@ impl ActiveLends {
         self.inner.lock().next_id(page_id)
     }
 
-    fn insert_unless_finalized(&self, open: Arc<OpenLend>) -> bool {
+    fn insert_unless_finalized(
+        &self,
+        open: Arc<OpenLend>,
+        restore_cancel: CancellationToken,
+    ) -> bool {
         self.inner
             .lock()
-            .insert_unless_finalized(open.id.clone(), open)
+            .insert_unless_finalized(open.id.clone(), open, restore_cancel)
     }
 
-    fn handle(&self, id: &CdpEndpointId) -> Option<LendHandle> {
-        self.inner.lock().get(id).map(|open| open.endpoint.handle())
+    fn close_action(&self, id: &CdpEndpointId) -> CloseAction {
+        match self.inner.lock().lends.get(id) {
+            Some(LendSlot::Active {
+                open,
+                restore_cancel,
+                ..
+            }) => CloseAction::Active {
+                handle: open.endpoint.handle(),
+                restore_cancel: restore_cancel.clone(),
+            },
+            Some(LendSlot::NeedsRestore(_)) => CloseAction::NeedsRestore,
+            Some(LendSlot::FinalizedBeforeInsert { .. }) | None => CloseAction::AlreadyClosed,
+        }
     }
 
-    fn begin_finalize(&self, id: &CdpEndpointId) -> bool {
+    fn begin_finalize(&self, id: &CdpEndpointId) -> Option<CancellationToken> {
         self.inner.lock().begin_finalize(id)
     }
 
-    fn finish_remove(&self, id: &CdpEndpointId) -> Option<Arc<OpenLend>> {
-        self.inner.lock().finish_remove(id)
+    fn finish_remove(
+        &self,
+        id: &CdpEndpointId,
+        session_id: SessionId,
+        page_id: PageId,
+        outcome: LendRestorationOutcome,
+    ) -> Option<Arc<OpenLend>> {
+        self.inner
+            .lock()
+            .finish_remove(id, session_id, page_id, outcome)
     }
 
     fn abort_uninserted(&self, id: &CdpEndpointId) {
         self.inner.lock().abort_uninserted(id);
+    }
+
+    fn outcome_after_close(
+        &self,
+        id: &CdpEndpointId,
+    ) -> Option<(SessionId, PageId, LendRestorationOutcome)> {
+        self.inner.lock().outcome_after_close(id)
+    }
+
+    fn claim_retry(&self, id: &CdpEndpointId) -> RetryClaim {
+        self.inner.lock().claim_retry(id)
+    }
+
+    fn finish_retry(&self, id: &CdpEndpointId, outcome: Option<LendRestorationOutcome>) {
+        self.inner.lock().finish_retry(id, outcome);
+    }
+}
+
+/// Cancels an in-flight restoration if the calling `cdp_endpoint.close` RPC is
+/// cancelled (`$/cancel`) while waiting for restoration to complete (#4786).
+struct CancelRestoreOnCallCancel {
+    call_cancel: Option<CancellationToken>,
+    restore_cancel: CancellationToken,
+    armed: bool,
+}
+
+impl CancelRestoreOnCallCancel {
+    fn new(call_cancel: Option<CancellationToken>, restore_cancel: CancellationToken) -> Self {
+        Self {
+            call_cancel,
+            restore_cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelRestoreOnCallCancel {
+    fn drop(&mut self) {
+        if self.armed
+            && self
+                .call_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+        {
+            self.restore_cancel.cancel();
+        }
     }
 }
 
@@ -177,7 +407,13 @@ pub(super) fn with_lend_handlers(contribution: Contribution, pages: &Pages) -> C
             move |params: CdpEndpointCloseParams, context: CallContext| {
                 let pages = closing.clone();
                 in_call((CDP_ENDPOINT_CLOSE.name, context.form()), async move {
-                    Ok(pages.close_lend(&params.cdp_endpoint_id, "closed").await)
+                    pages
+                        .close_lend(
+                            &params.cdp_endpoint_id,
+                            "closed",
+                            Some(context.child_cancellation()),
+                        )
+                        .await
                 })
             },
         ))
@@ -239,9 +475,7 @@ impl Pages {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 self.lends.abort_uninserted(&cdp_endpoint_id);
-                self.sessions
-                    .end_lend(&page.session, &params.page_id, &page)
-                    .await;
+                self.sessions.abort_lend(&page.session);
                 return Err(error);
             }
         };
@@ -249,6 +483,7 @@ impl Pages {
         let url = endpoint.url.clone();
         let headers = endpoint.headers.clone();
         let lend_shutdown = endpoint.cancelled();
+        let restore_cancel = CancellationToken::new();
         let open = Arc::new(OpenLend {
             id: cdp_endpoint_id.clone(),
             endpoint,
@@ -256,7 +491,10 @@ impl Pages {
             _pool_hold: page.hold(PageHold::Held),
             _external_driver: external_driver,
         });
-        if !self.lends.insert_unless_finalized(Arc::clone(&open)) {
+        if !self
+            .lends
+            .insert_unless_finalized(Arc::clone(&open), restore_cancel)
+        {
             drop(open);
         }
 
@@ -312,8 +550,8 @@ impl Pages {
             let page = reapply_page.clone();
             let page_id = reapply_page_id.clone();
             Box::pin(async move {
-                sessions
-                    .reapply_lent_page(&page.session, &page_id, &page)
+                let _ = sessions
+                    .reapply_lent_page(&page.session, &page_id, &page, None)
                     .await;
             })
         });
@@ -351,26 +589,104 @@ impl Pages {
                     }
                 }
             }
-            watch_pages
-                .close_lend(&cdp_endpoint_id, "page_closed")
+            let _ = watch_pages
+                .close_lend(&cdp_endpoint_id, "page_closed", None)
                 .await;
         });
     }
 
-    /// Stops an active lend and waits until its client CDP sessions have
-    /// detached, Session state and Fingerprint overrides have been re-applied,
-    /// and Provenance has recorded the end (ADR 0089; #921).
-    async fn close_lend(&self, id: &CdpEndpointId, reason: &'static str) -> CdpEndpointClosed {
-        if let Some(handle) = self.lends.handle(id) {
-            handle.close_and_wait(reason).await;
+    /// Stops an active lend (or retries restoration for a previously
+    /// quarantined handback) and waits until its client CDP sessions have
+    /// detached, Session state and Fingerprint overrides have been restored,
+    /// and Provenance has recorded the truthful outcome (ADR 0089; #921,
+    /// #4786).
+    async fn close_lend(
+        &self,
+        id: &CdpEndpointId,
+        reason: &'static str,
+        call_cancel: Option<CancellationToken>,
+    ) -> Result<CdpEndpointClosed, CallError> {
+        match self.lends.close_action(id) {
+            CloseAction::Active {
+                handle,
+                restore_cancel,
+            } => {
+                let mut cancel_guard = CancelRestoreOnCallCancel::new(call_cancel, restore_cancel);
+                handle.close_and_wait(reason).await;
+                cancel_guard.disarm();
+                if let Some((session_id, page_id, outcome)) = self.lends.outcome_after_close(id)
+                    && let Some(error) = outcome.to_call_error(&session_id, &page_id)
+                {
+                    return Err(error);
+                }
+                Ok(CdpEndpointClosed {})
+            }
+            CloseAction::NeedsRestore => match self.lends.claim_retry(id) {
+                RetryClaim::Claimed {
+                    session_id,
+                    page_id,
+                    restore_cancel,
+                } => {
+                    let mut cancel_guard =
+                        CancelRestoreOnCallCancel::new(call_cancel, restore_cancel.clone());
+                    let retry = self
+                        .sessions
+                        .retry_lend_restore(&session_id, &page_id, Some(&restore_cancel))
+                        .await;
+                    cancel_guard.disarm();
+                    match retry {
+                        None => {
+                            self.lends.finish_retry(id, None);
+                            Ok(CdpEndpointClosed {})
+                        }
+                        Some((run, outcome)) => {
+                            record_lent_page_ended(
+                                &run.trace,
+                                &page_id,
+                                &session_id,
+                                id,
+                                reason,
+                                &outcome,
+                            )
+                            .await;
+                            let error = outcome.to_call_error(&session_id, &page_id);
+                            self.lends.finish_retry(id, Some(outcome));
+                            match error {
+                                Some(error) => Err(error),
+                                None => Ok(CdpEndpointClosed {}),
+                            }
+                        }
+                    }
+                }
+                RetryClaim::InProgress {
+                    session_id,
+                    page_id,
+                    restore_cancel,
+                } => {
+                    let mut cancel_guard =
+                        CancelRestoreOnCallCancel::new(call_cancel, restore_cancel);
+                    if let Some(page) = self.sessions.page_raw(&page_id) {
+                        page.lend_teardown.wait().await;
+                    }
+                    cancel_guard.disarm();
+                    if let Some((_, _, outcome)) = self.lends.outcome_after_close(id)
+                        && let Some(error) = outcome.to_call_error(&session_id, &page_id)
+                    {
+                        return Err(error);
+                    }
+                    Ok(CdpEndpointClosed {})
+                }
+                RetryClaim::NotNeeded => Ok(CdpEndpointClosed {}),
+            },
+            CloseAction::AlreadyClosed => Ok(CdpEndpointClosed {}),
         }
-        CdpEndpointClosed {}
     }
 
     /// Runs once after the lending connection has detached every client CDP
-    /// session: re-applies Session state and Fingerprint overrides, records
-    /// `lent_page_ended` in Provenance, releases external-reader/pool guards,
-    /// and returns the Session to `Open` (ADR 0089; #921).
+    /// session and revoked the listener: re-applies shared Session state then
+    /// Page-local overrides, records the truthful `lent_page_ended` outcome in
+    /// Provenance, releases external-reader/pool guards, and retains retry
+    /// state if restoration failed or was cancelled (ADR 0089; #921, #4786).
     async fn finish_lend(
         &self,
         id: &CdpEndpointId,
@@ -378,25 +694,75 @@ impl Pages {
         page_id: &PageId,
         reason: &str,
     ) {
-        if !self.lends.begin_finalize(id) {
+        let Some(restore_cancel) = self.lends.begin_finalize(id) else {
             return;
-        }
-        self.sessions.end_lend(&page.session, page_id, page).await;
-        trace::provenance(
+        };
+        let outcome = self
+            .sessions
+            .end_lend(&page.session, page_id, page, Some(&restore_cancel))
+            .await;
+        record_lent_page_ended(
             &page.run.trace,
-            json!({
-                "action": "lent_page_ended",
-                "page_id": page_id,
-                "session_id": page.session,
-                "cdp_endpoint_id": id,
-                "reason": reason,
-                "reapplied": true,
-            }),
+            page_id,
+            &page.session,
+            id,
+            reason,
+            &outcome,
         )
         .await;
-        let open = self.lends.finish_remove(id);
+        let open = self
+            .lends
+            .finish_remove(id, page.session.clone(), page_id.clone(), outcome);
         drop(open);
     }
+}
+
+async fn record_lent_page_ended(
+    run_trace: &goodfetch_engine::run_trace::RunTrace,
+    page_id: &PageId,
+    session_id: &SessionId,
+    cdp_endpoint_id: &CdpEndpointId,
+    reason: &str,
+    outcome: &LendRestorationOutcome,
+) {
+    let entry = match outcome {
+        LendRestorationOutcome::Restored => json!({
+            "action": "lent_page_ended",
+            "page_id": page_id,
+            "session_id": session_id,
+            "cdp_endpoint_id": cdp_endpoint_id,
+            "reason": reason,
+            "reapplied": true,
+            "restoration": "succeeded",
+            "quarantined": false,
+        }),
+        LendRestorationOutcome::Failed { scope, error } => json!({
+            "action": "lent_page_ended",
+            "page_id": page_id,
+            "session_id": session_id,
+            "cdp_endpoint_id": cdp_endpoint_id,
+            "reason": reason,
+            "reapplied": false,
+            "restoration": "failed",
+            "restoration_scope": scope.as_str(),
+            "quarantined": outcome.session_quarantined(),
+            "page_quarantined": outcome.page_quarantined(),
+            "error": error,
+        }),
+        LendRestorationOutcome::Cancelled { scope } => json!({
+            "action": "lent_page_ended",
+            "page_id": page_id,
+            "session_id": session_id,
+            "cdp_endpoint_id": cdp_endpoint_id,
+            "reason": reason,
+            "reapplied": false,
+            "restoration": "cancelled",
+            "restoration_scope": scope.as_str(),
+            "quarantined": outcome.session_quarantined(),
+            "page_quarantined": outcome.page_quarantined(),
+        }),
+    };
+    trace::provenance(run_trace, entry).await;
 }
 
 async fn record_lend_audit(
@@ -435,13 +801,19 @@ mod tests {
     #[test]
     fn lend_registry_keeps_handle_visible_during_teardown_until_finish_remove() {
         let mut registry = LendRegistry::default();
-        let id = registry.next_id(&PageId("page-1".to_owned()));
+        let page_id = PageId("page-1".to_owned());
+        let session_id = SessionId("run-1.s1".to_owned());
+        let id = registry.next_id(&page_id);
         let dropped = Arc::new(Mutex::new(false));
-        assert!(registry.insert_unless_finalized(id.clone(), DropFlag(Arc::clone(&dropped))));
+        assert!(registry.insert_unless_finalized(
+            id.clone(),
+            DropFlag(Arc::clone(&dropped)),
+            CancellationToken::new(),
+        ));
 
         // First `begin_finalize` claims teardown; second is a no-op.
-        assert!(registry.begin_finalize(&id));
-        assert!(!registry.begin_finalize(&id));
+        assert!(registry.begin_finalize(&id).is_some());
+        assert!(registry.begin_finalize(&id).is_none());
 
         // While teardown (`end_lend` + Provenance) is still running, `get`
         // keeps returning the entry so concurrent `close_lend` calls await
@@ -449,8 +821,9 @@ mod tests {
         assert!(registry.get(&id).is_some());
         assert!(!*dropped.lock());
 
-        // Once teardown finishes, `finish_remove` takes the entry and drops it.
-        let open = registry.finish_remove(&id);
+        // Once teardown succeeds, `finish_remove` takes the entry and drops it.
+        let open =
+            registry.finish_remove(&id, session_id, page_id, LendRestorationOutcome::Restored);
         assert!(open.is_some());
         assert!(registry.get(&id).is_none());
         drop(open);
@@ -461,19 +834,72 @@ mod tests {
     #[test]
     fn lend_registry_does_not_leak_open_lend_when_finalize_races_before_insert() {
         let mut registry = LendRegistry::default();
-        let id = registry.next_id(&PageId("page-1".to_owned()));
+        let page_id = PageId("page-1".to_owned());
+        let session_id = SessionId("run-1.s1".to_owned());
+        let id = registry.next_id(&page_id);
         let dropped = Arc::new(Mutex::new(false));
 
         // Listener exits and runs `finish_lend` before `lend_page` calls insert.
-        assert!(registry.begin_finalize(&id));
-        assert!(!registry.begin_finalize(&id));
-        assert!(registry.finish_remove(&id).is_none());
+        assert!(registry.begin_finalize(&id).is_some());
+        assert!(registry.begin_finalize(&id).is_none());
+        assert!(
+            registry
+                .finish_remove(&id, session_id, page_id, LendRestorationOutcome::Restored)
+                .is_none()
+        );
 
         // Late `insert_unless_finalized` sees the tombstone, clears it, and
         // drops `OpenLend` rather than leaking its guards in the registry.
-        assert!(!registry.insert_unless_finalized(id.clone(), DropFlag(Arc::clone(&dropped))));
+        assert!(!registry.insert_unless_finalized(
+            id.clone(),
+            DropFlag(Arc::clone(&dropped)),
+            CancellationToken::new(),
+        ));
         assert!(*dropped.lock());
         assert!(registry.get(&id).is_none());
+        assert!(registry.lends.is_empty());
+    }
+
+    #[test]
+    fn lend_registry_retains_retry_state_on_failed_restoration_and_clears_on_retry_success() {
+        let mut registry = LendRegistry::default();
+        let page_id = PageId("page-1".to_owned());
+        let session_id = SessionId("run-1.s1".to_owned());
+        let id = registry.next_id(&page_id);
+        let dropped = Arc::new(Mutex::new(false));
+        assert!(registry.insert_unless_finalized(
+            id.clone(),
+            DropFlag(Arc::clone(&dropped)),
+            CancellationToken::new(),
+        ));
+        assert!(registry.begin_finalize(&id).is_some());
+
+        let failed = LendRestorationOutcome::Failed {
+            scope: crate::sessions::LendRestorationScope::Shared,
+            error: "resetPermissions failed".to_owned(),
+        };
+        let open = registry.finish_remove(&id, session_id.clone(), page_id.clone(), failed.clone());
+        assert!(open.is_some());
+        drop(open);
+        assert!(
+            *dropped.lock(),
+            "guards must still drop even when restoration fails"
+        );
+        assert_eq!(
+            registry.outcome_after_close(&id),
+            Some((session_id, page_id, failed))
+        );
+
+        assert!(matches!(
+            registry.claim_retry(&id),
+            RetryClaim::Claimed { .. }
+        ));
+        assert!(matches!(
+            registry.claim_retry(&id),
+            RetryClaim::InProgress { .. }
+        ));
+        registry.finish_retry(&id, Some(LendRestorationOutcome::Restored));
+        assert!(registry.outcome_after_close(&id).is_none());
         assert!(registry.lends.is_empty());
     }
 }

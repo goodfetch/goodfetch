@@ -454,7 +454,9 @@ impl Sessions {
             open_popups: super::new_popup_counter(),
             _popup_of: popup_of,
             fingerprint_script: Arc::new(crate::sync::Mutex::new(fingerprint_script)),
-            lend_teardown: super::LendTeardownGate::new(),
+            lend_teardown: open.lend_teardown.clone(),
+            session_quarantine: Arc::clone(&open.lend_quarantine),
+            page_quarantine: Arc::new(crate::sync::Mutex::new(None)),
             last_origin: Arc::new(crate::sync::Mutex::new(None)),
         });
         // Its Session holds it before the index names it: a Session that
@@ -738,8 +740,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<SessionPages, CallError> {
         // A crashed Session raises `page_crashed` again, and a closing one
-        // `closed` (S21, R).
+        // `closed` (S21, R). Wait for any in-flight lend restoration first.
         let open = self.session(session, context).await?;
+        open.lend_teardown.wait().await;
         open.life.call().await?;
         let mut pages = open.pages.ids();
         pages.sort_by_key(opening_number);
@@ -786,7 +789,7 @@ impl Sessions {
         page_id: &PageId,
         run_before_unload: bool,
     ) -> Result<(), CallError> {
-        let page = match self.page(page_id).await {
+        let page = match self.page_for_close(page_id).await {
             Ok(page) => page,
             Err(error) => {
                 return if self.opened(page_id).await {
@@ -905,7 +908,7 @@ impl Sessions {
     /// after its CDP session detached or its `run.borrow()` relay ended
     /// (ADRs 0056 and 0089).
     pub(crate) async fn mark_borrowed_page_closed(&self, page_id: &PageId) {
-        let Ok(page) = self.page(page_id).await else {
+        let Ok(page) = self.page_for_close(page_id).await else {
             return;
         };
         if let Ok(effect) = page.life.end(&Ending::Closed(ClosedValue::Page)) {
@@ -921,7 +924,7 @@ impl Sessions {
     /// target via `Target.closeTarget`, without waiting for `ending::QUIT_WINDOW`
     /// so subsequent calls raise `closed` promptly (ADR 0089, spec #594 P9).
     pub(crate) async fn mark_lent_page_closed(&self, page_id: &PageId) {
-        let Ok(page) = self.page(page_id).await else {
+        let Ok(page) = self.page_for_close(page_id).await else {
             return;
         };
         if let Ok(effect) = page.life.destroyed() {

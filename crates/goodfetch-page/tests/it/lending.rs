@@ -36,6 +36,9 @@
 )]
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::Dependencies;
@@ -46,7 +49,9 @@ use goodfetch_engine::transport::{
 };
 use goodfetch_page::Launcher;
 use goodfetch_protocol::home::AUDIT_LOG;
-use goodfetch_test_support::{CertifiedFakeCdp, CertifiedFakeCdpWs, TestEnv};
+use goodfetch_test_support::{
+    CdpPipeAction, CdpPipeHook, CertifiedFakeCdp, CertifiedFakeCdpWs, RecordedCdpCommand, TestEnv,
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -66,6 +71,85 @@ fn live_runtime() -> tokio::runtime::Runtime {
 
 fn headful_run_settings() -> Value {
     json!({ "browser": { "headless": false } })
+}
+
+fn cdp_ok_reply(cmd: &RecordedCdpCommand, result: &Value) -> Value {
+    let mut obj = json!({ "id": cmd.id, "result": result });
+    if let Some(sid) = &cmd.session_id {
+        obj["sessionId"] = json!(sid);
+    }
+    obj
+}
+
+fn cdp_error_reply(cmd: &RecordedCdpCommand, message: &str) -> Value {
+    let mut obj = json!({
+        "id": cmd.id,
+        "error": { "code": -32000, "message": message },
+    });
+    if let Some(sid) = &cmd.session_id {
+        obj["sessionId"] = json!(sid);
+    }
+    obj
+}
+
+fn is_chromium_restore_noop(method: &str) -> bool {
+    matches!(
+        method,
+        "Browser.resetPermissions"
+            | "Browser.grantPermissions"
+            | "Emulation.clearDeviceMetricsOverride"
+            | "Emulation.clearGeolocationOverride"
+            | "Emulation.setEmulatedMedia"
+            | "Emulation.setScriptExecutionDisabled"
+            | "Network.emulateNetworkConditions"
+    )
+}
+
+fn start_lending_fake(cdp: CertifiedFakeCdp) -> CertifiedFakeCdpWs {
+    start_lending_fake_with_hook(cdp, Box::new(|_, _| CdpPipeAction::Forward))
+}
+
+fn start_lending_fake_with_hook(
+    cdp: CertifiedFakeCdp,
+    mut custom: CdpPipeHook,
+) -> CertifiedFakeCdpWs {
+    CertifiedFakeCdpWs::start_with_hook(
+        cdp,
+        Box::new(move |cmd, fake| match custom(cmd, fake) {
+            CdpPipeAction::Forward => {
+                if cmd.method == "Storage.getCookies" {
+                    CdpPipeAction::Respond {
+                        messages: vec![cdp_ok_reply(cmd, &json!({ "cookies": [] }))],
+                        close_transport: false,
+                    }
+                } else if is_chromium_restore_noop(&cmd.method) {
+                    CdpPipeAction::Respond {
+                        messages: vec![cdp_ok_reply(cmd, &json!({}))],
+                        close_transport: false,
+                    }
+                } else {
+                    CdpPipeAction::Forward
+                }
+            }
+            other => other,
+        }),
+    )
+    .expect("CertifiedFakeCdp WebSocket starts")
+}
+
+fn read_provenance_entries(home: &Path) -> Vec<Value> {
+    let prov_path = goodfetch_test_client::HomeLayout::of(home)
+        .run_trace(RUN, goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "integration test reads its own temporary Run trace file"
+    )]
+    let raw_prov = std::fs::read_to_string(&prov_path).expect("provenance.jsonl written");
+    raw_prov
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
 }
 
 struct RpcClient {
@@ -101,7 +185,7 @@ impl RpcClient {
         client
     }
 
-    async fn call(&mut self, method: &str, params: Value) -> Value {
+    async fn send_request(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let line = serde_json::to_string(&json!({
@@ -115,12 +199,39 @@ impl RpcClient {
             .write_all(format!("{line}\n").as_bytes())
             .await
             .unwrap();
+        id
+    }
+
+    async fn send_cancel(&mut self, target_id: u64) {
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancel",
+            "params": { "id": target_id },
+        }))
+        .unwrap();
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn read_next_response(&mut self) -> Value {
         let mut buf = String::new();
         loop {
             buf.clear();
             let n = self.reader.read_line(&mut buf).await.unwrap();
-            assert!(n > 0, "connection closed waiting for reply to {method}");
+            assert!(n > 0, "connection closed waiting for JSON-RPC response");
             let msg: Value = serde_json::from_str(&buf).unwrap();
+            if msg.get("id").is_some() {
+                return msg;
+            }
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params).await;
+        loop {
+            let msg = self.read_next_response().await;
             if msg.get("id").and_then(Value::as_u64) == Some(id) {
                 return msg;
             }
@@ -228,8 +339,7 @@ fn read_audit_kinds(home: &Path) -> Vec<String> {
 fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
     let _env = TestEnv::new();
     let home = tempfile::tempdir().unwrap();
-    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
-        .expect("CertifiedFakeCdp WebSocket starts");
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
     let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
     live_runtime().block_on(async {
@@ -612,8 +722,7 @@ fn page_lend_on_firefox_raises_capability_unavailable() {
 #[test]
 fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
     let home = tempfile::tempdir().unwrap();
-    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
-        .expect("CertifiedFakeCdp WebSocket starts");
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
     let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
     live_runtime().block_on(async {
@@ -669,8 +778,7 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
     fake.shutdown();
 
     // Resume the Run and re-declare both keys -> both must raise effect_uncertain.
-    let fake2 = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
-        .expect("CertifiedFakeCdp WebSocket starts");
+    let fake2 = start_lending_fake(CertifiedFakeCdp::new());
     let eng2 = engine(Metrics::none(), Launcher::cdp_endpoint(fake2.url(), None));
     live_runtime().block_on(async {
         let (network, dialer) = transport::in_memory();
@@ -709,8 +817,7 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
 fn re_lend_immediately_after_websocket_close_succeeds() {
     let _env = TestEnv::new();
     let home = tempfile::tempdir().unwrap();
-    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
-        .expect("CertifiedFakeCdp WebSocket starts");
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
     let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
     live_runtime().block_on(async {
@@ -788,8 +895,7 @@ fn re_lend_immediately_after_websocket_close_succeeds() {
 #[test]
 fn stealth_basic_lent_page_reapplies_identity_after_detach_before_next_action() {
     let home = tempfile::tempdir().unwrap();
-    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
-        .expect("CertifiedFakeCdp WebSocket starts");
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
     let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
 
     live_runtime().block_on(async {
@@ -970,5 +1076,913 @@ fn stealth_basic_lent_page_reapplies_identity_after_detach_before_next_action() 
         let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
+    fake.shutdown();
+}
+
+/// Covers: story:5-104, error:session_reserved, error:session_not_savable, operation:page.lend, operation:cdp_endpoint.close
+#[test]
+fn shared_restoration_failure_quarantines_session_blocks_save_and_lifts_on_retry() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let fail_reset_permissions = Arc::new(AtomicBool::new(true));
+    let hook_flag = Arc::clone(&fail_reset_permissions);
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _| {
+            if cmd.method == "Browser.resetPermissions" && hook_flag.load(Ordering::Acquire) {
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_error_reply(cmd, "injected resetPermissions failure")],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            // Session 1 with two tabs; Session 2 isolated in the same browser.
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+            let session1_id = p1["result"]["session_id"].as_str().unwrap().to_owned();
+            let p2 = rpc
+                .call("session.new_page", json!({ "session_id": session1_id }))
+                .await;
+            let page2_id = p2["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let s2 = rpc.call("run.new_session", json!({ "run_id": RUN })).await;
+            let session2_id = s2["result"]["session_id"].as_str().unwrap().to_owned();
+            let p3 = rpc
+                .call("session.new_page", json!({ "session_id": session2_id }))
+                .await;
+            assert!(p3.get("result").is_some(), "p3: {p3}");
+
+            // Lend Tab 1, connect, and disconnect abruptly while Browser.resetPermissions fails.
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let ep_id = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let mut ws = ws_connect(&url, Some(&auth), None)
+                .await
+                .expect("ws connects");
+            ws.close(None).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            drop(ws);
+
+            // Stale attachment cannot reconnect after disconnect.
+            assert!(
+                ws_connect(&url, Some(&auth), None).await.is_err(),
+                "revoked token must not reconnect after disconnect"
+            );
+
+            // Both tabs and Session-level reuse on Session 1 are quarantined.
+            for (label, method, params) in [
+                (
+                    "sibling page.content",
+                    "page.content",
+                    json!({ "page_id": page2_id }),
+                ),
+                (
+                    "lent page.content",
+                    "page.content",
+                    json!({ "page_id": page1_id }),
+                ),
+                (
+                    "sibling page.lend",
+                    "page.lend",
+                    json!({ "page_id": page2_id }),
+                ),
+                (
+                    "session.new_page",
+                    "session.new_page",
+                    json!({ "session_id": session1_id }),
+                ),
+                (
+                    "session.cookies",
+                    "session.cookies",
+                    json!({ "session_id": session1_id }),
+                ),
+            ] {
+                let res = rpc.call(method, params).await;
+                assert_eq!(
+                    res["error"]["data"]["code"],
+                    json!("session_reserved"),
+                    "{label} must be rejected while shared Session is quarantined: {res}"
+                );
+            }
+
+            // Uncertain restore grants no save right.
+            let save = rpc
+                .call(
+                    "session.save_identity",
+                    json!({ "session_id": session1_id, "name": "unsafe-save" }),
+                )
+                .await;
+            assert_eq!(
+                save["error"]["data"]["code"],
+                json!("session_not_savable"),
+                "uncertain restore must refuse session.save_identity: {save}"
+            );
+
+            // Provenance truthfully records failed shared restoration, never reapplied=true.
+            let prov = read_provenance_entries(home.path());
+            let ended_entries: Vec<&Value> = prov
+                .iter()
+                .filter(|e| e.get("action").and_then(Value::as_str) == Some("lent_page_ended"))
+                .collect();
+            assert_eq!(
+                ended_entries.len(),
+                1,
+                "expected 1 lent_page_ended: {prov:?}"
+            );
+            assert_eq!(ended_entries[0]["reapplied"], json!(false));
+            assert_eq!(ended_entries[0]["restoration"], json!("failed"));
+            assert_eq!(ended_entries[0]["restoration_scope"], json!("shared"));
+            assert_eq!(ended_entries[0]["quarantined"], json!(true));
+            assert!(
+                ended_entries[0]["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("Browser.resetPermissions")),
+                "expected failure message in Provenance: {}",
+                ended_entries[0]
+            );
+
+            // Separate Session 2 stays isolated and completely usable.
+            let s2_cookies = rpc
+                .call("session.cookies", json!({ "session_id": session2_id }))
+                .await;
+            assert!(
+                s2_cookies.get("result").is_some(),
+                "separate Session must stay usable: {s2_cookies}"
+            );
+
+            // Retry while still failing -> truthful error and still quarantined.
+            let retry_fail = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep_id }))
+                .await;
+            assert_eq!(
+                retry_fail["error"]["data"]["code"],
+                json!("session_reserved"),
+                "failed restore retry must return truthful error: {retry_fail}"
+            );
+
+            // Once shared restoration succeeds on retry, quarantine lifts and Session 1 is usable again.
+            fail_reset_permissions.store(false, Ordering::Release);
+            let retry_ok = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep_id }))
+                .await;
+            assert!(
+                retry_ok.get("result").is_some(),
+                "successful restore retry must succeed: {retry_ok}"
+            );
+
+            let s1_cookies = rpc
+                .call("session.cookies", json!({ "session_id": session1_id }))
+                .await;
+            assert!(
+                s1_cookies.get("result").is_some(),
+                "Session 1 must be usable again after successful restore: {s1_cookies}"
+            );
+            let p2_again = rpc
+                .call("session.new_page", json!({ "session_id": session1_id }))
+                .await;
+            assert!(
+                p2_again.get("result").is_some(),
+                "session.new_page must work after quarantine lifts: {p2_again}"
+            );
+
+            // Provenance now records the successful restoration.
+            let prov2 = read_provenance_entries(home.path());
+            let last_ended = prov2
+                .iter()
+                .rfind(|e| e.get("action").and_then(Value::as_str) == Some("lent_page_ended"))
+                .expect("lent_page_ended recorded");
+            assert_eq!(last_ended["reapplied"], json!(true));
+            assert_eq!(last_ended["restoration"], json!("succeeded"));
+            assert_eq!(last_ended["quarantined"], json!(false));
+
+            // Now fail again and verify session.close works on a quarantined Session.
+            fail_reset_permissions.store(true, Ordering::Release);
+            let lent2 = rpc.call("page.lend", json!({ "page_id": page2_id })).await;
+            assert!(lent2.get("result").is_some(), "second lend: {lent2}");
+            let ep2 = lent2["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let close_err = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep2 }))
+                .await;
+            assert_eq!(
+                close_err["error"]["data"]["code"],
+                json!("session_reserved")
+            );
+            let closed_session = rpc
+                .call("session.close", json!({ "session_id": session1_id }))
+                .await;
+            assert!(
+                closed_session.get("result").is_some(),
+                "session.close must succeed on a quarantined Session: {closed_session}"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Covers: story:5-104, operation:page.lend, operation:cdp_endpoint.close
+#[test]
+fn page_local_restoration_failure_leaves_sibling_tabs_and_other_session_usable() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let fail_page_emulation = Arc::new(AtomicBool::new(false));
+    let hook_flag = Arc::clone(&fail_page_emulation);
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _| {
+            if cmd.method == "Emulation.setDeviceMetricsOverride"
+                && hook_flag.load(Ordering::Acquire)
+            {
+                return CdpPipeAction::Respond {
+                    messages: vec![cdp_error_reply(
+                        cmd,
+                        "injected page-local emulation failure",
+                    )],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "browser": {
+                                "headless": false,
+                                "viewport": { "width": 1024, "height": 768 }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            // Open two tabs in Session 1 and one tab in Session 2 before enabling failure.
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+            let session1_id = p1["result"]["session_id"].as_str().unwrap().to_owned();
+            let p2 = rpc
+                .call("session.new_page", json!({ "session_id": session1_id }))
+                .await;
+            let page2_id = p2["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let s2 = rpc.call("run.new_session", json!({ "run_id": RUN })).await;
+            let session2_id = s2["result"]["session_id"].as_str().unwrap().to_owned();
+            let p3 = rpc
+                .call("session.new_page", json!({ "session_id": session2_id }))
+                .await;
+            let page3_id = p3["result"]["page_id"].as_str().unwrap().to_owned();
+
+            // Lend Tab 1, then inject a Page-local emulation failure on handback while
+            // shared Browser.resetPermissions succeeds.
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let ep_id = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            fail_page_emulation.store(true, Ordering::Release);
+            let closed = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep_id }))
+                .await;
+            assert_eq!(
+                closed["error"]["data"]["code"],
+                json!("session_reserved"),
+                "page-local failure must report truthful error on handback: {closed}"
+            );
+
+            // Provenance proves shared restoration succeeded while page-local failed.
+            let prov = read_provenance_entries(home.path());
+            let ended = prov
+                .iter()
+                .rfind(|e| e.get("action").and_then(Value::as_str) == Some("lent_page_ended"))
+                .expect("lent_page_ended recorded");
+            assert_eq!(ended["reapplied"], json!(false));
+            assert_eq!(ended["restoration"], json!("failed"));
+            assert_eq!(ended["restoration_scope"], json!("page_local"));
+            assert_eq!(ended["quarantined"], json!(false));
+            assert_eq!(ended["page_quarantined"], json!(true));
+
+            // Failed lent Tab 1 itself rejects reuse...
+            let tab1_use = rpc
+                .call("page.lend", json!({ "page_id": page1_id }))
+                .await;
+            assert_eq!(
+                tab1_use["error"]["data"]["code"],
+                json!("session_reserved"),
+                "failed lent page itself must be quarantined: {tab1_use}"
+            );
+
+            // ...while sibling Tab 2 in the SAME Session remains usable (including lending & cookies)...
+            let s1_cookies = rpc
+                .call("session.cookies", json!({ "session_id": session1_id }))
+                .await;
+            assert!(
+                s1_cookies.get("result").is_some(),
+                "Session 1 must remain usable after proven Page-local failure: {s1_cookies}"
+            );
+            fail_page_emulation.store(false, Ordering::Release);
+            let lent_sibling = rpc
+                .call("page.lend", json!({ "page_id": page2_id }))
+                .await;
+            assert!(
+                lent_sibling.get("result").is_some(),
+                "sibling tab in same Session must remain usable after Page-local failure: {lent_sibling}"
+            );
+            let ep_sibling = lent_sibling["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let close_sibling = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep_sibling }))
+                .await;
+            assert!(
+                close_sibling.get("result").is_some(),
+                "sibling lend close must succeed: {close_sibling}"
+            );
+
+            // ...separate Session 2 remains isolated and usable...
+            let s2_cookies = rpc
+                .call("session.cookies", json!({ "session_id": session2_id }))
+                .await;
+            assert!(s2_cookies.get("result").is_some());
+            let _ = page3_id;
+
+            // ...and closing the quarantined lent Tab 1 succeeds cleanly.
+            let close_tab1 = rpc
+                .call("page.close", json!({ "page_id": page1_id }))
+                .await;
+            assert!(
+                close_tab1.get("result").is_some(),
+                "page.close must succeed on a quarantined Page: {close_tab1}"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Covers: story:5-104, operation:page.lend, operation:cdp_endpoint.close
+#[test]
+fn restoration_holds_sibling_call_and_cancellation_quarantines_session() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let withhold_reset = Arc::new(AtomicBool::new(true));
+    let reset_seen = Arc::new(AtomicUsize::new(0));
+    let hook_withhold = Arc::clone(&withhold_reset);
+    let hook_seen = Arc::clone(&reset_seen);
+    let fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, _| {
+            if cmd.method == "Browser.resetPermissions" {
+                hook_seen.fetch_add(1, Ordering::AcqRel);
+                if hook_withhold.load(Ordering::Acquire) {
+                    return CdpPipeAction::Withhold;
+                }
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+            let session1_id = p1["result"]["session_id"].as_str().unwrap().to_owned();
+            let p2 = rpc
+                .call("session.new_page", json!({ "session_id": session1_id }))
+                .await;
+            let page2_id = p2["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let ep_id = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Start cdp_endpoint.close (which blocks inside withheld Browser.resetPermissions).
+            let close_req_id = rpc
+                .send_request("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep_id }))
+                .await;
+            // Wait until Browser.resetPermissions has actually reached the browser.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while reset_seen.load(Ordering::Acquire) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("timed out waiting for Browser.resetPermissions");
+
+            // Concurrently send a call on sibling Tab 2 -> must be HELD by Session-wide lend_teardown!
+            let sibling_req_id = rpc
+                .send_request("page.content", json!({ "page_id": page2_id }))
+                .await;
+            let early =
+                tokio::time::timeout(Duration::from_millis(80), rpc.read_next_response()).await;
+            assert!(
+                early.is_err(),
+                "sibling tab call must stay held while restoration is in flight, got: {early:?}"
+            );
+
+            // Cancel cdp_endpoint.close -> restoration is cancelled, Session quarantined,
+            // and the held sibling call wakes and is rejected with session_reserved!
+            rpc.send_cancel(close_req_id).await;
+            let first = rpc.read_next_response().await;
+            let second = rpc.read_next_response().await;
+            let (close_resp, sibling_resp) = if first["id"].as_u64() == Some(close_req_id) {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            assert_eq!(close_resp["id"].as_u64(), Some(close_req_id));
+            assert_eq!(
+                close_resp["error"]["data"]["code"],
+                json!("call_cancelled"),
+                "cancelled cdp_endpoint.close must return call_cancelled: {close_resp}"
+            );
+            assert_eq!(sibling_resp["id"].as_u64(), Some(sibling_req_id));
+            assert_eq!(
+                sibling_resp["error"]["data"]["code"],
+                json!("session_reserved"),
+                "held sibling call must be rejected after cancelled restoration: {sibling_resp}"
+            );
+
+            // Provenance truthfully records cancellation at shared scope.
+            let prov = read_provenance_entries(home.path());
+            let ended = prov
+                .iter()
+                .rfind(|e| e.get("action").and_then(Value::as_str) == Some("lent_page_ended"))
+                .expect("lent_page_ended recorded after cancellation");
+            assert_eq!(ended["reapplied"], json!(false));
+            assert_eq!(ended["restoration"], json!("cancelled"));
+            assert_eq!(ended["restoration_scope"], json!("shared"));
+            assert_eq!(ended["quarantined"], json!(true));
+
+            // Allow Browser.resetPermissions to succeed and retry cdp_endpoint.close -> lifts quarantine!
+            withhold_reset.store(false, Ordering::Release);
+            let retried = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep_id }))
+                .await;
+            assert!(
+                retried.get("result").is_some(),
+                "retry cdp_endpoint.close must succeed: {retried}"
+            );
+            let cookies_ok = rpc
+                .call("session.cookies", json!({ "session_id": session1_id }))
+                .await;
+            assert!(
+                cookies_ok.get("result").is_some(),
+                "Session 1 must be usable after successful retry: {cookies_ok}"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    fake.shutdown();
+}
+
+/// Covers: story:5-104, story:8-101, setting:stealth.allow_runtime, operation:page.lend, operation:cdp_endpoint.close, error:session_not_savable
+#[test]
+fn borrowed_browser_preserves_original_tab_popup_and_browser_while_closing_library_descendants() {
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().unwrap();
+    let emit_popups = Arc::new(AtomicBool::new(false));
+    let hook_emit = Arc::clone(&emit_popups);
+    let fake = start_lending_fake(CertifiedFakeCdp::new());
+    let borrowed_fake = start_lending_fake_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(move |cmd, fake| {
+            // When the lent library sends `Target.createTarget` during the test,
+            // forward it and also synthesize:
+            //   1) a popup opened from the original lent tab (`openerId == lent_tid`),
+            //   2) a descendant popup opened from the library-created tab (`openerId == created_tid`),
+            //   3) a grandchild popup opened from that descendant (`openerId == created_popup_tid`),
+            //   4) an unrelated popup opened from a sibling tab (`openerId == unrelated_tid`).
+            if cmd.method == "Target.createTarget" && hook_emit.swap(false, Ordering::AcqRel) {
+                let mut clean_params = cmd.params.clone();
+                if let Some(obj) = clean_params.as_object_mut()
+                    && obj
+                        .get("browserContextId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.is_empty() || c == "DEFAULT-CONTEXT-1")
+                {
+                    obj.remove("browserContextId");
+                }
+                let raw = serde_json::to_string(&json!({
+                    "id": cmd.id,
+                    "method": cmd.method,
+                    "params": clean_params,
+                }))
+                .unwrap();
+                let mut exchange = fake.handle_raw(&raw);
+                let created_tid = exchange
+                    .messages
+                    .iter()
+                    .find_map(|m| {
+                        m.get("result")
+                            .and_then(|r| r.get("targetId"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or_else(|| panic!("expected targetId in {exchange:?}"))
+                    .to_owned();
+                let ctx_id = cmd
+                    .params
+                    .get("browserContextId")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or("DEFAULT-CONTEXT-1")
+                    .to_owned();
+                let lent_tid = cmd
+                    .params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .and_then(|u| u.strip_prefix("https://test.example/lent/"))
+                    .unwrap_or("")
+                    .to_owned();
+                let sibling_tid = "unrelated-sibling-target";
+                exchange.messages.push(json!({
+                    "method": "Target.targetCreated",
+                    "params": {
+                        "targetInfo": {
+                            "targetId": "popup-of-original-tab",
+                            "type": "page",
+                            "title": "",
+                            "url": "about:blank",
+                            "attached": false,
+                            "openerId": lent_tid,
+                            "browserContextId": ctx_id,
+                        }
+                    }
+                }));
+                exchange.messages.push(json!({
+                    "method": "Target.targetCreated",
+                    "params": {
+                        "targetInfo": {
+                            "targetId": "popup-of-library-tab",
+                            "type": "page",
+                            "title": "",
+                            "url": "about:blank",
+                            "attached": false,
+                            "openerId": created_tid,
+                            "browserContextId": ctx_id,
+                        }
+                    }
+                }));
+                exchange.messages.push(json!({
+                    "method": "Target.targetCreated",
+                    "params": {
+                        "targetInfo": {
+                            "targetId": "grandchild-of-library-tab",
+                            "type": "page",
+                            "title": "",
+                            "url": "about:blank",
+                            "attached": false,
+                            "openerId": "popup-of-library-tab",
+                            "browserContextId": ctx_id,
+                        }
+                    }
+                }));
+                exchange.messages.push(json!({
+                    "method": "Target.targetCreated",
+                    "params": {
+                        "targetInfo": {
+                            "targetId": "unrelated-popup",
+                            "type": "page",
+                            "title": "",
+                            "url": "about:blank",
+                            "attached": false,
+                            "openerId": sibling_tid,
+                            "browserContextId": ctx_id,
+                        }
+                    }
+                }));
+                return CdpPipeAction::Respond {
+                    messages: exchange.messages,
+                    close_transport: exchange.close_transport,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    );
+    let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let started = rpc
+                .call(
+                    "run.start",
+                    json!({ "run_id": RUN, "settings": headful_run_settings() }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "run.start: {started}");
+
+            // Stealth Session without stealth.allow_runtime refuses before issuing an endpoint.
+            let stealth_s = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "browser": { "access_mode": "stealth" },
+                            "stealth": { "allow_runtime": false }
+                        }
+                    }),
+                )
+                .await;
+            assert!(stealth_s.get("result").is_some(), "stealth session: {stealth_s}");
+            let stealth_sid = stealth_s["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let stealth_p = rpc
+                .call("session.new_page", json!({ "session_id": stealth_sid }))
+                .await;
+            let stealth_page_id = stealth_p["result"]["page_id"].as_str().unwrap().to_owned();
+            let refused_lend = rpc
+                .call("page.lend", json!({ "page_id": stealth_page_id }))
+                .await;
+            assert_eq!(
+                refused_lend["error"]["data"]["code"],
+                json!("capability_unavailable"),
+                "stealth without allow_runtime must refuse before issuing endpoint: {refused_lend}"
+            );
+
+            // Open a Borrowed browser Session with two tabs.
+            let borrowed_s = rpc
+                .call(
+                    "run.new_session",
+                    json!({
+                        "run_id": RUN,
+                        "source": {
+                            "kind": "cdp_url",
+                            "url": borrowed_fake.url(),
+                            "exclusive": true
+                        }
+                    }),
+                )
+                .await;
+            assert!(
+                borrowed_s.get("result").is_some(),
+                "borrowed session: {borrowed_s}"
+            );
+            let borrowed_sid = borrowed_s["result"]["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let b_p1 = rpc
+                .call("session.new_page", json!({ "session_id": borrowed_sid }))
+                .await;
+            let b_page1_id = b_p1["result"]["page_id"].as_str().unwrap().to_owned();
+            let b_p2 = rpc
+                .call("session.new_page", json!({ "session_id": borrowed_sid }))
+                .await;
+            assert!(b_p2.get("result").is_some(), "borrowed tab 2: {b_p2}");
+
+            // Lend Tab 1 on the Borrowed browser.
+            let lent = rpc
+                .call("page.lend", json!({ "page_id": b_page1_id }))
+                .await;
+            assert!(lent.get("result").is_some(), "borrowed page.lend: {lent}");
+            let url = lent["result"]["url"].as_str().unwrap().to_owned();
+            let auth = lent["result"]["headers"]["Authorization"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let mut ws = ws_connect(&url, Some(&auth), None)
+                .await
+                .expect("borrowed ws connects");
+            let (targets, _) =
+                ws_send_and_recv(&mut ws, 1, "Target.getTargets", None, json!({})).await;
+            let lent_tid = targets["result"]["targetInfos"][0]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let _ = ws_send_and_recv(
+                &mut ws,
+                2,
+                "Target.setDiscoverTargets",
+                None,
+                json!({ "discover": true }),
+            )
+            .await;
+
+            // Create a library tab and trigger the popup + descendant + grandchild + unrelated popup events.
+            emit_popups.store(true, Ordering::Release);
+            let (created_resp, _) = ws_send_and_recv(
+                &mut ws,
+                3,
+                "Target.createTarget",
+                None,
+                json!({ "url": format!("https://test.example/lent/{lent_tid}") }),
+            )
+            .await;
+            let created_tid = created_resp["result"]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // Let the browser_events loop ingest the four Target.targetCreated events before returning.
+            let mut seen_discoveries = 0usize;
+            while seen_discoveries < 3 {
+                let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                    .await
+                    .expect("expected Target.targetCreated event")
+                    .expect("ws open")
+                    .expect("ws frame");
+                if let Message::Text(text) = frame {
+                    let parsed: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if parsed.get("method").and_then(Value::as_str) == Some("Target.targetCreated") {
+                        let tid = parsed["params"]["targetInfo"]["targetId"]
+                            .as_str()
+                            .unwrap_or("");
+                        assert_ne!(
+                            tid, "unrelated-popup",
+                            "unrelated popup must never be exposed to lent library"
+                        );
+                        if matches!(
+                            tid,
+                            "popup-of-original-tab"
+                                | "popup-of-library-tab"
+                                | "grandchild-of-library-tab"
+                        ) {
+                            seen_discoveries += 1;
+                        }
+                    }
+                }
+            }
+
+            // End lend via abrupt WS disconnect -> library-created tab + descendants close;
+            // original tab + its popup + unrelated popup survive.
+            ws.close(None).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws.next().await;
+            drop(ws);
+
+            let log = borrowed_fake.received();
+            let closed_targets: Vec<&str> = log
+                .iter()
+                .filter(|cmd| cmd.method == "Target.closeTarget")
+                .filter_map(|cmd| cmd.params.get("targetId").and_then(Value::as_str))
+                .collect();
+            assert!(
+                closed_targets.contains(&created_tid.as_str())
+                    && closed_targets.contains(&"popup-of-library-tab")
+                    && closed_targets.contains(&"grandchild-of-library-tab"),
+                "library-created page and its descendants must close on lend end: {closed_targets:?}"
+            );
+            assert!(
+                !closed_targets.contains(&lent_tid.as_str())
+                    && !closed_targets.contains(&"popup-of-original-tab")
+                    && !closed_targets.contains(&"unrelated-popup"),
+                "original tab, its popup, and unrelated popup must survive: {closed_targets:?}"
+            );
+
+            // Alternating drivers: Collie call -> lend #2 -> explicit close -> Collie call.
+            let cookies_mid = rpc
+                .call("session.cookies", json!({ "session_id": borrowed_sid }))
+                .await;
+            assert!(
+                cookies_mid.get("result").is_some(),
+                "Collie turn: {cookies_mid}"
+            );
+            let lent2 = rpc
+                .call("page.lend", json!({ "page_id": b_page1_id }))
+                .await;
+            assert!(lent2.get("result").is_some(), "second lend turn: {lent2}");
+            let ep2 = lent2["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let closed2 = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep2 }))
+                .await;
+            assert!(
+                closed2.get("result").is_some(),
+                "second lend close: {closed2}"
+            );
+            let cookies_after = rpc
+                .call("session.cookies", json!({ "session_id": borrowed_sid }))
+                .await;
+            assert!(
+                cookies_after.get("result").is_some(),
+                "Collie turn after second lend: {cookies_after}"
+            );
+
+            // Lending and returning on a Borrowed browser never grants save_identity right.
+            let save_borrowed = rpc
+                .call(
+                    "session.save_identity",
+                    json!({ "session_id": borrowed_sid, "name": "borrowed-save" }),
+                )
+                .await;
+            assert_eq!(
+                save_borrowed["error"]["data"]["code"],
+                json!("session_not_savable"),
+                "Borrowed browser must never gain save right after lending: {save_borrowed}"
+            );
+
+            // Closing the Borrowed Session must never send Browser.close to the Borrowed browser.
+            let close_borrowed = rpc
+                .call("session.close", json!({ "session_id": borrowed_sid }))
+                .await;
+            assert!(
+                close_borrowed.get("result").is_some(),
+                "session.close on Borrowed browser: {close_borrowed}"
+            );
+            assert!(
+                !borrowed_fake
+                    .received()
+                    .iter()
+                    .any(|cmd| cmd.method == "Browser.close"),
+                "Borrowed browser must NEVER receive Browser.close"
+            );
+
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(home.path())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    borrowed_fake.shutdown();
     fake.shutdown();
 }

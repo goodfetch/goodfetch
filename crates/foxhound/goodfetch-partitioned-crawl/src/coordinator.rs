@@ -126,6 +126,12 @@ const PARTITION_MEMBER_START_MARKER: &str = "__goodfetch_partition_member_start"
 /// opening RPC timeout so valid in-flight Phase 1 -> Phase 2 handoffs never
 /// expire prematurely (#4426).
 const PREPARED_TTL: Duration = Duration::from_secs(60);
+/// Monotonic TTL for pending Partition-start fail-closed markers recorded on
+/// fresh registration so delayed Phase 2 `crawl.start` calls from older minor
+/// coordinators (without [`PARTITION_MEMBER_START_MARKER`], ADR 0055) still
+/// fail closed past [`PREPARED_TTL`] without blocking unrelated historical or
+/// remote `run_id` collisions forever (#4426).
+const PENDING_PARTITION_START_TTL: Duration = PREPARED_TTL.saturating_mul(2);
 /// Hard cap on concurrent in-flight [`PreparedPartition`] entries per Daemon
 /// (`STYLE.md` collection bound). Full tables fail closed with retryable
 /// `run_busy` rather than silently evicting in-flight preparations (#4426).
@@ -136,8 +142,8 @@ const MAX_PREPARED_ENTRIES: usize = 64;
 /// (#4426).
 const MAX_KNOWN_CRAWLS: usize = 1024;
 /// Hard cap on per-Partition-Run in-memory caches (`run_folders`,
-/// `domain_keys`, `durability_policies`, `active_forwarders`) (`STYLE.md`
-/// collection bound, #4426).
+/// `domain_keys`, `durability_policies`, `active_forwarders`,
+/// `pending_partition_starts`) (`STYLE.md` collection bound, #4426).
 const MAX_PARTITION_RUN_ENTRIES: usize = 4096;
 /// Hard cap on cached domain-key entries per Partitioned crawl
 /// (`known_domains`, `fenced_removals`, `pending_added_handoffs`) (`STYLE.md`
@@ -213,6 +219,15 @@ struct PreparedPartition {
 #[derive(Clone, Debug)]
 struct PreparedEntry {
     prepared: PreparedPartition,
+    expires_at: tokio::time::Instant,
+}
+
+/// Short-lived fail-closed marker for a freshly registered Partition Run ID
+/// awaiting Phase 2 `crawl.start` (#4426).
+#[derive(Clone, Debug)]
+struct PendingPartitionStart {
+    crawl_id: RunId,
+    member: String,
     expires_at: tokio::time::Instant,
 }
 
@@ -355,6 +370,11 @@ struct CrawlRegistry {
     /// Pending Partition start preparations keyed by Partition Run ID, bounded
     /// by [`PREPARED_TTL`] and [`MAX_PREPARED_ENTRIES`] (#4426).
     prepared: BTreeMap<RunId, PreparedEntry>,
+    /// Short-lived fail-closed markers for freshly registered Partition Run
+    /// IDs awaiting Phase 2 `crawl.start`, bounded by
+    /// [`PENDING_PARTITION_START_TTL`] and [`MAX_PARTITION_RUN_ENTRIES`]
+    /// (#4426).
+    pending_partition_starts: BTreeMap<RunId, PendingPartitionStart>,
     /// Local Partition run folders keyed by Partition Run ID (for read-only
     /// Dataset reads after a Partition finishes).
     run_folders: BTreeMap<RunId, PathBuf>,
@@ -443,6 +463,8 @@ impl CrawlRegistry {
         });
         self.prepared
             .retain(|_, entry| entry.prepared.crawl_id != *crawl_id);
+        self.pending_partition_starts
+            .retain(|_, entry| entry.crawl_id != *crawl_id);
         for part_id in &part_ids {
             self.run_folders.remove(part_id);
             self.domain_keys.remove(part_id);
@@ -482,10 +504,14 @@ impl CrawlRegistry {
             return Vec::new();
         }
         State::sweep_expired_prepared(&mut self.prepared, now);
+        State::sweep_expired_pending_partition_starts(&mut self.pending_partition_starts, now);
 
         let mut registry_protected: BTreeSet<RunId> = BTreeSet::new();
         for entry in self.prepared.values() {
             registry_protected.insert(entry.prepared.crawl_id.clone());
+        }
+        for entry in self.pending_partition_starts.values() {
+            registry_protected.insert(entry.crawl_id.clone());
         }
         for (cid, items) in &self.pending_added_handoffs {
             if !items.is_empty() {
@@ -2040,6 +2066,94 @@ impl State {
         prepared.retain(|_, entry| entry.expires_at > now);
     }
 
+    fn sweep_expired_pending_partition_starts(
+        pending: &mut BTreeMap<RunId, PendingPartitionStart>,
+        now: tokio::time::Instant,
+    ) {
+        pending.retain(|_, entry| entry.expires_at > now);
+    }
+
+    fn cache_fresh_registration(
+        &self,
+        record: PartitionedCrawlRecord,
+        local_member: Option<&str>,
+    ) -> PartitionedCrawlRecord {
+        let is_fresh_input = record.map.map_epoch == 1 && record.departed.is_empty();
+        let incoming_created_at = record.created_at;
+        let incoming_start_token = record.start_token.clone();
+        let merged = self.cache_record(record);
+        if is_fresh_input
+            && merged.map.map_epoch == 1
+            && merged.departed.is_empty()
+            && merged.created_at == incoming_created_at
+            && merged.start_token == incoming_start_token
+        {
+            self.record_pending_partition_starts(&merged, local_member);
+        }
+        merged
+    }
+
+    fn record_pending_partition_starts(
+        &self,
+        record: &PartitionedCrawlRecord,
+        local_member: Option<&str>,
+    ) {
+        let has_matching_slot = match local_member {
+            Some(member) => record.map.slots.iter().any(|slot| slot.member == member),
+            None => !record.map.slots.is_empty(),
+        };
+        if !has_matching_slot {
+            return;
+        }
+        let now = self.monotonic_now();
+        let expires_at = now + PENDING_PARTITION_START_TTL;
+        let mut registry = self.registry.write();
+        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        for slot in &record.map.slots {
+            if let Some(member) = local_member
+                && slot.member != member
+            {
+                continue;
+            }
+            if !registry.pending_partition_starts.contains_key(&slot.run_id)
+                && registry.pending_partition_starts.len() >= MAX_PARTITION_RUN_ENTRIES
+            {
+                let Some(victim) = registry
+                    .pending_partition_starts
+                    .iter()
+                    .min_by(|(id_a, a), (id_b, b)| {
+                        a.expires_at.cmp(&b.expires_at).then_with(|| id_a.cmp(id_b))
+                    })
+                    .map(|(run_id, _)| run_id.clone())
+                else {
+                    break;
+                };
+                registry.pending_partition_starts.remove(&victim);
+            }
+            registry.pending_partition_starts.insert(
+                slot.run_id.clone(),
+                PendingPartitionStart {
+                    crawl_id: record.crawl_id.clone(),
+                    member: slot.member.clone(),
+                    expires_at,
+                },
+            );
+        }
+    }
+
+    fn has_pending_partition_start(&self, run_id: &RunId, local_member: &str) -> bool {
+        if self.registry.read().pending_partition_starts.is_empty() {
+            return false;
+        }
+        let now = self.monotonic_now();
+        let mut registry = self.registry.write();
+        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        registry
+            .pending_partition_starts
+            .get(run_id)
+            .is_some_and(|entry| entry.member == local_member)
+    }
+
     fn insert_prepared(&self, prepared: PreparedPartition) -> Result<(), CallError> {
         let now = self.monotonic_now();
         let expires_at = now + PREPARED_TTL;
@@ -2076,17 +2190,28 @@ impl State {
         let now = self.monotonic_now();
         let mut registry = self.registry.write();
         Self::sweep_expired_prepared(&mut registry.prepared, now);
-        registry.prepared.remove(run_id).map(|entry| entry.prepared)
+        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        let taken = registry.prepared.remove(run_id).map(|entry| entry.prepared);
+        if taken.is_some() {
+            registry.pending_partition_starts.remove(run_id);
+        }
+        taken
     }
 
     fn remove_prepared(&self, run_id: &RunId) -> bool {
-        if self.registry.read().prepared.is_empty() {
-            return false;
+        {
+            let registry = self.registry.read();
+            if registry.prepared.is_empty() && registry.pending_partition_starts.is_empty() {
+                return false;
+            }
         }
         let now = self.monotonic_now();
         let mut registry = self.registry.write();
         Self::sweep_expired_prepared(&mut registry.prepared, now);
-        registry.prepared.remove(run_id).is_some()
+        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        let removed_prepared = registry.prepared.remove(run_id).is_some();
+        let removed_pending = registry.pending_partition_starts.remove(run_id).is_some();
+        removed_prepared || removed_pending
     }
 
     fn domain_keys_for(
@@ -2364,7 +2489,11 @@ fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
                     Answered::encode(&context, &started)
                 }));
             }
-            if expect_prepared_marker || crawl_start_state.partition_of(&parsed_id).is_some() {
+            if expect_prepared_marker
+                || context.engine().group_peer().is_some_and(|peer| {
+                    crawl_start_state.has_pending_partition_start(&parsed_id, peer.member_name())
+                })
+            {
                 return Some(Box::pin(async move {
                     Err(CallError::new(
                         &RUN_BUSY,
@@ -2558,7 +2687,8 @@ impl PeerExtensionHandler for RegisterHandler {
                         format!("invalid `partition.register` payload: {error}"),
                     )
                 })?;
-            let merged = state.cache_record(record);
+            let local_member = state.peer().map(|peer| peer.member_name().to_owned());
+            let merged = state.cache_fresh_registration(record, local_member.as_deref());
             state.persist_record_async(merged).await;
             Ok(json!({ "ok": true }))
         })
@@ -3179,7 +3309,7 @@ async fn register_partitioned_record(
     record: &PartitionedCrawlRecord,
     context: &CallContext,
 ) -> Result<(), CallError> {
-    let merged = state.cache_record(record.clone());
+    let merged = state.cache_fresh_registration(record.clone(), Some(peer.member_name()));
     if let Some(user_store) = context.engine().user_store(&STORE) {
         let _ = store::save_record(user_store, merged.clone()).await;
     }
@@ -6051,5 +6181,694 @@ mod tests {
         drop(held_maps);
         drop(live_fwd_cancel_rx);
         owner.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives a real Engine with paused Clock across hydrated, cold-worker, historical, archived, take_prepared, remove_prepared, and remove_crawl paths for pending_partition_starts"
+    )]
+    async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts_with_ttl() {
+        use goodfetch_engine::PeerExtensionHandler as _;
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::user_store::UserStore;
+        use goodfetch_memory_site::{MemorySite, Page};
+        use goodfetch_protocol::run::RunUsage;
+        use goodfetch_sink::Sinks;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff::ArchivePartitionHandler;
+        use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
+        use super::*;
+        use crate::handoff::ArchivePartitionRequest;
+        use crate::store::ArchivedPartition;
+
+        let env = TestEnv::new();
+        let store_path = env.home().join("0.1").join(STORE.file());
+
+        let make_slot = |crawl_name: &str, part: u32, member: &str| PartitionSlot {
+            partition: part,
+            member: member.to_owned(),
+            run_id: RunId::parse(&format!("{crawl_name}-p{part}")).unwrap(),
+            peer_address: format!("{member}:9671"),
+        };
+        let make_record = |crawl_name: &str,
+                           map_epoch: u64,
+                           created_at: i64,
+                           start_token: Option<&str>,
+                           slots: Vec<PartitionSlot>,
+                           departed: Vec<ArchivedPartition>|
+         -> PartitionedCrawlRecord {
+            PartitionedCrawlRecord {
+                crawl_id: RunId::parse(crawl_name).unwrap(),
+                map: PartitionMap::new(map_epoch, slots),
+                created_at,
+                start_token: start_token.map(str::to_owned),
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed,
+                incomplete_forwards: Vec::new(),
+            }
+        };
+
+        // Pre-populate `partitioned-crawls.sqlite` with a historical crawl so the
+        // Engine genuinely hydrates it from disk on its first `crawl.start`.
+        let hydrated_local = make_slot("hydrated-crawl", 0, "worker-a");
+        let hydrated_remote = make_slot("hydrated-crawl", 1, "lead");
+        let hydrated_record = make_record(
+            "hydrated-crawl",
+            1,
+            10,
+            Some("hydrated-tok"),
+            vec![hydrated_local.clone(), hydrated_remote.clone()],
+            Vec::new(),
+        );
+        {
+            let seed_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let user_store =
+                UserStore::open(store_path.clone(), &STORE, None, Arc::clone(&seed_owner));
+            store::save_record(&user_store, hydrated_record.clone())
+                .await
+                .unwrap();
+            seed_owner.stop().await;
+        }
+
+        let site = MemorySite::new(|_url: &goodfetch_frontier::Url| {
+            Page::html("<html><body>ok</body></html>")
+        });
+        let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+        let state = Arc::new(State::new(runtime.clone()));
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "worker-a",
+            |_, _| Ok(json!({ "ok": true })),
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+        let fixed_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let (engine, dependencies) = build_coordinator_test_engine(
+            &env,
+            &runtime,
+            &state,
+            peer,
+            Clock::paused(fixed_wall),
+            73,
+        );
+        let (network, dialer) = transport::in_memory();
+
+        // Cold-worker registration BEFORE any `CallContext` has warmed `state.peer()`.
+        assert!(
+            state.peer().is_none(),
+            "worker state must start cold (peer == None) before first CallContext"
+        );
+        let cold_remote = make_slot("cold-fresh", 0, "lead");
+        let cold_local = make_slot("cold-fresh", 1, "worker-a");
+        let cold_record = make_record(
+            "cold-fresh",
+            1,
+            100,
+            Some("cold-tok"),
+            vec![cold_remote.clone(), cold_local.clone()],
+            Vec::new(),
+        );
+        let reg_handler = RegisterHandler(Arc::clone(&state));
+        let prep_handler = PrepareMemberHandler(Arc::clone(&state));
+        let unprep_handler = UnprepareMemberHandler(Arc::clone(&state));
+        let unreg_handler = UnregisterHandler(Arc::clone(&state));
+        let archive_handler = ArchivePartitionHandler(Arc::clone(&state));
+
+        reg_handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(&cold_record).unwrap(),
+            )
+            .await
+            .unwrap();
+        prep_handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(PreparedPartition {
+                    crawl_id: cold_record.crawl_id.clone(),
+                    partition: 1,
+                    run_id: cold_local.run_id.clone(),
+                    map: cold_record.map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Advance past `PREPARED_TTL` (60s) while remaining inside `2 * PREPARED_TTL` (120s).
+        tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
+
+        let state_driver = Arc::clone(&state);
+        let driver = async move {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+            let mut next_id = 2_u64;
+            let mut start_plain = |run_id: &str| {
+                let id = next_id.to_string();
+                next_id += 1;
+                (
+                    id,
+                    json!({
+                        "run_id": run_id,
+                        "detached": true,
+                        "seeds": [{ "url": "https://stay.test/1", "label": "page" }],
+                        "extraction": { "formats": { "text": true } },
+                        "settings": {
+                            "crawl": { "scope": { "strategy": "all" } },
+                            "network": {
+                                "resolve": goodfetch_memory_site::resolve(["stay.test"])
+                            },
+                            "politeness": {
+                                "sharing": "run",
+                                "domain": { "concurrency": 1, "delay": 0 }
+                            }
+                        }
+                    }),
+                )
+            };
+
+            // 1. Hydrated local & remote partition IDs MUST NOT trigger `RUN_BUSY`.
+            for part_id in [
+                hydrated_local.run_id.as_str(),
+                hydrated_remote.run_id.as_str(),
+            ] {
+                let (req_id, payload) = start_plain(part_id);
+                let resp = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+                assert!(
+                    resp.get("result").is_some(),
+                    "hydrated partition ID `{part_id}` must not trigger RUN_BUSY: {resp}"
+                );
+                let _ = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    &format!("{req_id}a"),
+                    "run.abort",
+                    json!({ "run_id": part_id }),
+                )
+                .await;
+            }
+            assert!(
+                state_driver.partition_of(&hydrated_local.run_id).is_some(),
+                "hydrated crawl must actually be loaded in registry.known/by_partition_run"
+            );
+            assert!(
+                state_driver.peer().is_some(),
+                "first CallContext must have warmed state.peer()"
+            );
+
+            // Re-registering colliding `crawl_id` with a different created_at/start_token
+            // must NOT arm pending_partition_starts for the existing hydrated crawl.
+            let colliding_hydrated = make_record(
+                "hydrated-crawl",
+                1,
+                9_999,
+                Some("new-colliding-tok"),
+                vec![make_slot("hydrated-crawl", 2, "worker-a")],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&colliding_hydrated).unwrap(),
+                )
+                .await
+                .unwrap();
+            let (req_id, payload) = start_plain("hydrated-crawl-p2");
+            let resp = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                resp.get("result").is_some(),
+                "colliding registration against existing crawl must not arm RUN_BUSY: {resp}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": "hydrated-crawl-p2" }),
+            )
+            .await;
+
+            // 2. Fresh cold-worker registration:
+            //    - Remote slot (`cold-fresh-p0`, owned by `lead`) NEVER triggers `RUN_BUSY`.
+            let (req_id, payload) = start_plain(cold_remote.run_id.as_str());
+            let remote_resp =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                remote_resp.get("result").is_some(),
+                "remote slot on cold worker must NEVER trigger RUN_BUSY: {remote_resp}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": cold_remote.run_id.as_str() }),
+            )
+            .await;
+
+            //    - Local slot (`cold-fresh-p1`, owned by `worker-a`) MUST STILL fail closed
+            //      past `PREPARED_TTL` (even without marker) until `2 * PREPARED_TTL`.
+            let (req_id, payload) = start_plain(cold_local.run_id.as_str());
+            let local_blocked =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert_eq!(
+                local_blocked["error"]["data"]["code"],
+                json!("run_busy"),
+                "fresh local slot must stay fail-closed past PREPARED_TTL without marker: {local_blocked}"
+            );
+            assert_eq!(local_blocked["error"]["data"]["retryable"], json!(true));
+
+            //    - Advance past `PENDING_PARTITION_START_TTL` (`2 * PREPARED_TTL`): local slot
+            //      expires and ordinary `crawl.start` succeeds.
+            tokio::time::advance(PREPARED_TTL).await;
+            let (req_id, payload) = start_plain(cold_local.run_id.as_str());
+            let local_after_ttl =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                local_after_ttl.get("result").is_some(),
+                "local slot must unblock after PENDING_PARTITION_START_TTL expires: {local_after_ttl}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": cold_local.run_id.as_str() }),
+            )
+            .await;
+
+            // 3. Historical (`map_epoch > 1`) & archived (`ArchivePartitionHandler` / non-empty
+            //    `departed`) partition IDs (local & remote) NEVER trigger `RUN_BUSY`.
+            let hist_local = make_slot("hist-e2", 0, "worker-a");
+            let hist_remote = make_slot("hist-e2", 1, "lead");
+            let hist_record = make_record(
+                "hist-e2",
+                2,
+                200,
+                Some("hist-tok"),
+                vec![hist_local.clone(), hist_remote.clone()],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&hist_record).unwrap(),
+                )
+                .await
+                .unwrap();
+            for part_id in [hist_local.run_id.as_str(), hist_remote.run_id.as_str()] {
+                let (req_id, payload) = start_plain(part_id);
+                let resp = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+                assert!(
+                    resp.get("result").is_some(),
+                    "historical map_epoch>1 partition ID `{part_id}` must not trigger RUN_BUSY: {resp}"
+                );
+                let _ = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    &format!("{req_id}a"),
+                    "run.abort",
+                    json!({ "run_id": part_id }),
+                )
+                .await;
+            }
+
+            let arch_local = make_slot("arch-crawl", 0, "worker-a");
+            let arch_departed_slot = make_slot("arch-crawl", 1, "worker-b");
+            let arch_base = make_record(
+                "arch-crawl",
+                1,
+                210,
+                Some("arch-tok"),
+                vec![arch_local.clone()],
+                Vec::new(),
+            );
+            state_driver.cache_record(arch_base);
+            let archived_part = ArchivedPartition {
+                partition: 1,
+                member: "worker-b".to_owned(),
+                run_id: arch_departed_slot.run_id.clone(),
+                report: None,
+                usage: RunUsage::default(),
+                datasets: Vec::new(),
+                records: BTreeMap::new(),
+            };
+            archive_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(ArchivePartitionRequest {
+                        crawl_id: RunId::parse("arch-crawl").unwrap(),
+                        archived: archived_part.clone(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            // Simulate Lead's `ArchivePartitionHandler` re-broadcasting `PEER_REGISTER`
+            // with `departed` non-empty (even at `map_epoch == 1`).
+            let arch_broadcast = state_driver
+                .get_known(&RunId::parse("arch-crawl").unwrap())
+                .unwrap();
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&arch_broadcast).unwrap(),
+                )
+                .await
+                .unwrap();
+            for part_id in [
+                arch_local.run_id.as_str(),
+                arch_departed_slot.run_id.as_str(),
+            ] {
+                let (req_id, payload) = start_plain(part_id);
+                let resp = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+                assert!(
+                    resp.get("result").is_some(),
+                    "archived crawl partition ID `{part_id}` must not trigger RUN_BUSY: {resp}"
+                );
+                let _ = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    &format!("{req_id}a"),
+                    "run.abort",
+                    json!({ "run_id": part_id }),
+                )
+                .await;
+            }
+
+            // 4a. Clears on `take_prepared` (when `taken.is_some()`).
+            let take_local = make_slot("clear-take", 0, "worker-a");
+            let take_remote = make_slot("clear-take", 1, "lead");
+            let take_record = make_record(
+                "clear-take",
+                1,
+                300,
+                Some("take-tok"),
+                vec![take_local.clone(), take_remote.clone()],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&take_record).unwrap(),
+                )
+                .await
+                .unwrap();
+            {
+                let reg = state_driver.registry.read();
+                assert!(
+                    reg.pending_partition_starts
+                        .contains_key(&take_local.run_id),
+                    "warm RegisterHandler must record local slot in pending_partition_starts"
+                );
+                assert!(
+                    !reg.pending_partition_starts
+                        .contains_key(&take_remote.run_id),
+                    "warm RegisterHandler must NOT record remote slot in pending_partition_starts"
+                );
+            }
+            prep_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(PreparedPartition {
+                        crawl_id: take_record.crawl_id.clone(),
+                        partition: 0,
+                        run_id: take_local.run_id.clone(),
+                        map: take_record.map.clone(),
+                        initial_seeds: vec![
+                            serde_json::from_value(
+                                json!({ "url": "https://stay.test/1", "label": "page" }),
+                            )
+                            .unwrap(),
+                        ],
+                        initial_held_domains: Vec::new(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (req_id, payload) = start_plain(take_local.run_id.as_str());
+            let started = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                started.get("result").is_some(),
+                "prepared local start must succeed: {started}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": take_local.run_id.as_str() }),
+            )
+            .await;
+            // Subsequent `crawl.start` without marker MUST NOT hit `RUN_BUSY` (it hits
+            // Foxhound's own `run_exists` instead, proving the guard cleared the pending mark).
+            let (req_id, payload) = start_plain(take_local.run_id.as_str());
+            let after_take =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert_ne!(
+                after_take["error"]["data"]["code"],
+                json!("run_busy"),
+                "after take_prepared consumed prepared, guard must NOT return RUN_BUSY: {after_take}"
+            );
+
+            // 4b. Clears on `remove_prepared` (`UnprepareMemberHandler`) even when `prepared`
+            //     is completely empty.
+            let unprep_local = make_slot("clear-unprep", 0, "worker-a");
+            let unprep_record = make_record(
+                "clear-unprep",
+                1,
+                310,
+                Some("unprep-tok"),
+                vec![unprep_local.clone()],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&unprep_record).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                state_driver.registry.read().prepared.is_empty(),
+                "prepared must be empty to exercise remove_prepared early-return guard"
+            );
+            let (req_id, payload) = start_plain(unprep_local.run_id.as_str());
+            let blocked = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert_eq!(
+                blocked["error"]["data"]["code"],
+                json!("run_busy"),
+                "fresh local slot before unprepare must fail closed with RUN_BUSY: {blocked}"
+            );
+            let unprep_resp = unprep_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(UnprepareMemberRequest {
+                        run_id: unprep_local.run_id.clone(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                unprep_resp.get("removed"),
+                Some(&json!(true)),
+                "unprepare_member must report removed=true when clearing pending_partition_starts"
+            );
+            let (req_id, payload) = start_plain(unprep_local.run_id.as_str());
+            let after_unprep =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                after_unprep.get("result").is_some(),
+                "after remove_prepared cleared pending mark, crawl.start must succeed: {after_unprep}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": unprep_local.run_id.as_str() }),
+            )
+            .await;
+
+            // 4c. Clears on `remove_crawl` (`UnregisterHandler`).
+            let unreg_local = make_slot("clear-unreg", 0, "worker-a");
+            let unreg_record = make_record(
+                "clear-unreg",
+                1,
+                320,
+                Some("unreg-tok"),
+                vec![unreg_local.clone()],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&unreg_record).unwrap(),
+                )
+                .await
+                .unwrap();
+            let (req_id, payload) = start_plain(unreg_local.run_id.as_str());
+            let blocked_unreg =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert_eq!(
+                blocked_unreg["error"]["data"]["code"],
+                json!("run_busy"),
+                "fresh local slot before unregister must fail closed with RUN_BUSY: {blocked_unreg}"
+            );
+            unreg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(UnregisterCrawlRequest {
+                        crawl_id: unreg_record.crawl_id.clone(),
+                        expected_created_at: Some(320),
+                        expected_start_token: Some("unreg-tok".to_owned()),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (req_id, payload) = start_plain(unreg_local.run_id.as_str());
+            let after_unreg =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                after_unreg.get("result").is_some(),
+                "after remove_crawl cleared pending mark, crawl.start must succeed: {after_unreg}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": unreg_local.run_id.as_str() }),
+            )
+            .await;
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_partition_starts_enforces_max_partition_run_entries_bound() {
+        use super::*;
+
+        assert_eq!(PENDING_PARTITION_START_TTL, PREPARED_TTL.saturating_mul(2));
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+
+        // Insert MAX_PARTITION_RUN_ENTRIES + 5 fresh local slots with strictly
+        // increasing `expires_at` (batching 8 slots per crawl keeps `known` small
+        // while filling `pending_partition_starts` past `MAX_PARTITION_RUN_ENTRIES`).
+        let slots_per_crawl = 8_usize;
+        let total_slots = MAX_PARTITION_RUN_ENTRIES + 5;
+        let mut inserted = 0_usize;
+        let mut crawl_idx = 0_usize;
+        while inserted < total_slots {
+            let batch = (total_slots - inserted).min(slots_per_crawl);
+            let slots: Vec<PartitionSlot> = (0..batch)
+                .map(|offset| {
+                    let seq = inserted + offset;
+                    PartitionSlot {
+                        partition: u32::try_from(offset).unwrap(),
+                        member: "worker-a".to_owned(),
+                        run_id: RunId::parse(&format!("pps-bound-{seq}")).unwrap(),
+                        peer_address: "worker-a:9671".to_owned(),
+                    }
+                })
+                .collect();
+            let rec = PartitionedCrawlRecord {
+                crawl_id: RunId::parse(&format!("pps-crawl-{crawl_idx}")).unwrap(),
+                map: PartitionMap::new(1, slots),
+                created_at: i64::try_from(crawl_idx + 1).unwrap(),
+                start_token: Some(format!("tok-{crawl_idx}")),
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            let _ = state.cache_fresh_registration(rec, Some("worker-a"));
+            inserted += batch;
+            crawl_idx += 1;
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+
+        {
+            let reg = state.registry.read();
+            assert_eq!(
+                reg.pending_partition_starts.len(),
+                MAX_PARTITION_RUN_ENTRIES,
+                "pending_partition_starts must stay capped at MAX_PARTITION_RUN_ENTRIES"
+            );
+            for evicted_seq in 0..5 {
+                let id = RunId::parse(&format!("pps-bound-{evicted_seq}")).unwrap();
+                assert!(
+                    !reg.pending_partition_starts.contains_key(&id),
+                    "earliest-expiring slot `{id}` must be evicted when cap is exceeded"
+                );
+            }
+            for kept_seq in (total_slots - 5)..total_slots {
+                let id = RunId::parse(&format!("pps-bound-{kept_seq}")).unwrap();
+                assert!(
+                    reg.pending_partition_starts.contains_key(&id),
+                    "newest slot `{id}` must remain in pending_partition_starts"
+                );
+            }
+        }
+
+        // Advance past `PENDING_PARTITION_START_TTL`: next registration sweeps
+        // all expired entries before inserting the new slot.
+        tokio::time::advance(PENDING_PARTITION_START_TTL + Duration::from_secs(1)).await;
+        let fresh_id = RunId::parse("pps-after-sweep").unwrap();
+        let fresh_rec = PartitionedCrawlRecord {
+            crawl_id: RunId::parse("pps-crawl-after").unwrap(),
+            map: PartitionMap::new(
+                1,
+                vec![PartitionSlot {
+                    partition: 0,
+                    member: "worker-a".to_owned(),
+                    run_id: fresh_id.clone(),
+                    peer_address: "worker-a:9671".to_owned(),
+                }],
+            ),
+            created_at: 99_999,
+            start_token: Some("tok-after".to_owned()),
+            domain_keys: BTreeMap::new(),
+            start_params: None,
+            known_domains: BTreeSet::new(),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        };
+        let _ = state.cache_fresh_registration(fresh_rec, Some("worker-a"));
+        {
+            let reg = state.registry.read();
+            assert_eq!(
+                reg.pending_partition_starts.len(),
+                1,
+                "expired entries must be swept before inserting fresh entry"
+            );
+            assert!(reg.pending_partition_starts.contains_key(&fresh_id));
+        }
     }
 }

@@ -3028,6 +3028,113 @@ async fn reconcile_withdrawn_target_pending_activate_does_not_double_fetch_recon
     .await;
 }
 
+/// Regression for #4512 (Disprove R3 #2b, adopt-before-reconcile order): epoch-2
+/// `A -> B` reaches `PendingActivate`, `B` withdraws at epoch 3
+/// (`PublishMap(3, hold: ["moving.test"])` arrives), and `runs adopt` installs
+/// `B`'s epoch-3 snapshot (`pending: [page-2]`, `seen_fingerprints: [fp(page-1)]`)
+/// and activates epoch 3 BEFORE delayed epoch-2 `reconcile_withdrawn_target`
+/// arrives. Installing `seen_fingerprints` MUST purge stale pending `page-1` so
+/// `A` fetches ONLY `page-2`, preserves clean tally/visited, and delayed epoch-2
+/// reconcile leaves epoch-3 state intact.
+#[tokio::test]
+async fn reconcile_withdrawn_target_pending_activate_does_not_double_fetch_adopt_before_reconcile()
+{
+    let crawl_id = RunId::parse("reconcile-2b-adopt-first-crawl").unwrap();
+    let source_run_id = RunId::parse("reconcile-2b-adopt-first-p0").unwrap();
+    let target_run_id = RunId::parse("reconcile-2b-adopt-first-p1").unwrap();
+    let spec = LivePartitionSpec {
+        seed: 4523,
+        crawl_id: crawl_id.clone(),
+        partition: 0,
+        member: "lead",
+        run_id: source_run_id.clone(),
+        map_epoch: 1,
+        initial_seed_url: "https://stay.test/page-1",
+        initial_held_domains: vec!["stay.test".to_owned()],
+    };
+
+    with_live_partition(spec, pending_activate_peer(), move |mut session| async move {
+        setup_pending_activate_moving(&session, &crawl_id, &source_run_id, &target_run_id).await;
+        publish_single_slot_return_map(&session, &crawl_id, &source_run_id, 3, "worker-b").await;
+
+        adopt_activate_and_assert_fetched_moving(
+            &session,
+            &crawl_id,
+            &source_run_id,
+            3,
+            (
+                &["https://moving.test/page-2"],
+                &["https://moving.test/page-1"],
+                &["https://moving.test/page-2"],
+            ),
+            "adopt-before-reconcile must purge stale pending page-1 and fetch ONLY page-2",
+        )
+        .await;
+
+        let reconciled =
+            call_drain_moving(&session, &crawl_id, &source_run_id, &target_run_id, true).await;
+        assert_eq!(reconciled.handed_off, vec!["moving.test".to_owned()]);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            session.moving_fetched_urls.lock().as_slice(),
+            &["https://moving.test/page-2".to_owned()],
+            "delayed epoch-2 reconcile after adopt+activate must not trigger any re-fetch"
+        );
+
+        let progress = send_rpc(
+            &mut session.writer,
+            &mut session.lines,
+            "progress",
+            RUN_PROGRESS_READ.name,
+            json!({ "run_id": source_run_id.as_str() }),
+        )
+        .await;
+        let requests = &progress["result"]["requests"];
+        assert_eq!(
+            requests["pending"], 1,
+            "only held stay.test/page-1 may remain pending (stale moving.test/page-1 purged): {progress}"
+        );
+        let settled =
+            requests["succeeded"].as_u64().unwrap_or(0) + requests["failed"].as_u64().unwrap_or(0);
+        assert_eq!(
+            settled, 1,
+            "exactly moving.test/page-2 must be settled (zero double-fetch of page-1): {progress}"
+        );
+        assert_eq!(requests["fetching"], 0);
+        assert_eq!(requests["handling"], 0);
+
+        session.abort_run(&source_run_id).await;
+
+        let page1_ident = goodfetch_frontier::canonical_identity(
+            &Url::parse("https://moving.test/page-1").unwrap(),
+            goodfetch_frontier::Declared {
+                method: &goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
+                body: None,
+                key: None,
+                keeps_fragment: false,
+            },
+        );
+        let db = Connection::open(&session.run_file).unwrap();
+        let page1_visit_tag: String = db
+            .query_row(
+                "SELECT crawl_request FROM visited WHERE identity = ?1",
+                [page1_ident.as_str()],
+                |row| row.get(0),
+            )
+            .expect("seen page-1 fingerprint must be recorded under handoff:moving.test");
+        assert_eq!(page1_visit_tag, "handoff:moving.test");
+        let pending_moving: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM work_items WHERE domain_key = 'moving.test' AND status = 'pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_moving, 0, "no pending moving.test work_items may remain");
+    })
+    .await;
+}
+
 /// Regression for #4512 (Disprove R2 #4b): in `reconcile_withdrawn_target_moves`'s
 /// `None` branch (withdrawn target never acked epoch-2 handoff), a delayed
 /// epoch-2 reconciliation MUST NOT lift a newer epoch's `held_incoming` fence

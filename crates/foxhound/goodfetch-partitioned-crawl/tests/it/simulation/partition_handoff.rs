@@ -7817,24 +7817,25 @@ fn pick_three_partition_domains(crawl_id: &str) -> (String, String, String) {
         ],
     );
     let mut lead_domain = None;
-    let mut worker_a_domain = None;
-    let mut worker_b_domain = None;
+    let mut first_worker_domain = None;
+    let mut second_worker_domain = None;
     for i in 1..=200_u32 {
         let candidate = format!("d{i}.test");
         match map.owner_of(&candidate).partition {
             0 if lead_domain.is_none() => lead_domain = Some(candidate),
-            1 if worker_a_domain.is_none() => worker_a_domain = Some(candidate),
-            2 if worker_b_domain.is_none() => worker_b_domain = Some(candidate),
+            1 if first_worker_domain.is_none() => first_worker_domain = Some(candidate),
+            2 if second_worker_domain.is_none() => second_worker_domain = Some(candidate),
             _ => {}
         }
-        if lead_domain.is_some() && worker_a_domain.is_some() && worker_b_domain.is_some() {
+        if lead_domain.is_some() && first_worker_domain.is_some() && second_worker_domain.is_some()
+        {
             break;
         }
     }
     (
         lead_domain.expect("found lead domain"),
-        worker_a_domain.expect("found worker-a domain"),
-        worker_b_domain.expect("found worker-b domain"),
+        first_worker_domain.expect("found worker-a domain"),
+        second_worker_domain.expect("found worker-b domain"),
     )
 }
 
@@ -8175,6 +8176,10 @@ fn forward_to_ended_partition_refreshes_deduplicates_and_preserves_refetch_stop(
 ///
 /// Covers: error:partition_forward_incomplete
 #[test]
+#[expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end #4478 turmoil test verifying explicit incomplete report and structured error when no live owner remains"

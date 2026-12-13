@@ -1559,9 +1559,7 @@ async fn admit_local_reclassified(
                 "local Partition `{}` could not admit reclassified links: {msg}",
                 ctx.target.local_run_id
             );
-            if error.code() == goodfetch_protocol::run::RUN_NOT_FOUND.name
-                || msg.contains("run_not_found")
-            {
+            if error.code() == goodfetch_protocol::run::RUN_NOT_FOUND.name {
                 LocalAdmitOutcome::LocalEnded(detail)
             } else if error.code() == goodfetch_protocol::run::RUN_BUSY.name || error.retryable() {
                 LocalAdmitOutcome::LocalBusy(detail)
@@ -2343,9 +2341,7 @@ pub(super) async fn drain_outbound_windows(
                         "forwarding to Partition {target} (`{}`) failed: {msg}",
                         slot.run_id
                     );
-                    if error.code() == goodfetch_protocol::run::RUN_NOT_FOUND.name
-                        || msg.contains("run_not_found")
-                    {
+                    if error.code() == goodfetch_protocol::run::RUN_NOT_FOUND.name {
                         let streak = not_live_streak.entry(target).or_insert(0);
                         *streak = streak.saturating_add(1);
                         if *streak >= MISSING_RUN_REFRESH_THRESHOLD {

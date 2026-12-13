@@ -1175,6 +1175,116 @@ fn install_ended_domain_snapshot_writes_visited_and_state_and_enforces_guards() 
     ));
 }
 
+fn seed_offline_purge_fixture(run_file: &Path) {
+    let conn = create_fixture_db(run_file, "finished", 2, true);
+    conn.execute_batch(
+        "ALTER TABLE work_items ADD COLUMN url TEXT NOT NULL DEFAULT '';
+         ALTER TABLE work_items ADD COLUMN method TEXT NOT NULL DEFAULT 'GET';
+         ALTER TABLE work_items ADD COLUMN body BLOB;
+         ALTER TABLE work_items ADD COLUMN label TEXT NOT NULL DEFAULT 'page';
+         CREATE TABLE payloads (
+             request TEXT NOT NULL PRIMARY KEY,
+             payload TEXT NOT NULL
+         ) STRICT;
+         CREATE TABLE url_fragments (
+             scope TEXT NOT NULL PRIMARY KEY,
+             keeps INTEGER NOT NULL
+         ) STRICT;
+         INSERT INTO url_fragments (scope, keeps) VALUES ('run', 0), ('label:frag', 1);
+         INSERT INTO work_items (id, domain_key, status, url, method, body, label) VALUES
+          ('w-seen-url', 'alpha.test', 'pending', 'https://alpha.test/seen', 'GET', NULL, 'page'),
+          ('w-seen-key', 'alpha.test', 'pending', 'https://alpha.test/custom', 'GET', NULL, 'page'),
+          ('w-seen-frag-fallback', 'alpha.test', 'pending', 'https://alpha.test/doc#sec1', 'GET', NULL, 'frag'),
+          ('w-unseen', 'alpha.test', 'pending', 'https://alpha.test/unseen', 'GET', NULL, 'page'),
+          ('w-other-domain', 'beta.test', 'pending', 'https://beta.test/seen', 'GET', NULL, 'page'),
+          ('w-settled', 'alpha.test', 'succeeded', 'https://alpha.test/done', 'GET', NULL, 'page');
+         INSERT INTO visited (identity, crawl_request) VALUES
+          ('https://alpha.test/seen', 'w-seen-url'),
+          ('key:opaque-1', 'w-seen-key'),
+          ('https://alpha.test/unseen', 'w-unseen'),
+          ('https://beta.test/seen', 'w-other-domain'),
+          ('https://alpha.test/done', 'w-settled');
+         INSERT INTO payloads (request, payload) VALUES
+          ('w-seen-url', '{\"tag\":1}'),
+          ('w-seen-key', '{\"tag\":2}'),
+          ('w-unseen', '{\"tag\":3}');",
+    )
+    .unwrap();
+}
+
+#[test]
+fn install_ended_domain_snapshot_purges_preexisting_pending_work_items_in_seen_fingerprints() {
+    let (_env, run_file) = temp_run_file("offline-install-purge-seen-pending");
+    seed_offline_purge_fixture(&run_file);
+
+    let seen_frag_ident = goodfetch_frontier::canonical_identity(
+        &goodfetch_frontier::Url::parse("https://alpha.test/doc#sec1").unwrap(),
+        goodfetch_frontier::Declared {
+            method: &goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
+            body: None,
+            key: None,
+            keeps_fragment: true,
+        },
+    );
+    let snapshot = goodfetch_crawl::partition::DomainHandoffSnapshot {
+        domain_key: "alpha.test".to_owned(),
+        pending: Vec::new(),
+        seen_fingerprints: vec![
+            "https://alpha.test/seen".to_owned(),
+            "key:opaque-1".to_owned(),
+            seen_frag_ident.clone(),
+        ],
+        domain_state: BTreeMap::new(),
+    };
+    install_ended_domain_snapshot(&run_file, None, &snapshot).expect(
+        "offline install must purge matching pending work items before inserting handoff visits",
+    );
+
+    let conn = Connection::open_with_flags(&run_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let collect_strings = |sql: &str| -> Vec<String> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        collect_strings("SELECT id FROM work_items ORDER BY id"),
+        vec!["w-other-domain", "w-settled", "w-unseen"]
+    );
+    assert_eq!(
+        collect_strings("SELECT request FROM payloads ORDER BY request"),
+        vec!["w-unseen"]
+    );
+    let visits: Vec<(String, String)> = conn
+        .prepare("SELECT identity, crawl_request FROM visited ORDER BY identity")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut expected_visits = vec![
+        (seen_frag_ident, "handoff:alpha.test".to_owned()),
+        ("https://alpha.test/done".to_owned(), "w-settled".to_owned()),
+        (
+            "https://alpha.test/seen".to_owned(),
+            "handoff:alpha.test".to_owned(),
+        ),
+        (
+            "https://alpha.test/unseen".to_owned(),
+            "w-unseen".to_owned(),
+        ),
+        (
+            "https://beta.test/seen".to_owned(),
+            "w-other-domain".to_owned(),
+        ),
+        ("key:opaque-1".to_owned(), "handoff:alpha.test".to_owned()),
+    ];
+    expected_visits.sort();
+    assert_eq!(visits, expected_visits);
+}
+
 #[tokio::test]
 async fn adopt_reroutes_pending_domain_from_closed_primary_owner_to_live_partition() {
     let (_env, folder, _) = create_kept_partition_folder("kept-reroute", "alpha.test", "beta.test");

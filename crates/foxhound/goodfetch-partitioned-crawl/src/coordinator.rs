@@ -881,10 +881,20 @@ impl State {
         crawl_id: &RunId,
         entry: ForwardingIncompleteRecord,
     ) -> Option<PartitionedCrawlRecord> {
-        let mut registry = self.registry.write();
-        let record = registry.known.get_mut(crawl_id)?;
-        Self::merge_incomplete_forwards(&mut record.incomplete_forwards, vec![entry]);
-        Some(record.clone())
+        let error_code = entry.code.clone();
+        let updated = {
+            let mut registry = self.registry.write();
+            let record = registry.known.get_mut(crawl_id)?;
+            Self::merge_incomplete_forwards(&mut record.incomplete_forwards, vec![entry]);
+            record.clone()
+        };
+        tracing::trace!(
+            target: goodfetch_engine::runs::outcome::OUTCOME_TARGET,
+            run_id = %crawl_id,
+            error_code = error_code.as_str(),
+            "the run recorded an error code"
+        );
+        Some(updated)
     }
 
     fn merge_incomplete_forwards(

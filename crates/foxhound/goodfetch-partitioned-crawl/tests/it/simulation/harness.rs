@@ -320,7 +320,18 @@ struct PeerFrame {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum PeerReply {
     Ok { value: Value },
-    Err { message: String },
+    Err { code: String, message: String },
+}
+
+fn decode_peer_error(code: &str, message: String) -> CallError {
+    if let Some(definition) = goodfetch_protocol::entries::error_code(code) {
+        return CallError::new(definition, message, &());
+    }
+    let protocol = ProtocolFailure::ALL
+        .into_iter()
+        .find(|protocol| protocol.name() == code)
+        .unwrap_or(ProtocolFailure::InternalError);
+    CallError::protocol(protocol, message)
 }
 
 /// [`GroupPeer`] and [`AdoptPeerClient`] backed by `transport`
@@ -562,7 +573,7 @@ async fn send_peer_extension(
             .map_err(|e| internal_err(format!("decode peer reply: {e}")))?;
         match reply {
             PeerReply::Ok { value } => Ok(value),
-            PeerReply::Err { message } => Err(internal_err(message)),
+            PeerReply::Err { code, message } => Err(decode_peer_error(&code, message)),
         }
     };
     tokio::time::timeout(timeout, fut)
@@ -1084,6 +1095,7 @@ pub(super) async fn start_member_host_with_storage(
                 );
                 if fault == Some(PeerExtensionFault::FailBeforeExec) {
                     let reply = PeerReply::Err {
+                        code: ProtocolFailure::InternalError.name().to_owned(),
                         message: format!(
                             "injected pre-exec peer extension failure for `{}`",
                             frame.method
@@ -1102,7 +1114,8 @@ pub(super) async fn start_member_host_with_storage(
                 {
                     Ok(value) => PeerReply::Ok { value },
                     Err(error) => PeerReply::Err {
-                        message: error.to_string(),
+                        code: error.code().to_owned(),
+                        message: error.message().to_owned(),
                     },
                 };
                 if fault == Some(PeerExtensionFault::DropReplyAfterExec) {

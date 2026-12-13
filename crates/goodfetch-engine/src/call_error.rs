@@ -24,6 +24,9 @@ pub struct CallError(Box<Failure>);
 enum Failure {
     Code {
         definition: &'static ErrorCodeDefinition,
+        /// Whether a retry may succeed; defaults to `definition.retryable` and
+        /// can be cleared when input may already have reached the site.
+        retryable: bool,
         /// Its message, each name [`named`] marked in it canonical.
         message: String,
         /// Its details, each name marked in them canonical.
@@ -91,6 +94,7 @@ impl CallError {
             };
         Self(Box::new(Failure::Code {
             definition,
+            retryable: definition.retryable,
             message,
             details,
             marked,
@@ -142,6 +146,7 @@ impl CallError {
         if let Some(definition) = goodfetch_protocol::entries::error_code(&error.data.code) {
             return Self(Box::new(Failure::Code {
                 definition,
+                retryable: error.data.retryable,
                 message: error.message,
                 details: error.data.details,
                 marked: None,
@@ -196,13 +201,27 @@ impl CallError {
         }
     }
 
-    /// Whether a retry may succeed, as its Error code says; never for a
+    /// Marks this failure non-retryable, overriding its catalog default when
+    /// input may already have reached the site so callers never replay it
+    /// automatically (ADRs 0019 and 0085).
+    #[must_use]
+    pub fn non_retryable(mut self) -> Self {
+        match &mut *self.0 {
+            Failure::Code { retryable, .. } | Failure::Forwarded { retryable, .. } => {
+                *retryable = false;
+            }
+            Failure::Protocol { .. } => {}
+        }
+        self
+    }
+
+    /// Whether a retry may succeed; defaults to its Error code's catalog flag
+    /// unless overridden with [`Self::non_retryable`], and is never true for a
     /// protocol failure.
     pub fn retryable(&self) -> bool {
         match &*self.0 {
-            Failure::Code { definition, .. } => definition.retryable,
+            Failure::Code { retryable, .. } | Failure::Forwarded { retryable, .. } => *retryable,
             Failure::Protocol { .. } => false,
-            Failure::Forwarded { retryable, .. } => *retryable,
         }
     }
 

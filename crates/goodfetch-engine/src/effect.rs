@@ -69,9 +69,7 @@ use crate::runs::{
 };
 use crate::settings::{RunSettings, get_or_default};
 use crate::staging::{AttemptWrites, Unstaged};
-use crate::sync::{
-    AsyncMutex as Mutex, AsyncMutexGuard as MutexGuard, AtomicU64, Mutex as SyncMutex,
-};
+use crate::sync::{AtomicU64, Mutex};
 
 /// The bodies of declared Effects that run, by Run, and the answers each
 /// attempt or Connection got: one per engine, shared by the operations
@@ -80,7 +78,7 @@ use crate::sync::{
 pub struct Effects {
     owner: crate::sync::OwnerSlot,
     shelves: Arc<Mutex<HashMap<RunId, Arc<Shelf>>>>,
-    active: Arc<SyncMutex<HashMap<RunId, Weak<AtomicU64>>>>,
+    active: Arc<Mutex<HashMap<RunId, Weak<AtomicU64>>>>,
 }
 
 impl Default for Effects {
@@ -89,13 +87,15 @@ impl Default for Effects {
         let state_owner = owner.state_owner();
         Self {
             shelves: Arc::new(Mutex::owned(HashMap::new(), state_owner.clone())),
-            active: Arc::new(SyncMutex::owned(HashMap::new(), state_owner)),
+            active: Arc::new(Mutex::owned(HashMap::new(), state_owner)),
             owner,
         }
     }
 }
 
-/// One Run's bodies and answers, and the signal that a body was judged.
+/// One Run's bodies and answers, and the signal that an in-flight journal
+/// write (declaration, send mark, close, Run-end settle or reconciliation)
+/// finished.
 struct Shelf {
     book: Mutex<Book>,
     judged: Notify,
@@ -115,6 +115,14 @@ impl Shelf {
 struct Book {
     bodies: Vec<Body>,
     answered: Vec<Answered>,
+    /// Keys whose `effect.open` declaration write is in flight with the book
+    /// unlocked.
+    declaring: Vec<Declaring>,
+    /// Tickets of `reconcile` writes currently in flight with the book unlocked.
+    reconciling: Vec<u64>,
+    /// Monotonic token for `declaring`/`reconciling` reservations so a dropped
+    /// guard releases only its own entry.
+    next_ticket: u64,
     /// Live count of `bodies.len()`, read in memory by the Response cache
     /// stage without locking `book` or touching run state (ADR 0140).
     active: ActiveEffects,
@@ -123,14 +131,29 @@ struct Book {
     recorded: Option<Vec<ObservedEffect>>,
 }
 
+struct Declaring {
+    ticket: u64,
+    namespace: String,
+    key: String,
+}
+
 impl Book {
     fn new(active: ActiveEffects) -> Self {
         Self {
             bodies: Vec::new(),
             answered: Vec::new(),
+            declaring: Vec::new(),
+            reconciling: Vec::new(),
+            next_ticket: 0,
             active,
             recorded: None,
         }
+    }
+
+    fn take_ticket(&mut self) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket = self.next_ticket.wrapping_add(1);
+        ticket
     }
 
     fn record_observed(&mut self, effect: ObservedEffect) {
@@ -150,9 +173,11 @@ impl Book {
         body
     }
 
-    /// Whether it holds nothing a live caller needs.
+    /// Whether it holds nothing a live caller or in-flight journal write needs.
     fn idle(&self) -> bool {
         self.bodies.is_empty()
+            && self.declaring.is_empty()
+            && self.reconciling.is_empty()
             && self.recorded.is_none()
             && self
                 .answered
@@ -160,30 +185,62 @@ impl Book {
                 .all(|answered| !answered.owner.is_alive())
     }
 
-    /// Marks every body as being judged by its Run's end, which then
-    /// writes their judgement with the book unlocked, and gives their
-    /// entries. A body already marked is marked again: an end whose write
-    /// was dropped left it for the next end to judge. Also clears `answered`
-    /// for this ending Run so a later start/resume of the same Run ID on the
-    /// same Connection reads `journal` or `reconciled` instead of
-    /// `effect_key_reused` (ADR 0106).
-    fn judging(&mut self) -> Vec<i64> {
+    /// Claims every body ready for Run-end judgement (not currently marking,
+    /// closing, or actively settling) so the Run's end writes their judgement
+    /// with the book unlocked. Also clears `answered` for this ending Run so a
+    /// later start/resume of the same Run ID on the same Connection reads
+    /// `journal` or `reconciled` instead of `effect_key_reused` (ADR 0106).
+    fn begin_settling(&mut self) -> SettleStep {
         self.answered.clear();
-        self.bodies
-            .iter_mut()
-            .map(|body| {
-                body.judging = true;
-                body.entry
-            })
-            .collect()
+        let mut entries = Vec::new();
+        let mut wait = !self.declaring.is_empty();
+        for body in &mut self.bodies {
+            match &mut body.activity {
+                BodyActivity::Open => {
+                    body.activity = BodyActivity::Settling {
+                        sent: None,
+                        active: true,
+                    };
+                    entries.push(body.entry);
+                }
+                BodyActivity::Sent(mark) => {
+                    let sent = Some(mark.clone());
+                    body.activity = BodyActivity::Settling { sent, active: true };
+                    entries.push(body.entry);
+                }
+                BodyActivity::Settling { active: false, .. } => {
+                    if let BodyActivity::Settling { active, .. } = &mut body.activity {
+                        *active = true;
+                    }
+                    entries.push(body.entry);
+                }
+                BodyActivity::Marking
+                | BodyActivity::Closing { .. }
+                | BodyActivity::Settling { active: true, .. } => {
+                    wait = true;
+                }
+            }
+        }
+        if !entries.is_empty() {
+            SettleStep::Judge(entries)
+        } else if wait {
+            SettleStep::Wait
+        } else {
+            SettleStep::Done
+        }
     }
 
-    /// Where the body of `entry` runs, unless its Run's end is judging it,
-    /// which leaves its row to that judgement.
-    fn running(&self, entry: i64) -> Option<usize> {
-        self.bodies
-            .iter()
-            .position(|body| body.entry == entry && !body.judging)
+    /// Marks bodies whose settle future was dropped mid-write as abandoned so
+    /// a late `effect.close` still leaves them alone while the next settle
+    /// re-claims them.
+    fn abandon_settling(&mut self, entries: &[i64]) {
+        for body in &mut self.bodies {
+            if entries.contains(&body.entry)
+                && let BodyActivity::Settling { active, .. } = &mut body.activity
+            {
+                *active = false;
+            }
+        }
     }
 
     /// Takes out the bodies of `entries`, whose judgement was written, and
@@ -198,6 +255,35 @@ impl Book {
         judged
     }
 
+    /// Claims `entry` for `effect.close` so it can await its journal write with
+    /// the book unlocked.
+    fn begin_closing(&mut self, entry: i64) -> CloseClaim {
+        let Some(body) = self.bodies.iter_mut().find(|body| body.entry == entry) else {
+            return CloseClaim::Absent;
+        };
+        match &body.activity {
+            BodyActivity::Open => {
+                body.activity = BodyActivity::Closing { sent: None };
+                CloseClaim::Claimed(body.close_snapshot())
+            }
+            BodyActivity::Sent(mark) => {
+                let sent = Some(mark.clone());
+                body.activity = BodyActivity::Closing { sent };
+                CloseClaim::Claimed(body.close_snapshot())
+            }
+            BodyActivity::Marking
+            | BodyActivity::Closing { .. }
+            | BodyActivity::Settling { active: true, .. } => CloseClaim::Wait,
+            BodyActivity::Settling { active: false, .. } => CloseClaim::AbandonedSettle,
+        }
+    }
+
+    /// Takes out `entry` after `effect.close` finishes (or is dropped mid-write).
+    fn finish_closing(&mut self, entry: i64) -> Option<Body> {
+        let at = self.bodies.iter().position(|body| body.entry == entry)?;
+        Some(self.remove_body(at))
+    }
+
     fn record_answered(&mut self, namespace: String, key: String, owner: Owner) {
         self.answered.push(Answered {
             namespace,
@@ -206,30 +292,62 @@ impl Book {
         });
     }
 
-    fn unsent_for(&self, attempt: Option<&EffectAttempt>) -> Vec<(usize, i64)> {
-        self.bodies
-            .iter()
-            .enumerate()
-            .filter(|(_, body)| {
-                body.owner.declares_through(attempt)
-                    && matches!(apply(body.state(), EffectEvent::Send), Ok(Next::To(_)))
-            })
-            .map(|(at, body)| (at, body.entry))
-            .collect()
+    /// Claims every open body matching `scope` as `Marking` so `mark_sent` can
+    /// await its synced write with the book unlocked, and reports whether any
+    /// other matching body already has a `mark_sent` write in flight.
+    fn begin_marking(&mut self, scope: MarkScope<'_>) -> MarkPlan {
+        let mut entries = Vec::new();
+        let mut wait_for_others = false;
+        for body in &mut self.bodies {
+            let matches_scope = match scope {
+                MarkScope::Attempt(attempt) => body.owner.declares_through(attempt),
+                MarkScope::All => true,
+            };
+            if !matches_scope {
+                continue;
+            }
+            match body.activity {
+                BodyActivity::Open
+                    if matches!(apply(body.state(), EffectEvent::Send), Ok(Next::To(_))) =>
+                {
+                    body.activity = BodyActivity::Marking;
+                    entries.push(body.entry);
+                }
+                BodyActivity::Marking => {
+                    wait_for_others = true;
+                }
+                BodyActivity::Open
+                | BodyActivity::Sent(_)
+                | BodyActivity::Closing { .. }
+                | BodyActivity::Settling { .. } => {}
+            }
+        }
+        MarkPlan {
+            entries,
+            wait_for_others,
+        }
     }
 
-    fn unsent_all(&self) -> Vec<(usize, i64)> {
-        self.bodies
-            .iter()
-            .enumerate()
-            .filter(|(_, body)| matches!(apply(body.state(), EffectEvent::Send), Ok(Next::To(_))))
-            .map(|(at, body)| (at, body.entry))
-            .collect()
+    /// Transitions `entries` claimed by [`Self::begin_marking`] to `Sent` once
+    /// the synced journal write succeeds.
+    fn finish_marking(&mut self, entries: &[i64], command: &str, since: SystemTime) {
+        for body in &mut self.bodies {
+            if entries.contains(&body.entry) && matches!(body.activity, BodyActivity::Marking) {
+                body.activity = BodyActivity::Sent(SentMark {
+                    command: command.to_owned(),
+                    since,
+                });
+            }
+        }
     }
 
-    fn mark_sent_at(&mut self, indices: &[usize], command: &str, since: SystemTime) {
-        for &at in indices {
-            self.bodies[at].sent = Some((command.to_owned(), since));
+    /// Reverts `entries` claimed by [`Self::begin_marking`] back to `Open` when
+    /// the synced journal write fails or its future is dropped.
+    fn abort_marking(&mut self, entries: &[i64]) {
+        for body in &mut self.bodies {
+            if entries.contains(&body.entry) && matches!(body.activity, BodyActivity::Marking) {
+                body.activity = BodyActivity::Open;
+            }
         }
     }
 
@@ -241,49 +359,173 @@ impl Book {
         self.bodies.iter().any(|body| body.entry == entry)
     }
 
-    fn check_key(&mut self, namespace: &str, key: &str, owner: &Owner) -> KeyCheck {
+    fn reserve_declaring(&mut self, namespace: &str, key: &str) -> u64 {
+        let ticket = self.take_ticket();
+        self.declaring.push(Declaring {
+            ticket,
+            namespace: namespace.to_owned(),
+            key: key.to_owned(),
+        });
+        ticket
+    }
+
+    fn finish_declaring(&mut self, ticket: u64) {
+        if let Some(at) = self
+            .declaring
+            .iter()
+            .position(|declaring| declaring.ticket == ticket)
+        {
+            self.declaring.swap_remove(at);
+        }
+    }
+
+    /// Checks whether `(namespace, key)` is free for `owner` to declare and, if
+    /// so, reserves it in `declaring` so `effect.open` can await the journal
+    /// write with the book unlocked.
+    fn try_reserve_key(&mut self, namespace: &str, key: &str, owner: &Owner) -> KeyReservation {
         self.answered.retain(|answered| answered.owner.is_alive());
+        if !self.reconciling.is_empty()
+            || self
+                .declaring
+                .iter()
+                .any(|declaring| declaring.namespace == namespace && declaring.key == key)
+        {
+            return KeyReservation::Wait;
+        }
         if self.answered.iter().any(|answered| {
             answered.namespace == namespace && answered.key == key && answered.owner.is(owner)
         }) {
-            return KeyCheck::Reused;
+            return KeyReservation::Reused;
         }
         let Some(at) = self
             .bodies
             .iter()
             .position(|body| body.namespace() == namespace && body.key == key)
         else {
-            return KeyCheck::Free;
+            let ticket = self.reserve_declaring(namespace, key);
+            return KeyReservation::Reserved {
+                ticket,
+                dropped_dead: None,
+            };
         };
-        if self.bodies[at].owner.is(owner) {
-            return KeyCheck::Reused;
+        match self.bodies[at].activity {
+            BodyActivity::Marking
+            | BodyActivity::Closing { .. }
+            | BodyActivity::Settling { active: true, .. } => KeyReservation::Wait,
+            BodyActivity::Open
+            | BodyActivity::Sent(_)
+            | BodyActivity::Settling { active: false, .. } => {
+                if self.bodies[at].owner.is(owner) {
+                    return KeyReservation::Reused;
+                }
+                if !self.bodies[at].owner.is_alive() {
+                    let gone = self.remove_body(at);
+                    let ticket = self.reserve_declaring(namespace, key);
+                    return KeyReservation::Reserved {
+                        ticket,
+                        dropped_dead: Some(gone.owner),
+                    };
+                }
+                KeyReservation::Running(self.bodies[at].owner.client.clone())
+            }
         }
-        if !self.bodies[at].owner.is_alive() {
-            let gone = self.remove_body(at);
-            return KeyCheck::DroppedDead(gone.owner);
+    }
+
+    /// Claims a reconciliation slot for `entry` so `Effects::reconcile` can
+    /// await `answer_about` with the book unlocked without racing an in-flight
+    /// declaration or touching any running/judging body.
+    fn begin_reconciling(&mut self, entry: i64) -> ReconcileClaim {
+        if self.has_entry(entry) {
+            return ReconcileClaim::Running;
         }
-        KeyCheck::Running(self.bodies[at].owner.client.clone())
+        if !self.declaring.is_empty() {
+            return ReconcileClaim::Wait;
+        }
+        let ticket = self.take_ticket();
+        self.reconciling.push(ticket);
+        ReconcileClaim::Claimed(ticket)
+    }
+
+    fn finish_reconciling(&mut self, ticket: u64) {
+        if let Some(at) = self.reconciling.iter().position(|&kept| kept == ticket) {
+            self.reconciling.swap_remove(at);
+        }
     }
 }
 
-enum KeyCheck {
-    Free,
-    Reused,
-    DroppedDead(Owner),
-    Running(Client),
+#[derive(Debug, PartialEq, Eq)]
+enum SettleStep {
+    Judge(Vec<i64>),
+    Wait,
+    Done,
 }
 
-/// A body that runs.
+enum CloseClaim {
+    Claimed(CloseSnapshot),
+    Wait,
+    AbandonedSettle,
+    Absent,
+}
+
+#[derive(Clone, Copy)]
+enum MarkScope<'a> {
+    Attempt(Option<&'a EffectAttempt>),
+    All,
+}
+
+struct MarkPlan {
+    entries: Vec<i64>,
+    wait_for_others: bool,
+}
+
+enum KeyReservation {
+    Reserved {
+        ticket: u64,
+        dropped_dead: Option<Owner>,
+    },
+    Reused,
+    Running(Client),
+    Wait,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReconcileClaim {
+    Claimed(u64),
+    Running,
+    Wait,
+}
+
+/// The first command attributed to a running Effect body, and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SentMark {
+    command: String,
+    since: SystemTime,
+}
+
+/// The lifecycle phase of an active [`Body`] in [`Book`]: makes conflicting
+/// in-flight journal writes (such as marking sent while closing or settling)
+/// unrepresentable.
+enum BodyActivity {
+    Open,
+    Marking,
+    Sent(SentMark),
+    Closing {
+        sent: Option<SentMark>,
+    },
+    Settling {
+        sent: Option<SentMark>,
+        active: bool,
+    },
+}
+
+/// A body that runs (or whose judgement write is in flight).
 struct Body {
     entry: i64,
     request: Option<CrawlRequestRef>,
     key: String,
     repeatable: bool,
-    /// The first command sent for it, and when, once one was.
-    sent: Option<(String, SystemTime)>,
+    activity: BodyActivity,
     owner: Owner,
-    /// Whether its Run's end is judging it, cut short.
-    judging: bool,
 }
 
 impl Body {
@@ -296,14 +538,78 @@ impl Body {
             .map_or("", |request| request.id.as_str())
     }
 
+    /// The first command sent for it, and when, once synced.
+    fn sent(&self) -> Option<&SentMark> {
+        match &self.activity {
+            BodyActivity::Open | BodyActivity::Marking => None,
+            BodyActivity::Sent(mark) => Some(mark),
+            BodyActivity::Closing { sent } | BodyActivity::Settling { sent, .. } => sent.as_ref(),
+        }
+    }
+
     /// Its state in the transition table.
     fn state(&self) -> EffectState {
-        match (self.sent.is_some(), self.repeatable) {
-            (false, false) => EffectState::Open,
-            (false, true) => EffectState::OpenRepeatable,
-            (true, false) => EffectState::Sent,
-            (true, true) => EffectState::SentRepeatable,
+        effect_state(self.sent().is_some(), self.repeatable)
+    }
+
+    fn close_snapshot(&self) -> CloseSnapshot {
+        CloseSnapshot {
+            request: self.request.clone(),
+            key: self.key.clone(),
+            repeatable: self.repeatable,
+            sent: self.sent().cloned(),
         }
+    }
+}
+
+/// The immutable body fields [`judge_close`] needs while awaiting its journal
+/// write with the book unlocked.
+struct CloseSnapshot {
+    request: Option<CrawlRequestRef>,
+    key: String,
+    repeatable: bool,
+    sent: Option<SentMark>,
+}
+
+impl CloseSnapshot {
+    fn state(&self) -> EffectState {
+        effect_state(self.sent.is_some(), self.repeatable)
+    }
+
+    /// The uncertain Effect it leaves as `entry` when `event` ends it
+    /// after something was sent, and why.
+    fn uncertain(&self, entry: &str, event: EffectEvent) -> (UncertainEffect, UncertainReason) {
+        let reason = if event == EffectEvent::Interrupt {
+            UncertainReason::Interrupted
+        } else {
+            UncertainReason::FailedAfterSend
+        };
+        let SentMark {
+            command: first_command,
+            since,
+        } = self
+            .sent
+            .clone()
+            .expect("invariant: only a body something was sent for turns uncertain");
+        let effect = UncertainEffect {
+            entry: entry.to_owned(),
+            key: Some(self.key.clone()),
+            instruction: None,
+            request: self.request.clone(),
+            reason: reason.as_str().to_owned(),
+            first_command: Some(first_command),
+            since,
+        };
+        (effect, reason)
+    }
+}
+
+const fn effect_state(sent: bool, repeatable: bool) -> EffectState {
+    match (sent, repeatable) {
+        (false, false) => EffectState::Open,
+        (false, true) => EffectState::OpenRepeatable,
+        (true, false) => EffectState::Sent,
+        (true, true) => EffectState::SentRepeatable,
     }
 }
 
@@ -423,12 +729,8 @@ impl Effects {
 
     /// The shelf of the Run `run_id`, made when it has none; shelves no
     /// live caller needs are dropped.
-    async fn shelf(
-        &self,
-        run_id: &RunId,
-        run_owner: Option<crate::sync::StateOwner>,
-    ) -> Arc<Shelf> {
-        let mut shelves = self.shelves.lock().await;
+    fn shelf(&self, run_id: &RunId, run_owner: Option<crate::sync::StateOwner>) -> Arc<Shelf> {
+        let mut shelves = self.shelves.lock();
         shelves.retain(|kept, shelf| {
             kept == run_id
                 || shelf.external_drivers.active_command().is_some()
@@ -443,8 +745,8 @@ impl Effects {
     }
 
     /// The shelf of the Run `run_id`, if it has one.
-    async fn shelf_of(&self, run_id: &RunId) -> Option<Arc<Shelf>> {
-        self.shelves.lock().await.get(run_id).map(Arc::clone)
+    fn shelf_of(&self, run_id: &RunId) -> Option<Arc<Shelf>> {
+        self.shelves.lock().get(run_id).map(Arc::clone)
     }
 
     /// `effect.open`: writes the Effect's entry and answers `perform`, or
@@ -455,6 +757,12 @@ impl Effects {
     /// `effect_key_invalid`, `effect_key_reused`, `effect_uncertain`, an
     /// attempt's refusal, a Run that is not live here, or run state that
     /// cannot be written.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future releases its in-flight declaration reservation and
+    /// notifies waiters; a journal write already queued may still commit, in
+    /// which case the next declaration settles or answers from that entry.
     pub async fn open(
         &self,
         params: EffectOpenParams,
@@ -483,65 +791,66 @@ impl Effects {
             .as_ref()
             .map_or("", |attempt| attempt.id.crawl_request_id.as_str());
         self.owner.bind(context.engine().owner().state_owner());
-        let run_shelf = self
-            .shelf(&run_id, Some(run.identity.owner().state_owner()))
-            .await;
+        let run_shelf = self.shelf(&run_id, Some(run.identity.owner().state_owner()));
         let identity = &run.identity;
-        let mut book = run_shelf
-            .free_key(identity, requested_namespace, &key, &owner, context)
+        let mut guard = run_shelf
+            .free_key(
+                identity,
+                requested_namespace,
+                &key,
+                &owner,
+                context.cancelled(),
+            )
             .await?;
         let request = begin_attempt_effect(&owner)?;
+        guard.set_begun(owner.clone());
         let namespace = request
             .as_ref()
             .map_or("", |request| request.id.as_str())
             .to_owned();
         let declaring = (identity, &run.state);
-        let answer = match declared(declaring, request.as_ref(), &key, repeatable, context).await {
+        match declared(declaring, request.as_ref(), &key, repeatable, context).await {
             Ok(Declared::Perform { entry, secret }) => {
-                let idempotency_key = idempotency_key(&secret, &namespace, &key);
-                let sent = if let Some(command) = run_shelf.external_drivers.active_command() {
-                    let since = identity.point_in_time();
-                    let first_command = command.to_owned();
-                    let entries = vec![entry];
-                    if let Err(error) = run
-                        .state
-                        .write_with(Syncing::Sent, move |connection| {
-                            mark_sent(connection, &entries, &first_command, since)
-                        })
-                        .await
-                    {
-                        owner.end_effect();
-                        return Err(unwritten(identity, &error, context));
-                    }
-                    Some((command.to_owned(), since))
-                } else {
-                    None
-                };
-                book.push_body(Body {
-                    entry,
-                    request,
-                    key,
-                    repeatable,
-                    sent,
-                    owner,
-                    judging: false,
-                });
-                return Ok(EffectOpened::Perform {
-                    entry: entry.to_string(),
-                    idempotency_key,
-                });
+                run_shelf
+                    .commit_perform(
+                        &run,
+                        guard,
+                        PerformEntry {
+                            entry,
+                            secret,
+                            request,
+                            namespace,
+                            key,
+                            repeatable,
+                            owner,
+                        },
+                        context,
+                    )
+                    .await
             }
             Ok(other) => {
-                record_declared_observed(&mut book, &key, &other);
-                journal_answer(other, &key)
+                let (ticket, begun) = guard.disarm_keep_end_effect();
+                let answer = {
+                    let mut book = run_shelf.book.lock();
+                    book.finish_declaring(ticket);
+                    record_declared_observed(&mut book, &key, &other);
+                    let answer = journal_answer(other, &key);
+                    if answer.is_ok() {
+                        book.record_answered(namespace, key, owner);
+                    }
+                    answer
+                };
+                if let Some(begun) = begun {
+                    begun.end_effect();
+                }
+                run_shelf.judged.notify_waiters();
+                answer
             }
-            Err(error) => Err(error),
-        };
-        owner.end_effect();
-        if answer.is_ok() {
-            book.record_answered(namespace, key, owner);
+            Err(error) => {
+                drop(guard);
+                Err(error)
+            }
         }
-        answer
     }
 
     /// `effect.close`: judges how the body of `entry` ended by whether
@@ -553,6 +862,12 @@ impl Effects {
     /// `effect.output.max_size` with nothing sent, `invalid_params` for an
     /// entry with no body running, a Run that is not live here, or run
     /// state that cannot be written.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future while its judgement write is in flight removes the
+    /// body from memory, ends its attempt effect, and notifies waiters; a write
+    /// already queued may still commit.
     pub async fn close(
         &self,
         params: EffectCloseParams,
@@ -569,31 +884,57 @@ impl Effects {
         let run = live(&run_id, context).await?;
         let (identity, state) = (&run.identity, &run.state);
         self.owner.bind(context.engine().owner().state_owner());
-        let run_shelf = self
-            .shelf(&run_id, Some(run.identity.owner().state_owner()))
-            .await;
-        let mut book = run_shelf.book.lock().await;
-        let Some(at) = book.running(number) else {
-            drop(book);
-            return closed_before((identity, state), &entry, number, context).await;
+        let run_shelf = self.shelf(&run_id, Some(run.identity.owner().state_owner()));
+        let (snapshot, mut guard) = loop {
+            let judged = run_shelf.judged.notified();
+            tokio::pin!(judged);
+            judged.as_mut().enable();
+            let claim = run_shelf.book.lock().begin_closing(number);
+            match claim {
+                CloseClaim::Claimed(snapshot) => {
+                    break (snapshot, CloseGuard::new(Arc::clone(&run_shelf), number));
+                }
+                CloseClaim::Wait => {
+                    tokio::select! {
+                        () = judged => {}
+                        () = context.cancelled() => return Err(cancelled()),
+                        () = context.client().gone() => return Err(cancelled()),
+                    }
+                }
+                CloseClaim::Absent | CloseClaim::AbandonedSettle => {
+                    return closed_before((identity, state), &entry, number, context).await;
+                }
+            }
         };
         let limit: u64 = get_or_default(
             identity.settings().map(RunSettings::resolved),
             &EFFECT_OUTPUT_MAX_SIZE,
         );
         let (event, output, oversized) = ended(outcome, limit);
-        let body = book.remove_body(at);
         let (judged, observed_on_close) = judge_close(
-            &run, &entry, number, &body, event, output, oversized, limit, context,
+            &run, &entry, number, &snapshot, event, output, oversized, limit, context,
         )
         .await;
-        if let Some(observed) = observed_on_close {
-            book.record_observed(observed);
-        }
-        body.owner.end_effect();
-        if matches!(judged, Ok(EffectClosed::Done { .. })) {
-            let namespace = body.namespace().to_owned();
-            book.record_answered(namespace, body.key, body.owner);
+        let closed_body = {
+            let mut book = run_shelf.book.lock();
+            guard.disarm();
+            let body = book.finish_closing(number);
+            if let Some(observed) = observed_on_close {
+                book.record_observed(observed);
+            }
+            if matches!(judged, Ok(EffectClosed::Done { .. }))
+                && let Some(body) = &body
+            {
+                book.record_answered(
+                    body.namespace().to_owned(),
+                    body.key.clone(),
+                    body.owner.clone(),
+                );
+            }
+            body
+        };
+        if let Some(body) = closed_body {
+            body.owner.end_effect();
         }
         run_shelf.judged.notify_waiters();
         judged
@@ -614,26 +955,13 @@ impl Effects {
         lease: Option<&dyn LeaseCheck>,
         command: &str,
     ) -> Result<(), RunStateError> {
-        let Some(run_shelf) = self.shelf_of(run.id()).await else {
+        let Some(run_shelf) = self.shelf_of(run.id()) else {
             return Ok(());
         };
         let attempt = lease.and_then(LeaseCheck::effect_attempt);
-        let mut book = run_shelf.book.lock().await;
-        let unsent = book.unsent_for(attempt.as_ref());
-        if unsent.is_empty() {
-            return Ok(());
-        }
-        let since = run.point_in_time();
-        let indices: Vec<usize> = unsent.iter().map(|&(at, _)| at).collect();
-        let entries: Vec<i64> = unsent.iter().map(|&(_, entry)| entry).collect();
-        let first_command = command.to_owned();
-        state
-            .write_with(Syncing::Sent, move |connection| {
-                mark_sent(connection, &entries, &first_command, since)
-            })
-            .await?;
-        book.mark_sent_at(&indices, command, since);
-        Ok(())
+        run_shelf
+            .mark_unsent((run, state), MarkScope::Attempt(attempt.as_ref()), command)
+            .await
     }
 
     /// The safe point's wait (ADR 0106): waits, on `run`'s clock, for each
@@ -643,7 +971,7 @@ impl Effects {
     /// as cut short, through `state`, its run file's writer: one that sent
     /// something is left uncertain, any other dropped.
     async fn settle_run(&self, (run, state): (&RunIdentity, &RunState), by: Option<Instant>) {
-        let Some(run_shelf) = self.shelf_of(run.id()).await else {
+        let Some(run_shelf) = self.shelf_of(run.id()) else {
             return;
         };
         let close: Duration =
@@ -661,7 +989,7 @@ impl Effects {
             let judged = run_shelf.judged.notified();
             tokio::pin!(judged);
             judged.as_mut().enable();
-            if !run_shelf.book.lock().await.has_live_body() {
+            if !run_shelf.book.lock().has_live_body() {
                 break;
             }
             tokio::select! {
@@ -672,47 +1000,46 @@ impl Effects {
             }
         }
         // Marked under the lock, judged with it released: a late
-        // `effect.close` leaves a marked body to this judgement, and a wait
-        // dropped during the write leaves them in the book for the Run's
-        // end to judge again. Also clear `answered` for this ending Run so a
-        // later start/resume of the same Run ID on the same Connection (such
-        // as on a TestEngine, ADR 0106) reads `journal` or `reconciled`
-        // instead of `effect_key_reused`.
-        let entries = run_shelf.book.lock().await.judging();
-        if entries.is_empty() {
-            return;
-        }
-        let written = entries.clone();
-        if let Err(error) = state
-            .write(move |connection| interrupted(connection, &written))
-            .await
-        {
-            tracing::warn!(%error, run_id = %run.id(), "the Effects still running at the Run's end were not judged: their next declaration judges them");
-        }
-        let mut book = run_shelf.book.lock().await;
-        let cut = book.judged(&entries);
-        for body in &cut {
-            if body.sent.is_some() && !body.repeatable {
-                book.record_observed(ObservedEffect {
-                    key: body.key.clone(),
-                    state: ObservedEffectState::Uncertain,
-                    sent: true,
-                    output: None,
-                    reason: Some(UncertainReason::Interrupted.as_str().to_owned()),
-                });
-            } else {
-                book.record_observed(ObservedEffect {
-                    key: body.key.clone(),
-                    state: ObservedEffectState::NotPerformed,
-                    sent: body.sent.is_some(),
-                    output: None,
-                    reason: None,
-                });
+        // `effect.close` leaves a marked body to this judgement, an in-flight
+        // `effect.close` or `mark_sent` is never double-judged, and a settle
+        // dropped during the write leaves its entries for the next end to judge
+        // again. Also clears `answered` for this ending Run so a later
+        // start/resume of the same Run ID on the same Connection (such as on a
+        // TestEngine, ADR 0106) reads `journal` or `reconciled` instead of
+        // `effect_key_reused`.
+        loop {
+            let judged = run_shelf.judged.notified();
+            tokio::pin!(judged);
+            judged.as_mut().enable();
+            let step = run_shelf.book.lock().begin_settling();
+            match step {
+                SettleStep::Done => break,
+                SettleStep::Wait => judged.await,
+                SettleStep::Judge(entries) => {
+                    let mut guard = SettleGuard::new(Arc::clone(&run_shelf), entries.clone());
+                    let written = entries.clone();
+                    if let Err(error) = state
+                        .write(move |connection| interrupted(connection, &written))
+                        .await
+                    {
+                        tracing::warn!(%error, run_id = %run.id(), "the Effects still running at the Run's end were not judged: their next declaration judges them");
+                    }
+                    let cut = {
+                        let mut book = run_shelf.book.lock();
+                        guard.disarm();
+                        let cut = book.judged(&entries);
+                        for body in &cut {
+                            record_settled_observed(&mut book, body);
+                        }
+                        cut
+                    };
+                    for body in &cut {
+                        body.owner.end_effect();
+                    }
+                    run_shelf.judged.notify_waiters();
+                }
             }
-            body.owner.end_effect();
         }
-        drop(book);
-        run_shelf.judged.notify_waiters();
     }
 
     /// A person's `answer` about the uncertain Effect `entry` of `run`,
@@ -723,6 +1050,11 @@ impl Effects {
     ///
     /// Run state that cannot be written, or an Audit log that cannot
     /// record the answer, which is then made.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future releases its in-flight reconciliation reservation
+    /// and notifies waiters; a journal write already queued may still commit.
     pub async fn reconcile(
         &self,
         (run, state): (&RunIdentity, &RunState),
@@ -734,11 +1066,26 @@ impl Effects {
             return Ok(Reconciled::NotUncertain);
         };
         self.owner.bind(context.engine().owner().state_owner());
-        let run_shelf = self.shelf(run.id(), Some(run.owner().state_owner())).await;
-        let book = run_shelf.book.lock().await;
-        if book.has_entry(number) {
-            return Ok(Reconciled::NotUncertain);
-        }
+        let run_shelf = self.shelf(run.id(), Some(run.owner().state_owner()));
+        let guard = loop {
+            let judged = run_shelf.judged.notified();
+            tokio::pin!(judged);
+            judged.as_mut().enable();
+            let claim = run_shelf.book.lock().begin_reconciling(number);
+            match claim {
+                ReconcileClaim::Running => return Ok(Reconciled::NotUncertain),
+                ReconcileClaim::Wait => {
+                    tokio::select! {
+                        () = judged => {}
+                        () = context.cancelled() => return Err(cancelled()),
+                        () = context.client().gone() => return Err(cancelled()),
+                    }
+                }
+                ReconcileClaim::Claimed(ticket) => {
+                    break ReconcilingGuard::new(Arc::clone(&run_shelf), ticket);
+                }
+            }
+        };
         let by = context.person();
         let at = run.point_in_time();
         let answered = {
@@ -748,7 +1095,7 @@ impl Effects {
                 .await
                 .map_err(|error| unwritten(run, &error, context))?
         };
-        drop(book);
+        drop(guard);
         let effect = match answered {
             Answering::Answered(effect) => effect,
             Answering::NotUncertain => return Ok(Reconciled::NotUncertain),
@@ -845,26 +1192,15 @@ impl SendWindow for Effects {
         command: &'static str,
     ) -> Pin<Box<dyn Future<Output = Result<ExternalDriverGuard, CallError>> + Send + 'a>> {
         Box::pin(async move {
-            let run_shelf = self.shelf(run.id(), Some(run.owner().state_owner())).await;
+            let run_shelf = self.shelf(run.id(), Some(run.owner().state_owner()));
             let guard = run_shelf.external_drivers.push(command);
-            let mut book = run_shelf.book.lock().await;
-            let unsent = book.unsent_all();
-            if !unsent.is_empty() {
-                let since = run.point_in_time();
-                let indices: Vec<usize> = unsent.iter().map(|&(at, _)| at).collect();
-                let entries: Vec<i64> = unsent.iter().map(|&(_, entry)| entry).collect();
-                let first_command = command.to_owned();
-                state
-                    .write_with(Syncing::Sent, move |connection| {
-                        mark_sent(connection, &entries, &first_command, since)
-                    })
-                    .await
-                    .map_err(|error| {
-                        tracing::warn!(%error, run_id = %run.id(), command, "a declared Effect's sent mark was not written: external driver refused");
-                        state_unavailable(run.id().clone(), run.folder(), &error.to_string())
-                    })?;
-                book.mark_sent_at(&indices, command, since);
-            }
+            run_shelf
+                .mark_unsent((run, state), MarkScope::All, command)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, run_id = %run.id(), command, "a declared Effect's sent mark was not written: external driver refused");
+                    state_unavailable(run.id().clone(), run.folder(), &error.to_string())
+                })?;
             Ok(guard)
         })
     }
@@ -874,9 +1210,8 @@ impl SendWindow for Effects {
         run: &'a RunIdentity,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let run_shelf = self.shelf(run.id(), Some(run.owner().state_owner())).await;
-            let mut book = run_shelf.book.lock().await;
-            book.recorded = Some(Vec::new());
+            let run_shelf = self.shelf(run.id(), Some(run.owner().state_owner()));
+            run_shelf.book.lock().recorded = Some(Vec::new());
         })
     }
 
@@ -887,16 +1222,10 @@ impl SendWindow for Effects {
     ) -> Pin<Box<dyn Future<Output = Vec<ObservedEffect>> + Send + 'a>> {
         Box::pin(async move {
             self.settle_run((run, state), Some(run.clock().now())).await;
-            let Some(run_shelf) = self.shelf_of(run.id()).await else {
+            let Some(run_shelf) = self.shelf_of(run.id()) else {
                 return Vec::new();
             };
-            run_shelf
-                .book
-                .lock()
-                .await
-                .recorded
-                .take()
-                .unwrap_or_default()
+            run_shelf.book.lock().recorded.take().unwrap_or_default()
         })
     }
 
@@ -905,8 +1234,8 @@ impl SendWindow for Effects {
         run: &'a RunId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            if let Some(run_shelf) = self.shelf_of(run).await {
-                run_shelf.book.lock().await.recorded = None;
+            if let Some(run_shelf) = self.shelf_of(run) {
+                run_shelf.book.lock().recorded = None;
             }
         })
     }
@@ -934,23 +1263,35 @@ pub(crate) fn handlers(effects: &Effects) -> [Handler; 2] {
     ]
 }
 
+struct PerformEntry {
+    entry: i64,
+    secret: Vec<u8>,
+    request: Option<CrawlRequestRef>,
+    namespace: String,
+    key: String,
+    repeatable: bool,
+    owner: Owner,
+}
+
 impl Shelf {
-    /// Its book once no other body of `key` in `namespace` runs: waits for
-    /// a live owner's body to be judged, and takes out a body whose owner
-    /// is gone, whose row the declaration then judges as cut short.
+    /// Reserves `(namespace, key)` for `owner` once no other body of that key
+    /// runs and no conflicting journal write is in flight: waits on `judged`
+    /// for any in-flight judgement, declaration or reconciliation (never holding
+    /// the book lock across `.await`), and drops a body whose owner is gone so
+    /// the declaration then judges its row as cut short.
     ///
     /// # Errors
     ///
     /// `effect_key_reused` when `owner` declared the key already, and the
     /// call's cancellation.
     async fn free_key(
-        &self,
+        self: &Arc<Self>,
         run: &RunIdentity,
         namespace: &str,
         key: &str,
         owner: &Owner,
-        context: &CallContext,
-    ) -> Result<MutexGuard<'_, Book>, CallError> {
+        cancel: impl Future<Output = ()> + Send,
+    ) -> Result<DeclaringGuard, CallError> {
         let reused = || {
             CallError::new(
                 &EFFECT_KEY_REUSED,
@@ -960,61 +1301,348 @@ impl Shelf {
                 &json!({ "key": key }),
             )
         };
+        tokio::pin!(cancel);
+        let client_gone = owner.client.gone();
+        tokio::pin!(client_gone);
         loop {
-            let mut book = self.book.lock().await;
-            let other = match book.check_key(namespace, key, owner) {
-                KeyCheck::Free => return Ok(book),
-                KeyCheck::Reused => return Err(reused()),
-                KeyCheck::DroppedDead(gone) => {
-                    gone.end_effect();
-                    self.judged.notify_waiters();
-                    return Ok(book);
-                }
-                KeyCheck::Running(other) => other,
-            };
             let judged = self.judged.notified();
             tokio::pin!(judged);
             judged.as_mut().enable();
-            drop(book);
-            let clock = run.clock();
-            let hold_check = run.settings().map_or_else(
-                || crate::waits::Waits::catalog_defaults().effect_hold_check,
-                |settings| settings.resolved().waits().effect_hold_check,
-            );
-            tokio::select! {
-                () = judged => {}
-                () = other.gone() => {}
-                () = clock.sleep(hold_check) => {}
-                () = context.cancelled() => return Err(cancelled()),
-                () = context.client().gone() => return Err(cancelled()),
+            let reservation = self.book.lock().try_reserve_key(namespace, key, owner);
+            let waiting = match reservation {
+                KeyReservation::Reserved {
+                    ticket,
+                    dropped_dead,
+                } => {
+                    if let Some(gone) = dropped_dead {
+                        gone.end_effect();
+                        self.judged.notify_waiters();
+                    }
+                    return Ok(DeclaringGuard::new(Arc::clone(self), ticket));
+                }
+                KeyReservation::Reused => return Err(reused()),
+                KeyReservation::Wait => None,
+                KeyReservation::Running(other) => Some(other),
+            };
+            if let Some(other) = waiting {
+                let clock = run.clock();
+                let hold_check = run.settings().map_or_else(
+                    || crate::waits::Waits::catalog_defaults().effect_hold_check,
+                    |settings| settings.resolved().waits().effect_hold_check,
+                );
+                tokio::select! {
+                    () = judged => {}
+                    () = other.gone() => {}
+                    () = clock.sleep(hold_check) => {}
+                    () = &mut cancel => return Err(cancelled()),
+                    () = &mut client_gone => return Err(cancelled()),
+                }
+            } else {
+                tokio::select! {
+                    () = judged => {}
+                    () = &mut cancel => return Err(cancelled()),
+                    () = &mut client_gone => return Err(cancelled()),
+                }
+            }
+        }
+    }
+
+    /// Commits a freshly declared `Perform` body into the book, checking for an
+    /// active external driver under the book lock (matching `begin_external_driver`'s
+    /// push-before-lock order) and awaiting any required `Syncing::Sent` write
+    /// with the book unlocked.
+    async fn commit_perform(
+        self: &Arc<Self>,
+        run: &RunParts,
+        mut guard: DeclaringGuard,
+        declared: PerformEntry,
+        context: &CallContext,
+    ) -> Result<EffectOpened, CallError> {
+        let identity = &run.identity;
+        let entry = declared.entry;
+        let idempotency_key = idempotency_key(&declared.secret, &declared.namespace, &declared.key);
+        let pending = {
+            let mut book = self.book.lock();
+            if let Some(command) = self.external_drivers.active_command() {
+                Some((command, declared))
+            } else {
+                let ticket = guard.disarm_all();
+                book.finish_declaring(ticket);
+                book.push_body(Body {
+                    entry: declared.entry,
+                    request: declared.request,
+                    key: declared.key,
+                    repeatable: declared.repeatable,
+                    activity: BodyActivity::Open,
+                    owner: declared.owner,
+                });
+                None
+            }
+        };
+        let Some((command, declared)) = pending else {
+            self.judged.notify_waiters();
+            return Ok(EffectOpened::Perform {
+                entry: entry.to_string(),
+                idempotency_key,
+            });
+        };
+        let since = identity.point_in_time();
+        let first_command = command.to_owned();
+        let entries = vec![declared.entry];
+        if let Err(error) = run
+            .state
+            .write_with(Syncing::Sent, move |connection| {
+                mark_sent(connection, &entries, &first_command, since)
+            })
+            .await
+        {
+            drop(guard);
+            return Err(unwritten(identity, &error, context));
+        }
+        {
+            let mut book = self.book.lock();
+            let ticket = guard.disarm_all();
+            book.finish_declaring(ticket);
+            book.push_body(Body {
+                entry: declared.entry,
+                request: declared.request,
+                key: declared.key,
+                repeatable: declared.repeatable,
+                activity: BodyActivity::Sent(SentMark {
+                    command: command.to_owned(),
+                    since,
+                }),
+                owner: declared.owner,
+            });
+        }
+        self.judged.notify_waiters();
+        Ok(EffectOpened::Perform {
+            entry: declared.entry.to_string(),
+            idempotency_key,
+        })
+    }
+
+    /// Marks every open body matching `scope` sent, synced, with the book
+    /// unlocked across the write, waiting on `judged` for any concurrent
+    /// in-flight `mark_sent` covering the same scope.
+    async fn mark_unsent(
+        self: &Arc<Self>,
+        (run, state): (&RunIdentity, &RunState),
+        scope: MarkScope<'_>,
+        command: &str,
+    ) -> Result<(), RunStateError> {
+        loop {
+            let judged = self.judged.notified();
+            tokio::pin!(judged);
+            judged.as_mut().enable();
+            let plan = self.book.lock().begin_marking(scope);
+            if plan.entries.is_empty() {
+                if !plan.wait_for_others {
+                    return Ok(());
+                }
+                judged.await;
+                continue;
+            }
+            let mut guard = MarkingGuard::new(Arc::clone(self), plan.entries.clone());
+            let since = run.point_in_time();
+            let first_command = command.to_owned();
+            let written = plan.entries.clone();
+            state
+                .write_with(Syncing::Sent, move |connection| {
+                    mark_sent(connection, &written, &first_command, since)
+                })
+                .await?;
+            {
+                let mut book = self.book.lock();
+                guard.disarm();
+                book.finish_marking(&plan.entries, command, since);
+            }
+            self.judged.notify_waiters();
+            if !plan.wait_for_others {
+                return Ok(());
             }
         }
     }
 }
 
-impl Body {
-    /// The uncertain Effect it leaves as `entry` when `event` ends it
-    /// after something was sent, and why.
-    fn uncertain(&self, entry: &str, event: EffectEvent) -> (UncertainEffect, UncertainReason) {
-        let reason = if event == EffectEvent::Interrupt {
-            UncertainReason::Interrupted
-        } else {
-            UncertainReason::FailedAfterSend
-        };
-        let (first_command, since) = self
-            .sent
-            .clone()
-            .expect("invariant: only a body something was sent for turns uncertain");
-        let effect = UncertainEffect {
-            entry: entry.to_owned(),
-            key: Some(self.key.clone()),
-            instruction: None,
-            request: self.request.clone(),
-            reason: reason.as_str().to_owned(),
-            first_command: Some(first_command),
-            since,
-        };
-        (effect, reason)
+struct DeclaringGuard {
+    shelf: Arc<Shelf>,
+    ticket: Option<u64>,
+    begun: Option<Owner>,
+}
+
+impl DeclaringGuard {
+    fn new(shelf: Arc<Shelf>, ticket: u64) -> Self {
+        Self {
+            shelf,
+            ticket: Some(ticket),
+            begun: None,
+        }
+    }
+
+    fn set_begun(&mut self, owner: Owner) {
+        self.begun = Some(owner);
+    }
+
+    fn disarm_all(&mut self) -> u64 {
+        self.begun = None;
+        self.ticket
+            .take()
+            .expect("invariant: DeclaringGuard disarmed once")
+    }
+
+    fn disarm_keep_end_effect(&mut self) -> (u64, Option<Owner>) {
+        let begun = self.begun.take();
+        let ticket = self
+            .ticket
+            .take()
+            .expect("invariant: DeclaringGuard disarmed once");
+        (ticket, begun)
+    }
+}
+
+impl Drop for DeclaringGuard {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            if let Some(mut book) = self.shelf.book.lock_on_drop() {
+                book.finish_declaring(ticket);
+            }
+            if let Some(owner) = self.begun.take() {
+                owner.end_effect();
+            }
+            self.shelf.judged.notify_waiters();
+        }
+    }
+}
+
+struct CloseGuard {
+    shelf: Arc<Shelf>,
+    entry: Option<i64>,
+}
+
+impl CloseGuard {
+    fn new(shelf: Arc<Shelf>, entry: i64) -> Self {
+        Self {
+            shelf,
+            entry: Some(entry),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.entry = None;
+    }
+}
+
+impl Drop for CloseGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            let removed = self
+                .shelf
+                .book
+                .lock_on_drop()
+                .and_then(|mut book| book.finish_closing(entry));
+            if let Some(body) = removed {
+                body.owner.end_effect();
+            }
+            self.shelf.judged.notify_waiters();
+        }
+    }
+}
+
+struct MarkingGuard {
+    shelf: Arc<Shelf>,
+    entries: Vec<i64>,
+}
+
+impl MarkingGuard {
+    fn new(shelf: Arc<Shelf>, entries: Vec<i64>) -> Self {
+        Self { shelf, entries }
+    }
+
+    fn disarm(&mut self) {
+        self.entries.clear();
+    }
+}
+
+impl Drop for MarkingGuard {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            if let Some(mut book) = self.shelf.book.lock_on_drop() {
+                book.abort_marking(&self.entries);
+            }
+            self.shelf.judged.notify_waiters();
+        }
+    }
+}
+
+struct SettleGuard {
+    shelf: Arc<Shelf>,
+    entries: Vec<i64>,
+}
+
+impl SettleGuard {
+    fn new(shelf: Arc<Shelf>, entries: Vec<i64>) -> Self {
+        Self { shelf, entries }
+    }
+
+    fn disarm(&mut self) {
+        self.entries.clear();
+    }
+}
+
+impl Drop for SettleGuard {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            if let Some(mut book) = self.shelf.book.lock_on_drop() {
+                book.abandon_settling(&self.entries);
+            }
+            self.shelf.judged.notify_waiters();
+        }
+    }
+}
+
+struct ReconcilingGuard {
+    shelf: Arc<Shelf>,
+    ticket: Option<u64>,
+}
+
+impl ReconcilingGuard {
+    fn new(shelf: Arc<Shelf>, ticket: u64) -> Self {
+        Self {
+            shelf,
+            ticket: Some(ticket),
+        }
+    }
+}
+
+impl Drop for ReconcilingGuard {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.ticket.take() {
+            if let Some(mut book) = self.shelf.book.lock_on_drop() {
+                book.finish_reconciling(ticket);
+            }
+            self.shelf.judged.notify_waiters();
+        }
+    }
+}
+
+fn record_settled_observed(book: &mut Book, body: &Body) {
+    if body.sent().is_some() && !body.repeatable {
+        book.record_observed(ObservedEffect {
+            key: body.key.clone(),
+            state: ObservedEffectState::Uncertain,
+            sent: true,
+            output: None,
+            reason: Some(UncertainReason::Interrupted.as_str().to_owned()),
+        });
+    } else {
+        book.record_observed(ObservedEffect {
+            key: body.key.clone(),
+            state: ObservedEffectState::NotPerformed,
+            sent: body.sent().is_some(),
+            output: None,
+            reason: None,
+        });
     }
 }
 
@@ -1118,7 +1746,7 @@ async fn judge_close(
     run: &RunParts,
     entry: &str,
     number: i64,
-    body: &Body,
+    body: &CloseSnapshot,
     event: EffectEvent,
     output: Option<Value>,
     oversized: Option<u64>,

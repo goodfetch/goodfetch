@@ -49,12 +49,21 @@ pub fn page_signature_of(
     signed(title_and_main_text_of(tree, document.url, extractor, work))
 }
 
-/// The SHA-256 of `title`, a NUL and `text`.
+/// The SHA-256 of `title`, a NUL, and `text` with each run of white space
+/// (Unicode's included) collapsed to one ASCII space and none at either end,
+/// streamed directly into SHA-256 in constant extra memory.
 fn signed((title, text): (String, String)) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(title.as_bytes());
     digest.update([0]);
-    digest.update(text.as_bytes());
+    let mut words = text.split_whitespace();
+    if let Some(first) = words.next() {
+        digest.update(first.as_bytes());
+        for word in words {
+            digest.update(b" ");
+            digest.update(word.as_bytes());
+        }
+    }
     digest.finalize().into()
 }
 

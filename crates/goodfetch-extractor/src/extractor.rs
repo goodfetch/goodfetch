@@ -19,6 +19,20 @@ use dom_query::{NodeId, NodeRef};
 use dom_smoothie::{Kept, ParsePolicy, Readability};
 use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
 
+/// The outcome of a text-only main-content pass that never copies the
+/// document tree (`F1.tree_copies` stays 0).
+pub enum MainText {
+    /// The step found main content with non-whitespace text.
+    Found(String),
+    /// The step ran and found no non-whitespace text, returning `document`
+    /// untouched with no extra tree copy so the caller can read its fallback.
+    Missed(ParsedHtml),
+    /// The step cannot keep `document` without copying it, so it did not run
+    /// and returned `document` untouched; the caller reads any fallback text
+    /// before calling [`Extractor::main_text`].
+    ConsumesDocument(ParsedHtml),
+}
+
 /// A main-content step: the document's tree in, which it consumes, its
 /// main content out as a tree and as text.
 pub trait Extractor: Sync {
@@ -27,6 +41,20 @@ pub trait Extractor: Sync {
     /// navigation landmarks never reaches it: the composition answers none
     /// for it first, whatever the step (pitfall D02).
     fn main_content(&self, document: ParsedHtml, url: &str) -> Option<Found>;
+
+    /// The text of `document`'s main content, white space as the HTML holds
+    /// it, without building an article tree or serializing HTML; none when
+    /// the step finds none. Defaults to [`Extractor::main_content`].
+    fn main_text(&self, document: ParsedHtml, url: &str) -> Option<String> {
+        self.main_content(document, url).map(|found| found.text)
+    }
+
+    /// Runs [`Extractor::main_text`] while keeping `document` untouched on a
+    /// miss with no extra tree copy, or returns [`MainText::ConsumesDocument`]
+    /// without running when this step mutates `document` in place.
+    fn try_main_text_keeping(&self, document: ParsedHtml, _url: &str) -> MainText {
+        MainText::ConsumesDocument(document)
+    }
 
     /// The main content of `document`, the tree of the page at `url`, as
     /// [`Extractor::main_content`] finds it, when it has text; else
@@ -48,6 +76,12 @@ pub trait Extractor: Sync {
     ) -> Result<Found, ParsedHtml> {
         found_or_copy(self, document, url, work)
     }
+}
+
+/// Whether `text` holds at least one non-whitespace character, exiting on
+/// the first match.
+pub(crate) fn has_non_whitespace(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace())
 }
 
 /// The main content `extractor` finds in `document`, when it has text;
@@ -116,7 +150,7 @@ impl Found {
 
     /// Whether its text holds anything but white space.
     fn has_text(&self) -> bool {
-        self.text.chars().any(|c| !c.is_whitespace())
+        has_non_whitespace(&self.text)
     }
 }
 
@@ -260,14 +294,11 @@ impl DomSmoothie {
     /// The step on `document`, the tree of the page at `url`, which it
     /// reads through: none when the URL is one it cannot resolve against,
     /// such as `about:blank`, which is no reason to read nothing; it only
-    /// leaves relative URLs as they are. The URL is checked on an empty
-    /// tree, so the page's own goes to the one step that reads it.
+    /// leaves relative URLs as they are.
     fn readability(document: ParsedHtml, url: &str) -> Readability {
-        let url = Readability::with_document(ParsedHtml::default().into_inner(), Some(url), None)
-            .is_ok()
-            .then_some(url);
+        let url = Readability::is_valid_document_url(url).then_some(url);
         Readability::with_document(document.into_inner(), url, None)
-            .expect("invariant: the URL is none or one an empty tree was read with")
+            .expect("invariant: the URL is none or validated as an absolute URL")
     }
 }
 
@@ -279,12 +310,46 @@ impl Extractor for DomSmoothie {
     fn main_content(&self, document: ParsedHtml, url: &str) -> Option<Found> {
         let mut readability = Self::readability(document, url);
         let article = match self.0 {
-            Attempts::Retry => readability.parse(),
+            Attempts::Retry => readability.parse_without_html(),
             // The first attempt `parse()` makes, with every flag on.
-            Attempts::SingleAttempt => readability.parse_with_policy(ParsePolicy::Strict),
+            Attempts::SingleAttempt => {
+                readability.parse_with_policy_without_html(ParsePolicy::Strict)
+            }
         }
         .ok()?;
         found_in(ParsedHtml::from_document(readability.doc), &article)
+    }
+
+    fn main_text(&self, document: ParsedHtml, url: &str) -> Option<String> {
+        let mut readability = Self::readability(document, url);
+        let article = match self.0 {
+            Attempts::Retry => readability.parse_without_html(),
+            Attempts::SingleAttempt => {
+                readability.parse_with_policy_without_html(ParsePolicy::Strict)
+            }
+        }
+        .ok()?;
+        Some(article.text_content.to_string())
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0138: re-wraps the untouched tree dom-smoothie took through into_inner"
+    )]
+    fn try_main_text_keeping(&self, document: ParsedHtml, url: &str) -> MainText {
+        match self.0 {
+            Attempts::Retry => {
+                let Kept { untouched, parsed } =
+                    Self::readability(document, url).parse_keeping_without_html();
+                if let Ok((article, _)) = parsed
+                    && has_non_whitespace(&article.text_content)
+                {
+                    return MainText::Found(article.text_content.to_string());
+                }
+                MainText::Missed(ParsedHtml::from_document(untouched))
+            }
+            Attempts::SingleAttempt => MainText::ConsumesDocument(document),
+        }
     }
 
     /// Its retries read a copy of the tree each and keep the tree itself,
@@ -302,7 +367,8 @@ impl Extractor for DomSmoothie {
     ) -> Result<Found, ParsedHtml> {
         match self.0 {
             Attempts::Retry => {
-                let Kept { untouched, parsed } = Self::readability(document, url).parse_keeping();
+                let Kept { untouched, parsed } =
+                    Self::readability(document, url).parse_keeping_without_html();
                 parsed
                     .ok()
                     .and_then(|(article, tree)| found_in(ParsedHtml::from_document(tree), &article))
@@ -315,7 +381,9 @@ impl Extractor for DomSmoothie {
 }
 
 /// The main content dom-smoothie found, `article`, in `tree`, the tree it
-/// left: its element `#readability-page-1`, the first of that ID.
+/// left: its element `#readability-page-1`, the first of that ID. Leaves
+/// `Article::html` empty so `Article::html()` serializes lazily only when
+/// `HtmlKind::Main` is requested.
 fn found_in(tree: ParsedHtml, article: &dom_smoothie::Article) -> Option<Found> {
     let root = tree
         .root()
@@ -327,7 +395,7 @@ fn found_in(tree: ParsedHtml, article: &dom_smoothie::Article) -> Option<Found> 
             tree,
             root,
             whole: true,
-            html: Some(article.content.to_string()),
+            html: None,
         },
         text: article.text_content.to_string(),
     })
@@ -367,6 +435,28 @@ impl Extractor for Trafilatura {
             .ok()?
             .content_html
             .map(Found::of_html)
+    }
+
+    /// It keeps the tree as it was handed, its backup from before its
+    /// cleaning, which answers the fallback with no copy.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ADR 0138: re-wraps the untouched tree rs-trafilatura took through into_inner"
+    )]
+    fn try_main_text_keeping(&self, document: ParsedHtml, url: &str) -> MainText {
+        let (untouched, extracted) = rs_trafilatura::extract_document_keeping_with_options(
+            document.into_inner(),
+            &Self::options(url),
+        );
+        if let Some(found) = extracted
+            .ok()
+            .and_then(|extracted| extracted.content_html)
+            .map(Found::of_html)
+            .filter(Found::has_text)
+        {
+            return MainText::Found(found.text);
+        }
+        MainText::Missed(ParsedHtml::from_document(untouched))
     }
 
     /// It keeps the tree as it was handed, its backup from before its

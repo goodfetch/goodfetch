@@ -2,9 +2,11 @@
 //! when their titles and the text of their main content match, white space
 //! aside, whatever else differs; no owned code is mocked (ADR 0062).
 
+use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
 use rstest::rstest;
+use sha2::{Digest as _, Sha256};
 
-use crate::{Chosen, Document, Serialization, page_signature};
+use crate::{Attempts, BuiltIn, Chosen, Document, Extractor, Found, Serialization, page_signature};
 
 const URL: &str = "https://kites.test/events/2026/10";
 
@@ -97,4 +99,94 @@ fn a_page_with_no_main_content_is_signed_by_its_title() {
     );
     assert_eq!(one, other);
     assert_ne!(one, titled);
+    let expected: [u8; 32] = Sha256::digest(b"Menu\0").into();
+    assert_eq!(one, expected);
+}
+
+/// Independent reference SHA-256 of `<title>\0<main_text>` proves bit-identical
+/// signatures for Unicode whitespace collapsing in main text, ASCII-only
+/// whitespace collapsing in title (preserving U+00A0), landmark fallback across
+/// both `Retry` and `SingleAttempt`, and non-absolute URLs such as `about:blank`.
+#[test]
+fn page_signature_matches_sha256_reference_across_whitespace_fallback_and_non_absolute_urls() {
+    let sha = |expected: &str| -> [u8; 32] { Sha256::digest(expected.as_bytes()).into() };
+
+    // Unicode whitespace (NBSP, em-space, newline, tab) collapses in main text
+    // while NBSP in title is preserved.
+    let unicode_html = "<!doctype html><html><head><title>  Kite\u{a0}club \n </title></head>\
+        <body><main><article><p>Alpha\u{a0}beta\u{2003}\tgamma\n\ndelta.</p> \
+        <p>Every kite meeting of the club is listed here, with its field and its time, \
+        so that members can plan a weekend of flying together.</p></article></main></body></html>";
+    let expected_body = "Alpha beta gamma delta. Every kite meeting of the club is listed here, \
+        with its field and its time, so that members can plan a weekend of flying together.";
+    assert_eq!(
+        signature(unicode_html, URL),
+        sha(&format!("Kite\u{a0}club\0{expected_body}"))
+    );
+    // Non-absolute URLs such as `about:blank` fall back cleanly to no base URL.
+    assert_eq!(
+        signature(unicode_html, "about:blank"),
+        signature(unicode_html, URL)
+    );
+    assert_eq!(
+        signature(unicode_html, "mailto:club@kites.test"),
+        signature(unicode_html, URL)
+    );
+
+    // Landmark fallback: Readability finds nothing in a lone button, so both
+    // Retry and SingleAttempt fall back to text outside landmarks with 0 tree copies.
+    let button_html = "<!doctype html><html><head><title>Kites</title></head>\
+        <body><button>  Fly\u{a0}the\tkite  </button></body></html>";
+    for attempts in [Attempts::Retry, Attempts::SingleAttempt] {
+        let work = CountedWork::default();
+        let extractor = Chosen {
+            built_in: BuiltIn::DomSmoothie,
+            attempts,
+        }
+        .extractor();
+        let digest = page_signature(
+            &Document {
+                html: button_html,
+                url: URL,
+                base_url: URL,
+                serialization: Serialization::Served,
+            },
+            extractor,
+            &work,
+        );
+        assert_eq!(digest, sha("Kites\0Fly the kite"));
+        assert_eq!(work.read(Row::PageTreeCopies), 0);
+        assert_eq!(work.read(Row::PageReadabilityRuns), 1);
+    }
+}
+
+/// `page_signature` uses `Extractor::main_text` when an implementation provides
+/// a text-focused override, while custom implementations that only implement
+/// `main_content` keep working via the defaulted method.
+#[test]
+fn page_signature_uses_text_focused_extractor_path_when_provided() {
+    struct TextOnly;
+
+    impl Extractor for TextOnly {
+        fn main_content(&self, _document: ParsedHtml, _url: &str) -> Option<Found> {
+            panic!("page_signature must use Extractor::main_text when available");
+        }
+
+        fn main_text(&self, _document: ParsedHtml, _url: &str) -> Option<String> {
+            Some("  Focused\u{a0}text  ".to_owned())
+        }
+    }
+
+    let digest = page_signature(
+        &Document {
+            html: "<html><head><title>Title</title></head><body><p>Body</p></body></html>",
+            url: URL,
+            base_url: URL,
+            serialization: Serialization::Served,
+        },
+        &TextOnly,
+        &CountedWork::default(),
+    );
+    let expected: [u8; 32] = Sha256::digest(b"Title\0Focused text").into();
+    assert_eq!(digest, expected);
 }

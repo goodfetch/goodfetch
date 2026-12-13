@@ -6,7 +6,7 @@
 // own `WebSocket`, with no Node built-in, so a browser's runtime can carry
 // it too.
 import { WEBSOCKET_SUBPROTOCOL } from "./generated/connection.ts";
-import type { Transport } from "./rpc.ts";
+import { registerBufferedBytes, type Transport } from "./rpc.ts";
 
 /** What opening a WebSocket to a Daemon takes. */
 export interface WebSocketOpenOptions {
@@ -148,9 +148,9 @@ export function transportOfWebSocket(socket: WebSocket): Transport {
       socket.close();
     },
   });
-  return {
-    readable,
-    writable,
-    bufferedBytes: () => (socket.readyState === WebSocket.OPEN ? socket.bufferedAmount : 0),
-  };
+  const transport: Transport = { readable, writable };
+  registerBufferedBytes(transport, () =>
+    socket.readyState === WebSocket.OPEN ? socket.bufferedAmount : 0,
+  );
+  return transport;
 }

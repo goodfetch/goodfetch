@@ -68,15 +68,19 @@ export function phaseExceeded(
  * to write, newline-delimited JSON-RPC each way. An Attached engine's stdio
  * gives one, and so does the Scripted engine's in-process player.
  */
-export type Transport = ReadableWritablePair<Uint8Array, Uint8Array> & {
-  /**
-   * Bytes already handed to the underlying transport that have not yet drained
-   * to the peer (such as `WebSocket.bufferedAmount`). `Channel` counts these
-   * alongside bytes still pending in `writable` when enforcing
-   * `maxQueuedWriteBytes`.
-   */
-  readonly bufferedBytes?: (() => number) | undefined;
-};
+export type Transport = ReadableWritablePair<Uint8Array, Uint8Array>;
+
+const TRANSPORT_BUFFERED_BYTES = new WeakMap<Transport, () => number>();
+
+/**
+ * Registers an internal reader for unsent bytes buffered inside `transport`
+ * (such as `WebSocket.bufferedAmount`) without widening the public `Transport`
+ * type. `Channel` counts these alongside bytes pending in `writable` when
+ * enforcing `maxQueuedWriteBytes`.
+ */
+export function registerBufferedBytes(transport: Transport, bufferedBytes: () => number): void {
+  TRANSPORT_BUFFERED_BYTES.set(transport, bufferedBytes);
+}
 
 /** How the engine's side of a transport ended. */
 export type TransportEnd =
@@ -380,7 +384,7 @@ function linkOf(transport: Transport): Link {
   return {
     writer: transport.writable.getWriter(),
     reader: transport.readable.getReader(),
-    bufferedBytes: transport.bufferedBytes,
+    bufferedBytes: TRANSPORT_BUFFERED_BYTES.get(transport),
     writeFailure: undefined,
     readingStopped: undefined,
   };

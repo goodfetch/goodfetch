@@ -685,7 +685,6 @@ pub fn is_inconclusive_vendor_reason(reason: &str) -> bool {
             | "internal-error"
             | "timeout"
             | "vendor_error"
-            | "no_verdict"
     ) || lower.contains("quota")
         || lower.contains("unreachable")
         || lower.contains("rate_limit")
@@ -1324,19 +1323,38 @@ pub fn validate_adr0150_wording(text: &str, location: &str) -> Vec<Adr0150Violat
     violations
 }
 
-/// Validates every free-text field inside [`AntibotW8TrialEvidence`] against ADR 0150.
+/// Validates every free-text field inside [`AntibotW8TrialEvidence`] (and the
+/// trial's optional `failed_reason`) against ADR 0150.
 #[must_use]
 pub fn validate_w8_trial_wording(
     evidence: &AntibotW8TrialEvidence,
+    failed_reason: Option<&str>,
     context: &str,
 ) -> Vec<Adr0150Violation> {
     let mut violations = Vec::new();
+    if let Some(reason) = failed_reason {
+        violations.extend(validate_adr0150_wording(
+            reason,
+            &format!("{context}:failed_reason"),
+        ));
+    }
     for task in &evidence.task_outcomes {
-        if let Some(reason) = &task.reason {
-            violations.extend(validate_adr0150_wording(
-                reason,
-                &format!("{context}:{}:reason", task.task_id),
-            ));
+        for (field_name, value) in [
+            ("vendor", task.vendor.as_deref()),
+            ("detector", task.detector.as_deref()),
+            ("oracle_outcome", task.oracle_outcome.as_deref()),
+            (
+                "vendor_verdict_outcome",
+                task.vendor_verdict_outcome.as_deref(),
+            ),
+            ("reason", task.reason.as_deref()),
+        ] {
+            if let Some(text) = value {
+                violations.extend(validate_adr0150_wording(
+                    text,
+                    &format!("{context}:{}:{field_name}", task.task_id),
+                ));
+            }
         }
         for finding in &task.findings {
             violations.extend(validate_adr0150_wording(

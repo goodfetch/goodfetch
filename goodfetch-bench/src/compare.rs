@@ -2741,15 +2741,20 @@ fn evaluate_trial_verification(
     w8_verdict: Option<&crate::witness::antibot_w8::W8TrialVerdict>,
 ) -> (u64, u64, bool, bool, Option<String>) {
     if let Some(v) = w8_verdict {
-        let err = adapter_ok.then(|| v.failure_reason.clone()).flatten();
+        let err = v.failure_reason.clone();
         if !v.eligibility.is_eligible() {
             return (0, 0, false, false, err);
         }
+        let verified_tasks = if adapter_ok && v.same_work_ok {
+            v.verified_tasks
+        } else {
+            0
+        };
         return (
-            v.verified_tasks,
+            verified_tasks,
             v.false_success_count,
-            v.same_work_ok,
-            v.ok,
+            adapter_ok && v.same_work_ok,
+            adapter_ok && v.ok,
             err,
         );
     }
@@ -6286,5 +6291,130 @@ done\n",
             start_err,
             MicroError::Host(crate::types::HostError::QuietWindowExpired { .. })
         ));
+    }
+
+    #[test]
+    fn evaluate_trial_verification_zeros_w8_verified_results_on_failure_and_preserves_reason() {
+        use crate::antibot_w8::{
+            AntibotW8TrialEvidence, W8_SCENARIO_NAME, default_dimensions_for_arm,
+        };
+        use crate::types::WitnessEligibility;
+        use crate::witness::antibot_w8::W8TrialVerdict;
+
+        let spec = AdapterTrialSpec {
+            scenario: W8_SCENARIO_NAME.to_owned(),
+            seed_url: "http://2.access.test:18080/probe".to_owned(),
+            proving_ground_addr: "127.0.0.1:18080".to_owned(),
+            expected_pages: 3,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Default,
+            profile_name: "base-default".to_owned(),
+            respect_robots: false,
+            render_js: true,
+            extract_main_content: false,
+            timeout_ms: 30_000,
+            extra: BTreeMap::new(),
+        };
+        let dims = default_dimensions_for_arm("collie", GuaranteeAxis::Default, Some(159));
+        let empty_ev = AntibotW8TrialEvidence::from_task_outcomes(dims, Vec::new());
+
+        // 1. `!adapter_ok` must zero verified_results and preserve failure_reason.
+        let crashed_verdict = W8TrialVerdict {
+            ok: false,
+            same_work_ok: true,
+            verified_tasks: 3,
+            false_success_count: 0,
+            eligibility: WitnessEligibility::Eligible,
+            evidence: empty_ev.clone(),
+            failure_reason: Some("arm `collie` reported ok=false".to_owned()),
+            same_work_failure_reason: None,
+        };
+        let (verified, false_succ, same_work, oracle_ok, err) = evaluate_trial_verification(
+            "collie",
+            W8_SCENARIO_NAME,
+            &spec,
+            false,
+            3,
+            3,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&crashed_verdict),
+        );
+        assert_eq!(verified, 0);
+        assert_eq!(false_succ, 0);
+        assert!(!same_work);
+        assert!(!oracle_ok);
+        assert_eq!(err.as_deref(), Some("arm `collie` reported ok=false"));
+
+        // 2. `!same_work_ok` with `adapter_ok == true` must zero verified_results.
+        let partial_verdict = W8TrialVerdict {
+            ok: false,
+            same_work_ok: false,
+            verified_tasks: 2,
+            false_success_count: 1,
+            eligibility: WitnessEligibility::Eligible,
+            evidence: empty_ev.clone(),
+            failure_reason: Some("missing task".to_owned()),
+            same_work_failure_reason: Some("probe_not_run".to_owned()),
+        };
+        let (verified, false_succ, same_work, oracle_ok, err) = evaluate_trial_verification(
+            "collie",
+            W8_SCENARIO_NAME,
+            &spec,
+            true,
+            2,
+            2,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&partial_verdict),
+        );
+        assert_eq!(verified, 0);
+        assert_eq!(false_succ, 1);
+        assert!(!same_work);
+        assert!(!oracle_ok);
+        assert_eq!(err.as_deref(), Some("missing task"));
+
+        // 3. ADR 0150 Ineligible with `!adapter_ok` must still preserve failure_reason.
+        let ineligible_verdict = W8TrialVerdict {
+            ok: false,
+            same_work_ok: false,
+            verified_tasks: 1,
+            false_success_count: 0,
+            eligibility: WitnessEligibility::Ineligible {
+                reason: "ADR 0150 wording violation".to_owned(),
+            },
+            evidence: empty_ev,
+            failure_reason: Some("ADR 0150 wording violation on arm `rogue`".to_owned()),
+            same_work_failure_reason: None,
+        };
+        let (verified, false_succ, same_work, oracle_ok, err) = evaluate_trial_verification(
+            "rogue",
+            W8_SCENARIO_NAME,
+            &spec,
+            false,
+            1,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&ineligible_verdict),
+        );
+        assert_eq!(verified, 0);
+        assert_eq!(false_succ, 0);
+        assert!(!same_work);
+        assert!(!oracle_ok);
+        assert!(
+            err.as_deref()
+                .is_some_and(|r| r.contains("ADR 0150 wording violation"))
+        );
     }
 }

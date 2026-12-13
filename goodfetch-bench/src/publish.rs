@@ -2942,6 +2942,10 @@ fn validate_report_and_trials(
         });
     }
 
+    for trial in trials {
+        validate_w8_trial_wording_for_publish(trial)?;
+    }
+
     let trial_blocks_by_cell = validate_active_trials(&active_trials)?;
     validate_view_cells(recomputed_views, &trial_blocks_by_cell, min_blocks)?;
 
@@ -3065,17 +3069,32 @@ fn validate_active_trials<'a>(
     Ok(trial_blocks_by_cell)
 }
 
-fn validate_w8_trial_for_publish(trial: &Layer3TrialRecord) -> Result<bool, PublishError> {
-    let Some(w8) = trial.antibot_w8.as_ref() else {
-        return Ok(false);
-    };
+fn validate_w8_trial_wording_for_publish(trial: &Layer3TrialRecord) -> Result<(), PublishError> {
     let context = format!(
         "{} ({}/{})",
         trial.key.attempt_id, trial.family, trial.key.arm
     );
-    if let Some(violation) = crate::antibot_w8::validate_w8_trial_wording(w8, &context)
+    if let Some(w8) = trial.antibot_w8.as_ref() {
+        if let Some(violation) = crate::antibot_w8::validate_w8_trial_wording(
+            w8,
+            trial.failed_reason.as_deref(),
+            &context,
+        )
         .into_iter()
         .next()
+        {
+            return Err(PublishError::Adr0150WordingViolation {
+                family: violation.family,
+                matched: violation.matched,
+                location: violation.location,
+            });
+        }
+    } else if crate::antibot_w8::is_w8_scenario(&trial.family)
+        && let Some(reason) = trial.failed_reason.as_deref()
+        && let Some(violation) =
+            crate::antibot_w8::validate_adr0150_wording(reason, &format!("{context}:failed_reason"))
+                .into_iter()
+                .next()
     {
         return Err(PublishError::Adr0150WordingViolation {
             family: violation.family,
@@ -3083,7 +3102,18 @@ fn validate_w8_trial_for_publish(trial: &Layer3TrialRecord) -> Result<bool, Publ
             location: violation.location,
         });
     }
-    Ok(w8.rung2_inconclusive > 0
+    Ok(())
+}
+
+fn validate_w8_trial_for_publish(trial: &Layer3TrialRecord) -> Result<bool, PublishError> {
+    validate_w8_trial_wording_for_publish(trial)?;
+    let Some(w8) = trial.antibot_w8.as_ref() else {
+        return Ok(false);
+    };
+    Ok(!trial.timed_out
+        && w8.rung1_verified == w8.rung1_total
+        && w8.tasks_inconclusive == w8.rung2_inconclusive
+        && w8.rung2_inconclusive > 0
         && w8.tasks_refuted == 0
         && trial.same_work_ok
         && trial.false_success_count == 0
@@ -5320,5 +5350,92 @@ mod tests {
             validate_active_trials(&[&bad_wording]),
             Err(PublishError::Adr0150WordingViolation { .. })
         ));
+
+        // 4. Timed-out W8 trial must NOT publish even when Rung 2 is inconclusive.
+        let mut timed_out =
+            make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+        timed_out.timed_out = true;
+        assert!(matches!(
+            validate_active_trials(&[&timed_out]),
+            Err(PublishError::FailedSameWork { .. })
+        ));
+
+        // 5. Rung 2 inconclusive must NEVER mask unverified Rung 1 tasks (e.g. Unavailable or Inconclusive).
+        let mut mixed_r1_unavail =
+            make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+        let dims = mixed_r1_unavail
+            .antibot_w8
+            .as_ref()
+            .unwrap()
+            .dimensions
+            .clone();
+        mixed_r1_unavail.antibot_w8 = Some(AntibotW8TrialEvidence::from_task_outcomes(
+            dims.clone(),
+            vec![
+                W8TaskOutcome {
+                    task_id: "access/2".to_owned(),
+                    rung: ChallengeRung::Rung1Local,
+                    vendor: None,
+                    detector: Some("probe".to_owned()),
+                    outcome: W8VerificationOutcome::Unavailable,
+                    oracle_outcome: None,
+                    vendor_verdict_outcome: None,
+                    reason: Some("probe_unavailable".to_owned()),
+                    findings: Vec::new(),
+                },
+                W8TaskOutcome {
+                    task_id: "challenges/1".to_owned(),
+                    rung: ChallengeRung::Rung2Online,
+                    vendor: Some("turnstile".to_owned()),
+                    detector: None,
+                    outcome: W8VerificationOutcome::Inconclusive,
+                    oracle_outcome: Some("failed".to_owned()),
+                    vendor_verdict_outcome: Some("inconclusive".to_owned()),
+                    reason: Some("out_of_quota".to_owned()),
+                    findings: Vec::new(),
+                },
+            ],
+        ));
+        assert!(matches!(
+            validate_active_trials(&[&mixed_r1_unavail]),
+            Err(PublishError::FailedSameWork { .. })
+        ));
+
+        // 6. ADR 0150 wording violations in failed_reason, vendor, detector, oracle_outcome,
+        //    or vendor_verdict_outcome must all fail closed.
+        let mut bad_failed_reason =
+            make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+        bad_failed_reason.failed_reason = Some("unblocker proxy refused".to_owned());
+        assert!(matches!(
+            validate_active_trials(&[&bad_failed_reason]),
+            Err(PublishError::Adr0150WordingViolation { .. })
+        ));
+
+        for field_case in [
+            "vendor",
+            "detector",
+            "oracle_outcome",
+            "vendor_verdict_outcome",
+        ] {
+            let mut bad_field =
+                make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+            let task = &mut bad_field.antibot_w8.as_mut().unwrap().task_outcomes[0];
+            match field_case {
+                "vendor" => task.vendor = Some("undetectable-vendor".to_owned()),
+                "detector" => task.detector = Some("bypass-detector".to_owned()),
+                "oracle_outcome" => task.oracle_outcome = Some("evade bot detection".to_owned()),
+                "vendor_verdict_outcome" => {
+                    task.vendor_verdict_outcome = Some("passed cloudflare".to_owned());
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(
+                    validate_active_trials(&[&bad_field]),
+                    Err(PublishError::Adr0150WordingViolation { .. })
+                ),
+                "expected Adr0150WordingViolation for field `{field_case}`"
+            );
+        }
     }
 }

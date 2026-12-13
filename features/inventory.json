@@ -4340,7 +4340,7 @@
     {
       "id": "error:session_persistence_failed",
       "kind": "error",
-      "area": null,
+      "area": 5,
       "milestone": null,
       "status": "active",
       "products": [

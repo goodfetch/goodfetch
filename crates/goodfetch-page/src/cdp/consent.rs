@@ -23,7 +23,12 @@ pub(crate) enum ConsentEvent {
     /// The URL of `frame` changed within its document.
     WithinDocument { frame: String },
     /// `frame` detached.
-    FrameDetached { frame: String },
+    FrameDetached {
+        frame: String,
+        /// `true` when the frame was removed from the page rather than swapped
+        /// into a new process (`Page.frameDetached` `reason != "swap"`).
+        removed: bool,
+    },
     /// A world's binding `name` was called with `payload` in the world
     /// whose context is `context`.
     BindingCalled {
@@ -46,6 +51,7 @@ impl ConsentEvent {
         } else if let Some(detached) = event.read::<page::FrameDetachedEvent>() {
             Some(Self::FrameDetached {
                 frame: detached.frame_id,
+                removed: detached.reason != page::FrameDetachedReason::Swap,
             })
         } else {
             event

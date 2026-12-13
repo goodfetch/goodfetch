@@ -46,6 +46,7 @@ mod lending;
 #[cfg(test)]
 mod live_run;
 pub mod locator;
+pub mod navigation_provenance;
 pub mod noindex;
 mod page_children;
 mod page_events;
@@ -96,7 +97,7 @@ pub use proxy::{
 };
 pub use recovery::{is_login_path, is_login_redirect};
 pub use sessions::open_signing_plan;
-pub use trace::provenance;
+pub use trace::{provenance, provenance_with};
 
 /// What every relay of a browser's connections holds to, which Foxhound's
 /// light-browser bridge is one of: its deadlines and its accept loop.

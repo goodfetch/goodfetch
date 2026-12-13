@@ -604,6 +604,7 @@ impl Sessions {
                     run_index: open.run_index.clone(),
                     audit: run.engine.audit().clone(),
                     accepted_consent: Arc::clone(&open.accepted_consent),
+                    navigation_provenance: run.navigation_provenance.clone(),
                 },
                 &sheets,
                 &taken_in.walls,
@@ -867,11 +868,15 @@ impl Sessions {
         }
         let _ = self.index.remove_page(page_id);
         self.close_page_owners(std::slice::from_ref(page_id));
+        let pruned = page.run.navigation_provenance.drain_and_prune_page(page_id);
         let sessions = self.clone();
         let span = page.run.identity.span().clone();
         let page_id_owned = page_id.clone();
         open.owner.spawn(
             async move {
+                if !pruned.is_empty() {
+                    crate::recovery::emit_pruned_page_provenance(&page.run, pruned).await;
+                }
                 match effect {
                     PageEffect::Close => {
                         page.driver.close().await;
@@ -969,6 +974,8 @@ impl Sessions {
         // included, serves the next request under its value.
         session.interception.replace_worker_value(value.clone());
         page.driver.replace_value(value);
+        drop(state);
+        crate::recovery::flush_and_prune_page_provenance(&page.run, page_id).await;
         Ok(next)
     }
 

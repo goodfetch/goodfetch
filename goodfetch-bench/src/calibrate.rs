@@ -742,6 +742,8 @@ fn evaluate_aa_standing_series_with_metric(
             let cand_peak = ((100_000_000.0_f64 * scale).round().max(1.0)) as u64;
             arm_a.usage.peak_memory_bytes = Metric::Measured(100_000_000);
             arm_b.usage.peak_memory_bytes = Metric::Measured(cand_peak);
+            arm_a.usage.memory_sample.sum_pss_bytes = Metric::Measured(100_000_000);
+            arm_b.usage.memory_sample.sum_pss_bytes = Metric::Measured(cand_peak);
         }
         records.push(arm_a);
         records.push(arm_b);
@@ -798,6 +800,8 @@ fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Lay
             processes_observed: 1,
             wall_seconds,
         },
+        client_usage: None,
+        external_service_charge_usd: None,
         surviving_children: 0,
         open_loop: None,
         latency_histogram: None,

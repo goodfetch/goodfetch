@@ -583,6 +583,14 @@ pub struct MemorySample {
     /// Legacy lifetime maximum RSS (`ru_maxrss` / `VmHWM` / Win32 peak job memory);
     /// strictly separate from `sum(PSS)` and simultaneous working set.
     pub max_rss_bytes: Metric<u64>,
+    /// Idle baseline/history memory in bytes, preserved strictly separate from
+    /// simultaneous active `sum(PSS)`, group peak, and maximum child RSS (`#4789`).
+    #[serde(default = "metric_not_applicable_u64")]
+    pub idle_memory_bytes: Metric<u64>,
+}
+
+const fn metric_not_applicable_u64() -> Metric<u64> {
+    Metric::NotApplicable
 }
 
 impl Default for MemorySample {
@@ -604,6 +612,7 @@ impl MemorySample {
             phys_footprint_bytes: Metric::NotApplicable,
             private_working_set_bytes: Metric::NotApplicable,
             max_rss_bytes: Metric::NotApplicable,
+            idle_memory_bytes: Metric::NotApplicable,
         }
     }
 }

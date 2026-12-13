@@ -269,6 +269,14 @@ pub struct Layer3TrialRecord {
     pub failed_reason: Option<String>,
     /// Externally measured whole-process-tree resource usage from `HostBackend`.
     pub usage: ProcessTreeUsage,
+    /// Optional separate client-process resource usage (for example a TypeScript
+    /// or Python driver process outside the engine tree) charged alongside `usage` (`#4789`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_usage: Option<ProcessTreeUsage>,
+    /// Optional external/third-party service charge in USD (proxy, API, or model fee),
+    /// kept strictly separate from normalized compute and dedicated host rental (`#4789`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_service_charge_usd: Option<crate::types::Metric<f64>>,
     /// Surviving child process count after teardown (`0` required).
     #[serde(default)]
     pub surviving_children: u32,
@@ -361,6 +369,20 @@ impl Layer3TrialRecord {
     #[must_use]
     pub fn is_descriptive_site_ledger(&self) -> bool {
         crate::types::is_descriptive_site_ledger_family(&self.family)
+    }
+
+    /// Returns `true` when this trial passed correctness, witness, and teardown
+    /// checks without failing or timing out, so its `verified_results` may enter
+    /// the verified delivery divisor (`#4789`).
+    #[must_use]
+    pub fn is_verified_delivery(&self) -> bool {
+        !self.timed_out
+            && self.same_work_ok
+            && self.oracle_ok
+            && self.witness_eligibility.is_eligible()
+            && self.failed_reason.is_none()
+            && self.surviving_children == 0
+            && self.verified_results > 0
     }
 
     /// Returns `true` when the trial failed, timed out, violated `same_work`,

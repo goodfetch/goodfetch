@@ -1376,6 +1376,8 @@ fn synthesize_baseline_0_layer3_trials(
                         },
                         processes_observed: 1,
                     },
+                    client_usage: None,
+                    external_service_charge_usd: None,
                     surviving_children: 0,
                     open_loop: None,
                     latency_histogram: None,

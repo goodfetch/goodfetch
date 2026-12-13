@@ -651,6 +651,8 @@ fn synthetic_collie_trial_with_axes(
             processes_observed: 1,
             wall_seconds: wall_ms / 1_000.0,
         },
+        client_usage: None,
+        external_service_charge_usd: None,
         surviving_children: 0,
         open_loop: None,
         latency_histogram: None,

@@ -56,7 +56,7 @@ use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey};
 use crate::types::ExecutionClass;
 pub use crate::views::{COMPLETION_FEASIBILITY_FLOOR, FeasibilityStatus};
-use crate::views::{ComputeRateCard, geometric_mean};
+use crate::views::{ComputeRateCard, TrialResourceAccumulator, geometric_mean};
 
 /// Minimum number of paired blocks `B` permitted for exploratory `dev-isolated` runs.
 pub const MIN_EXPLORATORY_BLOCKS: usize = 5;
@@ -498,6 +498,7 @@ impl PairedStatsConfig {
         let mut block_pairs: Vec<(BlockArmMetric, BlockArmMetric)> =
             Vec::with_capacity(blocks_total);
 
+        let mut any_metric_unavailable = false;
         for block_id in &paired_block_ids {
             let c_recs = &cand_blocks[block_id];
             let r_recs = &rival_blocks[block_id];
@@ -510,6 +511,9 @@ impl PairedStatsConfig {
             invalidation = invalidation
                 .combine(&c_metric.invalidation)
                 .combine(&r_metric.invalidation);
+            if c_metric.metric_unavailable || r_metric.metric_unavailable {
+                any_metric_unavailable = true;
+            }
             if !c_metric.failed {
                 cand_ok += 1;
                 if let Some(v) = c_metric.block_value {
@@ -632,6 +636,18 @@ impl PairedStatsConfig {
                 "candidate failure rate {:.1}% exceeds {:.0}% reliability threshold ({cand_ok}/{blocks_total} blocks ok)",
                 failure_rate * 100.0,
                 MAX_FAILURE_RATE_RELIABLE * 100.0
+            );
+            return base;
+        }
+
+        if any_metric_unavailable {
+            base.verdict = StandingVerdict::Inconclusive;
+            base.publishable = false;
+            base.candidate_absolute = None;
+            base.rival_absolute = None;
+            base.reason = format!(
+                "unavailable_rank: required input, sample, or rate-card price missing for `{}`",
+                metric.label()
             );
             return base;
         }
@@ -847,6 +863,7 @@ fn record_build_label(rec: &Layer3TrialRecord) -> String {
 #[derive(Clone, Debug)]
 struct BlockArmMetric {
     failed: bool,
+    metric_unavailable: bool,
     invalidation: InvalidationState,
     block_value: Option<f64>,
 }
@@ -1507,53 +1524,83 @@ fn summarize_block_arm(
     rate_card: &ComputeRateCard,
 ) -> BlockArmMetric {
     let mut invalidation = InvalidationState::Valid;
-    let mut failed = false;
+    let mut correctness_failed = false;
+    let mut any_trial_failed = false;
     let mut block_window_ms = 0.0_f64;
     let mut total_verified = 0_u64;
-    let mut total_cpu = 0.0_f64;
-    let mut saw_cpu = false;
-    let mut total_ram = 0.0_f64;
-    let mut saw_ram = false;
-    let mut peak_mem: Option<u64> = None;
+    let mut resources = TrialResourceAccumulator::default();
+    let mut peak_sum_pss: Option<u64> = None;
+    let mut missing_sum_pss = false;
 
     for &rec in records {
         invalidation = invalidation.combine(&rec.invalidation);
+        if !rec.same_work_ok
+            || !rec.oracle_ok
+            || !rec.witness_eligibility.is_eligible()
+            || rec.surviving_children > 0
+        {
+            correctness_failed = true;
+        }
         if rec.is_failed_or_disqualified() {
-            failed = true;
+            any_trial_failed = true;
         }
         if rec.window_ms.is_finite() && rec.window_ms > block_window_ms {
             block_window_ms = rec.window_ms;
         }
-        total_verified = total_verified.saturating_add(rec.verified_results);
-        if let Some(cpu) = rec.usage.cpu.copied_value() {
-            total_cpu += cpu.total_seconds().max(0.0);
-            saw_cpu = true;
+        if rec.is_verified_delivery() {
+            total_verified = total_verified.saturating_add(rec.verified_results);
         }
-        if let Some(ram) = rec.usage.ram_gb_seconds.copied_value() {
-            total_ram += ram.max(0.0);
-            saw_ram = true;
-        }
-        if let Some(peak) = rec.usage.peak_memory_bytes.copied_value() {
-            peak_mem = Some(peak_mem.map_or(peak, |p| p.max(peak)));
+        resources.record_trial(rec);
+        // Only simultaneous tree `sum(PSS)` feeds `PeakMemoryBytes` ranking (#4789);
+        // never fall back to `cgroup_peak_bytes`, `max_rss_bytes`, `idle_memory_bytes`,
+        // generic `peak_memory_bytes`, or zero.
+        if let Some(pss) = rec.usage.memory_sample.sum_pss_bytes.copied_value() {
+            let client_pss = rec
+                .client_usage
+                .as_ref()
+                .and_then(|c| c.memory_sample.sum_pss_bytes.copied_value())
+                .unwrap_or(0);
+            let combined = pss.saturating_add(client_pss);
+            peak_sum_pss = Some(peak_sum_pss.map_or(combined, |p| p.max(combined)));
+        } else {
+            missing_sum_pss = true;
         }
     }
 
-    let block_value = if failed {
+    let is_cost_metric = matches!(
+        metric,
+        PrimaryMetric::ComputeDensityUsdPer1k | PrimaryMetric::DedicatedUsdPer1k
+    );
+    // For cost metrics, a block that produced verified deliveries alongside failed/timed-out
+    // attempts (with zero correctness violation) charges ALL attempts in the numerator and
+    // divides strictly by verified deliveries (#4789).
+    let arm_failed = if is_cost_metric {
+        correctness_failed || total_verified == 0
+    } else {
+        any_trial_failed || total_verified == 0
+    };
+
+    let pss_arg = (!missing_sum_pss).then_some(peak_sum_pss).flatten();
+
+    let block_value = if arm_failed {
         None
     } else {
         aggregate_block_metric(
             metric,
             block_window_ms,
             total_verified,
-            saw_cpu.then_some(total_cpu),
-            saw_ram.then_some(total_ram),
-            peak_mem,
+            resources.total_cpu_seconds(),
+            resources.total_ram_gb_seconds(),
+            pss_arg,
             rate_card,
         )
     };
 
+    let metric_unavailable = !arm_failed && block_value.is_none();
+
     BlockArmMetric {
-        failed: failed || block_value.is_none(),
+        failed: arm_failed,
+        metric_unavailable,
         invalidation,
         block_value,
     }
@@ -2355,6 +2402,8 @@ mod tests {
                 processes_observed: 1,
                 wall_seconds: window_ms / 1_000.0,
             },
+            client_usage: None,
+            external_service_charge_usd: None,
             surviving_children: 0,
             open_loop: None,
             latency_histogram: None,

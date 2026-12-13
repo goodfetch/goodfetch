@@ -10,6 +10,9 @@
 //!    `$/1,000 verified` from the versioned rate card (`"unknown"` when missing).
 //! 4. **View 4 (Normalized Compute-Density Economics):** `CPU·s / 1,000 verified`,
 //!    `RAM·GB·s / 1,000 verified`, and `$/1,000 verified` (`"unknown"` when missing).
+//!
+//! Size: one cohesive concern — ADR 0025 3+1 views, separated memory histories,
+//! external service charges, and per-origin fixed-rate work accounting.
 
 use std::collections::BTreeMap;
 
@@ -209,6 +212,138 @@ pub struct PerVerifiedView {
     pub ram_gb_seconds_per_verified: Option<f64>,
     /// Peak resident memory observed across the process tree (`memory.peak`).
     pub peak_memory_bytes: Metric<u64>,
+    /// Simultaneous process-tree proportional set size peak (`sum(PSS)`), the
+    /// promised memory ranking metric (`#4789`).
+    #[serde(default = "metric_not_applicable_u64")]
+    pub peak_sum_pss_bytes: Metric<u64>,
+    /// Group peak memory (`cgroup v2` `memory.peak`), kept strictly separate from `sum(PSS)` (`#4789`).
+    #[serde(default = "metric_not_applicable_u64")]
+    pub cgroup_peak_bytes: Metric<u64>,
+    /// Maximum child/lifetime RSS (`max_rss_bytes`), kept strictly separate from `sum(PSS)` (`#4789`).
+    #[serde(default = "metric_not_applicable_u64")]
+    pub max_child_rss_bytes: Metric<u64>,
+    /// Idle baseline/history memory, kept strictly separate from active peaks (`#4789`).
+    #[serde(default = "metric_not_applicable_u64")]
+    pub idle_memory_bytes: Metric<u64>,
+}
+
+const fn metric_not_applicable_u64() -> Metric<u64> {
+    Metric::NotApplicable
+}
+
+/// Separate external / third-party service charges (proxy, API, model fees),
+/// never blended into normalized compute density (View 4) or dedicated host
+/// rental (View 3) (Spec #4749, #4789).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExternalServiceChargesView {
+    /// Total external service charges across all attempts (including failures/retries/timeouts) in USD.
+    pub total_usd: CostValue,
+    /// External service charges per 1,000 verified results (`"unknown"` when missing or zero verified).
+    pub usd_per_1k_verified: CostValue,
+    /// Whether any trial in this cell declared external service usage.
+    pub applicable: bool,
+}
+
+impl ExternalServiceChargesView {
+    /// Default view when no external service charges apply.
+    #[must_use]
+    pub const fn not_applicable() -> Self {
+        Self {
+            total_usd: CostValue::unknown(),
+            usd_per_1k_verified: CostValue::unknown(),
+            applicable: false,
+        }
+    }
+}
+
+/// Per-origin fixed-rate pacing policy for one target site (`#4789`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OriginPacingPolicy {
+    /// Canonical origin identifier (for example `alpha.proving-ground.test`).
+    pub origin: String,
+    /// Minimum allowed interval between consecutive dispatches to this origin in milliseconds.
+    pub min_interval_ms: f64,
+    /// Maximum allowed concurrent in-flight requests to this origin.
+    pub max_in_flight: u32,
+}
+
+/// One timestamped request dispatch against a single origin under fixed-rate pacing (`#4789`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OriginDispatchTimestamp {
+    /// Target origin identifier.
+    pub origin: String,
+    /// Monotonic dispatch timestamp from window start in milliseconds.
+    pub dispatched_at_ms: f64,
+    /// Monotonic completion timestamp from window start in milliseconds.
+    pub completed_at_ms: f64,
+    /// `true` strictly for independently verified deliveries (divisor); `false` for failures/timeouts/retries.
+    pub verified: bool,
+    /// Whether this dispatch was a retry attempt.
+    pub is_retry: bool,
+}
+
+/// Per-origin pacing and achieved-rate summary (`#4789`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerOriginPacingReport {
+    /// Target origin identifier.
+    pub origin: String,
+    /// Configured minimum dispatch interval in milliseconds (`0.0` if undeclared).
+    pub policy_min_interval_ms: f64,
+    /// Total dispatch attempts (verified + failed + retries).
+    pub total_attempts: u64,
+    /// Retry dispatch attempts.
+    pub retry_attempts: u64,
+    /// Failed / unverified dispatch attempts.
+    pub failed_attempts: u64,
+    /// Verified deliveries for this origin.
+    pub verified_results: u64,
+    /// Minimum observed gap between consecutive dispatches to this origin (milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_min_gap_ms: Option<f64>,
+    /// Count of consecutive dispatches to this origin that violated `policy_min_interval_ms`.
+    pub pacing_violations: u64,
+    /// Achieved verified rate on this origin (`verified_results / span_seconds`), kept
+    /// strictly separate from CPU seconds and integrated memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_rate_per_sec: Option<f64>,
+}
+
+/// Complete fixed-rate work accounting summary keeping per-origin timestamps,
+/// achieved rate, CPU seconds, integrated memory, host rental, normalized compute,
+/// and external service charges strictly distinct (`#4789`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FixedRateWorkSummary {
+    /// Per-origin timestamp and policy compliance breakdown.
+    pub per_origin: BTreeMap<String, PerOriginPacingReport>,
+    /// Overall achieved verified delivery rate across the window (distinct from resource cost).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_verified_rate_per_sec: Option<f64>,
+    /// Total whole-tree + client-process CPU seconds across all attempts (including failures and retries).
+    pub total_cpu_seconds: Metric<f64>,
+    /// Total whole-tree + client-process integrated memory (`RAM·GB·s`) across all attempts.
+    pub total_ram_gb_seconds: Metric<f64>,
+    /// CPU seconds per 1,000 verified deliveries (`None` when zero verified or missing CPU).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_seconds_per_1k_verified: Option<f64>,
+    /// Integrated memory (`RAM·GB·s`) per 1,000 verified deliveries (`None` when zero verified or missing RAM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_gb_seconds_per_1k_verified: Option<f64>,
+    /// Normalized compute cost per 1,000 verified deliveries against the versioned rate card.
+    pub compute_usd_per_1k_verified: CostValue,
+    /// Actual dedicated host rental per 1,000 verified deliveries (kept separate from compute).
+    pub dedicated_host_usd_per_1k_verified: CostValue,
+    /// External / third-party service charges per 1,000 verified deliveries (kept separate from compute and host).
+    pub external_service_usd_per_1k_verified: CostValue,
+    /// Versioned rate card identifier applied.
+    pub rate_card_version: String,
+    /// Total dispatch attempts across all origins (including failures and retries).
+    pub total_attempts: u64,
+    /// Total verified deliveries used as the sole cost divisor.
+    pub verified_results: u64,
+    /// Whether any trial included separate client-process resource accounting.
+    pub includes_client_processes: bool,
+    /// `true` iff every observed origin was declared and recorded zero pacing violations.
+    pub all_origin_policies_respected: bool,
 }
 
 /// View 3 (ADR 0025): Dedicated host economics (`$/1,000 verified`).
@@ -291,6 +426,9 @@ pub struct CellThreePlusOneViews {
     pub view3_dedicated_host: DedicatedHostView,
     /// View 4: Normalized compute-density economics.
     pub view4_compute_density: ComputeDensityView,
+    /// Separate external / third-party service charges (`#4789`).
+    #[serde(default = "ExternalServiceChargesView::not_applicable")]
+    pub external_service_charges: ExternalServiceChargesView,
     /// Optional mean extraction F1 across active trials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_extraction_f1: Option<f64>,
@@ -445,9 +583,354 @@ pub fn build_views(
     Ok(views)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+enum SumState {
+    #[default]
+    Empty,
+    Sum(f64),
+    Missing,
+}
+
+impl SumState {
+    fn add(&mut self, value: f64) {
+        match self {
+            Self::Empty => *self = Self::Sum(value),
+            Self::Sum(acc) => *acc += value,
+            Self::Missing => {}
+        }
+    }
+
+    const fn mark_missing(&mut self) {
+        *self = Self::Missing;
+    }
+
+    const fn measured(self) -> Option<f64> {
+        match self {
+            Self::Sum(v) => Some(v),
+            Self::Empty | Self::Missing => None,
+        }
+    }
+}
+
+/// Shared fail-honest CPU, integrated RAM, and external-charge accumulator
+/// charging all attempts (including failures, retries, timeouts, and client
+/// processes) without coercing missing samples to zero (`#4789`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TrialResourceAccumulator {
+    cpu: SumState,
+    ram: SumState,
+    external_usd: SumState,
+    pub(crate) includes_client_processes: bool,
+}
+
+impl TrialResourceAccumulator {
+    pub(crate) fn record_trial(&mut self, rec: &Layer3TrialRecord) {
+        self.record_usage(&rec.usage);
+        if let Some(client) = &rec.client_usage {
+            self.includes_client_processes = true;
+            self.record_usage(client);
+        }
+        if let Some(ext) = &rec.external_service_charge_usd {
+            match ext {
+                Metric::Measured(v) | Metric::Partial { value: v, .. }
+                    if v.is_finite() && *v >= 0.0 =>
+                {
+                    self.external_usd.add(*v);
+                }
+                Metric::NotApplicable => {}
+                _ => self.external_usd.mark_missing(),
+            }
+        }
+    }
+
+    fn record_usage(&mut self, usage: &crate::types::ProcessTreeUsage) {
+        if let Some(cpu) = usage.cpu.copied_value() {
+            self.cpu.add(cpu.total_seconds().max(0.0));
+        } else {
+            self.cpu.mark_missing();
+        }
+        if let Some(ram) = usage.ram_gb_seconds.copied_value() {
+            self.ram.add(ram.max(0.0));
+        } else {
+            self.ram.mark_missing();
+        }
+    }
+
+    pub(crate) const fn total_cpu_seconds(&self) -> Option<f64> {
+        self.cpu.measured()
+    }
+
+    pub(crate) const fn total_ram_gb_seconds(&self) -> Option<f64> {
+        self.ram.measured()
+    }
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "verified counts fit cleanly within f64 exact integer range"
+    )]
+    pub(crate) fn external_service_view(&self, verified: u64) -> ExternalServiceChargesView {
+        match self.external_usd {
+            SumState::Empty => ExternalServiceChargesView::not_applicable(),
+            SumState::Missing => ExternalServiceChargesView {
+                total_usd: CostValue::unknown(),
+                usd_per_1k_verified: CostValue::unknown(),
+                applicable: true,
+            },
+            SumState::Sum(total_ext_usd) => ExternalServiceChargesView {
+                total_usd: CostValue::Usd(total_ext_usd),
+                usd_per_1k_verified: if verified > 0 {
+                    CostValue::Usd((total_ext_usd / verified as f64) * 1_000.0)
+                } else {
+                    CostValue::unknown()
+                },
+                applicable: true,
+            },
+        }
+    }
+}
+
+fn accumulate_peak_u64(
+    peak: &mut Option<u64>,
+    first_absent: &mut Option<Metric<u64>>,
+    saw_missing_among_measured: &mut bool,
+    sample: &Metric<u64>,
+) {
+    match sample {
+        Metric::Measured(v) | Metric::Partial { value: v, .. } => {
+            *peak = Some(peak.map_or(*v, |p| p.max(*v)));
+        }
+        absent => {
+            if matches!(absent, Metric::Missing(_) | Metric::Denied) {
+                *saw_missing_among_measured = true;
+            }
+            if first_absent.is_none() {
+                *first_absent = Some(absent.clone());
+            }
+        }
+    }
+}
+
+fn finalize_peak_u64(
+    peak: Option<u64>,
+    first_absent: Option<Metric<u64>>,
+    saw_missing_among_measured: bool,
+    metric_name: &str,
+) -> Metric<u64> {
+    match peak {
+        Some(v) if saw_missing_among_measured => Metric::Partial {
+            value: v,
+            reason: format!("one or more trials lacked a `{metric_name}` sample"),
+        },
+        Some(v) => Metric::Measured(v),
+        None => first_absent.unwrap_or(Metric::Missing(MissingReason::NoSamplesCollected)),
+    }
+}
+
+/// Evaluates per-origin pacing timestamps and fixed-rate resource/cost accounting
+/// across one or more origins with independent policies (`#4789`).
+///
+/// Charges all attempts (including failures, retries, and client processes) in
+/// CPU seconds, integrated memory, host wall time, and external service charges,
+/// while dividing strictly by verified deliveries.
+#[must_use]
 #[expect(
     clippy::too_many_lines,
-    reason = "cell aggregation computes all four ADR 0025 views in one pass over canonically grouped blocks"
+    clippy::cast_precision_loss,
+    reason = "fixed-rate work evaluation keeps per-origin pacing verification and resource/cost accounting cohesive"
+)]
+pub fn evaluate_fixed_rate_work(
+    policies: &[OriginPacingPolicy],
+    dispatches: &[OriginDispatchTimestamp],
+    trials: &[Layer3TrialRecord],
+    rate_card: &ComputeRateCard,
+) -> FixedRateWorkSummary {
+    let policy_map: BTreeMap<&str, &OriginPacingPolicy> =
+        policies.iter().map(|p| (p.origin.as_str(), p)).collect();
+    let mut by_origin: BTreeMap<&str, Vec<&OriginDispatchTimestamp>> = BTreeMap::new();
+    for p in policies {
+        by_origin.entry(p.origin.as_str()).or_default();
+    }
+    for d in dispatches {
+        by_origin.entry(d.origin.as_str()).or_default().push(d);
+    }
+
+    let mut per_origin = BTreeMap::new();
+    let mut all_origin_policies_respected = true;
+    let mut total_attempts = 0_u64;
+    let mut dispatch_verified = 0_u64;
+    let mut global_min_start = f64::INFINITY;
+    let mut global_max_end = f64::NEG_INFINITY;
+
+    for (origin, mut events) in by_origin {
+        events.sort_by(|a, b| a.dispatched_at_ms.total_cmp(&b.dispatched_at_ms));
+        let policy = policy_map.get(origin).copied();
+        let min_interval = policy.map_or(0.0, |p| p.min_interval_ms.max(0.0));
+        if policy.is_none() && !events.is_empty() {
+            all_origin_policies_respected = false;
+        }
+        let mut observed_min_gap: Option<f64> = None;
+        let mut violations = 0_u64;
+        let mut prev_dispatch: Option<f64> = None;
+        let mut origin_verified = 0_u64;
+        let mut origin_retries = 0_u64;
+        let mut origin_failed = 0_u64;
+        let mut origin_start = f64::INFINITY;
+        let mut origin_end = f64::NEG_INFINITY;
+
+        for ev in &events {
+            total_attempts = total_attempts.saturating_add(1);
+            if ev.is_retry {
+                origin_retries = origin_retries.saturating_add(1);
+            }
+            if ev.verified {
+                origin_verified = origin_verified.saturating_add(1);
+                dispatch_verified = dispatch_verified.saturating_add(1);
+            } else {
+                origin_failed = origin_failed.saturating_add(1);
+            }
+            if ev.dispatched_at_ms.is_finite() {
+                origin_start = origin_start.min(ev.dispatched_at_ms);
+                global_min_start = global_min_start.min(ev.dispatched_at_ms);
+                if let Some(prev) = prev_dispatch {
+                    let gap = (ev.dispatched_at_ms - prev).max(0.0);
+                    observed_min_gap = Some(observed_min_gap.map_or(gap, |g| g.min(gap)));
+                    if min_interval > 0.0 && gap + 1e-6 < min_interval {
+                        violations = violations.saturating_add(1);
+                    }
+                }
+                prev_dispatch = Some(ev.dispatched_at_ms);
+            }
+            if ev.completed_at_ms.is_finite() {
+                origin_end = origin_end.max(ev.completed_at_ms);
+                global_max_end = global_max_end.max(ev.completed_at_ms);
+            }
+        }
+        if violations > 0 {
+            all_origin_policies_respected = false;
+        }
+        let origin_span_secs =
+            if origin_end.is_finite() && origin_start.is_finite() && origin_end > origin_start {
+                (origin_end - origin_start) / 1_000.0
+            } else {
+                0.0
+            };
+        let achieved_rate_per_sec = (origin_verified > 0 && origin_span_secs > 0.0)
+            .then_some(origin_verified as f64 / origin_span_secs);
+
+        per_origin.insert(
+            origin.to_owned(),
+            PerOriginPacingReport {
+                origin: origin.to_owned(),
+                policy_min_interval_ms: min_interval,
+                total_attempts: events.len() as u64,
+                retry_attempts: origin_retries,
+                failed_attempts: origin_failed,
+                verified_results: origin_verified,
+                observed_min_gap_ms: observed_min_gap,
+                pacing_violations: violations,
+                achieved_rate_per_sec,
+            },
+        );
+    }
+
+    let mut by_block: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut resources = TrialResourceAccumulator::default();
+    let mut trial_verified = 0_u64;
+
+    for rec in trials
+        .iter()
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+    {
+        if rec.window_ms.is_finite() && rec.window_ms > 0.0 {
+            let entry = by_block.entry(rec.key.block).or_insert(0.0);
+            *entry = (*entry).max(rec.window_ms);
+        }
+        if rec.is_verified_delivery() {
+            trial_verified = trial_verified.saturating_add(rec.verified_results);
+        }
+        resources.record_trial(rec);
+    }
+
+    let verified_results = if trials.is_empty() {
+        dispatch_verified
+    } else {
+        trial_verified
+    };
+    let true_window_seconds: f64 = by_block.values().sum::<f64>() / 1_000.0;
+    let global_span_secs = if global_max_end.is_finite()
+        && global_min_start.is_finite()
+        && global_max_end > global_min_start
+    {
+        (global_max_end - global_min_start) / 1_000.0
+    } else {
+        true_window_seconds
+    };
+    let achieved_verified_rate_per_sec = (verified_results > 0 && global_span_secs > 0.0)
+        .then_some(verified_results as f64 / global_span_secs);
+
+    let total_cpu_opt = resources.total_cpu_seconds();
+    let total_ram_opt = resources.total_ram_gb_seconds();
+    let total_cpu_metric = total_cpu_opt.map_or(
+        Metric::Missing(MissingReason::NoSamplesCollected),
+        Metric::Measured,
+    );
+    let total_ram_metric = total_ram_opt.map_or(
+        Metric::Missing(MissingReason::NoSamplesCollected),
+        Metric::Measured,
+    );
+
+    let cpu_per_1k = (verified_results > 0)
+        .then(|| total_cpu_opt.map(|c| (c / verified_results as f64) * 1_000.0))
+        .flatten();
+    let ram_per_1k = (verified_results > 0)
+        .then(|| total_ram_opt.map(|r| (r / verified_results as f64) * 1_000.0))
+        .flatten();
+
+    let compute_usd_per_1k_verified = match (
+        rate_card.usd_per_cpu_second,
+        rate_card.usd_per_ram_gb_second,
+        cpu_per_1k,
+        ram_per_1k,
+    ) {
+        (Some(cr), Some(rr), Some(c1k), Some(r1k))
+            if cr.is_finite() && cr >= 0.0 && rr.is_finite() && rr >= 0.0 =>
+        {
+            CostValue::Usd(c1k * cr + r1k * rr)
+        }
+        _ => CostValue::unknown(),
+    };
+    let dedicated_host_usd_per_1k_verified =
+        match (rate_card.dedicated_host_usd_per_hour, verified_results) {
+            (Some(hr), v) if hr.is_finite() && hr >= 0.0 && v > 0 && true_window_seconds > 0.0 => {
+                CostValue::Usd((((true_window_seconds / 3600.0) * hr) / v as f64) * 1_000.0)
+            }
+            _ => CostValue::unknown(),
+        };
+    let external_service_usd_per_1k_verified = resources
+        .external_service_view(verified_results)
+        .usd_per_1k_verified;
+
+    FixedRateWorkSummary {
+        per_origin,
+        achieved_verified_rate_per_sec,
+        total_cpu_seconds: total_cpu_metric,
+        total_ram_gb_seconds: total_ram_metric,
+        cpu_seconds_per_1k_verified: cpu_per_1k,
+        ram_gb_seconds_per_1k_verified: ram_per_1k,
+        compute_usd_per_1k_verified,
+        dedicated_host_usd_per_1k_verified,
+        external_service_usd_per_1k_verified,
+        rate_card_version: rate_card.version.clone(),
+        total_attempts: total_attempts.max(trials.len() as u64),
+        verified_results,
+        includes_client_processes: resources.includes_client_processes,
+        all_origin_policies_respected,
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "cell aggregation computes all four ADR 0025 views, separated memory histories, and external service charges in one pass over canonically grouped blocks"
 )]
 #[expect(
     clippy::cast_precision_loss,
@@ -473,12 +956,22 @@ fn aggregate_cell_view(
     let mut true_window_seconds = 0.0_f64;
     let mut total_verified = 0_u64;
     let mut total_false_success = 0_u64;
-    let mut total_cpu_seconds = 0.0_f64;
-    let mut saw_cpu = false;
-    let mut total_ram_gb_seconds = 0.0_f64;
-    let mut saw_ram = false;
+    let mut resources = TrialResourceAccumulator::default();
     let mut peak_memory_bytes: Option<u64> = None;
     let mut first_absent_peak: Option<Metric<u64>> = None;
+    let mut missing_peak_among = false;
+    let mut peak_sum_pss: Option<u64> = None;
+    let mut first_absent_pss: Option<Metric<u64>> = None;
+    let mut missing_pss_among = false;
+    let mut peak_cgroup: Option<u64> = None;
+    let mut first_absent_cgroup: Option<Metric<u64>> = None;
+    let mut missing_cgroup_among = false;
+    let mut peak_max_rss: Option<u64> = None;
+    let mut first_absent_max_rss: Option<Metric<u64>> = None;
+    let mut missing_max_rss_among = false;
+    let mut peak_idle: Option<u64> = None;
+    let mut first_absent_idle: Option<Metric<u64>> = None;
+    let mut missing_idle_among = false;
     let mut block_rates: Vec<(f64, f64)> = Vec::new();
     let mut snapshots: Vec<&HdrHistogramSnapshot> = Vec::new();
     let mut f1_values: Vec<(f64, f64)> = Vec::new();
@@ -497,26 +990,41 @@ fn aggregate_cell_view(
             if rec.is_failed_or_disqualified() {
                 block_failed = true;
             }
-            block_verified = block_verified.saturating_add(rec.verified_results);
+            if rec.is_verified_delivery() {
+                block_verified = block_verified.saturating_add(rec.verified_results);
+            }
             total_false_success = total_false_success.saturating_add(rec.false_success_count);
-            if let Some(cpu) = rec.usage.cpu.copied_value() {
-                total_cpu_seconds += cpu.total_seconds().max(0.0);
-                saw_cpu = true;
-            }
-            if let Some(ram) = rec.usage.ram_gb_seconds.copied_value() {
-                total_ram_gb_seconds += ram.max(0.0);
-                saw_ram = true;
-            }
-            match &rec.usage.peak_memory_bytes {
-                Metric::Measured(v) | Metric::Partial { value: v, .. } => {
-                    peak_memory_bytes = Some(peak_memory_bytes.map_or(*v, |p| p.max(*v)));
-                }
-                absent => {
-                    if first_absent_peak.is_none() {
-                        first_absent_peak = Some(absent.clone());
-                    }
-                }
-            }
+            resources.record_trial(rec);
+            accumulate_peak_u64(
+                &mut peak_memory_bytes,
+                &mut first_absent_peak,
+                &mut missing_peak_among,
+                &rec.usage.peak_memory_bytes,
+            );
+            accumulate_peak_u64(
+                &mut peak_sum_pss,
+                &mut first_absent_pss,
+                &mut missing_pss_among,
+                &rec.usage.memory_sample.sum_pss_bytes,
+            );
+            accumulate_peak_u64(
+                &mut peak_cgroup,
+                &mut first_absent_cgroup,
+                &mut missing_cgroup_among,
+                &rec.usage.memory_sample.cgroup_peak_bytes,
+            );
+            accumulate_peak_u64(
+                &mut peak_max_rss,
+                &mut first_absent_max_rss,
+                &mut missing_max_rss_among,
+                &rec.usage.memory_sample.max_rss_bytes,
+            );
+            accumulate_peak_u64(
+                &mut peak_idle,
+                &mut first_absent_idle,
+                &mut missing_idle_among,
+                &rec.usage.memory_sample.idle_memory_bytes,
+            );
             if let Some(snap) = &rec.latency_histogram {
                 snapshots.push(snap);
             }
@@ -553,8 +1061,8 @@ fn aggregate_cell_view(
     let (wall_ms_per_verified, cpu_per_ver, ram_per_ver, cpu_per_1k, ram_per_1k) =
         if total_verified > 0 {
             let v = total_verified as f64;
-            let cpu_v = saw_cpu.then_some(total_cpu_seconds / v);
-            let ram_v = saw_ram.then_some(total_ram_gb_seconds / v);
+            let cpu_v = resources.total_cpu_seconds().map(|c| c / v);
+            let ram_v = resources.total_ram_gb_seconds().map(|r| r / v);
             (
                 Some((true_window_seconds * 1000.0) / v),
                 cpu_v,
@@ -565,13 +1073,39 @@ fn aggregate_cell_view(
         } else {
             (None, None, None, None, None)
         };
-    let peak_memory_metric = peak_memory_bytes.map_or_else(
-        || first_absent_peak.unwrap_or(Metric::Missing(MissingReason::NoSamplesCollected)),
-        Metric::Measured,
+    let peak_memory_metric = finalize_peak_u64(
+        peak_memory_bytes,
+        first_absent_peak,
+        missing_peak_among,
+        "peak_memory_bytes",
+    );
+    let peak_sum_pss_metric = finalize_peak_u64(
+        peak_sum_pss,
+        first_absent_pss,
+        missing_pss_among,
+        "sum_pss_bytes",
+    );
+    let cgroup_peak_metric = finalize_peak_u64(
+        peak_cgroup,
+        first_absent_cgroup,
+        missing_cgroup_among,
+        "cgroup_peak_bytes",
+    );
+    let max_child_rss_metric = finalize_peak_u64(
+        peak_max_rss,
+        first_absent_max_rss,
+        missing_max_rss_among,
+        "max_rss_bytes",
+    );
+    let idle_memory_metric = finalize_peak_u64(
+        peak_idle,
+        first_absent_idle,
+        missing_idle_among,
+        "idle_memory_bytes",
     );
 
     let dedicated_usd_per_1k = match (rate_card.dedicated_host_usd_per_hour, total_verified) {
-        (Some(hr), v) if hr.is_finite() && hr >= 0.0 && v > 0 => {
+        (Some(hr), v) if hr.is_finite() && hr >= 0.0 && v > 0 && true_window_seconds > 0.0 => {
             let total_usd = (true_window_seconds / 3600.0) * hr;
             CostValue::Usd((total_usd / v as f64) * 1000.0)
         }
@@ -594,6 +1128,8 @@ fn aggregate_cell_view(
         }
         _ => CostValue::unknown(),
     };
+
+    let external_service_charges = resources.external_service_view(total_verified);
 
     let completion_rate = if blocks_total > 0 {
         blocks_completed as f64 / blocks_total as f64
@@ -635,6 +1171,10 @@ fn aggregate_cell_view(
             cpu_seconds_per_verified: cpu_per_ver,
             ram_gb_seconds_per_verified: ram_per_ver,
             peak_memory_bytes: peak_memory_metric,
+            peak_sum_pss_bytes: peak_sum_pss_metric,
+            cgroup_peak_bytes: cgroup_peak_metric,
+            max_child_rss_bytes: max_child_rss_metric,
+            idle_memory_bytes: idle_memory_metric,
         },
         view3_dedicated_host: DedicatedHostView {
             dedicated_host_seconds: true_window_seconds,
@@ -645,6 +1185,7 @@ fn aggregate_cell_view(
             ram_gb_seconds_per_1k_verified: ram_per_1k,
             usd_per_1k_verified: density_usd_per_1k,
         },
+        external_service_charges,
         mean_extraction_f1: weighted_arithmetic_mean(&f1_values),
         mean_extraction_rouge_lsum: weighted_arithmetic_mean(&rouge_values),
     })

@@ -92,6 +92,8 @@ fn make_trial(
             processes_observed: 1,
             wall_seconds: wall_ms / 1000.0,
         },
+        client_usage: None,
+        external_service_charge_usd: None,
         surviving_children: 0,
         open_loop: None,
         latency_histogram: None,
@@ -2463,6 +2465,8 @@ lifecycles = ["cold", "warm"]
                 processes_observed: 1,
                 wall_seconds: window_ms / 1000.0,
             },
+            client_usage: None,
+            external_service_charge_usd: None,
             surviving_children: 0,
             open_loop: None,
             latency_histogram: None,
@@ -3038,6 +3042,10 @@ mod literal_margins_and_reliability_4788 {
 
     const COMMIT_SHA: &str = "2222222222222222222222222222222222222222";
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "synthetic trial factory constructs full Layer3TrialRecord fields explicitly for #4788"
+    )]
     fn trial_for_value(
         family: &str,
         arm: &str,
@@ -3128,10 +3136,15 @@ mod literal_margins_and_reliability_4788 {
                 peak_memory_bytes: Metric::Measured(peak_bytes),
                 ram_gb_seconds: Metric::Measured(ram_gb_seconds),
                 memory_samples: 4,
-                memory_sample: MemorySample::not_applicable(),
+                memory_sample: MemorySample {
+                    sum_pss_bytes: Metric::Measured(peak_bytes),
+                    ..MemorySample::not_applicable()
+                },
                 processes_observed: 1,
                 wall_seconds: window_ms / 1_000.0,
             },
+            client_usage: None,
+            external_service_charge_usd: None,
             surviving_children: 0,
             open_loop: None,
             latency_histogram: None,
@@ -4036,5 +4049,555 @@ lifecycles = ["cold", "warm"]
         )
         .expect("recompute claims");
         assert_eq!(recomputed[0].verdict, StandingVerdict::Ahead);
+    }
+}
+
+mod proportional_peak_cost_and_fixed_rate_4789 {
+    use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
+    use goodfetch_bench::stats::{
+        PairedStatsConfig, PrimaryMetric, StandingVerdict, compare_paired_blocks,
+    };
+    use goodfetch_bench::trial_schema::{
+        InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
+    };
+    use goodfetch_bench::types::{
+        CpuUsage, MemorySample, Metric, MissingReason, NetworkLatencyProfile, ProcessTreeUsage,
+        WitnessEligibility,
+    };
+    use goodfetch_bench::views::{
+        ComputeRateCard, CostValue, OriginDispatchTimestamp, OriginPacingPolicy, build_views,
+        evaluate_fixed_rate_work,
+    };
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "synthetic trial factory sets arm, block, task, verified, cpu, ram, and window explicitly for #4789"
+    )]
+    fn base_record(
+        family: &str,
+        arm: &str,
+        block: u32,
+        task: &str,
+        verified_results: u64,
+        cpu_secs: f64,
+        ram_gb_secs: f64,
+        window_ms: f64,
+    ) -> Layer3TrialRecord {
+        let mut memory_sample = MemorySample::not_applicable();
+        memory_sample.sum_pss_bytes = Metric::Measured(64 * 1024 * 1024);
+        memory_sample.cgroup_peak_bytes = Metric::Measured(96 * 1024 * 1024);
+        memory_sample.max_rss_bytes = Metric::Measured(112 * 1024 * 1024);
+        memory_sample.idle_memory_bytes = Metric::Measured(16 * 1024 * 1024);
+        Layer3TrialRecord {
+            schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+            key: PairingKey {
+                campaign: "campaign-4789".to_owned(),
+                product_version: "0.2.0".to_owned(),
+                commit: "3333333333333333333333333333333333333333".to_owned(),
+                run_id: "run-4789".to_owned(),
+                host_id: "host-4789".to_owned(),
+                workload_digest: format!("digest-{family}"),
+                workload_size: Some(100),
+                allocator: Some("mimalloc".to_owned()),
+                settings_profile: Some("matched-default".to_owned()),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 4,
+                block,
+                task: task.to_owned(),
+                arm: arm.to_owned(),
+                attempt_id: format!("{family}-{arm}-b{block}-{task}"),
+            },
+            family: family.to_owned(),
+            product: arm.to_owned(),
+            lifecycle: LifecycleKind::Warm,
+            network_profile: NetworkLatencyProfile::None,
+            window_ms,
+            wall_ms: window_ms,
+            verified_results,
+            false_success_count: 0,
+            same_work_ok: true,
+            oracle_ok: true,
+            timed_out: false,
+            failed_reason: None,
+            usage: ProcessTreeUsage {
+                cpu: Metric::Measured(CpuUsage {
+                    user_seconds: cpu_secs,
+                    system_seconds: 0.0,
+                }),
+                peak_memory_bytes: Metric::Measured(96 * 1024 * 1024),
+                ram_gb_seconds: Metric::Measured(ram_gb_secs),
+                memory_samples: 8,
+                memory_sample,
+                processes_observed: 2,
+                wall_seconds: window_ms / 1_000.0,
+            },
+            client_usage: None,
+            external_service_charge_usd: None,
+            surviving_children: 0,
+            open_loop: None,
+            latency_histogram: None,
+            invalidation: InvalidationState::Valid,
+            archived: false,
+            archived_at_utc: None,
+            redo_generation: 0,
+            redo_seed: None,
+            redo_reason: None,
+            extraction_f1: None,
+            extraction_rouge_lsum: None,
+            collie_actions: None,
+            delivery_timing: None,
+            witness_eligibility: WitnessEligibility::Eligible,
+            rendered_lifetime: None,
+            action_witness: None,
+        }
+    }
+
+    fn known_rate_card() -> ComputeRateCard {
+        ComputeRateCard {
+            version: "rate-card-4789.v1".to_owned(),
+            effective_date: "2026-12-12".to_owned(),
+            source: "test-versioned-rate-card".to_owned(),
+            dedicated_host_usd_per_hour: Some(3.60), // $0.001 / host-sec
+            usd_per_cpu_second: Some(0.01),
+            usd_per_ram_gb_second: Some(0.005),
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies failed/timeout cost numerator, verified-only divisor, missing price, and zero-verified withholding end-to-end"
+    )]
+    fn failed_attempt_and_timeout_increase_cost_per_1k_verified_and_missing_inputs_withhold_rank() {
+        let card = known_rate_card();
+        // Baseline: two fixed verified results (1 verified per block across 2 blocks).
+        // Each verified attempt uses 1.0 CPU*s, 2.0 RAM*GB*s, 1000ms wall.
+        // Baseline total: 2.0 CPU*s ($0.02) + 4.0 RAM*GB*s ($0.02) = $0.04 for 2 verified -> $20.00 / 1k.
+        // Baseline host: 2.0s * $0.001/s = $0.002 for 2 verified -> $1.00 / 1k.
+        let baseline = vec![
+            base_record("polite", "foxhound", 0, "v1", 1, 1.0, 2.0, 1_000.0),
+            base_record("polite", "foxhound", 1, "v2", 1, 1.0, 2.0, 1_000.0),
+        ];
+        let v_base = build_views(&baseline, &card).expect("baseline views");
+        assert_eq!(v_base.len(), 1);
+        assert_eq!(v_base[0].view1_raw.verified_results, 2);
+        let base_compute = v_base[0]
+            .view4_compute_density
+            .usd_per_1k_verified
+            .as_usd()
+            .expect("base compute");
+        let base_host = v_base[0]
+            .view3_dedicated_host
+            .usd_per_1k_verified
+            .as_usd()
+            .expect("base host");
+        assert!((base_compute - 20.0).abs() < 1e-9);
+        assert!((base_host - 1.0).abs() < 1e-9);
+
+        // Keep those two verified results fixed; add one failed attempt (0.5 CPU*s, 1.0 RAM*GB*s, 500ms)
+        // and one timeout (1.5 CPU*s, 3.0 RAM*GB*s, 2500ms).
+        // Extra compute cost = (0.5+1.5)*0.01 + (1.0+3.0)*0.005 = 0.02 + 0.02 = $0.04 -> +$20.00 / 1k (total $40.00 / 1k).
+        // Extra host cost = (0.5+2.5)*0.001 = $0.003 -> +$1.50 / 1k (total $2.50 / 1k).
+        let mut with_failures = baseline.clone();
+        let mut failed = base_record("polite", "foxhound", 2, "fail", 0, 0.5, 1.0, 500.0);
+        failed.failed_reason = Some("http 503".to_owned());
+        let mut timeout = base_record("polite", "foxhound", 3, "timeout", 0, 1.5, 3.0, 2_500.0);
+        timeout.timed_out = true;
+        with_failures.push(failed);
+        with_failures.push(timeout);
+
+        let v_fail = build_views(&with_failures, &card).expect("with failures views");
+        assert_eq!(v_fail[0].view1_raw.verified_results, 2);
+        let fail_compute = v_fail[0]
+            .view4_compute_density
+            .usd_per_1k_verified
+            .as_usd()
+            .expect("fail compute");
+        let fail_host = v_fail[0]
+            .view3_dedicated_host
+            .usd_per_1k_verified
+            .as_usd()
+            .expect("fail host");
+        assert!(
+            (fail_compute - 40.0).abs() < 1e-9,
+            "expected $40/1k, got {fail_compute}"
+        );
+        assert!(
+            (fail_host - 2.5).abs() < 1e-9,
+            "expected $2.50/1k, got {fail_host}"
+        );
+
+        // Same rule in paired-block cost ranking: blocks with 2 verified + failed + timeout charge ALL attempts.
+        let mut paired_rows = Vec::new();
+        for b in 0..8_u32 {
+            // Candidate: 2 verified (1.0 CPU, 2.0 RAM) + failed (0.5 CPU, 1.0 RAM) + timeout (1.5 CPU, 3.0 RAM) -> $40/1k.
+            paired_rows.push(base_record(
+                "polite", "foxhound", b, "ok-1", 1, 1.0, 2.0, 1_000.0,
+            ));
+            paired_rows.push(base_record(
+                "polite", "foxhound", b, "ok-2", 1, 1.0, 2.0, 1_000.0,
+            ));
+            let mut c_fail = base_record("polite", "foxhound", b, "fail", 0, 0.5, 1.0, 500.0);
+            c_fail.failed_reason = Some("transient error".to_owned());
+            let mut c_to = base_record("polite", "foxhound", b, "timeout", 0, 1.5, 3.0, 2_500.0);
+            c_to.timed_out = true;
+            paired_rows.push(c_fail);
+            paired_rows.push(c_to);
+
+            // Rival: clean 2 verified (1.0 CPU, 2.0 RAM) + 2 lightweight no-op attempts (0.01 CPU, 0.01 RAM) -> ~$20/1k.
+            paired_rows.push(base_record(
+                "polite", "spider", b, "ok-1", 1, 1.0, 2.0, 1_000.0,
+            ));
+            paired_rows.push(base_record(
+                "polite", "spider", b, "ok-2", 1, 1.0, 2.0, 1_000.0,
+            ));
+            paired_rows.push(base_record(
+                "polite", "spider", b, "fail", 0, 0.0, 0.0, 1_000.0,
+            ));
+            paired_rows.push(base_record(
+                "polite", "spider", b, "timeout", 0, 0.0, 0.0, 1_000.0,
+            ));
+        }
+        let mut cost_cfg = PairedStatsConfig::confirmatory("foxhound").with_rate_card(card.clone());
+        cost_cfg
+            .primary_metrics
+            .insert("polite".to_owned(), PrimaryMetric::ComputeDensityUsdPer1k);
+        let cost_res = compare_paired_blocks(&paired_rows, &cost_cfg);
+        assert_eq!(cost_res.len(), 1);
+        assert!(
+            (cost_res[0].candidate_absolute.expect("cand cost") - 40.0).abs() < 1e-6,
+            "candidate cost/1k must include failed + timed-out attempts: {:?}",
+            cost_res[0].candidate_absolute
+        );
+        assert_eq!(cost_res[0].verdict, StandingVerdict::Behind);
+
+        // Missing required price -> rank MUST stay unavailable (Inconclusive, no ratio, NOT Unreliable!).
+        let mut missing_price_card = card;
+        missing_price_card.usd_per_cpu_second = None;
+        let missing_views =
+            build_views(&baseline, &missing_price_card).expect("missing price views");
+        assert_eq!(
+            missing_views[0].view4_compute_density.usd_per_1k_verified,
+            CostValue::unknown()
+        );
+        let mut missing_cfg =
+            PairedStatsConfig::confirmatory("foxhound").with_rate_card(missing_price_card);
+        missing_cfg
+            .primary_metrics
+            .insert("polite".to_owned(), PrimaryMetric::ComputeDensityUsdPer1k);
+        let missing_res = compare_paired_blocks(&paired_rows, &missing_cfg);
+        assert_eq!(missing_res[0].verdict, StandingVerdict::Inconclusive);
+        assert!(!missing_res[0].publishable);
+        assert!(missing_res[0].effect_ratio_geomean.is_none());
+
+        // Zero verified deliveries -> cost is unknown and rank is unavailable.
+        let mut zero_verified_rows = Vec::new();
+        for b in 0..8_u32 {
+            let mut c = base_record("polite", "foxhound", b, "t0", 0, 1.0, 1.0, 1_000.0);
+            c.failed_reason = Some("no verified delivery".to_owned());
+            let mut r = base_record("polite", "spider", b, "t0", 0, 1.0, 1.0, 1_000.0);
+            r.failed_reason = Some("no verified delivery".to_owned());
+            zero_verified_rows.push(c);
+            zero_verified_rows.push(r);
+        }
+        let zv_views = build_views(&zero_verified_rows, &known_rate_card()).expect("zv views");
+        assert_eq!(
+            zv_views[0].view4_compute_density.usd_per_1k_verified,
+            CostValue::unknown()
+        );
+        assert_eq!(
+            zv_views[0].view3_dedicated_host.usd_per_1k_verified,
+            CostValue::unknown()
+        );
+        let zv_res = compare_paired_blocks(&zero_verified_rows, &cost_cfg);
+        assert!(zv_res[0].effect_ratio_geomean.is_none());
+        assert!(zv_res[0].candidate_absolute.is_none());
+    }
+
+    #[test]
+    fn simultaneous_sum_pss_drives_memory_ranking_while_preserving_other_histories_and_missing_samples()
+     {
+        let mut rows = Vec::new();
+        for b in 0..8_u32 {
+            // Candidate has LOWER simultaneous sum(PSS) (80 MiB vs 100 MiB -> Ahead!)
+            // while having DELIBERATELY HIGHER generic peak, cgroup_peak, max_rss, and idle!
+            let mut cand = base_record("scale", "foxhound", b, "t0", 100, 1.0, 1.0, 1_000.0);
+            cand.usage.peak_memory_bytes = Metric::Measured(400 * 1024 * 1024);
+            cand.usage.memory_sample.sum_pss_bytes = Metric::Measured(80 * 1024 * 1024);
+            cand.usage.memory_sample.cgroup_peak_bytes = Metric::Measured(250 * 1024 * 1024);
+            cand.usage.memory_sample.max_rss_bytes = Metric::Measured(310 * 1024 * 1024);
+            cand.usage.memory_sample.idle_memory_bytes = Metric::Measured(45 * 1024 * 1024);
+
+            let mut rival = base_record("scale", "spider", b, "t0", 100, 1.0, 1.0, 1_000.0);
+            rival.usage.peak_memory_bytes = Metric::Measured(90 * 1024 * 1024);
+            rival.usage.memory_sample.sum_pss_bytes = Metric::Measured(100 * 1024 * 1024);
+            rival.usage.memory_sample.cgroup_peak_bytes = Metric::Measured(120 * 1024 * 1024);
+            rival.usage.memory_sample.max_rss_bytes = Metric::Measured(140 * 1024 * 1024);
+            rival.usage.memory_sample.idle_memory_bytes = Metric::Measured(12 * 1024 * 1024);
+
+            rows.push(cand);
+            rows.push(rival);
+        }
+
+        let mut cfg = PairedStatsConfig::confirmatory("foxhound");
+        cfg.primary_metrics
+            .insert("scale".to_owned(), PrimaryMetric::PeakMemoryBytes);
+        let standings = compare_paired_blocks(&rows, &cfg);
+        assert_eq!(standings.len(), 1);
+        assert_eq!(
+            standings[0].verdict,
+            StandingVerdict::Ahead,
+            "only simultaneous sum(PSS) (80 vs 100 MiB) may drive PeakMemoryBytes ranking: {standings:#?}"
+        );
+        assert!(
+            (standings[0].effect_ratio_geomean.expect("ratio") - 1.25).abs() < 1e-6,
+            "expected 100/80 = 1.25x ratio from sum(PSS)"
+        );
+
+        // Views preserve all four memory histories under their own distinct names.
+        let views = build_views(&rows, &known_rate_card()).expect("views");
+        let fox_v = views
+            .iter()
+            .find(|v| v.arm == "foxhound")
+            .expect("fox view");
+        assert_eq!(
+            fox_v.view2_per_verified.peak_sum_pss_bytes,
+            Metric::Measured(80 * 1024 * 1024)
+        );
+        assert_eq!(
+            fox_v.view2_per_verified.cgroup_peak_bytes,
+            Metric::Measured(250 * 1024 * 1024)
+        );
+        assert_eq!(
+            fox_v.view2_per_verified.max_child_rss_bytes,
+            Metric::Measured(310 * 1024 * 1024)
+        );
+        assert_eq!(
+            fox_v.view2_per_verified.idle_memory_bytes,
+            Metric::Measured(45 * 1024 * 1024)
+        );
+
+        // Missing sum(PSS) sample NEVER becomes zero and NEVER falls back to cgroup_peak/max_rss!
+        let mut missing_pss = rows;
+        for rec in &mut missing_pss {
+            if rec.key.arm == "foxhound" {
+                rec.usage.memory_sample.sum_pss_bytes =
+                    Metric::Missing(MissingReason::NoSamplesCollected);
+            }
+        }
+        let missing_views = build_views(&missing_pss, &known_rate_card()).expect("missing views");
+        let missing_fox = missing_views
+            .iter()
+            .find(|v| v.arm == "foxhound")
+            .expect("missing fox view");
+        assert_eq!(
+            missing_fox.view2_per_verified.peak_sum_pss_bytes,
+            Metric::Missing(MissingReason::NoSamplesCollected)
+        );
+        assert_eq!(
+            missing_fox.view2_per_verified.cgroup_peak_bytes,
+            Metric::Measured(250 * 1024 * 1024)
+        );
+        let missing_st = compare_paired_blocks(&missing_pss, &cfg);
+        assert_eq!(missing_st[0].verdict, StandingVerdict::Inconclusive);
+        assert!(!missing_st[0].publishable);
+        assert!(missing_st[0].effect_ratio_geomean.is_none());
+        assert!(missing_st[0].candidate_absolute.is_none());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises two-origin pacing timestamps, client process charging, separate host/service charges, and volume-doubling scale invariance"
+    )]
+    fn per_origin_pacing_two_sites_distinct_metrics_client_processes_and_scale_invariance() {
+        let card = known_rate_card();
+        let policies = vec![
+            OriginPacingPolicy {
+                origin: "alpha.proving-ground.test".to_owned(),
+                min_interval_ms: 100.0,
+                max_in_flight: 1,
+            },
+            OriginPacingPolicy {
+                origin: "beta.proving-ground.test".to_owned(),
+                min_interval_ms: 250.0,
+                max_in_flight: 1,
+            },
+        ];
+
+        // Interleaved timestamps across two sites with different pacing policies:
+        // alpha respects 100ms spacing (0, 100, 210ms; 1 retry + 2 verified).
+        // beta violates 250ms spacing on one retry (0, 150, 420ms; 1 failure + 1 retry + 1 verified).
+        let dispatches = vec![
+            OriginDispatchTimestamp {
+                origin: "alpha.proving-ground.test".to_owned(),
+                dispatched_at_ms: 0.0,
+                completed_at_ms: 40.0,
+                verified: true,
+                is_retry: false,
+            },
+            OriginDispatchTimestamp {
+                origin: "beta.proving-ground.test".to_owned(),
+                dispatched_at_ms: 0.0,
+                completed_at_ms: 80.0,
+                verified: false,
+                is_retry: false,
+            },
+            OriginDispatchTimestamp {
+                origin: "alpha.proving-ground.test".to_owned(),
+                dispatched_at_ms: 100.0,
+                completed_at_ms: 140.0,
+                verified: false,
+                is_retry: true,
+            },
+            OriginDispatchTimestamp {
+                origin: "beta.proving-ground.test".to_owned(),
+                dispatched_at_ms: 150.0,
+                completed_at_ms: 220.0,
+                verified: true,
+                is_retry: true,
+            },
+            OriginDispatchTimestamp {
+                origin: "alpha.proving-ground.test".to_owned(),
+                dispatched_at_ms: 210.0,
+                completed_at_ms: 260.0,
+                verified: true,
+                is_retry: false,
+            },
+            OriginDispatchTimestamp {
+                origin: "beta.proving-ground.test".to_owned(),
+                dispatched_at_ms: 420.0,
+                completed_at_ms: 500.0,
+                verified: true,
+                is_retry: false,
+            },
+        ];
+
+        // Trials with BOTH engine process tree usage AND client process usage + separate external service charge.
+        let mut t0 = base_record("polite", "foxhound", 0, "work", 4, 2.0, 4.0, 1_000.0);
+        t0.client_usage = Some(ProcessTreeUsage {
+            cpu: Metric::Measured(CpuUsage {
+                user_seconds: 1.0,
+                system_seconds: 0.0,
+            }),
+            peak_memory_bytes: Metric::Measured(16 * 1024 * 1024),
+            ram_gb_seconds: Metric::Measured(2.0),
+            memory_samples: 4,
+            memory_sample: MemorySample::not_applicable(),
+            processes_observed: 1,
+            wall_seconds: 1.0,
+        });
+        t0.external_service_charge_usd = Some(Metric::Measured(0.08)); // $20/1k separate service charge
+
+        let mut retry_fail = base_record("polite", "foxhound", 1, "retry", 0, 1.0, 2.0, 500.0);
+        retry_fail.failed_reason = Some("retryable 429".to_owned());
+        retry_fail.external_service_charge_usd = Some(Metric::Measured(0.02)); // total ext = $0.10 for 4 verified -> $25/1k
+
+        let single_trials = vec![t0.clone(), retry_fail.clone()];
+        let summary = evaluate_fixed_rate_work(&policies, &dispatches, &single_trials, &card);
+
+        assert_eq!(summary.rate_card_version, card.version);
+        assert_eq!(summary.verified_results, 4);
+        assert_eq!(summary.total_attempts, 6);
+        assert!(summary.includes_client_processes);
+        assert!(!summary.all_origin_policies_respected);
+
+        let alpha = &summary.per_origin["alpha.proving-ground.test"];
+        assert_eq!(alpha.pacing_violations, 0);
+        assert_eq!(alpha.verified_results, 2);
+        assert_eq!(alpha.retry_attempts, 1);
+        assert!((alpha.observed_min_gap_ms.expect("alpha min gap") - 100.0).abs() < 1e-9);
+
+        let beta = &summary.per_origin["beta.proving-ground.test"];
+        assert_eq!(beta.pacing_violations, 1);
+        assert_eq!(beta.verified_results, 2);
+        assert!((beta.observed_min_gap_ms.expect("beta min gap") - 150.0).abs() < 1e-9);
+
+        // Total CPU = 2.0 (engine) + 1.0 (client) + 1.0 (failed retry) = 4.0s -> 1000 CPU*s / 1k verified.
+        // Total RAM = 4.0 (engine) + 2.0 (client) + 2.0 (failed retry) = 8.0 GB*s -> 2000 RAM*GB*s / 1k verified.
+        // Compute cost = 1000 * 0.01 + 2000 * 0.005 = $20.00 / 1k.
+        // Host rental = (1.5s * $0.001/s) / 4 * 1000 = $0.375 / 1k (separate from compute!).
+        // External service charge = $0.10 / 4 * 1000 = $25.00 / 1k (separate from compute & host!).
+        assert!((summary.total_cpu_seconds.copied_value().expect("cpu") - 4.0).abs() < 1e-9);
+        assert!((summary.total_ram_gb_seconds.copied_value().expect("ram") - 8.0).abs() < 1e-9);
+        assert!((summary.cpu_seconds_per_1k_verified.expect("cpu/1k") - 1_000.0).abs() < 1e-9);
+        assert!((summary.ram_gb_seconds_per_1k_verified.expect("ram/1k") - 2_000.0).abs() < 1e-9);
+        assert!(
+            (summary
+                .compute_usd_per_1k_verified
+                .as_usd()
+                .expect("compute")
+                - 20.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (summary
+                .dedicated_host_usd_per_1k_verified
+                .as_usd()
+                .expect("host")
+                - 0.375)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (summary
+                .external_service_usd_per_1k_verified
+                .as_usd()
+                .expect("ext")
+                - 25.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            summary
+                .achieved_verified_rate_per_sec
+                .is_some_and(|r| r > 0.0)
+        );
+
+        // Doubling the same work and verified volume leaves EVERY unit cost per 1,000 verified unchanged!
+        let mut t2 = t0;
+        t2.key.block = 2;
+        t2.key.attempt_id = "polite-foxhound-b2-work".to_owned();
+        let mut retry_fail_2 = retry_fail;
+        retry_fail_2.key.block = 3;
+        retry_fail_2.key.attempt_id = "polite-foxhound-b3-retry".to_owned();
+        let mut doubled_trials = single_trials;
+        doubled_trials.push(t2);
+        doubled_trials.push(retry_fail_2);
+
+        let doubled_views = build_views(&doubled_trials, &card).expect("doubled views");
+        assert_eq!(doubled_views[0].view1_raw.verified_results, 8);
+        assert!(
+            (doubled_views[0]
+                .view4_compute_density
+                .usd_per_1k_verified
+                .as_usd()
+                .expect("doubled compute")
+                - 20.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (doubled_views[0]
+                .view3_dedicated_host
+                .usd_per_1k_verified
+                .as_usd()
+                .expect("doubled host")
+                - 0.375)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (doubled_views[0]
+                .external_service_charges
+                .usd_per_1k_verified
+                .as_usd()
+                .expect("doubled ext")
+                - 25.0)
+                .abs()
+                < 1e-9
+        );
     }
 }

@@ -654,6 +654,7 @@ mod native {
                 phys_footprint_bytes: Metric::Unsupported,
                 private_working_set_bytes: Metric::Unsupported,
                 max_rss_bytes: Metric::NotApplicable,
+                idle_memory_bytes: Metric::NotApplicable,
             };
 
             let peak_memory_bytes = self.peak_memory_bytes.map_or(

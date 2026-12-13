@@ -1280,6 +1280,8 @@ mod tests {
             timed_out: false,
             failed_reason,
             usage: ProcessTreeUsage::default(),
+            client_usage: None,
+            external_service_charge_usd: None,
             surviving_children: 0,
             open_loop: None,
             latency_histogram: None,

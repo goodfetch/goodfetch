@@ -113,7 +113,7 @@ pgo = ["competitor", "types", "workloads"]
 platform = ["backend", "identity", "network", "types"]
 profiler = ["schema", "types"]
 proving_ground = ["network", "platform", "schema", "types"]
-publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "views"]
+publish = ["calibration", "compare", "competitor", "identity", "stats", "trial_schema", "types", "views"]
 release_gate = ["calibration", "collie_actions", "competitor", "stats", "trial_schema", "views"]
 runner = [
     "backend",

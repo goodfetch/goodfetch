@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::competitor::{CompileAxis, GuaranteeAxis};
+use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::{HdrHistogram, HdrHistogramSnapshot, QuantileSummary};
 use crate::schema::MicroError;
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
@@ -195,10 +195,25 @@ pub struct CellThreePlusOneViews {
     pub family: String,
     /// Product identifier.
     pub product: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    #[serde(default = "default_warm_lifecycle")]
+    pub lifecycle: LifecycleKind,
+    /// Deterministic workload configuration digest.
+    #[serde(default)]
+    pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
+    /// Settings/controls profile distinguishing configurations beyond `guarantee_axis`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocator: Option<String>,
     /// Active worker concurrency.
     pub concurrency: u32,
     /// Active network latency profile (`none`, `rtt-0`, `rtt-20`, `rtt-100`, `rtt-300`).
@@ -308,13 +323,22 @@ pub fn merge_histograms(
     Ok(Some(QuantileSummary::from_histogram(&merged)))
 }
 
+const fn default_warm_lifecycle() -> LifecycleKind {
+    LifecycleKind::Warm
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CellGroupKey<'a> {
     campaign: &'a str,
     host_hard_hash: &'a str,
     family: &'a str,
+    lifecycle: LifecycleKind,
+    workload_digest: &'a str,
+    workload_size: Option<u64>,
     compile_axis: CompileAxis,
     guarantee_axis: GuaranteeAxis,
+    settings_profile: Option<&'a str>,
+    allocator: Option<&'a str>,
     concurrency: u32,
     network_profile: NetworkLatencyProfile,
     arm: &'a str,
@@ -347,8 +371,13 @@ pub fn build_views(
             campaign: rec.key.campaign.as_str(),
             host_hard_hash: rec.key.host_id.as_str(),
             family: rec.family.as_str(),
+            lifecycle: rec.lifecycle,
+            workload_digest: rec.key.workload_digest.as_str(),
+            workload_size: rec.key.workload_size,
             compile_axis: rec.key.compile_axis,
             guarantee_axis: rec.key.guarantee_axis,
+            settings_profile: rec.key.settings_profile.as_deref(),
+            allocator: rec.key.allocator.as_deref(),
             concurrency: rec.key.concurrency,
             network_profile: rec.network_profile,
             arm: rec.key.arm.as_str(),
@@ -524,8 +553,13 @@ fn aggregate_cell_view(
         host_hard_hash: key.host_hard_hash.to_owned(),
         family: key.family.to_owned(),
         product,
+        lifecycle: key.lifecycle,
+        workload_digest: key.workload_digest.to_owned(),
+        workload_size: key.workload_size,
         compile_axis: key.compile_axis,
         guarantee_axis: key.guarantee_axis,
+        settings_profile: key.settings_profile.map(str::to_owned),
+        allocator: key.allocator.map(str::to_owned),
         concurrency: key.concurrency,
         network_profile: key.network_profile,
         arm: key.arm.to_owned(),

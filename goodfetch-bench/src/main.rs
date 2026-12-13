@@ -1479,6 +1479,8 @@ fn run_publish_cli(args: PublishArgs) -> ExitCode {
         min_blocks: args.min_blocks,
         proving_ground_seed: args.seed,
         calibration_config: args.calibration_config,
+        claims_manifest: None,
+        claims_manifest_path: None,
     };
     match publish_run(&request) {
         Ok(outcome) => {

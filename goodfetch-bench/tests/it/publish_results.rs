@@ -19,7 +19,8 @@ use goodfetch_bench::publish::{
     compute_config_digest_from_parts, publish_run_with_git, redact_trace_content, sha256_prefixed,
 };
 use goodfetch_bench::stats::{
-    MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, StandingVerdict, compare_campaign_arms, wilson_ci95,
+    ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PreRegisteredClaim,
+    StandingComparison, StandingVerdict, compare_campaign_arms, wilson_ci95,
 };
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
@@ -276,6 +277,9 @@ fn make_trial(
             run_id: "run-001".to_owned(),
             host_id: "hetzner-ccx53".to_owned(),
             workload_digest: format!("workload-{family}"),
+            workload_size: None,
+            allocator: None,
+            settings_profile: None,
             compile_axis: CompileAxis::Peak,
             guarantee_axis: GuaranteeAxis::Matched,
             concurrency: 16,
@@ -324,6 +328,42 @@ fn make_trial(
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
         rendered_lifetime: None,
         action_witness: None,
+    }
+}
+
+fn manifest_from_fixture_standings(
+    standings: &[StandingComparison],
+    trials: &[Layer3TrialRecord],
+) -> ClaimsManifest {
+    let claims = standings
+        .iter()
+        .map(|st| PreRegisteredClaim {
+            id: None,
+            candidate_arm: st.candidate_arm.clone(),
+            rival_arm: st.rival_arm.clone(),
+            family: st.family.clone(),
+            compile_axis: st.compile_axis,
+            guarantee_axis: st.guarantee_axis,
+            concurrency: st.concurrency,
+            primary_metric: st.primary_metric,
+            workload_size: st.workload_size,
+            workload_digest: Some(st.workload_digest.clone()),
+            lifecycle: Some(st.lifecycle),
+            host_hard_hash: Some(st.host_hard_hash.clone()),
+            settings_profile: st.settings_profile.clone(),
+            candidate_allocator: st.candidate_allocator.clone(),
+            rival_allocator: st.rival_allocator.clone(),
+            candidate_build: None,
+            rival_build: None,
+        })
+        .collect();
+    let mut planned_set = BTreeSet::new();
+    for t in trials.iter().filter(|t| t.is_active()) {
+        planned_set.insert(t.planned_block_join_key());
+    }
+    ClaimsManifest {
+        claims,
+        planned_blocks: planned_set.into_iter().collect(),
     }
 }
 
@@ -408,6 +448,7 @@ fn build_synthetic_run(
         &PairedStatsConfig::confirmatory("foxhound"),
     );
 
+    let manifest = manifest_from_fixture_standings(&standings, &trials);
     let publishable = host.is_publishable();
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
@@ -420,6 +461,7 @@ fn build_synthetic_run(
         rate_card,
         views,
         standings,
+        claims_manifest: Some(manifest.clone()),
         unsupported_rivals: Vec::new(),
         defaults_settlement: None,
         marginal_callgrind: Vec::new(),
@@ -437,6 +479,11 @@ fn build_synthetic_run(
         serde_json::to_string_pretty(&report).expect("serialize report"),
     )
     .expect("write report.json");
+    std::fs::write(
+        run_dir.join("claims-manifest.json"),
+        serde_json::to_string_pretty(&manifest).expect("serialize claims-manifest"),
+    )
+    .expect("write claims-manifest.json");
     std::fs::write(
         run_dir.join("trials.ndjson"),
         serialize_ndjson(&trials).expect("serialize trials"),
@@ -1645,6 +1692,7 @@ fn write_variant_arm_run(run_dir: &Path) {
         &["collie", "collie-guard-off"],
         &PairedStatsConfig::confirmatory("collie"),
     );
+    let manifest = manifest_from_fixture_standings(&standings, &trials);
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
         commit: VERSION_COMMIT.to_owned(),
@@ -1656,6 +1704,7 @@ fn write_variant_arm_run(run_dir: &Path) {
         rate_card,
         views,
         standings,
+        claims_manifest: Some(manifest.clone()),
         unsupported_rivals: Vec::new(),
         defaults_settlement: None,
         marginal_callgrind: Vec::new(),
@@ -1673,6 +1722,11 @@ fn write_variant_arm_run(run_dir: &Path) {
         serde_json::to_string_pretty(&report).expect("serialize report"),
     )
     .expect("write report.json");
+    std::fs::write(
+        run_dir.join("claims-manifest.json"),
+        serde_json::to_string_pretty(&manifest).expect("serialize claims-manifest"),
+    )
+    .expect("write claims-manifest.json");
     std::fs::write(
         run_dir.join("trials.ndjson"),
         serialize_ndjson(&trials).expect("serialize trials"),
@@ -2138,6 +2192,7 @@ fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
         &["collie"],
         &PairedStatsConfig::confirmatory("collie"),
     );
+    let manifest = manifest_from_fixture_standings(&standings, &trials);
     let report = CompetitiveReport {
         schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
         commit: commit.to_owned(),
@@ -2149,6 +2204,7 @@ fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
         rate_card,
         views,
         standings,
+        claims_manifest: Some(manifest.clone()),
         unsupported_rivals: Vec::new(),
         defaults_settlement: None,
         marginal_callgrind: Vec::new(),
@@ -2165,6 +2221,11 @@ fn write_dedicated_puppeteer_stagehand_run(run_dir: &Path, commit: &str) {
         serde_json::to_string_pretty(&report).expect("ser report"),
     )
     .expect("write report.json");
+    std::fs::write(
+        run_dir.join("claims-manifest.json"),
+        serde_json::to_string_pretty(&manifest).expect("ser claims-manifest"),
+    )
+    .expect("write claims-manifest.json");
     std::fs::write(
         run_dir.join("trials.ndjson"),
         serialize_ndjson(&trials).expect("ser trials"),

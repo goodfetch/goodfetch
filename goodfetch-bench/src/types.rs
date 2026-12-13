@@ -1178,6 +1178,21 @@ impl WitnessEligibility {
     }
 }
 
+/// Returns `true` when `arm` names a first-party Goodfetch Product arm
+/// (excluding `@previous` baseline arms).
+#[must_use]
+pub fn is_first_party_arm_name(arm: &str) -> bool {
+    matches!(
+        arm.trim().to_ascii_lowercase().as_str(),
+        "foxhound"
+            | "collie"
+            | "collie-guard-off"
+            | "goodfetch-foxhound"
+            | "goodfetch-collie"
+            | "goodfetch-collie-guard-off"
+    )
+}
+
 /// Returns `true` when `family` names a descriptive Proving ground site-ledger
 /// observation pass (`#2439`, `#4883`) that MUST stay strictly separate from
 /// reference timing (`views`), measured targets (`targets_summary`),

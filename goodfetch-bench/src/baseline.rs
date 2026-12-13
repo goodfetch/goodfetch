@@ -540,6 +540,8 @@ pub fn run_baseline_0_with_backend(
         previous_release_trials: Vec::new(),
         previous_release_trials_path: None,
         claims: vec!["baseline-0-initial-reference".to_owned()],
+        claims_manifest: None,
+        claims_manifest_path: None,
         rate_card,
         rope_delta: calibration.rope_delta,
         declared_views_valid: Some(true),
@@ -1329,6 +1331,9 @@ fn synthesize_baseline_0_layer3_trials(
                             "baseline-0-{family}-{}",
                             profile.proving_ground_arg()
                         ),
+                        workload_size: Some(10),
+                        allocator: Some("mimalloc".to_owned()),
+                        settings_profile: Some(GuaranteeAxis::Matched.label().to_owned()),
                         compile_axis: CompileAxis::Base,
                         guarantee_axis: GuaranteeAxis::Matched,
                         concurrency: 4,

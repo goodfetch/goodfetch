@@ -53,10 +53,14 @@ use crate::session::{
     HostSessionParams, discover_host_topology, format_utc_now, native_backend, open_host_session,
     resolve_git_head_sha, write_pretty_json,
 };
-use crate::stats::{PairedStatsConfig, StandingComparison, compare_campaign_arms};
+use crate::stats::{
+    ClaimsManifest, PairedStatsConfig, PreRegisteredClaim, PrimaryMetric, StandingComparison,
+    compare_campaign_arms,
+};
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
-    RedoInvalidationReason, apply_interleaved_redo, parse_ndjson, serialize_ndjson,
+    PlannedBlockJoinKey, RedoInvalidationReason, apply_interleaved_redo, parse_ndjson,
+    serialize_ndjson,
 };
 use crate::types::{
     CoreAssignment, ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
@@ -687,6 +691,9 @@ pub struct CompetitiveReport {
     pub views: Vec<CellThreePlusOneViews>,
     /// Paired-block Standings for candidate products against every rival.
     pub standings: Vec<StandingComparison>,
+    /// Predeclared claims and planned-block manifest built prior to trial execution (`#4787`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims_manifest: Option<ClaimsManifest>,
     /// Unsupported rivals recorded with capability-gap reasons and zero ratios (`#4778`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsupported_rivals: Vec<UnsupportedRivalRecord>,
@@ -998,6 +1005,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             .insert("network_shaper_invalidation".to_owned(), reason.clone());
     }
     let mut new_records = Vec::new();
+    let mut planned_claims: Vec<PreRegisteredClaim> = Vec::new();
+    let mut planned_blocks: Vec<PlannedBlockJoinKey> = Vec::new();
     let mut warmup_iterations_discarded: u64 = 0;
     let mut seed_bytes = [0u8; 32];
     seed_bytes[..8].copy_from_slice(&req.seed.to_le_bytes());
@@ -1103,6 +1112,80 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     }
                 } else {
                     scheduled_rows.push((comp, comp.manifest.name.clone(), None));
+                }
+            }
+
+            // Record predeclared claims and planned-block join keys BEFORE executing blocks (#4787).
+            if !crate::types::is_descriptive_site_ledger_family(scenario) {
+                let effective_pages = req.pages.max(1);
+                let effective_concurrency = req.concurrency.max(1);
+                let cell_digest = compute_workload_digest(
+                    scenario,
+                    effective_pages,
+                    effective_concurrency,
+                    req.network_profile,
+                    req.lifecycle,
+                    compile,
+                    guarantee,
+                );
+                let cand_rows: Vec<_> = scheduled_rows
+                    .iter()
+                    .filter(|(_, arm, _)| crate::types::is_first_party_arm_name(arm))
+                    .collect();
+                let rival_rows: Vec<_> = scheduled_rows
+                    .iter()
+                    .filter(|(_, arm, _)| !crate::types::is_first_party_arm_name(arm))
+                    .collect();
+                if !cand_rows.is_empty() && !rival_rows.is_empty() {
+                    for (cand_comp, cand_arm, _) in &cand_rows {
+                        let cand_alloc = cand_comp
+                            .manifest
+                            .profiles
+                            .get(compile, guarantee)
+                            .map(|p| p.allocator.clone());
+                        for (rival_comp, rival_arm, _) in &rival_rows {
+                            let rival_alloc = rival_comp
+                                .manifest
+                                .profiles
+                                .get(compile, guarantee)
+                                .map(|p| p.allocator.clone());
+                            planned_claims.push(PreRegisteredClaim {
+                                id: None,
+                                candidate_arm: (*cand_arm).clone(),
+                                rival_arm: (*rival_arm).clone(),
+                                family: scenario.clone(),
+                                compile_axis: compile,
+                                guarantee_axis: guarantee,
+                                concurrency: effective_concurrency,
+                                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                                workload_size: Some(effective_pages),
+                                workload_digest: Some(cell_digest.clone()),
+                                lifecycle: Some(req.lifecycle),
+                                host_hard_hash: Some(host_identity.host_hard_hash.clone()),
+                                settings_profile: Some(guarantee.label().to_owned()),
+                                candidate_allocator: cand_alloc.clone(),
+                                rival_allocator: rival_alloc,
+                                candidate_build: Some(commit_sha.clone()),
+                                rival_build: Some(rival_comp.manifest.version.clone()),
+                            });
+                        }
+                    }
+                    for block in 0..req.blocks.max(1) {
+                        planned_blocks.push(PlannedBlockJoinKey {
+                            experiment: req.campaign.clone(),
+                            family: Some(scenario.clone()),
+                            host_hard_hash: host_identity.host_hard_hash.clone(),
+                            lifecycle: req.lifecycle,
+                            workload_digest: cell_digest.clone(),
+                            workload_size: Some(effective_pages),
+                            compile_axis: compile,
+                            guarantee_axis: guarantee,
+                            settings_profile: Some(guarantee.label().to_owned()),
+                            concurrency: effective_concurrency,
+                            block,
+                            task_id: "primary".to_owned(),
+                        });
+                    }
                 }
             }
 
@@ -1376,6 +1459,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         rate_card,
         views,
         standings,
+        claims_manifest: (!planned_claims.is_empty()).then_some(ClaimsManifest {
+            claims: planned_claims,
+            planned_blocks,
+        }),
         unsupported_rivals,
         defaults_settlement,
         marginal_callgrind: Vec::new(),
@@ -2059,13 +2146,18 @@ fn build_trial_pairing_key(
 ) -> PairingKey {
     let workload_digest = compute_workload_digest(
         scenario,
-        req.pages,
+        req.pages.max(1),
         spec.concurrency,
         req.network_profile,
         lifecycle,
         compile,
         guarantee,
     );
+    let allocator = comp
+        .manifest
+        .profiles
+        .get(compile, guarantee)
+        .map(|p| p.allocator.clone());
     PairingKey {
         campaign: req.campaign.clone(),
         product_version: comp.manifest.version.clone(),
@@ -2073,6 +2165,9 @@ fn build_trial_pairing_key(
         run_id: format!("run-{}", req.seed),
         host_id: host.host_hard_hash.clone(),
         workload_digest,
+        workload_size: Some(req.pages.max(1)),
+        allocator,
+        settings_profile: Some(guarantee.label().to_owned()),
         compile_axis: compile,
         guarantee_axis: guarantee,
         concurrency: spec.concurrency,
@@ -3914,8 +4009,13 @@ done\n",
             host_hard_hash: "sha256:test".to_owned(),
             family: cell.family.clone(),
             product: arm.to_owned(),
+            lifecycle: LifecycleKind::Warm,
+            workload_digest: format!("digest-{}", cell.family),
+            workload_size: Some(cell.site_pages),
             compile_axis: cell.compile_axis,
             guarantee_axis: cell.guarantee_axis,
+            settings_profile: Some(cell.guarantee_axis.label().to_owned()),
+            allocator: None,
             concurrency: cell.concurrency,
             network_profile: cell.network_profile,
             arm: arm.to_owned(),
@@ -4089,6 +4189,7 @@ done\n",
             rate_card: ComputeRateCard::default_public(),
             views,
             standings: Vec::new(),
+            claims_manifest: None,
             unsupported_rivals: Vec::new(),
             defaults_settlement: None,
             marginal_callgrind: Vec::new(),

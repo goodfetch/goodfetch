@@ -16,11 +16,11 @@ use goodfetch_bench::release_gate::{
     evaluate_release_gate_input, evaluate_release_gate_path,
 };
 use goodfetch_bench::stats::{
-    BrunnerMunzelConfig, BrunnerMunzelResult, BrunnerMunzelStatistic, CorrectionMode,
-    PairedStatsConfig, PermutationMode, ShiftFunctionConfig, ShiftFunctionResult, StandingVerdict,
-    brunner_munzel_permutation, compare_campaign_arms, compare_paired_blocks,
-    exact_wilcoxon_signed_rank_p, harrell_davis_quantile, paired_hodges_lehmann,
-    shift_function_deciles,
+    BrunnerMunzelConfig, BrunnerMunzelResult, BrunnerMunzelStatistic, ClaimsManifest,
+    CorrectionMode, PairedStatsConfig, PermutationMode, PreRegisteredClaim, PrimaryMetric,
+    ShiftFunctionConfig, ShiftFunctionResult, StandingVerdict, brunner_munzel_permutation,
+    compare_campaign_arms, compare_paired_blocks, exact_wilcoxon_signed_rank_p,
+    harrell_davis_quantile, paired_hodges_lehmann, shift_function_deciles,
 };
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
@@ -57,6 +57,9 @@ fn make_trial(
             run_id: "run-1".to_owned(),
             host_id: "ccx53-quiet".to_owned(),
             workload_digest: format!("workload-{family}-c{concurrency}"),
+            workload_size: None,
+            allocator: None,
+            settings_profile: None,
             compile_axis: CompileAxis::Peak,
             guarantee_axis: GuaranteeAxis::Matched,
             concurrency,
@@ -453,6 +456,8 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
         previous_release_trials: Vec::new(),
         previous_release_trials_path: None,
         claims: Vec::new(),
+        claims_manifest: None,
+        claims_manifest_path: None,
         rate_card: ComputeRateCard::default_public(),
         rope_delta: 0.05,
         declared_views_valid: None,
@@ -626,6 +631,8 @@ fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
         previous_release_trials: Vec::new(),
         previous_release_trials_path: None,
         claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        claims_manifest: None,
+        claims_manifest_path: None,
         rate_card: ComputeRateCard::default_public(),
         rope_delta: 0.05,
         declared_views_valid: None,
@@ -848,6 +855,50 @@ fn cross_campaign_regression_gate_input() -> ReleaseGateInput {
         previous_release_trials: prev_trials,
         previous_release_trials_path: None,
         claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        claims_manifest: Some(ClaimsManifest {
+            claims: vec![
+                PreRegisteredClaim {
+                    id: Some("collie-vs-prev-browser".to_owned()),
+                    candidate_arm: "collie".to_owned(),
+                    rival_arm: "collie@previous".to_owned(),
+                    family: "browser".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 1,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-browser-c1".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some("ccx53-quiet".to_owned()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+                PreRegisteredClaim {
+                    id: Some("foxhound-vs-prev-raw".to_owned()),
+                    candidate_arm: "foxhound".to_owned(),
+                    rival_arm: "foxhound@previous".to_owned(),
+                    family: "raw".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 4,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-raw-c4".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some("ccx53-quiet".to_owned()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+            ],
+            planned_blocks: Vec::new(),
+        }),
+        claims_manifest_path: None,
         rate_card: ComputeRateCard::default_public(),
         rope_delta: 0.05,
         declared_views_valid: None,
@@ -1011,6 +1062,10 @@ fn release_gate_previous_pairing_supports_interleaved_blocks_and_dated_owner_wai
     clippy::disallowed_methods,
     reason = "synchronous integration test fixture write"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test covers unapproved summary regression, dated waivers, and behind-competitor measured_cause separation"
+)]
 fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_measured_cause() {
     // 1. Unapproved claim (delta_approved_by_owner: false) with regression must NOT be silently skipped.
     let tmp = TempDir::new().expect("tempdir");
@@ -1078,6 +1133,29 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
         previous_release_trials: Vec::new(),
         previous_release_trials_path: None,
         claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        claims_manifest: Some(ClaimsManifest {
+            claims: vec![PreRegisteredClaim {
+                id: Some("foxhound-vs-spider-raw".to_owned()),
+                candidate_arm: "foxhound".to_owned(),
+                rival_arm: "spider".to_owned(),
+                family: "raw".to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 4,
+                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                workload_size: None,
+                workload_digest: Some("workload-raw-c4".to_owned()),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some("ccx53-quiet".to_owned()),
+                settings_profile: None,
+                candidate_allocator: None,
+                rival_allocator: None,
+                candidate_build: None,
+                rival_build: None,
+            }],
+            planned_blocks: Vec::new(),
+        }),
+        claims_manifest_path: None,
         rate_card: ComputeRateCard::default_public(),
         rope_delta: 0.05,
         declared_views_valid: None,
@@ -1108,6 +1186,10 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test constructs explicit predeclared ClaimsManifest alongside shared-cell foreign @previous fixtures"
+)]
 fn compare_campaign_arms_and_release_gate_never_cross_pair_foreign_previous_arms() {
     let mut trials = Vec::new();
     for block in 0..8_u32 {
@@ -1172,6 +1254,50 @@ fn compare_campaign_arms_and_release_gate_never_cross_pair_foreign_previous_arms
         previous_release_trials: Vec::new(),
         previous_release_trials_path: None,
         claims: vec!["collie:browser".to_owned(), "foxhound:browser".to_owned()],
+        claims_manifest: Some(ClaimsManifest {
+            claims: vec![
+                PreRegisteredClaim {
+                    id: Some("collie-vs-prev-browser".to_owned()),
+                    candidate_arm: "collie".to_owned(),
+                    rival_arm: "collie@previous".to_owned(),
+                    family: "browser".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 1,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-browser-c1".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some("ccx53-quiet".to_owned()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+                PreRegisteredClaim {
+                    id: Some("foxhound-vs-prev-browser".to_owned()),
+                    candidate_arm: "foxhound".to_owned(),
+                    rival_arm: "foxhound@previous".to_owned(),
+                    family: "browser".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 1,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-browser-c1".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some("ccx53-quiet".to_owned()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+            ],
+            planned_blocks: Vec::new(),
+        }),
+        claims_manifest_path: None,
         rate_card: ComputeRateCard::default_public(),
         rope_delta: 0.05,
         declared_views_valid: None,
@@ -1198,6 +1324,10 @@ fn compare_campaign_arms_and_release_gate_never_cross_pair_foreign_previous_arms
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "integration test constructs explicit multi-cell ClaimsManifest and verifies required vs competitor @previous coverage"
+)]
 fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without_flagging_competitors()
  {
     let mut cand_trials = Vec::new();
@@ -1253,6 +1383,88 @@ fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without
         previous_release_trials: prev_trials,
         previous_release_trials_path: None,
         claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+        claims_manifest: Some(ClaimsManifest {
+            claims: vec![
+                PreRegisteredClaim {
+                    id: Some("collie-vs-prev-browser".to_owned()),
+                    candidate_arm: "collie".to_owned(),
+                    rival_arm: "collie@previous".to_owned(),
+                    family: "browser".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 1,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-browser-c1".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some("ccx53-quiet".to_owned()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+                PreRegisteredClaim {
+                    id: Some("foxhound-vs-prev-raw-c1".to_owned()),
+                    candidate_arm: "foxhound".to_owned(),
+                    rival_arm: "foxhound@previous".to_owned(),
+                    family: "raw".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 1,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-raw-c1".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some("ccx53-quiet".to_owned()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+                PreRegisteredClaim {
+                    id: Some("foxhound-vs-spider-raw-c1".to_owned()),
+                    candidate_arm: "foxhound".to_owned(),
+                    rival_arm: "spider".to_owned(),
+                    family: "raw".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 1,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-raw-c1".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some("ccx53-quiet".to_owned()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+                PreRegisteredClaim {
+                    id: Some("foxhound-vs-prev-raw-c4".to_owned()),
+                    candidate_arm: "foxhound".to_owned(),
+                    rival_arm: "foxhound@previous".to_owned(),
+                    family: "raw".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 4,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-raw-c4".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some("ccx53-quiet".to_owned()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+            ],
+            planned_blocks: Vec::new(),
+        }),
+        claims_manifest_path: None,
         rate_card: ComputeRateCard::default_public(),
         rope_delta: 0.05,
         declared_views_valid: None,
@@ -1433,6 +1645,8 @@ fn make_action_release_gate_input(product: &str, trial: Layer3TrialRecord) -> Re
         previous_release_trials: Vec::new(),
         previous_release_trials_path: None,
         claims: vec!["collie correctness".to_owned()],
+        claims_manifest: None,
+        claims_manifest_path: None,
         rate_card: ComputeRateCard::default_public(),
         rope_delta: 0.05,
         declared_views_valid: Some(true),
@@ -1641,6 +1855,8 @@ fn descriptive_site_ledger_families_never_enter_views_standings_or_release_gate_
         previous_release_trials: Vec::new(),
         previous_release_trials_path: None,
         claims: Vec::new(),
+        claims_manifest: None,
+        claims_manifest_path: None,
         rate_card,
         rope_delta: 0.05,
         declared_views_valid: None,
@@ -1984,4 +2200,794 @@ fn saved_site_ledger_fixtures_cover_both_profiles_repeated_identity_refusal_inva
     assert_eq!(zero_judged_run.attempts.judged_requests, 0);
     assert!(zero_judged_run.waste.duplicate_rate.is_unavailable());
     assert!(zero_judged_run.waste.trap_rate.is_unavailable());
+}
+
+mod recompute_claims_4787 {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use goodfetch_bench::calibration::{load_builtin_calibration, save_calibration_to_path};
+    use goodfetch_bench::compare::{
+        COMPETITIVE_REPORT_SCHEMA_VERSION, CompetitiveReport, TargetsSummary,
+    };
+    use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
+    use goodfetch_bench::identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
+    use goodfetch_bench::publish::{
+        GitInspector, IsoDate, PublishError, PublishRequest, PublishVersion, PublishedClaim,
+        REVIEW_WINDOWS_REL_PATH, compute_config_digest_from_parts, publish_run_with_git,
+    };
+    use goodfetch_bench::release_gate::{
+        ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode, evaluate_release_gate_input,
+        evaluate_release_gate_path,
+    };
+    use goodfetch_bench::stats::{
+        ClaimsManifest, PairedStatsConfig, PairingError, PreRegisteredClaim, PrimaryMetric,
+        StandingVerdict, compare_campaign_claims,
+    };
+    use goodfetch_bench::trial_schema::{
+        InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
+        PlannedBlockJoinKey, serialize_ndjson,
+    };
+    use goodfetch_bench::types::{
+        CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, MemorySample, Metric,
+        NetworkLatencyProfile, NetworkShaperMode, OptimizationFlag, OptionalCapabilities,
+        OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage,
+        TransparentHugePagesState, WitnessEligibility,
+    };
+    use goodfetch_bench::views::{ComputeRateCard, build_views};
+    use tempfile::TempDir;
+
+    const COMMIT_SHA: &str = "1111111111111111111111111111111111111111";
+
+    #[derive(Default)]
+    struct FakeGit {
+        version_commits: BTreeMap<String, String>,
+        files: BTreeMap<(String, String), String>,
+        main_commits: BTreeSet<String>,
+    }
+
+    impl FakeGit {
+        fn new_with_spider(commit: &str) -> Self {
+            let mut git = Self::default();
+            git.version_commits
+                .insert("0.2.0".to_owned(), commit.to_owned());
+            git.main_commits.insert(commit.to_owned());
+            let spider_toml = r#"name = "spider"
+display_name = "Spider"
+ecosystem = "rust"
+tier = "core"
+version = "2.53.9"
+lockfile = "Cargo.lock"
+license = "MIT"
+homepage = "https://github.com/spider-rs/spider"
+lifecycles = ["cold", "warm"]
+"#;
+            let spider_lock = "[[package]]\nname = \"spider\"\nversion = \"2.53.9\"\n";
+            git.files.insert(
+                (
+                    commit.to_owned(),
+                    "goodfetch-bench/competitors/spider/competitor.toml".to_owned(),
+                ),
+                spider_toml.to_owned(),
+            );
+            git.files.insert(
+                (
+                    commit.to_owned(),
+                    "goodfetch-bench/competitors/spider/Cargo.lock".to_owned(),
+                ),
+                spider_lock.to_owned(),
+            );
+            git
+        }
+    }
+
+    impl GitInspector for FakeGit {
+        fn version_commit(
+            &self,
+            _repo_root: &Path,
+            version: &PublishVersion,
+        ) -> Result<String, PublishError> {
+            self.version_commits
+                .get(version.as_str())
+                .cloned()
+                .ok_or_else(|| PublishError::GitError {
+                    detail: format!("unknown fake version v{version}"),
+                })
+        }
+
+        fn diff_files(
+            &self,
+            _repo_root: &Path,
+            _from_commit: &str,
+            _to_commit: &str,
+        ) -> Result<Vec<String>, PublishError> {
+            Ok(Vec::new())
+        }
+
+        fn is_on_main(&self, _repo_root: &Path, commit: &str) -> Result<bool, PublishError> {
+            Ok(self.main_commits.contains(commit))
+        }
+
+        fn file_at_commit(
+            &self,
+            _repo_root: &Path,
+            commit: &str,
+            rel_path: &str,
+        ) -> Result<Option<String>, PublishError> {
+            Ok(self
+                .files
+                .get(&(commit.to_owned(), rel_path.to_owned()))
+                .cloned())
+        }
+
+        fn list_dir_at_commit(
+            &self,
+            _repo_root: &Path,
+            commit: &str,
+            rel_dir: &str,
+        ) -> Result<Vec<String>, PublishError> {
+            let prefix = format!("{rel_dir}/");
+            let mut out: Vec<String> = self
+                .files
+                .keys()
+                .filter(|(c, p)| c == commit && p.starts_with(&prefix))
+                .map(|(_, p)| p.clone())
+                .collect();
+            out.sort();
+            Ok(out)
+        }
+
+        fn dirty_files(&self, _repo_root: &Path) -> Result<Vec<String>, PublishError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn sample_host() -> HostIdentity {
+        let mut pinned = BTreeMap::new();
+        pinned.insert("foxhound".to_owned(), "0.2.0".to_owned());
+        pinned.insert("spider".to_owned(), "2.53.9".to_owned());
+        let unavailable = || OptionalCapabilityState::Unavailable {
+            reason: "synthetic test host".to_owned(),
+        };
+        HostIdentity::from_parts(
+            HostSystemMetadata {
+                hardware: "Hetzner CCX53".to_owned(),
+                os: "Ubuntu 24.04 LTS".to_owned(),
+                kernel: "6.8.0-49-generic".to_owned(),
+                arch: "x86_64".to_owned(),
+                cpu_model: "AMD EPYC 9654".to_owned(),
+                cpu_stepping: Some("1".to_owned()),
+                cpu_microcode: Some("0xa101144".to_owned()),
+                logical_cpus: 32,
+                physical_memory_bytes: Some(128 * 1024 * 1024 * 1024),
+                smt_enabled: Some(true),
+                numa_nodes: Some(1),
+                cpu_governor: Some("performance".to_owned()),
+                turbo_enabled: Some(false),
+                hostname: Some("ccx53-4749-test".to_owned()),
+                captured_at: Some("2026-12-12T12:00:00Z".to_owned()),
+                transient_notes: BTreeMap::new(),
+            },
+            HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: false,
+                supports_uncached_data_reads: true,
+                optional: OptionalCapabilities {
+                    perf_event_paranoid: unavailable(),
+                    cgroup_v2: unavailable(),
+                    tc_netem: unavailable(),
+                    valgrind: unavailable(),
+                    samply: unavailable(),
+                },
+            },
+            TransparentHugePagesState::Madvise,
+            HostIdentityBuildParams {
+                allocator: "mimalloc".to_owned(),
+                build_profile: "release".to_owned(),
+                pgo: PgoDisclosure::Disabled,
+                symbol_ordering: OptimizationFlag::Disabled,
+                pinned_versions: pinned,
+                execution_class: ExecutionClass::StrictExclusive,
+                core_assignment: None,
+                page_cache_mode: PageCacheMode::Warm,
+                network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
+                reproduction_command: "goodfetch-bench compare --tier core --blocks 12 --seed 4144"
+                    .to_owned(),
+            },
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "synthetic trial factory sets full #4787 claim/pair identity coordinates explicitly"
+    )]
+    fn make_sized_trial(
+        host_id: &str,
+        arm: &str,
+        product_version: &str,
+        allocator: &str,
+        size: u64,
+        settings_profile: &str,
+        concurrency: u32,
+        lifecycle: LifecycleKind,
+        block: u32,
+        task: &str,
+        window_ms: f64,
+    ) -> Layer3TrialRecord {
+        Layer3TrialRecord {
+            schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+            key: PairingKey {
+                campaign: "campaign-4787".to_owned(),
+                product_version: product_version.to_owned(),
+                commit: COMMIT_SHA.to_owned(),
+                run_id: "run-4787".to_owned(),
+                host_id: host_id.to_owned(),
+                workload_digest: format!("digest-raw-sz{size}-{settings_profile}-c{concurrency}"),
+                workload_size: Some(size),
+                allocator: Some(allocator.to_owned()),
+                settings_profile: Some(settings_profile.to_owned()),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency,
+                block,
+                task: task.to_owned(),
+                arm: arm.to_owned(),
+                attempt_id: format!("{arm}-sz{size}-b{block}-{task}"),
+            },
+            family: "raw".to_owned(),
+            product: arm.to_owned(),
+            lifecycle,
+            network_profile: NetworkLatencyProfile::None,
+            window_ms,
+            wall_ms: window_ms,
+            verified_results: size,
+            false_success_count: 0,
+            same_work_ok: true,
+            oracle_ok: true,
+            timed_out: false,
+            failed_reason: None,
+            usage: ProcessTreeUsage {
+                cpu: Metric::Measured(CpuUsage {
+                    user_seconds: window_ms / 1000.0 * 0.7,
+                    system_seconds: window_ms / 1000.0 * 0.2,
+                }),
+                peak_memory_bytes: Metric::Measured(64 * 1024 * 1024),
+                ram_gb_seconds: Metric::Measured(0.064 * (window_ms / 1000.0)),
+                memory_samples: 8,
+                memory_sample: MemorySample {
+                    sum_pss_bytes: Metric::Measured(64 * 1024 * 1024),
+                    ..MemorySample::not_applicable()
+                },
+                processes_observed: 1,
+                wall_seconds: window_ms / 1000.0,
+            },
+            surviving_children: 0,
+            open_loop: None,
+            latency_histogram: None,
+            invalidation: InvalidationState::Valid,
+            archived: false,
+            archived_at_utc: None,
+            redo_generation: 0,
+            redo_seed: None,
+            redo_reason: None,
+            extraction_f1: None,
+            extraction_rouge_lsum: None,
+            collie_actions: None,
+            delivery_timing: None,
+            witness_eligibility: WitnessEligibility::Eligible,
+            rendered_lifetime: None,
+            action_witness: None,
+        }
+    }
+
+    fn write_review_window_for_spider(repo_root: &Path, git: &FakeGit) {
+        let manifest = git
+            .file_at_commit(
+                repo_root,
+                COMMIT_SHA,
+                "goodfetch-bench/competitors/spider/competitor.toml",
+            )
+            .expect("read manifest")
+            .expect("manifest exists");
+        let digest = compute_config_digest_from_parts(&manifest, &BTreeMap::new()).expect("digest");
+        let toml = format!(
+            "repository_public_date = \"2026-11-01\"\n\n[[competitor]]\nname = \"spider\"\nconfig_digest = \"{digest}\"\nannounced_date = \"2026-11-01\"\n"
+        );
+        let path = repo_root.join(REVIEW_WINDOWS_REL_PATH);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, toml).expect("write review-windows.toml");
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "two-size integration fixture constructs paired blocks and predeclared claims manifest cohesively"
+    )]
+    fn build_two_size_fixture(host: &HostIdentity) -> (Vec<Layer3TrialRecord>, ClaimsManifest) {
+        let host_id = host.host_hard_hash.as_str();
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+
+        for block in 0..12_u32 {
+            let fox_small = make_sized_trial(
+                host_id,
+                "foxhound",
+                "0.2.0",
+                "mimalloc",
+                100,
+                "matched-http",
+                16,
+                LifecycleKind::Warm,
+                block,
+                "site-100",
+                200.0 + f64::from(block),
+            );
+            let spider_small = make_sized_trial(
+                host_id,
+                "spider",
+                "2.53.9",
+                "mimalloc",
+                100,
+                "matched-http",
+                16,
+                LifecycleKind::Warm,
+                block,
+                "site-100",
+                420.0 + f64::from(block),
+            );
+            planned_blocks.push(fox_small.planned_block_join_key());
+            trials.push(fox_small);
+            trials.push(spider_small);
+
+            let fox_large = make_sized_trial(
+                host_id,
+                "foxhound",
+                "0.2.0",
+                "mimalloc",
+                10_000,
+                "matched-http",
+                16,
+                LifecycleKind::Warm,
+                block,
+                "site-10000",
+                8_400.0 + f64::from(block),
+            );
+            let spider_large = make_sized_trial(
+                host_id,
+                "spider",
+                "2.53.9",
+                "mimalloc",
+                10_000,
+                "matched-http",
+                16,
+                LifecycleKind::Warm,
+                block,
+                "site-10000",
+                4_000.0 + f64::from(block),
+            );
+            planned_blocks.push(fox_large.planned_block_join_key());
+            trials.push(fox_large);
+            trials.push(spider_large);
+        }
+
+        let manifest = ClaimsManifest {
+            claims: vec![
+                PreRegisteredClaim {
+                    id: Some("foxhound-vs-spider-raw-sz100".to_owned()),
+                    candidate_arm: "foxhound".to_owned(),
+                    rival_arm: "spider".to_owned(),
+                    family: "raw".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 16,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: Some(100),
+                    workload_digest: Some("digest-raw-sz100-matched-http-c16".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some(host_id.to_owned()),
+                    settings_profile: Some("matched-http".to_owned()),
+                    candidate_allocator: Some("mimalloc".to_owned()),
+                    rival_allocator: Some("mimalloc".to_owned()),
+                    candidate_build: Some(COMMIT_SHA.to_owned()),
+                    rival_build: Some("2.53.9".to_owned()),
+                },
+                PreRegisteredClaim {
+                    id: Some("foxhound-vs-spider-raw-sz10000".to_owned()),
+                    candidate_arm: "foxhound".to_owned(),
+                    rival_arm: "spider".to_owned(),
+                    family: "raw".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 16,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: Some(10_000),
+                    workload_digest: Some("digest-raw-sz10000-matched-http-c16".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some(host_id.to_owned()),
+                    settings_profile: Some("matched-http".to_owned()),
+                    candidate_allocator: Some("mimalloc".to_owned()),
+                    rival_allocator: Some("mimalloc".to_owned()),
+                    candidate_build: Some(COMMIT_SHA.to_owned()),
+                    rival_build: Some("2.53.9".to_owned()),
+                },
+            ],
+            planned_blocks,
+        };
+
+        (trials, manifest)
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end #4787 integration test exercises publish and release-gate in forward and reversed orders with tampered derived summaries"
+    )]
+    fn two_sizes_opposite_outcomes_stay_attached_under_reversed_input_order_and_tampered_summaries()
+    {
+        let host = sample_host();
+        let (trials, manifest) = build_two_size_fixture(&host);
+
+        let mut reversed_trials = trials.clone();
+        reversed_trials.reverse();
+        let mut reversed_manifest = manifest.clone();
+        reversed_manifest.claims.reverse();
+        reversed_manifest.planned_blocks.reverse();
+
+        let mut cal = load_builtin_calibration();
+        cal.calibrated = true;
+        cal.blocks = 12;
+        "ccx53-4787-test".clone_into(&mut cal.source);
+
+        let run_both = |trial_rows: &[Layer3TrialRecord], claim_manifest: &ClaimsManifest| {
+            let tmp = TempDir::new().expect("tempdir");
+            let run_dir = tmp.path().join("run");
+            let repo_root = tmp.path().join("repo");
+            std::fs::create_dir_all(&run_dir).expect("mkdir run");
+            std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+
+            let git = FakeGit::new_with_spider(COMMIT_SHA);
+            write_review_window_for_spider(&repo_root, &git);
+
+            let rate_card = ComputeRateCard::default_public();
+            let mut tampered_views = build_views(trial_rows, &rate_card).expect("views");
+            for v in &mut tampered_views {
+                v.view1_raw.throughput_verified_per_sec = 999_999.0;
+            }
+            let mut tampered_standings = compare_campaign_claims(
+                trial_rows,
+                claim_manifest,
+                &PairedStatsConfig::confirmatory("foxhound"),
+            )
+            .expect("standings");
+            for st in &mut tampered_standings {
+                st.verdict = StandingVerdict::Equivalent;
+            }
+
+            let report = CompetitiveReport {
+                schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
+                commit: COMMIT_SHA.to_owned(),
+                campaign: "campaign-4787".to_owned(),
+                execution_class: ExecutionClass::StrictExclusive,
+                publishable: true,
+                host: host.clone(),
+                axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
+                rate_card,
+                views: tampered_views,
+                standings: tampered_standings,
+                claims_manifest: Some(claim_manifest.clone()),
+                unsupported_rivals: Vec::new(),
+                defaults_settlement: None,
+                marginal_callgrind: Vec::new(),
+                targets_summary: TargetsSummary::default(),
+                collie_scenario: None,
+                site_ledger: None,
+                total_trial_records: trial_rows.len(),
+                warmup_iterations_configured: 0,
+                warmup_iterations_discarded: 0,
+            };
+            std::fs::write(
+                run_dir.join("report.json"),
+                serde_json::to_string_pretty(&report).expect("report json"),
+            )
+            .expect("write report");
+            std::fs::write(
+                run_dir.join("trials.ndjson"),
+                serialize_ndjson(trial_rows).expect("ndjson"),
+            )
+            .expect("write trials");
+            std::fs::write(
+                run_dir.join("claims-manifest.json"),
+                serde_json::to_string_pretty(claim_manifest).expect("manifest json"),
+            )
+            .expect("write claims-manifest");
+            save_calibration_to_path(&run_dir.join("calibration.toml"), &cal)
+                .expect("write calibration");
+
+            let tampered_claims_json: Vec<PublishedClaim> = claim_manifest
+                .claims
+                .iter()
+                .map(|c| PublishedClaim {
+                    id: c.resolved_id(),
+                    product: "Goodfetch Foxhound".to_owned(),
+                    candidate_arm: c.candidate_arm.clone(),
+                    family: c.family.clone(),
+                    compile_axis: c.compile_axis,
+                    guarantee_axis: c.guarantee_axis,
+                    concurrency: c.concurrency,
+                    lifecycle: c.lifecycle,
+                    workload_digest: c.workload_digest.clone(),
+                    workload_size: c.workload_size,
+                    settings_profile: c.settings_profile.clone(),
+                    host_hard_hash: c.host_hard_hash.clone(),
+                    candidate_allocator: c.candidate_allocator.clone(),
+                    rival_allocator: c.rival_allocator.clone(),
+                    candidate_build: c.candidate_build.clone(),
+                    rival_build: c.rival_build.clone(),
+                    metric: c.primary_metric,
+                    comparator: c.rival_arm.clone(),
+                    direction: goodfetch_bench::publish::ClaimDirection::HigherIsBetter,
+                    minimum_effect_delta: cal.rope_delta,
+                    verdict: Some(StandingVerdict::Equivalent),
+                    hold_status: goodfetch_bench::publish::HoldStatus::Published,
+                })
+                .collect();
+            std::fs::write(
+                run_dir.join("claims.json"),
+                serde_json::to_string_pretty(&tampered_claims_json).expect("claims json"),
+            )
+            .expect("write claims.json");
+
+            let mut req = PublishRequest::new(run_dir.clone(), repo_root);
+            req.version = Some("0.2.0".to_owned());
+            req.publish_date = Some(IsoDate::parse("2026-12-12").expect("date"));
+            let pub_out = publish_run_with_git(&req, &git).expect("publish succeeds");
+
+            let mut required_families = BTreeMap::new();
+            required_families.insert("foxhound".to_owned(), vec!["raw".to_owned()]);
+            let gate_json_path = run_dir.join("gate-input.json");
+            let gate_payload = serde_json::json!({
+                "candidate_version": "0.2.0",
+                "required_products": ["foxhound"],
+                "required_families": required_families,
+                "candidate_trials_path": "trials.ndjson",
+                "claims_manifest_path": "claims-manifest.json",
+                "calibration_path": "calibration.toml",
+                "claims": ["foxhound-vs-spider-raw-sz100", "foxhound-vs-spider-raw-sz10000"],
+                "candidate_rows": [{
+                    "family": "raw",
+                    "product": "foxhound",
+                    "verified": 0,
+                    "false_success": 99,
+                    "failed": 99,
+                    "gate_passed": false
+                }]
+            });
+            std::fs::write(
+                &gate_json_path,
+                serde_json::to_string_pretty(&gate_payload).expect("gate payload"),
+            )
+            .expect("write gate-input.json");
+            let gate_out = evaluate_release_gate_path(&gate_json_path, ReleaseGateMode::Release);
+            (pub_out.summary, gate_out)
+        };
+
+        let (pub_fwd, gate_fwd) = run_both(&trials, &manifest);
+        let (pub_rev, gate_rev) = run_both(&reversed_trials, &reversed_manifest);
+
+        assert_eq!(gate_fwd.decision, ReleaseGateDecisionKind::Pass);
+        assert_eq!(gate_rev.decision, ReleaseGateDecisionKind::Pass);
+        assert_eq!(pub_fwd.claims, pub_rev.claims);
+        assert_eq!(pub_fwd.standings, pub_rev.standings);
+        assert_eq!(gate_fwd.standings, gate_rev.standings);
+
+        let small_claim = pub_fwd
+            .claims
+            .iter()
+            .find(|c| c.workload_size == Some(100))
+            .expect("claim sz100");
+        let large_claim = pub_fwd
+            .claims
+            .iter()
+            .find(|c| c.workload_size == Some(10_000))
+            .expect("claim sz10000");
+        assert_eq!(small_claim.verdict, Some(StandingVerdict::Ahead));
+        assert_eq!(large_claim.verdict, Some(StandingVerdict::Behind));
+        assert_eq!(
+            small_claim.settings_profile.as_deref(),
+            Some("matched-http")
+        );
+        assert_eq!(
+            large_claim.settings_profile.as_deref(),
+            Some("matched-http")
+        );
+        assert_eq!(small_claim.lifecycle, Some(LifecycleKind::Warm));
+        assert_eq!(large_claim.lifecycle, Some(LifecycleKind::Warm));
+        assert_eq!(small_claim.concurrency, 16);
+        assert_eq!(large_claim.concurrency, 16);
+        assert_eq!(small_claim.candidate_build.as_deref(), Some(COMMIT_SHA));
+        assert_eq!(large_claim.rival_build.as_deref(), Some("2.53.9"));
+
+        assert_eq!(gate_fwd.standings.len(), 2);
+        for st in &gate_fwd.standings {
+            let raw_p = st.raw_p_value.expect("raw_p");
+            let adj_p = st.adjusted_p_value.expect("adj_p");
+            assert!(
+                (adj_p - (2.0 * raw_p).min(1.0)).abs() < 1e-12,
+                "Holm over m=2 claims must multiply raw_p={raw_p} by 2, got {adj_p}"
+            );
+        }
+        let pub_standings: Vec<_> = pub_fwd
+            .standings
+            .iter()
+            .map(|s| s.standing.clone().expect("published standing"))
+            .collect();
+        assert_eq!(pub_standings, gate_fwd.standings);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end #4787 fail-closed test exercises missing pair, duplicate task, host change, undeclared claim, multi-metric family, and missing manifest"
+    )]
+    fn invalid_evidence_missing_pair_duplicate_task_host_change_undeclared_claim_and_missing_manifest_are_rejected()
+     {
+        let host = sample_host();
+        let (trials, manifest) = build_two_size_fixture(&host);
+        let cfg = PairedStatsConfig::confirmatory("foxhound");
+
+        let without_pair: Vec<Layer3TrialRecord> = trials
+            .iter()
+            .filter(|r| !(r.key.workload_size == Some(100) && r.key.block == 11))
+            .cloned()
+            .collect();
+        assert!(matches!(
+            compare_campaign_claims(&without_pair, &manifest, &cfg),
+            Err(PairingError::MissingPlannedPair { .. })
+        ));
+
+        let mut with_dup = trials.clone();
+        let mut dup = with_dup[0].clone();
+        dup.key.attempt_id = "duplicate-attempt".to_owned();
+        with_dup.push(dup);
+        assert!(matches!(
+            compare_campaign_claims(&with_dup, &manifest, &cfg),
+            Err(PairingError::MismatchedJoinKey { .. })
+        ));
+
+        let mut bad_host = trials.clone();
+        bad_host[0].key.host_id = "different-host-sha256".to_owned();
+        assert!(matches!(
+            compare_campaign_claims(&bad_host, &manifest, &cfg),
+            Err(PairingError::MismatchedJoinKey { .. })
+        ));
+
+        let mut with_undeclared = trials.clone();
+        for block in 0..12_u32 {
+            with_undeclared.push(make_sized_trial(
+                &host.host_hard_hash,
+                "scrapy",
+                "2.19.0",
+                "system",
+                100,
+                "matched-http",
+                16,
+                LifecycleKind::Warm,
+                block,
+                "site-100",
+                500.0,
+            ));
+        }
+        assert!(matches!(
+            compare_campaign_claims(&with_undeclared, &manifest, &cfg),
+            Err(PairingError::UndeclaredEvidence { .. })
+        ));
+
+        let mut bad_metrics_manifest = manifest;
+        bad_metrics_manifest.claims[1].primary_metric = PrimaryMetric::PeakMemoryBytes;
+        assert!(matches!(
+            compare_campaign_claims(&trials, &bad_metrics_manifest, &cfg),
+            Err(PairingError::InvalidManifest { .. })
+        ));
+
+        let mut cal = load_builtin_calibration();
+        cal.calibrated = true;
+        cal.blocks = 12;
+        "ccx53-4787-test".clone_into(&mut cal.source);
+        let mut required_families = BTreeMap::new();
+        required_families.insert("foxhound".to_owned(), vec!["raw".to_owned()]);
+        let no_manifest_gate = ReleaseGateInput {
+            candidate_version: "0.2.0".to_owned(),
+            required_products: vec!["foxhound".to_owned()],
+            required_families,
+            candidate_trials: trials.clone(),
+            candidate_trials_path: None,
+            previous_release_trials: Vec::new(),
+            previous_release_trials_path: None,
+            claims: vec!["foxhound-vs-spider".to_owned()],
+            claims_manifest: None,
+            claims_manifest_path: None,
+            rate_card: ComputeRateCard::default_public(),
+            rope_delta: cal.rope_delta,
+            declared_views_valid: Some(true),
+            calibration: Some(cal.clone()),
+            calibration_path: None,
+            regression_waivers: Vec::new(),
+            evaluated_on: None,
+        };
+        let gate_res = evaluate_release_gate_input(&no_manifest_gate, ReleaseGateMode::Release);
+        assert_ne!(gate_res.decision, ReleaseGateDecisionKind::Pass);
+        assert!(
+            gate_res
+                .blocking_reasons
+                .iter()
+                .any(|b| b.kind == "missing_claims_manifest"),
+            "expected missing_claims_manifest blocker, got {:?}",
+            gate_res.blocking_reasons
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let run_dir = tmp.path().join("run");
+        let repo_root = tmp.path().join("repo");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+        std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+        let git = FakeGit::new_with_spider(COMMIT_SHA);
+        write_review_window_for_spider(&repo_root, &git);
+        let report = CompetitiveReport {
+            schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
+            commit: COMMIT_SHA.to_owned(),
+            campaign: "campaign-4787".to_owned(),
+            execution_class: ExecutionClass::StrictExclusive,
+            publishable: true,
+            host,
+            axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
+            rate_card: ComputeRateCard::default_public(),
+            views: build_views(&trials, &ComputeRateCard::default_public()).expect("views"),
+            standings: Vec::new(),
+            claims_manifest: None,
+            unsupported_rivals: Vec::new(),
+            defaults_settlement: None,
+            marginal_callgrind: Vec::new(),
+            targets_summary: TargetsSummary::default(),
+            collie_scenario: None,
+            site_ledger: None,
+            total_trial_records: trials.len(),
+            warmup_iterations_configured: 0,
+            warmup_iterations_discarded: 0,
+        };
+        std::fs::write(
+            run_dir.join("report.json"),
+            serde_json::to_string_pretty(&report).expect("report json"),
+        )
+        .expect("write report");
+        std::fs::write(
+            run_dir.join("trials.ndjson"),
+            serialize_ndjson(&trials).expect("ndjson"),
+        )
+        .expect("write trials");
+        save_calibration_to_path(&run_dir.join("calibration.toml"), &cal).expect("write cal");
+        let mut req = PublishRequest::new(run_dir, repo_root);
+        req.version = Some("0.2.0".to_owned());
+        req.publish_date = Some(IsoDate::parse("2026-12-12").expect("date"));
+        let pub_err = publish_run_with_git(&req, &git)
+            .expect_err("publish without predeclared ClaimsManifest must fail closed");
+        assert!(
+            matches!(pub_err, PublishError::MissingClaimsManifest { .. }),
+            "expected MissingClaimsManifest, got {pub_err:?}"
+        );
+        let _ = PlannedBlockJoinKey {
+            experiment: String::new(),
+            family: None,
+            host_hard_hash: String::new(),
+            lifecycle: LifecycleKind::Warm,
+            workload_digest: String::new(),
+            workload_size: None,
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            settings_profile: None,
+            concurrency: 1,
+            block: 0,
+            task_id: String::new(),
+        };
+    }
 }

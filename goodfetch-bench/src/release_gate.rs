@@ -27,8 +27,8 @@ use crate::calibration::{
 };
 use crate::collie_actions::{ActionTaskOutcomeKind, ActionTrialVerdict};
 use crate::stats::{
-    MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, StandingComparison, StandingVerdict,
-    compare_campaign_arms,
+    ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PairingError, StandingComparison,
+    StandingVerdict, compare_campaign_claims,
 };
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, parse_ndjson};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
@@ -155,6 +155,12 @@ pub struct ReleaseGateInput {
     /// Pre-declared claims (must not be empty in `release` mode if supplied explicitly).
     #[serde(default)]
     pub claims: Vec<String>,
+    /// Predeclared structured claims and planned-block manifest shared with `publish` (`#4787`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims_manifest: Option<ClaimsManifest>,
+    /// Optional path to `claims-manifest.json` relative to the input JSON file (`#4787`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims_manifest_path: Option<PathBuf>,
     /// Optional explicit rate card override (defaults to [`ComputeRateCard::default_public`]).
     #[serde(default = "ComputeRateCard::default_public")]
     pub rate_card: ComputeRateCard,
@@ -287,9 +293,13 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
         }
     };
 
-    // Summary-row release-gate input format (`ci/release/rc-benchmark.sh` & ADR 0025).
+    // Summary-row release-gate input format (`ci/release/rc-benchmark.sh` & ADR 0025),
+    // used ONLY when no raw candidate trials are supplied (if raw trials exist,
+    // rebuild strictly from raw trials and ignore any derived summary; #4787).
     if let Ok(raw_value) = serde_json::from_str::<serde_json::Value>(&raw)
         && raw_value.get("candidate_rows").is_some()
+        && raw_value.get("candidate_trials").is_none()
+        && raw_value.get("candidate_trials_path").is_none()
     {
         return evaluate_summary_gate_value(&raw_value, &input_file, mode);
     }
@@ -349,6 +359,19 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
             Err(msg) => return fail_closed_insufficient(mode, "missing_previous_trials", msg),
         }
     }
+    if input.claims_manifest.is_none()
+        && let Some(rel) = &input.claims_manifest_path
+    {
+        let full = if rel.is_absolute() {
+            rel.clone()
+        } else {
+            base_dir.join(rel)
+        };
+        match load_claims_manifest_file(&full) {
+            Ok(manifest) => input.claims_manifest = Some(manifest),
+            Err(msg) => return fail_closed_insufficient(mode, "missing_claims_manifest", msg),
+        }
+    }
 
     evaluate_release_gate_input(&input, mode)
 }
@@ -405,7 +428,10 @@ pub fn evaluate_release_gate_input(
         });
     }
 
-    if mode == ReleaseGateMode::Release && input.claims.is_empty() {
+    if mode == ReleaseGateMode::Release
+        && input.claims.is_empty()
+        && input.claims_manifest.is_none()
+    {
         saw_insufficient = true;
         blocking.push(BlockingReason {
             product: "all".to_owned(),
@@ -1153,6 +1179,10 @@ fn prepare_previous_trials(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "release-gate standing and previous-release regression evaluation keeps manifest enforcement, waiver checks, and behind-competitor surfacing cohesive"
+)]
 fn evaluate_standings_and_regressions(
     input: &ReleaseGateInput,
     mode: ReleaseGateMode,
@@ -1164,13 +1194,63 @@ fn evaluate_standings_and_regressions(
 ) -> Vec<StandingComparison> {
     let prepared = prepare_previous_trials(input, blocking, saw_insufficient, saw_hard_failure);
 
-    let candidate_arms: Vec<&str> = input.required_products.iter().map(String::as_str).collect();
-    let cfg = PairedStatsConfig::confirmatory(
+    let mut cfg = PairedStatsConfig::confirmatory(
         input.required_products.first().cloned().unwrap_or_default(),
     )
     .with_rope_delta(input.rope_delta)
     .with_rate_card(input.rate_card.clone());
-    let all_standings = compare_campaign_arms(&prepared.combined, &candidate_arms, &cfg);
+    if let Some(cal) = &input.calibration {
+        cfg.alpha = cal.alpha;
+    }
+
+    let has_comparative_arms = prepared.has_previous
+        || prepared.combined.iter().any(|r| {
+            r.is_active()
+                && !r.is_descriptive_site_ledger()
+                && !input.required_products.iter().any(|p| p == &r.key.arm)
+        });
+
+    let all_standings = if let Some(manifest) = &input.claims_manifest {
+        let comparative_records = filter_comparative_records_for_manifest(
+            &prepared.combined,
+            &input.required_products,
+            manifest,
+        );
+        match compare_campaign_claims(&comparative_records, manifest, &cfg) {
+            Ok(standings) => standings,
+            Err(err) => {
+                let (kind, hard) = match &err {
+                    PairingError::MissingPlannedPair { .. } => ("missing_planned_pair", false),
+                    PairingError::UndeclaredEvidence { .. } => ("undeclared_evidence", true),
+                    PairingError::MismatchedJoinKey { .. } => ("mismatched_join_key", true),
+                    PairingError::InvalidManifest { .. } => ("invalid_claims_manifest", true),
+                };
+                if hard {
+                    *saw_hard_failure = true;
+                } else {
+                    *saw_insufficient = true;
+                }
+                blocking.push(BlockingReason {
+                    product: "all".to_owned(),
+                    family_or_capability: "claims_manifest".to_owned(),
+                    kind: kind.to_owned(),
+                    message: err.to_string(),
+                });
+                Vec::new()
+            }
+        }
+    } else if has_comparative_arms && mode == ReleaseGateMode::Release {
+        *saw_insufficient = true;
+        blocking.push(BlockingReason {
+            product: "all".to_owned(),
+            family_or_capability: "claims_manifest".to_owned(),
+            kind: "missing_claims_manifest".to_owned(),
+            message: "comparative trials present without a predeclared claims_manifest; release-gate never infers the plan from whichever tools returned".to_owned(),
+        });
+        Vec::new()
+    } else {
+        Vec::new()
+    };
 
     let mut paired_previous_blocks: BTreeMap<PreviousCellKey, usize> = BTreeMap::new();
     for st in &all_standings {
@@ -1499,6 +1579,73 @@ fn load_ndjson_file(path: &Path) -> Result<Vec<Layer3TrialRecord>, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|err| format!("failed reading NDJSON trials `{}`: {err}", path.display()))?;
     parse_ndjson(&raw).map_err(|err| format!("failed parsing `{}`: {err}", path.display()))
+}
+
+fn filter_comparative_records_for_manifest(
+    combined: &[Layer3TrialRecord],
+    required_products: &[String],
+    manifest: &ClaimsManifest,
+) -> Vec<Layer3TrialRecord> {
+    type CellId<'a> = (
+        &'a str,
+        &'a str,
+        crate::competitor::LifecycleKind,
+        &'a str,
+        Option<u64>,
+        crate::competitor::CompileAxis,
+        crate::competitor::GuaranteeAxis,
+        Option<&'a str>,
+        u32,
+    );
+    fn cell_of(r: &Layer3TrialRecord) -> CellId<'_> {
+        (
+            r.family.as_str(),
+            r.key.host_id.as_str(),
+            r.lifecycle,
+            r.key.workload_digest.as_str(),
+            r.key.workload_size,
+            r.key.compile_axis,
+            r.key.guarantee_axis,
+            r.key.settings_profile.as_deref(),
+            r.key.concurrency,
+        )
+    }
+    let mut arms_by_cell: BTreeMap<CellId<'_>, BTreeSet<&str>> = BTreeMap::new();
+    for rec in combined
+        .iter()
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+    {
+        arms_by_cell
+            .entry(cell_of(rec))
+            .or_default()
+            .insert(rec.key.arm.as_str());
+    }
+    combined
+        .iter()
+        .filter(|rec| {
+            if !rec.is_active() || rec.is_descriptive_site_ledger() {
+                return false;
+            }
+            let cell_arms = arms_by_cell.get(&cell_of(rec));
+            let is_standalone_required_product = cell_arms.is_some_and(|arms| arms.len() == 1)
+                && required_products.iter().any(|p| p == &rec.key.arm);
+            let targeted_by_manifest = manifest.claims.iter().any(|c| {
+                c.family == rec.family
+                    && c.compile_axis == rec.key.compile_axis
+                    && c.guarantee_axis == rec.key.guarantee_axis
+                    && c.concurrency == rec.key.concurrency
+                    && (c.candidate_arm == rec.key.arm || c.rival_arm == rec.key.arm)
+            });
+            !is_standalone_required_product || targeted_by_manifest
+        })
+        .cloned()
+        .collect()
+}
+
+fn load_claims_manifest_file(path: &Path) -> Result<ClaimsManifest, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed reading claims manifest `{}`: {err}", path.display()))?;
+    serde_json::from_str(&raw).map_err(|err| format!("failed parsing `{}`: {err}", path.display()))
 }
 
 fn fail_closed_insufficient(

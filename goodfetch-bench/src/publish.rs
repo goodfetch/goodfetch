@@ -37,8 +37,8 @@ use crate::competitor::{
 };
 use crate::identity::HostIdentity;
 use crate::stats::{
-    MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PrimaryMetric, StandingComparison, StandingVerdict,
-    WilsonInterval, compare_campaign_arms, wilson_ci95,
+    ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PrimaryMetric, StandingComparison,
+    StandingVerdict, WilsonInterval, compare_campaign_claims, wilson_ci95,
 };
 use crate::trial_schema::{
     Layer3TrialRecord, RedoInvalidationReason, parse_ndjson, serialize_ndjson,
@@ -126,6 +126,20 @@ pub enum PublishError {
     #[error("invalid run data: {reason}")]
     InvalidRunData {
         /// Parse or schema failure detail.
+        reason: String,
+    },
+
+    /// Required predeclared claims manifest is missing (never infer the plan from returned tools).
+    #[error("missing predeclared claims manifest: {reason}")]
+    MissingClaimsManifest {
+        /// Where the manifest was looked for.
+        reason: String,
+    },
+
+    /// Predeclared claims manifest or raw trial pairing/coverage failed validation.
+    #[error("invalid claims or paired trial evidence: {reason}")]
+    InvalidClaimsEvidence {
+        /// Specific manifest or pairing rejection detail.
         reason: String,
     },
 
@@ -754,15 +768,7 @@ pub fn is_harness_only_path(path: &str) -> bool {
 /// or a first-party variant such as `collie-guard-off`).
 #[must_use]
 pub fn is_first_party_arm(arm: &str) -> bool {
-    matches!(
-        arm.trim().to_ascii_lowercase().as_str(),
-        "foxhound"
-            | "collie"
-            | "collie-guard-off"
-            | "goodfetch-foxhound"
-            | "goodfetch-collie"
-            | "goodfetch-collie-guard-off"
-    )
+    crate::types::is_first_party_arm_name(arm)
 }
 
 /// Canonical Product display name per ADR 0094 and ADR 0097.
@@ -1445,15 +1451,54 @@ impl ArmProductKind {
     }
 }
 
-/// A declared performance claim attached to published results (`story:2-22`).
+/// A declared performance claim attached to published results (`story:2-22`, `#4787`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PublishedClaim {
     /// Stable claim identifier (for example `foxhound-vs-spider-raw-peak-matched-c16`).
     pub id: String,
     /// Goodfetch Product named by this claim (ADR 0094).
     pub product: String,
+    /// Candidate arm identifier (`foxhound`, `collie`, etc.).
+    #[serde(default)]
+    pub candidate_arm: String,
     /// Family / scenario name.
     pub family: String,
+    /// Compile axis (`base` or `peak`).
+    #[serde(default = "default_peak_compile_axis")]
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    #[serde(default = "default_matched_guarantee_axis")]
+    pub guarantee_axis: GuaranteeAxis,
+    /// Active worker concurrency.
+    #[serde(default)]
+    pub concurrency: u32,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<LifecycleKind>,
+    /// Deterministic workload digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_digest: Option<String>,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_hard_hash: Option<String>,
+    /// Candidate allocation strategy (`mimalloc`, `system`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_allocator: Option<String>,
+    /// Rival allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_allocator: Option<String>,
+    /// Candidate build identifier (commit SHA or release version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_build: Option<String>,
+    /// Rival build identifier (commit SHA or pinned release version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_build: Option<String>,
     /// Primary metric evaluated.
     pub metric: PrimaryMetric,
     /// Rival comparator arm.
@@ -1467,6 +1512,14 @@ pub struct PublishedClaim {
     pub verdict: Option<StandingVerdict>,
     /// Hold status for the comparator row.
     pub hold_status: HoldStatus,
+}
+
+const fn default_peak_compile_axis() -> CompileAxis {
+    CompileAxis::Peak
+}
+
+const fn default_matched_guarantee_axis() -> GuaranteeAxis {
+    GuaranteeAxis::Matched
 }
 
 /// One release asset entry linked by SHA-256 digest (ADR 0032).
@@ -1546,10 +1599,25 @@ pub struct PublishedCellRow {
     pub family: String,
     /// Named Product (`Goodfetch Collie` / `Goodfetch Foxhound`) or competitor arm label (ADR 0094).
     pub product: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    #[serde(default = "default_warm_lifecycle")]
+    pub lifecycle: LifecycleKind,
+    /// Deterministic workload digest.
+    #[serde(default)]
+    pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocator: Option<String>,
     /// Active worker concurrency.
     pub concurrency: u32,
     /// Arm identifier.
@@ -1574,16 +1642,43 @@ pub struct PublishedStandingRow {
     pub product: String,
     /// Family / scenario name.
     pub family: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    #[serde(default = "default_warm_lifecycle")]
+    pub lifecycle: LifecycleKind,
+    /// Deterministic workload digest.
+    #[serde(default)]
+    pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
     /// Compile axis.
     pub compile_axis: CompileAxis,
     /// Guarantee axis.
     pub guarantee_axis: GuaranteeAxis,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default)]
+    pub host_hard_hash: String,
     /// Active concurrency.
     pub concurrency: u32,
     /// Candidate arm identifier.
     pub candidate_arm: String,
     /// Rival arm identifier.
     pub rival_arm: String,
+    /// Candidate allocation strategy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_allocator: Option<String>,
+    /// Rival allocation strategy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_allocator: Option<String>,
+    /// Candidate build identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_build: Option<String>,
+    /// Rival build identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_build: Option<String>,
     /// Maintainer review hold status for `rival_arm`.
     pub hold_status: HoldStatus,
     /// Exact human-readable status label.
@@ -1737,6 +1832,14 @@ pub struct PublishRequest {
     /// `<run_dir>/calibration.toml`, `<repo_root>/goodfetch-bench/calibration.toml`,
     /// and the built-in config via [`load_builtin_calibrated`]).
     pub calibration_config: Option<PathBuf>,
+    /// Optional inline predeclared [`ClaimsManifest`] shared with `release-gate` (`#4787`).
+    pub claims_manifest: Option<ClaimsManifest>,
+    /// Optional explicit path to `claims-manifest.json` (`#4787`).
+    pub claims_manifest_path: Option<PathBuf>,
+}
+
+const fn default_warm_lifecycle() -> LifecycleKind {
+    LifecycleKind::Warm
 }
 
 impl PublishRequest {
@@ -1755,6 +1858,8 @@ impl PublishRequest {
             min_blocks: MIN_EXPLORATORY_BLOCKS,
             proving_ground_seed: crate::compare::DEFAULT_COMPARE_SEED,
             calibration_config: None,
+            claims_manifest: None,
+            claims_manifest_path: None,
         }
     }
 }
@@ -1923,16 +2028,19 @@ pub fn publish_run_with_git(
         }
     };
 
-    // 4b. Recompute every Standing exclusively from raw trials.ndjson using the
-    //     validated CalibrationConfig (ignoring any pre-baked report.standings).
+    // 4b. Require the predeclared ClaimsManifest (never infer the plan from
+    //     whichever tools returned) and recompute every Standing exclusively
+    //     from raw trials.ndjson in one unified Holm-Bonferroni pass (#4787).
+    let claims_manifest = resolve_claims_manifest(req, &report)?;
     let mut stats_cfg = PairedStatsConfig::confirmatory("foxhound")
         .with_execution_class(report.execution_class)
         .with_rate_card(report.rate_card.clone())
         .with_rope_delta(calibration.rope_delta);
     stats_cfg.alpha = calibration.alpha;
-    let candidate_arms = collect_candidate_arms(&trials);
-    let candidate_refs: Vec<&str> = candidate_arms.iter().map(String::as_str).collect();
-    let recomputed_standings = compare_campaign_arms(&trials, &candidate_refs, &stats_cfg);
+    let recomputed_standings = compare_campaign_claims(&trials, &claims_manifest, &stats_cfg)
+        .map_err(|err| PublishError::InvalidClaimsEvidence {
+            reason: err.to_string(),
+        })?;
 
     // 5. Verify competitor versions match committed manifests and lockfiles at the run's commit,
     //    and compute each arm's canonical config digest (excluding version bumps).
@@ -2153,25 +2261,41 @@ fn require_publish_calibration(req: &PublishRequest) -> Result<CalibrationConfig
     Ok(load_builtin_calibrated()?)
 }
 
-fn collect_candidate_arms(trials: &[Layer3TrialRecord]) -> Vec<String> {
-    let present: BTreeSet<&str> = trials
-        .iter()
-        .filter(|t| t.is_active())
-        .map(|t| t.key.arm.as_str())
-        .filter(|arm| is_first_party_arm(arm))
-        .collect();
-    let mut ordered = Vec::with_capacity(present.len());
-    for preferred in ["foxhound", "collie", "collie-guard-off"] {
-        if present.contains(preferred) {
-            ordered.push(preferred.to_owned());
-        }
+fn resolve_claims_manifest(
+    req: &PublishRequest,
+    report: &CompetitiveReport,
+) -> Result<ClaimsManifest, PublishError> {
+    if let Some(manifest) = &req.claims_manifest {
+        return Ok(manifest.clone());
     }
-    for arm in present {
-        if !ordered.iter().any(|existing| existing == arm) {
-            ordered.push(arm.to_owned());
-        }
+    if let Some(path) = req.claims_manifest_path.as_deref() {
+        let raw = std::fs::read_to_string(path).map_err(|source| PublishError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        return serde_json::from_str(&raw).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing `{}`: {err}", path.display()),
+        });
     }
-    ordered
+    let manifest_path = req.run_dir.join("claims-manifest.json");
+    if manifest_path.is_file() {
+        let raw = std::fs::read_to_string(&manifest_path).map_err(|source| PublishError::Io {
+            path: manifest_path.clone(),
+            source,
+        })?;
+        return serde_json::from_str(&raw).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing `{}`: {err}", manifest_path.display()),
+        });
+    }
+    if let Some(manifest) = &report.claims_manifest {
+        return Ok(manifest.clone());
+    }
+    Err(PublishError::MissingClaimsManifest {
+        reason: format!(
+            "no predeclared claims manifest found (checked PublishRequest::claims_manifest, `{}` and report.claims_manifest); publication never infers the plan from whichever tools returned",
+            manifest_path.display()
+        ),
+    })
 }
 
 type RedoBlockScope<'a> = (
@@ -2295,7 +2419,18 @@ fn validate_report_and_trials(
     validate_view_cells(recomputed_views, &trial_blocks_by_cell, min_blocks)
 }
 
-type CellBlockKey<'a> = (&'a str, CompileAxis, GuaranteeAxis, u32, &'a str);
+type CellBlockKey<'a> = (
+    &'a str,
+    LifecycleKind,
+    &'a str,
+    Option<u64>,
+    CompileAxis,
+    GuaranteeAxis,
+    Option<&'a str>,
+    Option<&'a str>,
+    u32,
+    &'a str,
+);
 
 fn validate_active_trials<'a>(
     active_trials: &[&'a Layer3TrialRecord],
@@ -2319,8 +2454,13 @@ fn validate_active_trials<'a>(
         trial_blocks_by_cell
             .entry((
                 trial.family.as_str(),
+                trial.lifecycle,
+                trial.key.workload_digest.as_str(),
+                trial.key.workload_size,
                 trial.key.compile_axis,
                 trial.key.guarantee_axis,
+                trial.key.settings_profile.as_deref(),
+                trial.key.allocator.as_deref(),
                 trial.key.concurrency,
                 trial.key.arm.as_str(),
             ))
@@ -2364,8 +2504,13 @@ fn validate_view_cells(
         let observed_blocks = trial_blocks_by_cell
             .get(&(
                 cell.family.as_str(),
+                cell.lifecycle,
+                cell.workload_digest.as_str(),
+                cell.workload_size,
                 cell.compile_axis,
                 cell.guarantee_axis,
+                cell.settings_profile.as_deref(),
+                cell.allocator.as_deref(),
                 cell.concurrency,
                 cell.arm.as_str(),
             ))
@@ -2924,8 +3069,13 @@ fn build_published_cells(
                 campaign: cell.campaign.clone(),
                 family: cell.family.clone(),
                 product,
+                lifecycle: cell.lifecycle,
+                workload_digest: cell.workload_digest.clone(),
+                workload_size: cell.workload_size,
                 compile_axis: cell.compile_axis,
                 guarantee_axis: cell.guarantee_axis,
+                settings_profile: cell.settings_profile.clone(),
+                allocator: cell.allocator.clone(),
                 concurrency: cell.concurrency,
                 arm: cell.arm.clone(),
                 hold_status,
@@ -2956,11 +3106,20 @@ fn build_published_standings(
             PublishedStandingRow {
                 product,
                 family: st.family.clone(),
+                lifecycle: st.lifecycle,
+                workload_digest: st.workload_digest.clone(),
+                workload_size: st.workload_size,
                 compile_axis: st.compile_axis,
                 guarantee_axis: st.guarantee_axis,
+                settings_profile: st.settings_profile.clone(),
+                host_hard_hash: st.host_hard_hash.clone(),
                 concurrency: st.concurrency,
                 candidate_arm: st.candidate_arm.clone(),
                 rival_arm: st.rival_arm.clone(),
+                candidate_allocator: st.candidate_allocator.clone(),
+                rival_allocator: st.rival_allocator.clone(),
+                candidate_build: st.candidate_build.clone(),
+                rival_build: st.rival_build.clone(),
                 hold_status,
                 hold_label: hold_status.display_label(),
                 standing: (!hold_status.is_held()).then(|| st.clone()),
@@ -2971,6 +3130,109 @@ fn build_published_standings(
             }
         })
         .collect()
+}
+
+fn published_claim_matches_standing(claim: &PublishedClaim, st: &StandingComparison) -> bool {
+    let product = product_display_name(&st.candidate_arm).unwrap_or(&st.candidate_arm);
+    let arm_ok = claim.candidate_arm.is_empty() || claim.candidate_arm == st.candidate_arm;
+    let concurrency_ok = claim.concurrency == 0 || claim.concurrency == st.concurrency;
+    let id_ok = st
+        .claim_id
+        .as_deref()
+        .is_none_or(|st_id| claim.id.is_empty() || claim.id == st_id);
+    st.family == claim.family
+        && st.rival_arm == claim.comparator
+        && st.primary_metric == claim.metric
+        && product == claim.product
+        && arm_ok
+        && st.compile_axis == claim.compile_axis
+        && st.guarantee_axis == claim.guarantee_axis
+        && concurrency_ok
+        && claim.lifecycle.is_none_or(|lc| st.lifecycle == lc)
+        && claim
+            .workload_digest
+            .as_deref()
+            .is_none_or(|d| st.workload_digest == d)
+        && claim
+            .workload_size
+            .is_none_or(|sz| st.workload_size == Some(sz))
+        && claim
+            .settings_profile
+            .as_deref()
+            .is_none_or(|sp| st.settings_profile.as_deref() == Some(sp))
+        && claim
+            .host_hard_hash
+            .as_deref()
+            .is_none_or(|h| st.host_hard_hash == h)
+        && claim
+            .candidate_allocator
+            .as_deref()
+            .is_none_or(|a| st.candidate_allocator.as_deref() == Some(a))
+        && claim
+            .rival_allocator
+            .as_deref()
+            .is_none_or(|a| st.rival_allocator.as_deref() == Some(a))
+        && claim
+            .candidate_build
+            .as_deref()
+            .is_none_or(|b| st.candidate_build.as_deref() == Some(b))
+        && claim
+            .rival_build
+            .as_deref()
+            .is_none_or(|b| st.rival_build.as_deref() == Some(b))
+        && id_ok
+}
+
+fn published_claim_from_standing(
+    st: &StandingComparison,
+    arm_holds: &BTreeMap<String, HoldStatus>,
+) -> PublishedClaim {
+    let hold_status = arm_holds
+        .get(&st.rival_arm)
+        .copied()
+        .unwrap_or(HoldStatus::Published);
+    let product = product_display_name(&st.candidate_arm)
+        .unwrap_or(&st.candidate_arm)
+        .to_owned();
+    let id = st.claim_id.clone().unwrap_or_else(|| {
+        format!(
+            "{}-vs-{}-{}-{}-{}-c{}",
+            st.candidate_arm,
+            st.rival_arm,
+            st.family,
+            st.compile_axis.label(),
+            st.guarantee_axis.label(),
+            st.concurrency
+        )
+    });
+    PublishedClaim {
+        id,
+        product,
+        candidate_arm: st.candidate_arm.clone(),
+        family: st.family.clone(),
+        compile_axis: st.compile_axis,
+        guarantee_axis: st.guarantee_axis,
+        concurrency: st.concurrency,
+        lifecycle: Some(st.lifecycle),
+        workload_digest: Some(st.workload_digest.clone()),
+        workload_size: st.workload_size,
+        settings_profile: st.settings_profile.clone(),
+        host_hard_hash: Some(st.host_hard_hash.clone()),
+        candidate_allocator: st.candidate_allocator.clone(),
+        rival_allocator: st.rival_allocator.clone(),
+        candidate_build: st.candidate_build.clone(),
+        rival_build: st.rival_build.clone(),
+        metric: st.primary_metric,
+        comparator: st.rival_arm.clone(),
+        direction: if st.primary_metric.higher_is_better() {
+            ClaimDirection::HigherIsBetter
+        } else {
+            ClaimDirection::LowerIsBetter
+        },
+        minimum_effect_delta: st.rope_delta,
+        verdict: (!hold_status.is_held()).then_some(st.verdict),
+        hold_status,
+    }
 }
 
 fn build_published_claims(
@@ -2984,69 +3246,65 @@ fn build_published_claims(
             path: claims_path.clone(),
             source,
         })?;
-        let mut loaded: Vec<PublishedClaim> =
+        let loaded: Vec<PublishedClaim> =
             serde_json::from_str(&raw).map_err(|err| PublishError::InvalidRunData {
                 reason: format!("parsing `{}`: {err}", claims_path.display()),
             })?;
-        for claim in &mut loaded {
-            let hold = arm_holds
-                .get(&claim.comparator)
-                .copied()
-                .unwrap_or(HoldStatus::Published);
-            claim.hold_status = hold;
-            if hold.is_held() {
-                claim.verdict = None;
-            } else {
-                let recomputed_verdict = standings
-                    .iter()
-                    .find(|st| {
-                        st.family == claim.family
-                            && st.rival_arm == claim.comparator
-                            && st.primary_metric == claim.metric
-                            && product_display_name(&st.candidate_arm).unwrap_or(&st.candidate_arm)
-                                == claim.product
-                    })
-                    .map(|st| st.verdict);
-                claim.verdict = recomputed_verdict;
+        // Every entry in claims.json must uniquely resolve to a predeclared
+        // standing recomputed from raw trials (rejecting undeclared or
+        // ambiguous entries and never trusting pre-baked verdicts; #4787).
+        let mut matched_indices: BTreeSet<usize> = BTreeSet::new();
+        for claim in &loaded {
+            let matches: Vec<usize> = standings
+                .iter()
+                .enumerate()
+                .filter(|(_, st)| published_claim_matches_standing(claim, st))
+                .map(|(idx, _)| idx)
+                .collect();
+            match matches.as_slice() {
+                [idx] => {
+                    if !matched_indices.insert(*idx) {
+                        return Err(PublishError::InvalidClaimsEvidence {
+                            reason: format!(
+                                "claims.json contains duplicate entry matching claim `{}`",
+                                claim.id
+                            ),
+                        });
+                    }
+                }
+                [] => {
+                    return Err(PublishError::InvalidClaimsEvidence {
+                        reason: format!(
+                            "claims.json declares claim `{}` ({}/{} vs {}) absent from predeclared claims manifest",
+                            claim.id, claim.product, claim.family, claim.comparator
+                        ),
+                    });
+                }
+                _ => {
+                    return Err(PublishError::InvalidClaimsEvidence {
+                        reason: format!(
+                            "claims.json entry `{}` ambiguously matches {} recomputed standings; full claim identity is required",
+                            claim.id,
+                            matches.len()
+                        ),
+                    });
+                }
             }
         }
-        return Ok(loaded);
+        if matched_indices.len() != standings.len() {
+            return Err(PublishError::InvalidClaimsEvidence {
+                reason: format!(
+                    "claims.json covers {} of {} predeclared standings; every planned claim must be accounted for",
+                    matched_indices.len(),
+                    standings.len()
+                ),
+            });
+        }
     }
 
     Ok(standings
         .iter()
-        .map(|st| {
-            let hold_status = arm_holds
-                .get(&st.rival_arm)
-                .copied()
-                .unwrap_or(HoldStatus::Published);
-            let product = product_display_name(&st.candidate_arm)
-                .unwrap_or(&st.candidate_arm)
-                .to_owned();
-            PublishedClaim {
-                id: format!(
-                    "{}-vs-{}-{}-{}-{}-c{}",
-                    st.candidate_arm,
-                    st.rival_arm,
-                    st.family,
-                    st.compile_axis.label(),
-                    st.guarantee_axis.label(),
-                    st.concurrency
-                ),
-                product,
-                family: st.family.clone(),
-                metric: st.primary_metric,
-                comparator: st.rival_arm.clone(),
-                direction: if st.primary_metric.higher_is_better() {
-                    ClaimDirection::HigherIsBetter
-                } else {
-                    ClaimDirection::LowerIsBetter
-                },
-                minimum_effect_delta: st.rope_delta,
-                verdict: (!hold_status.is_held()).then_some(st.verdict),
-                hold_status,
-            }
-        })
+        .map(|st| published_claim_from_standing(st, arm_holds))
         .collect())
 }
 

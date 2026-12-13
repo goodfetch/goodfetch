@@ -103,61 +103,62 @@ fn a_page_with_no_main_content_is_signed_by_its_title() {
     assert_eq!(one, expected);
 }
 
-/// Independent reference SHA-256 of `<title>\0<main_text>` proves bit-identical
-/// signatures for Unicode whitespace collapsing in main text, ASCII-only
-/// whitespace collapsing in title (preserving U+00A0), landmark fallback across
-/// both `Retry` and `SingleAttempt`, and non-absolute URLs such as `about:blank`.
+/// `page_signature` matches the SHA-256 of `<title>\0<main_text>`, collapsing
+/// Unicode whitespace in main text while preserving a no-break space in the
+/// title (HTML Standard ASCII-only title collapsing).
 #[test]
-fn page_signature_matches_sha256_reference_across_whitespace_fallback_and_non_absolute_urls() {
-    let sha = |expected: &str| -> [u8; 32] { Sha256::digest(expected.as_bytes()).into() };
-
-    // Unicode whitespace (NBSP, em-space, newline, tab) collapses in main text
-    // while NBSP in title is preserved.
-    let unicode_html = "<!doctype html><html><head><title>  Kite\u{a0}club \n </title></head>\
+fn page_signature_collapses_unicode_main_whitespace_and_keeps_title_nbsp() {
+    let html = "<!doctype html><html><head><title>  Kite\u{a0}club \n </title></head>\
         <body><main><article><p>Alpha\u{a0}beta\u{2003}\tgamma\n\ndelta.</p> \
         <p>Every kite meeting of the club is listed here, with its field and its time, \
         so that members can plan a weekend of flying together.</p></article></main></body></html>";
-    let expected_body = "Alpha beta gamma delta. Every kite meeting of the club is listed here, \
-        with its field and its time, so that members can plan a weekend of flying together.";
-    assert_eq!(
-        signature(unicode_html, URL),
-        sha(&format!("Kite\u{a0}club\0{expected_body}"))
-    );
-    // Non-absolute URLs such as `about:blank` fall back cleanly to no base URL.
-    assert_eq!(
-        signature(unicode_html, "about:blank"),
-        signature(unicode_html, URL)
-    );
-    assert_eq!(
-        signature(unicode_html, "mailto:club@kites.test"),
-        signature(unicode_html, URL)
-    );
+    let expected: [u8; 32] = Sha256::digest(
+        "Kite\u{a0}club\0Alpha beta gamma delta. Every kite meeting of the club is listed here, \
+         with its field and its time, so that members can plan a weekend of flying together."
+            .as_bytes(),
+    )
+    .into();
+    assert_eq!(signature(html, URL), expected);
+}
 
-    // Landmark fallback: Readability finds nothing in a lone button, so both
-    // Retry and SingleAttempt fall back to text outside landmarks with 0 tree copies.
+/// Non-absolute document URLs fall back cleanly without a base URL and produce
+/// the same signature as an absolute URL.
+#[rstest]
+#[case::about_blank("about:blank")]
+#[case::mailto("mailto:club@kites.test")]
+fn non_absolute_urls_sign_identically_to_an_absolute_url(#[case] url: &str) {
+    let html = page("Events", "No events this month.", "");
+    assert_eq!(signature(&html, url), signature(&html, URL));
+}
+
+/// When readability finds no article, both `Retry` and `SingleAttempt` fall
+/// back to text outside landmarks with zero tree copies and one readability run.
+#[rstest]
+#[case::retry(Attempts::Retry)]
+#[case::single_attempt(Attempts::SingleAttempt)]
+fn landmark_fallback_signs_non_article_text_without_tree_copies(#[case] attempts: Attempts) {
     let button_html = "<!doctype html><html><head><title>Kites</title></head>\
         <body><button>  Fly\u{a0}the\tkite  </button></body></html>";
-    for attempts in [Attempts::Retry, Attempts::SingleAttempt] {
-        let work = CountedWork::default();
-        let extractor = Chosen {
-            built_in: BuiltIn::DomSmoothie,
-            attempts,
-        }
-        .extractor();
-        let digest = page_signature(
-            &Document {
-                html: button_html,
-                url: URL,
-                base_url: URL,
-                serialization: Serialization::Served,
-            },
-            extractor,
-            &work,
-        );
-        assert_eq!(digest, sha("Kites\0Fly the kite"));
-        assert_eq!(work.read(Row::PageTreeCopies), 0);
-        assert_eq!(work.read(Row::PageReadabilityRuns), 1);
+    let work = CountedWork::default();
+    let extractor = Chosen {
+        built_in: BuiltIn::DomSmoothie,
+        attempts,
     }
+    .extractor();
+    let digest = page_signature(
+        &Document {
+            html: button_html,
+            url: URL,
+            base_url: URL,
+            serialization: Serialization::Served,
+        },
+        extractor,
+        &work,
+    );
+    let expected: [u8; 32] = Sha256::digest(b"Kites\0Fly the kite").into();
+    assert_eq!(digest, expected);
+    assert_eq!(work.read(Row::PageTreeCopies), 0);
+    assert_eq!(work.read(Row::PageReadabilityRuns), 1);
 }
 
 /// `page_signature` uses `Extractor::main_text` when an implementation provides

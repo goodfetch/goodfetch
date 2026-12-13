@@ -343,6 +343,7 @@ struct LiveRun {
     parts: goodfetch_engine::runs::RunParts,
     browser: Arc<goodfetch_page::BrowserRun>,
     engine: goodfetch_engine::EngineContext,
+    context: goodfetch_engine::CallContext,
     second_copies: goodfetch_engine::admission::SecondCopies,
     _env: goodfetch_test_support::TestEnv,
     writer: goodfetch_engine::transport::ConnectionWriter,
@@ -378,6 +379,7 @@ type CapturedRunSlot = Arc<
             tokio::sync::oneshot::Sender<(
                 goodfetch_engine::runs::RunParts,
                 goodfetch_engine::EngineContext,
+                goodfetch_engine::CallContext,
                 goodfetch_engine::admission::SecondCopies,
             )>,
         >,
@@ -503,12 +505,13 @@ impl LiveRun {
             )
             .await;
         }
-        let (parts, engine, second_copies) = rx.await.unwrap();
+        let (parts, engine, context, second_copies) = rx.await.unwrap();
         let browser = goodfetch_page::BrowserRun::of(&parts, &engine);
         Self {
             parts,
             browser,
             engine,
+            context,
             second_copies,
             _env: env,
             writer,
@@ -522,6 +525,7 @@ impl LiveRun {
         // drain and exit once `run.finish` completes.
         drop(self.browser);
         drop(self.parts);
+        drop(self.context);
         send_rpc(
             &mut self.writer,
             &mut self.lines,
@@ -545,6 +549,7 @@ async fn capture_run_parts(
 ) -> (
     goodfetch_engine::runs::RunParts,
     goodfetch_engine::EngineContext,
+    goodfetch_engine::CallContext,
     goodfetch_engine::admission::SecondCopies,
 ) {
     let run_id = goodfetch_protocol::run::RunId::parse("test-run").unwrap();
@@ -603,7 +608,12 @@ async fn capture_run_parts(
         .await
         .expect("admission")
         .expect("frontier gate");
-    (parts, context.engine().clone(), admission.second_copies())
+    (
+        parts,
+        context.engine().clone(),
+        context.clone(),
+        admission.second_copies(),
+    )
 }
 
 /// [`HttpTier::robots_txt`] treats a `3xx` lacking a valid `Location` header
@@ -2857,21 +2867,14 @@ struct ServeFixture {
     hits: Arc<crate::sync::Mutex<Vec<String>>>,
     choice: crate::choice::TierChoice,
     session_id: SessionId,
-    _cache_env: goodfetch_test_support::TestEnv,
 }
 
 impl ServeFixture {
     async fn start(block_classification: bool) -> Self {
-        use goodfetch_counted_work::CountedWork;
-        use goodfetch_engine::response_cache::{Caching, ResponseCache, ResponseSource};
         use goodfetch_engine::settings::{Layers, Values, resolve};
-        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
         use goodfetch_page::page_value::HandlerPages as _;
         use goodfetch_protocol::catalog::Product;
         use goodfetch_protocol::foxhound::fetch::FetchTier;
-        use goodfetch_protocol::response_cache::CacheMode;
-        use goodfetch_protocol::run::RunId;
-        use goodfetch_test_support::TestEnv;
         use serde_json::json;
 
         use crate::choice::{Forced, TierChoice};
@@ -2885,6 +2888,7 @@ impl ServeFixture {
             "site_preferences": { "respect_robots_txt": false },
             "fetch": { "block_classification": block_classification },
             "crawl": { "handle_statuses": [403] },
+            "cache": { "mode": "replay" },
         })))
         .await;
         let classify_calls = Arc::new(crate::sync::Mutex::new(Vec::new()));
@@ -2895,6 +2899,7 @@ impl ServeFixture {
         let run_map = json!({
             "site_preferences.respect_robots_txt": false,
             "crawl.handle_statuses": [403],
+            "cache.mode": "replay",
         });
         let run_layer = Values::read(
             goodfetch_protocol::settings::SettingsLayer::Run,
@@ -2907,23 +2912,10 @@ impl ServeFixture {
             ..Layers::default()
         };
         let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
-        let (mut http, _) = loopback_browser_run_tier(&resolved);
-        http.with_test_transport(Arc::clone(&transport));
-        let cache_env = TestEnv::new();
-        let cache = ResponseCache::of(
-            cache_env.home().join("0.1").join("response-cache"),
-            None,
-            Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
-            CountedWork::default(),
-        );
-        let caching = Caching::of(
-            ResponseSource::of(&cache, CacheMode::Replay),
-            "test-person",
-            RunId::parse("serve-block-cache").unwrap(),
-            live.browser.identity.clock(),
-        )
-        .unwrap();
-        http.with_test_caching(Arc::clone(&caching));
+        let http = tiers
+            .built(&live.browser, &live.context, &resolved, None)
+            .await
+            .expect("build HttpTier with replay cache");
         let (of_run, second_copies) = test_run_hand_over_with(&live, &layers);
         Self {
             live,
@@ -2938,7 +2930,6 @@ impl ServeFixture {
                 forced: Some(Forced { label: None }),
             },
             session_id: session("serve-session"),
-            _cache_env: cache_env,
         }
     }
 
@@ -3027,7 +3018,7 @@ impl ServeFixture {
 #[tokio::test]
 async fn fetch_tiers_block_preserves_read_ahead_fallback_verdicts_and_cache_exclusion() {
     use goodfetch_protocol::block::BlockCause;
-    use goodfetch_protocol::page::BLOCKED;
+    use goodfetch_protocol::page::{BLOCKED, BlockedDetails};
 
     use crate::content_types::ContentTypes;
 
@@ -3094,14 +3085,14 @@ async fn fetch_tiers_block_preserves_read_ahead_fallback_verdicts_and_cache_excl
         (&blk.cause, blk.rule, blk_err.code()),
         (&BlockCause::Challenge, "test-challenge", BLOCKED.name)
     );
-    assert!(blk_err.message().contains("http://shop.test/blocked"));
-    assert!(
-        blk_err
-            .details()
-            .and_then(|d| d.get("retry_after"))
-            .and_then(|v| v.as_str())
-            .is_some()
-    );
+    let details: BlockedDetails = serde_json::from_value(serde_json::Value::Object(
+        blk_err.details().expect("blocked details").clone(),
+    ))
+    .unwrap();
+    assert_eq!(details.cause, BlockCause::Challenge);
+    assert_eq!(details.url, "http://shop.test/blocked");
+    assert_eq!(details.status, Some(403));
+    assert!(details.retry_after.is_some());
     assert_eq!(
         fx.tiers
             .facts(&page_blk)
@@ -3143,7 +3134,7 @@ async fn fetch_tiers_block_preserves_read_ahead_fallback_verdicts_and_cache_excl
 async fn fetch_tiers_block_fallback_classifies_streaming_pages_and_respects_setting() {
     use goodfetch_counted_work::Row;
     use goodfetch_protocol::block::BlockCause;
-    use goodfetch_protocol::page::BLOCKED;
+    use goodfetch_protocol::page::{BLOCKED, BlockedDetails};
 
     use crate::content_types::ContentTypes;
 
@@ -3163,13 +3154,14 @@ async fn fetch_tiers_block_fallback_classifies_streaming_pages_and_respects_sett
         (&fb_blk.cause, fb_blk.rule, fb_err.code()),
         (&BlockCause::Challenge, "test-challenge", BLOCKED.name)
     );
-    assert!(
-        fb_err
-            .details()
-            .and_then(|d| d.get("retry_after"))
-            .and_then(|v| v.as_str())
-            .is_some()
-    );
+    let details: BlockedDetails = serde_json::from_value(serde_json::Value::Object(
+        fb_err.details().expect("fallback blocked details").clone(),
+    ))
+    .unwrap();
+    assert_eq!(details.cause, BlockCause::Challenge);
+    assert_eq!(details.url, "http://shop.test/fallback-blocked");
+    assert_eq!(details.status, Some(403));
+    assert!(details.retry_after.is_some());
     fx.tiers.commit_cached(&page_fb).await;
     let hits_before = fx.hits.lock().len();
     let _retry_fb = fx

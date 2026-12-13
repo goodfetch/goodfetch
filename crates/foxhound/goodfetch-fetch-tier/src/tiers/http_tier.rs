@@ -820,11 +820,6 @@ impl HttpTier {
         self.site_transport = transport;
     }
 
-    #[cfg(test)]
-    pub(super) fn with_test_caching(&mut self, caching: Arc<Caching>) {
-        self.caching = Some(caching);
-    }
-
     /// The tier as the pool Session `session`, holding the local addresses
     /// `local` and resolved `browser.locale` `locale`, sends on it: its
     /// connections and DNS queries leave from `local` (ADR 0044), from the

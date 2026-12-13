@@ -105,6 +105,16 @@ pub(crate) struct InventoryEntry {
     pub(crate) unmatched_ids: Vec<String>,
 }
 
+/// A planned downstream runner that never started because an earlier runner
+/// exited non-zero and aborted a sequential step (for example `nextest`
+/// timing out in `quick` before `vitest` could run).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct SkippedRunner {
+    pub(crate) runner: &'static str,
+    pub(crate) upstream_runner: String,
+    pub(crate) upstream_exit: i32,
+}
+
 /// Aggregated active inventory report for a gate step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct InventoryReport {
@@ -115,6 +125,8 @@ pub(crate) struct InventoryReport {
     pub(crate) missing_tests_count: usize,
     pub(crate) unmatched_tests_count: usize,
     pub(crate) identity_mismatch_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) skipped_runners: Vec<SkippedRunner>,
 }
 
 impl InventoryReport {
@@ -150,6 +162,12 @@ impl InventoryReport {
                 let _ = write!(line, " unmatched=[{}]", format_ids(&entry.unmatched_ids));
             }
             lines.push(line);
+        }
+        for skipped in &self.skipped_runners {
+            lines.push(format!(
+                "note[inventory] step={} runner={} status=skipped-upstream-abort upstream_runner={} upstream_exit={} reason=upstream runner aborted step before downstream runner started",
+                self.step, skipped.runner, skipped.upstream_runner, skipped.upstream_exit
+            ));
         }
         if !self.units.is_empty() {
             lines.push(format!(
@@ -243,7 +261,7 @@ fn run_inner(arguments: &Arguments, environment: &Environment) -> Result<bool> {
         .map(str::to_owned)
         .collect();
     let selection = read_smoke_selection(&manifests);
-    let requested_runners = determine_runners(
+    let planned_runners = determine_runners(
         &arguments.step,
         &raw_members,
         workspace_members.as_ref(),
@@ -251,12 +269,31 @@ fn run_inner(arguments: &Arguments, environment: &Environment) -> Result<bool> {
         &selection,
         has_explicit_listings(arguments),
     );
+    let (requested_runners, skipped_runners) =
+        partition_upstream_aborted_runners(&arguments.step, &manifests, planned_runners);
     if requested_runners.is_empty() {
-        output::error(&format!(
-            "error[inventory] step={} status=zero-runners reason=no test runner evidence recorded for step",
-            arguments.step
-        ));
-        return Ok(false);
+        if skipped_runners.is_empty() {
+            output::error(&format!(
+                "error[inventory] step={} status=zero-runners reason=no test runner evidence recorded for step",
+                arguments.step
+            ));
+            return Ok(false);
+        }
+        let report = InventoryReport {
+            step: arguments.step.clone(),
+            units: Vec::new(),
+            ok_count: 0,
+            zero_tests_count: 0,
+            missing_tests_count: 0,
+            unmatched_tests_count: 0,
+            identity_mismatch_count: 0,
+            skipped_runners,
+        };
+        for line in report.render_diagnostics() {
+            output::error(&line);
+        }
+        write_summary_file(arguments.summary_file.as_deref(), environment, &report)?;
+        return Ok(true);
     }
     let (expected, listed_owners, listing_faults) = load_expected_inventory(
         arguments,
@@ -278,7 +315,8 @@ fn run_inner(arguments: &Arguments, environment: &Environment) -> Result<bool> {
             &observed,
         )
     });
-    let report = compare_inventory(&arguments.step, planned.as_ref(), &expected, &observed);
+    let mut report = compare_inventory(&arguments.step, planned.as_ref(), &expected, &observed);
+    report.skipped_runners = skipped_runners;
     for line in report.render_diagnostics() {
         output::error(&line);
     }
@@ -525,6 +563,7 @@ pub(crate) fn compare_inventory(
         missing_tests_count,
         unmatched_tests_count,
         identity_mismatch_count,
+        skipped_runners: Vec::new(),
     }
 }
 
@@ -985,6 +1024,68 @@ fn determine_runners(
         runners.remove(&Runner::Playwright);
     }
     runners
+}
+
+fn sequential_runner_order(runner_name: &str) -> Option<u8> {
+    match runner_name {
+        "nextest" | "doctests" => Some(0),
+        "vitest" => Some(1),
+        "playwright" => Some(2),
+        "pytest" => Some(3),
+        _ => None,
+    }
+}
+
+/// Separates planned runners that never started because an earlier runner
+/// exited non-zero and aborted a sequential fail-fast step (`quick` or
+/// `pre-merge`) from runners that must still be inventory-verified.
+///
+/// Never skips runners on green steps, on `t2-suite` / `smoke-journeys`
+/// (which run with keep-going / parallel runners and ratchet evaluation),
+/// when the runner actually executed (even with exit non-zero), or when only
+/// a downstream runner failed.
+fn partition_upstream_aborted_runners(
+    step: &str,
+    manifests: &[(PathBuf, EvidenceManifest)],
+    requested_runners: BTreeSet<Runner>,
+) -> (BTreeSet<Runner>, Vec<SkippedRunner>) {
+    if !matches!(step, "quick" | "pre-merge") {
+        return (requested_runners, Vec::new());
+    }
+    let executed_runners: BTreeSet<Runner> = manifests
+        .iter()
+        .flat_map(|(_, manifest)| &manifest.runners)
+        .filter_map(|entry| Runner::from_name(&entry.runner))
+        .collect();
+    let earliest_abort = manifests
+        .iter()
+        .filter(|(_, manifest)| manifest.chunk.is_none() && manifest.exit_status != 0)
+        .flat_map(|(_, manifest)| &manifest.runners)
+        .filter(|entry| entry.exit_status != 0)
+        .filter_map(|entry| {
+            sequential_runner_order(&entry.runner)
+                .map(|order| (order, entry.runner.as_str(), entry.exit_status))
+        })
+        .min_by_key(|&(order, _, _)| order);
+    let Some((failed_order, upstream_runner, upstream_exit)) = earliest_abort else {
+        return (requested_runners, Vec::new());
+    };
+    let mut active = BTreeSet::new();
+    let mut skipped = Vec::new();
+    for runner in requested_runners {
+        let is_unstarted_downstream = !executed_runners.contains(&runner)
+            && sequential_runner_order(runner.name()).is_some_and(|order| order > failed_order);
+        if is_unstarted_downstream {
+            skipped.push(SkippedRunner {
+                runner: runner.name(),
+                upstream_runner: upstream_runner.to_owned(),
+                upstream_exit,
+            });
+        } else {
+            active.insert(runner);
+        }
+    }
+    (active, skipped)
 }
 
 fn load_listing_bytes(
@@ -1832,5 +1933,190 @@ tests in `` modules: skipped, empty pattern ignored\n";
         let report = compare_inventory("quick", None, &BTreeMap::new(), &BTreeMap::new());
         assert!(!report.has_violations(), "{report:?}");
         assert_eq!(report.zero_tests_count, 0, "{report:?}");
+    }
+
+    fn setup_quick_inventory_fixture(
+        root: &Path,
+        step: &str,
+        manifest_json: &str,
+        include_vitest_xml: bool,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let web_file = root.join("website/tests/home.test.ts");
+        std::fs::create_dir_all(web_file.parent().unwrap()).unwrap();
+        std::fs::write(&web_file, "// test").unwrap();
+
+        let listings_dir = root.join("listings");
+        std::fs::create_dir_all(&listings_dir).unwrap();
+        std::fs::write(
+            listings_dir.join("nextest.json"),
+            br#"{
+              "rust-suites": {
+                "goodfetch-engine::it": {
+                  "package-name": "goodfetch-engine",
+                  "kind": "test",
+                  "binary-name": "it",
+                  "testcases": { "lease::holds": {} }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            listings_dir.join("vitest.json"),
+            format!(
+                r#"[{{"name":"home > renders","file":"{f}"}},{{"name":"home > links","file":"{f}"}}]"#,
+                f = web_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            listings_dir.join("pytest.txt"),
+            b"sdks/python/collie/tests/test_smoke.py::test_ok\n",
+        )
+        .unwrap();
+
+        let ev_dir = root.join("ev");
+        std::fs::create_dir_all(&ev_dir).unwrap();
+        std::fs::write(
+            ev_dir.join("nextest.xml"),
+            r#"<testsuites tests="1"><testsuite name="goodfetch-engine::it"><testcase classname="goodfetch-engine::it" name="lease::holds"><failure message="timeout"/></testcase></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        if include_vitest_xml {
+            std::fs::write(
+                ev_dir.join("vitest.xml"),
+                r#"<testsuites tests="0"><testsuite name="website/tests/home.test.ts" tests="0"/></testsuites>"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            ev_dir.join("pytest.xml"),
+            r#"<testsuites tests="1"><testsuite name="pytest"><testcase classname="sdks.python.collie.tests.test_smoke" name="test_ok"><failure message="boom"/></testcase></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        std::fs::write(ev_dir.join("manifest.json"), manifest_json).unwrap();
+
+        let summary_path = root.join(format!("{step}-summary.json"));
+        (ev_dir, listings_dir, summary_path)
+    }
+
+    #[test]
+    fn quick_upstream_nextest_abort_skips_unstarted_vitest_instead_of_zero_tests_executed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest_json = r#"{"schema_version":1,"invocation_id":"001-quick","step":"quick","exit_status":100,"runners":[{"runner":"nextest","exit_status":100,"junit_paths":["nextest.xml"]}],"non_test_failures":[]}"#;
+        let (ev_dir, listings_dir, summary_path) =
+            setup_quick_inventory_fixture(root, "quick", manifest_json, false);
+
+        let args = Arguments {
+            step: "quick".to_owned(),
+            members: vec!["goodfetch-engine".to_owned(), "vitest:website".to_owned()],
+            evidence_dirs: vec![ev_dir],
+            listings_dir: Some(listings_dir),
+            nextest_listing: None,
+            vitest_listing: None,
+            playwright_listing: None,
+            pytest_listing: None,
+            summary_file: Some(summary_path.clone()),
+        };
+        let mut env = Environment::of(&[]);
+        env.root = root.to_path_buf();
+
+        let passed = run_inner(&args, &env).unwrap();
+        assert!(
+            passed,
+            "unstarted downstream vitest after nextest abort must not fail inventory as zero-tests-executed"
+        );
+
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+        assert_eq!(summary["zero_tests_count"], 0, "{summary}");
+        assert_eq!(summary["ok_count"], 1, "{summary}");
+        assert_eq!(
+            summary["skipped_runners"],
+            serde_json::json!([{
+                "runner": "vitest",
+                "upstream_runner": "nextest",
+                "upstream_exit": 100
+            }]),
+            "{summary}"
+        );
+
+        let mut diag_report = compare_inventory("quick", None, &BTreeMap::new(), &BTreeMap::new());
+        diag_report.skipped_runners.push(SkippedRunner {
+            runner: "vitest",
+            upstream_runner: "nextest".to_owned(),
+            upstream_exit: 100,
+        });
+        let diag = diag_report.render_diagnostics().join("\n");
+        assert!(
+            diag.contains(
+                "note[inventory] step=quick runner=vitest status=skipped-upstream-abort upstream_runner=nextest upstream_exit=100"
+            ),
+            "{diag}"
+        );
+        assert!(!diag.contains("zero-tests-executed"), "{diag}");
+    }
+
+    #[test]
+    fn real_zero_tests_executed_still_fails_closed_for_green_executed_downstream_and_t2() {
+        let cases: [(&str, &str, &str, bool, &[&str]); 4] = [
+            (
+                "green quick step missing vitest",
+                "quick",
+                r#"{"schema_version":1,"invocation_id":"001-quick","step":"quick","exit_status":0,"runners":[{"runner":"nextest","exit_status":0,"junit_paths":["nextest.xml"]}],"non_test_failures":[]}"#,
+                false,
+                &["goodfetch-engine", "vitest:website"],
+            ),
+            (
+                "executed vitest runner with 0 tests",
+                "quick",
+                r#"{"schema_version":1,"invocation_id":"001-quick","step":"quick","exit_status":1,"runners":[{"runner":"nextest","exit_status":0,"junit_paths":["nextest.xml"]},{"runner":"vitest","exit_status":1,"junit_paths":["vitest.xml"]}],"non_test_failures":[]}"#,
+                true,
+                &["goodfetch-engine", "vitest:website"],
+            ),
+            (
+                "downstream pytest failure does not excuse missing earlier vitest",
+                "quick",
+                r#"{"schema_version":1,"invocation_id":"001-quick","step":"quick","exit_status":1,"runners":[{"runner":"nextest","exit_status":0,"junit_paths":["nextest.xml"]},{"runner":"pytest","exit_status":1,"junit_paths":["pytest.xml"]}],"non_test_failures":[]}"#,
+                false,
+                &[
+                    "goodfetch-engine",
+                    "vitest:website",
+                    "pytest:sdks/python/collie",
+                ],
+            ),
+            (
+                "t2-suite never skips unstarted vitest on nextest failure",
+                "t2-suite",
+                r#"{"schema_version":1,"invocation_id":"001-t2","step":"t2-suite","exit_status":100,"runners":[{"runner":"nextest","exit_status":100,"junit_paths":["nextest.xml"]}],"non_test_failures":[]}"#,
+                false,
+                &["goodfetch-engine", "vitest:website"],
+            ),
+        ];
+
+        for (label, step, manifest_json, include_vitest_xml, members) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let (ev_dir, listings_dir, summary_path) =
+                setup_quick_inventory_fixture(root, step, manifest_json, include_vitest_xml);
+            let args = Arguments {
+                step: step.to_owned(),
+                members: members.iter().map(|m| (*m).to_owned()).collect(),
+                evidence_dirs: vec![ev_dir],
+                listings_dir: Some(listings_dir),
+                nextest_listing: None,
+                vitest_listing: None,
+                playwright_listing: None,
+                pytest_listing: None,
+                summary_file: Some(summary_path.clone()),
+            };
+            let mut env = Environment::of(&[]);
+            env.root = root.to_path_buf();
+            assert!(!run_inner(&args, &env).unwrap(), "{label} must fail closed");
+            let summary: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+            assert_eq!(summary["zero_tests_count"], 1, "{label}: {summary}");
+        }
     }
 }

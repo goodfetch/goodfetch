@@ -7434,6 +7434,25 @@ class SessionParams(BaseModel):
     """The Session."""
 
 
+class SessionPersistenceStage(StrEnum):
+    """
+    The persistence stage at which capturing, checking consent scope, sealing,
+    or writing Session state failed (ADRs 0048, 0092 and 0142).
+    """
+
+    capture = "capture"
+    """Capturing live cookies or storage from the browser failed or timed out."""
+    consent_scope = "consent_scope"
+    """
+    Consent-scope capture timed out or consent-scope evidence was lost across
+    restart, so saving would risk persisting unapproved consent state.
+    """
+    encryption = "encryption"
+    """Encoding, key retrieval, or sealing the state payload failed."""
+    storage = "storage"
+    """Writing sealed Session state or a Saved identity to storage failed."""
+
+
 class SessionReservedDetails(BaseModel):
     """
     What `session_reserved` details: the Session that already has an active
@@ -13168,6 +13187,30 @@ class SessionCookiesResult(BaseModel):
     The matching cookies, bounded to the Session source's `domains` when
     bound.
     """
+
+
+class SessionPersistenceFailedDetails(BaseModel):
+    """What `session_persistence_failed` details (ADRs 0048, 0092 and 0142)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    input_dispatched: bool
+    """
+    Whether input or a site-reaching action had already been dispatched
+    before persistence failed (`true` precludes automatic retry).
+    """
+    recovery_confirmed: bool
+    """Whether recovery of the updated Session state is confirmed (`false`)."""
+    saved_identity_retained: str | None = None
+    """
+    The previous usable Saved identity retained intact when an explicit save
+    failed or was withheld, if any.
+    """
+    session_id: SessionId
+    """The Session whose state could not be confirmed durable."""
+    stage: SessionPersistenceStage
+    """The stage at which persistence failed or was withheld."""
 
 
 class SessionRouteParams(BaseModel):

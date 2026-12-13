@@ -324,6 +324,7 @@ export type CollieWireType =
   | "SessionOnParams"
   | "SessionOpened"
   | "SessionParams"
+  | "SessionPersistenceFailedDetails"
   | "SessionReservedDetails"
   | "SessionRouteParams"
   | "SessionSource"
@@ -689,6 +690,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SessionOnParams": f("session_id"),
     "SessionOpened": f("session_id"),
     "SessionParams": f("session_id"),
+    "SessionPersistenceFailedDetails": f("input_dispatched", "recovery_confirmed", "saved_identity_retained", "session_id"),
     "SessionReservedDetails": f("session_id"),
     "SessionRouteParams": f("session_id"),
     "SessionSource": f("chromium_profile"),

@@ -2694,6 +2694,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Session state could not be captured, verified against consent scope, sealed, or written after an action or explicit save (ADRs 0048, 0092 and 0142). Recovery is unconfirmed; when input was already dispatched, do not automatically repeat the action.",
+      "details": {
+        "$ref": "#/$defs/SessionPersistenceFailedDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "session_persistence_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Session already has an open lending attach (`page.lend()`): a second lend on the same Session is refused until the active attach ends so one attach's end never restores state under another (ADR 0089).",
       "details": {
         "$ref": "#/$defs/SessionReservedDetails"
@@ -24405,6 +24418,13 @@
       "name": "session_imported",
       "product": "collie",
       "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "One or more Sessions failed post-action persistence or had an unsafe save withheld; recovery is unconfirmed and last durable state may differ from the latest observation.",
+      "name": "session_recovery_unconfirmed",
+      "product": "collie",
+      "type": "run_warning_code"
     },
     {
       "arrived_in": "0.1",

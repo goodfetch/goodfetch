@@ -82,6 +82,9 @@ pub const PERSONAL_DATA_NOTICE: &str = "personal_data_notice";
 pub const LEAD_UNREACHABLE: &str = "lead_unreachable";
 /// The Run ran with `browser.block_classification` or `fetch.block_classification` off (ADR 0138).
 pub const BLOCK_CLASSIFICATION_OFF: &str = "block_classification_off";
+/// One or more Sessions failed post-action persistence or had an unsafe save
+/// withheld, leaving recovery unconfirmed (ADRs 0048, 0092 and 0142).
+pub const SESSION_RECOVERY_UNCONFIRMED: &str = "session_recovery_unconfirmed";
 
 const fn warning(name: &'static str, description: &'static str) -> SharedTypeValue {
     SharedTypeValue {
@@ -94,7 +97,7 @@ const fn warning(name: &'static str, description: &'static str) -> SharedTypeVal
 
 /// The warning codes both Products hand over to a Run's report (ADR
 /// 0102); Foxhound adds its own.
-pub const WARNING_CODES: [SharedTypeValue; 32] = [
+pub const WARNING_CODES: [SharedTypeValue; 33] = [
     warning(FINGERPRINT_NONE, "A Session ran with no fingerprint."),
     warning(
         FINGERPRINT_JS_INJECTION,
@@ -207,5 +210,9 @@ pub const WARNING_CODES: [SharedTypeValue; 32] = [
     warning(
         BLOCK_CLASSIFICATION_OFF,
         "The Run ran with `browser.block_classification` or `fetch.block_classification` off: no document on that path was read for a Block cause, so a page a site blocked may be among its results.",
+    ),
+    warning(
+        SESSION_RECOVERY_UNCONFIRMED,
+        "One or more Sessions failed post-action persistence or had an unsafe save withheld; recovery is unconfirmed and last durable state may differ from the latest observation.",
     ),
 ];

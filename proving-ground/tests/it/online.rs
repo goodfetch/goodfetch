@@ -1645,3 +1645,151 @@ fn challenge_answer_populates_firefox_build_age_and_omits_webkit() {
         "webkit challenge answer must omit build_age: {webkit_answer}"
     );
 }
+
+#[rstest]
+#[case::always_pass("1x00000000000000000000AA", None)]
+#[case::always_block("2x00000000000000000000AB", None)]
+#[case::force_interactive("3x00000000000000000000FF", None)]
+#[case::explicit_cloudflare_endpoint(
+    "1x00000000000000000000AA",
+    Some("https://challenges.cloudflare.com/turnstile/v0/siteverify")
+)]
+fn turnstile_rejects_cloudflare_dummy_test_site_keys_against_real_endpoint(
+    #[case] site_key: &str,
+    #[case] siteverify: Option<&str>,
+) {
+    let env = TestEnv::new();
+    let siteverify_line = siteverify
+        .map(|endpoint| format!("siteverify = \"{endpoint}\"\n"))
+        .unwrap_or_default();
+    let config = format!(
+        "[turnstile]\nsite_key = \"{site_key}\"\nsecret_env = \"TURNSTILE_SECRET\"\n{siteverify_line}"
+    );
+    let arguments = online_arguments(&env, &config);
+
+    let stderr = refused(
+        &arguments,
+        &[("TURNSTILE_SECRET", "0x4AAAAAAA_prod_secret")],
+    );
+
+    assert!(
+        stderr.contains("dummy test site_key"),
+        "expected dummy site_key error, got: {stderr}"
+    );
+}
+
+#[rstest]
+#[case::always_pass_secret("1x0000000000000000000000000000000AA")]
+#[case::always_fail_secret("2x0000000000000000000000000000000AA")]
+#[case::already_spent_secret("3x0000000000000000000000000000000AA")]
+fn turnstile_rejects_cloudflare_dummy_test_secrets_against_real_endpoint(
+    #[case] dummy_secret: &str,
+) {
+    let env = TestEnv::new();
+    let config =
+        "[turnstile]\nsite_key = \"0x4AAAAAAA_prod_site\"\nsecret_env = \"TURNSTILE_SECRET\"\n";
+    let arguments = online_arguments(&env, config);
+
+    let stderr = refused(&arguments, &[("TURNSTILE_SECRET", dummy_secret)]);
+
+    assert!(
+        stderr.contains("TURNSTILE_SECRET") && stderr.contains("dummy test secret"),
+        "expected dummy secret error naming the env var, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains(dummy_secret),
+        "error output must never echo the secret value: {stderr}"
+    );
+}
+
+#[test]
+fn turnstile_allows_production_keys_on_default_endpoint_and_dummy_keys_on_local_stand_in() {
+    let env_prod = TestEnv::new();
+    let prod_config =
+        "[turnstile]\nsite_key = \"0x4AAAAAAA_prod_site\"\nsecret_env = \"TURNSTILE_SECRET\"\n";
+    let prod_pg = online(
+        &env_prod,
+        prod_config,
+        ("TURNSTILE_SECRET", "0x4AAAAAAA_prod_secret"),
+    );
+    let prod_page = prod_pg.get(&prod_pg.url(HOST, "/turnstile"));
+    assert_eq!(prod_page.status, 200);
+
+    let env_stand_in = TestEnv::new();
+    let stand_in = StandIn::answering(
+        200,
+        r#"{"success":true,"hostname":"challenges.test","error-codes":[]}"#,
+    );
+    let stand_in_config = format!(
+        "[turnstile]\nsite_key = \"1x00000000000000000000AA\"\nsecret_env = \"TURNSTILE_SECRET\"\nsiteverify = \"{}\"\n",
+        stand_in.url()
+    );
+    let stand_in_pg = online(
+        &env_stand_in,
+        &stand_in_config,
+        ("TURNSTILE_SECRET", "1x0000000000000000000000000000000AA"),
+    );
+    let answer = stand_in_pg.post_form(
+        &stand_in_pg.url(HOST, "/turnstile/verify"),
+        &[("cf-turnstile-response", "stand-in-token")],
+        None,
+    );
+    assert_eq!(answer.status, 200);
+    assert_eq!(
+        verdicts(&stand_in_pg),
+        json!([{ "task": null, "vendor": "turnstile", "outcome": "passed" }])
+    );
+}
+
+#[rstest]
+#[case::automated_benchmark("automated_benchmark")]
+#[case::benchmark("benchmark")]
+fn hcaptcha_rejects_automated_benchmark_usage(#[case] usage: &str) {
+    let env = TestEnv::new();
+    let config = format!(
+        "[hcaptcha]\nsite_key = \"hcaptcha-site\"\nsecret_env = \"HCAPTCHA_SECRET\"\nusage = \"{usage}\"\n"
+    );
+    let arguments = online_arguments(&env, &config);
+
+    let stderr = refused(&arguments, &[("HCAPTCHA_SECRET", "hcaptcha-secret")]);
+
+    assert!(
+        stderr.contains("qa_only"),
+        "expected hCaptcha qa_only policy error, got: {stderr}"
+    );
+}
+
+#[rstest]
+#[case::default_usage("")]
+#[case::explicit_qa_only("usage = \"qa_only\"\n")]
+fn hcaptcha_marks_challenge_task_as_human_pause_and_block_detection_qa_only(
+    #[case] usage_line: &str,
+) {
+    let env = TestEnv::new();
+    let config = format!(
+        "[hcaptcha]\nsite_key = \"hcaptcha-site\"\nsecret_env = \"HCAPTCHA_SECRET\"\n{usage_line}"
+    );
+    let proving_ground = online(&env, &config, ("HCAPTCHA_SECRET", "hcaptcha-secret"));
+
+    let tasks = proving_ground
+        .get(&proving_ground.url("tasks.test", "/tasks"))
+        .json();
+    let hcaptcha_task = tasks["tasks"]
+        .as_array()
+        .expect("`tasks` is an array")
+        .iter()
+        .find(|entry| entry["id"] == "challenges/3")
+        .expect("hCaptcha task challenges/3 is listed");
+    let description = hcaptcha_task["description"]
+        .as_str()
+        .expect("description is a string");
+
+    assert!(
+        description.contains("Human pause") && description.contains("Block detection"),
+        "expected QA-only Human pause / Block detection notice, got: {description}"
+    );
+    assert!(
+        description.contains("excluded from automated loops and published pass rates"),
+        "expected automated-loop / pass-rate exclusion in description, got: {description}"
+    );
+}

@@ -390,3 +390,122 @@ assert.equal(calls[0].url, expectedUpstreamUrl);
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// Every secret allowlisted in `ci/secrets.toml` for `proving-ground-online.yml#deploy`.
+fn allowlisted_deploy_secrets() -> Vec<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ci/secrets.toml");
+    let table: toml::Table = toml::from_str(&read(&path)).expect("ci/secrets.toml is TOML");
+    table["secret"]
+        .as_array()
+        .expect("`secret` is an array")
+        .iter()
+        .filter_map(|entry| {
+            let jobs = entry.get("jobs")?.as_array()?;
+            let allowed = jobs
+                .iter()
+                .any(|job| job.as_str() == Some("proving-ground-online.yml#deploy"));
+            allowed.then(|| entry.get("name")?.as_str().map(str::to_owned))?
+        })
+        .collect()
+}
+
+#[test]
+fn tier_a1_activation_template_parses_and_every_secret_is_wired_and_allowlisted() {
+    let template = r#"
+origin = "https://challenges.goodfetch.dev"
+
+[turnstile]
+site_key = "0x4AAAAAAA_tier_a1_prod_key"
+secret_env = "PROVING_GROUND_TURNSTILE_SECRET"
+
+[recaptcha]
+site_key = "6Lc_tier_a1_recaptcha_key"
+project_id = "goodfetch-proving-ground"
+secret_env = "PROVING_GROUND_RECAPTCHA_SECRET"
+mode = "score"
+min_score = 0.5
+expected_action = "proving_ground_verify"
+
+[hcaptcha]
+site_key = "hcaptcha-tier-a1-site-key"
+secret_env = "PROVING_GROUND_HCAPTCHA_SECRET"
+usage = "qa_only"
+
+[edge]
+secret_env = "PROVING_GROUND_EDGE_SECRET"
+
+[botid]
+origin = "https://botid.goodfetch.dev"
+"#;
+
+    let secrets = [
+        ("PROVING_GROUND_TURNSTILE_SECRET", "0x4AAAAAAA_prod_secret"),
+        ("PROVING_GROUND_RECAPTCHA_SECRET", "gcp-api-key-placeholder"),
+        ("PROVING_GROUND_HCAPTCHA_SECRET", "hcaptcha-secret"),
+        ("PROVING_GROUND_EDGE_SECRET", "edge-secret"),
+    ];
+    assert_tasks_start_on_configured_origins(template, &secrets);
+
+    // Also verify checkbox mode for Google reCAPTCHA Essentials.
+    let checkbox_template = r#"
+origin = "https://challenges.goodfetch.dev"
+
+[recaptcha]
+site_key = "6Lc_tier_a1_checkbox_key"
+project_id = "goodfetch-proving-ground"
+secret_env = "PROVING_GROUND_RECAPTCHA_SECRET"
+mode = "checkbox"
+"#;
+    assert_tasks_start_on_configured_origins(
+        checkbox_template,
+        &[("PROVING_GROUND_RECAPTCHA_SECRET", "gcp-api-key-placeholder")],
+    );
+
+    let workflow = workflow();
+    let passed: Vec<(&str, &str)> = workflow["jobs"]
+        .as_object()
+        .expect("`jobs` is a map")
+        .values()
+        .filter(|job| environment(job) == Some(ENVIRONMENT))
+        .flat_map(|job| job["steps"].as_array().into_iter().flatten())
+        .filter_map(|step| step["env"].as_object())
+        .flatten()
+        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+        .collect();
+    let allowlisted = allowlisted_deploy_secrets();
+
+    for name in [
+        "PROVING_GROUND_TURNSTILE_SECRET",
+        "PROVING_GROUND_RECAPTCHA_SECRET",
+        "PROVING_GROUND_HCAPTCHA_SECRET",
+        "PROVING_GROUND_EDGE_SECRET",
+        "VERCEL_TOKEN",
+        "VERCEL_ORG_ID",
+        "VERCEL_PROJECT_ID",
+    ] {
+        let from_environment = format!("${{{{ secrets.{name} }}}}");
+        assert!(
+            passed.contains(&(name, from_environment.as_str())),
+            "workflow must pass `{name}` from the protected `{ENVIRONMENT}` environment"
+        );
+        assert!(
+            allowlisted.iter().any(|allowed| allowed == name),
+            "ci/secrets.toml must allowlist `{name}` for proving-ground-online.yml#deploy"
+        );
+    }
+
+    let online_toml = deployed_config();
+    for marker in [
+        "PROVING_GROUND_TURNSTILE_SECRET",
+        "PROVING_GROUND_RECAPTCHA_SECRET",
+        "PROVING_GROUND_HCAPTCHA_SECRET",
+        "PROVING_GROUND_EDGE_SECRET",
+        "botid.goodfetch.dev",
+        "qa_only",
+    ] {
+        assert!(
+            online_toml.contains(marker),
+            "proving-ground/deploy/online.toml must include commented Tier A1 template mentioning `{marker}`"
+        );
+    }
+}

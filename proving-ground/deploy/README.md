@@ -93,25 +93,74 @@ change to them amends it in the same pull request.
 
 ## Turning on a vendor that needs an account
 
-Each vendor below needs an account on its free tier. Add its section to
-`online.toml` (the sections and their fields are in `src/online.rs`), and its
-secret to the environment, under the name its `secret_env` gives:
+Each Tier A1 vendor below runs at `$0` on its free tier. Uncomment its stanza in
+`online.toml` (the sections and their fields are in `src/online.rs` and
+`src/online/config.rs`), and store its secret in the protected
+`proving-ground-online` GitHub environment under the exact `secret_env` name
+(every secret name below is wired in `.github/workflows/proving-ground-online.yml`
+and allowlisted in `ci/secrets.toml`):
 
-- **Turnstile** (Cloudflare), **reCAPTCHA** (Google) and **hCaptcha**: a site
-  for `challenges.goodfetch.dev`, then its `site_key` and the secret
-  (`PROVING_GROUND_TURNSTILE_SECRET`, `PROVING_GROUND_RECAPTCHA_SECRET` or
-  `PROVING_GROUND_HCAPTCHA_SECRET`).
+- **Cloudflare Turnstile (Free):** Create a production widget for
+  `challenges.goodfetch.dev`, add `[turnstile]` with its real production
+  `site_key` (`0x4...`) and `secret_env = "PROVING_GROUND_TURNSTILE_SECRET"`.
+  Startup (`Online::new`) refuses Cloudflare's dummy test keys and dummy test
+  secrets (`1x...`, `2x...`, `3x...`) whenever Turnstile targets Cloudflare's
+  real verification endpoint so test keys can never ship to production.
+  ```toml
+  [turnstile]
+  site_key = "0x4AAAAAAA..."
+  secret_env = "PROVING_GROUND_TURNSTILE_SECRET"
+  ```
+- **Google reCAPTCHA Essentials (Free, 10,000 assessments/month org-wide, no credit card):**
+  Create a GCP project and a reCAPTCHA Essentials key for
+  `challenges.goodfetch.dev` (`SCORE` or `CHECKBOX`), plus a restricted GCP API
+  key authorized for `recaptchaenterprise.googleapis.com` (`CreateAssessment`),
+  stored in `PROVING_GROUND_RECAPTCHA_SECRET`. Quota exhaustion (`429` or
+  `RESOURCE_EXHAUSTED`) records an `inconclusive` (`out_of_quota`) verdict fail-closed.
+  ```toml
+  [recaptcha]
+  site_key = "6Lc..."
+  project_id = "<gcp-project-id>"
+  secret_env = "PROVING_GROUND_RECAPTCHA_SECRET"
+  mode = "score" # or "checkbox" (omit min_score in checkbox mode)
+  min_score = 0.5
+  expected_action = "proving_ground_verify"
+  ```
+- **Vercel BotID Basic (Hobby Free — pre-release non-commercial evaluation only):**
+  Create a Vercel Hobby project bound to DNS-Only (gray-cloud)
+  `botid.goodfetch.dev` with BotID Basic enabled. Add `[edge]`
+  (`PROVING_GROUND_EDGE_SECRET`, `openssl rand -hex 32`) and `[botid]` with
+  `origin = "https://botid.goodfetch.dev"`, plus `VERCEL_TOKEN`, `VERCEL_ORG_ID`,
+  and `VERCEL_PROJECT_ID`. `deploy.sh` then deploys `botid/` (`botid` `1.5.14`),
+  whose serverless function asks BotID about the request and forwards its
+  verdict (`human`, `verified_bot`, `bot`, or `bypassed`) to the copy's
+  `/botid/verify` preserving `?trial=<id>`. Vercel Hobby terms restrict usage to
+  non-commercial pre-release evaluation; move to Vercel Pro before commercial use.
+  ```toml
+  [edge]
+  secret_env = "PROVING_GROUND_EDGE_SECRET"
+
+  [botid]
+  origin = "https://botid.goodfetch.dev"
+  ```
+- **hCaptcha Basic (Free, low-rate — Human pause and Block detection QA only):**
+  Create a free site key for `challenges.goodfetch.dev` and store its secret in
+  `PROVING_GROUND_HCAPTCHA_SECRET`. `[hcaptcha]` enforces `usage = "qa_only"`
+  (the default; any automated-benchmark value is refused at startup), and its
+  `challenges/3` task description marks it strictly for Human pause and Block
+  detection QA only — never run automated benchmark loops against hCaptcha Basic
+  and never publish hCaptcha pass rates.
+  ```toml
+  [hcaptcha]
+  site_key = "<hcaptcha-site-key>"
+  secret_env = "PROVING_GROUND_HCAPTCHA_SECRET"
+  usage = "qa_only"
+  ```
 - **OneTrust**, **Cookiebot** and **CookieYes**: a banner for the domain, then
   its `domain_script`, `cbid` or `client_id`. They need no secret.
-- **Vercel BotID**: a Vercel project on the Hobby plan, on
-  `botid.goodfetch.dev`, with BotID's basic mode. Add `[edge]` (secret
-  `PROVING_GROUND_EDGE_SECRET`, `openssl rand -hex 32`) and `[botid]` with
-  `origin = "https://botid.goodfetch.dev"`, and the secrets `VERCEL_TOKEN`,
-  `VERCEL_ORG_ID` and `VERCEL_PROJECT_ID`. `deploy.sh` then deploys `botid/`,
-  whose function asks BotID about the request and forwards its verdict to the
-  copy's `/botid/verify`.
-- **Cap**: the copy can judge it, but this code does not deploy Cap's
-  standalone server yet, so it stays off.
+- **Cap**: the copy can judge it and `cloudflared.yml` already reserves
+  `cap.goodfetch.dev` (`127.0.0.1:8924`), while standalone Cap / `capd` Workers
+  deployment is tracked under `#4591`.
 
 ## Declined: paid options
 

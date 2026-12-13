@@ -16,7 +16,7 @@ pub(crate) struct Config {
     pub(super) origin: Option<String>,
     pub(super) turnstile: Option<TokenSection>,
     pub(super) recaptcha: Option<RecaptchaSection>,
-    pub(super) hcaptcha: Option<TokenSection>,
+    pub(super) hcaptcha: Option<HcaptchaSection>,
     pub(super) cap: Option<TokenSection>,
     pub(super) altcha: Option<AltchaSection>,
     pub(super) anubis: Option<KeySection>,
@@ -30,7 +30,7 @@ pub(crate) struct Config {
     pub(super) klaro: Option<KlaroSection>,
 }
 
-/// A token vendor's section (Turnstile, hCaptcha, Cap).
+/// A token vendor's section (Turnstile, Cap).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TokenSection {
@@ -41,6 +41,22 @@ pub(super) struct TokenSection {
     pub(super) siteverify: Option<String>,
     /// Optional expected hostname override (Turnstile local stand-ins).
     pub(super) expected_hostname: Option<String>,
+}
+
+/// hCaptcha Basic's section (`#4631`): restricted strictly to low-rate Human
+/// pause and Block detection QA, never automated benchmark loops or published
+/// pass rates.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HcaptchaSection {
+    pub(super) site_key: String,
+    /// The environment variable holding the vendor's secret.
+    pub(super) secret_env: String,
+    /// The vendor's verification endpoint, its own unless set.
+    pub(super) siteverify: Option<String>,
+    /// Usage policy (`"qa_only"` by default; any other value is refused at
+    /// startup so automated loops cannot target hCaptcha Basic).
+    pub(super) usage: Option<String>,
 }
 
 /// Google reCAPTCHA Enterprise assessment mode.
@@ -153,6 +169,14 @@ impl Config {
                     "the recaptcha section sets min_score, which is not allowed in checkbox mode"
                 );
             }
+        }
+        if let Some(hcaptcha) = &config.hcaptcha
+            && let Some(usage) = hcaptcha.usage.as_deref()
+            && usage != "qa_only"
+        {
+            bail!(
+                "the hcaptcha section sets usage = `{usage}`, but hCaptcha Basic is restricted to `usage = \"qa_only\"` (Human pause and Block detection QA only; automated benchmark loops are refused)"
+            );
         }
         Ok(config)
     }

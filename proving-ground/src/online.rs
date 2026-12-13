@@ -26,6 +26,7 @@
 //! [hcaptcha]
 //! site_key = "..."
 //! secret_env = "PROVING_GROUND_HCAPTCHA_SECRET"
+//! usage = "qa_only"
 //!
 //! [cap]
 //! site_key = "..."
@@ -750,7 +751,6 @@ fn build_token_checks(
     let mut checks = Vec::new();
     for (vendor, section) in [
         (TokenVendor::Turnstile, &config.turnstile),
-        (TokenVendor::Hcaptcha, &config.hcaptcha),
         (TokenVendor::Cap, &config.cap),
     ] {
         let Some(section) = section else { continue };
@@ -765,6 +765,21 @@ fn build_token_checks(
         if section.expected_hostname.is_some() && vendor != TokenVendor::Turnstile {
             bail!("the {name} section sets expected_hostname, which only turnstile takes");
         }
+        let secret = read(name, &section.secret_env)?;
+        if vendor == TokenVendor::Turnstile && is_cloudflare_turnstile_endpoint(&endpoint) {
+            if is_turnstile_dummy_credential(&section.site_key) {
+                bail!(
+                    "the turnstile section uses a Cloudflare dummy test site_key (`{}`); configure a real production site key or set a local stand-in siteverify override",
+                    section.site_key
+                );
+            }
+            if is_turnstile_dummy_credential(&secret) {
+                bail!(
+                    "the turnstile secret in `{}` is a Cloudflare dummy test secret; configure a real production secret or set a local stand-in siteverify override",
+                    section.secret_env
+                );
+            }
+        }
         let expected_hostname = (vendor == TokenVendor::Turnstile).then(|| {
             section
                 .expected_hostname
@@ -775,9 +790,24 @@ fn build_token_checks(
         checks.push(Check::Siteverify(Siteverify {
             vendor,
             site_key: section.site_key.clone(),
-            secret: read(name, &section.secret_env)?,
+            secret,
             endpoint,
             expected_hostname,
+            replayed: Mutex::default(),
+        }));
+    }
+    if let Some(section) = &config.hcaptcha {
+        let endpoint = section
+            .siteverify
+            .clone()
+            .or_else(|| TokenVendor::Hcaptcha.siteverify().map(str::to_owned))
+            .expect("invariant: hcaptcha has a default siteverify endpoint");
+        checks.push(Check::Siteverify(Siteverify {
+            vendor: TokenVendor::Hcaptcha,
+            site_key: section.site_key.clone(),
+            secret: read("hcaptcha", &section.secret_env)?,
+            endpoint,
+            expected_hostname: None,
             replayed: Mutex::default(),
         }));
     }
@@ -789,6 +819,30 @@ fn build_token_checks(
         )));
     }
     Ok(checks)
+}
+
+/// Whether `endpoint` points at Cloudflare's real Turnstile verification host.
+fn is_cloudflare_turnstile_endpoint(endpoint: &str) -> bool {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .host_str()
+                .map(|host| host.eq_ignore_ascii_case("challenges.cloudflare.com"))
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `value` matches Cloudflare's documented Turnstile dummy test key or
+/// dummy test secret prefixes (`1x...`, `2x...`, `3x...`). Production Turnstile
+/// credentials start with `0x4...`.
+fn is_turnstile_dummy_credential(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.get(..2).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("1x")
+            || prefix.eq_ignore_ascii_case("2x")
+            || prefix.eq_ignore_ascii_case("3x")
+    })
 }
 
 /// The verdict of a Siteverify token vendor's answer: any non-empty

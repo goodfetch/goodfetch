@@ -47,6 +47,10 @@ const CONSENT_DESCRIPTION: &str = "Open this page in the browser and refuse the 
     it shows. The answer the vendor records in its cookies on this site, which the Proving \
     ground reads on the server side, judges the task.";
 
+const HCAPTCHA_QA_DESCRIPTION: &str = "Human pause and Block detection QA only (excluded from \
+    automated loops and published pass rates): open this page in the browser to verify Human \
+    pause and Block detection handling against the server-side hCaptcha verdict.";
+
 /// The online copy's tasks, one per vendor `online` is configured with, in
 /// the order of their ordinals, their start URLs on its public origins when
 /// it is deployed, else on `port`.
@@ -77,6 +81,8 @@ pub(crate) fn tasks(online: &Online, port: Option<u16>) -> Vec<Task> {
                 ),
                 description: if vendor.is_consent() {
                     CONSENT_DESCRIPTION
+                } else if vendor == Vendor::Hcaptcha {
+                    HCAPTCHA_QA_DESCRIPTION
                 } else {
                     DESCRIPTION
                 },

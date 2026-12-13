@@ -12,3 +12,38 @@ secret_env = "PROVING_GROUND_ALTCHA_KEY"
 secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
 
 [klaro]
+
+# --- Tier A1 ($0) activation templates (uncomment after owner provisioning in #4634) ---
+# Every secret_env below is wired in `.github/workflows/proving-ground-online.yml`
+# under the protected `proving-ground-online` environment and registered in `ci/secrets.toml`.
+#
+# Cloudflare Turnstile (Free; real production site key and secret for challenges.goodfetch.dev —
+# Cloudflare dummy test keys/secrets starting with 1x/2x/3x are refused at startup):
+# [turnstile]
+# site_key = "0x4AAAAAAA..."
+# secret_env = "PROVING_GROUND_TURNSTILE_SECRET"
+#
+# Google reCAPTCHA Essentials (Free, 10,000 assessments/month org-wide, no credit card;
+# uses CreateAssessment with SCORE or CHECKBOX mode and fail-closed out_of_quota handling):
+# [recaptcha]
+# site_key = "6Lc..."
+# project_id = "<gcp-project-id>"
+# secret_env = "PROVING_GROUND_RECAPTCHA_SECRET"
+# mode = "score" # or "checkbox" (omit min_score when mode = "checkbox")
+# min_score = 0.5
+# expected_action = "proving_ground_verify"
+#
+# Vercel BotID Basic (Hobby Free — pre-release non-commercial evaluation only; switch to
+# Vercel Pro before commercial use; botid.goodfetch.dev MUST stay DNS-Only gray-cloud):
+# [edge]
+# secret_env = "PROVING_GROUND_EDGE_SECRET"
+#
+# [botid]
+# origin = "https://botid.goodfetch.dev"
+#
+# hCaptcha Basic (Free, low-rate; strictly Human pause and Block detection QA only —
+# excluded from automated benchmark loops and published pass rates):
+# [hcaptcha]
+# site_key = "<hcaptcha-site-key>"
+# secret_env = "PROVING_GROUND_HCAPTCHA_SECRET"
+# usage = "qa_only"

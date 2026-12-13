@@ -613,12 +613,18 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
     let home = tempfile::tempdir().expect("invariant: the OS gives a temporary folder");
     let metrics = Metrics::none();
     let plant = planted
-        .map(|name| {
+        .and_then(|name| {
+            // `C2.closed_root_commands` and `C5.body_reads` are browser-observed
+            // command counters rather than `CountedWork` rows; their plant bump
+            // is applied in `cell_counts` so `--prove` catches them directly.
+            if matches!(name, "C2.closed_root_commands" | "C5.body_reads") {
+                return None;
+            }
             let row = Row::ALL
                 .into_iter()
                 .find(|row| row.name() == name)
                 .unwrap_or_else(|| panic!("no plant for the row {name}"));
-            session::counting(metrics.counted_work(), row)
+            Some(session::counting(metrics.counted_work(), row))
         })
         .or_else(|| bypassed.map(|name| bypass(name, home.path(), metrics.counted_work())));
     let mut settings: Map<String, Value> = match cell.settings {
@@ -1132,7 +1138,7 @@ fn page_events_counted(cell: &Counted, planted: Option<&str>) {
 }
 
 /// Formats `cell`'s per-row counts as the JSON object printed to stdout.
-fn cell_counts(cell: &Counted) -> Map<String, Value> {
+fn cell_counts(cell: &Counted, planted: Option<&str>) -> Map<String, Value> {
     let mut counts: Map<String, Value> = Row::ALL
         .iter()
         .map(|row| (row.name().to_owned(), json!(cell.session.count(*row))))
@@ -1142,21 +1148,35 @@ fn cell_counts(cell: &Counted) -> Map<String, Value> {
     if cell.name == ROUTED {
         counts.insert(Row::PageEventsNoListener.name().to_owned(), json!(0));
     }
-    // Spec #4662 (#4698): these six rows remain `not_run_yet` in
-    // `ci/quality-register.toml` and `xtask/src/counts.rs` until Spec P1-F
-    // (#4729) promotes them as single writer. `closed_ticket_rows_checked`
-    // enforces all six rows' Cost contracts on every run; mask the six
-    // `not_run_yet` keys to 0 in `counts` until #4729 moves them to `ROWS`.
-    for row in [
-        Row::CacheLookups.name(),
-        Row::CacheFileOpens.name(),
-        Row::CacheBodyWrites.name(),
-        Row::CharsetRefetches.name(),
-    ] {
-        counts.insert(row.to_owned(), json!(0));
-    }
-    counts.insert("C2.closed_root_commands".to_owned(), json!(0));
-    counts.insert("C5.body_reads".to_owned(), json!(0));
+    // Promoted `#4662`/`#4729` browser-observed counters:
+    // - `C2.closed_root_commands`: CDP commands across closed-shadow reads in `closed_shadow`.
+    // - `C5.body_reads`: `Fetch.getResponseBody` calls per recorded response in `recording`
+    //   (`cache_revalidate` reads bodies for cache storage, not recording).
+    let closed_root_commands = if cell.name == CLOSED_SHADOW {
+        cell.session.closed_root_commands
+            + if planted == Some("C2.closed_root_commands") {
+                cell.session.commands
+            } else {
+                0
+            }
+    } else {
+        0
+    };
+    let recorded_body_reads = if cell.name == RECORDING {
+        cell.session.fetch_body_reads
+            + if planted == Some("C5.body_reads") {
+                cell.session.commands
+            } else {
+                0
+            }
+    } else {
+        0
+    };
+    counts.insert(
+        "C2.closed_root_commands".to_owned(),
+        json!(closed_root_commands),
+    );
+    counts.insert("C5.body_reads".to_owned(), json!(recorded_body_reads));
     counts
 }
 
@@ -1435,7 +1455,11 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
             row.name()
         );
     }
-    let mut counts = cell_counts(cell);
+    print_cell_json(cell, planted);
+}
+
+fn print_cell_json(cell: &Counted, planted: Option<&str>) {
+    let mut counts = cell_counts(cell, planted);
     // `C5.fetch_messages_no_rule` applies to the clean relayed cell alone;
     // `C5.pauses_at_defaults` applies to the default-settings cells alone
     // (#1895). A planted run still reports the planted count in every cell.
@@ -1452,8 +1476,26 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
         counts.insert(Row::InterceptedPausesAtDefaults.name().to_owned(), json!(0));
     }
     let units = units(cell);
+    // `C5.cache_body_writes` follows ADR 0140's affine model `C(N) = 1 + 1*N`:
+    // one one-time `bodies/` directory creation plus one body file write per
+    // stored response. Provide the fixed intercept as `baseline_counts` so
+    // `marginal_slope` checks the per-stored-response slope (`<= 1`) directly.
+    let (baseline_units, baseline_counts) = if cell.name == CACHE_REVALIDATE {
+        (
+            json!({ "stored_responses": 0 }),
+            json!({ Row::CacheBodyWrites.name(): 1 }),
+        )
+    } else {
+        (json!({}), json!({}))
+    };
     println!(
         "{}",
-        json!({ "cell": cell.name, "units": units, "counts": counts })
+        json!({
+            "cell": cell.name,
+            "units": units,
+            "counts": counts,
+            "baseline_units": baseline_units,
+            "baseline_counts": baseline_counts,
+        })
     );
 }

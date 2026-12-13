@@ -138,10 +138,15 @@ pub(crate) enum Command {
         /// Optional host fingerprint JSON override (for deterministic tests).
         #[arg(long, hide = true)]
         host_fingerprint: Option<String>,
+        /// Budget gating mode (defaults to `budget::GATING`, `informational`
+        /// under X20 until `#1933`; pass `enforced` for D3 on-demand, `#1933`,
+        /// or Release checkpoints).
+        #[arg(long, value_enum, default_value_t = budget::GATING)]
+        gating: Gating,
     },
     /// Holds the measured figures to their thresholds over the base's and to
     /// their ceilings, and writes the table.
-    Compare(Reports),
+    Compare(Box<Reports>),
     /// Saves what a pull request's "Performance change" section and its
     /// acceptance comments accept, for a later `compare` under the deny.
     #[command(group(clap::ArgGroup::new("pull").required(true).args(["number", "commit"])))]
@@ -284,6 +289,11 @@ pub(crate) struct Reports {
     /// reported with [`Verdict::Missing`].
     #[arg(long)]
     expected: Vec<String>,
+    /// Budget gating mode (defaults to `budget::GATING`, `informational` under
+    /// X20 until `#1933`; pass `enforced` for D3 on-demand, `#1933`, or Release
+    /// checkpoints).
+    #[arg(long, value_enum, default_value_t = budget::GATING)]
+    gating: Gating,
 }
 
 #[expect(
@@ -324,6 +334,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             summary,
             reference_cache,
             host_fingerprint,
+            gating,
         } => run_measured(
             cargo,
             root,
@@ -332,6 +343,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             summary,
             reference_cache,
             host_fingerprint.as_deref(),
+            gating,
         ),
         Command::Compare(reports) => compare(root, &reports),
         Command::PullRequest {
@@ -399,6 +411,10 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI run subcommand passes distinct measurement, summary, cache, and gating options"
+)]
 fn run_measured(
     cargo: &std::ffi::OsStr,
     root: &Path,
@@ -407,6 +423,7 @@ fn run_measured(
     summary: Option<PathBuf>,
     reference_cache: Option<PathBuf>,
     host_fingerprint: Option<&str>,
+    gating: Gating,
 ) -> Result<ExitCode> {
     let fingerprint = host_fingerprint.map(serde_json::from_str).transpose()?;
     let reference_cache = reference_cache.map(|path| environment.path(&path));
@@ -434,6 +451,7 @@ fn run_measured(
         summary,
         save: Some(PathBuf::from("target/junit").join(figures::FILE_NAME)),
         expected: Vec::new(),
+        gating,
     };
     compare(root, &reports)
 }
@@ -637,7 +655,7 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     let ceilings = ceilings::check(root, &rows, &base_measured)?;
     let accepted = reference::accepted(root)?;
     let reference = reference::check(&rows, reference_figures(root, reports)?, &accepted);
-    let gating = budget::GATING;
+    let gating = reports.gating;
     let mut text = format!(
         "### Performance budget\n\n{}{}\n#### Absolute ceilings\n\n{}\n#### Reference build\n\n{}",
         match gating {

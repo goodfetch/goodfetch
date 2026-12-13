@@ -267,7 +267,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 178] = [
+static ROWS: [Row; 188] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -1286,6 +1286,48 @@ static ROWS: [Row; 178] = [
         valgrind: None,
     },
     Row {
+        name: "C2.closed_root_commands",
+        family: "B2",
+        unit: "closed_root_reads",
+        happens: false,
+        valgrind: None,
+    },
+    Row {
+        name: "C5.cache_lookups",
+        family: "B2",
+        unit: "requests",
+        happens: false,
+        valgrind: None,
+    },
+    Row {
+        name: "C5.cache_file_opens",
+        family: "B2",
+        unit: "hits",
+        happens: false,
+        valgrind: None,
+    },
+    Row {
+        name: "C5.cache_body_writes",
+        family: "B2",
+        unit: "stored_responses",
+        happens: false,
+        valgrind: None,
+    },
+    Row {
+        name: "C5.body_reads",
+        family: "B2",
+        unit: "recorded_responses",
+        happens: false,
+        valgrind: None,
+    },
+    Row {
+        name: "C5.charset_refetches",
+        family: "B2",
+        unit: "documents",
+        happens: false,
+        valgrind: None,
+    },
+    Row {
         name: "C3.script_sends",
         family: "B2",
         unit: "checks",
@@ -1367,6 +1409,10 @@ static ROWS: [Row; 178] = [
     b1("F5.messages_no_hook", "stages", false),
     b1("F5.calls", "hook_calls", false),
     b1("F5.builds", "stages", false),
+    b1("F6.opens", "batches", false),
+    b1("F6.transactions", "batches", false),
+    b1("F6.writer_reads", "batches", false),
+    b1("F6.postgres_round_trips_per_batch", "batches", false),
 ];
 
 /// A row of a Shared path whose code does not exist yet: it holds its limit
@@ -1384,31 +1430,7 @@ struct NotRunYet {
     capped: bool,
 }
 
-const NOT_RUN_YET: [NotRunYet; 13] = [
-    NotRunYet {
-        name: "F6.opens",
-        family: "B1",
-        builder: "#1121",
-        capped: true,
-    },
-    NotRunYet {
-        name: "F6.transactions",
-        family: "B1",
-        builder: "#1121",
-        capped: true,
-    },
-    NotRunYet {
-        name: "F6.writer_reads",
-        family: "B1",
-        builder: "#1121",
-        capped: true,
-    },
-    NotRunYet {
-        name: "C2.closed_root_commands",
-        family: "B2",
-        builder: "#726",
-        capped: true,
-    },
+const NOT_RUN_YET: [NotRunYet; 4] = [
     NotRunYet {
         name: "C2.live_view_commands",
         family: "B2",
@@ -1427,36 +1449,6 @@ const NOT_RUN_YET: [NotRunYet; 13] = [
         name: "E4.cpu_stat_opens",
         family: "B3",
         builder: "#1306",
-        capped: true,
-    },
-    NotRunYet {
-        name: "C5.cache_lookups",
-        family: "B2",
-        builder: "#796",
-        capped: true,
-    },
-    NotRunYet {
-        name: "C5.cache_file_opens",
-        family: "B2",
-        builder: "#796",
-        capped: true,
-    },
-    NotRunYet {
-        name: "C5.cache_body_writes",
-        family: "B2",
-        builder: "#796",
-        capped: true,
-    },
-    NotRunYet {
-        name: "C5.body_reads",
-        family: "B2",
-        builder: "#1291",
-        capped: true,
-    },
-    NotRunYet {
-        name: "C5.charset_refetches",
-        family: "B2",
-        builder: "#1783",
         capped: true,
     },
     NotRunYet {
@@ -3036,6 +3028,10 @@ fn one_of(unit: &str) -> &str {
         "batched_pages" | "full_pages" | CALLGRIND_PAGES => "page",
         "no_listener_pages" => "page with no listener",
         "observed_responses" => "observed response",
+        "batches" => "batch",
+        "closed_root_reads" => "closed-root read",
+        "stored_responses" => "stored response",
+        "recorded_responses" => "recorded response",
         ADDED_PAGES => "page added",
         ATTEMPTS_ENDED => "attempt",
         BATCHED_LEASES | SPILLED_LEASES => "lease",

@@ -167,10 +167,11 @@ pub(crate) enum Command {
         #[command(flatten)]
         github: github::Arguments,
     },
-    /// Appends one manual or milestone `main` checkpoint to the strictly local
-    /// JSONL checkpoint series (amended ADR 0071, zero crons).
+    /// Appends one manual, milestone, or gate-timing checkpoint to the
+    /// persisted `HostIdentityHard`-keyed series in
+    /// `goodfetch/local-controlled-reports` (amended ADR 0071, zero crons).
     Checkpoint {
-        /// Whether this checkpoint is `manual` or `milestone`.
+        /// Whether this checkpoint is `manual`, `milestone`, or `gate-timing`.
         #[arg(long, value_enum, default_value_t = checkpoint_series::CheckpointKind::Manual)]
         kind: checkpoint_series::CheckpointKind,
         /// Commit SHA recorded for the checkpoint (defaults to `HEAD`).
@@ -179,28 +180,46 @@ pub(crate) enum Command {
         /// Optional `perf-figures.json` produced by `xtask perf run` to ingest.
         #[arg(long)]
         figures: Option<PathBuf>,
+        /// Optional `goodfetch-gate-timings.jsonl` file to ingest idempotently
+        /// for longitudinal gate drift and cost-per-merge reporting.
+        #[arg(long)]
+        gate_timings: Option<PathBuf>,
         /// Explicit `<metric_id>=<value>` pairs to record (repeatable).
         #[arg(long = "metric", value_name = "ID=VALUE")]
         metrics: Vec<String>,
-        /// Optional path to the append-only local checkpoint JSONL series
-        /// (defaults to `<git-common-dir>/goodfetch-perf/perf-checkpoints.jsonl`).
+        /// Optional path to the append-only checkpoint JSONL series (defaults
+        /// to `<local-controlled-reports>/performance-series/<host_hard_hash>/perf-checkpoints.jsonl`).
         #[arg(long)]
         series: Option<PathBuf>,
     },
-    /// Runs a read-only E-Divisive change-point scan over the local checkpoint
-    /// series (active once at least 15 checkpoints exist) and reports any
-    /// detected step change along with its introducing commit.
+    /// Runs a read-only Apache Otava / E-Divisive change-point scan over the
+    /// persisted `HostIdentityHard`-keyed checkpoint series (active once at
+    /// least 15 checkpoints exist per host) with BH/BY FDR control and
+    /// optional gate-timing drift and cost-per-merge reporting.
     DriftScan {
-        /// Optional path to the append-only local checkpoint JSONL series
-        /// (defaults to `<git-common-dir>/goodfetch-perf/perf-checkpoints.jsonl`).
+        /// Optional path to a checkpoint JSONL file or `performance-series/`
+        /// directory (defaults to `<local-controlled-reports>/performance-series`).
         #[arg(long)]
         series: Option<PathBuf>,
-        /// Significance threshold for the permutation test (default 0.05).
+        /// Optional `goodfetch-gate-timings.jsonl` file to include on demand
+        /// in longitudinal drift and cost-per-merge reporting (read-only).
+        #[arg(long)]
+        gate_timings: Option<PathBuf>,
+        /// Significance / FDR threshold (default 0.05).
         #[arg(long, default_value_t = checkpoint_series::DEFAULT_ALPHA)]
         alpha: f64,
-        /// Permutation count for the E-Divisive test (default 499).
+        /// Permutation count for change-point testing (default 3,839).
         #[arg(long, default_value_t = checkpoint_series::DEFAULT_PERMUTATIONS)]
         permutations: usize,
+        /// Multiplicity control policy (`bh` or `by`, default `bh`).
+        #[arg(long, value_enum, default_value_t = checkpoint_series::FdrMethod::Bh)]
+        fdr: checkpoint_series::FdrMethod,
+        /// Change-point detector backend (`auto`, `otava`, or `builtin`).
+        #[arg(long, value_enum, default_value_t = checkpoint_series::DetectorBackend::Auto)]
+        detector: checkpoint_series::DetectorBackend,
+        /// Optional host hourly rate in USD for estimated cost-per-merge reporting.
+        #[arg(long)]
+        hourly_rate_usd: Option<f64>,
         /// Emit the scan report as JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
@@ -262,6 +281,10 @@ pub(crate) struct Reports {
     save: Option<PathBuf>,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level subcommand dispatch enumerates all xtask perf commands"
+)]
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     let (root, cargo) = (environment.root.as_path(), environment.cargo.as_os_str());
     match command {
@@ -332,15 +355,42 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             kind,
             commit,
             figures,
+            gate_timings,
             metrics,
             series,
-        } => record_checkpoint(root, environment, kind, commit, figures, &metrics, series),
+        } => record_checkpoint(
+            root,
+            environment,
+            kind,
+            commit,
+            figures,
+            gate_timings,
+            &metrics,
+            series,
+        ),
         Command::DriftScan {
             series,
+            gate_timings,
             alpha,
             permutations,
+            fdr,
+            detector,
+            hourly_rate_usd,
             json,
-        } => run_drift_scan(root, environment, series, alpha, permutations, json),
+        } => run_drift_scan(
+            root,
+            environment,
+            series,
+            gate_timings,
+            checkpoint_series::ScanOptions {
+                alpha,
+                permutations,
+                fdr,
+                detector,
+                hourly_rate_usd,
+            },
+            json,
+        ),
     }
 }
 
@@ -385,15 +435,43 @@ fn run_measured(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI checkpoint arguments are distinct user inputs"
+)]
 fn record_checkpoint(
     root: &Path,
     environment: &Environment,
     kind: checkpoint_series::CheckpointKind,
     commit: Option<String>,
     figures_path: Option<PathBuf>,
+    gate_timings_path: Option<PathBuf>,
     explicit_metrics: &[String],
     series: Option<PathBuf>,
 ) -> Result<ExitCode> {
+    let host_identity_hard = reference_cache::HostIdentityHard::detect();
+    let host_hard_hash = host_identity_hard.host_hard_hash();
+    let fingerprint = reference_cache::HostFingerprint::detect(root);
+    let series_path = resolve_write_series_path(root, environment, series, &host_hard_hash);
+
+    if let Some(timings) = gate_timings_path {
+        let timings_full = environment.path(&timings);
+        let appended = checkpoint_series::ingest_gate_timings(
+            &series_path,
+            &timings_full,
+            &host_identity_hard,
+            &fingerprint,
+        )?;
+        output::line(&format!(
+            "perf checkpoint: ingested {appended} new gate-timing record(s) from {} to {}",
+            timings_full.display(),
+            series_path.display()
+        ));
+        if figures_path.is_none() && explicit_metrics.is_empty() {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
     let commit = match commit {
         Some(sha) => sha,
         None => crate::git::commit(root, "HEAD")?,
@@ -420,16 +498,23 @@ fn record_checkpoint(
         metrics.insert(id.to_owned(), value);
     }
     if metrics.is_empty() {
-        anyhow::bail!("provide --figures <path> or at least one --metric <id>=<value>");
+        anyhow::bail!(
+            "provide --figures <path>, --gate-timings <path>, or at least one --metric <id>=<value>"
+        );
     }
-    let series_path = resolve_series_path(root, environment, series);
-    let fingerprint = reference_cache::HostFingerprint::detect(root);
-    let checkpoint = checkpoint_series::new_checkpoint(commit.clone(), kind, fingerprint, metrics);
+    let checkpoint = checkpoint_series::new_host_checkpoint(
+        commit.clone(),
+        kind,
+        host_identity_hard,
+        fingerprint,
+        metrics,
+    );
     checkpoint_series::append(&series_path, &checkpoint)?;
     output::line(&format!(
-        "perf checkpoint: appended {} ({} metric(s)) to {}",
+        "perf checkpoint: appended {} ({} metric(s), host={}) to {}",
         &commit[..commit.len().min(9)],
         checkpoint.metrics.len(),
+        &host_hard_hash[..host_hard_hash.len().min(19)],
         series_path.display()
     ));
     Ok(ExitCode::SUCCESS)
@@ -439,19 +524,32 @@ fn run_drift_scan(
     root: &Path,
     environment: &Environment,
     series: Option<PathBuf>,
-    alpha: f64,
-    permutations: usize,
+    gate_timings: Option<PathBuf>,
+    options: checkpoint_series::ScanOptions,
     json: bool,
 ) -> Result<ExitCode> {
-    if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
-        anyhow::bail!("--alpha must be a finite number in (0, 1], got {alpha}");
+    if !options.alpha.is_finite() || options.alpha <= 0.0 || options.alpha > 1.0 {
+        anyhow::bail!(
+            "--alpha must be a finite number in (0, 1], got {}",
+            options.alpha
+        );
     }
-    if permutations == 0 {
+    if options.permutations == 0 {
         anyhow::bail!("--permutations must be at least 1");
     }
-    let series_path = resolve_series_path(root, environment, series);
-    let checkpoints = checkpoint_series::read_all(&series_path)?;
-    let report = checkpoint_series::scan(&checkpoints, alpha, permutations);
+    let series_path = resolve_read_series_path(root, environment, series);
+    let mut checkpoints = checkpoint_series::read_all(&series_path)?;
+    if let Some(timings_path) = gate_timings {
+        let host_identity_hard = reference_cache::HostIdentityHard::detect();
+        let fingerprint = reference_cache::HostFingerprint::detect(root);
+        let extra = checkpoint_series::read_gate_timings_as_checkpoints(
+            &environment.path(&timings_path),
+            &host_identity_hard,
+            &fingerprint,
+        )?;
+        checkpoints.extend(extra);
+    }
+    let report = checkpoint_series::scan_with(&checkpoints, options)?;
     if json {
         output::line(&serde_json::to_string_pretty(&report)?);
     } else {
@@ -460,11 +558,27 @@ fn run_drift_scan(
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_series_path(root: &Path, environment: &Environment, series: Option<PathBuf>) -> PathBuf {
+fn resolve_write_series_path(
+    root: &Path,
+    environment: &Environment,
+    series: Option<PathBuf>,
+    host_hard_hash: &str,
+) -> PathBuf {
     if let Some(path) = series {
         return environment.path(&path);
     }
-    checkpoint_series::default_path(root)
+    checkpoint_series::default_path_for_host(root, host_hard_hash)
+}
+
+fn resolve_read_series_path(
+    root: &Path,
+    environment: &Environment,
+    series: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(path) = series {
+        return environment.path(&path);
+    }
+    checkpoint_series::default_series_root(root)
 }
 
 fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {

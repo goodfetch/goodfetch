@@ -1321,7 +1321,9 @@ impl State {
                     ..
                 } = &mut *registry;
                 CrawlRegistry::bound_partition_run_map(domain_keys, by_partition_run, &slot.run_id);
-                domain_keys.insert(slot.run_id.clone(), Arc::clone(dk));
+                domain_keys
+                    .entry(slot.run_id.clone())
+                    .or_insert_with(|| Arc::clone(dk));
             }
         }
     }
@@ -1714,6 +1716,9 @@ impl State {
         register: bool,
     ) -> Arc<dyn PartitionRouter> {
         let run_id = target.local_run_id.clone();
+        if let Some(previous) = self.active_forwarders.lock().remove(&run_id) {
+            previous.cancel();
+        }
         let (router, handle) = spawn_forwarder(
             target,
             Some(Arc::clone(self)),
@@ -1721,7 +1726,7 @@ impl State {
             peer,
             context,
         );
-        {
+        let replaced = {
             let mut forwarders = self.active_forwarders.lock();
             if !forwarders.contains_key(&run_id) && forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
                 forwarders.retain(|_, existing| {
@@ -1739,7 +1744,10 @@ impl State {
                     forwarders.remove(&victim);
                 }
             }
-            forwarders.insert(run_id.clone(), handle);
+            forwarders.insert(run_id.clone(), handle)
+        };
+        if let Some(previous) = replaced {
+            previous.cancel();
         }
         let router: Arc<dyn PartitionRouter> = router;
         if register {
@@ -2029,29 +2037,30 @@ impl State {
         run_id: &RunId,
         settings: &Map<String, Value>,
     ) -> Arc<DomainKeys> {
-        let mut overrides = record.domain_keys.clone();
         if let Some(map) = settings
             .get("crawl")
             .and_then(|c| c.get("domain_keys"))
             .and_then(Value::as_object)
         {
+            let mut overrides = record.domain_keys.clone();
             for (host, key) in map {
                 if let Some(key_str) = key.as_str() {
                     overrides.insert(host.clone(), key_str.to_owned());
                 }
             }
-        }
-        if !overrides.is_empty() {
             let resolved = Arc::new(DomainKeys::new(overrides));
             self.set_domain_keys(run_id.clone(), Arc::clone(&resolved));
             return resolved;
         }
-        self.registry
-            .read()
-            .domain_keys
-            .get(run_id)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(DomainKeys::default()))
+        if let Some(cached) = self.registry.read().domain_keys.get(run_id).cloned() {
+            return cached;
+        }
+        if !record.domain_keys.is_empty() {
+            let resolved = Arc::new(DomainKeys::new(record.domain_keys.clone()));
+            self.set_domain_keys(run_id.clone(), Arc::clone(&resolved));
+            return resolved;
+        }
+        Arc::new(DomainKeys::default())
     }
 
     fn set_domain_keys(&self, run_id: RunId, domain_keys: Arc<DomainKeys>) {
@@ -2338,15 +2347,16 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
     Arc::new(move |op, _params, typed, context| {
         run_ops_state.hydrate_if_needed(context);
 
-        // On `run.resume` for an individual Partition Run, re-attach its
-        // PartitionRouter synchronously before letting the normal `run.resume`
-        // handler run.
+        // On `run.resume` for an individual Partition Run, cache any explicit
+        // `domain_keys` / `durability` overrides from `RunResumeParams` and let
+        // `register_resume_context_observer` spawn the Partition's forwarder
+        // once when the resume driver runs (#4478).
         if op.name == "run.resume"
             && let Some(params) = typed.get::<RunResumeParams>()
-            && let Some((record, partition_idx)) = run_ops_state.partition_of(&params.run_id)
-            && let Some(peer) = context.engine().group_peer()
+            && let Some((record, _partition_idx)) = run_ops_state.partition_of(&params.run_id)
         {
-            reattach_partition_router(&run_ops_state, params, record, partition_idx, peer, context);
+            let _ = run_ops_state.domain_keys_for(&record, &params.run_id, &params.settings);
+            let _ = run_ops_state.durability_policy_for(&record, &params.run_id, &params.settings);
             return None;
         }
 
@@ -2361,40 +2371,6 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
             context.clone(),
         )
     })
-}
-
-fn reattach_partition_router(
-    state: &Arc<State>,
-    params: &RunResumeParams,
-    record: PartitionedCrawlRecord,
-    partition_idx: u32,
-    peer: Arc<dyn GroupPeer>,
-    context: &CallContext,
-) {
-    let run_id = params.run_id.clone();
-    let domain_keys = state.domain_keys_for(&record, &run_id, &params.settings);
-    let durability = state.durability_policy_for(&record, &run_id, &params.settings);
-    let run_folder = state.run_folder(&run_id).or_else(|| {
-        state
-            .per_major()
-            .map(|pm| pm.join(RUNS).join(run_id.as_str()))
-    });
-    let map_handle = state.live_map_handle(&record.crawl_id, record.map);
-    let _router = state.attach_forwarder(
-        ForwarderTarget {
-            crawl_id: record.crawl_id,
-            local_partition: partition_idx,
-            local_run_id: run_id,
-            map: map_handle,
-            domain_keys,
-            run_folder,
-            durability,
-            delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
-        },
-        peer,
-        context,
-        true,
-    );
 }
 
 fn dispatch_partitioned_run_op(
@@ -5048,5 +5024,362 @@ mod tests {
             assert!(reg.activated_domains.len() <= MAX_HANDOFF_HISTORY_ENTRIES);
             assert!(reg.outbound_handoffs.len() <= MAX_HANDOFF_HISTORY_ENTRIES);
         }
+    }
+
+    #[test]
+    fn domain_keys_for_prefers_explicit_and_cached_over_record_and_sync_preserves_cached() {
+        use super::*;
+
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        let crawl_id = RunId::parse("dk-precedence").unwrap();
+        let part_id = RunId::parse("dk-precedence-p0").unwrap();
+        let slot = PartitionSlot {
+            partition: 0,
+            member: "lead".to_owned(),
+            run_id: part_id.clone(),
+            peer_address: "lead:9671".to_owned(),
+        };
+        let record_e1 = PartitionedCrawlRecord {
+            crawl_id: crawl_id.clone(),
+            map: PartitionMap::new(1, vec![slot.clone()]),
+            created_at: 100,
+            domain_keys: BTreeMap::from([("a.test".to_owned(), "group-a".to_owned())]),
+            start_params: None,
+            known_domains: BTreeSet::new(),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        };
+        state.cache_record(record_e1.clone());
+
+        let mut explicit_settings = Map::new();
+        explicit_settings.insert(
+            "crawl".to_owned(),
+            json!({ "domain_keys": { "b.test": "group-b" } }),
+        );
+        let from_explicit = state.domain_keys_for(&record_e1, &part_id, &explicit_settings);
+        assert_eq!(from_explicit.key("https://a.test/1"), "group-a");
+        assert_eq!(from_explicit.key("https://b.test/1"), "group-b");
+
+        // Subsequent empty-settings lookup (e.g. `register_resume_context_observer`)
+        // must preserve the cached explicit override even though `record.domain_keys`
+        // is non-empty.
+        let from_cached = state.domain_keys_for(&record_e1, &part_id, &Map::new());
+        assert_eq!(from_cached.key("https://a.test/1"), "group-a");
+        assert_eq!(
+            from_cached.key("https://b.test/1"),
+            "group-b",
+            "empty-settings lookup must not clobber cached explicit domain_keys with record.domain_keys"
+        );
+
+        // Map refresh via `cache_record` (`sync_registry_indexes`) must not
+        // overwrite cached per-run domain_keys either.
+        let record_e2 = PartitionedCrawlRecord {
+            map: PartitionMap::new(2, vec![slot]),
+            ..record_e1
+        };
+        state.cache_record(record_e2.clone());
+        let after_sync = state.domain_keys_for(&record_e2, &part_id, &Map::new());
+        assert_eq!(
+            after_sync.key("https://b.test/1"),
+            "group-b",
+            "sync_registry_indexes must preserve cached per-run domain_keys"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives a real Engine with run.resume guard and context observer to prove single-forwarder dedup and prior-forwarder cancellation"
+    )]
+    async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_and_attach_cancels_prior()
+     {
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::politeness::PolitenessOptions;
+        use goodfetch_engine::run_state::RunStateOptions;
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::tasks::BlockingPolicy;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::{
+            Channel, Composition, Contribution, Dependencies, Engine, Identity,
+        };
+        use goodfetch_memory_site::{MemorySite, Page};
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::connection::ProductVersion;
+        use goodfetch_sink::Sinks;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
+        use super::*;
+
+        let env = TestEnv::new();
+        let site = MemorySite::new(|_url: &goodfetch_frontier::Url| {
+            Page::html("<html><body>ok</body></html>")
+        });
+        let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+        let state = Arc::new(State::new(runtime.clone()));
+        register_resume_context_observer(&state);
+
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "lead",
+            |_, _| Ok(json!({ "ok": true })),
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let test_contribution = Contribution::new("goodfetch-partitioned-crawl-test-7a")
+            .with_user_store(&STORE)
+            .with_run_state_tables(RUN_STATE_TABLES)
+            .with_operation_guard(
+                &[CRAWL_START.name],
+                build_crawl_start_guard(Arc::clone(&state)),
+            )
+            .with_operation_guard(PARTITIONED_RUN_OPS, build_run_ops_guard(Arc::clone(&state)));
+
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_frontier::contribution())
+            .with(goodfetch_session_pool::contribution())
+            .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
+            .with(goodfetch_crawl::contribution_with(&runtime))
+            .with(test_contribution);
+
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let engine = Engine::new(identity, &composition)
+            .unwrap()
+            .with_group_peer(peer);
+        let dependencies = Dependencies {
+            home: Home::new(env.home().to_path_buf()),
+            clock: Clock::system(),
+            entropy: Entropy::seeded(71),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::default(),
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+        };
+        let (network, dialer) = transport::in_memory();
+
+        let state_driver = Arc::clone(&state);
+        let driver = async move {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+
+            // 1. `run.resume` on a registered but non-existent Partition Run:
+            // guard caches settings, MUST NOT spawn a forwarder before driver runs.
+            let missing_crawl = RunId::parse("resume-missing").unwrap();
+            let missing_part = RunId::parse("resume-missing-p0").unwrap();
+            let missing_record = PartitionedCrawlRecord {
+                crawl_id: missing_crawl,
+                map: PartitionMap::new(
+                    1,
+                    vec![PartitionSlot {
+                        partition: 0,
+                        member: "lead".to_owned(),
+                        run_id: missing_part.clone(),
+                        peer_address: "lead:9671".to_owned(),
+                    }],
+                ),
+                created_at: 100,
+                domain_keys: BTreeMap::from([("base.test".to_owned(), "base-group".to_owned())]),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            state_driver.cache_record(missing_record.clone());
+
+            let missing_resp = send_rpc(
+                &mut writer,
+                &mut lines,
+                "2",
+                "run.resume",
+                json!({
+                    "run_id": missing_part.as_str(),
+                    "settings": {
+                        "crawl": { "domain_keys": { "sub.example.test": "custom-key" } },
+                        "run_state": { "durability": "off" }
+                    }
+                }),
+            )
+            .await;
+            assert!(
+                missing_resp.get("error").is_some(),
+                "resuming missing run must fail: {missing_resp}"
+            );
+            assert!(
+                state_driver
+                    .active_forwarders
+                    .lock()
+                    .get(&missing_part)
+                    .is_none(),
+                "build_run_ops_guard must NOT spawn a forwarder before the resume driver runs"
+            );
+            assert_eq!(
+                state_driver
+                    .domain_keys_for(&missing_record, &missing_part, &Map::new())
+                    .key("https://sub.example.test/x"),
+                "custom-key",
+                "build_run_ops_guard must cache explicit domain_keys for context_observer"
+            );
+            assert!(
+                !state_driver
+                    .durability_policy_for(&missing_record, &missing_part, &Map::new())
+                    .persist_pending,
+                "build_run_ops_guard must cache explicit durability policy for context_observer"
+            );
+
+            // 2. Start a real Partition Run, pause it, then resume it:
+            // `register_resume_context_observer` spawns once and `attach_forwarder`
+            // cancels the prior forwarder handle cleanly.
+            let live_crawl = RunId::parse("resume-live").unwrap();
+            let live_part = RunId::parse("resume-live-p0").unwrap();
+            let live_map = PartitionMap::new(
+                1,
+                vec![PartitionSlot {
+                    partition: 0,
+                    member: "lead".to_owned(),
+                    run_id: live_part.clone(),
+                    peer_address: "lead:9671".to_owned(),
+                }],
+            );
+            let live_record = PartitionedCrawlRecord {
+                crawl_id: live_crawl.clone(),
+                map: live_map.clone(),
+                created_at: 200,
+                domain_keys: BTreeMap::from([("stay.test".to_owned(), "stay-group".to_owned())]),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            state_driver.cache_record(live_record.clone());
+            state_driver
+                .insert_prepared(PreparedPartition {
+                    crawl_id: live_crawl,
+                    partition: 0,
+                    run_id: live_part.clone(),
+                    map: live_map,
+                    initial_seeds: vec![
+                        serde_json::from_value(
+                            json!({ "url": "https://stay.test/1", "label": "page" }),
+                        )
+                        .unwrap(),
+                    ],
+                    initial_held_domains: vec!["stay.test".to_owned()],
+                })
+                .unwrap();
+
+            let start = send_rpc(
+                &mut writer,
+                &mut lines,
+                "3",
+                "crawl.start",
+                json!({
+                    "run_id": live_part.as_str(),
+                    "detached": true,
+                    "seeds": [{ "url": "https://stay.test/1", "label": "page" }],
+                    "extraction": { "formats": { "text": true } },
+                    "settings": {
+                        "crawl": { "scope": { "strategy": "all" } },
+                        "network": {
+                            "resolve": goodfetch_memory_site::resolve(["stay.test"])
+                        },
+                        "politeness": {
+                            "sharing": "run",
+                            "domain": { "concurrency": 1, "delay": 0 }
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert!(start.get("result").is_some(), "crawl.start failed: {start}");
+
+            let first_handle = state_driver
+                .active_forwarders
+                .lock()
+                .get(&live_part)
+                .cloned()
+                .expect("start_prepared_partition must attach initial forwarder");
+            assert!(!first_handle.is_finished());
+
+            let pause = send_rpc(
+                &mut writer,
+                &mut lines,
+                "4",
+                "run.pause",
+                json!({ "run_id": live_part.as_str() }),
+            )
+            .await;
+            assert!(pause.get("result").is_some(), "run.pause failed: {pause}");
+
+            let resume = send_rpc(
+                &mut writer,
+                &mut lines,
+                "5",
+                "run.resume",
+                json!({
+                    "run_id": live_part.as_str(),
+                    "settings": {
+                        "crawl": { "domain_keys": { "extra.test": "extra-group" } }
+                    }
+                }),
+            )
+            .await;
+            assert!(
+                resume.get("result").is_some(),
+                "run.resume failed: {resume}"
+            );
+
+            // Prior forwarder MUST have been cancelled by `attach_forwarder` on resume.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !first_handle.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("prior forwarder handle must exit after attach_forwarder cancels it on resume");
+
+            let second_handle = state_driver
+                .active_forwarders
+                .lock()
+                .get(&live_part)
+                .cloned()
+                .expect("resumed partition must have one active forwarder");
+            assert!(
+                !Arc::ptr_eq(&first_handle, &second_handle),
+                "resume must replace the initial forwarder with a fresh handle"
+            );
+            assert!(
+                !second_handle.is_finished(),
+                "replacement forwarder must stay running"
+            );
+            assert_eq!(
+                state_driver
+                    .domain_keys_for(&live_record, &live_part, &Map::new())
+                    .key("https://extra.test/p"),
+                "extra-group",
+                "resumed partition must keep explicit domain_keys override"
+            );
+
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                "6",
+                "run.abort",
+                json!({ "run_id": live_part.as_str() }),
+            )
+            .await;
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
     }
 }

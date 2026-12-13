@@ -254,7 +254,7 @@ fn seed(url: &str) -> Seed {
     serde_json::from_value(json!({ "url": url, "label": "page" })).unwrap()
 }
 
-async fn send_rpc(
+pub(super) async fn send_rpc(
     writer: &mut transport::ConnectionWriter,
     lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
     id: &str,
@@ -324,7 +324,7 @@ fn build_test_engine(
     (engine, dependencies, extensions)
 }
 
-async fn connect_and_hello(
+pub(super) async fn connect_and_hello(
     dialer: transport::InMemoryDialer,
 ) -> (
     transport::ConnectionWriter,

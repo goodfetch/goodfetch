@@ -292,59 +292,44 @@ pub(super) fn execute_collie_w8_trial(
     })?;
     let run_id = format!("{W8_RUN_ID_PREFIX}-collie");
 
-    let (items, first_ms, last_ms, browser_launched) = if let Some(shipped_bin) =
-        super::spec_shipped_bin(spec, label)?
-    {
-        let (items, first_ms, last_ms) = super::run_attached_engine(
-            &shipped_bin,
-            home_dir.path(),
-            Some(&browsers_root),
-            label,
-            |stdout, stdin| {
-                drive_w8_fresh_connection(
-                    stdout, stdin, "collie", &run_id, &prepared, started, label,
-                )
-            },
-        )?;
-        let launched = !items.is_empty();
-        (items, first_ms, last_ms, launched)
-    } else {
-        let identity = Identity {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
-            channel: Channel::CratesIo,
+    let (items, first_ms, last_ms, browser_launched) =
+        if let Some(shipped_bin) = super::spec_shipped_bin(spec, label)? {
+            let (items, first_ms, last_ms) = super::run_attached_engine(
+                &shipped_bin,
+                home_dir.path(),
+                Some(&browsers_root),
+                label,
+                |stdout, stdin| {
+                    drive_w8_fresh_connection(
+                        stdout, stdin, "collie", &run_id, &prepared, started, label,
+                    )
+                },
+            )?;
+            let launched = !items.is_empty();
+            (items, first_ms, last_ms, launched)
+        } else {
+            let (engine, work, vfs) = super::build_linked_collie_engine(label)?;
+            let deps = super::build_linked_engine_deps(
+                home_dir.path(),
+                Some(&browsers_root),
+                &vfs,
+                &work,
+                4675,
+            );
+            let (items, first_ms, last_ms) = super::run_host_sized_in_memory_engine(
+                engine,
+                deps,
+                label,
+                "dialing linked Collie engine for W8 failed",
+                |reader, writer| {
+                    drive_w8_fresh_connection(
+                        reader, writer, "collie", &run_id, &prepared, started, label,
+                    )
+                },
+            )?;
+            let launched = super::linked_browser_launched(&work, 0);
+            (items, first_ms, last_ms, launched)
         };
-        let composition = goodfetch_collie::composition();
-        let metrics = Metrics::default();
-        let work = metrics.counted_work().clone();
-        let vfs = CountingVfs::register();
-        let engine = Engine::new(identity, &composition)
-            .map(|e| e.with_metrics(metrics))
-            .map_err(|err| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("Collie Engine::new failed: {err}"),
-            })?;
-        let deps = super::build_linked_engine_deps(
-            home_dir.path(),
-            Some(&browsers_root),
-            &vfs,
-            &work,
-            4675,
-        );
-        let (items, first_ms, last_ms) = super::run_host_sized_in_memory_engine(
-            engine,
-            deps,
-            label,
-            "dialing linked Collie engine for W8 failed",
-            |reader, writer| {
-                drive_w8_fresh_connection(
-                    reader, writer, "collie", &run_id, &prepared, started, label,
-                )
-            },
-        )?;
-        let launched = super::linked_browser_launched(&work, 0);
-        (items, first_ms, last_ms, launched)
-    };
 
     Ok(finalize_w8_trial_output(
         "Collie",

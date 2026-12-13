@@ -120,6 +120,27 @@ where
     })
 }
 
+fn build_linked_collie_engine(
+    label: &str,
+) -> Result<(Engine, CountedWork, CountingVfs), MicroError> {
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_collie::composition();
+    let metrics = Metrics::default();
+    let work = metrics.counted_work().clone();
+    let vfs = CountingVfs::register();
+    let engine = Engine::new(identity, &composition)
+        .map(|e| e.with_metrics(metrics))
+        .map_err(|err| MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!("Collie Engine::new failed: {err}"),
+        })?;
+    Ok((engine, work, vfs))
+}
+
 fn build_linked_engine_deps(
     home_dir: &Path,
     browsers_path: Option<&Path>,
@@ -1745,114 +1766,75 @@ impl FoxhoundWarmRunner {
         self.run_seq = self.run_seq.saturating_add(1);
         let run_id = format!("compare-w8-foxhound-warm-{}", self.run_seq);
 
-        let (items, first_ms, last_ms, browser_launched) = match (shipped_bin.as_deref(), transport)
-        {
-            (Some(bin), _) => {
-                let needs_reopen = self.attached.as_ref().is_none_or(|a| {
-                    a.bin_path != bin
-                        || a.browsers_path.as_deref() != browsers_path.as_deref()
-                        || a.browser_sandbox.is_some()
-                });
-                if needs_reopen {
-                    self.attached = None;
-                    let (opened, _, _) = PersistentAttachedFoxhound::open(
-                        bin,
-                        browsers_path.as_deref(),
-                        None,
-                        label,
-                    )?;
-                    self.attached = Some(opened);
-                }
-                let attached = self.attached.as_mut().expect("invariant: opened above");
-                let res = attached.runtime.block_on(w8_antibot::drive_w8_on_session(
-                    &mut attached.lines,
-                    &mut attached.writer,
-                    &mut attached.next_rpc_id,
-                    &run_id,
-                    &prepared,
-                    started,
-                    label,
-                ));
-                match res {
-                    Ok((items, first_ms, last_ms)) => {
-                        let launched = !items.is_empty();
-                        (items, first_ms, last_ms, launched)
-                    }
-                    Err(err) => {
-                        self.attached = None;
-                        return Err(err.into());
-                    }
-                }
-            }
+        let attached_bin = match (shipped_bin, transport) {
+            (Some(bin), _) => Some(bin),
             (None, EngineTransportMode::Attached) => {
-                let bin = resolve_foxhound_engine_bin(None, label)?;
-                let needs_reopen = self.attached.as_ref().is_none_or(|a| {
-                    a.bin_path != bin
-                        || a.browsers_path.as_deref() != browsers_path.as_deref()
-                        || a.browser_sandbox.is_some()
-                });
-                if needs_reopen {
-                    self.attached = None;
-                    let (opened, _, _) = PersistentAttachedFoxhound::open(
-                        &bin,
-                        browsers_path.as_deref(),
-                        None,
-                        label,
-                    )?;
-                    self.attached = Some(opened);
+                Some(resolve_foxhound_engine_bin(None, label)?)
+            }
+            (None, EngineTransportMode::Linked) => None,
+        };
+        let (items, first_ms, last_ms, browser_launched) = if let Some(bin) = attached_bin {
+            let needs_reopen = self.attached.as_ref().is_none_or(|a| {
+                a.bin_path != bin
+                    || a.browsers_path.as_deref() != browsers_path.as_deref()
+                    || a.browser_sandbox.is_some()
+            });
+            if needs_reopen {
+                self.attached = None;
+                let (opened, _, _) =
+                    PersistentAttachedFoxhound::open(&bin, browsers_path.as_deref(), None, label)?;
+                self.attached = Some(opened);
+            }
+            let attached = self.attached.as_mut().expect("invariant: opened above");
+            let res = attached.runtime.block_on(w8_antibot::drive_w8_on_session(
+                &mut attached.lines,
+                &mut attached.writer,
+                &mut attached.next_rpc_id,
+                &run_id,
+                &prepared,
+                started,
+                label,
+            ));
+            match res {
+                Ok((items, first_ms, last_ms)) => {
+                    let launched = !items.is_empty();
+                    (items, first_ms, last_ms, launched)
                 }
-                let attached = self.attached.as_mut().expect("invariant: opened above");
-                let res = attached.runtime.block_on(w8_antibot::drive_w8_on_session(
-                    &mut attached.lines,
-                    &mut attached.writer,
-                    &mut attached.next_rpc_id,
-                    &run_id,
-                    &prepared,
-                    started,
-                    label,
-                ));
-                match res {
-                    Ok((items, first_ms, last_ms)) => {
-                        let launched = !items.is_empty();
-                        (items, first_ms, last_ms, launched)
-                    }
-                    Err(err) => {
-                        self.attached = None;
-                        return Err(err.into());
-                    }
+                Err(err) => {
+                    self.attached = None;
+                    return Err(err.into());
                 }
             }
-            (None, EngineTransportMode::Linked) => {
-                let needs_reopen = self.linked.as_ref().is_none_or(|l| {
-                    l.browsers_path.as_deref() != browsers_path.as_deref()
-                        || l.browser_sandbox.is_some()
-                });
-                if needs_reopen {
-                    self.linked = None;
-                    let (opened, _, _) =
-                        PersistentLinkedFoxhound::open(browsers_path.as_deref(), None, label)?;
-                    self.linked = Some(opened);
+        } else {
+            let needs_reopen = self.linked.as_ref().is_none_or(|l| {
+                l.browsers_path.as_deref() != browsers_path.as_deref()
+                    || l.browser_sandbox.is_some()
+            });
+            if needs_reopen {
+                self.linked = None;
+                let (opened, _, _) =
+                    PersistentLinkedFoxhound::open(browsers_path.as_deref(), None, label)?;
+                self.linked = Some(opened);
+            }
+            let linked = self.linked.as_mut().expect("invariant: opened above");
+            let work_ref = linked.work.clone();
+            let res = linked.runtime.block_on(w8_antibot::drive_w8_on_session(
+                &mut linked.lines,
+                &mut linked.writer,
+                &mut linked.next_rpc_id,
+                &run_id,
+                &prepared,
+                started,
+                label,
+            ));
+            match res {
+                Ok((items, first_ms, last_ms)) => {
+                    let launched = linked_browser_launched(&work_ref, 0) || !items.is_empty();
+                    (items, first_ms, last_ms, launched)
                 }
-                let linked = self.linked.as_mut().expect("invariant: opened above");
-                let work_ref = linked.work.clone();
-                let res = linked.runtime.block_on(w8_antibot::drive_w8_on_session(
-                    &mut linked.lines,
-                    &mut linked.writer,
-                    &mut linked.next_rpc_id,
-                    &run_id,
-                    &prepared,
-                    started,
-                    label,
-                ));
-                match res {
-                    Ok((items, first_ms, last_ms)) => {
-                        let launched = linked_browser_launched(&work_ref, 0) || !items.is_empty();
-                        (items, first_ms, last_ms, launched)
-                    }
-                    Err(err) => {
-                        self.linked = None;
-                        return Err(err.into());
-                    }
+                Err(err) => {
+                    self.linked = None;
+                    return Err(err.into());
                 }
             }
         };
@@ -3412,21 +3394,7 @@ fn execute_collie_extraction(
         let launched = !items.is_empty();
         (items, launched)
     } else {
-        let identity = Identity {
-            product: Product::Collie,
-            product_version: ProductVersion::parse("0.0.0").expect("invariant: literal version"),
-            channel: Channel::CratesIo,
-        };
-        let composition = goodfetch_collie::composition();
-        let metrics = Metrics::default();
-        let work = metrics.counted_work().clone();
-        let vfs = CountingVfs::register();
-        let engine = Engine::new(identity, &composition)
-            .map(|e| e.with_metrics(metrics))
-            .map_err(|err| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: format!("Collie Engine::new failed: {err}"),
-            })?;
+        let (engine, work, vfs) = build_linked_collie_engine(label)?;
 
         let deps =
             build_linked_engine_deps(home_dir.path(), Some(&browsers_root), &vfs, &work, 4174);

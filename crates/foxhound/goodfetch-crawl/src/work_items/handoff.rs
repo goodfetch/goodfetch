@@ -58,10 +58,36 @@ pub(crate) fn remove_drained_domain(
     connection: &Connection,
     domain_key: &str,
 ) -> rusqlite::Result<DrainedDomain> {
+    remove_drained_domain_inner(connection, domain_key, false)
+}
+
+/// Like [`remove_drained_domain`], except any `__goodfetch_held_incoming`
+/// sentinel row in `partition_domain_state` is preserved so an older-epoch
+/// source cleanup never erases a newer epoch's incoming-handoff fence (#4512).
+pub(crate) fn remove_drained_domain_preserving_held(
+    connection: &Connection,
+    domain_key: &str,
+) -> rusqlite::Result<DrainedDomain> {
+    remove_drained_domain_inner(connection, domain_key, true)
+}
+
+fn remove_drained_domain_inner(
+    connection: &Connection,
+    domain_key: &str,
+    preserve_held_incoming: bool,
+) -> rusqlite::Result<DrainedDomain> {
     if has_partition_domain_state_table(connection)? {
-        connection
-            .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")?
-            .execute([domain_key])?;
+        if preserve_held_incoming {
+            connection
+                .prepare_cached(
+                    "DELETE FROM partition_domain_state WHERE domain_key = ?1 AND area <> ?2",
+                )?
+                .execute((domain_key, HELD_INCOMING_DOMAIN_STATE_AREA))?;
+        } else {
+            connection
+                .prepare_cached("DELETE FROM partition_domain_state WHERE domain_key = ?1")?
+                .execute([domain_key])?;
+        }
     }
     remove_domain_pending_and_counts(connection, domain_key)
 }

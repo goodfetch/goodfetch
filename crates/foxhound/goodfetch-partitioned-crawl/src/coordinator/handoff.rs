@@ -153,9 +153,18 @@ impl PeerExtensionHandler for PublishMapHandler {
                 && !req.hold_incoming_domains.is_empty()
                 && let Some(target_run_id) = req.target_run_id
             {
-                state
-                    .hold_incoming_domains_if_live(&target_run_id, req.hold_incoming_domains)
-                    .await;
+                for domain in req.hold_incoming_domains {
+                    let domain_lock = state.domain_handoff_lock(&target_run_id, &domain);
+                    let _domain_guard = domain_lock.lock().await;
+                    state.record_held_incoming_epochs(
+                        &target_run_id,
+                        req.map.map_epoch,
+                        [domain.clone()],
+                    );
+                    state
+                        .hold_incoming_domains_if_live(&target_run_id, vec![domain])
+                        .await;
+                }
             }
             Ok(json!({ "ok": true, "map_epoch": effective_epoch }))
         })
@@ -276,16 +285,21 @@ async fn install_offline_adopted_domain(
 async fn commit_handoff_snapshot_or_offline(
     state: &State,
     target_run_id: &RunId,
+    map_epoch: u64,
     snapshot: DomainHandoffSnapshot,
     initially_live: bool,
     offline_adopt_eligible: bool,
 ) -> Result<Option<usize>, CallError> {
     if initially_live {
+        let domain_key = snapshot.domain_key.clone();
         match state
             .install_domain_handoff_if_live(target_run_id, snapshot.clone())
             .await?
         {
-            HandoffInstall::Installed(installed) => Ok(Some(installed)),
+            HandoffInstall::Installed(installed) => {
+                state.record_held_incoming_epochs(target_run_id, map_epoch, [domain_key]);
+                Ok(Some(installed))
+            }
             HandoffInstall::TargetNotLive if offline_adopt_eligible => Ok(
                 install_offline_adopted_domain(state, target_run_id, snapshot)
                     .await?
@@ -402,6 +416,7 @@ async fn handle_handoff_domain(
     let installed = match commit_handoff_snapshot_or_offline(
         state,
         &req.to_run_id,
+        req.map_epoch,
         req.snapshot.clone(),
         initially_live,
         offline_adopt_eligible,
@@ -477,16 +492,27 @@ impl PeerExtensionHandler for ActivateDomainHandler {
                 map_epoch: req.map_epoch,
             };
             if !state.is_activated(&activated_key) {
-                state
-                    .unfence_domain_if_live(&req.target_run_id, req.domain_key.clone())
-                    .await?;
-                if (!req.reconcile_withdrawn_source || state.is_acked(&activated_key))
-                    && state.record_activated(activated_key)
-                {
+                if req.reconcile_withdrawn_source && !state.is_acked(&activated_key) {
+                    return Ok(json!({ "ok": true, "activated": false }));
+                }
+                if !state.has_newer_held_incoming(
+                    &req.target_run_id,
+                    &req.domain_key,
+                    req.map_epoch,
+                ) {
+                    state
+                        .unfence_domain_if_live(
+                            &req.target_run_id,
+                            req.domain_key.clone(),
+                            Some(req.map_epoch),
+                        )
+                        .await?;
+                }
+                if state.record_activated(activated_key) {
                     trace_admit_domain(&req.domain_key, &req.member, req.map_epoch);
                 }
             }
-            Ok(json!({ "ok": true }))
+            Ok(json!({ "ok": true, "activated": true }))
         })
     }
 }
@@ -1411,11 +1437,16 @@ async fn read_source_refetch_stops(
         })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cleanup helper needs source identifiers, epoch for held_incoming preservation, refetch-stop flag, cleanup mode, and transferred areas"
+)]
 async fn cleanup_acked_source_domain(
     state: &State,
     run_index: &RunIndex,
     source_run_id: &RunId,
     domain_key: &str,
+    map_epoch: u64,
     had_refetch_stops: bool,
     cleanup: &SourceCleanup,
     transferred_areas: Vec<String>,
@@ -1434,8 +1465,16 @@ async fn cleanup_acked_source_domain(
     }
     match cleanup {
         SourceCleanup::Live => {
+            let domain_lock = state.domain_handoff_lock(source_run_id, domain_key);
+            let _domain_guard = domain_lock.lock().await;
+            let preserve_held_incoming =
+                state.has_newer_held_incoming(source_run_id, domain_key, map_epoch);
             if let Err(error) = state
-                .commit_drained_domain_if_live(source_run_id, domain_key.to_owned())
+                .commit_drained_domain_if_live(
+                    source_run_id,
+                    domain_key.to_owned(),
+                    preserve_held_incoming,
+                )
                 .await
             {
                 tracing::warn!(
@@ -1575,6 +1614,7 @@ async fn activate_and_cleanup_acked_move(
         ctx.run_index,
         ctx.source_run_id,
         &mv.domain_key,
+        ctx.map_epoch,
         had_refetch_stops,
         cleanup,
         transferred_areas,
@@ -1776,6 +1816,7 @@ async fn reconcile_withdrawn_target_moves(
                     run_index,
                     source_run_id,
                     &mv.domain_key,
+                    map_epoch,
                     had_refetch_stops,
                     &cleanup,
                     transferred_areas,
@@ -1790,8 +1831,10 @@ async fn reconcile_withdrawn_target_moves(
                 // Withdrawn target never acked `PEER_HANDOFF_DOMAIN` from this source:
                 // this Partition still holds the authoritative pending items, so lift
                 // any `held_incoming` fence applied by `on_member_removed` (#4512).
+                let domain_lock = state.domain_handoff_lock(source_run_id, &mv.domain_key);
+                let _domain_guard = domain_lock.lock().await;
                 state
-                    .unfence_domain_if_live(source_run_id, mv.domain_key.clone())
+                    .unfence_domain_if_live(source_run_id, mv.domain_key.clone(), None)
                     .await?;
                 reconciled.push(mv.domain_key);
             }

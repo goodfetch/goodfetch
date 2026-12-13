@@ -1827,11 +1827,23 @@ async fn handle_partition_command(
             let _ = answer.send(Ok(()));
             true
         }
-        PartitionCommand::FinishDrained { domain_key, answer } => {
+        PartitionCommand::FinishDrained {
+            domain_key,
+            preserve_held_incoming,
+            answer,
+        } => {
             admission.remove_key(&domain_key);
             state.remove_domain_pending(&domain_key);
-            handoffs.held_incoming.remove(&domain_key);
-            admission.unfence_key(&domain_key);
+            if preserve_held_incoming {
+                if handoffs.held_incoming.contains(&domain_key) {
+                    admission.fence_key(&domain_key);
+                } else {
+                    admission.unfence_key(&domain_key);
+                }
+            } else {
+                handoffs.held_incoming.remove(&domain_key);
+                admission.unfence_key(&domain_key);
+            }
             state.apply_drained_tally_deltas();
             show_counted(run, state, in_flight, []).await;
             let _ = answer.send(Ok(()));

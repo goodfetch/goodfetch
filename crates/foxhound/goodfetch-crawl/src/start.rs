@@ -570,6 +570,39 @@ impl CrawlRuntime {
         run_id: &RunId,
         domain_key: String,
     ) -> Result<(), CallError> {
+        self.commit_drained_domain_inner(run_id, domain_key, false)
+            .await
+    }
+
+    /// Like [`Self::commit_drained_domain`], except any newer-epoch
+    /// `held_incoming` fence (durable `__goodfetch_held_incoming` sentinel,
+    /// `invariants.held_incoming`, and delivery-loop `handoffs.held_incoming`
+    /// and `Admission` fence) is preserved so older-epoch withdrawn-target
+    /// cleanup never exposes a domain still awaiting adoption (#4512).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; a queued delete
+    /// on the Run-state writer may still commit.
+    pub async fn commit_drained_domain_preserving_held(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+    ) -> Result<(), CallError> {
+        self.commit_drained_domain_inner(run_id, domain_key, true)
+            .await
+    }
+
+    async fn commit_drained_domain_inner(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+        preserve_held_incoming: bool,
+    ) -> Result<(), CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
@@ -578,7 +611,11 @@ impl CrawlRuntime {
             .run
             .state()
             .write(move |connection| {
-                work_items::remove_drained_domain(connection, &domain_for_write)
+                if preserve_held_incoming {
+                    work_items::remove_drained_domain_preserving_held(connection, &domain_for_write)
+                } else {
+                    work_items::remove_drained_domain(connection, &domain_for_write)
+                }
             })
             .await
             .map_err(|error| {
@@ -594,9 +631,15 @@ impl CrawlRuntime {
             .forget_visited(&drained.deleted_pending_visits);
         live.invariants
             .commit_draining_out(&domain_key, drained.tally_delta);
-        live.invariants
-            .clear_held_incoming(std::slice::from_ref(&domain_key));
-        if let Err(error) = live.asking.finish_drained_domain(domain_key).await {
+        if !preserve_held_incoming {
+            live.invariants
+                .clear_held_incoming(std::slice::from_ref(&domain_key));
+        }
+        if let Err(error) = live
+            .asking
+            .finish_drained_domain(domain_key, preserve_held_incoming)
+            .await
+        {
             tracing::debug!(
                 %error,
                 run_id = %run_id,

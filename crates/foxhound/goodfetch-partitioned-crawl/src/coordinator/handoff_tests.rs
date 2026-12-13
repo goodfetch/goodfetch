@@ -224,6 +224,32 @@ struct LivePartitionSpec {
     initial_held_domains: Vec<String>,
 }
 
+fn empty_handoff_request(
+    crawl_id: RunId,
+    to_run_id: RunId,
+    domain_key: &str,
+    map_epoch: u64,
+) -> HandoffDomainRequest {
+    HandoffDomainRequest {
+        crawl_id,
+        from_partition: 0,
+        from_member: "worker-a".to_owned(),
+        to_partition: 1,
+        to_run_id,
+        to_member: "worker-b".to_owned(),
+        map_epoch,
+        sender_run_epoch: 1,
+        snapshot: DomainHandoffSnapshot {
+            domain_key: domain_key.to_owned(),
+            seen_fingerprints: Vec::new(),
+            pending: Vec::new(),
+            domain_state: BTreeMap::new(),
+        },
+        refetch_stops: Vec::new(),
+        adopted: false,
+    }
+}
+
 fn seed(url: &str) -> Seed {
     serde_json::from_value(json!({ "url": url, "label": "page" })).unwrap()
 }
@@ -620,24 +646,8 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
         },
         peer,
         move |mut session| async move {
-            let handoff_req = HandoffDomainRequest {
-                crawl_id: crawl_id.clone(),
-                from_partition: 0,
-                from_member: "worker-a".to_owned(),
-                to_partition: 1,
-                to_run_id: target_run_id.clone(),
-                to_member: "worker-b".to_owned(),
-                map_epoch: 2,
-                sender_run_epoch: 1,
-                snapshot: DomainHandoffSnapshot {
-                    domain_key: "moving.test".to_owned(),
-                    seen_fingerprints: Vec::new(),
-                    pending: Vec::new(),
-                    domain_state: BTreeMap::new(),
-                },
-                refetch_stops: Vec::new(),
-                adopted: false,
-            };
+            let handoff_req =
+                empty_handoff_request(crawl_id.clone(), target_run_id.clone(), "moving.test", 2);
             let handoff_handler = session.extension(PEER_HANDOFF_DOMAIN);
             let activate_handler = session.extension(PEER_ACTIVATE_DOMAIN);
 
@@ -2124,4 +2134,405 @@ async fn try_finish_reconciler_refuses_retire_when_new_work_or_wake_arrives() {
     assert_ne!(seq2, seq1);
     assert!(state.try_finish_reconciler(&crawl_id, reconciler_id, seq2, false));
     assert!(!state.reconcilers.lock().active.contains_key(&crawl_id));
+}
+
+/// Regression for #4512 (Disprove #208 #4): `ActivateDomainHandler` MUST NOT
+/// unfence a withdrawn source when `!is_acked` (preserving `runs adopt` and
+/// `NoConcurrentFetch`), MUST unfence once acked, and MUST NOT let an older
+/// `map_epoch` activation lift a newer epoch's `held_incoming` fence.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises unacked withdrawn-source refusal, acked activation, and newer-epoch held_incoming protection in one live Partition"
+)]
+async fn activate_domain_guards_unacked_withdrawn_source_and_newer_held_incoming() {
+    let crawl_id = RunId::parse("act-guard-crawl").unwrap();
+    let target_run_id = RunId::parse("act-guard-p1").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("worker-b"));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4512,
+            crawl_id: crawl_id.clone(),
+            partition: 1,
+            member: "worker-b",
+            run_id: target_run_id.clone(),
+            map_epoch: 2,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned(), "moving.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            let activate_handler = session.extension(PEER_ACTIVATE_DOMAIN);
+            let handoff_handler = session.extension(PEER_HANDOFF_DOMAIN);
+            let publish_handler = session.extension(PEER_PUBLISH_MAP);
+
+            // 1. Withdrawn source with NO prior handoff ack MUST NOT unfence.
+            let unacked_resp = activate_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(ActivateDomainRequest {
+                        crawl_id: crawl_id.clone(),
+                        from_member: "worker-a".to_owned(),
+                        from_partition: 0,
+                        target_run_id: target_run_id.clone(),
+                        member: "worker-b".to_owned(),
+                        domain_key: "moving.test".to_owned(),
+                        map_epoch: 2,
+                        reconcile_withdrawn_source: true,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unacked_resp.get("ok"), Some(&json!(true)));
+            assert_eq!(
+                unacked_resp.get("activated"),
+                Some(&json!(false)),
+                "unacked withdrawn-source activation must return activated=false: {unacked_resp}"
+            );
+            let still_fenced = session
+                .runtime
+                .admit_forwarded(&target_run_id, vec![seed("https://moving.test/fwd-1")])
+                .await
+                .expect_err("moving.test must remain fenced when withdrawn source was never acked");
+            assert_eq!(still_fenced.code(), goodfetch_protocol::run::RUN_BUSY.name);
+
+            // 2. Once `PEER_HANDOFF_DOMAIN` is acked, withdrawn-source activation unfences.
+            let ack: HandoffDomainResponse = serde_json::from_value(
+                handoff_handler
+                    .handle(
+                        "worker-a".to_owned(),
+                        LeadEpoch::new(1),
+                        serde_json::to_value(empty_handoff_request(
+                            crawl_id.clone(),
+                            target_run_id.clone(),
+                            "moving.test",
+                            2,
+                        ))
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(ack.acked);
+
+            let acked_resp = activate_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(ActivateDomainRequest {
+                        crawl_id: crawl_id.clone(),
+                        from_member: "worker-a".to_owned(),
+                        from_partition: 0,
+                        target_run_id: target_run_id.clone(),
+                        member: "worker-b".to_owned(),
+                        domain_key: "moving.test".to_owned(),
+                        map_epoch: 2,
+                        reconcile_withdrawn_source: true,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(acked_resp.get("ok"), Some(&json!(true)));
+            assert_eq!(acked_resp.get("activated"), Some(&json!(true)));
+            assert_eq!(
+                count_sentinel(
+                    &session.run_file,
+                    "moving.test",
+                    "__goodfetch_held_incoming"
+                ),
+                0
+            );
+            let admitted = session
+                .runtime
+                .admit_forwarded(&target_run_id, vec![seed("https://moving.test/fwd-2")])
+                .await
+                .expect("acked withdrawn-source activation must unfence moving.test");
+            assert_eq!(admitted, 1);
+
+            // 3. A newer epoch `PublishMap` hold on `newer.test` at epoch 3 MUST NOT
+            //    be lifted by a delayed activation for epoch 2.
+            let map_e3 = PartitionMap::new(
+                3,
+                vec![PartitionSlot {
+                    partition: 1,
+                    member: "worker-b".to_owned(),
+                    run_id: target_run_id.clone(),
+                    peer_address: "worker-b:9671".to_owned(),
+                }],
+            );
+            publish_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(PublishMapRequest {
+                        crawl_id: crawl_id.clone(),
+                        map: map_e3,
+                        hold_incoming_domains: vec!["newer.test".to_owned()],
+                        target_run_id: Some(target_run_id.clone()),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let _ = activate_handler
+                .handle(
+                    "worker-a".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(ActivateDomainRequest {
+                        crawl_id: crawl_id.clone(),
+                        from_member: "worker-a".to_owned(),
+                        from_partition: 0,
+                        target_run_id: target_run_id.clone(),
+                        member: "worker-b".to_owned(),
+                        domain_key: "newer.test".to_owned(),
+                        map_epoch: 2,
+                        reconcile_withdrawn_source: false,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let newer_fenced = session
+                .runtime
+                .admit_forwarded(&target_run_id, vec![seed("https://newer.test/fwd-1")])
+                .await
+                .expect_err("delayed epoch-2 activation must NOT lift epoch-3 held_incoming fence");
+            assert_eq!(newer_fenced.code(), goodfetch_protocol::run::RUN_BUSY.name);
+
+            // Epoch-3 activation DOES lift the epoch-3 fence.
+            let _ = activate_handler
+                .handle(
+                    "worker-c".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(ActivateDomainRequest {
+                        crawl_id,
+                        from_member: "worker-c".to_owned(),
+                        from_partition: 2,
+                        target_run_id: target_run_id.clone(),
+                        member: "worker-b".to_owned(),
+                        domain_key: "newer.test".to_owned(),
+                        map_epoch: 3,
+                        reconcile_withdrawn_source: false,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let newer_admitted = session
+                .runtime
+                .admit_forwarded(&target_run_id, vec![seed("https://newer.test/fwd-1")])
+                .await
+                .expect("epoch-3 activation must unfence newer.test");
+            assert_eq!(newer_admitted, 1);
+
+            session.abort_run(&target_run_id).await;
+        },
+    )
+    .await;
+}
+
+/// Regression for #4512 (Disprove #208 #4): when `reconcile_withdrawn_target_moves`
+/// runs `PendingActivate` cleanup at epoch 2 AFTER epoch 3 `PublishMap` re-fenced
+/// the domain as `held_incoming` on the surviving source, `commit_drained_domain`
+/// MUST clear epoch-2 `__goodfetch_draining_out` while preserving epoch-3's
+/// `held_incoming` fence (both durable sentinel and live `Admission`/forwarding fence).
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies PendingActivate epoch-2 drain cleanup preserving epoch-3 held_incoming fence end-to-end"
+)]
+async fn reconcile_withdrawn_target_pending_activate_preserves_newer_epoch_held_incoming() {
+    let crawl_id = RunId::parse("reconcile-held-crawl").unwrap();
+    let source_run_id = RunId::parse("reconcile-held-p0").unwrap();
+    let target_run_id = RunId::parse("reconcile-held-p1").unwrap();
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        |method, _| {
+            if method == PEER_HANDOFF_DOMAIN {
+                return Ok(serde_json::to_value(HandoffDomainResponse {
+                    acked: true,
+                    map_epoch: 2,
+                    installed: 1,
+                    already_activated: false,
+                    already_acked: false,
+                })
+                .expect("invariant: HandoffDomainResponse encodes"));
+            }
+            if method == PEER_ACTIVATE_DOMAIN {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "simulated target withdrawal before activate_domain",
+                ));
+            }
+            Ok(json!({ "ok": true }))
+        },
+        |_, _| Ok(json!({ "ok": true })),
+    ));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4513,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: source_run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            let drain_handler = session.extension(PEER_DRAIN_DOMAINS);
+            let publish_handler = session.extension(PEER_PUBLISH_MAP);
+            let activate_handler = session.extension(PEER_ACTIVATE_DOMAIN);
+
+            session
+                .fence_and_admit(&source_run_id, "moving.test", "https://moving.test/page-1")
+                .await;
+
+            // Step 1: Epoch-2 rebalance drains `moving.test` to `p1`, gets ack,
+            // persists `__goodfetch_draining_out`, and records `PendingActivate`
+            // because `activate_domain` fails.
+            let initial_drain: DrainDomainsResponse = serde_json::from_value(
+                drain_handler
+                    .handle(
+                        "lead".to_owned(),
+                        LeadEpoch::new(1),
+                        serde_json::to_value(DrainDomainsRequest {
+                            crawl_id: crawl_id.clone(),
+                            source_run_id: source_run_id.clone(),
+                            source_partition: 0,
+                            map_epoch: 2,
+                            moves: vec![drain_move(&source_run_id, &target_run_id)],
+                            reconcile_withdrawn_target: false,
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(initial_drain.handed_off, Vec::<String>::new());
+            assert_eq!(
+                count_sentinel(&session.run_file, "moving.test", "__goodfetch_draining_out"),
+                1
+            );
+
+            // Step 2: `p1` withdraws at epoch 3; `PublishMap` fences `moving.test`
+            // as `held_incoming` on `p0`, and we also record a durable
+            // `__goodfetch_held_incoming` sentinel to verify SQLite preservation.
+            let map_e3 = PartitionMap::new(
+                3,
+                vec![PartitionSlot {
+                    partition: 0,
+                    member: "lead".to_owned(),
+                    run_id: source_run_id.clone(),
+                    peer_address: "lead:9671".to_owned(),
+                }],
+            );
+            publish_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(PublishMapRequest {
+                        crawl_id: crawl_id.clone(),
+                        map: map_e3,
+                        hold_incoming_domains: vec!["moving.test".to_owned()],
+                        target_run_id: Some(source_run_id.clone()),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            {
+                let db = Connection::open(&session.run_file).unwrap();
+                db.execute(
+                    "INSERT OR REPLACE INTO partition_domain_state (domain_key, area, state_json)
+                     VALUES ('moving.test', '__goodfetch_held_incoming', 'true')",
+                    [],
+                )
+                .unwrap();
+            }
+
+            // Step 3: Lead reconciles the withdrawn target for epoch 2.
+            let reconciled: DrainDomainsResponse = serde_json::from_value(
+                drain_handler
+                    .handle(
+                        "lead".to_owned(),
+                        LeadEpoch::new(1),
+                        serde_json::to_value(DrainDomainsRequest {
+                            crawl_id: crawl_id.clone(),
+                            source_run_id: source_run_id.clone(),
+                            source_partition: 0,
+                            map_epoch: 2,
+                            moves: vec![drain_move(&source_run_id, &target_run_id)],
+                            reconcile_withdrawn_target: true,
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(reconciled.handed_off, vec!["moving.test".to_owned()]);
+            assert_eq!(
+                count_sentinel(&session.run_file, "moving.test", "__goodfetch_draining_out"),
+                0,
+                "epoch-2 draining_out sentinel must be cleared"
+            );
+            assert_eq!(
+                count_sentinel(
+                    &session.run_file,
+                    "moving.test",
+                    "__goodfetch_held_incoming"
+                ),
+                1,
+                "epoch-3 durable __goodfetch_held_incoming sentinel must be preserved"
+            );
+            let fenced_err = session
+                .runtime
+                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e3")])
+                .await
+                .expect_err(
+                    "epoch-3 held_incoming fence must survive epoch-2 PendingActivate cleanup",
+                );
+            assert_eq!(fenced_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
+            assert_eq!(*session.moving_fetches.lock(), 0);
+
+            // Step 4: Epoch-3 activation lifts the preserved fence cleanly.
+            activate_handler
+                .handle(
+                    "worker-b".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(ActivateDomainRequest {
+                        crawl_id,
+                        from_member: "worker-b".to_owned(),
+                        from_partition: 1,
+                        target_run_id: source_run_id.clone(),
+                        member: "lead".to_owned(),
+                        domain_key: "moving.test".to_owned(),
+                        map_epoch: 3,
+                        reconcile_withdrawn_source: false,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let admitted = session
+                .runtime
+                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e3")])
+                .await
+                .expect("epoch-3 activation must unfence moving.test");
+            assert_eq!(admitted, 1);
+
+            session.abort_run(&source_run_id).await;
+        },
+    )
+    .await;
 }

@@ -394,6 +394,12 @@ struct CrawlRegistry {
     /// `run.resume` and auto-resume preserve the Run's durability/spill policy
     /// (#4478), bounded by [`MAX_PARTITION_RUN_ENTRIES`] (#4426).
     durability_policies: BTreeMap<RunId, ForwardDurabilityPolicy>,
+    /// Highest `map_epoch` that placed a `held_incoming` fence on
+    /// `(partition_run_id, domain_key)`, bounded by
+    /// [`MAX_HANDOFF_HISTORY_ENTRIES`], so delayed activations or older-epoch
+    /// drained-source cleanups never lift a newer epoch's `held_incoming` fence
+    /// (#4512).
+    held_incoming_epochs: BTreeMap<(RunId, String), u64>,
 }
 
 impl CrawlRegistry {
@@ -451,6 +457,8 @@ impl CrawlRegistry {
             self.outbound_handoffs.retain(|key, _| {
                 !part_ids.contains(&key.source_run_id) && !part_ids.contains(&key.to_run_id)
             });
+            self.held_incoming_epochs
+                .retain(|(run_id, _), _| !part_ids.contains(run_id));
         }
         if removed_record.is_some() || !part_ids.is_empty() {
             Some(part_ids.into_iter().collect())
@@ -992,6 +1000,62 @@ impl State {
         self.registry.read().activated_domains.contains(key)
     }
 
+    fn record_held_incoming_epochs(
+        &self,
+        run_id: &RunId,
+        map_epoch: u64,
+        domains: impl IntoIterator<Item = String>,
+    ) {
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            held_incoming_epochs,
+            by_partition_run,
+            ..
+        } = &mut *registry;
+        for domain_key in domains {
+            let key = (run_id.clone(), domain_key);
+            if !held_incoming_epochs.contains_key(&key)
+                && held_incoming_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES
+            {
+                held_incoming_epochs.retain(|(rid, _), _| by_partition_run.contains_key(rid));
+                while held_incoming_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
+                    let Some(victim) = held_incoming_epochs
+                        .iter()
+                        .min_by_key(|(_, epoch)| **epoch)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    held_incoming_epochs.remove(&victim);
+                }
+            }
+            held_incoming_epochs
+                .entry(key)
+                .and_modify(|existing| *existing = (*existing).max(map_epoch))
+                .or_insert(map_epoch);
+        }
+    }
+
+    fn has_newer_held_incoming(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
+        self.registry
+            .read()
+            .held_incoming_epochs
+            .get(&(run_id.clone(), domain_key.to_owned()))
+            .is_some_and(|&held_epoch| held_epoch > map_epoch)
+    }
+
+    fn clear_held_incoming_epoch(&self, run_id: &RunId, domain_key: &str, max_epoch: Option<u64>) {
+        let mut registry = self.registry.write();
+        let key = (run_id.clone(), domain_key.to_owned());
+        let should_remove = registry
+            .held_incoming_epochs
+            .get(&key)
+            .is_some_and(|&held_epoch| max_epoch.is_none_or(|limit| held_epoch <= limit));
+        if should_remove {
+            registry.held_incoming_epochs.remove(&key);
+        }
+    }
+
     fn record_activated(&self, key: ActivatedHandoffKey) -> bool {
         let mut registry = self.registry.write();
         if !registry.activated_domains.contains(&key) {
@@ -1225,6 +1289,9 @@ impl State {
         registry.domain_keys.remove(part_run_id);
         registry.durability_policies.remove(part_run_id);
         registry.run_folders.remove(part_run_id);
+        registry
+            .held_incoming_epochs
+            .retain(|(run_id, _), _| run_id != part_run_id);
     }
 
     fn sync_registry_indexes(registry: &mut CrawlRegistry, record: &PartitionedCrawlRecord) {
@@ -1707,10 +1774,21 @@ impl State {
         &self,
         run_id: &RunId,
         domain_key: String,
+        max_epoch: Option<u64>,
     ) -> Result<(), CallError> {
-        match self.runtime.unfence_domains(run_id, vec![domain_key]).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == RUN_NOT_FOUND.name => Ok(()),
+        match self
+            .runtime
+            .unfence_domains(run_id, vec![domain_key.clone()])
+            .await
+        {
+            Ok(()) => {
+                self.clear_held_incoming_epoch(run_id, &domain_key, max_epoch);
+                Ok(())
+            }
+            Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                self.clear_held_incoming_epoch(run_id, &domain_key, max_epoch);
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
@@ -1750,10 +1828,30 @@ impl State {
         &self,
         run_id: &RunId,
         domain_key: String,
+        preserve_held_incoming: bool,
     ) -> Result<(), CallError> {
-        match self.runtime.commit_drained_domain(run_id, domain_key).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == RUN_NOT_FOUND.name => Ok(()),
+        let result = if preserve_held_incoming {
+            self.runtime
+                .commit_drained_domain_preserving_held(run_id, domain_key.clone())
+                .await
+        } else {
+            self.runtime
+                .commit_drained_domain(run_id, domain_key.clone())
+                .await
+        };
+        match result {
+            Ok(()) => {
+                if !preserve_held_incoming {
+                    self.clear_held_incoming_epoch(run_id, &domain_key, None);
+                }
+                Ok(())
+            }
+            Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                if !preserve_held_incoming {
+                    self.clear_held_incoming_epoch(run_id, &domain_key, None);
+                }
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
@@ -2740,6 +2838,14 @@ async fn start_prepared_partition(
     let partition_for_row = prepared.partition;
     let map_for_row = prepared.map.clone();
     let part_run_id = prepared.run_id.clone();
+
+    if !prepared.initial_held_domains.is_empty() {
+        state.record_held_incoming_epochs(
+            &part_run_id,
+            prepared.map.map_epoch,
+            prepared.initial_held_domains.iter().cloned(),
+        );
+    }
 
     let options = PartitionStartOptions {
         extra_limit_scopes: vec![LimitScope {

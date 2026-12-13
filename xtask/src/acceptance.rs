@@ -196,6 +196,35 @@ impl Acceptance {
                 })
                 .any(|delta| delta >= *change)
     }
+
+    /// Whether the item `id` is explicitly waived for `status` (e.g. `"removed"`
+    /// or `"missing"`): the section has a line naming `id` whole, followed by
+    /// `status` as a whole word (case-insensitive) and a non-empty reason, and
+    /// the owner accepted the section on the pull request's head.
+    pub(crate) fn accepts_status(&self, id: &str, status: &str) -> bool {
+        self.accepted_on_head
+            && self
+                .section
+                .iter()
+                .filter_map(|line| after_identifier(line, id))
+                .any(|rest| status_with_reason(rest, status))
+    }
+}
+
+fn status_with_reason(rest: &str, status: &str) -> bool {
+    let trimmed =
+        rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '—'));
+    let Some(prefix) = trimmed.get(..status.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(status) {
+        return false;
+    }
+    let after = &trimmed[status.len()..];
+    if after.chars().next().is_some_and(is_identifier_character) {
+        return false;
+    }
+    after.chars().any(char::is_alphanumeric)
 }
 
 /// Whether `comment` says the rule's phrase and names `head`; who wrote it is

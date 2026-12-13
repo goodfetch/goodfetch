@@ -2205,7 +2205,7 @@ fn valgrind_cells(
                     && one.subject.ends_with(&end)
                     && one.subject.contains(&format!("/{target}::"))
             })
-            .map(|one| one.head)
+            .and_then(Measured::head_value)
     };
     Ok(benchmark
         .cells

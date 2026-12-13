@@ -279,6 +279,11 @@ pub(crate) struct Reports {
     /// (`perf-figures.json` in the job's JUnit folder).
     #[arg(long)]
     save: Option<PathBuf>,
+    /// Expected figure identifiers (`<subject> <figure>`, repeatable) that must
+    /// produce head measurements; any expected figure absent from head is
+    /// reported with [`Verdict::Missing`].
+    #[arg(long)]
+    expected: Vec<String>,
 }
 
 #[expect(
@@ -411,6 +416,7 @@ fn run_measured(
         &measure::RunOptions {
             reference_cache: reference_cache.as_deref(),
             fingerprint,
+            size_limit: bundle::measure_with_node_path,
         },
     )?;
     let reports = Reports {
@@ -427,6 +433,7 @@ fn run_measured(
         pull_request,
         summary,
         save: Some(PathBuf::from("target/junit").join(figures::FILE_NAME)),
+        expected: Vec::new(),
     };
     compare(root, &reports)
 }
@@ -594,12 +601,15 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     // What the base measured, so a ceiling whose benchmark or entry the head
     // lost still fails.
     let mut base_measured = gungraun::benchmarks(&base_paths)?;
+    let mut bundle_ceiling_findings = Vec::new();
     if let Some(head) = &reports.size_head {
+        let head_path = root.join(head);
         let base = reports.size_base.as_ref().map(|path| root.join(path));
         if let Some(base) = &base {
             base_measured.extend(bundle::entry_subjects(base)?);
         }
-        measured.extend(bundle::read(base.as_deref(), &root.join(head))?);
+        bundle_ceiling_findings.extend(bundle_ceiling_findings_for(&head_path)?);
+        measured.extend(bundle::read(base.as_deref(), &head_path)?);
     }
     if let Some(head) = &reports.protocol_head {
         let base = reports.protocol_base.as_ref().map(|path| root.join(path));
@@ -607,6 +617,10 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
             base_measured.extend(protocol::entry_subjects(base)?);
         }
         measured.extend(protocol::read(base.as_deref(), &root.join(head))?);
+    }
+    if !reports.expected.is_empty() {
+        let expected = parse_expected_figures(&reports.expected)?;
+        compare::apply_expected(&mut measured, &expected);
     }
     let mut rows: Vec<Row> = measured.into_iter().map(compare::row).collect();
     rows.sort_by_key(|row| row.measured.id());
@@ -648,12 +662,19 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     if let Some(summary) = &reports.summary {
         output::append(&root.join(summary), &format!("{text}\n"))?;
     }
-    let mut budget_findings: Vec<Finding> =
-        rows.iter().filter_map(|row| finding(row, gating)).collect();
+    let mut budget_findings = Vec::new();
+    // A broken or dropped measurement fails whatever the gating.
+    let mut findings = ceilings::not_measured(&ceilings);
+    findings.extend(bundle_ceiling_findings);
+    for row in &rows {
+        match row_finding(row, gating) {
+            Some(RowFinding::Budget(finding)) => budget_findings.push(finding),
+            Some(RowFinding::Integrity(finding)) => findings.push(finding),
+            None => {}
+        }
+    }
     budget_findings.extend(ceilings::over(&ceilings, gating));
     budget_findings.extend(reference::drift(&reference, gating));
-    // A broken measurement fails whatever the gating.
-    let mut findings = ceilings::not_measured(&ceilings);
     findings.extend(admission::findings(&admissions));
     findings.extend(reference::not_measured(&reference));
     // ADR 0140 (note of 2026-12-09): returning within 1.10× is always advisory
@@ -690,10 +711,15 @@ fn reference_figures(root: &Path, reports: &Reports) -> Result<Option<Vec<figure
     Ok(Some(figures))
 }
 
-fn finding(row: &Row, gating: Gating) -> Option<Finding> {
+enum RowFinding {
+    Budget(Finding),
+    Integrity(Finding),
+}
+
+fn row_finding(row: &Row, gating: Gating) -> Option<RowFinding> {
     let id = row.measured.id();
     match row.verdict {
-        Verdict::Tripped => Some(Finding::new(
+        Verdict::Tripped => Some(RowFinding::Budget(Finding::new(
             "performance-change",
             id,
             format!(
@@ -703,7 +729,17 @@ fn finding(row: &Row, gating: Gating) -> Option<Finding> {
                     "list it with its change and reason in the pull request's \"Performance change\" section"
                 )
             ),
-        )),
+        ))),
+        Verdict::Removed => Some(RowFinding::Integrity(Finding::new(
+            "performance-removed",
+            id,
+            "present on the base but absent from the head; restore it or list it as `removed` with its reason in the pull request's \"Performance change\" section",
+        ))),
+        Verdict::Missing => Some(RowFinding::Integrity(Finding::new(
+            "performance-missing",
+            id,
+            "expected on the head but failed to produce measurements; fix the measurement or list it as `missing` with its reason in the pull request's \"Performance change\" section",
+        ))),
         // `ceilings` reports every ceiling, a row's own included.
         Verdict::OverCeiling
         | Verdict::Within
@@ -711,6 +747,48 @@ fn finding(row: &Row, gating: Gating) -> Option<Finding> {
         | Verdict::New
         | Verdict::Accepted => None,
     }
+}
+
+fn bundle_ceiling_findings_for(head_path: &Path) -> Result<Vec<Finding>> {
+    Ok(bundle::failed_entries(head_path)?
+        .into_iter()
+        .map(|failed| {
+            let message = match failed.size_limit {
+                Some(limit) => format!(
+                    "is {} against its size-limit ceiling of {}; no \"Performance change\" section passes an absolute ceiling",
+                    table::value(Figure::Brotli, failed.size),
+                    table::value(Figure::Brotli, limit),
+                ),
+                None => format!(
+                    "is {} and failed its size-limit absolute ceiling (passed=false)",
+                    table::value(Figure::Brotli, failed.size),
+                ),
+            };
+            Finding::new(
+                "size-limit-ceiling",
+                figure::id(&bundle::subject(&failed.name), Figure::Brotli),
+                message,
+            )
+        })
+        .collect())
+}
+
+fn parse_expected_figures(raw: &[String]) -> Result<Vec<(String, Figure)>> {
+    raw.iter()
+        .map(|entry| {
+            let Some((subject, figure_name)) = entry.trim().rsplit_once(' ') else {
+                anyhow::bail!("--expected `{entry}` must be `<subject> <figure>`");
+            };
+            let subject = subject.trim();
+            if subject.is_empty() {
+                anyhow::bail!("--expected `{entry}` has an empty subject");
+            }
+            let figure = Figure::from_name(figure_name.trim()).ok_or_else(|| {
+                anyhow::anyhow!("--expected `{entry}` has unknown figure `{figure_name}`")
+            })?;
+            Ok((subject.to_owned(), figure))
+        })
+        .collect()
 }
 
 /// Splits `--bench-targets` on whitespace or commas, dropping empty segments.

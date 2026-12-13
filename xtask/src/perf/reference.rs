@@ -163,18 +163,20 @@ pub(crate) fn check<'a>(
     };
     let reference: BTreeMap<String, u64> = reference
         .iter()
-        .map(|measured| (measured.id(), measured.head))
+        .filter_map(|measured| measured.head_value().map(|value| (measured.id(), value)))
         .collect();
     Check::Compared(
         rows.iter()
-            .map(|row| Held {
-                subject: &row.measured.subject,
-                figure: row.measured.figure,
-                reference: reference.get(&row.measured.id()).copied(),
-                head: row.measured.head,
-                accepted: accepted
-                    .iter()
-                    .find(|accepted| accepted.figure == row.measured.id()),
+            .filter_map(|row| {
+                row.measured.head_value().map(|head| Held {
+                    subject: &row.measured.subject,
+                    figure: row.measured.figure,
+                    reference: reference.get(&row.measured.id()).copied(),
+                    head,
+                    accepted: accepted
+                        .iter()
+                        .find(|accepted| accepted.figure == row.measured.id()),
+                })
             })
             .collect(),
     )
@@ -346,7 +348,7 @@ mod tests {
     use super::{Accepted, Check, Held, acceptance_unneeded, check, drift, not_measured};
     use crate::perf::budget::Gating;
     use crate::perf::compare::{self, Row};
-    use crate::perf::figure::{Figure, Measured};
+    use crate::perf::figure::{Figure, HeadValue, Measured};
 
     const SUBJECT: &str = "goodfetch-frontier/instructions::frontier::push";
 
@@ -355,7 +357,7 @@ mod tests {
             subject: subject.to_owned(),
             figure,
             base: None,
-            head,
+            head: HeadValue::Measured(head),
         })
     }
 
@@ -364,7 +366,7 @@ mod tests {
             subject: subject.to_owned(),
             figure,
             base: None,
-            head: value,
+            head: HeadValue::Measured(value),
         }
     }
 

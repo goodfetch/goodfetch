@@ -14,9 +14,9 @@ use super::{
     STARTUP_ISOLATED_TARGET, admission_command, admission_filter, cargo_bench, cargo_bench_batches,
     cargo_command, cargo_startup_binary_builds, has_valid_worktree,
     hash_head_executables_from_messages, is_clean_tree_at, make_bench_job, max_parallel_perf_trees,
-    measure_at_once_with_workers, move_tree, persist_cache_entries, plan_head_jobs, reference_tree,
-    remove_reference_tree, resolve_mem_available_gib_with, run_pool, serial_tree_cargo_build_jobs,
-    size_limit, target_priority, target_tokens, verify_shadow_diff,
+    measure_at_once_with_workers, measure_head_base_aux_reports, move_tree, persist_cache_entries,
+    plan_head_jobs, reference_tree, remove_reference_tree, resolve_mem_available_gib_with,
+    run_pool, serial_tree_cargo_build_jobs, target_priority, target_tokens, verify_shadow_diff,
 };
 
 fn relative_from_cwd(target: &Path) -> PathBuf {
@@ -34,58 +34,96 @@ fn relative_from_cwd(target: &Path) -> PathBuf {
     relative
 }
 
-fn write_fake_size_limit(root: &Path) {
+fn write_fake_size_limit(root: &Path, script_body: &str) {
     let bin = root.join("node_modules/.bin");
     std::fs::create_dir_all(&bin).expect("invariant: create fake node_modules/.bin");
     let script = bin.join("size-limit");
-    std::fs::write(
-        &script,
-        "#!/bin/sh\nset -e\ntest -f node_modules/.bin/size-limit\nprintf '[{\"name\":\"collie\",\"size\":100}]\\n'\n",
-    )
-    .expect("invariant: write fake size-limit");
+    std::fs::write(&script, script_body).expect("invariant: write fake size-limit");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
         .expect("invariant: chmod fake size-limit");
 }
 
 #[test]
-fn size_limit_links_node_modules_from_relative_root() {
+fn size_limit_uses_node_path_without_creating_symlinks_from_relative_root() {
     let temp = tempfile::tempdir().expect("invariant: tempdir");
-    write_fake_size_limit(temp.path());
+    let root = temp.path().join("head");
     let base = temp.path().join("base");
+    let out = temp.path().join("out");
+    std::fs::create_dir_all(&root).expect("invariant: create head dir");
     std::fs::create_dir_all(&base).expect("invariant: create base dir");
-    let rel_root = relative_from_cwd(temp.path());
-    let rel_base = rel_root.join("base");
-    let report = temp.path().join("size-base.json");
+    std::fs::create_dir_all(&out).expect("invariant: create out dir");
+    std::fs::write(root.join(".size-limit.json"), b"[]").expect("invariant: write head config");
+    std::fs::write(base.join(".size-limit.json"), b"[]").expect("invariant: write base config");
 
-    let written = size_limit(&rel_root, &rel_base, &report)
-        .expect("size_limit should succeed with a relative workspace root");
-    assert_eq!(written, report);
-    let target = std::fs::read_link(base.join("node_modules"))
-        .expect("base/node_modules should be a symlink");
+    let expected_modules = std::fs::canonicalize(&root)
+        .expect("invariant: canonicalize head")
+        .join("node_modules");
+    write_fake_size_limit(
+        &root,
+        &format!(
+            "#!/bin/sh\nset -e\ncase \":$NODE_PATH:\" in\n  *:{}:*) ;;\n  *) echo \"NODE_PATH missing head node_modules: $NODE_PATH\" >&2; exit 1 ;;\nesac\nprintf '[{{\"name\":\"collie\",\"passed\":true,\"size\":100,\"sizeLimit\":500}}]\\n'\n",
+            expected_modules.display()
+        ),
+    );
+
+    let rel_root = relative_from_cwd(&root);
+    let rel_base = relative_from_cwd(&base);
+    let (size_base, size_head, _, _) = measure_head_base_aux_reports(
+        &rel_root,
+        &rel_base,
+        &out,
+        crate::perf::bundle::measure_with_node_path,
+    )
+    .expect("NODE_PATH bundle measurement should succeed with relative paths");
+
+    assert_eq!(size_base, Some(out.join("size-base.json")));
+    assert_eq!(size_head, Some(out.join("size-head.json")));
     assert!(
-        target.is_absolute(),
-        "symlink target should be absolute, got {}",
-        target.display()
+        std::fs::symlink_metadata(base.join("node_modules")).is_err(),
+        "zero node_modules symlinks may be created in base worktree"
+    );
+    assert!(
+        !std::fs::symlink_metadata(root.join("node_modules"))
+            .expect("head node_modules exists")
+            .file_type()
+            .is_symlink(),
+        "head node_modules must remain a real directory, not a symlink"
     );
 }
 
 #[test]
-fn size_limit_replaces_stale_self_loop_symlink() {
+fn size_limit_fails_closed_on_nonzero_ceiling_breach_without_symlinks() {
     let temp = tempfile::tempdir().expect("invariant: tempdir");
-    write_fake_size_limit(temp.path());
+    let root = temp.path().join("head");
     let base = temp.path().join("base");
+    let out = temp.path().join("out");
+    std::fs::create_dir_all(&root).expect("invariant: create head dir");
     std::fs::create_dir_all(&base).expect("invariant: create base dir");
-    std::os::unix::fs::symlink("./node_modules", base.join("node_modules"))
-        .expect("invariant: seed stale self-loop symlink");
-    let rel_root = relative_from_cwd(temp.path());
-    let rel_base = rel_root.join("base");
-    let report = temp.path().join("size-base.json");
+    std::fs::create_dir_all(&out).expect("invariant: create out dir");
+    std::fs::write(root.join(".size-limit.json"), b"[]").expect("invariant: write head config");
+    std::fs::write(base.join(".size-limit.json"), b"[]").expect("invariant: write base config");
 
-    let written = size_limit(&rel_root, &rel_base, &report)
-        .expect("size_limit should replace a stale self-loop symlink");
-    assert_eq!(written, report);
-    let body = std::fs::read_to_string(&report).expect("invariant: read report");
-    assert!(body.contains("\"collie\""), "unexpected report: {body}");
+    write_fake_size_limit(
+        &root,
+        "#!/bin/sh\nprintf '[{\"name\":\"collie-client\",\"passed\":false,\"size\":90000,\"sizeLimit\":83968}]\\n'\nexit 1\n",
+    );
+
+    let err = measure_head_base_aux_reports(
+        &root,
+        &base,
+        &out,
+        crate::perf::bundle::measure_with_node_path,
+    )
+    .expect_err("non-zero size-limit ceiling breach must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("collie-client") && message.contains("90000"),
+        "unexpected error message: {message}"
+    );
+    assert!(
+        std::fs::symlink_metadata(base.join("node_modules")).is_err(),
+        "zero node_modules symlinks may be created even on failure"
+    );
 }
 
 fn expected_batch_args(packages: &[&str], benches: &[&str]) -> Vec<String> {

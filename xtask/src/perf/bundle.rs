@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use super::figure::{Figure, Measured};
+use super::figure::{Figure, HeadValue, Measured};
 
 /// One entry of a `size-limit --json` report.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -32,10 +32,6 @@ pub(crate) struct BundleEntry {
 
 impl BundleEntry {
     /// Whether this entry breached its configured absolute `limit`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-    )]
     pub(crate) fn failed_limit(&self) -> bool {
         self.passed == Some(false) || self.size_limit.is_some_and(|limit| self.size > limit)
     }
@@ -43,10 +39,6 @@ impl BundleEntry {
 
 /// Outcome of running `size-limit --json` via `NODE_PATH` without symlinks.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-)]
 pub(crate) struct RunReport {
     /// Path where the raw JSON report was written.
     pub(crate) report_path: PathBuf,
@@ -56,10 +48,6 @@ pub(crate) struct RunReport {
     pub(crate) exited_zero: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-)]
 impl RunReport {
     /// Entries that breached their configured absolute limit.
     pub(crate) fn failed_entries(&self) -> Vec<&BundleEntry> {
@@ -111,10 +99,6 @@ pub(crate) fn read_entries(path: &Path) -> Result<Vec<BundleEntry>> {
 }
 
 /// Returns every entry in the report at `path` that breached its configured limit.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-)]
 pub(crate) fn failed_entries(path: &Path) -> Result<Vec<BundleEntry>> {
     Ok(read_entries(path)?
         .into_iter()
@@ -133,10 +117,6 @@ fn prepend_env_path(first: &Path, existing: Option<OsString>) -> Result<OsString
 /// Runs `size-limit --json` in `folder` using the `node_modules` installed under
 /// `root` via `NODE_PATH` — never creating a `node_modules` symlink inside `folder`
 /// — writes the raw JSON report to `report`, and returns the parsed outcome.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-)]
 pub(crate) fn run_with_node_path(root: &Path, folder: &Path, report: &Path) -> Result<RunReport> {
     let root_abs =
         std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
@@ -179,6 +159,16 @@ pub(crate) fn run_with_node_path(root: &Path, folder: &Path, report: &Path) -> R
     })
 }
 
+/// Runs `size-limit --json` in `folder` via `NODE_PATH` (using `root`'s
+/// `node_modules` with zero symlinks), fails closed when `size-limit` exits
+/// non-zero or any entry breaches its absolute ceiling, and returns the
+/// written report path.
+pub(crate) fn measure_with_node_path(root: &Path, folder: &Path, report: &Path) -> Result<PathBuf> {
+    let run = run_with_node_path(root, folder, report)?;
+    run.ensure_passed()?;
+    Ok(run.report_path)
+}
+
 fn entries(path: &Path) -> Result<BTreeMap<String, u64>> {
     Ok(read_entries(path)?
         .into_iter()
@@ -192,18 +182,31 @@ pub(crate) fn entry_subjects(path: &Path) -> Result<BTreeSet<String>> {
 }
 
 /// Every head entry, with the base's size of the entry of the same name;
-/// with no base report, no entry has a base.
+/// with no base report, no entry has a base. Base entries absent from head
+/// are emitted with [`HeadValue::Removed`].
 pub(crate) fn read(base: Option<&Path>, head: &Path) -> Result<Vec<Measured>> {
     let base = base.map(entries).transpose()?.unwrap_or_default();
-    Ok(entries(head)?
-        .into_iter()
-        .map(|(name, size)| Measured {
-            subject: subject(&name),
+    let head = entries(head)?;
+    let mut measured: Vec<Measured> = head
+        .iter()
+        .map(|(name, &size)| Measured {
+            subject: subject(name),
             figure: Figure::Brotli,
-            base: base.get(&name).copied(),
-            head: size,
+            base: base.get(name).copied(),
+            head: HeadValue::Measured(size),
         })
-        .collect())
+        .collect();
+    for (name, base_size) in base {
+        if !head.contains_key(&name) {
+            measured.push(Measured {
+                subject: subject(&name),
+                figure: Figure::Brotli,
+                base: Some(base_size),
+                head: HeadValue::Removed,
+            });
+        }
+    }
+    Ok(measured)
 }
 
 #[cfg(test)]

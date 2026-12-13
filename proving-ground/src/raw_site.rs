@@ -16,6 +16,7 @@
 mod body_limits;
 mod cache;
 mod coding;
+mod dos;
 mod edge;
 mod identity;
 mod incidents;
@@ -33,13 +34,14 @@ use crate::task::{Entry, Expected, Kind, Task};
 
 /// The families' own host names; each family's tasks are served on
 /// `<ordinal>.<host>`, and the fetch edge's pages on its named hosts.
-const FAMILY_HOSTS: [&str; 6] = [
+const FAMILY_HOSTS: [&str; 7] = [
     incidents::HOST,
     policy::HOST,
     identity::HOST,
     coding::HOST,
     edge::HOST,
     body_limits::HOST,
+    dos::HOST,
 ];
 
 /// Whether the raw server answers `host` (a host name without its port).
@@ -49,7 +51,7 @@ pub(crate) fn serves(host: &str) -> bool {
 
 /// Whether `host` offers HTTP/1.1 alone in its TLS handshake's ALPN.
 pub(crate) fn http1_only(host: &str) -> bool {
-    host == edge::HTTP1_HOST || family_of(host) == Some(body_limits::HOST)
+    host == edge::HTTP1_HOST || matches!(family_of(host), Some(body_limits::HOST | dos::HOST))
 }
 
 /// The other host names a leaf certificate of `host` names, so a client may
@@ -69,6 +71,7 @@ pub(crate) fn hosts() -> Vec<String> {
         .chain(edge::NAMED_HOSTS)
         .chain(policy::NAMED_HOSTS)
         .chain(body_limits::NAMED_HOSTS)
+        .chain(dos::NAMED_HOSTS)
         .chain([cache::HOST])
         .chain(plain::NAMED_HOSTS)
         .map(str::to_owned)
@@ -178,6 +181,7 @@ impl raw::Pages for RawSite {
             Some(identity::HOST) => identity::answer(self.seed, &host, request),
             Some(coding::HOST) => coding::answer(&host, request),
             Some(body_limits::HOST) => body_limits::answer(&host, request),
+            Some(dos::HOST) => dos::answer(&host, request),
             Some(_) => edge::answer(&host, request, earlier),
             None if host == cache::HOST => cache::answer(request, earlier),
             None if plain::serves(&host) => plain::answer(&self.released, request).await,

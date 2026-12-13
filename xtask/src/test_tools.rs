@@ -243,6 +243,25 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
     }
 }
 
+/// Builds `tools` with `cargo_profile` and writes the test tool manifest (and
+/// its input record) to `out`.
+pub(crate) fn build_manifest(
+    cargo_profile: &str,
+    tools: &[Tool],
+    out: &Path,
+    environment: &Environment,
+) -> Result<()> {
+    let arguments = Arguments {
+        cargo_profile: cargo_profile.to_owned(),
+        target: None,
+        shipped_target: false,
+        tools: tools.to_vec(),
+        engine: None,
+        out: out.to_path_buf(),
+    };
+    build(&arguments, environment).map(|_| ())
+}
+
 fn build(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
     let target = if arguments.shipped_target {
         shipped_target()

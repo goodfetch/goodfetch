@@ -1859,7 +1859,7 @@ fn execute_trial_symmetric(
             let key = warm_session_key(&comp.manifest.name, &profile.allocator);
             if let Some(session) = warm_sessions.get_mut(&key) {
                 session
-                    .run_trial(attempt_id, spec)
+                    .run_trial(backend, attempt_id, spec)
                     .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string()))
             } else {
                 let err = warm_start_errors

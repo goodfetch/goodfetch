@@ -22,6 +22,7 @@ pub use parse::{
     parse_cpu_stat, parse_diskstats_io_ms, parse_meminfo, parse_proc_cmdline,
     parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
     parse_proc_stat_summary, parse_psi_some_avg10, parse_psi_some_metrics, parse_smaps_rollup,
+    psi_delta_usec_to_pct,
 };
 
 /// Parses `inactive_file <bytes>` from Linux `cgroup v2` `memory.stat`.
@@ -214,7 +215,10 @@ fn is_eligible_own_sut_cgroup(proc_cg: &str, self_cgroup: Option<&str>, self_pid
     if trimmed.is_empty() {
         return false;
     }
-    if self_cgroup.is_some_and(|self_cg| is_same_or_descendant_cgroup(self_cg, proc_cg)) {
+    if self_cgroup.is_some_and(|self_cg| {
+        is_same_or_descendant_cgroup(proc_cg, self_cg)
+            || is_same_or_descendant_cgroup(self_cg, proc_cg)
+    }) {
         return false;
     }
     let leaf = trimmed.rsplit('/').next().unwrap_or("");
@@ -238,25 +242,17 @@ fn contains_own_goodfetch_token(text: &str, self_pid: u32) -> bool {
     false
 }
 
-enum OwnConmonMatch {
-    NotOwn,
-    Own { container_id: Option<String> },
-}
-
-fn match_own_conmon_process(cmdline: &[String], comm: &str, self_pid: u32) -> OwnConmonMatch {
+fn is_conmon_process(cmdline: &[String], comm: &str) -> bool {
     let argv0_base = cmdline
         .first()
         .map_or("", |a| a.rsplit('/').next().unwrap_or(a.as_str()));
-    if argv0_base != "conmon" && comm != "conmon" {
-        return OwnConmonMatch::NotOwn;
-    }
-    if !cmdline
-        .iter()
-        .any(|arg| contains_own_goodfetch_token(arg, self_pid))
-    {
-        return OwnConmonMatch::NotOwn;
-    }
-    let mut cid = None;
+    argv0_base == "conmon" || comm == "conmon"
+}
+
+/// Extracts the container ID (`-c <cid>` / `--cid <cid>` / `--cid=<cid>`)
+/// from a `conmon` command line (#4743).
+#[must_use]
+pub(crate) fn extract_conmon_container_id(cmdline: &[String]) -> Option<String> {
     let mut i = 1;
     while i < cmdline.len() {
         let arg = cmdline[i].as_str();
@@ -265,19 +261,100 @@ fn match_own_conmon_process(cmdline: &[String], comm: &str, self_pid: u32) -> Ow
                 && !val.is_empty()
                 && !val.starts_with('-')
             {
-                cid = Some(val.clone());
-                break;
+                return Some(val.clone());
             }
             i += 2;
             continue;
         }
-        if let Some(val) = arg.strip_prefix("--cid=").filter(|s| !s.is_empty()) {
-            cid = Some(val.to_owned());
-            break;
+        if let Some(val) = arg
+            .strip_prefix("--cid=")
+            .or_else(|| arg.strip_prefix("-c="))
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_owned());
         }
         i += 1;
     }
-    OwnConmonMatch::Own { container_id: cid }
+    None
+}
+
+enum OwnConmonMatch {
+    NotOwn,
+    Own { container_id: Option<String> },
+}
+
+fn match_own_conmon_process(
+    cmdline: &[String],
+    comm: &str,
+    self_pid: u32,
+    inside_own_scope_or_descendant: bool,
+) -> OwnConmonMatch {
+    if !is_conmon_process(cmdline, comm) {
+        return OwnConmonMatch::NotOwn;
+    }
+    if !inside_own_scope_or_descendant
+        && !cmdline
+            .iter()
+            .any(|arg| contains_own_goodfetch_token(arg, self_pid))
+    {
+        return OwnConmonMatch::NotOwn;
+    }
+    OwnConmonMatch::Own {
+        container_id: extract_conmon_container_id(cmdline),
+    }
+}
+
+/// Normalizes a nested own SUT scope or container cgroup path (such as
+/// `.../app.slice/<64-hex>/container`, `.../libpod-<cid>.scope/container`, or
+/// `.../goodfetch-bench-<pid>-*.scope/sub`) to its outermost own SUT root
+/// segment so parent container roots are never promoted into `ancestors` and
+/// nested children are never double-counted (#4743).
+fn canonical_own_sut_cgroup_root(
+    cg_path: &str,
+    self_pid: u32,
+    own_container_ids: &BTreeSet<String>,
+) -> String {
+    let trimmed = cg_path.trim_matches('/');
+    if trimmed.is_empty() {
+        return "/".to_owned();
+    }
+    let mut prefix = String::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        prefix.push('/');
+        prefix.push_str(seg);
+        if is_own_goodfetch_scope_segment(seg, self_pid)
+            || cgroup_matches_own_container_id(seg, own_container_ids)
+            || is_container_cgroup_segment(seg)
+        {
+            return prefix;
+        }
+    }
+    prefix
+}
+
+/// Normalizes every own SUT cgroup path to its outermost own SUT root and
+/// collapses nested descendants so the returned set is an antichain (#4743).
+fn normalize_own_sut_cgroups(
+    own_sut_cgroups: &BTreeSet<String>,
+    self_pid: u32,
+    own_container_ids: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let canonical: BTreeSet<String> = own_sut_cgroups
+        .iter()
+        .map(|cg| canonical_own_sut_cgroup_root(cg, self_pid, own_container_ids))
+        .collect();
+    canonical
+        .iter()
+        .filter(|cg| {
+            !canonical.iter().any(|other| {
+                other.as_str() != cg.as_str() && is_same_or_descendant_cgroup(cg, other)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 fn cgroup_matches_own_container_id(segment: &str, own_container_ids: &BTreeSet<String>) -> bool {
@@ -375,18 +452,49 @@ fn finalize_proc_conflict_scan(
         }
     }
 
-    let own_sut_cgroups: BTreeSet<String> = candidate_own_sut_cgroups
+    let filtered_own: BTreeSet<String> = candidate_own_sut_cgroups
         .into_iter()
+        .map(|cg| canonical_own_sut_cgroup_root(&cg, self_pid, &own_container_ids))
         .filter(|cg| {
-            is_own_goodfetch_scope_path(cg, self_pid) || !external_userland_cgroups.contains(cg)
+            is_own_goodfetch_scope_path(cg, self_pid)
+                || !external_userland_cgroups
+                    .iter()
+                    .any(|ext| is_same_or_descendant_cgroup(ext, cg))
         })
         .collect();
+    let own_sut_cgroups = normalize_own_sut_cgroups(&filtered_own, self_pid, &own_container_ids);
 
     ProcConflictScan {
         active_conflicting_processes: conflicts.into_iter().collect(),
         external_userland_cgroups,
         own_sut_cgroups,
         own_container_ids,
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous /proc cmdline read for own-scope conmon container discovery (STYLE.md)"
+)]
+fn inspect_own_conmon_in_dir(
+    pid_dir: &Path,
+    pid: u32,
+    comm: &str,
+    self_pid: u32,
+    own_conmon_pids: &mut BTreeSet<u32>,
+    own_container_ids: &mut BTreeSet<String>,
+) {
+    let Ok(cmdline_bytes) = std::fs::read(pid_dir.join("cmdline")) else {
+        return;
+    };
+    let cmdline = parse_proc_cmdline(&cmdline_bytes);
+    if let OwnConmonMatch::Own { container_id } =
+        match_own_conmon_process(&cmdline, comm, self_pid, true)
+    {
+        own_conmon_pids.insert(pid);
+        if let Some(cid) = container_id {
+            own_container_ids.insert(cid);
+        }
     }
 }
 
@@ -409,6 +517,104 @@ fn finalize_proc_conflict_scan(
 /// session or service cgroup with the harness are always detected (#4743).
 /// Skips zombies (`Z`), dead processes (`X`/`x`), kernel threads (empty
 /// `cmdline`), and transient `ENOENT`/`EACCES` races.
+struct ProcScanAccumulator {
+    own_conmon_pids: BTreeSet<u32>,
+    own_container_ids: BTreeSet<String>,
+    candidate_own_sut_cgroups: BTreeSet<String>,
+    observed_procs: Vec<ObservedProc>,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous /proc per-PID read for quiet-host conflict detection (STYLE.md)"
+)]
+fn scan_single_proc_entry(
+    pid_dir: &Path,
+    pid: u32,
+    self_pid: u32,
+    self_cgroup: Option<&str>,
+    descendant_pids: &BTreeSet<u32>,
+    excluded_pids: &BTreeSet<u32>,
+    acc: &mut ProcScanAccumulator,
+) {
+    if excluded_pids.contains(&pid) {
+        if pid != self_pid
+            && descendant_pids.contains(&pid)
+            && let Ok(stat_raw) = std::fs::read_to_string(pid_dir.join("stat"))
+            && let Some(summary) = parse_proc_stat_summary(&stat_raw)
+            && !matches!(summary.state, 'Z' | 'X' | 'x')
+        {
+            inspect_own_conmon_in_dir(
+                pid_dir,
+                pid,
+                &summary.comm,
+                self_pid,
+                &mut acc.own_conmon_pids,
+                &mut acc.own_container_ids,
+            );
+        }
+        return;
+    }
+    let Ok(stat_raw) = std::fs::read_to_string(pid_dir.join("stat")) else {
+        return;
+    };
+    let Some(summary) = parse_proc_stat_summary(&stat_raw) else {
+        return;
+    };
+    if matches!(summary.state, 'Z' | 'X' | 'x') {
+        return;
+    }
+    let proc_cg = std::fs::read_to_string(pid_dir.join("cgroup"))
+        .ok()
+        .and_then(|raw| parse_cgroup_v2_path(&raw));
+    if let Some(cg) = proc_cg.as_deref()
+        && is_own_goodfetch_scope_path(cg, self_pid)
+    {
+        acc.candidate_own_sut_cgroups.insert(cg.to_owned());
+        // Rootless Podman under `cgroupfs` double-forks `conmon` (`PPID=1`)
+        // inside the caller's own `goodfetch-{bench,warm}-<self_pid>-*.scope`
+        // with `-c <64-hex>` and `-n <container_name>` (no `goodfetch-` token).
+        // Inspect `conmon` BEFORE skipping own-scope processes so sibling
+        // `app.slice/<64-hex>` container cgroups are recognized (#4743).
+        inspect_own_conmon_in_dir(
+            pid_dir,
+            pid,
+            &summary.comm,
+            self_pid,
+            &mut acc.own_conmon_pids,
+            &mut acc.own_container_ids,
+        );
+        return;
+    }
+    let Ok(cmdline_bytes) = std::fs::read(pid_dir.join("cmdline")) else {
+        return;
+    };
+    let cmdline = parse_proc_cmdline(&cmdline_bytes);
+    if cmdline.is_empty() {
+        return;
+    }
+    if let OwnConmonMatch::Own { container_id } =
+        match_own_conmon_process(&cmdline, &summary.comm, self_pid, false)
+    {
+        acc.own_conmon_pids.insert(pid);
+        if let Some(cid) = container_id {
+            acc.own_container_ids.insert(cid);
+        }
+        if let Some(cg) = proc_cg
+            && is_eligible_own_sut_cgroup(&cg, self_cgroup, self_pid)
+        {
+            acc.candidate_own_sut_cgroups.insert(cg);
+        }
+        return;
+    }
+    acc.observed_procs.push(ObservedProc {
+        pid,
+        comm: summary.comm,
+        cgroup: proc_cg,
+        cmdline,
+    });
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "synchronous /proc filesystem scan for quiet-host conflict detection (STYLE.md)"
@@ -427,20 +633,21 @@ pub fn scan_proc_conflicts_and_cgroups_in_root(
     let self_cgroup = std::fs::read_to_string(proc_root.join(self_pid.to_string()).join("cgroup"))
         .ok()
         .and_then(|raw| parse_cgroup_v2_path(&raw));
-    let mut candidate_own_sut_cgroups = collect_descendant_sut_cgroups(
-        proc_root,
-        &descendant_pids,
-        self_cgroup.as_deref(),
-        self_pid,
-    );
+    let mut acc = ProcScanAccumulator {
+        own_conmon_pids: BTreeSet::new(),
+        own_container_ids: BTreeSet::new(),
+        candidate_own_sut_cgroups: collect_descendant_sut_cgroups(
+            proc_root,
+            &descendant_pids,
+            self_cgroup.as_deref(),
+            self_pid,
+        ),
+        observed_procs: Vec::new(),
+    };
 
     let Ok(entries) = std::fs::read_dir(proc_root) else {
         return ProcConflictScan::default();
     };
-
-    let mut own_conmon_pids = BTreeSet::new();
-    let mut own_container_ids = BTreeSet::new();
-    let mut observed_procs = Vec::new();
     for entry in entries.flatten() {
         let Some(pid) = entry
             .file_name()
@@ -449,65 +656,25 @@ pub fn scan_proc_conflicts_and_cgroups_in_root(
         else {
             continue;
         };
-        if excluded_pids.contains(&pid) {
-            continue;
-        }
-        let pid_dir = entry.path();
-        let Ok(stat_raw) = std::fs::read_to_string(pid_dir.join("stat")) else {
-            continue;
-        };
-        let Some(summary) = parse_proc_stat_summary(&stat_raw) else {
-            continue;
-        };
-        if matches!(summary.state, 'Z' | 'X' | 'x') {
-            continue;
-        }
-        let proc_cg = std::fs::read_to_string(pid_dir.join("cgroup"))
-            .ok()
-            .and_then(|raw| parse_cgroup_v2_path(&raw));
-        if let Some(cg) = proc_cg.as_deref()
-            && is_own_goodfetch_scope_path(cg, self_pid)
-        {
-            candidate_own_sut_cgroups.insert(cg.to_owned());
-            continue;
-        }
-        let Ok(cmdline_bytes) = std::fs::read(pid_dir.join("cmdline")) else {
-            continue;
-        };
-        let cmdline = parse_proc_cmdline(&cmdline_bytes);
-        if cmdline.is_empty() {
-            continue;
-        }
-        if let OwnConmonMatch::Own { container_id } =
-            match_own_conmon_process(&cmdline, &summary.comm, self_pid)
-        {
-            own_conmon_pids.insert(pid);
-            if let Some(cid) = container_id {
-                own_container_ids.insert(cid);
-            }
-            if let Some(cg) = proc_cg
-                && is_eligible_own_sut_cgroup(&cg, self_cgroup.as_deref(), self_pid)
-            {
-                candidate_own_sut_cgroups.insert(cg);
-            }
-            continue;
-        }
-        observed_procs.push(ObservedProc {
+        scan_single_proc_entry(
+            &entry.path(),
             pid,
-            comm: summary.comm,
-            cgroup: proc_cg,
-            cmdline,
-        });
+            self_pid,
+            self_cgroup.as_deref(),
+            &descendant_pids,
+            &excluded_pids,
+            &mut acc,
+        );
     }
 
     finalize_proc_conflict_scan(
         proc_root,
         self_pid,
         self_cgroup.as_deref(),
-        &own_conmon_pids,
-        own_container_ids,
-        candidate_own_sut_cgroups,
-        observed_procs,
+        &acc.own_conmon_pids,
+        acc.own_container_ids,
+        acc.candidate_own_sut_cgroups,
+        acc.observed_procs,
     )
 }
 
@@ -732,20 +899,28 @@ fn is_benign_cgroup_teardown_error(err: &std::io::Error) -> bool {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "synchronous cgroup v2 events check for empty cgroup classification (STYLE.md)"
-)]
-fn is_definitely_empty_cgroup(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("cgroup.events"))
-        .is_ok_and(|raw| raw.lines().any(|line| line.trim() == "populated 0"))
-}
-
 struct CoveringDirs {
     external_dirs: BTreeSet<PathBuf>,
     own_sut_dirs: BTreeSet<PathBuf>,
     snapshot: ExternalCgroupPsiSnapshot,
     any_parent_access_denied: bool,
+}
+
+fn is_own_sut_or_descendant_dir(
+    dir: &Path,
+    cgroup_root: &Path,
+    self_pid: u32,
+    normalized_own_suts: &BTreeSet<String>,
+    own_container_ids: &BTreeSet<String>,
+) -> bool {
+    let Some(rel) = cgroup_rel_path(cgroup_root, dir) else {
+        return false;
+    };
+    is_own_goodfetch_scope_path(&rel, self_pid)
+        || cgroup_path_matches_own_container_id(&rel, own_container_ids)
+        || normalized_own_suts
+            .iter()
+            .any(|own| is_same_or_descendant_cgroup(&rel, own))
 }
 
 #[expect(
@@ -759,7 +934,8 @@ fn collect_covering_dirs(
     own_sut_cgroups: &BTreeSet<String>,
     own_container_ids: &BTreeSet<String>,
 ) -> CoveringDirs {
-    let own_sut_abs_dirs: BTreeSet<PathBuf> = own_sut_cgroups
+    let normalized_own = normalize_own_sut_cgroups(own_sut_cgroups, self_pid, own_container_ids);
+    let own_sut_abs_dirs: BTreeSet<PathBuf> = normalized_own
         .iter()
         .map(|rel| cgroup_path_from_rel(cgroup_root, rel))
         .collect();
@@ -768,8 +944,8 @@ fn collect_covering_dirs(
     let mut snapshot = ExternalCgroupPsiSnapshot::default();
     let mut any_parent_access_denied = false;
 
-    for anc in ancestors {
-        let entries = match std::fs::read_dir(anc) {
+    for ancestor in ancestors {
+        let entries = match std::fs::read_dir(ancestor) {
             Ok(entries) => entries,
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::PermissionDenied {
@@ -778,7 +954,7 @@ fn collect_covering_dirs(
                 continue;
             }
         };
-        snapshot.scanned_parents.insert(anc.clone());
+        snapshot.scanned_parents.insert(ancestor.clone());
         for entry in entries.flatten() {
             let child_path = entry.path();
             if !child_path.is_dir() {
@@ -803,7 +979,12 @@ fn collect_covering_dirs(
         }
     }
     for dir in own_sut_abs_dirs {
-        if dir.is_dir() && !ancestors.contains(&dir) {
+        if dir.is_dir()
+            && !ancestors.contains(&dir)
+            && !own_sut_dirs
+                .iter()
+                .any(|existing| existing != &dir && dir.starts_with(existing))
+        {
             own_sut_dirs.insert(dir);
         }
     }
@@ -819,6 +1000,25 @@ fn collect_covering_dirs(
     clippy::disallowed_methods,
     reason = "synchronous cgroup v2 pressure read for external PSI baseline capture (STYLE.md)"
 )]
+fn read_psi_totals_into(
+    dirs: &BTreeSet<PathBuf>,
+    cpu_totals: &mut BTreeMap<PathBuf, u64>,
+    io_totals: &mut BTreeMap<PathBuf, u64>,
+) {
+    for dir in dirs {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("cpu.pressure"))
+            && let Some(m) = parse_psi_some_metrics(&raw)
+        {
+            cpu_totals.insert(dir.clone(), m.total_usec);
+        }
+        if let Ok(raw) = std::fs::read_to_string(dir.join("io.pressure"))
+            && let Some(m) = parse_psi_some_metrics(&raw)
+        {
+            io_totals.insert(dir.clone(), m.total_usec);
+        }
+    }
+}
+
 fn snapshot_external_cgroups_in_root(
     cgroup_root: &Path,
     self_cgroup: Option<&str>,
@@ -828,25 +1028,33 @@ fn snapshot_external_cgroups_in_root(
     own_sut_cgroups: &BTreeSet<String>,
     own_container_ids: &BTreeSet<String>,
 ) -> ExternalCgroupPsiSnapshot {
+    let normalized_own = normalize_own_sut_cgroups(own_sut_cgroups, self_pid, own_container_ids);
     let mut parent_dirs = BTreeSet::new();
-    for dir in user_app_slice_dirs(cgroup_root, self_cgroup, user_uid) {
-        if dir.is_dir() {
+    let mut try_insert_parent = |dir: PathBuf| {
+        if dir.is_dir()
+            && !is_own_sut_or_descendant_dir(
+                &dir,
+                cgroup_root,
+                self_pid,
+                &normalized_own,
+                own_container_ids,
+            )
+        {
             parent_dirs.insert(dir);
         }
+    };
+    for dir in candidate_scope_parent_dirs(cgroup_root, self_cgroup, user_uid) {
+        try_insert_parent(dir);
     }
     for rel in recent_sut_parent_cgroups {
-        let dir = cgroup_path_from_rel(cgroup_root, rel);
-        if dir.is_dir() {
-            parent_dirs.insert(dir);
-        }
+        try_insert_parent(cgroup_path_from_rel(cgroup_root, rel));
     }
-    for rel in own_sut_cgroups {
+    for rel in &normalized_own {
         let dir = cgroup_path_from_rel(cgroup_root, rel);
         if let Some(parent) = dir.parent()
             && parent.starts_with(cgroup_root)
-            && parent.is_dir()
         {
-            parent_dirs.insert(parent.to_path_buf());
+            try_insert_parent(parent.to_path_buf());
         }
     }
     if parent_dirs.is_empty() {
@@ -857,65 +1065,26 @@ fn snapshot_external_cgroups_in_root(
         &ancestors,
         cgroup_root,
         self_pid,
-        own_sut_cgroups,
+        &normalized_own,
         own_container_ids,
     );
     // Read live own SUT scopes BEFORE ancestors at snapshot capture so baseline
     // ancestor totals are never behind baseline SUT totals.
-    for sut_dir in &covering.own_sut_dirs {
-        if let Ok(raw) = std::fs::read_to_string(sut_dir.join("cpu.pressure"))
-            && let Some(m) = parse_psi_some_metrics(&raw)
-        {
-            covering
-                .snapshot
-                .own_sut_cpu_totals_usec
-                .insert(sut_dir.clone(), m.total_usec);
-        }
-        if let Ok(raw) = std::fs::read_to_string(sut_dir.join("io.pressure"))
-            && let Some(m) = parse_psi_some_metrics(&raw)
-        {
-            covering
-                .snapshot
-                .own_sut_io_totals_usec
-                .insert(sut_dir.clone(), m.total_usec);
-        }
-    }
-    for anc in &ancestors {
-        if let Ok(raw) = std::fs::read_to_string(anc.join("cpu.pressure"))
-            && let Some(m) = parse_psi_some_metrics(&raw)
-        {
-            covering
-                .snapshot
-                .ancestor_cpu_totals_usec
-                .insert(anc.clone(), m.total_usec);
-        }
-        if let Ok(raw) = std::fs::read_to_string(anc.join("io.pressure"))
-            && let Some(m) = parse_psi_some_metrics(&raw)
-        {
-            covering
-                .snapshot
-                .ancestor_io_totals_usec
-                .insert(anc.clone(), m.total_usec);
-        }
-    }
-    for ext_dir in covering.external_dirs {
-        if let Ok(raw) = std::fs::read_to_string(ext_dir.join("cpu.pressure"))
-            && let Some(m) = parse_psi_some_metrics(&raw)
-        {
-            covering
-                .snapshot
-                .cpu_totals_usec
-                .insert(ext_dir.clone(), m.total_usec);
-        }
-        if let Ok(raw) = std::fs::read_to_string(ext_dir.join("io.pressure"))
-            && let Some(m) = parse_psi_some_metrics(&raw)
-        {
-            covering
-                .snapshot
-                .io_totals_usec
-                .insert(ext_dir, m.total_usec);
-        }
-    }
+    read_psi_totals_into(
+        &covering.own_sut_dirs,
+        &mut covering.snapshot.own_sut_cpu_totals_usec,
+        &mut covering.snapshot.own_sut_io_totals_usec,
+    );
+    read_psi_totals_into(
+        &ancestors,
+        &mut covering.snapshot.ancestor_cpu_totals_usec,
+        &mut covering.snapshot.ancestor_io_totals_usec,
+    );
+    read_psi_totals_into(
+        &covering.external_dirs,
+        &mut covering.snapshot.cpu_totals_usec,
+        &mut covering.snapshot.io_totals_usec,
+    );
     covering.snapshot
 }
 
@@ -923,9 +1092,13 @@ fn lookup_prev_external_total(
     prev: Option<(&ExternalCgroupPsiSnapshot, f64)>,
     ext_dir: &Path,
     totals_selector: fn(&ExternalCgroupPsiSnapshot) -> &BTreeMap<PathBuf, u64>,
+    ancestor_totals_selector: fn(&ExternalCgroupPsiSnapshot) -> &BTreeMap<PathBuf, u64>,
 ) -> Option<(u64, f64)> {
     let (snap, elapsed_secs) = prev?;
-    if let Some(&prev_total) = totals_selector(snap).get(ext_dir) {
+    if let Some(&prev_total) = totals_selector(snap)
+        .get(ext_dir)
+        .or_else(|| ancestor_totals_selector(snap).get(ext_dir))
+    {
         return Some((prev_total, elapsed_secs));
     }
     // Only treat a missing cgroup as newly created (`prev_total = 0`) when its
@@ -944,9 +1117,21 @@ fn lookup_prev_external_total(
     clippy::disallowed_methods,
     reason = "synchronous cgroup v2 directory scan to locate active SUT scope parents (STYLE.md)"
 )]
-fn discover_active_sut_parents(req: &MidBlockPsiScopeRequest<'_>) -> BTreeSet<PathBuf> {
+fn discover_active_sut_parents(
+    req: &MidBlockPsiScopeRequest<'_>,
+    normalized_own_suts: &BTreeSet<String>,
+) -> BTreeSet<PathBuf> {
     let mut active_sut_parents = BTreeSet::new();
     for parent_dir in candidate_scope_parent_dirs(req.cgroup_root, req.self_cgroup, req.user_uid) {
+        if is_own_sut_or_descendant_dir(
+            &parent_dir,
+            req.cgroup_root,
+            req.self_pid,
+            normalized_own_suts,
+            req.own_container_ids,
+        ) {
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&parent_dir) else {
             continue;
         };
@@ -964,15 +1149,30 @@ fn discover_active_sut_parents(req: &MidBlockPsiScopeRequest<'_>) -> BTreeSet<Pa
     }
     for rel_parent in req.recent_sut_parent_cgroups {
         let dir = cgroup_path_from_rel(req.cgroup_root, rel_parent);
-        if dir.is_dir() {
+        if dir.is_dir()
+            && !is_own_sut_or_descendant_dir(
+                &dir,
+                req.cgroup_root,
+                req.self_pid,
+                normalized_own_suts,
+                req.own_container_ids,
+            )
+        {
             active_sut_parents.insert(dir);
         }
     }
-    for rel_own in req.own_sut_cgroups {
+    for rel_own in normalized_own_suts {
         let dir = cgroup_path_from_rel(req.cgroup_root, rel_own);
         if let Some(parent) = dir.parent()
             && parent.starts_with(req.cgroup_root)
             && parent.is_dir()
+            && !is_own_sut_or_descendant_dir(
+                parent,
+                req.cgroup_root,
+                req.self_pid,
+                normalized_own_suts,
+                req.own_container_ids,
+            )
         {
             active_sut_parents.insert(parent.to_path_buf());
         }
@@ -980,46 +1180,205 @@ fn discover_active_sut_parents(req: &MidBlockPsiScopeRequest<'_>) -> BTreeSet<Pa
     active_sut_parents
 }
 
+fn is_cold_goodfetch_scope_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with("goodfetch-bench-"))
+}
+
 #[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
     clippy::cast_precision_loss,
-    reason = "ancestor PSI excess microsecond deltas fit cleanly inside f64"
+    reason = "elapsed_secs is checked finite and positive and clamped to u64 microseconds"
 )]
+fn compute_sut_credit_for_ancestor(
+    ancestor: &Path,
+    live_sut_deltas: &BTreeMap<PathBuf, u64>,
+    completed_sut_deltas: &BTreeMap<PathBuf, u64>,
+    elapsed_secs: f64,
+) -> u64 {
+    // Linux PSI `some total_usec` is the time union of stalled tasks in a subtree,
+    // never an arithmetic sum across concurrent sibling cgroups. Bound concurrent
+    // live own SUT deltas by `max` so overlapping sibling SUT cgroups (such as
+    // multiple rootless Podman containers) never generate phantom subtraction credit.
+    let live_max = live_sut_deltas
+        .iter()
+        .filter(|(sut_dir, _)| *sut_dir != ancestor && sut_dir.starts_with(ancestor))
+        .map(|(_, &d)| d)
+        .max()
+        .unwrap_or(0);
+
+    // Completed cold `goodfetch-bench-*` scopes execute strictly sequentially in
+    // one harness process (disjoint time intervals), while exited container or
+    // warm scopes can overlap each other or a live scope.
+    let mut sequential_cold_sum = 0u64;
+    let mut concurrent_completed_max = 0u64;
+    for (sut_dir, &d) in completed_sut_deltas {
+        if *sut_dir == ancestor || !sut_dir.starts_with(ancestor) {
+            continue;
+        }
+        if is_cold_goodfetch_scope_dir(sut_dir) {
+            sequential_cold_sum = sequential_cold_sum.saturating_add(d);
+        } else {
+            concurrent_completed_max = concurrent_completed_max.max(d);
+        }
+    }
+
+    let raw_credit = sequential_cold_sum
+        .saturating_add(live_max)
+        .max(concurrent_completed_max);
+    if elapsed_secs.is_finite() && elapsed_secs > 0.0 {
+        let max_interval_usec = (elapsed_secs * 1_000_000.0).ceil().min(u64::MAX as f64) as u64;
+        raw_credit.min(max_interval_usec)
+    } else {
+        raw_credit
+    }
+}
+
 fn compute_ancestor_excess_pct(
     ancestors: &BTreeSet<PathBuf>,
-    anc_metrics: &BTreeMap<PathBuf, PsiSomeMetrics>,
-    prev_anc_totals: &BTreeMap<PathBuf, u64>,
-    sut_deltas: &BTreeMap<PathBuf, u64>,
+    ancestor_metrics: &BTreeMap<PathBuf, PsiSomeMetrics>,
+    prev_ancestor_totals: &BTreeMap<PathBuf, u64>,
+    live_sut_deltas: &BTreeMap<PathBuf, u64>,
+    completed_sut_deltas: &BTreeMap<PathBuf, u64>,
     elapsed_secs: f64,
 ) -> f64 {
     if !elapsed_secs.is_finite() || elapsed_secs < 0.0 {
         return 0.0;
     }
-    let window_secs = elapsed_secs.max(10.0);
     let mut max_excess_pct = 0.0_f64;
-    for anc in ancestors {
-        let (Some(&cur_m), Some(&prev_total)) = (anc_metrics.get(anc), prev_anc_totals.get(anc))
-        else {
+    for ancestor in ancestors {
+        let (Some(&cur_m), Some(&prev_total)) = (
+            ancestor_metrics.get(ancestor),
+            prev_ancestor_totals.get(ancestor),
+        ) else {
             continue;
         };
-        let anc_delta = cur_m.total_usec.saturating_sub(prev_total);
-        let sut_delta: u64 = sut_deltas
-            .iter()
-            .filter(|(sut_dir, _)| *sut_dir != anc && sut_dir.starts_with(anc))
-            .map(|(_, &d)| d)
-            .fold(0u64, u64::saturating_add);
-        let excess_usec = anc_delta.saturating_sub(sut_delta);
+        let ancestor_delta = cur_m.total_usec.saturating_sub(prev_total);
+        let sut_credit = compute_sut_credit_for_ancestor(
+            ancestor,
+            live_sut_deltas,
+            completed_sut_deltas,
+            elapsed_secs,
+        );
+        let excess_usec = ancestor_delta.saturating_sub(sut_credit);
         if excess_usec == 0 {
             continue;
         }
-        let interval_rate_pct = ((excess_usec as f64) / (window_secs * 10_000.0)).clamp(0.0, 100.0);
-        let unticked_tail_pct = if elapsed_secs > 10.0 {
-            let explained_usec = (cur_m.avg10.clamp(0.0, 100.0) * elapsed_secs * 10_000.0).max(0.0);
-            let unexplained_usec = (excess_usec as f64 - explained_usec).max(0.0);
-            (unexplained_usec / 100_000.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        max_excess_pct = max_excess_pct.max(interval_rate_pct.max(unticked_tail_pct));
+        max_excess_pct = max_excess_pct.max(psi_delta_usec_to_pct(excess_usec, elapsed_secs));
+    }
+    max_excess_pct
+}
+
+/// Computes ancestor excess across a chain of consecutive sliding snapshots
+/// (`window_snaps[0] -> window_snaps[1] -> ... -> cur_snap`) so sequential
+/// warm arms running in different sub-intervals never collide under `live_max`,
+/// while concurrent overlapping SUT cgroups within any single sub-interval are
+/// bounded by `max` and multi-tick external bursts accumulate cleanly (#4743).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure multi-snapshot ancestor PSI telescoping over CPU or I/O maps"
+)]
+fn compute_windowed_ancestor_excess_pct(
+    ancestors: &BTreeSet<PathBuf>,
+    window_snaps: &[(Instant, ExternalCgroupPsiSnapshot)],
+    now: Instant,
+    cur_snap: &ExternalCgroupPsiSnapshot,
+    completed_records: &[(Instant, CompletedSutScopePsi)],
+    ancestor_selector: fn(&ExternalCgroupPsiSnapshot) -> &BTreeMap<PathBuf, u64>,
+    sut_selector: fn(&ExternalCgroupPsiSnapshot) -> &BTreeMap<PathBuf, u64>,
+    completed_value: fn(&CompletedSutScopePsi) -> u64,
+) -> f64 {
+    let Some((first_ts, _)) = window_snaps.first() else {
+        return 0.0;
+    };
+    let total_elapsed = now.saturating_duration_since(*first_ts).as_secs_f64();
+    if !total_elapsed.is_finite() || total_elapsed < 0.0 {
+        return 0.0;
+    }
+
+    let mut max_excess_pct = 0.0_f64;
+    for ancestor in ancestors {
+        let mut all_present = ancestor_selector(cur_snap).contains_key(ancestor);
+        for (_, snap) in window_snaps {
+            if !ancestor_selector(snap).contains_key(ancestor) {
+                all_present = false;
+                break;
+            }
+        }
+        if !all_present {
+            continue;
+        }
+
+        let mut total_excess_usec = 0u64;
+        for step in 0..window_snaps.len() {
+            let (t_prev, prev_snap) = &window_snaps[step];
+            let (t_next, next_snap) = if step + 1 < window_snaps.len() {
+                (&window_snaps[step + 1].0, &window_snaps[step + 1].1)
+            } else {
+                (&now, cur_snap)
+            };
+            let dt_secs = t_next.saturating_duration_since(*t_prev).as_secs_f64();
+            let prev_ancestor = ancestor_selector(prev_snap)
+                .get(ancestor)
+                .copied()
+                .unwrap_or(0);
+            let next_ancestor = ancestor_selector(next_snap)
+                .get(ancestor)
+                .copied()
+                .unwrap_or(0);
+            let ancestor_delta = next_ancestor.saturating_sub(prev_ancestor);
+            if ancestor_delta == 0 {
+                continue;
+            }
+
+            let prev_suts = sut_selector(prev_snap);
+            let next_suts = sut_selector(next_snap);
+            let mut live_deltas = BTreeMap::new();
+            for (sut_dir, &next_val) in next_suts {
+                let prev_val = prev_suts.get(sut_dir).copied().unwrap_or(0);
+                live_deltas.insert(sut_dir.clone(), next_val.saturating_sub(prev_val));
+            }
+            let mut completed_deltas = BTreeMap::new();
+            for (completed_at, scope) in completed_records {
+                let after_prev = if step == 0 {
+                    *completed_at >= *t_prev
+                } else {
+                    *completed_at > *t_prev
+                };
+                let before_next = if step + 1 < window_snaps.len() {
+                    *completed_at <= *t_next
+                } else {
+                    true
+                };
+                if !(after_prev && before_next) {
+                    continue;
+                }
+                if next_suts
+                    .keys()
+                    .any(|live| scope.cgroup_dir.starts_with(live))
+                {
+                    continue;
+                }
+                let prev_val = prev_suts.get(&scope.cgroup_dir).copied().unwrap_or(0);
+                let delta = completed_value(scope).saturating_sub(prev_val);
+                completed_deltas
+                    .entry(scope.cgroup_dir.clone())
+                    .and_modify(|v: &mut u64| *v = (*v).max(delta))
+                    .or_insert(delta);
+            }
+
+            let credit =
+                compute_sut_credit_for_ancestor(ancestor, &live_deltas, &completed_deltas, dt_secs);
+            total_excess_usec =
+                total_excess_usec.saturating_add(ancestor_delta.saturating_sub(credit));
+        }
+
+        if total_excess_usec > 0 {
+            max_excess_pct =
+                max_excess_pct.max(psi_delta_usec_to_pct(total_excess_usec, total_elapsed));
+        }
     }
     max_excess_pct
 }
@@ -1043,6 +1402,7 @@ impl ResourceExternalPsi {
         filename: &str,
         prev_snapshot: Option<(&ExternalCgroupPsiSnapshot, f64)>,
         totals_selector: fn(&ExternalCgroupPsiSnapshot) -> &BTreeMap<PathBuf, u64>,
+        ancestor_totals_selector: fn(&ExternalCgroupPsiSnapshot) -> &BTreeMap<PathBuf, u64>,
         snapshot_totals: &mut BTreeMap<PathBuf, u64>,
     ) {
         match std::fs::read_to_string(ext_dir.join(filename)) {
@@ -1050,16 +1410,22 @@ impl ResourceExternalPsi {
                 if let Some(metrics) = parse_psi_some_metrics(&raw) {
                     self.saw_any_file = true;
                     snapshot_totals.insert(ext_dir.to_path_buf(), metrics.total_usec);
-                    let (prev_total, elapsed) =
-                        lookup_prev_external_total(prev_snapshot, ext_dir, totals_selector)
-                            .map_or((None, 0.0), |(t, dt)| (Some(t), dt));
+                    let (prev_total, elapsed) = lookup_prev_external_total(
+                        prev_snapshot,
+                        ext_dir,
+                        totals_selector,
+                        ancestor_totals_selector,
+                    )
+                    .map_or((None, 0.0), |(t, dt)| (Some(t), dt));
                     let eff = effective_external_cgroup_psi_avg10(metrics, prev_total, elapsed);
                     self.max_pct = self.max_pct.max(eff);
                     self.sum_pct += eff;
                 }
             }
             Err(err) => {
-                if !is_benign_cgroup_teardown_error(&err) && !is_definitely_empty_cgroup(ext_dir) {
+                // Fail closed on any non-teardown error (including `EACCES`/`EPERM`
+                // on a recently-emptied `populated 0` cgroup whose PSI may still be hot).
+                if !is_benign_cgroup_teardown_error(&err) {
                     self.access_denied = true;
                 }
             }
@@ -1071,7 +1437,7 @@ impl ResourceExternalPsi {
         host_psi: Option<f64>,
         external_dirs_empty: bool,
         root_delta_rate: f64,
-        max_anc_excess: f64,
+        max_ancestor_excess: f64,
     ) -> Option<f64> {
         host_psi.map(|host| {
             if !host.is_finite()
@@ -1082,7 +1448,7 @@ impl ResourceExternalPsi {
             } else {
                 let host_bound = host.max(root_delta_rate);
                 let live_ext = self.max_pct.max(self.sum_pct.min(host_bound));
-                live_ext.max(max_anc_excess)
+                live_ext.max(max_ancestor_excess)
             }
         })
     }
@@ -1106,6 +1472,7 @@ fn scan_external_dirs_psi(
             "cpu.pressure",
             prev_snapshot,
             |s| &s.cpu_totals_usec,
+            |s| &s.ancestor_cpu_totals_usec,
             &mut snapshot.cpu_totals_usec,
         );
         io.accumulate(
@@ -1113,6 +1480,7 @@ fn scan_external_dirs_psi(
             "io.pressure",
             prev_snapshot,
             |s| &s.io_totals_usec,
+            |s| &s.ancestor_io_totals_usec,
             &mut snapshot.io_totals_usec,
         );
     }
@@ -1131,26 +1499,26 @@ fn read_ancestor_and_sut_psi(
     BTreeMap<PathBuf, PsiSomeMetrics>,
     BTreeMap<PathBuf, PsiSomeMetrics>,
 ) {
-    // Read shared ancestors BEFORE live own SUT scopes so `cur_anc` is never
+    // Read shared ancestors BEFORE live own SUT scopes so `cur_ancestor` is never
     // ahead of `cur_sut` during active SUT execution.
-    let mut anc_cpu_metrics = BTreeMap::new();
-    let mut anc_io_metrics = BTreeMap::new();
-    for anc in ancestors {
-        if let Ok(raw) = std::fs::read_to_string(anc.join("cpu.pressure"))
+    let mut ancestor_cpu_metrics = BTreeMap::new();
+    let mut ancestor_io_metrics = BTreeMap::new();
+    for ancestor in ancestors {
+        if let Ok(raw) = std::fs::read_to_string(ancestor.join("cpu.pressure"))
             && let Some(m) = parse_psi_some_metrics(&raw)
         {
             snapshot
                 .ancestor_cpu_totals_usec
-                .insert(anc.clone(), m.total_usec);
-            anc_cpu_metrics.insert(anc.clone(), m);
+                .insert(ancestor.clone(), m.total_usec);
+            ancestor_cpu_metrics.insert(ancestor.clone(), m);
         }
-        if let Ok(raw) = std::fs::read_to_string(anc.join("io.pressure"))
+        if let Ok(raw) = std::fs::read_to_string(ancestor.join("io.pressure"))
             && let Some(m) = parse_psi_some_metrics(&raw)
         {
             snapshot
                 .ancestor_io_totals_usec
-                .insert(anc.clone(), m.total_usec);
-            anc_io_metrics.insert(anc.clone(), m);
+                .insert(ancestor.clone(), m.total_usec);
+            ancestor_io_metrics.insert(ancestor.clone(), m);
         }
     }
     for sut_dir in own_sut_dirs {
@@ -1169,7 +1537,7 @@ fn read_ancestor_and_sut_psi(
                 .insert(sut_dir.clone(), m.total_usec);
         }
     }
-    (anc_cpu_metrics, anc_io_metrics)
+    (ancestor_cpu_metrics, ancestor_io_metrics)
 }
 
 struct AncestorExcessSummary {
@@ -1179,25 +1547,29 @@ struct AncestorExcessSummary {
     root_io_delta_rate: f64,
 }
 
-fn summarize_ancestor_excess(
+#[derive(Clone, Copy)]
+struct WindowHistory<'a> {
+    snapshots: &'a [(Instant, ExternalCgroupPsiSnapshot)],
+    now: Instant,
+    completed_records: &'a [(Instant, CompletedSutScopePsi)],
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper summarizing single-interval ancestor PSI excess for CPU and I/O"
+)]
+fn compute_single_interval_ancestor_excess(
     req: &MidBlockPsiScopeRequest<'_>,
     ancestors: &BTreeSet<PathBuf>,
     own_sut_dirs: &BTreeSet<PathBuf>,
-    anc_cpu_metrics: &BTreeMap<PathBuf, PsiSomeMetrics>,
-    anc_io_metrics: &BTreeMap<PathBuf, PsiSomeMetrics>,
+    ancestor_cpu_metrics: &BTreeMap<PathBuf, PsiSomeMetrics>,
+    ancestor_io_metrics: &BTreeMap<PathBuf, PsiSomeMetrics>,
+    prev_snap: &ExternalCgroupPsiSnapshot,
     snapshot: &ExternalCgroupPsiSnapshot,
-) -> AncestorExcessSummary {
-    let Some((prev_snap, elapsed_secs)) = req.prev_snapshot else {
-        return AncestorExcessSummary {
-            max_excess_cpu: 0.0,
-            max_excess_io: 0.0,
-            root_cpu_delta_rate: 0.0,
-            root_io_delta_rate: 0.0,
-        };
-    };
-
-    let mut sut_cpu_deltas: BTreeMap<PathBuf, u64> = BTreeMap::new();
-    let mut sut_io_deltas: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    elapsed_secs: f64,
+) -> (f64, f64) {
+    let mut live_cpu_deltas: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut live_io_deltas: BTreeMap<PathBuf, u64> = BTreeMap::new();
     for sut_dir in own_sut_dirs {
         if let Some(&cur) = snapshot.own_sut_cpu_totals_usec.get(sut_dir) {
             let base = prev_snap
@@ -1205,7 +1577,7 @@ fn summarize_ancestor_excess(
                 .get(sut_dir)
                 .copied()
                 .unwrap_or(0);
-            sut_cpu_deltas.insert(sut_dir.clone(), cur.saturating_sub(base));
+            live_cpu_deltas.insert(sut_dir.clone(), cur.saturating_sub(base));
         }
         if let Some(&cur) = snapshot.own_sut_io_totals_usec.get(sut_dir) {
             let base = prev_snap
@@ -1213,11 +1585,16 @@ fn summarize_ancestor_excess(
                 .get(sut_dir)
                 .copied()
                 .unwrap_or(0);
-            sut_io_deltas.insert(sut_dir.clone(), cur.saturating_sub(base));
+            live_io_deltas.insert(sut_dir.clone(), cur.saturating_sub(base));
         }
     }
+    let mut completed_cpu_deltas: BTreeMap<PathBuf, u64> = BTreeMap::new();
+    let mut completed_io_deltas: BTreeMap<PathBuf, u64> = BTreeMap::new();
     for completed in req.completed_sut_scopes {
-        if own_sut_dirs.contains(&completed.cgroup_dir) {
+        if own_sut_dirs
+            .iter()
+            .any(|live| completed.cgroup_dir.starts_with(live))
+        {
             continue;
         }
         let base_cpu = prev_snap
@@ -1226,7 +1603,7 @@ fn summarize_ancestor_excess(
             .copied()
             .unwrap_or(0);
         let delta_cpu = completed.cpu_total_usec.saturating_sub(base_cpu);
-        sut_cpu_deltas
+        completed_cpu_deltas
             .entry(completed.cgroup_dir.clone())
             .and_modify(|v| *v = (*v).max(delta_cpu))
             .or_insert(delta_cpu);
@@ -1237,28 +1614,89 @@ fn summarize_ancestor_excess(
             .copied()
             .unwrap_or(0);
         let delta_io = completed.io_total_usec.saturating_sub(base_io);
-        sut_io_deltas
+        completed_io_deltas
             .entry(completed.cgroup_dir.clone())
             .and_modify(|v| *v = (*v).max(delta_io))
             .or_insert(delta_io);
     }
 
-    let max_excess_cpu = compute_ancestor_excess_pct(
-        ancestors,
-        anc_cpu_metrics,
-        &prev_snap.ancestor_cpu_totals_usec,
-        &sut_cpu_deltas,
-        elapsed_secs,
-    );
-    let max_excess_io = compute_ancestor_excess_pct(
-        ancestors,
-        anc_io_metrics,
-        &prev_snap.ancestor_io_totals_usec,
-        &sut_io_deltas,
-        elapsed_secs,
-    );
+    (
+        compute_ancestor_excess_pct(
+            ancestors,
+            ancestor_cpu_metrics,
+            &prev_snap.ancestor_cpu_totals_usec,
+            &live_cpu_deltas,
+            &completed_cpu_deltas,
+            elapsed_secs,
+        ),
+        compute_ancestor_excess_pct(
+            ancestors,
+            ancestor_io_metrics,
+            &prev_snap.ancestor_io_totals_usec,
+            &live_io_deltas,
+            &completed_io_deltas,
+            elapsed_secs,
+        ),
+    )
+}
+
+fn summarize_ancestor_excess(
+    req: &MidBlockPsiScopeRequest<'_>,
+    ancestors: &BTreeSet<PathBuf>,
+    own_sut_dirs: &BTreeSet<PathBuf>,
+    ancestor_cpu_metrics: &BTreeMap<PathBuf, PsiSomeMetrics>,
+    ancestor_io_metrics: &BTreeMap<PathBuf, PsiSomeMetrics>,
+    snapshot: &ExternalCgroupPsiSnapshot,
+    window_history: Option<WindowHistory<'_>>,
+) -> AncestorExcessSummary {
+    let Some((prev_snap, elapsed_secs)) = req.prev_snapshot else {
+        return AncestorExcessSummary {
+            max_excess_cpu: 0.0,
+            max_excess_io: 0.0,
+            root_cpu_delta_rate: 0.0,
+            root_io_delta_rate: 0.0,
+        };
+    };
+
+    let (max_excess_cpu, max_excess_io) =
+        if let Some(history) = window_history.filter(|h| h.snapshots.len() >= 2) {
+            (
+                compute_windowed_ancestor_excess_pct(
+                    ancestors,
+                    history.snapshots,
+                    history.now,
+                    snapshot,
+                    history.completed_records,
+                    |s| &s.ancestor_cpu_totals_usec,
+                    |s| &s.own_sut_cpu_totals_usec,
+                    |c| c.cpu_total_usec,
+                ),
+                compute_windowed_ancestor_excess_pct(
+                    ancestors,
+                    history.snapshots,
+                    history.now,
+                    snapshot,
+                    history.completed_records,
+                    |s| &s.ancestor_io_totals_usec,
+                    |s| &s.own_sut_io_totals_usec,
+                    |c| c.io_total_usec,
+                ),
+            )
+        } else {
+            compute_single_interval_ancestor_excess(
+                req,
+                ancestors,
+                own_sut_dirs,
+                ancestor_cpu_metrics,
+                ancestor_io_metrics,
+                prev_snap,
+                snapshot,
+                elapsed_secs,
+            )
+        };
+
     let root_cpu_delta_rate = match (
-        anc_cpu_metrics.get(req.cgroup_root),
+        ancestor_cpu_metrics.get(req.cgroup_root),
         prev_snap.ancestor_cpu_totals_usec.get(req.cgroup_root),
     ) {
         (Some(&cur), Some(&prev)) => {
@@ -1267,7 +1705,7 @@ fn summarize_ancestor_excess(
         _ => 0.0,
     };
     let root_io_delta_rate = match (
-        anc_io_metrics.get(req.cgroup_root),
+        ancestor_io_metrics.get(req.cgroup_root),
         prev_snap.ancestor_io_totals_usec.get(req.cgroup_root),
     ) {
         (Some(&cur), Some(&prev)) => {
@@ -1283,25 +1721,13 @@ fn summarize_ancestor_excess(
     }
 }
 
-/// Measures external-only mid-block `(cpu_psi_some_avg10, io_psi_some_avg10)` by
-/// partitioning the Linux `cgroup v2` hierarchy into the minimal covering set of
-/// external cgroups outside `self_pid`'s own `goodfetch-{bench,warm}-<self_pid>-*`
-/// SUT scopes, own rootless container cgroups, and their ancestor chain (#4743).
-///
-/// Combines:
-/// - Bounded multi-cgroup sum `max_ext.max(sum_ext.min(host_bound))` across live
-///   disjoint external cgroups so split external contention is never under-reported
-///   while remaining bounded by host PSI.
-/// - Per-ancestor `total_usec` excess accounting (`delta_total(ancestor) -
-///   sum(delta_total(own_sut_scopes_under_ancestor))`, zero-clamped) so transient
-///   external cgroups that exit and are unlinked by systemd before `probe_mid_block`
-///   remain caught without false-triggering on SUT self-induced CPU/IO load.
-/// - Strict fail-closed fallback to raw host PSI whenever no SUT scope parent
-///   exists, when any ancestor hosts an external userland process, or when any
-///   live non-empty external cgroup returns `PermissionDenied` (`EACCES`/`EPERM`).
-#[must_use]
-pub fn scope_mid_block_psi_in_root(req: &MidBlockPsiScopeRequest<'_>) -> MidBlockPsiScopeResult {
-    let active_sut_parents = discover_active_sut_parents(req);
+fn scope_mid_block_psi_with_window(
+    req: &MidBlockPsiScopeRequest<'_>,
+    window_history: Option<WindowHistory<'_>>,
+) -> MidBlockPsiScopeResult {
+    let normalized_own =
+        normalize_own_sut_cgroups(req.own_sut_cgroups, req.self_pid, req.own_container_ids);
+    let active_sut_parents = discover_active_sut_parents(req, &normalized_own);
     let fail_closed = || MidBlockPsiScopeResult {
         cpu_psi_some_avg10: req.host_cpu_psi,
         io_psi_some_avg10: req.host_io_psi,
@@ -1311,7 +1737,7 @@ pub fn scope_mid_block_psi_in_root(req: &MidBlockPsiScopeRequest<'_>) -> MidBloc
             req.self_pid,
             req.user_uid,
             req.recent_sut_parent_cgroups,
-            req.own_sut_cgroups,
+            &normalized_own,
             req.own_container_ids,
         ),
     };
@@ -1321,8 +1747,8 @@ pub fn scope_mid_block_psi_in_root(req: &MidBlockPsiScopeRequest<'_>) -> MidBloc
     }
 
     let ancestors = collect_ancestor_chain(req.cgroup_root, &active_sut_parents);
-    if ancestors.iter().any(|anc| {
-        cgroup_rel_path(req.cgroup_root, anc)
+    if ancestors.iter().any(|ancestor| {
+        cgroup_rel_path(req.cgroup_root, ancestor)
             .is_some_and(|rel| req.external_userland_cgroups.contains(&rel))
     }) {
         return fail_closed();
@@ -1337,23 +1763,24 @@ pub fn scope_mid_block_psi_in_root(req: &MidBlockPsiScopeRequest<'_>) -> MidBloc
         &ancestors,
         req.cgroup_root,
         req.self_pid,
-        req.own_sut_cgroups,
+        &normalized_own,
         req.own_container_ids,
     );
     if any_parent_access_denied {
         return fail_closed();
     }
 
-    let (anc_cpu_metrics, anc_io_metrics) =
+    let (ancestor_cpu_metrics, ancestor_io_metrics) =
         read_ancestor_and_sut_psi(&ancestors, &own_sut_dirs, &mut snapshot);
     let ext = scan_external_dirs_psi(&external_dirs, req.prev_snapshot, &mut snapshot);
     let excess = summarize_ancestor_excess(
         req,
         &ancestors,
         &own_sut_dirs,
-        &anc_cpu_metrics,
-        &anc_io_metrics,
+        &ancestor_cpu_metrics,
+        &ancestor_io_metrics,
         &snapshot,
+        window_history,
     );
 
     let cpu_psi_some_avg10 = ext.cpu.resolve(
@@ -1376,6 +1803,28 @@ pub fn scope_mid_block_psi_in_root(req: &MidBlockPsiScopeRequest<'_>) -> MidBloc
     }
 }
 
+/// Measures external-only mid-block `(cpu_psi_some_avg10, io_psi_some_avg10)` by
+/// partitioning the Linux `cgroup v2` hierarchy into the minimal covering set of
+/// external cgroups outside `self_pid`'s own `goodfetch-{bench,warm}-<self_pid>-*`
+/// SUT scopes, own rootless container cgroups, and their ancestor chain (#4743).
+///
+/// Combines:
+/// - Bounded multi-cgroup sum `max_ext.max(sum_ext.min(host_bound))` across live
+///   disjoint external cgroups so split external contention is never under-reported
+///   while remaining bounded by host PSI.
+/// - Per-ancestor `total_usec` excess accounting (`delta_total(ancestor) -
+///   sut_credit`, with concurrent sibling SUTs bounded by `max` rather than linear
+///   sum) so transient external cgroups that exit and are unlinked by systemd
+///   before `probe_mid_block` remain caught without false-triggering on SUT load.
+/// - Strict fail-closed fallback to raw host PSI whenever no SUT scope parent
+///   exists, when any ancestor hosts an external userland process, or when any
+///   external cgroup returns a non-teardown error (including `EACCES`/`EPERM` on
+///   recently-emptied `populated 0` cgroups).
+#[must_use]
+pub fn scope_mid_block_psi_in_root(req: &MidBlockPsiScopeRequest<'_>) -> MidBlockPsiScopeResult {
+    scope_mid_block_psi_with_window(req, None)
+}
+
 /// Retention window for recently used SUT scope parent directory paths and
 /// completed SUT scope final `total_usec` records.
 const RECENT_SUT_PARENT_RETENTION: Duration = Duration::from_secs(60);
@@ -1383,7 +1832,7 @@ const RECENT_SUT_PARENT_RETENTION: Duration = Duration::from_secs(60);
 /// Minimum spacing before advancing the sliding external-PSI baseline so
 /// back-to-back probes within Linux's 2-second PSI tick window never drop an
 /// unticked external burst.
-const BASELINE_ADVANCE_MIN_INTERVAL: Duration = Duration::from_millis(2_500);
+pub(crate) const BASELINE_ADVANCE_MIN_INTERVAL: Duration = Duration::from_millis(2_500);
 
 /// Target upper age for selecting a sliding recent-interval baseline (`avg10`
 /// window) so `>10s` blocks never dilute fresh `<2s` tail bursts (#4743).
@@ -1393,7 +1842,11 @@ const RECENT_BASELINE_MAX_WINDOW: Duration = Duration::from_secs(10);
 const SLIDING_RING_RETENTION: Duration = Duration::from_secs(12);
 
 /// Hard cap on entries retained in the sliding post-block-start snapshot ring.
-const SLIDING_RING_MAX_LEN: usize = 8;
+const SLIDING_RING_MAX_LEN: usize = 64;
+
+/// Minimum spacing between trial/probe checkpoint snapshots so rapid calls
+/// cannot spam the ring while still separating sub-2.5s sequential arms (#4743).
+const CHECKPOINT_MIN_SPACING: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CompletedSutScopeRecord {
@@ -1401,26 +1854,86 @@ struct CompletedSutScopeRecord {
     completed_at: Instant,
 }
 
-/// Tracks post-block-start sliding external PSI baselines, recent SUT scope
-/// parents, and completed SUT scope final `total_usec` records (#4743).
+/// Tracks post-block-start sliding external PSI baselines, latched in-block
+/// external PSI peaks, recent SUT scope parents, and completed SUT scope final
+/// `total_usec` records (#4743).
 ///
-/// Cross-platform pure state machine so block-start anchoring and `>10s`
-/// sliding-window selection are unit-tested on every OS.
+/// Cross-platform pure state machine so block-start anchoring, peak latching,
+/// and `<=10s` sliding-window selection are unit-tested on every OS.
 #[derive(Clone, Debug, Default)]
 pub struct MidBlockPsiState {
     recent_sut_parents: BTreeMap<String, Instant>,
     completed_sut_scopes: Vec<CompletedSutScopeRecord>,
     snapshots: VecDeque<(Instant, ExternalCgroupPsiSnapshot)>,
+    peak_external_cpu_psi: Option<f64>,
+    peak_external_io_psi: Option<f64>,
 }
 
 impl MidBlockPsiState {
+    fn merge_peak(existing: Option<f64>, observed: Option<f64>) -> Option<f64> {
+        match (existing, observed) {
+            (Some(a), Some(b)) if a.is_finite() && b.is_finite() => Some(a.max(b)),
+            (Some(a), _) if a.is_finite() => Some(a),
+            (_, Some(b)) if b.is_finite() => Some(b),
+            _ => existing.or(observed),
+        }
+    }
+
     /// Anchors the sliding baseline strictly to `now` when a non-scoped
     /// host-wide block-start `probe()` runs, clearing any pre-block snapshots
-    /// so settled pre-block bursts can never false-trigger on a quiet block (#4743).
+    /// and resetting latched in-block external PSI peaks so settled pre-block
+    /// bursts can never false-trigger on a quiet block (#4743).
     pub fn anchor_block_start(&mut self, now: Instant, snap: ExternalCgroupPsiSnapshot) {
         self.snapshots.clear();
         self.snapshots.push_back((now, snap));
+        self.peak_external_cpu_psi = None;
+        self.peak_external_io_psi = None;
         self.prune_completed_scopes(now);
+    }
+
+    /// Latches the maximum observed external CPU and I/O PSI for the active
+    /// block so advancing the sliding snapshot ring on `>10s`/`>12s` trials can
+    /// never erase an earlier in-block external burst (#4743).
+    pub fn latch_external_psi(&mut self, cpu_psi: Option<f64>, io_psi: Option<f64>) {
+        self.peak_external_cpu_psi = Self::merge_peak(self.peak_external_cpu_psi, cpu_psi);
+        self.peak_external_io_psi = Self::merge_peak(self.peak_external_io_psi, io_psi);
+    }
+
+    /// Combines the current scoped observation with the block's latched peak
+    /// external CPU and I/O PSI (`max(current, latched_peak)`).
+    #[must_use]
+    pub fn apply_latched_peaks(
+        &self,
+        cpu_psi: Option<f64>,
+        io_psi: Option<f64>,
+    ) -> (Option<f64>, Option<f64>) {
+        (
+            Self::merge_peak(self.peak_external_cpu_psi, cpu_psi),
+            Self::merge_peak(self.peak_external_io_psi, io_psi),
+        )
+    }
+
+    fn prune_sliding_ring(&mut self, now: Instant) {
+        while self.snapshots.len() > 2
+            && self
+                .snapshots
+                .front()
+                .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) > SLIDING_RING_RETENTION)
+        {
+            self.snapshots.pop_front();
+        }
+        while self.snapshots.len() > SLIDING_RING_MAX_LEN {
+            if self
+                .snapshots
+                .front()
+                .is_some_and(|(ts, _)| now.saturating_duration_since(*ts) <= SLIDING_RING_RETENTION)
+                && self.snapshots.len() > 2
+            {
+                let _ = self.snapshots.remove(1);
+            } else {
+                self.snapshots.pop_front();
+            }
+        }
     }
 
     /// Advances the post-block-start sliding snapshot ring if at least
@@ -1434,16 +1947,7 @@ impl MidBlockPsiState {
                 if now.saturating_duration_since(*latest_ts) >= BASELINE_ADVANCE_MIN_INTERVAL =>
             {
                 self.snapshots.push_back((now, snap));
-                while self.snapshots.len() > 2
-                    && self.snapshots.front().is_some_and(|(ts, _)| {
-                        now.saturating_duration_since(*ts) > SLIDING_RING_RETENTION
-                    })
-                {
-                    self.snapshots.pop_front();
-                }
-                while self.snapshots.len() > SLIDING_RING_MAX_LEN {
-                    self.snapshots.pop_front();
-                }
+                self.prune_sliding_ring(now);
             }
             Some(_) => {
                 // Inside the 2.5s PSI tick window: keep the existing baseline intact
@@ -1453,6 +1957,27 @@ impl MidBlockPsiState {
         self.prune_completed_scopes(now);
     }
 
+    /// Records a trial- or probe-boundary checkpoint snapshot so consecutive
+    /// sequential warm arms running in `<2.5s` telescope across separate
+    /// sub-intervals without advancing `select_baseline` past the 2.5s PSI
+    /// tick window (#4743).
+    pub fn push_checkpoint_snapshot(&mut self, now: Instant, snap: ExternalCgroupPsiSnapshot) {
+        if self.should_push_checkpoint_snapshot(now) {
+            self.snapshots.push_back((now, snap));
+            self.prune_sliding_ring(now);
+        }
+        self.prune_completed_scopes(now);
+    }
+
+    /// Returns `true` when enough time (`CHECKPOINT_MIN_SPACING`) has elapsed
+    /// since the newest snapshot to record a trial/probe checkpoint.
+    #[must_use]
+    pub fn should_push_checkpoint_snapshot(&self, now: Instant) -> bool {
+        self.snapshots.back().is_none_or(|(latest_ts, _)| {
+            now.saturating_duration_since(*latest_ts) >= CHECKPOINT_MIN_SPACING
+        })
+    }
+
     /// Returns `true` when at least `BASELINE_ADVANCE_MIN_INTERVAL` has elapsed
     /// since the newest snapshot (or no snapshot exists yet).
     #[must_use]
@@ -1460,6 +1985,21 @@ impl MidBlockPsiState {
         self.snapshots.back().is_none_or(|(latest_ts, _)| {
             now.saturating_duration_since(*latest_ts) >= BASELINE_ADVANCE_MIN_INTERVAL
         })
+    }
+
+    fn select_baseline_index(&self, now: Instant) -> Option<usize> {
+        if let Some(idx) = self.snapshots.iter().position(|(ts, _)| {
+            let elapsed = now.saturating_duration_since(*ts);
+            elapsed >= BASELINE_ADVANCE_MIN_INTERVAL && elapsed <= RECENT_BASELINE_MAX_WINDOW
+        }) {
+            return Some(idx);
+        }
+        if let Some(idx) = self.snapshots.iter().rposition(|(ts, _)| {
+            now.saturating_duration_since(*ts) >= BASELINE_ADVANCE_MIN_INTERVAL
+        }) {
+            return Some(idx);
+        }
+        (!self.snapshots.is_empty()).then_some(0)
     }
 
     /// Selects the optimal post-block-start baseline snapshot for `now`:
@@ -1474,35 +2014,75 @@ impl MidBlockPsiState {
         &self,
         now: Instant,
     ) -> Option<(Instant, ExternalCgroupPsiSnapshot, f64)> {
-        if let Some((ts, snap)) = self.snapshots.iter().find(|(ts, _)| {
-            let elapsed = now.saturating_duration_since(*ts);
-            elapsed >= BASELINE_ADVANCE_MIN_INTERVAL && elapsed <= RECENT_BASELINE_MAX_WINDOW
-        }) {
-            return Some((
-                *ts,
-                snap.clone(),
-                now.saturating_duration_since(*ts).as_secs_f64(),
+        let idx = self.select_baseline_index(now)?;
+        let (ts, snap) = self.snapshots.get(idx)?;
+        Some((
+            *ts,
+            snap.clone(),
+            now.saturating_duration_since(*ts).as_secs_f64(),
+        ))
+    }
+
+    /// Returns the chain of snapshots from the selected baseline through the
+    /// newest snapshot in the sliding ring so multi-tick ancestor excess can
+    /// telescope across consecutive sub-intervals (#4743).
+    #[must_use]
+    pub fn select_window_snapshots(
+        &self,
+        now: Instant,
+    ) -> Vec<(Instant, ExternalCgroupPsiSnapshot)> {
+        let Some(idx) = self.select_baseline_index(now) else {
+            return Vec::new();
+        };
+        self.snapshots.iter().skip(idx).cloned().collect()
+    }
+
+    /// Detects previously-live own SUT cgroups (such as rootless Podman
+    /// containers) that were present in the newest snapshot and are absent from
+    /// `live_own_sut_dirs`, preserving their last known (or still-readable)
+    /// `total_usec` counters in `completed_sut_scopes` (#4743).
+    pub fn record_disappeared_own_suts(
+        &mut self,
+        now: Instant,
+        cgroup_root: &Path,
+        live_own_sut_dirs: &BTreeSet<PathBuf>,
+        read_final_totals: impl Fn(&Path) -> (u64, u64),
+    ) {
+        let Some((_, latest)) = self.snapshots.back() else {
+            return;
+        };
+        let mut disappeared = Vec::new();
+        let all_prev_dirs: BTreeSet<&PathBuf> = latest
+            .own_sut_cpu_totals_usec
+            .keys()
+            .chain(latest.own_sut_io_totals_usec.keys())
+            .collect();
+        for dir in all_prev_dirs {
+            if live_own_sut_dirs.contains(dir) {
+                continue;
+            }
+            let prev_cpu = latest
+                .own_sut_cpu_totals_usec
+                .get(dir)
+                .copied()
+                .unwrap_or(0);
+            let prev_io = latest.own_sut_io_totals_usec.get(dir).copied().unwrap_or(0);
+            let (cur_cpu, cur_io) = read_final_totals(dir);
+            let parent_rel = dir
+                .parent()
+                .and_then(|parent| cgroup_rel_path(cgroup_root, parent));
+            disappeared.push((
+                parent_rel,
+                CompletedSutScopePsi {
+                    cgroup_dir: dir.clone(),
+                    cpu_total_usec: prev_cpu.max(cur_cpu),
+                    io_total_usec: prev_io.max(cur_io),
+                },
             ));
         }
-        if let Some((ts, snap)) = self
-            .snapshots
-            .iter()
-            .rev()
-            .find(|(ts, _)| now.saturating_duration_since(*ts) >= BASELINE_ADVANCE_MIN_INTERVAL)
-        {
-            return Some((
-                *ts,
-                snap.clone(),
-                now.saturating_duration_since(*ts).as_secs_f64(),
-            ));
+        for (parent_rel, scope) in disappeared {
+            self.record_completed_sut_scope(now, parent_rel, Some(scope));
         }
-        self.snapshots.front().map(|(ts, snap)| {
-            (
-                *ts,
-                snap.clone(),
-                now.saturating_duration_since(*ts).as_secs_f64(),
-            )
-        })
     }
 
     /// Records a SUT scope parent path and (when available) the exited SUT
@@ -1520,10 +2100,22 @@ impl MidBlockPsiState {
         }
         if let Some(scope) = completed {
             self.prune_completed_scopes(now);
-            self.completed_sut_scopes.push(CompletedSutScopeRecord {
-                scope,
-                completed_at: now,
-            });
+            if let Some(existing) = self
+                .completed_sut_scopes
+                .iter_mut()
+                .find(|rec| rec.scope.cgroup_dir == scope.cgroup_dir)
+            {
+                existing.scope.cpu_total_usec =
+                    existing.scope.cpu_total_usec.max(scope.cpu_total_usec);
+                existing.scope.io_total_usec =
+                    existing.scope.io_total_usec.max(scope.io_total_usec);
+                existing.completed_at = existing.completed_at.max(now);
+            } else {
+                self.completed_sut_scopes.push(CompletedSutScopeRecord {
+                    scope,
+                    completed_at: now,
+                });
+            }
         }
     }
 
@@ -1541,6 +2133,20 @@ impl MidBlockPsiState {
             .iter()
             .filter(|rec| rec.completed_at >= since)
             .map(|rec| rec.scope.clone())
+            .collect()
+    }
+
+    fn completed_records_since(
+        &self,
+        baseline_ts: Option<Instant>,
+    ) -> Vec<(Instant, CompletedSutScopePsi)> {
+        let Some(since) = baseline_ts else {
+            return Vec::new();
+        };
+        self.completed_sut_scopes
+            .iter()
+            .filter(|rec| rec.completed_at >= since)
+            .map(|rec| (rec.completed_at, rec.scope.clone()))
             .collect()
     }
 
@@ -1796,15 +2402,16 @@ mod native {
         CgroupCpuStat, ProcPidCpuTicks, classify_thermal_millicelsius, compute_cpu_idle_percent,
         compute_disk_busy_percent, compute_reserved_cores_idle_percent, format_allowed_cpus,
         parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms, parse_meminfo,
-        parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
-        parse_psi_some_avg10, parse_psi_some_metrics, parse_smaps_rollup,
+        parse_proc_cmdline, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu,
+        parse_proc_stat_per_cpu, parse_psi_some_avg10, parse_psi_some_metrics, parse_smaps_rollup,
     };
     use crate::platform::linux::{
         BASELINE_ADVANCE_MIN_INTERVAL, CompletedSutScopePsi, LinuxSmapsAggregate,
-        MidBlockPsiScopeRequest, MidBlockPsiState, ProcConflictScan, collect_proc_children_in_root,
-        compute_cgroup_working_set_bytes, discover_cpu_topology_in_root,
+        MidBlockPsiScopeRequest, MidBlockPsiState, ProcConflictScan, WindowHistory,
+        cgroup_path_from_rel, collect_proc_children_in_root, compute_cgroup_working_set_bytes,
+        discover_cpu_topology_in_root, extract_conmon_container_id, normalize_own_sut_cgroups,
         parse_cgroup_memory_stat_inactive_file, parse_netstat_listen_overflows,
-        scan_proc_conflicts_and_cgroups_in_root, scope_mid_block_psi_in_root,
+        scan_proc_conflicts_and_cgroups_in_root, scope_mid_block_psi_with_window,
         snapshot_external_cgroups_in_root,
     };
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
@@ -1875,7 +2482,22 @@ mod native {
         }
 
         fn refresh_mid_block_baseline(&self) {
-            refresh_sliding_psi_snapshot(&self.mid_block_psi);
+            refresh_checkpoint_psi_snapshot(&self.mid_block_psi);
+        }
+
+        fn record_completed_sut_cgroup(
+            &self,
+            cgroup_dir: &Path,
+            cpu_total_usec: u64,
+            io_total_usec: u64,
+        ) {
+            record_sut_scope_completion(
+                &self.mid_block_psi,
+                Some(cgroup_dir),
+                true,
+                cpu_total_usec,
+                io_total_usec,
+            );
         }
 
         fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
@@ -1955,6 +2577,89 @@ mod native {
         })
     }
 
+    pub(crate) fn read_cgroup_psi_totals(dir: &Path) -> (u64, u64) {
+        let cpu = std::fs::read_to_string(dir.join("cpu.pressure"))
+            .ok()
+            .and_then(|raw| parse_psi_some_metrics(&raw))
+            .map_or(0, |m| m.total_usec);
+        let io = std::fs::read_to_string(dir.join("io.pressure"))
+            .ok()
+            .and_then(|raw| parse_psi_some_metrics(&raw))
+            .map_or(0, |m| m.total_usec);
+        (cpu, io)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ConmonContainerLookup {
+        NotConmon,
+        Pending,
+        Found(PathBuf),
+    }
+
+    fn discover_conmon_container_cgroup(scope_dir: &Path, pid: u32) -> ConmonContainerLookup {
+        let Ok(comm_raw) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
+            return ConmonContainerLookup::NotConmon;
+        };
+        let comm = comm_raw.trim();
+        if comm == "podman" {
+            // A freshly forked `podman` child may not have `execve`'d `conmon` yet.
+            return ConmonContainerLookup::Pending;
+        }
+        if comm != "conmon" {
+            return ConmonContainerLookup::NotConmon;
+        }
+        let Ok(cmdline_bytes) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return ConmonContainerLookup::Pending;
+        };
+        let cmdline = parse_proc_cmdline(&cmdline_bytes);
+        let Some(cid) = extract_conmon_container_id(&cmdline) else {
+            return ConmonContainerLookup::NotConmon;
+        };
+        let Some(parent) = scope_dir.parent() else {
+            return ConmonContainerLookup::NotConmon;
+        };
+        match [
+            parent.join(&cid),
+            parent.join(format!("libpod-{cid}.scope")),
+        ]
+        .into_iter()
+        .find(|candidate| candidate.is_dir())
+        {
+            Some(dir) => ConmonContainerLookup::Found(dir),
+            None => ConmonContainerLookup::Pending,
+        }
+    }
+
+    pub(crate) fn track_conmon_containers_for_pids(
+        scope_dir: &Path,
+        pids: &[u32],
+        checked_conmon_pids: &mut BTreeSet<u32>,
+        tracked_container_cgroups: &mut BTreeMap<PathBuf, (u64, u64)>,
+    ) {
+        for &pid in pids {
+            if checked_conmon_pids.contains(&pid) {
+                continue;
+            }
+            match discover_conmon_container_cgroup(scope_dir, pid) {
+                ConmonContainerLookup::Found(container_dir) => {
+                    checked_conmon_pids.insert(pid);
+                    tracked_container_cgroups
+                        .entry(container_dir)
+                        .or_insert((0, 0));
+                }
+                ConmonContainerLookup::NotConmon => {
+                    checked_conmon_pids.insert(pid);
+                }
+                ConmonContainerLookup::Pending => {}
+            }
+        }
+        for (container_dir, (max_cpu, max_io)) in tracked_container_cgroups.iter_mut() {
+            let (cur_cpu, cur_io) = read_cgroup_psi_totals(container_dir);
+            *max_cpu = (*max_cpu).max(cur_cpu);
+            *max_io = (*max_io).max(cur_io);
+        }
+    }
+
     fn record_sut_scope_completion(
         state_lock: &MidBlockPsiStateLock,
         cgroup_dir: Option<&Path>,
@@ -1990,38 +2695,122 @@ mod native {
         }
     }
 
-    fn refresh_sliding_psi_snapshot(psi_state: &MidBlockPsiStateLock) {
-        let now = Instant::now();
-        let (should_advance, recent_sut_parents) = psi_state.lock().map_or_else(
-            |_| (false, Vec::new()),
-            |mut state| {
-                if !state.should_advance_sliding_snapshot(now) {
-                    return (false, Vec::new());
-                }
-                (true, state.prune_and_list_parents(now))
-            },
-        );
-        if !should_advance {
-            return;
-        }
-        let self_pid = std::process::id();
+    fn evaluate_and_latch_scoped_psi(
+        psi_state: &MidBlockPsiStateLock,
+        self_pid: u32,
+        proc_scan: &ProcConflictScan,
+        now: Instant,
+        push_as_checkpoint: bool,
+    ) -> (Option<f64>, Option<f64>) {
+        let cgroup_root = Path::new("/sys/fs/cgroup");
         let self_cgroup = std::fs::read_to_string("/proc/self/cgroup")
             .ok()
             .and_then(|raw| parse_cgroup_v2_path(&raw));
         let user_uid = read_self_effective_uid();
-        let proc_scan = scan_proc_conflicts_and_cgroups_in_root(Path::new("/proc"), self_pid);
-        let snap = snapshot_external_cgroups_in_root(
-            Path::new("/sys/fs/cgroup"),
-            self_cgroup.as_deref(),
-            self_pid,
-            user_uid,
-            &recent_sut_parents,
+        let normalized_own = normalize_own_sut_cgroups(
             &proc_scan.own_sut_cgroups,
+            self_pid,
             &proc_scan.own_container_ids,
         );
+        let live_own_abs: BTreeSet<PathBuf> = normalized_own
+            .iter()
+            .map(|rel| cgroup_path_from_rel(cgroup_root, rel))
+            .collect();
+
+        let (
+            recent_sut_parents,
+            window_snaps,
+            prev_baseline,
+            completed_sut_scopes,
+            completed_records,
+        ) = psi_state.lock().map_or_else(
+            |_| (Vec::new(), Vec::new(), None, Vec::new(), Vec::new()),
+            |mut state| {
+                state.record_disappeared_own_suts(
+                    now,
+                    cgroup_root,
+                    &live_own_abs,
+                    read_cgroup_psi_totals,
+                );
+                let parents = state.prune_and_list_parents(now);
+                let window = state.select_window_snapshots(now);
+                let baseline = state.select_baseline(now);
+                let baseline_ts = baseline.as_ref().map(|(ts, _, _)| *ts);
+                let completed = state.completed_scopes_since(baseline_ts);
+                let records = state.completed_records_since(baseline_ts);
+                (parents, window, baseline, completed, records)
+            },
+        );
+
+        let host_cpu_psi = std::fs::read_to_string("/proc/pressure/cpu")
+            .ok()
+            .and_then(|s| parse_psi_some_avg10(&s));
+        let host_io_psi = std::fs::read_to_string("/proc/pressure/io")
+            .ok()
+            .and_then(|s| parse_psi_some_avg10(&s));
+
+        let scoped = scope_mid_block_psi_with_window(
+            &MidBlockPsiScopeRequest {
+                cgroup_root,
+                self_cgroup: self_cgroup.as_deref(),
+                self_pid,
+                user_uid,
+                host_cpu_psi,
+                host_io_psi,
+                recent_sut_parent_cgroups: &recent_sut_parents,
+                external_userland_cgroups: &proc_scan.external_userland_cgroups,
+                own_sut_cgroups: &normalized_own,
+                own_container_ids: &proc_scan.own_container_ids,
+                completed_sut_scopes: &completed_sut_scopes,
+                prev_snapshot: prev_baseline
+                    .as_ref()
+                    .map(|(_, snap, elapsed)| (snap, *elapsed)),
+            },
+            (!window_snaps.is_empty()).then_some(WindowHistory {
+                snapshots: &window_snaps,
+                now,
+                completed_records: &completed_records,
+            }),
+        );
+
+        let mut latched = (scoped.cpu_psi_some_avg10, scoped.io_psi_some_avg10);
         if let Ok(mut state) = psi_state.lock() {
-            state.push_sliding_snapshot(Instant::now(), snap);
+            state.latch_external_psi(scoped.cpu_psi_some_avg10, scoped.io_psi_some_avg10);
+            latched =
+                state.apply_latched_peaks(scoped.cpu_psi_some_avg10, scoped.io_psi_some_avg10);
+            if push_as_checkpoint {
+                state.push_checkpoint_snapshot(now, scoped.snapshot);
+            } else {
+                state.push_sliding_snapshot(now, scoped.snapshot);
+            }
         }
+        latched
+    }
+
+    fn refresh_sliding_psi_snapshot(psi_state: &MidBlockPsiStateLock) {
+        let now = Instant::now();
+        let should_advance = psi_state
+            .lock()
+            .is_ok_and(|state| state.should_advance_sliding_snapshot(now));
+        if !should_advance {
+            return;
+        }
+        let self_pid = std::process::id();
+        let proc_scan = scan_proc_conflicts_and_cgroups_in_root(Path::new("/proc"), self_pid);
+        let _ = evaluate_and_latch_scoped_psi(psi_state, self_pid, &proc_scan, now, false);
+    }
+
+    fn refresh_checkpoint_psi_snapshot(psi_state: &MidBlockPsiStateLock) {
+        let now = Instant::now();
+        let should_checkpoint = psi_state
+            .lock()
+            .is_ok_and(|state| state.should_push_checkpoint_snapshot(now));
+        if !should_checkpoint {
+            return;
+        }
+        let self_pid = std::process::id();
+        let proc_scan = scan_proc_conflicts_and_cgroups_in_root(Path::new("/proc"), self_pid);
+        let _ = evaluate_and_latch_scoped_psi(psi_state, self_pid, &proc_scan, now, true);
     }
 
     fn read_linux_cpu_and_io_psi(
@@ -2030,22 +2819,19 @@ mod native {
         proc_scan: &ProcConflictScan,
         scope_mid_block: bool,
     ) -> (Option<f64>, Option<f64>) {
+        let now = Instant::now();
+        if scope_mid_block {
+            return evaluate_and_latch_scoped_psi(psi_state, self_pid, proc_scan, now, true);
+        }
+
         let self_cgroup = std::fs::read_to_string("/proc/self/cgroup")
             .ok()
             .and_then(|raw| parse_cgroup_v2_path(&raw));
         let user_uid = read_self_effective_uid();
-        let now = Instant::now();
-        let (recent_sut_parents, prev_baseline, completed_sut_scopes) =
-            psi_state.lock().map_or_else(
-                |_| (Vec::new(), None, Vec::new()),
-                |mut state| {
-                    let parents = state.prune_and_list_parents(now);
-                    let baseline = state.select_baseline(now);
-                    let baseline_ts = baseline.as_ref().map(|(ts, _, _)| *ts);
-                    let completed = state.completed_scopes_since(baseline_ts);
-                    (parents, baseline, completed)
-                },
-            );
+        let recent_sut_parents = psi_state.lock().map_or_else(
+            |_| Vec::new(),
+            |mut state| state.prune_and_list_parents(now),
+        );
 
         // Read `/proc/pressure/{cpu,io}` and cgroup v2 pressure files back-to-back
         // (after the `/proc` scan) to minimize cross-tick skew.
@@ -2055,52 +2841,23 @@ mod native {
         let host_io_psi = std::fs::read_to_string("/proc/pressure/io")
             .ok()
             .and_then(|s| parse_psi_some_avg10(&s));
-
-        let (cpu_psi, io_psi, fresh_snapshot) = if scope_mid_block {
-            let scoped = scope_mid_block_psi_in_root(&MidBlockPsiScopeRequest {
-                cgroup_root: Path::new("/sys/fs/cgroup"),
-                self_cgroup: self_cgroup.as_deref(),
-                self_pid,
-                user_uid,
-                host_cpu_psi,
-                host_io_psi,
-                recent_sut_parent_cgroups: &recent_sut_parents,
-                external_userland_cgroups: &proc_scan.external_userland_cgroups,
-                own_sut_cgroups: &proc_scan.own_sut_cgroups,
-                own_container_ids: &proc_scan.own_container_ids,
-                completed_sut_scopes: &completed_sut_scopes,
-                prev_snapshot: prev_baseline
-                    .as_ref()
-                    .map(|(_, snap, elapsed)| (snap, *elapsed)),
-            });
-            (
-                scoped.cpu_psi_some_avg10,
-                scoped.io_psi_some_avg10,
-                scoped.snapshot,
-            )
-        } else {
-            let baseline_snap = snapshot_external_cgroups_in_root(
-                Path::new("/sys/fs/cgroup"),
-                self_cgroup.as_deref(),
-                self_pid,
-                user_uid,
-                &recent_sut_parents,
-                &proc_scan.own_sut_cgroups,
-                &proc_scan.own_container_ids,
-            );
-            (host_cpu_psi, host_io_psi, baseline_snap)
-        };
+        let baseline_snap = snapshot_external_cgroups_in_root(
+            Path::new("/sys/fs/cgroup"),
+            self_cgroup.as_deref(),
+            self_pid,
+            user_uid,
+            &recent_sut_parents,
+            &proc_scan.own_sut_cgroups,
+            &proc_scan.own_container_ids,
+        );
 
         if let Ok(mut state) = psi_state.lock() {
-            if scope_mid_block {
-                state.push_sliding_snapshot(now, fresh_snapshot);
-            } else {
-                // Non-scoped `probe()` / `probe_reserved_cores()` anchors block start
-                // so pre-block bursts never leak into subsequent mid-block probes.
-                state.anchor_block_start(now, fresh_snapshot);
-            }
+            // Non-scoped `probe()` / `probe_reserved_cores()` anchors block start
+            // and resets latched peaks so pre-block bursts never leak into subsequent
+            // mid-block probes.
+            state.anchor_block_start(now, baseline_snap);
         }
-        (cpu_psi, io_psi)
+        (host_cpu_psi, host_io_psi)
     }
 
     fn probe_linux(
@@ -2220,6 +2977,8 @@ mod native {
         max_processes: u32,
         max_cgroup_cpu_psi_total: u64,
         max_cgroup_io_psi_total: u64,
+        checked_conmon_pids: BTreeSet<u32>,
+        tracked_container_cgroups: BTreeMap<PathBuf, (u64, u64)>,
     }
 
     impl SampleAccumulator {
@@ -2597,6 +3356,15 @@ mod native {
                 acc.max_cgroup_cpu_psi_total,
                 acc.max_cgroup_io_psi_total,
             );
+            for (container_dir, &(cpu_total, io_total)) in &acc.tracked_container_cgroups {
+                record_sut_scope_completion(
+                    psi_state,
+                    Some(container_dir.as_path()),
+                    guard.use_systemd_scope,
+                    cpu_total,
+                    io_total,
+                );
+            }
             return Ok(WorkloadRun {
                 termination: RunTermination::TimedOut,
                 usage: std::mem::take(acc).into_usage(wall_seconds),
@@ -2651,6 +3419,15 @@ mod native {
             acc.max_cgroup_cpu_psi_total,
             acc.max_cgroup_io_psi_total,
         );
+        for (container_dir, &(cpu_total, io_total)) in &acc.tracked_container_cgroups {
+            record_sut_scope_completion(
+                psi_state,
+                Some(container_dir.as_path()),
+                guard.use_systemd_scope,
+                cpu_total,
+                io_total,
+            );
+        }
         Ok(WorkloadRun {
             termination: RunTermination::Exited {
                 code: status.code(),
@@ -2687,12 +3464,16 @@ mod native {
                 acc.max_cgroup_io_psi_total = acc.max_cgroup_io_psi_total.max(m.total_usec);
             }
         }
+        for (container_dir, (max_cpu, max_io)) in &mut acc.tracked_container_cgroups {
+            let (cur_cpu, cur_io) = read_cgroup_psi_totals(container_dir);
+            *max_cpu = (*max_cpu).max(cur_cpu);
+            *max_io = (*max_io).max(cur_io);
+        }
     }
 
     fn sample_linux_tree(guard: &mut ScopeGuard, dt: f64, acc: &mut SampleAccumulator) {
         let pids: Vec<u32> = if let Some(cg) = &guard.cgroup_dir {
             acc.has_cgroup = true;
-            read_final_cgroup_counters(guard, acc);
             if let Ok(raw) = std::fs::read_to_string(cg.join("memory.current"))
                 && let Ok(current) = raw.trim().parse::<u64>()
             {
@@ -2706,9 +3487,14 @@ mod native {
                 acc.memory_samples = acc.memory_samples.saturating_add(1);
             }
             let cg_pids = read_cgroup_pids(cg);
-            for &pid in &cg_pids {
-                guard.seen_pids.insert(pid);
-            }
+            guard.seen_pids.extend(cg_pids.iter().copied());
+            track_conmon_containers_for_pids(
+                cg,
+                &cg_pids,
+                &mut acc.checked_conmon_pids,
+                &mut acc.tracked_container_cgroups,
+            );
+            read_final_cgroup_counters(guard, acc);
             cg_pids
         } else {
             let tree = collect_proc_descendants(guard.child.id());
@@ -3392,8 +4178,8 @@ pub use native::{
 pub(crate) use native::{
     collect_proc_descendants, discover_scope_cgroup, is_pid_alive_not_zombie, kill_cgroup_unit,
     proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat, read_cgroup_memory_peak_bytes,
-    read_cgroup_pids, read_cgroup_working_set_bytes, sample_pids_cpu_ticks, sample_pids_smaps,
-    send_sigkill, send_sigkill_pgroup,
+    read_cgroup_pids, read_cgroup_psi_totals, read_cgroup_working_set_bytes, sample_pids_cpu_ticks,
+    sample_pids_smaps, send_sigkill, send_sigkill_pgroup, track_conmon_containers_for_pids,
 };
 
 #[cfg(test)]
@@ -4206,20 +4992,24 @@ IpExt: 0 99999
         assert!((sel_elapsed - 10.0).abs() < 1e-6);
     }
 
-    #[test]
-    fn mid_block_psi_excludes_rootless_podman_sut_containers() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let proc_root = dir.path().join("proc");
-        let cg_root = dir.path().join("cgroup");
-        let self_pid = 4242u32;
-        let self_cg = "/user.slice/user-1000.slice/session-812.scope";
-        let app_slice = setup_quiet_cgroup_tree(&cg_root, self_pid);
-
-        let desc_cid = "0e0010299f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041440";
+    fn setup_rootless_podman_fixture(
+        proc_root: &Path,
+        cg_root: &Path,
+        self_pid: u32,
+        self_cg: &str,
+    ) -> (PathBuf, ProcConflictScan) {
+        let app_slice = setup_quiet_cgroup_tree(cg_root, self_pid);
+        let own_scope = format!(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-bench-{self_pid}-1700000000.scope"
+        );
         let pod_cid = "1f1120309f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041441";
+        let nested_cid = "0e0010299f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041440";
         let ext_cid = "2a2230409f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041442";
-        let desc_cg = format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{desc_cid}");
-        let pod_cg = format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{pod_cid}");
+        let pod_nested_cg =
+            format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{pod_cid}/container");
+        let libpod_nested_cg = format!(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/libpod-{nested_cid}.scope/container"
+        );
         let ext_cg = format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{ext_cid}");
 
         for spec in [
@@ -4234,19 +5024,19 @@ IpExt: 0 99999
             SyntheticProc {
                 pid: 4300,
                 parent_pid: self_pid,
-                comm: "postgres",
+                comm: "podman",
                 state: 'S',
-                cgroup: &desc_cg,
-                cmdline: Some(b"/usr/lib/postgresql/bin/postgres\0"),
+                cgroup: &own_scope,
+                cmdline: Some(b"/usr/bin/podman\0run\0--rm\0--name\0firecrawl-postgres-1\0"),
             },
             SyntheticProc {
                 pid: 4400,
                 parent_pid: 1,
                 comm: "conmon",
                 state: 'S',
-                cgroup: self_cg,
+                cgroup: &own_scope,
                 cmdline: Some(
-                    b"/usr/bin/conmon\x00-c\x001f1120309f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041441\x00-n\x00goodfetch-bench-4242-firecrawl\x00",
+                    b"/usr/bin/conmon\x00--api-version\x001\x00-c\x001f1120309f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041441\x00-n\x00firecrawl-postgres-1\x00--cgroup-manager\x00cgroupfs\x00",
                 ),
             },
             SyntheticProc {
@@ -4254,46 +5044,107 @@ IpExt: 0 99999
                 parent_pid: 4400,
                 comm: "cargo",
                 state: 'S',
-                cgroup: &pod_cg,
+                cgroup: &pod_nested_cg,
                 cmdline: Some(b"/usr/bin/cargo\0run\0"),
+            },
+            SyntheticProc {
+                pid: 4410,
+                parent_pid: 1,
+                comm: "conmon",
+                state: 'S',
+                cgroup: &own_scope,
+                cmdline: Some(
+                    b"/usr/bin/conmon\x00--api-version\x001\x00-c\x000e0010299f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041440\x00-n\x00firecrawl-redis-1\x00",
+                ),
+            },
+            SyntheticProc {
+                pid: 4411,
+                parent_pid: 4410,
+                comm: "redis-server",
+                state: 'S',
+                cgroup: &libpod_nested_cg,
+                cmdline: Some(b"/usr/bin/redis-server\0"),
             },
             SyntheticProc {
                 pid: 4500,
                 parent_pid: 1,
                 comm: "conmon",
                 state: 'S',
-                cgroup: &ext_cg,
+                cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/other-workload.scope",
                 cmdline: Some(
-                    b"/usr/bin/conmon\x00-c\x002a2230409f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041442\x00-n\x00focused_elion\x00",
+                    b"/usr/bin/conmon\x00--api-version\x001\x00-c\x002a2230409f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041442\x00-n\x00focused_elion\x00",
                 ),
             },
+            SyntheticProc {
+                pid: 4501,
+                parent_pid: 4500,
+                comm: "rustc",
+                state: 'R',
+                cgroup: &ext_cg,
+                cmdline: Some(b"/usr/bin/rustc\0--crate-name\0foo\0"),
+            },
         ] {
-            write_synthetic_proc(&proc_root, &spec);
+            write_synthetic_proc(proc_root, &spec);
         }
+        let scan = scan_proc_conflicts_and_cgroups_in_root(proc_root, self_pid);
+        (app_slice, scan)
+    }
 
-        let scan = scan_proc_conflicts_and_cgroups_in_root(&proc_root, self_pid);
-        assert_eq!(scan.active_conflicting_processes, Vec::<String>::new());
-        assert!(scan.own_sut_cgroups.contains(&desc_cg));
-        assert!(scan.own_sut_cgroups.contains(&pod_cg));
+    #[test]
+    fn mid_block_psi_excludes_rootless_podman_sut_containers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let proc_root = dir.path().join("proc");
+        let cg_root = dir.path().join("cgroup");
+        let self_pid = 4242u32;
+        let self_cg = "/user.slice/user-1000.slice/session-812.scope";
+        let (app_slice, scan) =
+            setup_rootless_podman_fixture(&proc_root, &cg_root, self_pid, self_cg);
+
+        let pod_cid = "1f1120309f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041441";
+        let nested_cid = "0e0010299f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041440";
+        let ext_cid = "2a2230409f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041442";
+        let pod_root_cg =
+            format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{pod_cid}");
+        let libpod_root_cg = format!(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/libpod-{nested_cid}.scope"
+        );
+        let ext_cg = format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{ext_cid}");
+
+        assert_eq!(scan.active_conflicting_processes, vec!["rustc".to_owned()]);
         assert!(scan.own_container_ids.contains(pod_cid));
+        assert!(scan.own_container_ids.contains(nested_cid));
+        assert!(!scan.own_container_ids.contains(ext_cid));
+        assert!(scan.own_sut_cgroups.contains(&pod_root_cg));
+        assert!(scan.own_sut_cgroups.contains(&libpod_root_cg));
+        assert!(
+            !scan
+                .own_sut_cgroups
+                .contains(&format!("{pod_root_cg}/container"))
+        );
         assert!(!scan.own_sut_cgroups.contains(&ext_cg));
         assert!(!scan.own_sut_cgroups.contains(self_cg));
 
-        write_psi_pair(
-            &app_slice.join(desc_cid),
-            "some avg10=12.00 avg60=5.00 avg300=1.00 total=1200000\n",
-            "some avg10=9.00 avg60=4.00 avg300=1.00 total=900000\n",
-        );
-        write_psi_pair(
-            &app_slice.join(pod_cid),
-            "some avg10=11.00 avg60=5.00 avg300=1.00 total=1100000\n",
-            "some avg10=8.00 avg60=4.00 avg300=1.00 total=800000\n",
-        );
+        for rel in [
+            app_slice.clone(),
+            app_slice.join(pod_cid),
+            app_slice.join(pod_cid).join("container"),
+            app_slice.join(format!("libpod-{nested_cid}.scope")),
+            app_slice
+                .join(format!("libpod-{nested_cid}.scope"))
+                .join("container"),
+        ] {
+            write_psi_pair(
+                &rel,
+                "some avg10=12.00 avg60=5.00 avg300=1.00 total=1200000\n",
+                "some avg10=9.00 avg60=4.00 avg300=1.00 total=900000\n",
+            );
+        }
         write_psi_pair(
             &app_slice.join(ext_cid),
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
         );
+
         let recent_parents = ["/user.slice/user-1000.slice/user@1000.service/app.slice".to_owned()];
         let own_pod_only = scope_mid_block_psi_in_root(&MidBlockPsiScopeRequest {
             cgroup_root: &cg_root,
@@ -4311,6 +5162,370 @@ IpExt: 0 99999
         });
         assert_eq!(own_pod_only.cpu_psi_some_avg10, Some(0.0));
         assert_eq!(own_pod_only.io_psi_some_avg10, Some(0.0));
+
+        // External sibling Podman container spiking MUST still breach.
+        write_psi_pair(
+            &app_slice.join(ext_cid),
+            "some avg10=5.50 avg60=2.00 avg300=0.50 total=550000\n",
+            "some avg10=3.25 avg60=1.00 avg300=0.25 total=325000\n",
+        );
+        let ext_spike = scope_mid_block_psi_in_root(&MidBlockPsiScopeRequest {
+            cgroup_root: &cg_root,
+            self_cgroup: Some(self_cg),
+            self_pid,
+            user_uid: Some(1000),
+            host_cpu_psi: Some(8.50),
+            host_io_psi: Some(6.00),
+            recent_sut_parent_cgroups: &recent_parents,
+            external_userland_cgroups: &scan.external_userland_cgroups,
+            own_sut_cgroups: &scan.own_sut_cgroups,
+            own_container_ids: &scan.own_container_ids,
+            completed_sut_scopes: &[],
+            prev_snapshot: None,
+        });
+        assert!((ext_spike.cpu_psi_some_avg10.expect("ext cpu") - 5.50).abs() < 1e-6);
+        assert!((ext_spike.io_psi_some_avg10.expect("ext io") - 3.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mid_block_psi_never_promotes_nested_own_container_root_into_ancestors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let proc_root = dir.path().join("proc");
+        let cg_root = dir.path().join("cgroup");
+        let self_pid = 4242u32;
+        let self_cg = "/user.slice/user-1000.slice/session-812.scope";
+        let (app_slice, scan) =
+            setup_rootless_podman_fixture(&proc_root, &cg_root, self_pid, self_cg);
+        let pod_cid = "1f1120309f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041441";
+        let nested_cid = "0e0010299f3a19f015ce5ec4fefc173344382b192f2544dc9afbf8364a041440";
+
+        for rel in [
+            app_slice.join(pod_cid),
+            app_slice.join(pod_cid).join("container"),
+            app_slice.join(format!("libpod-{nested_cid}.scope")),
+            app_slice
+                .join(format!("libpod-{nested_cid}.scope"))
+                .join("container"),
+        ] {
+            write_psi_pair(
+                &rel,
+                "some avg10=12.00 avg60=5.00 avg300=1.00 total=1200000\n",
+                "some avg10=9.00 avg60=4.00 avg300=1.00 total=900000\n",
+            );
+        }
+        let unnormalized_own = BTreeSet::from([
+            format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{pod_cid}/container"),
+            format!(
+                "/user.slice/user-1000.slice/user@1000.service/app.slice/libpod-{nested_cid}.scope/container"
+            ),
+        ]);
+        let recent_parents = ["/user.slice/user-1000.slice/user@1000.service/app.slice".to_owned()];
+        let nested_direct = scope_mid_block_psi_in_root(&MidBlockPsiScopeRequest {
+            cgroup_root: &cg_root,
+            self_cgroup: Some(self_cg),
+            self_pid,
+            user_uid: Some(1000),
+            host_cpu_psi: Some(8.50),
+            host_io_psi: Some(6.00),
+            recent_sut_parent_cgroups: &recent_parents,
+            external_userland_cgroups: &scan.external_userland_cgroups,
+            own_sut_cgroups: &unnormalized_own,
+            own_container_ids: &scan.own_container_ids,
+            completed_sut_scopes: &[],
+            prev_snapshot: None,
+        });
+        assert_eq!(nested_direct.cpu_psi_some_avg10, Some(0.0));
+        assert_eq!(nested_direct.io_psi_some_avg10, Some(0.0));
+        assert!(
+            !nested_direct
+                .snapshot
+                .ancestor_cpu_totals_usec
+                .contains_key(&app_slice.join(pod_cid)),
+            "own container root must never be promoted into ancestors"
+        );
+    }
+
+    #[test]
+    fn mid_block_psi_state_latches_early_burst_across_sliding_eviction_and_resets_on_anchor() {
+        let mut state = MidBlockPsiState::default();
+        let t0 = Instant::now();
+        let path = PathBuf::from("/sys/fs/cgroup/ext");
+        let make_snap = |total: u64| {
+            let mut snap = ExternalCgroupPsiSnapshot::default();
+            snap.cpu_totals_usec.insert(path.clone(), total);
+            snap
+        };
+
+        state.anchor_block_start(t0, make_snap(0));
+        // At t=5s, an external burst hits 15.0% CPU and 4.5% IO and is latched on refresh.
+        state.latch_external_psi(Some(15.0), Some(4.5));
+        // Advance the sliding ring every 2.5s until t=25s, evicting t=0..12.5s.
+        for step in 1..=10u64 {
+            let ts = t0 + Duration::from_millis(step * 2_500);
+            state.push_sliding_snapshot(ts, make_snap(1_000_000));
+            state.latch_external_psi(Some(0.0), Some(0.0));
+        }
+
+        // At t=25s, even though current scoped external PSI has decayed to 0.0%,
+        // the latched peak MUST survive sliding-ring eviction for the block.
+        assert_eq!(
+            state.apply_latched_peaks(Some(0.0), Some(0.0)),
+            (Some(15.0), Some(4.5))
+        );
+
+        // Next block's `anchor_block_start` MUST reset latched peaks cleanly.
+        state.anchor_block_start(t0 + Duration::from_secs(30), make_snap(1_000_000));
+        assert_eq!(
+            state.apply_latched_peaks(Some(0.0), Some(0.0)),
+            (Some(0.0), Some(0.0))
+        );
+    }
+
+    #[test]
+    fn mid_block_psi_bounds_concurrent_overlapping_suts_in_ancestor_excess() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let self_pid = 4242u32;
+        let self_cg = "/user.slice/user-1000.slice/session-812.scope";
+        let app_slice = setup_quiet_cgroup_tree(dir.path(), self_pid);
+        let recent_parents = ["/user.slice/user-1000.slice/user@1000.service/app.slice".to_owned()];
+        let ext_userland =
+            BTreeSet::from(["/system.slice/sshd.service".to_owned(), self_cg.to_owned()]);
+        let p1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let p2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let own_cids = BTreeSet::from([p1.to_owned(), p2.to_owned()]);
+        let own_suts = BTreeSet::from([
+            format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{p1}"),
+            format!("/user.slice/user-1000.slice/user@1000.service/app.slice/{p2}"),
+        ]);
+        for rel in [app_slice.clone(), app_slice.join(p1), app_slice.join(p2)] {
+            write_psi_pair(
+                &rel,
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+            );
+        }
+        let base_concurrent = snapshot_external_cgroups_in_root(
+            dir.path(),
+            Some(self_cg),
+            self_pid,
+            Some(1000),
+            &recent_parents,
+            &own_suts,
+            &own_cids,
+        );
+        // Overlapping concurrent SUTs (P1=500ms, P2=500ms) + 400ms exited external burst
+        // -> `ancestor_delta = 900ms`, `live_max = 500ms`, `excess = 400ms` (4.0%).
+        write_psi_pair(
+            &app_slice,
+            "some avg10=5.00 avg60=2.00 avg300=0.50 total=900000\n",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        );
+        for cid in [p1, p2] {
+            write_psi_pair(
+                &app_slice.join(cid),
+                "some avg10=5.00 avg60=2.00 avg300=0.50 total=500000\n",
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+            );
+        }
+        let concurrent_res = scope_mid_block_psi_in_root(&MidBlockPsiScopeRequest {
+            cgroup_root: dir.path(),
+            self_cgroup: Some(self_cg),
+            self_pid,
+            user_uid: Some(1000),
+            host_cpu_psi: Some(5.00),
+            host_io_psi: Some(0.00),
+            recent_sut_parent_cgroups: &recent_parents,
+            external_userland_cgroups: &ext_userland,
+            own_sut_cgroups: &own_suts,
+            own_container_ids: &own_cids,
+            completed_sut_scopes: &[],
+            prev_snapshot: Some((&base_concurrent, 2.5)),
+        });
+        assert!(
+            (concurrent_res
+                .cpu_psi_some_avg10
+                .expect("concurrent excess")
+                - 4.0)
+                .abs()
+                < 1e-6,
+            "overlapping concurrent SUTs must not erase 400ms external excess, got {:?}",
+            concurrent_res.cpu_psi_some_avg10
+        );
+    }
+
+    #[test]
+    fn mid_block_psi_telescopes_serial_warm_arms_and_accumulates_multi_tick_bursts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let self_pid = 4242u32;
+        let app_slice = setup_quiet_cgroup_tree(dir.path(), self_pid);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(2_500);
+        let t2 = t0 + Duration::from_millis(5_000);
+        let w1_dir = app_slice.join(format!("goodfetch-warm-{self_pid}-1-1.scope"));
+        let w2_dir = app_slice.join(format!("goodfetch-warm-{self_pid}-2-2.scope"));
+        let mut s0 = ExternalCgroupPsiSnapshot::default();
+        s0.ancestor_cpu_totals_usec.insert(app_slice.clone(), 0);
+        s0.own_sut_cpu_totals_usec.insert(w1_dir.clone(), 0);
+        s0.own_sut_cpu_totals_usec.insert(w2_dir.clone(), 0);
+        let mut s1 = ExternalCgroupPsiSnapshot::default();
+        s1.ancestor_cpu_totals_usec
+            .insert(app_slice.clone(), 250_000);
+        s1.own_sut_cpu_totals_usec.insert(w1_dir.clone(), 250_000);
+        s1.own_sut_cpu_totals_usec.insert(w2_dir.clone(), 0);
+        let mut s2 = ExternalCgroupPsiSnapshot::default();
+        s2.ancestor_cpu_totals_usec
+            .insert(app_slice.clone(), 500_000);
+        s2.own_sut_cpu_totals_usec.insert(w1_dir, 250_000);
+        s2.own_sut_cpu_totals_usec.insert(w2_dir, 250_000);
+        let ancestors = BTreeSet::from([app_slice.clone()]);
+        let serial_excess = compute_windowed_ancestor_excess_pct(
+            &ancestors,
+            &[(t0, s0.clone()), (t1, s1.clone())],
+            t2,
+            &s2,
+            &[],
+            |s| &s.ancestor_cpu_totals_usec,
+            |s| &s.own_sut_cpu_totals_usec,
+            |c| c.cpu_total_usec,
+        );
+        assert!(
+            serial_excess.abs() < 1e-6,
+            "serial warm arms across consecutive sub-intervals must report 0.0%, got {serial_excess}"
+        );
+
+        // Multi-tick external burst (120ms in [0, 2.5s] + 120ms in [2.5s, 5.0s]) -> 240ms = 2.4%.
+        s1.ancestor_cpu_totals_usec
+            .insert(app_slice.clone(), 370_000);
+        s2.ancestor_cpu_totals_usec.insert(app_slice, 740_000);
+        let multi_tick_excess = compute_windowed_ancestor_excess_pct(
+            &ancestors,
+            &[(t0, s0), (t1, s1)],
+            t2,
+            &s2,
+            &[],
+            |s| &s.ancestor_cpu_totals_usec,
+            |s| &s.own_sut_cpu_totals_usec,
+            |c| c.cpu_total_usec,
+        );
+        assert!(
+            (multi_tick_excess - 2.4).abs() < 1e-6,
+            "multi-tick 120ms+120ms external burst must accumulate to 2.4%, got {multi_tick_excess}"
+        );
+    }
+
+    #[test]
+    fn mid_block_psi_telescopes_sub_2500ms_warm_arms_and_exact_boundary_completed_warm_scope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let self_pid = 4242u32;
+        let app_slice = setup_quiet_cgroup_tree(dir.path(), self_pid);
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1_200);
+        let t2 = t0 + Duration::from_millis(2_400);
+        let w1_dir = app_slice.join(format!("goodfetch-warm-{self_pid}-1-1.scope"));
+        let w2_dir = app_slice.join(format!("goodfetch-warm-{self_pid}-2-2.scope"));
+
+        // Case 1: W1 runs 1.2s (300ms stall), times out and is force-killed at t1=1.2s
+        // (exact boundary timestamp == checkpoint t1), then W2 runs 1.2s (300ms stall).
+        let mut s0 = ExternalCgroupPsiSnapshot::default();
+        s0.ancestor_cpu_totals_usec.insert(app_slice.clone(), 0);
+        s0.own_sut_cpu_totals_usec.insert(w1_dir.clone(), 0);
+        s0.own_sut_cpu_totals_usec.insert(w2_dir.clone(), 0);
+
+        let mut s1 = ExternalCgroupPsiSnapshot::default();
+        s1.ancestor_cpu_totals_usec
+            .insert(app_slice.clone(), 300_000);
+        s1.own_sut_cpu_totals_usec.insert(w2_dir.clone(), 0);
+
+        let mut s2 = ExternalCgroupPsiSnapshot::default();
+        s2.ancestor_cpu_totals_usec
+            .insert(app_slice.clone(), 600_000);
+        s2.own_sut_cpu_totals_usec.insert(w2_dir.clone(), 300_000);
+
+        let mut state = MidBlockPsiState::default();
+        state.anchor_block_start(t0, s0);
+        state.record_completed_sut_scope(
+            t1,
+            Some("/user.slice/user-1000.slice/user@1000.service/app.slice".to_owned()),
+            Some(CompletedSutScopePsi {
+                cgroup_dir: w1_dir.clone(),
+                cpu_total_usec: 300_000,
+                io_total_usec: 0,
+            }),
+        );
+        state.push_checkpoint_snapshot(t1, s1);
+
+        // Baseline must stay anchored at t0 (<2.5s), while window contains [t0, t1].
+        let (base_ts, _, _) = state.select_baseline(t2).expect("baseline");
+        assert_eq!(base_ts, t0);
+        let window = state.select_window_snapshots(t2);
+        assert_eq!(window.len(), 2);
+        let records = state.completed_records_since(Some(base_ts));
+
+        let ancestors = BTreeSet::from([app_slice]);
+        let excess = compute_windowed_ancestor_excess_pct(
+            &ancestors,
+            &window,
+            t2,
+            &s2,
+            &records,
+            |s| &s.ancestor_cpu_totals_usec,
+            |s| &s.own_sut_cpu_totals_usec,
+            |c| c.cpu_total_usec,
+        );
+        assert!(
+            excess.abs() < 1e-6,
+            "sub-2.5s force-killed W1 at exact boundary t1 followed by W2 must report 0.0%, got {excess}"
+        );
+    }
+
+    #[test]
+    fn mid_block_psi_preserves_exited_own_suts_and_block0_self_cgroup_baseline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let self_pid = 4242u32;
+        let self_cg = "/user.slice/user-1000.slice/session-812.scope";
+        let app_slice = setup_quiet_cgroup_tree(dir.path(), self_pid);
+        let empty_set = BTreeSet::new();
+        let p1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(2_500);
+        let t2 = t0 + Duration::from_millis(5_000);
+
+        let b0 = snapshot_external_cgroups_in_root(
+            dir.path(),
+            Some(self_cg),
+            self_pid,
+            Some(1000),
+            &[],
+            &empty_set,
+            &empty_set,
+        );
+        let self_dir = cgroup_path_from_rel(dir.path(), self_cg);
+        assert!(
+            b0.scanned_parents.contains(&self_dir),
+            "Block-0 snapshot must scan self_cgroup for persistent leaf scopes"
+        );
+        assert_eq!(
+            lookup_prev_external_total(
+                Some((&b0, 2.0)),
+                &self_dir,
+                |s| &s.cpu_totals_usec,
+                |s| &s.ancestor_cpu_totals_usec,
+            ),
+            Some((500_000, 2.0))
+        );
+
+        let mut state = MidBlockPsiState::default();
+        state.anchor_block_start(t0, b0);
+        let mut live_snap = ExternalCgroupPsiSnapshot::default();
+        live_snap
+            .own_sut_cpu_totals_usec
+            .insert(app_slice.join(p1), 600_000);
+        state.push_sliding_snapshot(t1, live_snap);
+        state.record_disappeared_own_suts(t2, dir.path(), &BTreeSet::new(), |_| (650_000, 0));
+        let recorded = state.completed_scopes_since(Some(t0));
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].cgroup_dir, app_slice.join(p1));
+        assert_eq!(recorded[0].cpu_total_usec, 650_000);
     }
 
     #[test]
@@ -4365,12 +5580,20 @@ IpExt: 0 99999
         let recent_parents = ["/user.slice/user-1000.slice/user@1000.service/app.slice".to_owned()];
         let empty_set = BTreeSet::new();
 
-        let restricted = app_slice.join("restricted.service/cpu.pressure");
+        let restricted_dir = app_slice.join("restricted.service");
+        let restricted = restricted_dir.join("cpu.pressure");
         write_psi_pair(
-            &app_slice.join("restricted.service"),
+            &restricted_dir,
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
             "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
         );
+        // Even if `cgroup.events` reads `populated 0` (recently-emptied cgroup whose
+        // pressure counters may still be hot), `EACCES` MUST still fail closed!
+        std::fs::write(
+            restricted_dir.join("cgroup.events"),
+            "populated 0\nfrozen 0\n",
+        )
+        .expect("write cgroup.events");
         std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000))
             .expect("chmod 000 cpu.pressure");
         let is_denied = std::fs::read_to_string(&restricted).is_err();
@@ -4392,7 +5615,7 @@ IpExt: 0 99999
             assert_eq!(
                 denied.cpu_psi_some_avg10,
                 Some(7.75),
-                "partial EACCES on any live non-empty external cgroup must fail closed to host_cpu_psi"
+                "partial EACCES on any external cgroup (even populated 0) must fail closed to host_cpu_psi"
             );
         }
         std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o644))

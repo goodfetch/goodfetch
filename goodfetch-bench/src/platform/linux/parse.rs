@@ -96,6 +96,27 @@ pub fn parse_psi_some_metrics(raw: &str) -> Option<PsiSomeMetrics> {
     })
 }
 
+/// Converts a cumulative PSI `some total=<usec>` delta observed over
+/// `elapsed_secs` into a 10-second-window percentage (`delta_usec /
+/// (elapsed_secs.max(10.0) * 10_000.0)`), clamped to `[0.0, 100.0]`.
+///
+/// Sliding baselines refresh every `2.5s` during cold and warm trials so
+/// `elapsed_secs` stays `<= 10.0`, converting any unticked `<2s` burst or
+/// exited transient external cgroup into an exact 10s-window rate without
+/// over-inflating decaying sub-threshold noise (#4743).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "cgroup PSI stall microsecond deltas fit cleanly inside f64"
+)]
+#[must_use]
+pub fn psi_delta_usec_to_pct(delta_usec: u64, elapsed_secs: f64) -> f64 {
+    if delta_usec == 0 || !elapsed_secs.is_finite() || elapsed_secs < 0.0 {
+        return 0.0;
+    }
+    let window_secs = elapsed_secs.max(10.0);
+    ((delta_usec as f64) / (window_secs * 10_000.0)).clamp(0.0, 100.0)
+}
+
 /// Computes the effective 10-second PSI `avg10` pressure of an external Linux
 /// cgroup by combining its kernel-maintained `avg10` EMA with a rate bound from
 /// its cumulative `total=<usec>` delta since a previous probe snapshot (#4743).
@@ -103,14 +124,10 @@ pub fn parse_psi_some_metrics(raw: &str) -> Option<PsiSomeMetrics> {
 /// Linux updates each cgroup's `avg10` on an independent 2-second timer, so a
 /// newly started or freshly spiking external cgroup can still read `avg10=0.00`
 /// for up to 2 seconds while `total=<usec>` has already jumped. Computing
-/// `delta_usec / (elapsed_secs.max(10.0) * 10_000.0)` converts a cumulative
+/// `psi_delta_usec_to_pct(delta_usec, elapsed_secs)` converts a cumulative
 /// stall delta into an exact 10-second-window percentage for short intervals
 /// (`elapsed_secs <= 10s`) and an average stall rate over longer intervals
-/// without ever inflating steady sub-threshold activity.
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "cgroup PSI stall microsecond deltas fit cleanly inside f64"
-)]
+/// without ever inflating steady or decaying sub-threshold activity.
 #[must_use]
 pub fn effective_external_cgroup_psi_avg10(
     current: PsiSomeMetrics,
@@ -127,21 +144,7 @@ pub fn effective_external_cgroup_psi_avg10(
         && elapsed_secs >= 0.0
     {
         let delta_usec = current.total_usec.saturating_sub(prev);
-        let window_secs = elapsed_secs.max(10.0);
-        let interval_rate_pct = ((delta_usec as f64) / (window_secs * 10_000.0)).clamp(0.0, 100.0);
-        // Over intervals > 10s, a fresh unticked <2s tail burst (while avg10 has not
-        // yet ticked) would be diluted by `elapsed_secs`. Subtract the stall budget
-        // already explained by `avg10` over `elapsed_secs`, and evaluate any residual
-        // unticked stall against the 10-second PSI window so steady <2% noise never
-        // false-triggers while a 550ms-1150ms tail burst still breaches.
-        let unticked_tail_pct = if elapsed_secs > 10.0 {
-            let explained_usec = (avg10 * elapsed_secs * 10_000.0).max(0.0);
-            let unexplained_usec = (delta_usec as f64 - explained_usec).max(0.0);
-            (unexplained_usec / 100_000.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        };
-        return avg10.max(interval_rate_pct).max(unticked_tail_pct);
+        return avg10.max(psi_delta_usec_to_pct(delta_usec, elapsed_secs));
     }
     avg10
 }
@@ -698,6 +701,9 @@ fn match_exact_binary(name: &str) -> Option<&'static str> {
         ("g++", "g++"),
         ("clang", "clang"),
         ("clang++", "clang++"),
+        ("cc", "cc"),
+        ("c++", "c++"),
+        ("ld", "ld"),
         ("ld.lld", "ld.lld"),
         ("ld.bfd", "ld.bfd"),
         ("ld.gold", "ld.gold"),
@@ -711,11 +717,11 @@ fn match_exact_binary(name: &str) -> Option<&'static str> {
             return Some(canonical);
         }
     }
-    if matches!(unversioned, "lld" | "ld64.lld") {
-        return Some(if unversioned == "lld" {
-            "lld"
-        } else {
-            "ld64.lld"
+    if matches!(unversioned, "lld" | "rust-lld" | "ld64.lld") {
+        return Some(match unversioned {
+            "lld" => "lld",
+            "rust-lld" => "rust-lld",
+            _ => "ld64.lld",
         });
     }
     CONFLICTING_EXACT_BINARIES
@@ -1189,6 +1195,8 @@ fn is_package_runner_value_option(arg: &str) -> bool {
             | "--no-group"
             | "--env-file"
             | "--prefix"
+            | "-w"
+            | "--workspace"
     )
 }
 
@@ -1799,26 +1807,28 @@ mod tests {
         assert!(
             (effective_external_cgroup_psi_avg10(ticked, Some(1_000_000), 2.5) - 4.2).abs() < 1e-9
         );
-        // Unticked <2s tail burst after a 30s-60s quiet block MUST NOT be diluted below 2.0%.
-        let tail_30s = PsiSomeMetrics {
+        // Unticked <2s tail burst inside the <=10s sliding baseline window MUST NOT be diluted.
+        let tail_10s = PsiSomeMetrics {
             avg10: 0.0,
             total_usec: 1_550_000,
         };
         assert!(
-            (effective_external_cgroup_psi_avg10(tail_30s, Some(1_000_000), 30.0) - 5.5).abs()
+            (effective_external_cgroup_psi_avg10(tail_10s, Some(1_000_000), 10.0) - 5.5).abs()
                 < 1e-9,
-            "550ms unticked tail burst on 30s block must report 5.5%, got {}",
-            effective_external_cgroup_psi_avg10(tail_30s, Some(1_000_000), 30.0)
+            "550ms unticked tail burst on <=10s sliding window must report 5.5%, got {}",
+            effective_external_cgroup_psi_avg10(tail_10s, Some(1_000_000), 10.0)
         );
-        let tail_60s = PsiSomeMetrics {
+        // Decaying sub-threshold early noise (e.g. 1.0% for 20s then 0.0% for 10s, avg10=0.0%)
+        // MUST NOT false-trigger above 2.0% when elapsed > 10s.
+        let decaying_30s = PsiSomeMetrics {
             avg10: 0.0,
-            total_usec: 2_150_000,
+            total_usec: 1_210_000,
         };
         assert!(
-            (effective_external_cgroup_psi_avg10(tail_60s, Some(1_000_000), 60.0) - 11.5).abs()
+            (effective_external_cgroup_psi_avg10(decaying_30s, Some(1_000_000), 30.0) - 0.7).abs()
                 < 1e-9,
-            "1150ms unticked tail burst on 60s block must report 11.5%, got {}",
-            effective_external_cgroup_psi_avg10(tail_60s, Some(1_000_000), 60.0)
+            "210ms decaying sub-threshold noise over 30s must report 0.7%, got {}",
+            effective_external_cgroup_psi_avg10(decaying_30s, Some(1_000_000), 30.0)
         );
         // Steady 1.5% background noise over 60s (900ms total, avg10=1.45%) must stay <= 2.0%.
         let steady_60s = PsiSomeMetrics {
@@ -1980,6 +1990,12 @@ mod tests {
             (&["bun", "run", "test:unit"], Some("bun"), "bun"),
             (&["pnpm", "run", "test:e2e"], Some("pnpm"), "pnpm"),
             (&["npm", "run", "build:prod"], Some("npm"), "npm"),
+            (&["npm", "-w", "pkg", "run", "build"], Some("npm"), "npm"),
+            (
+                &["npm", "--workspace", "pkg", "run", "test"],
+                Some("npm"),
+                "npm",
+            ),
             (&["yarn", "run", "lint:fix"], Some("yarn"), "yarn"),
         ];
         for &(argv, comm, expected) in flagged {
@@ -2006,11 +2022,23 @@ mod tests {
                 "biome",
             ),
             (&["cc", "-O2", "foo.c"], Some("cc"), "cc"),
+            (&["aarch64-linux-gnu-cc", "-O2", "foo.c"], None, "cc"),
+            (&["x86_64-linux-gnu-c++", "-O2", "foo.cc"], None, "c++"),
             (&["x86_64-linux-gnu-gcc-13", "-O2", "a.c"], None, "gcc"),
             (&["aarch64-linux-gnu-clang-18", "-O2", "a.c"], None, "clang"),
             (&["x86_64-linux-gnu-g++-13", "-O2", "a.cc"], None, "g++"),
             (&["ld.lld-18", "a.o"], None, "ld.lld"),
             (&["x86_64-linux-gnu-ld.lld-18", "a.o"], None, "ld.lld"),
+            (&["x86_64-linux-gnu-ld", "a.o"], None, "ld"),
+            (
+                &[
+                    "/Users/jb/.rustup/toolchains/1.99/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/rust-lld",
+                    "-flavor",
+                    "gnu",
+                ],
+                Some("rust-lld"),
+                "rust-lld",
+            ),
             (
                 &["uv", "tool", "run", "pytest", "tests/"],
                 Some("uv"),

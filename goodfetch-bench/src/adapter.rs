@@ -603,14 +603,16 @@ impl WarmAdapterSession {
     }
 
     /// Sends one `run` trial to the warm session and waits for the matching `done`
-    /// message, collecting whole-tree resource deltas and atomically killing the
-    /// process tree on timeout.
+    /// message, collecting whole-tree resource deltas, refreshing the sliding
+    /// mid-block external PSI baseline on `>=2.5s` intervals, and atomically
+    /// killing the process tree on timeout.
     ///
     /// # Errors
     ///
     /// Returns [`AdapterError`] if writing to stdin fails.
     pub fn run_trial(
         &mut self,
+        backend: &dyn HostBackend,
         attempt_id: &str,
         spec: &AdapterTrialSpec,
     ) -> Result<AdapterTrialExecution, AdapterError> {
@@ -625,11 +627,12 @@ impl WarmAdapterSession {
         let started = Instant::now();
         let deadline = started + Duration::from_millis(spec.timeout_ms.max(1_000));
         let mut last_tick = started;
+        let mut last_psi_refresh = started;
 
         loop {
             let now = Instant::now();
             if now >= deadline {
-                let survivors = self.force_kill();
+                let survivors = self.force_kill_recording(Some(backend));
                 let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
                 return Ok(warm_timeout_execution(
                     attempt_id,
@@ -647,13 +650,14 @@ impl WarmAdapterSession {
                         .as_secs_f64();
                     self.containment
                         .sample_tick(self.root_pid, &mut sampler, dt);
+                    self.containment.flush_exited_container_psi(backend);
                     let usage = self
                         .containment
                         .finish_trial(self.root_pid, sampler, wall_seconds);
                     return Ok(decode_warm_done_line(attempt_id, &raw_line, usage));
                 }
                 Ok(Err(io_err)) => {
-                    let survivors = self.force_kill();
+                    let survivors = self.force_kill_recording(Some(backend));
                     let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
                     return Ok(warm_pipe_failure(
                         usage,
@@ -667,9 +671,16 @@ impl WarmAdapterSession {
                     last_tick = tick;
                     self.containment
                         .sample_tick(self.root_pid, &mut sampler, dt);
+                    if tick.saturating_duration_since(last_psi_refresh)
+                        >= crate::platform::linux::BASELINE_ADVANCE_MIN_INTERVAL
+                    {
+                        last_psi_refresh = tick;
+                        self.containment.flush_exited_container_psi(backend);
+                        backend.refresh_mid_block_baseline();
+                    }
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    let survivors = self.force_kill();
+                    let survivors = self.force_kill_recording(Some(backend));
                     let usage = sampler.finish_without_cpu(started.elapsed().as_secs_f64());
                     return Ok(warm_pipe_failure(
                         usage,
@@ -781,14 +792,23 @@ impl WarmAdapterSession {
     }
 
     fn force_kill(&mut self) -> u32 {
+        self.force_kill_recording(None)
+    }
+
+    fn force_kill_recording(&mut self, backend: Option<&dyn HostBackend>) -> u32 {
         if self.closed {
             return 0;
         }
         self.stdin.take();
         self.containment.record_live_pids(self.root_pid);
+        self.containment.sample_psi_totals();
         let survivors = self
             .containment
             .terminate_all(self.root_pid, &mut self.child);
+        self.containment.sample_psi_totals();
+        if let Some(backend) = backend {
+            self.containment.report_all_completed_psi(backend);
+        }
         self.closed = true;
         self.join_reader();
         survivors
@@ -1055,8 +1075,9 @@ mod os_warm {
         CgroupCpuStat, ProcPidCpuTicks, collect_proc_descendants, discover_scope_cgroup,
         format_allowed_cpus, is_pid_alive_not_zombie, kill_cgroup_unit,
         proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat, read_cgroup_memory_peak_bytes,
-        read_cgroup_pids, read_cgroup_working_set_bytes, sample_pids_cpu_ticks, sample_pids_smaps,
-        send_sigkill, send_sigkill_pgroup,
+        read_cgroup_pids, read_cgroup_psi_totals, read_cgroup_working_set_bytes,
+        sample_pids_cpu_ticks, sample_pids_smaps, send_sigkill, send_sigkill_pgroup,
+        track_conmon_containers_for_pids,
     };
     use crate::types::{
         CpuUsage, ExecutionClass, HostError, MemorySample, Metric, MissingReason,
@@ -1080,6 +1101,10 @@ mod os_warm {
             unit_name: String,
             cgroup_dir: Option<PathBuf>,
             seen_pids: BTreeSet<u32>,
+            max_cpu_psi_total: u64,
+            max_io_psi_total: u64,
+            checked_conmon_pids: BTreeSet<u32>,
+            tracked_container_cgroups: BTreeMap<PathBuf, (u64, u64)>,
         },
         ProcFallback {
             partial_reason: String,
@@ -1221,6 +1246,10 @@ mod os_warm {
                                 unit_name,
                                 cgroup_dir: None,
                                 seen_pids: BTreeSet::from([root_pid]),
+                                max_cpu_psi_total: 0,
+                                max_io_psi_total: 0,
+                                checked_conmon_pids: BTreeSet::new(),
+                                tracked_container_cgroups: BTreeMap::new(),
                             },
                         ))
                     }
@@ -1387,6 +1416,7 @@ mod os_warm {
                 unit_name,
                 cgroup_dir,
                 seen_pids,
+                ..
             } = self
             else {
                 return Ok(());
@@ -1457,6 +1487,10 @@ mod os_warm {
                 Self::CgroupV2 {
                     cgroup_dir,
                     seen_pids,
+                    max_cpu_psi_total,
+                    max_io_psi_total,
+                    checked_conmon_pids,
+                    tracked_container_cgroups,
                     ..
                 } => {
                     if let Some(cg) = cgroup_dir.as_deref() {
@@ -1477,10 +1511,17 @@ mod os_warm {
                                     .map_or(peak, |prev| prev.max(peak)),
                             );
                         }
+                        let (scope_cpu, scope_io) = read_cgroup_psi_totals(cg);
+                        *max_cpu_psi_total = (*max_cpu_psi_total).max(scope_cpu);
+                        *max_io_psi_total = (*max_io_psi_total).max(scope_io);
                         let cg_pids = read_cgroup_pids(cg);
-                        for &pid in &cg_pids {
-                            seen_pids.insert(pid);
-                        }
+                        seen_pids.extend(cg_pids.iter().copied());
+                        track_conmon_containers_for_pids(
+                            cg,
+                            &cg_pids,
+                            checked_conmon_pids,
+                            tracked_container_cgroups,
+                        );
                         cg_pids
                     } else {
                         Vec::new()
@@ -1574,6 +1615,68 @@ mod os_warm {
                 }
             };
             sampler.into_usage(cpu, wall_seconds)
+        }
+
+        pub(super) fn sample_psi_totals(&mut self) {
+            if let Self::CgroupV2 {
+                cgroup_dir,
+                max_cpu_psi_total,
+                max_io_psi_total,
+                tracked_container_cgroups,
+                ..
+            } = self
+            {
+                if let Some(cg) = cgroup_dir.as_deref() {
+                    let (cpu, io) = read_cgroup_psi_totals(cg);
+                    *max_cpu_psi_total = (*max_cpu_psi_total).max(cpu);
+                    *max_io_psi_total = (*max_io_psi_total).max(io);
+                }
+                for (container_dir, (c_cpu, c_io)) in tracked_container_cgroups.iter_mut() {
+                    let (cur_cpu, cur_io) = read_cgroup_psi_totals(container_dir);
+                    *c_cpu = (*c_cpu).max(cur_cpu);
+                    *c_io = (*c_io).max(cur_io);
+                }
+            }
+        }
+
+        pub(super) fn flush_exited_container_psi(&mut self, backend: &dyn HostBackend) {
+            let Self::CgroupV2 {
+                tracked_container_cgroups,
+                ..
+            } = self
+            else {
+                return;
+            };
+            let exited: Vec<PathBuf> = tracked_container_cgroups
+                .keys()
+                .filter(|dir| !dir.is_dir())
+                .cloned()
+                .collect();
+            for dir in exited {
+                if let Some((cpu, io)) = tracked_container_cgroups.remove(&dir) {
+                    backend.record_completed_sut_cgroup(&dir, cpu, io);
+                }
+            }
+        }
+
+        pub(super) fn report_all_completed_psi(&mut self, backend: &dyn HostBackend) {
+            let Self::CgroupV2 {
+                cgroup_dir,
+                max_cpu_psi_total,
+                max_io_psi_total,
+                tracked_container_cgroups,
+                ..
+            } = self
+            else {
+                return;
+            };
+            if let Some(cg) = cgroup_dir.as_deref() {
+                backend.record_completed_sut_cgroup(cg, *max_cpu_psi_total, *max_io_psi_total);
+            }
+            for (dir, &(cpu, io)) in tracked_container_cgroups.iter() {
+                backend.record_completed_sut_cgroup(dir, cpu, io);
+            }
+            tracked_container_cgroups.clear();
         }
 
         pub(super) fn record_live_pids(&mut self, root_pid: u32) {
@@ -1852,6 +1955,12 @@ mod os_warm {
                 send_sigkill(pid);
             }
         }
+
+        pub(super) fn sample_psi_totals(&mut self) {}
+
+        pub(super) fn flush_exited_container_psi(&mut self, _backend: &dyn HostBackend) {}
+
+        pub(super) fn report_all_completed_psi(&mut self, _backend: &dyn HostBackend) {}
     }
 }
 
@@ -1959,6 +2068,12 @@ mod os_warm {
         }
 
         pub(super) fn record_live_pids(&mut self, _root_pid: u32) {}
+
+        pub(super) fn sample_psi_totals(&mut self) {}
+
+        pub(super) fn flush_exited_container_psi(&mut self, _backend: &dyn HostBackend) {}
+
+        pub(super) fn report_all_completed_psi(&mut self, _backend: &dyn HostBackend) {}
 
         pub(super) fn count_surviving_descendants(&self, root_pid: u32) -> u32 {
             let snap = sample_job_snapshot(self.job_handle);

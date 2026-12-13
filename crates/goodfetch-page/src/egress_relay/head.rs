@@ -14,14 +14,15 @@ pub(crate) const HEAD_LIMIT: usize = 16 * 1024;
 const FIELD_LIMIT: usize = 128;
 
 /// The header fields that concern only the connection to the relay, never
-/// sent on (RFC 9110, section 7.6.1), and the browser's credentials for
-/// the relay.
-const HOP_BY_HOP: [&str; 7] = [
+/// sent on (RFC 9110, sections 6.5 and 7.6.1; `"trailers"` kept for RFC 2616
+/// compatibility), and the browser's credentials for the relay.
+const HOP_BY_HOP: [&str; 8] = [
     "connection",
     "keep-alive",
     "proxy-authorization",
     "proxy-connection",
     "te",
+    "trailer",
     "trailers",
     "upgrade",
 ];

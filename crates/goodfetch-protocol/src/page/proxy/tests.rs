@@ -4,7 +4,9 @@
 use rstest::rstest;
 use serde_json::json;
 
-use super::{PROXY_COUNTRY, PROXY_PROVIDER_SHAPE, ProxyProviderConfiguration, ProxyScheme};
+use super::{
+    PROXY_COUNTRY, PROXY_PROVIDER_SHAPE, ProxyProviderConfiguration, ProxyScheme, ProxyServer,
+};
 
 /// `proxy.country` takes only a code ISO 3166-1 assigns, in either case,
 /// so a code that names no country is refused when the setting is read,
@@ -149,4 +151,30 @@ fn a_providers_sticky_ip_lock_is_an_optional_boolean_defaulting_to_false(
     let prop = &schema["properties"]["sticky_ip_lock"];
     assert_eq!(prop["type"], json!("boolean"));
     assert_eq!(prop["default"], json!(false));
+}
+
+/// Embedded userinfo in a proxy URL never leaks into `ProxyServer::parse`
+/// errors, regardless of whether the scheme is valid, unknown, `socks4`, or
+/// omitted (spec #4615, ticket #4625).
+///
+/// Covers: setting:proxy.server
+#[rstest]
+#[case::unknown_tls_scheme("tls://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
+#[case::unknown_ftp_scheme("ftp://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
+#[case::unknown_compound_scheme("https+tls://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
+#[case::missing_scheme("alice:SUPER_SECRET_CANARY@proxy.example:8443")]
+#[case::socks4_scheme("socks4://alice:SUPER_SECRET_CANARY@proxy.example:1080")]
+#[case::https_scheme("https://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
+#[case::http_scheme("http://alice:SUPER_SECRET_CANARY@proxy.example:3128")]
+fn proxy_server_parse_never_leaks_embedded_credentials_in_error(#[case] raw: &str) {
+    let err = ProxyServer::parse(raw).expect_err("URL carrying embedded credentials must fail");
+
+    assert!(
+        !err.contains("SUPER_SECRET_CANARY") && !err.contains("alice"),
+        "error leaked embedded credentials for `{raw}`: `{err}`"
+    );
+    assert!(
+        err.contains("proxy.username") && err.contains("proxy.password"),
+        "expected credential guidance in error for `{raw}`, got `{err}`"
+    );
 }

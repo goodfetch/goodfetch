@@ -180,7 +180,15 @@ impl Upstream {
             let connecting = async {
                 let tcp = TcpStream::connect(*address).await?;
                 match tls {
-                    Some(tls) => Leg::tls(tcp, &tls.host, Arc::clone(&tls.config)).await,
+                    Some(tls) => Leg::tls(tcp, &tls.host, Arc::clone(&tls.config))
+                        .await
+                        .inspect_err(|error| {
+                            tracing::warn!(
+                                %error,
+                                proxy = %tls.host,
+                                "the proxy relay could not open TLS to the upstream proxy"
+                            );
+                        }),
                     None => Ok(Leg::Plain(tcp)),
                 }
             };

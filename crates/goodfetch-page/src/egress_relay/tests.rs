@@ -2310,7 +2310,7 @@ async fn auth_probe_challenges_without_credentials_and_answers_ok_with_credentia
 
 /// Plain HTTP requests relayed by the egress relay strip every static
 /// hop-by-hop header (`connection`, `keep-alive`, `proxy-authorization`,
-/// `proxy-connection`, `te`, `trailers`, `upgrade`) and every header field
+/// `proxy-connection`, `te`, `trailer`, `trailers`, `upgrade`) and every header field
 /// nominated in `Connection` or `Proxy-Connection` (single, comma-separated,
 /// trimmed, mixed-case, and repeated), while preserving `Host`,
 /// `Content-Length`, `Transfer-Encoding`, and end-to-end headers.
@@ -2329,6 +2329,7 @@ fn plain_http_requests_strip_static_and_connection_nominated_hop_by_hop_headers(
             "Proxy-Connection: keep-alive, X-Proxy-Hop\r\n",
             "Keep-Alive: timeout=5\r\n",
             "TE: trailers\r\n",
+            "Trailer: X-Checksum\r\n",
             "Trailers: X-Trailer\r\n",
             "Upgrade: h2c\r\n",
             "x-hop-one: leak-1\r\n",
@@ -2450,6 +2451,7 @@ async fn upstream_connect_response_strips_static_and_connection_nominated_hop_he
         "Proxy-Connection: X-Proxy-Hop\r\n",
         "Keep-Alive: timeout=10\r\n",
         "TE: trailers\r\n",
+        "Trailer: X-Checksum\r\n",
         "Trailers: X-Trailer\r\n",
         "Upgrade: h2c\r\n",
         "X-Upstream-Hop: secret-1\r\n",

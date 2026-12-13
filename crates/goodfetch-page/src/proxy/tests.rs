@@ -20,8 +20,8 @@ use goodfetch_engine::net_error::NetError;
 use goodfetch_test_support::{Outcome, Refusal, Runner, SsrfCase, SsrfTable};
 
 use super::{
-    Answer, Party, SessionProxy, configured_driver, party, proxy_addresses, relay_unavailable,
-    too_long_for_socks5,
+    Answer, Party, SessionProxy, configured_driver, parse_sdk_proxy_server, party, proxy_addresses,
+    relay_unavailable, too_long_for_socks5,
 };
 
 /// A Session's proxy at `server`, with `bypass`, and no relay or limits.
@@ -516,4 +516,51 @@ fn configured_driver_refuses_sticky_ip_lock_on_unsupported_providers(
             err.message()
         );
     }
+}
+
+/// `parse_sdk_proxy_server` never leaks embedded userinfo from an invalid or
+/// unknown-scheme URL into either the returned `CallError` message or its
+/// `ProxyHandlerFailedDetails.exception_message` (spec #4615, ticket #4625).
+///
+/// Covers: setting:proxy.server
+#[rstest]
+#[case::unknown_tls_scheme("tls://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
+#[case::unknown_ftp_scheme("ftp://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
+#[case::missing_scheme("alice:SUPER_SECRET_CANARY@proxy.example:8443")]
+#[case::https_scheme("https://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
+fn parse_sdk_proxy_server_never_leaks_embedded_credentials(#[case] raw: &str) {
+    use goodfetch_engine::CallError;
+    use goodfetch_protocol::plugin::kinds::{PROXY_HANDLER_FAILED, ProxyHandlerFailedDetails};
+
+    let handler_failed = |reason: &str| {
+        CallError::new(
+            &PROXY_HANDLER_FAILED,
+            format!("Proxy provider SDK handler `custom` failed: {reason}"),
+            &ProxyHandlerFailedDetails {
+                handler: "custom".to_owned(),
+                exception_type: None,
+                exception_message: Some(reason.to_owned()),
+                exception_stack: None,
+            },
+        )
+    };
+
+    let err = parse_sdk_proxy_server("custom", raw, &handler_failed)
+        .expect_err("URL carrying embedded credentials must be refused");
+    let exception_message = err
+        .details()
+        .and_then(|d| d.get("exception_message"))
+        .and_then(serde_json::Value::as_str)
+        .expect("ProxyHandlerFailedDetails must carry exception_message");
+
+    assert_eq!(err.code(), PROXY_HANDLER_FAILED.name);
+    assert!(
+        !err.message().contains("SUPER_SECRET_CANARY") && !err.message().contains("alice"),
+        "CallError message leaked credentials: {}",
+        err.message()
+    );
+    assert!(
+        !exception_message.contains("SUPER_SECRET_CANARY") && !exception_message.contains("alice"),
+        "exception_message leaked credentials: {exception_message}"
+    );
 }

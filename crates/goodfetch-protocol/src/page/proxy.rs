@@ -90,6 +90,14 @@ impl ProxyServer {
     /// four, `socks4` among them, credentials in the URL, a path, or no
     /// host.
     pub fn parse(text: &str) -> Result<Self, String> {
+        // Refuse embedded userinfo before echoing `text` in any error so a
+        // secret on an unknown or omitted scheme never leaks into errors, logs,
+        // or handler failure details.
+        if text.contains('@') {
+            return Err(
+                "a proxy URL never carries credentials: give them as `proxy.username` and `proxy.password`, the password a Secret reference".to_owned(),
+            );
+        }
         let Some((scheme, rest)) = text.split_once("://") else {
             return Err(format!("{SCHEMES}, found `{text}`"));
         };
@@ -106,11 +114,6 @@ impl ProxyServer {
             _ => return Err(format!("{SCHEMES}, found `{text}`")),
         };
         let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.contains('@') {
-            return Err(
-                "a proxy URL never carries credentials: give them as `proxy.username` and `proxy.password`, the password a Secret reference".to_owned(),
-            );
-        }
         if authority.contains(['/', '?', '#']) {
             return Err(format!(
                 "a proxy URL names only a host and a port, found `{text}`"

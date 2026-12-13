@@ -564,10 +564,10 @@ async fn a_client_that_sends_no_head_is_dropped_at_the_head_deadline() {
 }
 
 /// Cross-tier full-header hygiene: the Session proxy relay strips static
-/// hop-by-hop headers (`Keep-Alive`, `Proxy-Connection`, `TE`, `Trailers`,
-/// `Upgrade`), `Connection`- and `Proxy-Connection`-nominated headers, and the
-/// client's relay `Proxy-Authorization` credentials on forwarded plain HTTP
-/// requests for both HTTP and SOCKS5 upstreams.
+/// hop-by-hop headers (`Keep-Alive`, `Proxy-Connection`, `TE`, `Trailer`,
+/// `Trailers`, `Upgrade`), `Connection`- and `Proxy-Connection`-nominated
+/// headers, and the client's relay `Proxy-Authorization` credentials on
+/// forwarded plain HTTP requests for both HTTP and SOCKS5 upstreams.
 #[tokio::test]
 async fn proxy_relay_strips_hop_by_hop_nominated_and_relay_auth_headers_across_modes() {
     let env = TestEnv::new();
@@ -616,6 +616,7 @@ async fn proxy_relay_strips_hop_by_hop_nominated_and_relay_auth_headers_across_m
             "Proxy-Connection: keep-alive, X-Proxy-Leak\r\n",
             "Keep-Alive: timeout=5\r\n",
             "TE: trailers\r\n",
+            "Trailer: X-Checksum\r\n",
             "Trailers: X-Trail\r\n",
             "Upgrade: h2c\r\n",
             "X-Relay-Leak: secret\r\n",
@@ -665,6 +666,77 @@ async fn proxy_relay_strips_hop_by_hop_nominated_and_relay_auth_headers_across_m
         !forwarded_socks
             .to_ascii_lowercase()
             .contains("proxy-authorization")
+    );
+
+    owner.cancel();
+}
+
+/// Upstream HTTP `CONNECT` error responses relayed by the Session proxy relay
+/// strip static hop-by-hop headers (including RFC 9110 singular `Trailer`) and
+/// `Connection`- / `Proxy-Connection`-nominated headers before returning the
+/// response head to the client.
+#[tokio::test]
+async fn proxy_relay_strips_hop_by_hop_and_nominated_headers_on_connect_response() {
+    let env = TestEnv::new();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let (_, refusals) = audit(&env, &owner);
+    let relay_password = "relay-connect-hygiene";
+    let relay_auth = basic(USERNAME, relay_password);
+    let upstream_auth = basic("provider-user", "provider-secret");
+
+    let connect_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let connect_addr = connect_listener.local_addr().unwrap();
+    owner.spawn(async move {
+        if let Ok((mut stream, _)) = connect_listener.accept().await {
+            let _ = read_http_head(&mut stream).await;
+            let _ = stream
+                .write_all(
+                    concat!(
+                        "HTTP/1.1 502 Bad Gateway\r\n",
+                        "Connection: X-Upstream-Hop\r\n",
+                        "Proxy-Connection: X-Proxy-Hop\r\n",
+                        "Keep-Alive: timeout=5\r\n",
+                        "TE: trailers\r\n",
+                        "Trailer: X-Checksum\r\n",
+                        "Trailers: X-Trail\r\n",
+                        "Upgrade: h2c\r\n",
+                        "X-Upstream-Hop: secret-1\r\n",
+                        "X-Proxy-Hop: secret-2\r\n",
+                        "Proxy-Status: provider; error=connection_refused\r\n",
+                        "X-Error-Description: session expired\r\n",
+                        "Content-Length: 19\r\n",
+                        "\r\n",
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    let connect_upstream = upstream(
+        connect_addr,
+        Mode::Http {
+            authorization: Some(SecretString::from(upstream_auth)),
+            tls: None,
+        },
+        relay_password,
+        refusals,
+    );
+    let connect_answer = through(
+        &connect_upstream,
+        &connect_to("site.test:443", Some(&relay_auth)),
+        b"",
+    )
+    .await;
+    assert_eq!(
+        connect_answer,
+        concat!(
+            "HTTP/1.1 502 Bad Gateway\r\n",
+            "Proxy-Status: provider; error=connection_refused\r\n",
+            "X-Error-Description: session expired\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n",
+            "\r\n"
+        )
     );
 
     owner.cancel();
@@ -1083,20 +1155,19 @@ const TLS_CONNECT_OK: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
 /// Upload payload sent through the metered `https://` `CONNECT` tunnel.
 const TLS_UPLOAD: &[u8] = b"hello-tls";
 
-/// Spawns a loopback TLS proxy that answers one `CONNECT` with
-/// [`TLS_CONNECT_OK`], reads [`TLS_UPLOAD`], and writes `download_bytes` bytes
-/// back (ignoring early close on a `Limit` cutoff), recording the raw `CONNECT`
-/// head length.
-async fn spawn_tls_metered_connect_proxy(
+/// Spawns a loopback TLS proxy that accepts one `CONNECT`, records the raw
+/// `CONNECT` head, answers [`TLS_CONNECT_OK`], reads [`TLS_UPLOAD`], and writes
+/// `download_bytes` bytes back (ignoring early close on a `Limit` cutoff).
+async fn spawn_tls_capture_proxy(
     owner: &TaskOwner,
     server_config: Arc<rustls::ServerConfig>,
     download_bytes: usize,
-) -> (SocketAddr, Arc<AtomicUsize>) {
+) -> (SocketAddr, Arc<Mutex<Option<String>>>) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
-    let seen_head_len = Arc::new(AtomicUsize::new(0));
-    let seen_head_writer = Arc::clone(&seen_head_len);
+    let seen_head = Arc::new(Mutex::new(None::<String>));
+    let seen_head_writer = Arc::clone(&seen_head);
     owner.spawn(async move {
         let Ok((tcp, _)) = listener.accept().await else {
             return;
@@ -1107,7 +1178,7 @@ async fn spawn_tls_metered_connect_proxy(
         let Some(head) = read_http_head(&mut tls).await else {
             return;
         };
-        seen_head_writer.store(head.len(), Ordering::Relaxed);
+        *seen_head_writer.lock().await = Some(head);
         if tls.write_all(TLS_CONNECT_OK).await.is_err() || tls.flush().await.is_err() {
             return;
         }
@@ -1120,7 +1191,7 @@ async fn spawn_tls_metered_connect_proxy(
         let _ = tls.flush().await;
         let _ = tls.shutdown().await;
     });
-    (addr, seen_head_len)
+    (addr, seen_head)
 }
 
 /// Handler for [`HTTPS_RELAY_USAGE`].
@@ -1172,8 +1243,7 @@ async fn https_relay_usage(params: Value, context: CallContext) -> Result<Value,
         .with_trusted_cas(TLS_PROXY_HOST, vec![ca_der.into()])
         .unwrap();
     let client_config = Arc::new(trust.client_config(Clock::system(), None));
-    let (addr, seen_head_len) =
-        spawn_tls_metered_connect_proxy(&owner, server_config, download_bytes).await;
+    let (addr, seen_head) = spawn_tls_capture_proxy(&owner, server_config, download_bytes).await;
 
     let relay_password = "relay-usage-tls";
     let relay_auth = basic(USERNAME, relay_password);
@@ -1203,10 +1273,11 @@ async fn https_relay_usage(params: Value, context: CallContext) -> Result<Value,
     let refusal_code = usage.refusal().map(|error| error.code().to_owned());
     drop(usage);
 
+    let upstream_connect_head_bytes = seen_head.lock().await.as_deref().map_or(0, str::len);
     Ok(json!({
         "connect_head": connect_head,
         "received_bytes": tail.len(),
-        "upstream_connect_head_bytes": seen_head_len.load(Ordering::Relaxed),
+        "upstream_connect_head_bytes": upstream_connect_head_bytes,
         "refusal_code": refusal_code,
     }))
 }
@@ -1454,44 +1525,6 @@ async fn connect_via_loopback_relay(
         let _ = client.read_to_end(&mut tail).await;
     }
     (head, tail)
-}
-
-/// Spawns a loopback TLS proxy that accepts one connection, records the raw
-/// `CONNECT` head, answers `200`, reads [`TLS_UPLOAD`], and sends `download_bytes`.
-async fn spawn_tls_capture_proxy(
-    owner: &TaskOwner,
-    server_config: Arc<rustls::ServerConfig>,
-    download_bytes: usize,
-) -> (SocketAddr, Arc<Mutex<Option<String>>>) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
-    let seen_head = Arc::new(Mutex::new(None::<String>));
-    let seen_head_writer = Arc::clone(&seen_head);
-    owner.spawn(async move {
-        let Ok((tcp, _)) = listener.accept().await else {
-            return;
-        };
-        let Ok(mut tls) = acceptor.accept(tcp).await else {
-            return;
-        };
-        let Some(head) = read_http_head(&mut tls).await else {
-            return;
-        };
-        *seen_head_writer.lock().await = Some(head);
-        if tls.write_all(TLS_CONNECT_OK).await.is_err() || tls.flush().await.is_err() {
-            return;
-        }
-        let mut upload = vec![0; TLS_UPLOAD.len()];
-        if tls.read_exact(&mut upload).await.is_err() {
-            return;
-        }
-        let payload = vec![b'y'; download_bytes];
-        let _ = tls.write_all(&payload).await;
-        let _ = tls.flush().await;
-        let _ = tls.shutdown().await;
-    });
-    (addr, seen_head)
 }
 
 /// Builds resolved Collie user configuration targeting `proxy_url` (`oxylabs`

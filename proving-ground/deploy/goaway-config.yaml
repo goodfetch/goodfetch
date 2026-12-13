@@ -1,0 +1,16 @@
+# GoAway v0.7.0 listener and backend settings (#4638):
+# Binds strictly on loopback (`127.0.0.1:8925`) behind cloudflared and passes
+# cleared requests to xcaddy's internal loopback header-injector
+# (`127.0.0.1:8929`), which attaches `X-Proving-Ground-Edge` and
+# `X-Proving-Ground-Goaway: passed` before forwarding to `127.0.0.1:8920`.
+bind:
+  address: 127.0.0.1:8925
+  network: tcp
+
+backends:
+  "challenges.test":
+    url: http://127.0.0.1:8929
+    host: challenges.test
+  "challenges.goodfetch.dev":
+    url: http://127.0.0.1:8929
+    host: challenges.test

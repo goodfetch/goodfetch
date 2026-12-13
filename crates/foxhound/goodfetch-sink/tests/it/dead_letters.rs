@@ -73,7 +73,7 @@ impl Primitives for RejectingDestination {
         {
             return Err((FailureKind::RejectedRecords, self.reason.clone()));
         }
-        for record in &batch.records {
+        for record in batch.records.iter() {
             self.accepted
                 .push((record.delivery_id.clone(), record.value.clone()));
             let entry = self.delivered.entry(batch.dataset.clone()).or_insert(0);

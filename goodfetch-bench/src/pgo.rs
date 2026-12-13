@@ -165,7 +165,7 @@ pub fn layer3_scenario_manifests() -> Vec<Layer3ScenarioManifest> {
         },
         Layer3ScenarioManifest {
             name: "handled".to_owned(),
-            host_pattern: "realistic.localhost".to_owned(),
+            host_pattern: "article.localhost".to_owned(),
             path_prefix: "/sites/".to_owned(),
             seed_min: 1,
             seed_max: 0x0000_FFFF_FFFF,

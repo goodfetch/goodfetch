@@ -1,0 +1,44 @@
+# GoAway v0.7.0 CEL challenge policy (#4638):
+# Routes `/goaway` traffic through CEL-selected challenges covering
+# `js-pow-sha256` (`runtime: js`), `meta-refresh` (`runtime: refresh`), and
+# `cookie` (`runtime: cookie`) before passing cleared requests to the backend
+# configured in `goaway-config.yaml`.
+challenges:
+  js-pow-sha256:
+    runtime: js
+    parameters:
+      path: "js-pow-sha256"
+      js-loader: load.mjs
+      wasm-runtime: runtime.wasm
+      wasm-runtime-settings:
+        difficulty: 16
+      verify-probability: 0.02
+  meta-refresh:
+    runtime: refresh
+    parameters:
+      refresh-via: meta
+  cookie:
+    runtime: cookie
+
+rules:
+  - name: proving-ground-goaway-cookie
+    conditions:
+      - 'path.startsWith("/goaway") && query.contains("mode=cookie")'
+    action: CHALLENGE
+    settings:
+      challenges:
+        - cookie
+  - name: proving-ground-goaway-meta-refresh
+    conditions:
+      - 'path.startsWith("/goaway") && query.contains("mode=meta")'
+    action: CHALLENGE
+    settings:
+      challenges:
+        - meta-refresh
+  - name: proving-ground-goaway-pow
+    conditions:
+      - 'path.startsWith("/goaway")'
+    action: CHALLENGE
+    settings:
+      challenges:
+        - js-pow-sha256

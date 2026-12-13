@@ -1,0 +1,25 @@
+# Anubis v1.29.0 path-routed challenge policies (#4637):
+# - `/anubis`: standard proof-of-work (`fast`) challenge
+# - `/anubis_metarefresh`: HTML meta-refresh challenge
+# - `/anubis_preact`: Preact client-side JS challenge
+bots:
+  - name: proving-ground-anubis-metarefresh
+    path_regex: ^/anubis_metarefresh($|\?)
+    action: CHALLENGE
+    challenge:
+      algorithm: metarefresh
+      difficulty: 1
+
+  - name: proving-ground-anubis-preact
+    path_regex: ^/anubis_preact($|\?)
+    action: CHALLENGE
+    challenge:
+      algorithm: preact
+      difficulty: 1
+
+  - name: proving-ground-anubis-pow
+    path_regex: ^/anubis($|\?)
+    action: CHALLENGE
+    challenge:
+      algorithm: fast
+      difficulty: 4

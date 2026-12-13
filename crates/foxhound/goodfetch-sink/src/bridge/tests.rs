@@ -450,7 +450,7 @@ fn airbyte_and_singer_protocol_framing_carries_delivery_id_and_run_epoch() {
         },
         dataset: "products".to_owned(),
         declared_schema: None,
-        records: vec![delivered],
+        records: std::sync::Arc::from([delivered]),
     };
 
     let catalog = airbyte_catalog("products", WriteMode::Upsert, Some(&["sku".to_owned()]));

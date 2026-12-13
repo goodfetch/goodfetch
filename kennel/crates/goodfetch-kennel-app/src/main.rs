@@ -31,6 +31,7 @@ mod notices;
 mod tray;
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -38,6 +39,8 @@ use goodfetch_kennel::client::{self, CONNECTION_LOST, Call, CallFailure, Report,
 use goodfetch_kennel::daemon_start;
 use goodfetch_kennel::home::Home;
 use goodfetch_kennel::login::{self, LoginAgent, SystemLaunchctl};
+use goodfetch_kennel::measure::macos::LaunchSignpost;
+use goodfetch_kennel::measure::parsers::ProfileKind;
 use goodfetch_kennel::settings::{self, Settings, SettingsError};
 #[cfg(target_os = "linux")]
 use goodfetch_kennel::state::{Choice, Confirmation};
@@ -109,7 +112,10 @@ fn main() -> anyhow::Result<()> {
         clippy::disallowed_methods,
         reason = "only main reads the environment (ADR 0059)"
     )]
-    let home_variable = std::env::var_os("GOODFETCH_HOME");
+    let (home_variable, redraw_log) = (
+        std::env::var_os("GOODFETCH_HOME"),
+        std::env::var_os("GOODFETCH_KENNEL_REDRAW_LOG").map(PathBuf::from),
+    );
     let home = Home::resolve(home_variable)
         .context("the OS names no data folder for the Goodfetch home: set GOODFETCH_HOME")?;
     #[expect(
@@ -124,12 +130,19 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(opening) = Opening::from_arguments(std::env::args_os().skip(1)) {
         let tasks = Tasks::new(runtime.handle().clone());
-        let ran = details::run(home, opening, &tasks);
+        let ran = details::run(home, opening, &tasks, redraw_log);
         runtime.block_on(tasks.stop(STOP_GRACE));
         runtime.shutdown_timeout(STOP_GRACE);
         // `eframe`'s error holds platform handles, which are not `Send`.
         return ran.map_err(|error| anyhow::anyhow!("{error}"));
     }
+
+    let profile_kind = if home.settings_file().is_file() {
+        ProfileKind::Returning
+    } else {
+        ProfileKind::Empty
+    };
+    let launch_signpost = LaunchSignpost::begin(profile_kind);
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]
@@ -164,6 +177,7 @@ fn main() -> anyhow::Result<()> {
         details: None,
         notifier: Notifier::Off,
         next_notice: None,
+        launch_signpost,
     };
     let ran = event_loop.run_app(&mut kennel);
     runtime.block_on(tasks.stop(STOP_GRACE));
@@ -249,6 +263,8 @@ struct Kennel {
     notifier: Notifier,
     /// When the summary of the held desktop notices falls due.
     next_notice: Option<Instant>,
+    /// macOS `os_signpost` launch-to-tray interval guard (no-op off macOS).
+    launch_signpost: LaunchSignpost,
 }
 
 /// The desktop notices' adapter, as the settings and the platform allow.
@@ -405,6 +421,7 @@ impl Kennel {
             return;
         }
         self.installed = true;
+        self.launch_signpost.finish();
         if !tray::FOLLOWS_THE_MENU {
             // Nothing says when the menu opens or closes here, so it
             // counts as open from launch, and what needs a look leaves a

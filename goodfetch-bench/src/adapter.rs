@@ -1072,12 +1072,11 @@ mod os_warm {
     use crate::competitor::{LoadedCompetitor, ProfileMapping};
     use crate::platform::accumulate_ram_gb_seconds;
     use crate::platform::linux::{
-        CgroupCpuStat, ProcPidCpuTicks, collect_proc_descendants, discover_scope_cgroup,
-        format_allowed_cpus, is_pid_alive_not_zombie, kill_cgroup_unit,
+        CgroupCpuStat, ConmonContainerTracker, ProcPidCpuTicks, collect_proc_descendants,
+        discover_scope_cgroup, format_allowed_cpus, is_pid_alive_not_zombie, kill_cgroup_unit,
         proc_ticks_delta_to_cpu_usage, read_cgroup_cpu_stat, read_cgroup_memory_peak_bytes,
         read_cgroup_pids, read_cgroup_psi_totals, read_cgroup_working_set_bytes,
         sample_pids_cpu_ticks, sample_pids_smaps, send_sigkill, send_sigkill_pgroup,
-        track_conmon_containers_for_pids,
     };
     use crate::types::{
         CpuUsage, ExecutionClass, HostError, MemorySample, Metric, MissingReason,
@@ -1103,8 +1102,7 @@ mod os_warm {
             seen_pids: BTreeSet<u32>,
             max_cpu_psi_total: u64,
             max_io_psi_total: u64,
-            checked_conmon_pids: BTreeSet<u32>,
-            tracked_container_cgroups: BTreeMap<PathBuf, (u64, u64)>,
+            conmon_containers: ConmonContainerTracker,
         },
         ProcFallback {
             partial_reason: String,
@@ -1248,8 +1246,7 @@ mod os_warm {
                                 seen_pids: BTreeSet::from([root_pid]),
                                 max_cpu_psi_total: 0,
                                 max_io_psi_total: 0,
-                                checked_conmon_pids: BTreeSet::new(),
-                                tracked_container_cgroups: BTreeMap::new(),
+                                conmon_containers: ConmonContainerTracker::default(),
                             },
                         ))
                     }
@@ -1489,8 +1486,7 @@ mod os_warm {
                     seen_pids,
                     max_cpu_psi_total,
                     max_io_psi_total,
-                    checked_conmon_pids,
-                    tracked_container_cgroups,
+                    conmon_containers,
                     ..
                 } => {
                     if let Some(cg) = cgroup_dir.as_deref() {
@@ -1516,12 +1512,7 @@ mod os_warm {
                         *max_io_psi_total = (*max_io_psi_total).max(scope_io);
                         let cg_pids = read_cgroup_pids(cg);
                         seen_pids.extend(cg_pids.iter().copied());
-                        track_conmon_containers_for_pids(
-                            cg,
-                            &cg_pids,
-                            checked_conmon_pids,
-                            tracked_container_cgroups,
-                        );
+                        conmon_containers.track_pids(cg, &cg_pids);
                         cg_pids
                     } else {
                         Vec::new()
@@ -1622,7 +1613,7 @@ mod os_warm {
                 cgroup_dir,
                 max_cpu_psi_total,
                 max_io_psi_total,
-                tracked_container_cgroups,
+                conmon_containers,
                 ..
             } = self
             {
@@ -1631,32 +1622,20 @@ mod os_warm {
                     *max_cpu_psi_total = (*max_cpu_psi_total).max(cpu);
                     *max_io_psi_total = (*max_io_psi_total).max(io);
                 }
-                for (container_dir, (c_cpu, c_io)) in tracked_container_cgroups.iter_mut() {
-                    let (cur_cpu, cur_io) = read_cgroup_psi_totals(container_dir);
-                    *c_cpu = (*c_cpu).max(cur_cpu);
-                    *c_io = (*c_io).max(cur_io);
-                }
+                conmon_containers.sample_totals();
             }
         }
 
         pub(super) fn flush_exited_container_psi(&mut self, backend: &dyn HostBackend) {
             let Self::CgroupV2 {
-                tracked_container_cgroups,
-                ..
+                conmon_containers, ..
             } = self
             else {
                 return;
             };
-            let exited: Vec<PathBuf> = tracked_container_cgroups
-                .keys()
-                .filter(|dir| !dir.is_dir())
-                .cloned()
-                .collect();
-            for dir in exited {
-                if let Some((cpu, io)) = tracked_container_cgroups.remove(&dir) {
-                    backend.record_completed_sut_cgroup(&dir, cpu, io);
-                }
-            }
+            conmon_containers.flush_exited(|dir, cpu, io| {
+                backend.record_completed_sut_cgroup(dir, cpu, io);
+            });
         }
 
         pub(super) fn report_all_completed_psi(&mut self, backend: &dyn HostBackend) {
@@ -1664,7 +1643,7 @@ mod os_warm {
                 cgroup_dir,
                 max_cpu_psi_total,
                 max_io_psi_total,
-                tracked_container_cgroups,
+                conmon_containers,
                 ..
             } = self
             else {
@@ -1673,10 +1652,9 @@ mod os_warm {
             if let Some(cg) = cgroup_dir.as_deref() {
                 backend.record_completed_sut_cgroup(cg, *max_cpu_psi_total, *max_io_psi_total);
             }
-            for (dir, &(cpu, io)) in tracked_container_cgroups.iter() {
+            conmon_containers.drain_all(|dir, cpu, io| {
                 backend.record_completed_sut_cgroup(dir, cpu, io);
-            }
-            tracked_container_cgroups.clear();
+            });
         }
 
         pub(super) fn record_live_pids(&mut self, root_pid: u32) {
@@ -1956,10 +1934,22 @@ mod os_warm {
             }
         }
 
+        #[expect(
+            clippy::unused_self,
+            reason = "no-op stub matching Linux WarmContainment API"
+        )]
         pub(super) fn sample_psi_totals(&mut self) {}
 
+        #[expect(
+            clippy::unused_self,
+            reason = "no-op stub matching Linux WarmContainment API"
+        )]
         pub(super) fn flush_exited_container_psi(&mut self, _backend: &dyn HostBackend) {}
 
+        #[expect(
+            clippy::unused_self,
+            reason = "no-op stub matching Linux WarmContainment API"
+        )]
         pub(super) fn report_all_completed_psi(&mut self, _backend: &dyn HostBackend) {}
     }
 }
@@ -2069,10 +2059,22 @@ mod os_warm {
 
         pub(super) fn record_live_pids(&mut self, _root_pid: u32) {}
 
+        #[expect(
+            clippy::unused_self,
+            reason = "no-op stub matching Linux WarmContainment API"
+        )]
         pub(super) fn sample_psi_totals(&mut self) {}
 
+        #[expect(
+            clippy::unused_self,
+            reason = "no-op stub matching Linux WarmContainment API"
+        )]
         pub(super) fn flush_exited_container_psi(&mut self, _backend: &dyn HostBackend) {}
 
+        #[expect(
+            clippy::unused_self,
+            reason = "no-op stub matching Linux WarmContainment API"
+        )]
         pub(super) fn report_all_completed_psi(&mut self, _backend: &dyn HostBackend) {}
 
         pub(super) fn count_surviving_descendants(&self, root_pid: u32) -> u32 {

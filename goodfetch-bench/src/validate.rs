@@ -582,7 +582,7 @@ fn run_warm_validation(
                     inject_expected_chrome_version_spec(&mut spec.extra, chrome);
                 }
                 let attempt_id = format!("validate-{scenario_name}-{idx}");
-                match session.run_trial_with_pod_evidence(&attempt_id, &spec) {
+                match session.run_trial_with_pod_evidence(backend, &attempt_id, &spec) {
                     Ok((exec, pod_evidence)) => {
                         let obs = pg.observations()?;
                         let mut report = evaluate_smoke_trial(

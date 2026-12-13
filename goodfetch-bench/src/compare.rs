@@ -1439,14 +1439,17 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let is_mid_or_post =
                         mid_checkpoint == Some(done_in_block) || done_in_block == order.len();
                     if is_mid_or_post {
-                        let probe =
-                            match probe_for_class(backend, execution_class, &req.quiet_cores) {
-                                Ok(probe) => probe,
-                                Err(err) => {
-                                    close_warm_sessions(warm_sessions);
-                                    return Err(MicroError::Host(err));
-                                }
-                            };
+                        let probe = match probe_mid_block_for_class(
+                            backend,
+                            execution_class,
+                            &req.quiet_cores,
+                        ) {
+                            Ok(probe) => probe,
+                            Err(err) => {
+                                close_warm_sessions(warm_sessions);
+                                return Err(MicroError::Host(err));
+                            }
+                        };
                         last_host_probe = Some(probe.clone());
                         if let Err(boxed) = evaluate_mid_block_breach(
                             &probe,
@@ -1469,6 +1472,8 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                                 rec.invalidation = rec.invalidation.combine(&breach);
                             }
                         }
+                    } else {
+                        backend.refresh_mid_block_baseline();
                     }
                 }
             }
@@ -1724,6 +1729,18 @@ fn probe_for_class(
     }
 }
 
+fn probe_mid_block_for_class(
+    backend: &dyn HostBackend,
+    execution_class: ExecutionClass,
+    quiet_cores: &[u32],
+) -> Result<HostProbe, HostError> {
+    if execution_class == ExecutionClass::DevIsolated {
+        backend.probe_mid_block(quiet_cores)
+    } else {
+        backend.probe_mid_block(&[])
+    }
+}
+
 fn sleep_seconds(secs: u64) {
     std::thread::sleep(Duration::from_secs(secs));
 }
@@ -1842,7 +1859,7 @@ fn execute_trial_symmetric(
             let key = warm_session_key(&comp.manifest.name, &profile.allocator);
             if let Some(session) = warm_sessions.get_mut(&key) {
                 session
-                    .run_trial(attempt_id, spec)
+                    .run_trial(backend, attempt_id, spec)
                     .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string()))
             } else {
                 let err = warm_start_errors
@@ -5996,5 +6013,172 @@ done\n",
             "reusing identical shipped binary across Base and Peak must fail closed even with declared_shared_binary: {:?}",
             cross_axis_audit.violations
         );
+    }
+
+    struct SplitProbeBackend {
+        inner: MockCompareBackend,
+        block_start_probe: crate::types::HostProbe,
+        mid_block_probe: crate::types::HostProbe,
+        host_wide_calls: std::sync::atomic::AtomicUsize,
+        reserved_calls: std::sync::atomic::AtomicUsize,
+        mid_block_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SplitProbeBackend {
+        fn new(
+            block_start_probe: crate::types::HostProbe,
+            mid_block_probe: crate::types::HostProbe,
+        ) -> Self {
+            Self {
+                inner: MockCompareBackend::new(Vec::new()),
+                block_start_probe,
+                mid_block_probe,
+                host_wide_calls: std::sync::atomic::AtomicUsize::new(0),
+                reserved_calls: std::sync::atomic::AtomicUsize::new(0),
+                mid_block_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl HostBackend for SplitProbeBackend {
+        fn capabilities(&self) -> crate::types::HostCapabilities {
+            self.inner.capabilities()
+        }
+
+        fn probe(&self) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            self.host_wide_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.block_start_probe.clone())
+        }
+
+        fn probe_reserved_cores(
+            &self,
+            _reserved_cores: &[u32],
+        ) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            self.reserved_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.block_start_probe.clone())
+        }
+
+        fn probe_mid_block(
+            &self,
+            _reserved_cores: &[u32],
+        ) -> Result<crate::types::HostProbe, crate::types::HostError> {
+            self.mid_block_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.mid_block_probe.clone())
+        }
+
+        fn build_identity(
+            &self,
+            ctx: &IdentityContext,
+        ) -> Result<HostIdentity, crate::types::HostError> {
+            self.inner.build_identity(ctx)
+        }
+
+        fn prepare_page_cache(
+            &self,
+            executable: &Path,
+            mode: PageCacheMode,
+        ) -> Result<(), crate::types::HostError> {
+            self.inner.prepare_page_cache(executable, mode)
+        }
+
+        fn run_workload(
+            &self,
+            spec: &crate::types::CommandSpec,
+        ) -> Result<crate::types::WorkloadRun, crate::types::HostError> {
+            self.inner.run_workload(spec)
+        }
+    }
+
+    #[test]
+    fn compare_uses_host_wide_probe_at_block_start_and_scoped_probe_mid_block() {
+        use crate::witness::rendered::DefaultsSettlementVerdict;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor(&registry, "mock-a", &["cold"], std::slice::from_ref(&exe));
+        write_mock_competitor(&registry, "mock-b", &["cold"], &[exe]);
+
+        let make_req = |allow_invalidated: bool, lock_name: &str| {
+            let mut req = test_compare_request(default_workspace_root(), "mock-a", "raw", 1, 4743);
+            req.competitors = vec!["mock-a".to_owned(), "mock-b".to_owned()];
+            req.allow_dev_slot = false;
+            req.allow_invalidated_artifact = allow_invalidated;
+            req.lifecycle = LifecycleKind::Cold;
+            req.registry_dir = Some(registry.clone());
+            req.lock_path = Some(dir.path().join(lock_name));
+            req
+        };
+
+        // 1. Quiet block-start (`probe`) + quiet scoped mid/post-block (`probe_mid_block`).
+        let quiet = MockCompareBackend::quiet_probe();
+        let mut scoped_quiet = quiet.clone();
+        scoped_quiet.cpu_psi_some_avg10 = Some(0.0);
+        scoped_quiet.io_psi_some_avg10 = Some(0.0);
+        let ok_backend = SplitProbeBackend::new(quiet.clone(), scoped_quiet.clone());
+        let ok_report =
+            run_competitive_campaign_with_backend(&make_req(false, "ok.lock"), &ok_backend)
+                .expect("campaign with quiet block-start and quiet scoped mid-block must succeed");
+        assert!(ok_backend.host_wide_calls.load(Ordering::SeqCst) >= 4);
+        assert_eq!(ok_backend.mid_block_calls.load(Ordering::SeqCst), 6);
+        assert!(ok_report.publishable);
+        assert_eq!(
+            ok_report.defaults_settlement,
+            Some(DefaultsSettlementVerdict::EligibleToSettle)
+        );
+
+        // 2. External CPU & I/O PSI breach returned by `probe_mid_block` fails closed
+        //    AND propagates into `evaluate_defaults_settlement` when allowed to emit.
+        let mut ext_breach = quiet.clone();
+        ext_breach.cpu_psi_some_avg10 = Some(3.5);
+        ext_breach.io_psi_some_avg10 = Some(3.2);
+        let fail_backend = SplitProbeBackend::new(quiet.clone(), ext_breach.clone());
+        let err =
+            run_competitive_campaign_with_backend(&make_req(false, "fail.lock"), &fail_backend)
+                .expect_err("mid-block external CPU/IO PSI breach must fail closed");
+        assert!(fail_backend.host_wide_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(fail_backend.mid_block_calls.load(Ordering::SeqCst), 1);
+        assert!(err.to_string().contains("CPU PSI some avg10"));
+        assert!(err.to_string().contains("disk I/O PSI some avg10"));
+
+        let inv_backend = SplitProbeBackend::new(quiet, ext_breach);
+        let inv_report =
+            run_competitive_campaign_with_backend(&make_req(true, "inv.lock"), &inv_backend)
+                .expect("allow_invalidated_artifact returns invalidated report");
+        assert!(!inv_report.publishable);
+        match inv_report.defaults_settlement {
+            Some(DefaultsSettlementVerdict::CannotSettle { reasons }) => {
+                let joined = reasons.join("; ");
+                assert!(joined.contains("cpu_psi_some_avg10"), "got: {joined}");
+                assert!(joined.contains("io_psi_some_avg10"), "got: {joined}");
+            }
+            other => panic!("expected CannotSettle from mid-block external PSI, got {other:?}"),
+        }
+
+        // 3. Block-start stays strictly non-scoped (`probe_for_class`), never `probe_mid_block`.
+        let mut noisy_start = MockCompareBackend::quiet_probe();
+        noisy_start.reserved_cores_idle_percent = Some(40.0);
+        let noisy_start_backend = SplitProbeBackend::new(noisy_start, scoped_quiet);
+        let mut dev_req = make_req(false, "start.lock");
+        dev_req.allow_dev_slot = true;
+        dev_req.quiet_cores = vec![0, 1];
+        let start_err = run_competitive_campaign_with_backend(&dev_req, &noisy_start_backend)
+            .expect_err("noisy host at block-start must refuse via probe_for_class");
+        assert!(noisy_start_backend.reserved_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(
+            noisy_start_backend.mid_block_calls.load(Ordering::SeqCst),
+            0
+        );
+        assert!(matches!(
+            start_err,
+            MicroError::Host(crate::types::HostError::QuietWindowExpired { .. })
+        ));
     }
 }

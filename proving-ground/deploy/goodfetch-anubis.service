@@ -16,6 +16,7 @@ Environment=TARGET_HOST=challenges.test
 Environment=METRICS_BIND=127.0.0.1:9090
 Environment=CUSTOM_REAL_IP_HEADER=Cf-Connecting-Ip
 Environment=REDIRECT_DOMAINS=challenges.goodfetch.dev
+Environment=POLICY_FNAME=/opt/goodfetch-proving-ground/anubis-policies.yaml
 EnvironmentFile=/etc/goodfetch-proving-ground/anubis.env
 DynamicUser=yes
 Restart=on-failure

@@ -46,6 +46,8 @@ goodfetch-workspace-hack.workspace = true
 goodfetch-test-support.workspace = true
 rstest.workspace = true
 gungraun.workspace = true
+mimalloc.workspace = true
+tempfile.workspace = true
 # The records' tests commit between a reader's statements (trace_v2).
 rusqlite = { workspace = true, features = ["trace"] }
 goodfetch-dev-workspace-hack.workspace = true

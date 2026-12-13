@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::mask::{Masks, Scope};
@@ -104,8 +105,10 @@ pub struct Batch {
     /// The Dataset's declared JSON Schema, when the crawl declared one
     /// (ADR 0026: declared schema comes first, else inferred).
     pub declared_schema: Option<Value>,
-    /// The Records, in number order with no gap.
-    pub records: Vec<Delivered>,
+    /// The Records, in number order with no gap, shared immutably so the
+    /// delivery driver passes batches without cloning Records on the happy
+    /// path.
+    pub records: Arc<[Delivered]>,
 }
 
 /// The guarantee class a Sink's probe reports (ADR 0026), the protocol's,

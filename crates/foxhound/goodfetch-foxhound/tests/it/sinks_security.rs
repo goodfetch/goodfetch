@@ -300,13 +300,13 @@ fn ssrf_webhook_case(proving_ground: &ProvingGround, case: &SsrfCase, refusing: 
         },
         dataset: "pages".to_owned(),
         declared_schema: None,
-        records: vec![Delivered {
+        records: std::sync::Arc::from([Delivered {
             delivery_id: DeliveryId::new("ssrf-webhook", "hooks", "pages", 1),
             number: 1,
             committed_at: "2026-11-28T00:00:00Z".to_owned(),
             value: json!({ "case": case.name }),
             key: None,
-        }],
+        }]),
     };
     let before = target_connections(&proving_ground.observations().unwrap());
     let sent = goodfetch_test_support::runtime()

@@ -1,6 +1,11 @@
 # The tunnel from Cloudflare's edge to the copy (#168, #4630):
 # - `challenges.goodfetch.dev` reaches the copy on loopback with
-#   `Host: challenges.test`, routing Anubis's paths through Anubis first.
+#   `Host: challenges.test`, routing Anubis's, GoAway's, xcaddy's, and
+#   BunkerWeb's paths through their respective loopback proxies first.
+# - `/iocaine/trap/*` and `/hellpot/trap/*` intentionally hit the copy
+#   (`127.0.0.1:8920`) so `goodfetch-proving-ground` proxies to loopback
+#   Iocaine (`127.0.0.1:8927`) / HellPot (`127.0.0.1:8928`) while counting
+#   real requests, streamed bytes, and dwell duration server-side (#4639).
 # - `cap.goodfetch.dev` reaches the loopback Cap service (`127.0.0.1:8924`),
 #   while staying compatible with Cloudflare Workers Free offload via a Workers
 #   Custom Domain when configured under #4591.
@@ -15,8 +20,23 @@
 no-autoupdate: true
 ingress:
   - hostname: challenges.goodfetch.dev
-    path: ^/(anubis|\.within\.website/)
+    path: ^/(anubis(_metarefresh|_preact)?|\.within\.website/)
     service: http://127.0.0.1:8923
+    originRequest:
+      httpHostHeader: challenges.test
+  - hostname: challenges.goodfetch.dev
+    path: ^/(goaway(/|$)|\.well-known/\.go-away(/|$))
+    service: http://127.0.0.1:8925
+    originRequest:
+      httpHostHeader: challenges.test
+  - hostname: challenges.goodfetch.dev
+    path: ^/(coraza|cerberus|caddy_defender|crowdsec)(/|$)
+    service: http://127.0.0.1:8926
+    originRequest:
+      httpHostHeader: challenges.test
+  - hostname: challenges.goodfetch.dev
+    path: ^/bunkerweb(/|$)
+    service: http://127.0.0.1:8930
     originRequest:
       httpHostHeader: challenges.test
   - hostname: challenges.goodfetch.dev

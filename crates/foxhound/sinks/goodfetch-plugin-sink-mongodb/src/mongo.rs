@@ -41,7 +41,7 @@ use crate::error::{
 };
 
 /// Default collection name when `GOODFETCH_SINK_TARGET` is unset.
-pub(crate) const DEFAULT_TARGET: &str = "records";
+pub const DEFAULT_TARGET: &str = "records";
 /// Default database name when neither URI path nor `GOODFETCH_SINK_DATABASE` sets one.
 const DEFAULT_DATABASE: &str = "goodfetch";
 /// Delivery fence and watermark collection (ADR 0026).
@@ -55,13 +55,13 @@ const WATERMARK_KEY_PREFIX: &str = "d_";
 
 /// Configuration for [`MongoBackend`], holding the connection URI in a
 /// zeroized [`SecretString`].
-pub(crate) struct MongoConfig {
+pub struct MongoConfig {
     /// MongoDB connection URI (`mongodb://...` or `mongodb+srv://...`).
-    pub(crate) uri: SecretString,
+    pub uri: SecretString,
     /// Optional explicit database name overriding the URI's default database.
-    pub(crate) database: Option<String>,
+    pub database: Option<String>,
     /// Target collection name.
-    pub(crate) target: String,
+    pub target: String,
 }
 
 impl fmt::Debug for MongoConfig {
@@ -93,7 +93,7 @@ enum DeliveryStepError {
 /// Stateful MongoDB Sink backend serving `sink.probe`, `sink.deliver`, and
 /// `sink.finish`. Safe to share behind `Arc` so concurrent requests and
 /// `$/cancel` never head-of-line block each other.
-pub(crate) struct MongoBackend {
+pub struct MongoBackend {
     config: MongoConfig,
     connected: OnceCell<Connected>,
 }
@@ -110,7 +110,7 @@ impl fmt::Debug for MongoBackend {
 impl MongoBackend {
     /// Creates a lazily connected [`MongoBackend`].
     #[must_use]
-    pub(crate) fn new(config: MongoConfig) -> Self {
+    pub fn new(config: MongoConfig) -> Self {
         Self {
             config,
             connected: OnceCell::new(),
@@ -158,18 +158,7 @@ impl MongoBackend {
 
         // Validate keys before writing anything so keyed modes route keyless
         // Records straight to dead letters without partial writes.
-        let mut rejected = Vec::new();
-        let mut prepared = Vec::with_capacity(params.records.len());
-        for record in &params.records {
-            match prepare_record(record, params) {
-                Ok(item) => prepared.push(item),
-                Err(reason) => rejected.push(SinkPluginRejectedRecord {
-                    delivery_id: record.delivery_id.clone(),
-                    number: record.number,
-                    reason,
-                }),
-            }
-        }
+        let (prepared, rejected) = prepare_batch(params);
         if !rejected.is_empty() {
             return Ok(SinkPluginDeliverResult {
                 delivered: false,
@@ -1683,6 +1672,50 @@ pub(crate) fn classify_topology(hello_doc: &Document) -> GuaranteeClass {
     } else {
         GuaranteeClass::RecordFenced
     }
+}
+
+/// Validates and converts every Record in `params` into a [`PreparedRecord`],
+/// collecting any rejected records without performing partial writes.
+fn prepare_batch(
+    params: &SinkPluginDeliverParams,
+) -> (Vec<PreparedRecord>, Vec<SinkPluginRejectedRecord>) {
+    let mut rejected = Vec::new();
+    let mut prepared = Vec::with_capacity(params.records.len());
+    for record in &params.records {
+        match prepare_record(record, params) {
+            Ok(item) => prepared.push(item),
+            Err(reason) => rejected.push(SinkPluginRejectedRecord {
+                delivery_id: record.delivery_id.clone(),
+                number: record.number,
+                reason,
+            }),
+        }
+    }
+    (prepared, rejected)
+}
+
+/// Benchmark entrypoint that exercises the same batch preparation path as
+/// [`MongoBackend::deliver`] and serializes every prepared [`Document`] to
+/// BSON bytes.
+///
+/// # Errors
+///
+/// Returns the first validation or BSON conversion error message.
+#[doc(hidden)]
+pub fn prepare_batch_documents(params: &SinkPluginDeliverParams) -> Result<(usize, usize), String> {
+    let (prepared, rejected) = prepare_batch(params);
+    if let Some(first) = rejected.into_iter().next() {
+        return Err(first.reason);
+    }
+    let mut total_bson_bytes = 0_usize;
+    for item in &prepared {
+        total_bson_bytes += item
+            .document
+            .to_vec()
+            .map_err(|err| format!("BSON serialization failed: {err}"))?
+            .len();
+    }
+    Ok((prepared.len(), total_bson_bytes))
 }
 
 struct PreparedRecord {

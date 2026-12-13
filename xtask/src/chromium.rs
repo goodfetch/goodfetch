@@ -28,11 +28,43 @@ use crate::output;
 
 mod expectations;
 mod gate;
+mod perf_delta;
 mod protocol;
 mod regenerate;
 mod surfaces;
 
 pub(crate) use gate::is_test_input;
+
+/// Writes a single-testcase JUnit XML report under the `chromium-build` tier.
+fn write_junit(path: &Path, name: &str, failure: Option<&str>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let (failures, body) = match failure {
+        None => (
+            0,
+            format!("    <testcase classname=\"chromium-build\" name=\"{name}\" time=\"0.0\"/>\n"),
+        ),
+        Some(message) => {
+            let escaped = message
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;");
+            (
+                1,
+                format!(
+                    "    <testcase classname=\"chromium-build\" name=\"{name}\" time=\"0.0\">\n      <failure message=\"{escaped}\"/>\n    </testcase>\n"
+                ),
+            )
+        }
+    };
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"1\" failures=\"{failures}\">\n  <testsuite name=\"chromium-build\" tests=\"1\" failures=\"{failures}\">\n{body}  </testsuite>\n</testsuites>\n"
+    );
+    std::fs::write(path, xml).with_context(|| format!("writing {}", path.display()))
+}
 
 /// The largest part a kept file is cut into: a file over 2 GiB is split.
 const PART_SIZE: u64 = 2 << 30;

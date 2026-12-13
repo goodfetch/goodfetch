@@ -18,11 +18,11 @@
 )]
 
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
-use goodfetch_test_support::{Process, TestEnv, tools};
+use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, Process, TestEnv, browser_cache, tools};
 use serde_json::{Value, json};
 use tungstenite::client::IntoClientRequest as _;
 use tungstenite::{Message, WebSocket};
@@ -48,21 +48,60 @@ impl Gateway {
     /// Starts the gateway on port 0 with this commit's executables, once
     /// it reports its address.
     pub(crate) fn start(env: &TestEnv) -> Self {
-        Self::launch(env, true)
+        Self::launch(env, true, None, None, None)
+    }
+
+    /// Starts the gateway with an explicit Cloud cookie-replay policy JSON
+    /// document and Cloud Audit log path (ADRs 0056 and 0150; ticket #4599).
+    pub(crate) fn start_with_policy(
+        env: &TestEnv,
+        policy: Option<&Value>,
+        audit_log: &Path,
+    ) -> Self {
+        let policy_path = write_policy_file(env, policy);
+        Self::launch(env, true, policy_path.as_deref(), Some(audit_log), None)
+    }
+
+    /// Starts the gateway with an explicit Cloud cookie-replay policy JSON
+    /// document, Cloud Audit log path, and the pinned Chrome for Testing
+    /// browser cache so tests can open real headless Sessions.
+    pub(crate) fn start_with_policy_and_browsers(
+        env: &TestEnv,
+        policy: Option<&Value>,
+        audit_log: &Path,
+    ) -> Self {
+        let policy_path = write_policy_file(env, policy);
+        let browsers = browser_cache(env).unwrap();
+        Self::launch(
+            env,
+            true,
+            policy_path.as_deref(),
+            Some(audit_log),
+            Some(&browsers),
+        )
     }
 
     /// The same, given no Foxhound executable, so it runs Collie's engine
     /// alone.
     pub(crate) fn start_without_foxhound(env: &TestEnv) -> Self {
-        Self::launch(env, false)
+        Self::launch(env, false, None, None, None)
     }
 
-    fn launch(env: &TestEnv, foxhound: bool) -> Self {
+    fn launch(
+        env: &TestEnv,
+        foxhound: bool,
+        cookie_replay_policy: Option<&Path>,
+        audit_log: Option<&Path>,
+        browsers_path: Option<&Path>,
+    ) -> Self {
         let tools = tools().unwrap();
         let token_file = env.folder().join("token");
         std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
         let ready = env.folder().join("ready.json");
         let mut command = env.process_command(GATEWAY);
+        if let Some(browsers) = browsers_path {
+            command.env(BROWSERS_PATH_VARIABLE, browsers);
+        }
         command
             .arg("--collie")
             .arg(tools.collie.unwrap())
@@ -74,6 +113,12 @@ impl Gateway {
             .arg(&ready);
         if foxhound {
             command.arg("--foxhound").arg(tools.foxhound.unwrap());
+        }
+        if let Some(policy) = cookie_replay_policy {
+            command.arg("--cookie-replay-policy").arg(policy);
+        }
+        if let Some(audit) = audit_log {
+            command.arg("--audit-log").arg(audit);
         }
         let process = env.spawn(&mut command).unwrap();
         let reported = wait_for(&ready);
@@ -98,7 +143,7 @@ impl Gateway {
 
     /// The Connection of a program that needs `needs`, signed in, after
     /// its `hello`.
-    fn connection(&self, needs: &str) -> Connection {
+    pub(crate) fn connection(&self, needs: &str) -> Connection {
         let mut connection = Connection {
             socket: self.socket(),
             next: 0,
@@ -128,7 +173,7 @@ impl Drop for Gateway {
 }
 
 /// A program's Connection to the gateway.
-struct Connection {
+pub(crate) struct Connection {
     socket: WebSocket<TcpStream>,
     next: u64,
 }
@@ -136,13 +181,29 @@ struct Connection {
 impl Connection {
     /// The reply to a request of `method` with `params`, skipping
     /// notifications.
-    fn call(&mut self, method: &str, params: &Value) -> Value {
+    pub(crate) fn call(&mut self, method: &str, params: &Value) -> Value {
         let id = self.send(method, params);
         self.reply(id)
     }
 
+    /// Sets the read timeout on the underlying WebSocket TCP stream.
+    pub(crate) fn set_read_timeout(&self, timeout: Duration) {
+        self.socket
+            .get_ref()
+            .set_read_timeout(Some(timeout))
+            .unwrap();
+    }
+
+    /// Sends a JSON-RPC notification of `method` with `params`.
+    pub(crate) fn send_notification(&mut self, method: &str, params: &Value) {
+        let notification = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        self.socket
+            .send(Message::text(notification.to_string()))
+            .unwrap();
+    }
+
     /// Sends a request of `method` with `params`, answering its ID.
-    fn send(&mut self, method: &str, params: &Value) -> u64 {
+    pub(crate) fn send(&mut self, method: &str, params: &Value) -> u64 {
         self.next += 1;
         let id = self.next;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -153,7 +214,7 @@ impl Connection {
     }
 
     /// The reply to the request `id`, skipping notifications.
-    fn reply(&mut self, id: u64) -> Value {
+    pub(crate) fn reply(&mut self, id: u64) -> Value {
         let [reply] = self.replies([id]);
         reply
     }
@@ -175,7 +236,7 @@ impl Connection {
     }
 
     /// The Run ID of a run the program starts with `method` and `params`.
-    fn start(&mut self, method: &str, params: &Value) -> String {
+    pub(crate) fn start(&mut self, method: &str, params: &Value) -> String {
         let started = self.call(method, params);
         started["result"]["run_id"]
             .as_str()
@@ -190,6 +251,15 @@ fn crawl_of_nothing() -> Value {
     json!({
         "seeds": [{ "url": "ftp://example.invalid/", "label": "start" }],
         "labels": { "start": {} },
+    })
+}
+
+/// Writes an optional Cloud cookie-replay policy JSON document inside `env`.
+fn write_policy_file(env: &TestEnv, policy: Option<&Value>) -> Option<PathBuf> {
+    policy.map(|document| {
+        let path = env.folder().join("cookie-replay-policy.json");
+        std::fs::write(&path, document.to_string()).unwrap();
+        path
     })
 }
 

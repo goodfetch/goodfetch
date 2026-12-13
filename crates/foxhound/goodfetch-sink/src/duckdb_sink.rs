@@ -4,11 +4,11 @@
 //! transactional epoch fencing (`GuaranteeClass::Fenced`), schema evolution via
 //! [`TableSchema`], and ADR 0127 error translation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use duckdb::types::Value as DuckValue;
-use duckdb::{Connection, params_from_iter};
+use duckdb::{Connection, appender_params_from_iter, params_from_iter};
 use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
 
 use crate::contract::{
@@ -385,39 +385,35 @@ impl Primitives for DuckDbSink {
                 self.apply_changes(&target_table, &pending_changes)?;
             }
             let epoch_i64 = i64::try_from(batch.run.run_epoch).unwrap_or(i64::MAX);
+            let existing_ids = fetch_existing_delivery_ids(&self.conn, &target_table, &prepared)?;
+            let mut seen_in_batch = HashSet::with_capacity(prepared.len());
+            let mut admitted: Vec<(&Delivered, Option<PreparedRow>)> =
+                Vec::with_capacity(prepared.len());
             for (record, row_opt) in prepared {
-                let already: i64 = self.conn.query_row(
-                    "SELECT COUNT(*) FROM _goodfetch_delivery_log WHERE target = ? AND delivery_id = ?",
-                    duckdb::params![&target_table, record.delivery_id.as_str()],
-                    |r| r.get(0),
-                )?;
-                if already > 0 {
+                let id = record.delivery_id.as_str();
+                if existing_ids.contains(id) || !seen_in_batch.insert(id) {
                     continue;
                 }
-                let num_i64 = i64::try_from(record.number).unwrap_or(i64::MAX);
-                self.conn.execute(
-                    "INSERT INTO _goodfetch_delivery_log (target, delivery_id, run_id, run_epoch, dataset, record_number)
-                     VALUES (?, ?, ?, ?, ?, ?)",
-                    duckdb::params![
-                        &target_table,
-                        record.delivery_id.as_str(),
-                        &batch.run.run_id,
-                        epoch_i64,
-                        &batch.dataset,
-                        num_i64
-                    ],
+                admitted.push((record, row_opt));
+            }
+            if !admitted.is_empty() {
+                append_delivery_log(
+                    &self.conn,
+                    &target_table,
+                    &batch.run.run_id,
+                    epoch_i64,
+                    &batch.dataset,
+                    &admitted,
                 )?;
-                if let Some(row) = row_opt {
-                    insert_duckdb_row(
-                        &self.conn,
-                        &write_table,
-                        mode,
-                        &batch.run,
-                        &batch.dataset,
-                        record,
-                        &row,
-                    )?;
-                }
+                append_duckdb_rows(
+                    &self.conn,
+                    &write_table,
+                    mode,
+                    &batch.run,
+                    &batch.dataset,
+                    &working_schema,
+                    &admitted,
+                )?;
             }
             Ok::<_, DuckDbError>(Written::Delivered)
         })();
@@ -522,99 +518,342 @@ impl Primitives for DuckDbSink {
     }
 }
 
-fn insert_duckdb_row(
+/// Maximum bind parameters per `IN (?, ...)` lookup/delete chunk.
+const SQL_IN_CHUNK_SIZE: usize = 512;
+
+/// Fixed system columns supplied to DuckDB's `Appender` on every data write.
+const DUCKDB_SYSTEM_COLUMNS: [&str; 11] = [
+    "_goodfetch_delivery_id",
+    "_goodfetch_dataset",
+    "_goodfetch_record_number",
+    "_goodfetch_run_id",
+    "_goodfetch_run_epoch",
+    "_goodfetch_committed_at",
+    "_goodfetch_meta",
+    "_goodfetch_key",
+    "_goodfetch_deleted",
+    "_goodfetch_valid_from",
+    "_goodfetch_valid_to",
+];
+
+fn fetch_existing_delivery_ids(
+    conn: &Connection,
+    target_table: &str,
+    prepared: &[(&Delivered, Option<PreparedRow>)],
+) -> Result<HashSet<String>, DuckDbError> {
+    let mut existing = HashSet::new();
+    for chunk in prepared.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT delivery_id FROM _goodfetch_delivery_log
+             WHERE target = ? AND delivery_id IN ({placeholders})"
+        );
+        let mut params: Vec<DuckValue> = Vec::with_capacity(chunk.len() + 1);
+        params.push(DuckValue::Text(target_table.to_owned()));
+        for (record, _) in chunk {
+            params.push(DuckValue::Text(record.delivery_id.as_str().to_owned()));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))?;
+        for row in rows {
+            existing.insert(row?);
+        }
+    }
+    Ok(existing)
+}
+
+fn append_delivery_log(
+    conn: &Connection,
+    target_table: &str,
+    run_id: &str,
+    epoch_i64: i64,
+    dataset: &str,
+    admitted: &[(&Delivered, Option<PreparedRow>)],
+) -> Result<(), DuckDbError> {
+    let mut appender = conn.appender("_goodfetch_delivery_log")?;
+    for (record, _) in admitted {
+        let num_i64 = i64::try_from(record.number).unwrap_or(i64::MAX);
+        appender.append_row(duckdb::params![
+            target_table,
+            record.delivery_id.as_str(),
+            run_id,
+            epoch_i64,
+            dataset,
+            num_i64,
+        ])?;
+    }
+    appender.flush()?;
+    Ok(())
+}
+
+struct PendingDuckRow<'a> {
+    record: &'a Delivered,
+    row: &'a PreparedRow,
+    key_text: Option<String>,
+    valid_to: Option<&'a str>,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "widening an integer column to DOUBLE matches DuckDB and SQLite schema evolution"
+)]
+fn to_duck_value(val: &ColumnValue, target_type: Option<ColumnType>) -> DuckValue {
+    match (val, target_type) {
+        (ColumnValue::Null, _) => DuckValue::Null,
+        (ColumnValue::Bool(b), _) => DuckValue::Boolean(*b),
+        (ColumnValue::Integer(i), Some(ColumnType::Float)) => DuckValue::Double(*i as f64),
+        (ColumnValue::Integer(i), _) => DuckValue::BigInt(*i),
+        (ColumnValue::Float(f), _) => DuckValue::Double(*f),
+        (ColumnValue::Text(s) | ColumnValue::Json(s), _) => DuckValue::Text(s.clone()),
+    }
+}
+
+fn delete_existing_keys(
+    conn: &Connection,
+    table_q: &str,
+    dataset: &str,
+    keys: &[&str],
+) -> Result<(), DuckDbError> {
+    for chunk in keys.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "DELETE FROM {table_q} WHERE _goodfetch_dataset = ? AND _goodfetch_key IN ({placeholders})"
+        );
+        let mut params: Vec<DuckValue> = Vec::with_capacity(chunk.len() + 1);
+        params.push(DuckValue::Text(dataset.to_owned()));
+        for key in chunk {
+            params.push(DuckValue::Text((*key).to_owned()));
+        }
+        conn.execute(&sql, params_from_iter(params))?;
+    }
+    Ok(())
+}
+
+fn fetch_existing_keys(
+    conn: &Connection,
+    table_q: &str,
+    dataset: &str,
+    keys: &[&str],
+) -> Result<HashSet<String>, DuckDbError> {
+    let mut existing = HashSet::new();
+    for chunk in keys.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT DISTINCT _goodfetch_key FROM {table_q}
+             WHERE _goodfetch_dataset = ? AND _goodfetch_key IN ({placeholders})"
+        );
+        let mut params: Vec<DuckValue> = Vec::with_capacity(chunk.len() + 1);
+        params.push(DuckValue::Text(dataset.to_owned()));
+        for key in chunk {
+            params.push(DuckValue::Text((*key).to_owned()));
+        }
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))?;
+        for row in rows {
+            existing.insert(row?);
+        }
+    }
+    Ok(existing)
+}
+
+fn prepare_rows_for_write_mode<'a>(
+    conn: &Connection,
+    table: &str,
+    mode: WriteMode,
+    dataset: &str,
+    mut rows: Vec<PendingDuckRow<'a>>,
+) -> Result<Vec<PendingDuckRow<'a>>, DuckDbError> {
+    let table_q = quote_ident(table);
+    match mode {
+        WriteMode::Append => {}
+        WriteMode::Upsert | WriteMode::Replace => {
+            // Keep only the last occurrence of each conflict key within the
+            // batch (last-write-wins) and delete matching pre-existing rows
+            // in bulk before appending.
+            let mut last_by_key: BTreeMap<String, usize> = BTreeMap::new();
+            for (idx, pending) in rows.iter().enumerate() {
+                if let Some(ref key) = pending.key_text {
+                    last_by_key.insert(key.clone(), idx);
+                }
+            }
+            if !last_by_key.is_empty() {
+                let unique_keys: Vec<&str> = last_by_key.keys().map(String::as_str).collect();
+                delete_existing_keys(conn, &table_q, dataset, &unique_keys)?;
+                let mut filtered = Vec::with_capacity(rows.len());
+                for (idx, pending) in rows.into_iter().enumerate() {
+                    let keep = pending
+                        .key_text
+                        .as_deref()
+                        .is_none_or(|key| last_by_key.get(key).copied() == Some(idx));
+                    if keep {
+                        filtered.push(pending);
+                    }
+                }
+                rows = filtered;
+            }
+        }
+        WriteMode::InsertOnly => {
+            let unique_keys: Vec<&str> = rows
+                .iter()
+                .filter_map(|r| r.key_text.as_deref())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if !unique_keys.is_empty() {
+                let mut seen = fetch_existing_keys(conn, &table_q, dataset, &unique_keys)?;
+                let mut filtered = Vec::with_capacity(rows.len());
+                for pending in rows {
+                    let keep = match &pending.key_text {
+                        Some(key) => seen.insert(key.clone()),
+                        None => true,
+                    };
+                    if keep {
+                        filtered.push(pending);
+                    }
+                }
+                rows = filtered;
+            }
+        }
+        WriteMode::History => {
+            // Close pre-existing open rows using the first occurrence's
+            // `committed_at`, and chain intra-batch duplicate keys so every
+            // superseded row carries the next version's `committed_at`.
+            let mut first_seen: BTreeMap<String, &str> = BTreeMap::new();
+            let mut prev_idx_by_key: HashMap<String, usize> = HashMap::new();
+            for idx in 0..rows.len() {
+                let Some(key) = rows[idx].key_text.clone() else {
+                    continue;
+                };
+                let committed_at = rows[idx].record.committed_at.as_str();
+                first_seen.entry(key.clone()).or_insert(committed_at);
+                if let Some(prev_idx) = prev_idx_by_key.insert(key, idx) {
+                    rows[prev_idx].valid_to = Some(committed_at);
+                }
+            }
+            if !first_seen.is_empty() {
+                let entries: Vec<(&str, &str)> =
+                    first_seen.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                for chunk in entries.chunks(SQL_IN_CHUNK_SIZE / 2) {
+                    let values_sql = vec!["(?, ?)"; chunk.len()].join(", ");
+                    let sql = format!(
+                        "UPDATE {table_q} AS t
+                         SET _goodfetch_valid_to = v.valid_to
+                         FROM (VALUES {values_sql}) AS v(k, valid_to)
+                         WHERE t._goodfetch_dataset = ? AND t._goodfetch_key = v.k AND t._goodfetch_valid_to IS NULL"
+                    );
+                    let mut params: Vec<DuckValue> = Vec::with_capacity(chunk.len() * 2 + 1);
+                    for (key, first_committed_at) in chunk {
+                        params.push(DuckValue::Text((*key).to_owned()));
+                        params.push(DuckValue::Text((*first_committed_at).to_owned()));
+                    }
+                    params.push(DuckValue::Text(dataset.to_owned()));
+                    conn.execute(&sql, params_from_iter(params))?;
+                }
+            }
+        }
+    }
+    Ok(rows)
+}
+
+fn append_duckdb_rows(
     conn: &Connection,
     table: &str,
     mode: WriteMode,
     run: &RunCopy,
     dataset: &str,
-    record: &Delivered,
-    row: &PreparedRow,
+    schema: &TableSchema,
+    admitted: &[(&Delivered, Option<PreparedRow>)],
 ) -> Result<(), DuckDbError> {
-    let table_q = quote_ident(table);
-    let key_text = record
-        .key
-        .as_ref()
-        .map(|k| serde_json::to_string(k).unwrap_or_default());
+    let rows: Vec<PendingDuckRow<'_>> = admitted
+        .iter()
+        .filter_map(|(record, row_opt)| {
+            row_opt.as_ref().map(|row| PendingDuckRow {
+                record,
+                row,
+                key_text: record
+                    .key
+                    .as_ref()
+                    .map(|k| serde_json::to_string(k).unwrap_or_default()),
+                valid_to: None,
+            })
+        })
+        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
 
-    if let Some(ref k) = key_text {
-        match mode {
-            WriteMode::Upsert | WriteMode::Replace => {
-                conn.execute(
-                    &format!(
-                        "DELETE FROM {table_q} WHERE _goodfetch_dataset = ? AND _goodfetch_key = ?"
-                    ),
-                    duckdb::params![dataset, k],
-                )?;
-            }
-            WriteMode::InsertOnly => {
-                let exists: i64 = conn.query_row(
-                    &format!("SELECT COUNT(*) FROM {table_q} WHERE _goodfetch_dataset = ? AND _goodfetch_key = ?"),
-                    duckdb::params![dataset, k],
-                    |r| r.get(0),
-                )?;
-                if exists > 0 {
-                    return Ok(());
-                }
-            }
-            WriteMode::History => {
-                conn.execute(
-                    &format!(
-                        "UPDATE {table_q} SET _goodfetch_valid_to = ?
-                         WHERE _goodfetch_dataset = ? AND _goodfetch_key = ? AND _goodfetch_valid_to IS NULL"
-                    ),
-                    duckdb::params![&record.committed_at, dataset, k],
-                )?;
-            }
-            WriteMode::Append => {}
+    let rows = prepare_rows_for_write_mode(conn, table, mode, dataset, rows)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let mut data_cols: BTreeSet<&str> = BTreeSet::new();
+    for pending in &rows {
+        for col in pending.row.columns.keys() {
+            data_cols.insert(col.as_str());
         }
     }
+    let data_col_list: Vec<(&str, Option<ColumnType>)> = data_cols
+        .into_iter()
+        .map(|col| (col, schema.column_type(col)))
+        .collect();
+    let mut active_cols: Vec<&str> =
+        Vec::with_capacity(DUCKDB_SYSTEM_COLUMNS.len() + data_col_list.len());
+    active_cols.extend_from_slice(&DUCKDB_SYSTEM_COLUMNS);
+    for (col, _) in &data_col_list {
+        active_cols.push(col);
+    }
 
-    let mut cols: Vec<String> = vec![
-        "_goodfetch_delivery_id".into(),
-        "_goodfetch_dataset".into(),
-        "_goodfetch_record_number".into(),
-        "_goodfetch_run_id".into(),
-        "_goodfetch_run_epoch".into(),
-        "_goodfetch_committed_at".into(),
-        "_goodfetch_meta".into(),
-        "_goodfetch_key".into(),
-        "_goodfetch_valid_from".into(),
-    ];
-    let mut vals: Vec<DuckValue> = vec![
-        DuckValue::Text(record.delivery_id.as_str().to_owned()),
-        DuckValue::Text(dataset.to_owned()),
-        DuckValue::BigInt(i64::try_from(record.number).unwrap_or(i64::MAX)),
-        DuckValue::Text(run.run_id.clone()),
-        DuckValue::BigInt(i64::try_from(run.run_epoch).unwrap_or(i64::MAX)),
-        DuckValue::Text(record.committed_at.clone()),
-        row.meta
-            .as_ref()
-            .map_or(DuckValue::Null, |m| DuckValue::Text(m.to_string())),
-        key_text.map_or(DuckValue::Null, DuckValue::Text),
-        if mode == WriteMode::History {
-            DuckValue::Text(record.committed_at.clone())
+    let epoch_i64 = i64::try_from(run.run_epoch).unwrap_or(i64::MAX);
+    let mut appender = conn.appender_with_columns(table, &active_cols)?;
+    let mut vals: Vec<DuckValue> = Vec::with_capacity(active_cols.len());
+    for pending in &rows {
+        vals.clear();
+        vals.push(DuckValue::Text(
+            pending.record.delivery_id.as_str().to_owned(),
+        ));
+        vals.push(DuckValue::Text(dataset.to_owned()));
+        vals.push(DuckValue::BigInt(
+            i64::try_from(pending.record.number).unwrap_or(i64::MAX),
+        ));
+        vals.push(DuckValue::Text(run.run_id.clone()));
+        vals.push(DuckValue::BigInt(epoch_i64));
+        vals.push(DuckValue::Text(pending.record.committed_at.clone()));
+        vals.push(
+            pending
+                .row
+                .meta
+                .as_ref()
+                .map_or(DuckValue::Null, |m| DuckValue::Text(m.to_string())),
+        );
+        vals.push(
+            pending
+                .key_text
+                .as_ref()
+                .map_or(DuckValue::Null, |k| DuckValue::Text(k.clone())),
+        );
+        vals.push(DuckValue::Boolean(false));
+        vals.push(if mode == WriteMode::History {
+            DuckValue::Text(pending.record.committed_at.clone())
         } else {
             DuckValue::Null
-        },
-    ];
-    for (col, val) in &row.columns {
-        cols.push(col.clone());
-        vals.push(match val {
-            ColumnValue::Null => DuckValue::Null,
-            ColumnValue::Bool(b) => DuckValue::Boolean(*b),
-            ColumnValue::Integer(i) => DuckValue::BigInt(*i),
-            ColumnValue::Float(f) => DuckValue::Double(*f),
-            ColumnValue::Text(s) | ColumnValue::Json(s) => DuckValue::Text(s.clone()),
         });
+        vals.push(
+            pending
+                .valid_to
+                .map_or(DuckValue::Null, |ts| DuckValue::Text(ts.to_owned())),
+        );
+        for (col, col_type) in &data_col_list {
+            let value = pending
+                .row
+                .columns
+                .get(*col)
+                .map_or(DuckValue::Null, |v| to_duck_value(v, *col_type));
+            vals.push(value);
+        }
+        appender.append_row(appender_params_from_iter(vals.iter()))?;
     }
-    let col_list: Vec<String> = cols.iter().map(|c| quote_ident(c)).collect();
-    let placeholders = vec!["?"; vals.len()].join(", ");
-    let sql = format!(
-        "INSERT INTO {table_q} ({}) VALUES ({placeholders})",
-        col_list.join(", ")
-    );
-    conn.execute(&sql, params_from_iter(vals))?;
+    appender.flush()?;
     Ok(())
 }
 

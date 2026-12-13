@@ -43,6 +43,7 @@ from goodfetch_collie_client._rpc import (
 )
 from goodfetch_collie_client._shared_subscription import SharedSubscription
 from goodfetch_collie_client._trace_context import carry, current, untraced
+from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.connection import (
     PRODUCT_VERSION,
     PROTOCOL_VERSION,
@@ -525,7 +526,9 @@ class ClientConnection:
         self.ensure_owner(operation)
         wire = carry(_wire(params), current())
         deadline = (
-            None if timeout_setting is None else _deadline_of(timeout_setting, wire)
+            None
+            if timeout_setting is None
+            else _deadline_of(timeout_setting, wire, allow_setting=True)
         )
         return await self._call_with_redirect(operation, wire, deadline=deadline)
 
@@ -583,7 +586,11 @@ class ClientConnection:
             raise original
         connect = self._connect_timeout_limit
         bound_ms: int | None = None if connect is None else connect[0]
-        if deadline is not None and (bound_ms is None or deadline.value < bound_ms):
+        if (
+            deadline is not None
+            and deadline.value is not None
+            and (bound_ms is None or deadline.value < bound_ms)
+        ):
             bound_ms = deadline.value
         started_at = anyio.current_time()
         handshake_deadline = (
@@ -1343,6 +1350,20 @@ class ClientConnection:
         # The Scripted engine names no cap: then calls are never queued.
         if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1:
             self._channel.cap_calls_in_flight(cap)
+        else:
+            self._channel.cap_calls_in_flight(None)
+        raw_timeouts = fields.get("timeouts")
+        resolved_timeouts: list[SettingLimit] = []
+        if isinstance(raw_timeouts, list):
+            for entry in cast("list[object]", raw_timeouts):
+                members = object_members(entry)
+                if (
+                    members is not None
+                    and isinstance(members.get("key"), str)
+                    and isinstance(members.get("layer"), str)
+                ):
+                    resolved_timeouts.append(result_of(SettingLimit, members))
+        self._channel.bound_by_timeout_settings(resolved_timeouts)
         private = object_members(fields.get("private_endpoint"))
         if private is not None:
             address = object_members(private.get("address"))
@@ -1722,15 +1743,21 @@ def connect_limit(
     )
 
 
-def _deadline_of(key: str, wire: Mapping[str, object]) -> CallDeadline | None:
-    """The call's own timeout, `key`, as its params `wire` carry it, if they do.
+def _deadline_of(
+    key: str, wire: Mapping[str, object], *, allow_setting: bool = False
+) -> CallDeadline | None:
+    """The call's timeout, `key`, from `wire` or `hello`'s resolved setting.
 
-    A timeout the engine refuses, as 0, bounds nothing here: the call is
-    sent, in its turn, for the engine's `setting_invalid` (ADR 0080).
+    An explicit `null` means no timeout; an explicit `0` or invalid value bounds
+    nothing here so the call is sent in its turn for engine validation (ADR 0080).
     """
-    value = wire.get("timeout")
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
-        return CallDeadline(key, value)
+    if "timeout" in wire:
+        value = wire["timeout"]
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+            return CallDeadline(key, value)
+        return None
+    if allow_setting:
+        return CallDeadline(key, None)
     return None
 
 

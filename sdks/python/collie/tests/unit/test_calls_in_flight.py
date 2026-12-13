@@ -16,6 +16,8 @@ from typing import TypeVar, cast
 import anyio
 import anyio.lowlevel
 import pytest
+import trio.lowlevel
+import trio.testing
 from anyio.abc import ByteStream
 from goodfetch_collie import (
     AsyncCollie,
@@ -23,7 +25,21 @@ from goodfetch_collie import (
     GoodfetchError,
     JSONValue,
 )
-from goodfetch_collie.testing import async_connect_over
+from goodfetch_collie.testing import async_connect_over, connect_over
+from goodfetch_collie_client._relink import ChannelRelinking
+from goodfetch_collie_client._rpc import (
+    CallDeadline,
+    Channel,
+    ServedRequest,
+    TransportEnd,
+)
+from goodfetch_collie_client.generated.errors import (
+    CallCancelledError,
+    ConnectionLostError,
+    EnginePanickedError,
+    SettingInvalidError,
+    TooManyCallsError,
+)
 from goodfetch_test_support import Way, three_ways
 
 _ANSWERED_IN_TIME = 5.0
@@ -44,7 +60,13 @@ class HandPlayedEngine(ByteStream):
     engine has stopped reading.
     """
 
-    def __init__(self, cap: int | None, *, hold_writes: bool = False) -> None:
+    def __init__(
+        self,
+        cap: int | None,
+        *,
+        hold_writes: bool = False,
+        timeouts: list[Mapping[str, object]] | None = None,
+    ) -> None:
         """Takes the cap `hello` answers, left out of it when `None`."""
         self.calls: list[Mapping[str, object]] = []
         self.notified: list[object] = []
@@ -55,6 +77,7 @@ class HandPlayedEngine(ByteStream):
         """How many writes wait for `release`."""
         self._answered: set[int] = set()
         self._cap = cap
+        self._timeouts = timeouts
         self._hold_writes = hold_writes
         self._greeted = False
         self._released = anyio.Event()
@@ -72,6 +95,15 @@ class HandPlayedEngine(ByteStream):
         """Answers with `result` the request read in place `index`."""
         self._answered.add(index)
         self._reply({"id": self.calls[index]["id"], "result": result})
+
+    def fail_call(self, index: int, error: Mapping[str, object]) -> None:
+        """Answers with `error` the request read in place `index`."""
+        self._answered.add(index)
+        self._reply({"id": self.calls[index]["id"], "error": error})
+
+    def set_cap(self, cap: int | None) -> None:
+        """Changes the peer's refusal cap after greeting."""
+        self._cap = cap
 
     def reply_to(self, call_id: int, result: object) -> None:
         """Answers with `result` the id `call_id`, whether or not it was sent."""
@@ -144,6 +176,8 @@ class HandPlayedEngine(ByteStream):
         }
         if self._cap is not None:
             result["max_calls_in_flight"] = self._cap
+        if self._timeouts is not None:
+            result["timeouts"] = self._timeouts
         self._greeted = True
         self._reply({"id": hello_id, "result": result})
 
@@ -492,3 +526,401 @@ async def test_fails_connect_on_a_bound_that_is_no_whole_number_of_1_or_more(
     )
     assert error.fix is not None
     assert f"`{key}`" in error.fix
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "anyio_backend",
+    [pytest.param(("trio", {"clock": trio.testing.MockClock()}), id="trio")],
+)
+async def test_sends_remaining_timeout_after_queue_wait_and_rounds_sub_ms_up() -> None:
+    """Waiting 400 ms of 1,000 ms sends 600 ms; positive sub-ms remainder sends 1 ms."""
+    clock = cast("trio.testing.MockClock", trio.lowlevel.current_clock())
+    engine = HandPlayedEngine(1)
+    collie = await async_connect_over(engine)
+    started = {
+        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+        "lifecycle": "running",
+        "needs": "collie",
+        "started_as": "new",
+    }
+    run = await answering(engine, 0, started, collie.start)
+    page = await answering(
+        engine, 1, {"page_id": "page-1", "session_id": "session-1"}, run.new_page
+    )
+
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(collie.call, "run.list", _NO_PARAMS)
+        await engine.until(lambda: len(engine.calls) == 3)
+        calls.start_soon(
+            lambda: page.goto("https://a.test/", timeout=timedelta(milliseconds=1000))
+        )
+        await anyio.wait_all_tasks_blocked()
+        clock.jump(0.400)
+        engine.answer(2, {"runs": []})
+        await engine.answer_once_sent(3, {})
+
+        # Second check: positive sub-ms remainder (0.4 ms left) rounds up to 1 ms.
+        calls.start_soon(collie.call, "run.list", _NO_PARAMS)
+        await engine.until(lambda: len(engine.calls) == 5)
+        calls.start_soon(
+            lambda: page.goto("https://b.test/", timeout=timedelta(milliseconds=1000))
+        )
+        await anyio.wait_all_tasks_blocked()
+        clock.jump(0.9996)
+        engine.answer(4, {"runs": []})
+        await engine.answer_once_sent(5, {})
+
+    first_params = cast("Mapping[str, object]", engine.calls[3]["params"])
+    second_params = cast("Mapping[str, object]", engine.calls[5]["params"])
+    assert first_params["timeout"] == 600
+    assert second_params["timeout"] == 1
+
+
+@pytest.mark.covers("error:deadline_exceeded")
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "anyio_backend",
+    [pytest.param(("trio", {"clock": trio.testing.MockClock()}), id="trio")],
+)
+async def test_checks_elapsed_at_dispatch_and_bounds_default_waiting() -> None:
+    """Late callbacks expire unsent; defaults bound waiting without wire timeout."""
+    clock = cast("trio.testing.MockClock", trio.lowlevel.current_clock())
+    navigation = {
+        "key": "timeout.navigation",
+        "value": 1000,
+        "layer": "user_configuration",
+    }
+    engine = HandPlayedEngine(1, timeouts=[navigation])
+    collie = await async_connect_over(engine)
+    started = {
+        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+        "lifecycle": "running",
+        "needs": "collie",
+        "started_as": "new",
+    }
+    run = await answering(engine, 0, started, collie.start)
+    page = await answering(
+        engine, 1, {"page_id": "page-1", "session_id": "session-1"}, run.new_page
+    )
+    expired_explicit: list[GoodfetchError] = []
+    expired_default: list[GoodfetchError] = []
+
+    async def run_explicit() -> None:
+        expired_explicit.append(
+            await failure(
+                page.goto(
+                    "https://expired-a.test/", timeout=timedelta(milliseconds=500)
+                )
+            )
+        )
+
+    async def run_default() -> None:
+        expired_default.append(await failure(page.goto("https://expired-b.test/")))
+
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(collie.call, "run.list", _NO_PARAMS)
+        await engine.until(lambda: len(engine.calls) == 3)
+        calls.start_soon(run_explicit)
+        calls.start_soon(run_default)
+        await anyio.wait_all_tasks_blocked()
+        # Jump clock past both deadlines before waking timers (late timer callbacks).
+        clock.jump(1.200)
+        engine.answer(2, {"runs": []})
+        await anyio.wait_all_tasks_blocked()
+
+    # Queue a default-bounded call for 400 ms (< 1000 ms): leaves full setting on wire.
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(collie.call, "run.list", _NO_PARAMS)
+        await engine.until(lambda: len(engine.calls) == 4)
+        calls.start_soon(lambda: page.goto("https://default-ok.test/"))
+        await anyio.wait_all_tasks_blocked()
+        clock.jump(0.400)
+        engine.answer(3, {"runs": []})
+        await engine.answer_once_sent(4, {})
+
+    assert len(expired_explicit) == 1
+    assert expired_explicit[0].code == "deadline_exceeded"
+    assert expired_explicit[0].details is not None
+    assert expired_explicit[0].details["waited_for"] == "calls_in_flight"
+    assert len(expired_default) == 1
+    assert expired_default[0].code == "deadline_exceeded"
+    assert expired_default[0].limit is not None
+    assert (expired_default[0].limit.key, expired_default[0].limit.value) == (
+        "timeout.navigation",
+        1000,
+    )
+    assert expired_default[0].details is not None
+    assert expired_default[0].details["waited_for"] == "calls_in_flight"
+    default_params = cast("Mapping[str, object]", engine.calls[4]["params"])
+    assert "timeout" not in default_params
+
+
+@pytest.mark.anyio
+async def test_cancel_while_waiting_for_writer_sends_nothing_and_frees_place() -> None:
+    """Cancelling while awaiting the writer sends nothing and frees its slot."""
+    engine = HandPlayedEngine(2, hold_writes=True)
+    collie = await async_connect_over(engine)
+    cancel_second = anyio.CancelScope()
+    third_result: list[JSONValue] = []
+
+    async def second_call() -> None:
+        with cancel_second:
+            await collie.call("config.explain", {})
+
+    async def third_call() -> None:
+        third_result.append(await collie.call("run.list", {"third": True}))
+
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(collie.call, "run.list", _NO_PARAMS)
+        await engine.until(lambda: engine.held == 1)
+        calls.start_soon(second_call)
+        await anyio.wait_all_tasks_blocked()
+        calls.start_soon(third_call)
+        await anyio.wait_all_tasks_blocked()
+        cancel_second.cancel()
+        await anyio.wait_all_tasks_blocked()
+        engine.release()
+        await engine.answer_once_sent(0, {"runs": []})
+        await engine.answer_once_sent(1, {"runs": ["third"]})
+    await collie.close()
+
+    assert engine.methods() == ["run.list", "run.list"]
+    assert third_result == [{"runs": ["third"]}]
+
+
+@pytest.mark.anyio
+async def test_races_normal_answer_and_engine_panicked_with_cancel() -> None:
+    """Cancelled in-flight place frees once on normal answer or engine_panicked."""
+    engine = HandPlayedEngine(1)
+    collie = await async_connect_over(engine)
+    cancel_first = anyio.CancelScope()
+    cancel_second = anyio.CancelScope()
+    answers: list[JSONValue] = []
+
+    async def first() -> None:
+        with cancel_first:
+            await collie.call("run.list", {"n": 1})
+
+    async def second() -> None:
+        with cancel_second:
+            await collie.call("run.list", {"n": 2})
+
+    async def third() -> None:
+        answers.append(await collie.call("config.explain", {}))
+
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(first)
+        await engine.until(lambda: len(engine.calls) == 1)
+        calls.start_soon(second)
+        await anyio.wait_all_tasks_blocked()
+        cancel_first.cancel()
+        await engine.until(lambda: "$/cancel" in engine.notified)
+        await anyio.wait_all_tasks_blocked()
+        assert len(engine.calls) == 1
+        # Normal answer frees place once and sends second call.
+        engine.answer(0, {"runs": []})
+        await engine.until(lambda: len(engine.calls) == 2)
+        calls.start_soon(third)
+        await anyio.wait_all_tasks_blocked()
+        cancel_second.cancel()
+        await engine.until(lambda: engine.notified.count("$/cancel") == 2)
+        await anyio.wait_all_tasks_blocked()
+        assert len(engine.calls) == 2
+        # engine_panicked frees place once and sends third call exactly once.
+        engine.fail_call(
+            1,
+            {
+                "code": -32000,
+                "message": "engine panicked",
+                "data": {
+                    "code": "engine_panicked",
+                    "group": "internal",
+                    "retryable": False,
+                },
+            },
+        )
+        await engine.answer_once_sent(2, {"settings": []})
+    await collie.close()
+
+    assert engine.methods() == ["run.list", "run.list", "config.explain"]
+    assert answers == [{"settings": []}]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "anyio_backend",
+    [pytest.param(("trio", {"clock": trio.testing.MockClock()}), id="trio")],
+)
+async def test_resend_keeps_wire_timeout_respects_new_cap_and_skips_effects() -> None:
+    """Permitted resend keeps 600 ms under new cap; effect fails unsent."""
+    clock = cast("trio.testing.MockClock", trio.lowlevel.current_clock())
+    first = HandPlayedEngine(1)
+    second = HandPlayedEngine(1)
+
+    class _Owner:
+        async def ended(self, end: TransportEnd) -> GoodfetchError:
+            del end
+            return CallCancelledError("ended")
+
+        def notified(self, method: str, params: object) -> None:
+            del method, params
+
+        def serves(self, request: ServedRequest) -> bool:
+            del request
+            return False
+
+    channel = Channel(
+        first,
+        _Owner(),
+        {
+            "too_many_calls": TooManyCallsError,
+            "engine_panicked": EnginePanickedError,
+        },
+    )
+    channel.cap_calls_in_flight(1)
+
+    async def reopen() -> ByteStream:
+        return second
+
+    async def greet(call: Callable[[str, object], Awaitable[object]]) -> None:
+        await call("hello", {"protocol_version": "0.1"})
+        channel.cap_calls_in_flight(1)
+
+    channel.relink_with(
+        ChannelRelinking(
+            resends=lambda method: method in {"page.goto", "run.list"},
+            within=30.0,
+            closing=lambda: False,
+            reopen=reopen,
+            greet=greet,
+            gave_up=lambda cause: ConnectionLostError(f"gave up: {cause}"),
+        )
+    )
+
+    results: list[object] = []
+    effect_errors: list[GoodfetchError] = []
+
+    async def call_goto() -> None:
+        results.append(
+            await channel.call(
+                "page.goto",
+                {"url": "https://example.test", "timeout": 1000},
+                deadline=CallDeadline("timeout.navigation", 1000),
+            )
+        )
+
+    async def call_second() -> None:
+        results.append(await channel.call("run.list", {"after": True}))
+
+    async with anyio.create_task_group() as calls:
+        # Hold slot 1 with run.list; queue page.goto (1000 ms) + another run.list.
+        calls.start_soon(channel.call, "run.list", _NO_PARAMS)
+        await first.until(lambda: len(first.calls) == 1)
+        calls.start_soon(call_goto)
+        await anyio.wait_all_tasks_blocked()
+        calls.start_soon(call_second)
+        await anyio.wait_all_tasks_blocked()
+        clock.jump(0.400)
+        first.answer(0, {"runs": []})
+        await first.until(lambda: len(first.calls) == 2)
+        first_goto = cast("Mapping[str, object]", first.calls[1]["params"])
+        assert first_goto["timeout"] == 600
+
+        # Step 2: drop link after page.goto was dispatched; reconnect 250 ms later.
+        await first.send_eof()
+        await anyio.wait_all_tasks_blocked()
+        clock.jump(0.250)
+        await second.until(lambda: len(second.calls) == 1)
+        # New cap of 1: only resent page.goto went out, still with timeout 600 ms.
+        resent_goto = cast("Mapping[str, object]", second.calls[0]["params"])
+        assert second.calls[0]["method"] == "page.goto"
+        assert resent_goto["timeout"] == 600
+        second.answer(0, {"ok": "goto"})
+        await second.answer_once_sent(1, {"ok": "list"})
+
+    # Verify a non-replayable effect fails with connection_lost and is not resent,
+    # and too_many_calls is returned directly without retry.
+    third = HandPlayedEngine(1)
+    fourth = HandPlayedEngine(None)
+    ch2 = Channel(third, _Owner(), {"too_many_calls": TooManyCallsError})
+    ch2.cap_calls_in_flight(1)
+
+    async def reopen2() -> ByteStream:
+        return fourth
+
+    async def greet2(call: Callable[[str, object], Awaitable[object]]) -> None:
+        await call("hello", {"protocol_version": "0.1"})
+        ch2.cap_calls_in_flight(None)
+
+    ch2.relink_with(
+        ChannelRelinking(
+            resends=lambda method: method == "run.list",
+            within=30.0,
+            closing=lambda: False,
+            reopen=reopen2,
+            greet=greet2,
+            gave_up=lambda cause: ConnectionLostError(f"gave up: {cause}"),
+        )
+    )
+    async with anyio.create_task_group() as calls:
+        calls.start_soon(_collect_effect, ch2, effect_errors)
+        await third.until(lambda: len(third.calls) == 1)
+        await third.send_eof()
+        await anyio.wait_all_tasks_blocked()
+        clock.jump(0.250)
+        await anyio.wait_all_tasks_blocked()
+
+    assert len(effect_errors) == 1
+    assert effect_errors[0].code == "connection_lost"
+    assert fourth.calls == []
+    assert {"ok": "goto"} in results
+    assert {"ok": "list"} in results
+
+
+async def _collect_effect(channel: Channel, out: list[GoodfetchError]) -> None:
+    out.append(await failure(channel.call("run.start", {})))
+
+
+def test_sync_and_async_paths_handle_omitted_invalid_and_positive_timeouts() -> None:
+    """Public sync/async paths validate invalid timeouts and accept valid ones."""
+    engine = HandPlayedEngine(2)
+
+    async def check_async() -> None:
+        collie = await async_connect_over(engine)
+        started = {
+            "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+            "lifecycle": "running",
+            "needs": "collie",
+            "started_as": "new",
+        }
+        run = await answering(engine, 0, started, collie.start)
+        page = await answering(
+            engine, 1, {"page_id": "page-1", "session_id": "session-1"}, run.new_page
+        )
+        with pytest.raises(SettingInvalidError):
+            await page.goto("https://bad.test/", timeout=timedelta(0))
+        await answering(engine, 2, {}, lambda: page.goto("https://omitted.test/"))
+        await answering(
+            engine,
+            3,
+            {},
+            lambda: page.goto(
+                "https://positive.test/", timeout=timedelta(milliseconds=250)
+            ),
+        )
+        assert "timeout" not in cast("Mapping[str, object]", engine.calls[2]["params"])
+        assert cast("Mapping[str, object]", engine.calls[3]["params"])["timeout"] == 250
+
+    anyio.run(check_async)
+
+    sync_engine = HandPlayedEngine(2)
+    with connect_over(sync_engine) as sync_collie:
+        with pytest.raises(SettingInvalidError):
+            sync_collie.start(timeout=timedelta(0))
+        # Ensure too_many_calls is surfaced directly without retry on sync path too.
+        with pytest.raises(TooManyCallsError):
+            # Trigger too_many_calls by letting peer answer with it on call 0.
+            sync_engine.set_cap(0)
+            sync_collie.call("run.list", {})
+        assert len(sync_engine.refused) == 1

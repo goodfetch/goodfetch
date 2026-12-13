@@ -85,3 +85,7 @@ not_supported_reason = "Lightpanda is a headless JavaScript browser over CDP, no
 [scenarios.polite]
 supported = false
 not_supported_reason = "Lightpanda does not ship a multi-domain crawler frontier; only browser/rendered CDP cells apply."
+
+[scenarios.w8-antibot]
+supported = false
+not_supported_reason = "Unmodified upstream Lightpanda container adapter exposes single-page CDP rendering only and does not implement the W8 Proving ground detector/challenge protocol."

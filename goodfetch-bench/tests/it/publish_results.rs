@@ -4696,13 +4696,17 @@ maintainer_corrected = false
                         .cloned()
                         .unwrap_or_else(|| panic!("missing `{flag}` in {:?}", cmd.args))
                 };
-                let arm = arg_value("--arm");
                 let spec_path = arg_value("--spec");
                 let out_path = arg_value("--out");
-
                 let spec: AdapterTrialSpec =
                     serde_json::from_str(&std::fs::read_to_string(&spec_path).expect("read spec"))
                         .expect("parse AdapterTrialSpec");
+                let arm = spec
+                    .extra
+                    .get("w8_arm")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| arg_value("--arm"));
                 let pg_addr: SocketAddr = spec
                     .proving_ground_addr
                     .parse()
@@ -4995,8 +4999,10 @@ guarantees = ["executes-java-script"]
 
             let mut fx = TwoScopeFixture::new();
             let registry = fx.tmp.path().join("w8-registry");
-            let _col_manifest =
-                write_w8_stub_competitor(&registry, "collie-stealth-engine", "0.2.0");
+            // Register the real `collie` manifest (not a fake `collie-stealth-engine`
+            // directory) so this E2E test exercises real `compare` W8 arm routing,
+            // `spec.extra["w8_arm"]` + `w8_access_dimensions` wiring, and `standings`.
+            let _col_manifest = write_w8_stub_competitor(&registry, "collie", "0.2.0");
             let pw_manifest = write_w8_stub_competitor(&registry, "playwright", "1.64.1");
             let pup_manifest = write_w8_stub_competitor(&registry, "puppeteer", "24.10.0");
 
@@ -5004,6 +5010,38 @@ guarantees = ["executes-java-script"]
             std::fs::create_dir_all(&run_dir).expect("mkdir rung1");
             let ndjson_path = run_dir.join("trials.ndjson");
             let report_path = run_dir.join("report.json");
+
+            let ws_root = default_workspace_root();
+            let head_sha = goodfetch_bench::session::resolve_git_head_sha(&ws_root);
+            let write_shipped_stub = |name: &str,
+                                      allocator: &str,
+                                      pgo: bool|
+             -> std::path::PathBuf {
+                #[cfg(unix)]
+                use std::os::unix::fs::PermissionsExt as _;
+                let info = goodfetch_bench::compare::ShippedBinaryBuildInfo {
+                    allocator: allocator.to_owned(),
+                    profile: "release".to_owned(),
+                    pgo_corpus_sha256: pgo.then(|| "a".repeat(64)),
+                    symbol_ordering: pgo,
+                    target_triple: goodfetch_bench::types::SHIPPED_LINUX_MUSL_TARGET.to_owned(),
+                    commit_sha: head_sha.clone(),
+                    tree_dirty: false,
+                };
+                let payload = serde_json::to_string(&info).expect("encode build info");
+                let path = run_dir.join(name);
+                let script = format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+                    payload.replace('\'', "'\\''")
+                );
+                std::fs::write(&path, script).expect("write stub shipped binary");
+                #[cfg(unix)]
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod stub shipped binary");
+                path
+            };
+            let base_bin = write_shipped_stub("collie-base-musl", "system", false);
+            let peak_bin = write_shipped_stub("collie-peak-musl", "mimalloc", true);
 
             let cmp_req = CompareRequest {
                 campaign: "release-0.2.0".to_owned(),
@@ -5030,10 +5068,11 @@ guarantees = ["executes-java-script"]
                 redo_ledger: None,
                 redo_reason: None,
                 collie_ablation: None,
-                base_bin: None,
-                peak_bin: None,
+                online_config: None,
+                base_bin: Some(base_bin),
+                peak_bin: Some(peak_bin),
                 registry_dir: Some(registry),
-                workspace_root: Some(default_workspace_root()),
+                workspace_root: Some(ws_root),
                 proving_ground_bin: None,
                 lock_path: Some(fx.tmp.path().join("w8-e2e.lock")),
                 ndjson_out: Some(ndjson_path.clone()),
@@ -5043,6 +5082,14 @@ guarantees = ["executes-java-script"]
 
             let cmp_report = run_competitive_campaign_with_backend(&cmp_req, &LiveW8CompareBackend)
                 .expect("live Rung 1 W8 compare succeeds");
+            assert!(
+                cmp_report
+                    .standings
+                    .iter()
+                    .any(|s| s.candidate_arm == "collie-stealth-engine"),
+                "compare CompetitiveReport.standings must emit Standings for W8 first-party arm `collie-stealth-engine`, got {:?}",
+                cmp_report.standings
+            );
             let mut records =
                 parse_ndjson(&std::fs::read_to_string(&ndjson_path).expect("read ndjson"))
                     .expect("parse trials.ndjson");

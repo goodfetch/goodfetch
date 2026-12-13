@@ -1747,6 +1747,7 @@ fn make_stub_compare_request(
         redo_ledger: None,
         redo_reason: None,
         collie_ablation: None,
+        online_config: None,
         base_bin: None,
         peak_bin: None,
         registry_dir: Some(registry.to_path_buf()),

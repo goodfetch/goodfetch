@@ -1005,6 +1005,7 @@ mod wan_network_shaping {
                 redo_ledger: None,
                 redo_reason: None,
                 collie_ablation: None,
+                online_config: None,
                 base_bin: None,
                 peak_bin: None,
                 registry_dir: None,

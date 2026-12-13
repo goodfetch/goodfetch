@@ -1370,6 +1370,7 @@ pub fn build_baseline_0_layer3_compare_request(
         redo_ledger: None,
         redo_reason: None,
         collie_ablation: None,
+        online_config: None,
         base_bin: req.base_bin.clone(),
         peak_bin: req.peak_bin.clone(),
         registry_dir: None,

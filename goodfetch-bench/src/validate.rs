@@ -642,13 +642,37 @@ pub fn build_smoke_spec(
     guarantee_axis: GuaranteeAxis,
     timeout: Duration,
 ) -> AdapterTrialSpec {
+    build_smoke_spec_with_w8_options(
+        scenario,
+        pg,
+        smoke_pages,
+        compile_axis,
+        guarantee_axis,
+        timeout,
+        false,
+    )
+}
+
+/// Builds a smoke/compare [`AdapterTrialSpec`] with explicit control over
+/// whether Rung 2 online challenge tasks are discovered from the Proving ground
+/// alongside Rung 1 tasks (`#4675`).
+#[must_use]
+pub fn build_smoke_spec_with_w8_options(
+    scenario: &str,
+    pg: &ProvingGroundHandle,
+    smoke_pages: u64,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    timeout: Duration,
+    include_rung2: bool,
+) -> AdapterTrialSpec {
     let pages = smoke_pages.max(1);
     let port = pg.address().port();
     let w8_plan = matches!(
         KnownScenario::parse(scenario),
         Some(KnownScenario::W8Antibot)
     )
-    .then(|| discover_w8_rung1_tasks(pg));
+    .then(|| discover_w8_tasks(pg, include_rung2));
 
     let w8_expected = w8_plan.as_ref().map_or(3, Vec::len) as u64;
     let (seed_url, expected_pages, respect_robots, render_js, extract_main_content) =
@@ -1260,7 +1284,14 @@ fn check_w8_antibot_contract(
     verdict.same_work_ok
 }
 
-fn discover_w8_rung1_tasks(pg: &ProvingGroundHandle) -> Vec<crate::antibot_w8::W8TaskPlan> {
+/// Discovers advertised W8 tasks from the Proving ground (`GET /tasks`),
+/// optionally including Rung 2 online challenges when `include_rung2` is `true`
+/// (`#4675`).
+#[must_use]
+pub fn discover_w8_tasks(
+    pg: &ProvingGroundHandle,
+    include_rung2: bool,
+) -> Vec<crate::antibot_w8::W8TaskPlan> {
     if let Ok(tasks_json) = pg.get_json::<Value>(ROUTES.tasks)
         && let Some(arr) = tasks_json
             .get("tasks")
@@ -1272,7 +1303,7 @@ fn discover_w8_rung1_tasks(pg: &ProvingGroundHandle) -> Vec<crate::antibot_w8::W
             .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
             .collect();
         if !ids.is_empty() {
-            return crate::antibot_w8::resolve_w8_tasks_from_advertised_ids(&ids, false);
+            return crate::antibot_w8::resolve_w8_tasks_from_advertised_ids(&ids, include_rung2);
         }
     }
     crate::antibot_w8::rung1_core_browser_tasks()

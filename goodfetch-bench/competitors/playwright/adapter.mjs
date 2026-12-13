@@ -651,9 +651,15 @@ async function runW8AntibotTrial(spec, started, warmEngineInstanceId = null) {
   let observedUa = null;
   let observedAsOf = W8_DEFAULT_AS_OF;
 
+  const w8Arm =
+    typeof spec?.extra?.w8_arm === "string" ? spec.extra.w8_arm.trim().toLowerCase() : "";
+  const isStockHeadful =
+    w8Arm === "stock-headful-chrome" ||
+    spec?.extra?.w8_access_dimensions?.control === "stock_headful";
+
   const openStart = performance.now();
   const browser = await chromium.launch({
-    headless: true,
+    headless: !isStockHeadful,
     executablePath: chromeInfo.executablePath,
     args: launchArgs,
   });
@@ -725,7 +731,7 @@ async function runW8AntibotTrial(spec, started, warmEngineInstanceId = null) {
     access_mode: "standard",
     browser_major: observedMajor,
     build_age: gradeChromeBuildAge(observedMajor, observedAsOf),
-    control: "stock_headless",
+    control: isStockHeadful ? "stock_headful" : "stock_headless",
   };
   for (const item of items) {
     item.fields.access_dimensions = dimensions;
@@ -804,8 +810,8 @@ async function runTrial(spec, warmEngineInstanceId = null) {
   const reqVp = spec?.extra?.viewport;
   const viewport =
     Number.isInteger(Number(reqVp?.width)) &&
-    Number(reqVp?.width) > 0 &&
     Number.isInteger(Number(reqVp?.height)) &&
+    Number(reqVp?.width) > 0 &&
     Number(reqVp?.height) > 0
       ? { width: Number(reqVp.width), height: Number(reqVp.height) }
       : { width: 1280, height: 720 };

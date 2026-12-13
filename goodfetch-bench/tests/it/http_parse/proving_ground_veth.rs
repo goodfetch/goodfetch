@@ -499,6 +499,7 @@ fn compare_rtt20_netem_resets_observations_over_veth_peer() {
         redo_ledger: None,
         redo_reason: None,
         collie_ablation: None,
+        online_config: None,
         json_out: None,
     };
 

@@ -560,6 +560,10 @@ struct CompareArgs {
     /// Interception and Egress relay rows in the Collie price table (`#2440`).
     #[arg(long)]
     collie_ablation: Option<PathBuf>,
+    /// Optional Proving ground Rung 2 online-challenge configuration file
+    /// (`goodfetch-proving-ground serve --copy online --online-config <path>`, `#4675`).
+    #[arg(long)]
+    online_config: Option<PathBuf>,
     /// Explicit shipped `Base` executable verified via `--build-info-json` (#4717).
     #[arg(long)]
     base_bin: Option<PathBuf>,
@@ -1004,6 +1008,7 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         redo_ledger: args.redo,
         redo_reason: args.redo_reason,
         collie_ablation: args.collie_ablation,
+        online_config: args.online_config,
         base_bin: args.base_bin,
         peak_bin: args.peak_bin,
         registry_dir: args.registry,

@@ -140,3 +140,7 @@ guarantees = ["executes-java-script"]
 [scenarios.browser]
 supported = false
 not_supported_reason = "Full self-hosted Firecrawl is a multi-service HTTP scrape/crawl API stack, not a single-page CDP browser automation driver."
+
+[scenarios.w8-antibot]
+supported = false
+not_supported_reason = "Self-hosted Firecrawl exposes an HTTP scrape/crawl API without the hosted stealth proxy (`firecrawl-cloud-stealth-proxy` is unavailable locally) and does not implement the W8 Proving ground detector/challenge protocol."

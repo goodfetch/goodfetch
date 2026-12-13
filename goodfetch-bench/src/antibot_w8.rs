@@ -1029,22 +1029,107 @@ pub fn default_dimensions_for_arm(
     }
 }
 
+/// Canonical first-party W8 anti-bot arm identifiers (Collie and Foxhound across
+/// `stealth-engine`, `stealth-basic`, `stealth-js`, and `identified`).
+pub const W8_FIRST_PARTY_ARMS: [&str; 8] = [
+    "collie-stealth-engine",
+    "collie-stealth-basic",
+    "collie-stealth-js",
+    "collie-identified",
+    "foxhound-stealth-engine",
+    "foxhound-stealth-basic",
+    "foxhound-stealth-js",
+    "foxhound-identified",
+];
+
+/// Canonical stock headful Chromium control arm identifier for W8 (`#4675`).
+pub const W8_STOCK_HEADFUL_CHROME_ARM: &str = "stock-headful-chrome";
+
+/// Maps a W8 arm alias (`collie-stealth-engine`, `foxhound-identified`,
+/// `stock-headful-chrome`, etc.) to its underlying competitor manifest slug in
+/// `goodfetch-bench/competitors/`.
+#[must_use]
+pub fn w8_arm_base_competitor(arm: &str) -> Option<&'static str> {
+    match arm.trim().to_ascii_lowercase().as_str() {
+        "collie-stealth-engine"
+        | "collie-stealth-basic"
+        | "collie-stealth-js"
+        | "collie-identified" => Some("collie"),
+        "foxhound-stealth-engine"
+        | "foxhound-stealth-basic"
+        | "foxhound-stealth-js"
+        | "foxhound-identified" => Some("foxhound"),
+        "stock-headful-chrome" => Some("playwright"),
+        _ => None,
+    }
+}
+
+/// Expands a competitor manifest participating in a W8 scenario (`w8-antibot`)
+/// into its scheduled arm names (`#4675`).
+///
+/// When `explicit_arms` explicitly names specific W8 arms belonging to
+/// `competitor_name` (such as `--competitor collie-stealth-engine` or
+/// `--competitor stock-headful-chrome`), only those explicitly requested arms
+/// are scheduled for that competitor (expanding bare `collie` / `foxhound` into
+/// their four W8 access/fingerprint arms). When `explicit_arms` does not
+/// mention `competitor_name` (tier-based selection), `collie` and `foxhound`
+/// expand to all four of their W8 arms, `playwright` expands to both
+/// `playwright` (stock headless control) and `stock-headful-chrome` (stock
+/// headful control), and other competitors run under their manifest name.
+#[must_use]
+pub fn expand_w8_competitor_rows(competitor_name: &str, explicit_arms: &[String]) -> Vec<String> {
+    let matching_explicit: Vec<&str> = explicit_arms
+        .iter()
+        .map(String::as_str)
+        .filter(|req_arm| {
+            *req_arm == competitor_name || w8_arm_base_competitor(req_arm) == Some(competitor_name)
+        })
+        .collect();
+    if !matching_explicit.is_empty() {
+        let mut out: Vec<String> = Vec::new();
+        for arm in matching_explicit {
+            let expanded: &[&str] = match arm {
+                "collie" => &W8_FIRST_PARTY_ARMS[..4],
+                "foxhound" => &W8_FIRST_PARTY_ARMS[4..],
+                other => {
+                    if !out.iter().any(|existing| existing == other) {
+                        out.push(other.to_owned());
+                    }
+                    continue;
+                }
+            };
+            for candidate in expanded {
+                if !out.iter().any(|existing| existing == candidate) {
+                    out.push((*candidate).to_owned());
+                }
+            }
+        }
+        return out;
+    }
+    match competitor_name {
+        "collie" => W8_FIRST_PARTY_ARMS[..4]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        "foxhound" => W8_FIRST_PARTY_ARMS[4..]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect(),
+        "playwright" => vec![
+            "playwright".to_owned(),
+            W8_STOCK_HEADFUL_CHROME_ARM.to_owned(),
+        ],
+        other => vec![other.to_owned()],
+    }
+}
+
 /// Returns `true` when `arm` is a first-party Goodfetch W8 arm variant
 /// (`collie-stealth-engine`, `collie-stealth-basic`, `collie-stealth-js`,
 /// `collie-identified`, or `foxhound-*` equivalents).
 #[must_use]
 pub fn is_first_party_w8_arm(arm: &str) -> bool {
-    matches!(
-        arm.trim().to_ascii_lowercase().as_str(),
-        "collie-stealth-engine"
-            | "collie-stealth-basic"
-            | "collie-stealth-js"
-            | "collie-identified"
-            | "foxhound-stealth-engine"
-            | "foxhound-stealth-basic"
-            | "foxhound-stealth-js"
-            | "foxhound-identified"
-    )
+    let norm = arm.trim().to_ascii_lowercase();
+    W8_FIRST_PARTY_ARMS.contains(&norm.as_str())
 }
 
 /// Extracts [`W8AccessDimensions`] from an `AdapterTrialSpec::extra` map when
@@ -1563,6 +1648,62 @@ mod tests {
                 "challenges/1",
                 "challenges/5",
             ]
+        );
+    }
+
+    #[test]
+    fn expand_w8_competitor_rows_wires_first_party_arms_and_stock_headful_chrome() {
+        assert_eq!(
+            w8_arm_base_competitor("collie-stealth-engine"),
+            Some("collie")
+        );
+        assert_eq!(w8_arm_base_competitor("collie-identified"), Some("collie"));
+        assert_eq!(
+            w8_arm_base_competitor("foxhound-stealth-js"),
+            Some("foxhound")
+        );
+        assert_eq!(
+            w8_arm_base_competitor("stock-headful-chrome"),
+            Some("playwright")
+        );
+        assert_eq!(w8_arm_base_competitor("puppeteer"), None);
+
+        // Tier expansion (no explicit arms).
+        assert_eq!(
+            expand_w8_competitor_rows("collie", &[]),
+            vec![
+                "collie-stealth-engine",
+                "collie-stealth-basic",
+                "collie-stealth-js",
+                "collie-identified",
+            ]
+        );
+        assert_eq!(
+            expand_w8_competitor_rows("foxhound", &[]),
+            vec![
+                "foxhound-stealth-engine",
+                "foxhound-stealth-basic",
+                "foxhound-stealth-js",
+                "foxhound-identified",
+            ]
+        );
+        assert_eq!(
+            expand_w8_competitor_rows("playwright", &[]),
+            vec!["playwright", "stock-headful-chrome"]
+        );
+
+        // Explicit W8 subset filters precisely.
+        let explicit = vec![
+            "collie-stealth-engine".to_owned(),
+            "stock-headful-chrome".to_owned(),
+        ];
+        assert_eq!(
+            expand_w8_competitor_rows("collie", &explicit),
+            vec!["collie-stealth-engine"]
+        );
+        assert_eq!(
+            expand_w8_competitor_rows("playwright", &explicit),
+            vec!["stock-headful-chrome"]
         );
     }
 }

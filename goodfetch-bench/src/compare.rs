@@ -70,7 +70,9 @@ use crate::types::{
     CoreAssignment, ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
     NetworkLatencyProfile, NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
 };
-use crate::validate::{build_smoke_spec, matches_scenario_host, matches_scenario_host_name};
+use crate::validate::{
+    build_smoke_spec_with_w8_options, matches_scenario_host, matches_scenario_host_name,
+};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
 
 /// Schema version stamped on every Layer 3 unified competitive report.
@@ -668,6 +670,9 @@ pub struct CompareRequest {
     /// Optional Layer 2 Collie ablation JSON report (`#2319`) supplying
     /// `/plain` Interception and Egress relay costs for the Collie price table (`#2440`).
     pub collie_ablation: Option<PathBuf>,
+    /// Optional Proving ground Rung 2 online-challenge configuration file
+    /// (`--copy online --online-config <path>`, `#4675`).
+    pub online_config: Option<PathBuf>,
     /// Optional explicit shipped `Base` executable verified via `--build-info-json` (#4717).
     pub base_bin: Option<PathBuf>,
     /// Optional explicit shipped `Peak` executable verified via `--build-info-json` (#4717).
@@ -1052,6 +1057,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         pinned_cores: session_core_assignment
             .as_ref()
             .map_or_else(Vec::new, |c| c.proving_ground_cores.clone()),
+        online_config: req.online_config.clone(),
     };
     let pg = ProvingGroundHandle::start_for_execution_class_with_options(
         req.seed,
@@ -1228,6 +1234,13 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         {
                             scheduled_rows.push((comp, arm, Some(mode), profile.clone()));
                         }
+                    } else if crate::antibot_w8::is_w8_scenario(scenario) {
+                        for arm in crate::antibot_w8::expand_w8_competitor_rows(
+                            &comp.manifest.name,
+                            &req.competitors,
+                        ) {
+                            scheduled_rows.push((comp, arm, None, profile.clone()));
+                        }
                     } else {
                         scheduled_rows.push((comp, comp.manifest.name.clone(), None, profile));
                     }
@@ -1319,6 +1332,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             compile,
                             guarantee,
                             comp,
+                            arm_name,
                             profile,
                             *guard_mode,
                             scenario_uses_chrome(comp),
@@ -1410,6 +1424,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         compile,
                         guarantee,
                         comp,
+                        arm_name,
                         profile,
                         guard_mode,
                         scenario_uses_chrome(comp),
@@ -1605,11 +1620,9 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     let stats_cfg = PairedStatsConfig::confirmatory("foxhound")
         .with_execution_class(execution_class)
         .with_rate_card(rate_card.clone());
-    let standings = compare_campaign_arms(
-        &final_records,
-        &["foxhound", "collie", collie::COLLIE_GUARD_OFF_ARM],
-        &stats_cfg,
-    );
+    let mut candidate_arms: Vec<&str> = vec!["foxhound", "collie", collie::COLLIE_GUARD_OFF_ARM];
+    candidate_arms.extend(crate::antibot_w8::W8_FIRST_PARTY_ARMS);
+    let standings = compare_campaign_arms(&final_records, &candidate_arms, &stats_cfg);
     let targets_cell = TargetsCell {
         family: "raw".to_owned(),
         compile_axis: CompileAxis::Peak,
@@ -1675,17 +1688,19 @@ fn build_compare_trial_inputs(
     compile: CompileAxis,
     guarantee: GuaranteeAxis,
     comp: &LoadedCompetitor,
+    arm_name: &str,
     profile: &crate::competitor::ProfileMapping,
     guard_mode: Option<collie::CollieGuardMode>,
     uses_chrome: bool,
 ) -> (AdapterTrialSpec, crate::competitor::ProfileMapping) {
-    let mut spec = build_smoke_spec(
+    let mut spec = build_smoke_spec_with_w8_options(
         scenario,
         pg,
         req.pages.max(1),
         compile,
         guarantee,
         req.trial_timeout,
+        req.online_config.is_some(),
     );
     spec.concurrency = req.concurrency.max(1);
     if matches!(comp.manifest.name.as_str(), "foxhound" | "collie")
@@ -1703,6 +1718,18 @@ fn build_compare_trial_inputs(
     }
     if let Some(mode) = guard_mode {
         apply_collie_scenario_spec(&mut spec, mode);
+    }
+    if crate::antibot_w8::is_w8_scenario(scenario) {
+        spec.extra.insert(
+            "w8_arm".to_owned(),
+            serde_json::Value::String(arm_name.to_owned()),
+        );
+        let dims =
+            crate::antibot_w8::resolve_dimensions_from_extra(arm_name, guarantee, &spec.extra);
+        if let Ok(dims_json) = serde_json::to_value(&dims) {
+            spec.extra
+                .insert("w8_access_dimensions".to_owned(), dims_json);
+        }
     }
     (spec, effective_profile)
 }
@@ -1840,7 +1867,13 @@ fn filter_competitors(
     if !explicit.is_empty() {
         return all
             .into_iter()
-            .filter(|c| explicit.iter().any(|name| name == &c.manifest.name))
+            .filter(|c| {
+                explicit.iter().any(|name| {
+                    let base =
+                        crate::antibot_w8::w8_arm_base_competitor(name).unwrap_or(name.as_str());
+                    base == c.manifest.name
+                })
+            })
             .collect();
     }
     all.into_iter()
@@ -3254,6 +3287,7 @@ mod tests {
             redo_ledger: None,
             redo_reason: None,
             collie_ablation: None,
+            online_config: None,
             json_out: None,
         }
     }
@@ -6783,5 +6817,42 @@ done\n",
             "container scaffold left 1 surviving container(s)",
         );
         assert_eq!(bad_rec.surviving_children, 3);
+    }
+
+    #[test]
+    fn w8_first_party_arms_and_stock_headful_chrome_resolve_and_cohort_declares_w8() {
+        let ws = default_workspace_root();
+        let all = discover_competitors(&default_registry_dir(&ws), &ws).expect("discover");
+
+        // Explicit W8 first-party arms + stock-headful-chrome must resolve against real registry.
+        let matched = filter_competitors(
+            all.clone(),
+            CampaignTier::Full,
+            &[
+                "collie-stealth-engine".to_owned(),
+                "foxhound-identified".to_owned(),
+                "stock-headful-chrome".to_owned(),
+            ],
+        );
+        let names: BTreeSet<&str> = matched.iter().map(|c| c.manifest.name.as_str()).collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["collie", "foxhound", "playwright"]),
+            "W8 arm aliases must map to their underlying manifests"
+        );
+
+        // lightpanda and firecrawl must explicitly declare [scenarios.w8-antibot].
+        for slug in ["lightpanda", "firecrawl"] {
+            let comp = all
+                .iter()
+                .find(|c| c.manifest.name == slug)
+                .unwrap_or_else(|| panic!("missing competitor `{slug}`"));
+            assert!(
+                comp.manifest
+                    .scenarios
+                    .contains_key(crate::antibot_w8::W8_SCENARIO_NAME),
+                "`{slug}` must declare `[scenarios.w8-antibot]` in competitor.toml"
+            );
+        }
     }
 }

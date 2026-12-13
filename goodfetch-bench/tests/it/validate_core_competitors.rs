@@ -313,6 +313,66 @@ fn stage_spider_smoke_validate_dir(loaded: &LoadedCompetitor) -> tempfile::TempD
     tmp
 }
 
+fn assert_spider_smoke_overlay_manifest(spider_dir: &Path, root: &Path) {
+    // Committed competitor.toml keeps `--release` and `/release/` for timed runs,
+    // while the smoke overlay switches only the Cargo profile to `validate`.
+    let loaded = load_competitor_dir(spider_dir, root).expect("load spider manifest");
+    assert!(
+        loaded
+            .manifest
+            .build_cmd
+            .default
+            .iter()
+            .any(|arg| arg == "--release"),
+        "committed spider competitor.toml must build `--release`"
+    );
+    assert!(
+        loaded
+            .manifest
+            .run_cmd
+            .default
+            .iter()
+            .any(|arg| arg.contains("/release/")),
+        "committed spider competitor.toml must run `/release/` binary"
+    );
+
+    let staged = stage_spider_smoke_validate_dir(&loaded);
+    let overlay = load_competitor_dir(staged.path(), root)
+        .expect("spider smoke overlay manifest must validate cleanly");
+    assert_eq!(overlay.manifest.scenarios, loaded.manifest.scenarios);
+    assert_eq!(overlay.manifest.lifecycles, loaded.manifest.lifecycles);
+    assert!(
+        overlay
+            .manifest
+            .build_cmd
+            .default
+            .windows(2)
+            .any(|pair| pair == ["--profile", "validate"]),
+        "overlay build_cmd must pass `--profile validate`: {:?}",
+        overlay.manifest.build_cmd.default
+    );
+    assert!(
+        !overlay
+            .manifest
+            .build_cmd
+            .default
+            .iter()
+            .any(|arg| arg == "--release"),
+        "overlay build_cmd must not pass `--release`: {:?}",
+        overlay.manifest.build_cmd.default
+    );
+    assert!(
+        overlay
+            .manifest
+            .run_cmd
+            .default
+            .iter()
+            .any(|arg| arg.contains("/validate/goodfetch-compare-spider")),
+        "overlay run_cmd must target isolated `/validate/` binary: {:?}",
+        overlay.manifest.run_cmd.default
+    );
+}
+
 #[test]
 fn spider_release_profile_stays_fully_optimized_while_validate_profile_is_fast() {
     let root = workspace_root();
@@ -380,63 +440,7 @@ fn spider_release_profile_stays_fully_optimized_while_validate_profile_is_fast()
         Some(0)
     );
 
-    // Committed competitor.toml keeps `--release` and `/release/` for timed runs,
-    // while the smoke overlay switches only the Cargo profile to `validate`.
-    let loaded = load_competitor_dir(&spider_dir, &root).expect("load spider manifest");
-    assert!(
-        loaded
-            .manifest
-            .build_cmd
-            .default
-            .iter()
-            .any(|arg| arg == "--release"),
-        "committed spider competitor.toml must build `--release`"
-    );
-    assert!(
-        loaded
-            .manifest
-            .run_cmd
-            .default
-            .iter()
-            .any(|arg| arg.contains("/release/")),
-        "committed spider competitor.toml must run `/release/` binary"
-    );
-
-    let staged = stage_spider_smoke_validate_dir(&loaded);
-    let overlay = load_competitor_dir(staged.path(), &root)
-        .expect("spider smoke overlay manifest must validate cleanly");
-    assert_eq!(overlay.manifest.scenarios, loaded.manifest.scenarios);
-    assert_eq!(overlay.manifest.lifecycles, loaded.manifest.lifecycles);
-    assert!(
-        overlay
-            .manifest
-            .build_cmd
-            .default
-            .windows(2)
-            .any(|pair| pair == ["--profile", "validate"]),
-        "overlay build_cmd must pass `--profile validate`: {:?}",
-        overlay.manifest.build_cmd.default
-    );
-    assert!(
-        !overlay
-            .manifest
-            .build_cmd
-            .default
-            .iter()
-            .any(|arg| arg == "--release"),
-        "overlay build_cmd must not pass `--release`: {:?}",
-        overlay.manifest.build_cmd.default
-    );
-    assert!(
-        overlay
-            .manifest
-            .run_cmd
-            .default
-            .iter()
-            .any(|arg| arg.contains("/validate/goodfetch-compare-spider")),
-        "overlay run_cmd must target isolated `/validate/` binary: {:?}",
-        overlay.manifest.run_cmd.default
-    );
+    assert_spider_smoke_overlay_manifest(&spider_dir, &root);
 }
 
 #[rstest]
@@ -488,9 +492,8 @@ fn core_competitor_passes_live_validate_against_proving_ground(
     // (#4485). Stage an overlay manifest that builds the exact same locked Spider
     // crate with `[profile.validate]` into an isolated `validate/` directory while
     // leaving committed `competitor.toml` and `[profile.release]` untouched.
-    let _spider_overlay =
-        (competitor == "spider").then(|| stage_spider_smoke_validate_dir(&loaded));
-    let validate_dir = _spider_overlay
+    let spider_overlay = (competitor == "spider").then(|| stage_spider_smoke_validate_dir(&loaded));
+    let validate_dir = spider_overlay
         .as_ref()
         .map_or(dir, |tmp| tmp.path().to_path_buf());
 

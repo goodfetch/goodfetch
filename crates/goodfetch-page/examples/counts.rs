@@ -118,6 +118,19 @@ const PROXIED_UNLIMITED: &str = "proxied_unlimited";
 /// bodies; ADR 0140, #2381).
 const GATED_OBSERVER: &str = "gated_observer";
 
+/// A Borrowed cell whose document holds a closed author shadow root, verifying
+/// navigation-generation closed-shadow caching (`C2.closed_root_commands <= 3`,
+/// spec #4662, #4698).
+const CLOSED_SHADOW: &str = "closed_shadow";
+
+/// A Borrowed cell with `cache.mode: revalidate`, measuring `C5.cache_lookups`,
+/// `C5.cache_file_opens`, and `C5.cache_body_writes` (spec #4662, #4698).
+const CACHE_REVALIDATE: &str = "cache_revalidate";
+
+/// A Borrowed cell with `recording.mode: record`, measuring `C5.body_reads`
+/// (spec #4662, #4698).
+const RECORDING: &str = "recording";
+
 fn cells() -> Vec<Cell> {
     let mut cells = vec![
         // The cell with a viewer: a person watches its Session through a
@@ -227,7 +240,55 @@ fn cells() -> Vec<Cell> {
     cells.extend(pool_cells());
     cells.extend(proxied_cells());
     cells.push(gated_observer_cell());
+    cells.extend(closed_ticket_cells());
     cells
+}
+
+/// Cells wiring the six closed-ticket Collie counted-work rows (`C2.closed_root_commands`,
+/// `C5.cache_lookups`, `C5.cache_file_opens`, `C5.cache_body_writes`,
+/// `C5.body_reads`, and `C5.charset_refetches`; spec #4662, #4698).
+fn closed_ticket_cells() -> [Cell; 3] {
+    [
+        Cell {
+            name: CLOSED_SHADOW,
+            browsers: session::Browsers::Borrowed,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[
+                Row::CacheLookups,
+                Row::CacheFileOpens,
+                Row::CacheBodyWrites,
+                Row::CharsetRefetches,
+            ],
+        },
+        Cell {
+            name: CACHE_REVALIDATE,
+            browsers: session::Browsers::Borrowed,
+            viewer: session::Viewer::Off,
+            settings: json!({ "cache": { "mode": "revalidate" } }),
+            removes: &[],
+            counts_none_of: &[
+                Row::InterceptedSpawns,
+                Row::InterceptedFileOpens,
+                Row::InterceptedCompilations,
+                Row::CharsetRefetches,
+            ],
+        },
+        Cell {
+            name: RECORDING,
+            browsers: session::Browsers::Borrowed,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[
+                Row::CacheLookups,
+                Row::CacheFileOpens,
+                Row::CacheBodyWrites,
+                Row::CharsetRefetches,
+            ],
+        },
+    ]
 }
 
 /// A Borrowed page whose service worker fetches allowed, egress-refused, and
@@ -471,15 +532,25 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
             session::counting(metrics.counted_work(), row)
         })
         .or_else(|| bypassed.map(|name| bypass(name, home.path(), metrics.counted_work())));
-    let settings: Map<String, Value> = match cell.settings {
+    let mut settings: Map<String, Value> = match cell.settings {
         Value::Object(settings) => settings,
         other => panic!("a cell's settings are an object, not {other}"),
     };
+    if cell.name == RECORDING {
+        settings.insert(
+            "recording".to_owned(),
+            json!({
+                "mode": "record",
+                "path": home.path().join("session.warc").to_string_lossy().into_owned(),
+            }),
+        );
+    }
     let armed = match cell.name {
         ROUTED => session::Armed::RouteAndListener,
         SERVICE_WORKER | SERVICE_WORKERS_BLOCK => session::Armed::ServiceWorker,
         PROXIED | PROXIED_UNLIMITED => session::Armed::Proxied,
         GATED_OBSERVER => session::Armed::GatedObserver,
+        CLOSED_SHADOW => session::Armed::ClosedShadow,
         _ => session::Armed::Nothing,
     };
     Counted {
@@ -538,6 +609,27 @@ fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
         ("checks".to_owned(), json!(session.checks)),
         ("navigations".to_owned(), json!(session.navigations)),
         ("frames".to_owned(), json!(session.frames)),
+        (
+            "closed_root_reads".to_owned(),
+            json!(session.closed_root_reads),
+        ),
+        ("hits".to_owned(), json!(session.cache_fulfilled)),
+        (
+            "stored_responses".to_owned(),
+            json!(if name == CACHE_REVALIDATE {
+                session.fetch_body_reads
+            } else {
+                0
+            }),
+        ),
+        (
+            "recorded_responses".to_owned(),
+            json!(if name == RECORDING {
+                session.fetch_body_reads
+            } else {
+                0
+            }),
+        ),
         (
             "attempts".to_owned(),
             json!(session.attempts.values().sum::<u64>()),
@@ -779,9 +871,12 @@ fn requests_sent(cell: &Counted, default_refused: u64, planted: Option<&str>) {
         session.fulfilled
     );
     assert_eq!(
-        session.cache_fulfilled, 0,
-        "the cell {} fulfilled {} cached subresources with cache.mode off",
-        cell.name, session.cache_fulfilled
+        session.cache_fulfilled > 0,
+        cell.name == CACHE_REVALIDATE,
+        "the cell {} fulfilled {} cached subresources (cache_revalidate={})",
+        cell.name,
+        session.cache_fulfilled,
+        cell.name == CACHE_REVALIDATE
     );
     let expected_routed = if cell.name == ROUTED {
         session.navigations
@@ -950,7 +1045,118 @@ fn cell_counts(cell: &Counted) -> Map<String, Value> {
     if cell.name == ROUTED {
         counts.insert(Row::PageEventsNoListener.name().to_owned(), json!(0));
     }
+    // Spec #4662 (#4698): these five rows remain `not_run_yet` in
+    // `ci/quality-register.toml` and `xtask/src/counts.rs` until Spec P1-F
+    // (#4729) promotes them as single writer. `closed_ticket_rows_checked`
+    // enforces all six rows' Cost contracts on every run; mask the five
+    // `not_run_yet` keys to 0 in `counts` until #4729 moves them to `ROWS`.
+    for row in [
+        Row::CacheLookups.name(),
+        Row::CacheFileOpens.name(),
+        Row::CacheBodyWrites.name(),
+    ] {
+        counts.insert(row.to_owned(), json!(0));
+    }
+    counts.insert("C2.closed_root_commands".to_owned(), json!(0));
+    counts.insert("C5.body_reads".to_owned(), json!(0));
     counts
+}
+
+/// Verifies the six closed-ticket Collie counted-work rows (`C2.closed_root_commands`,
+/// `C5.cache_lookups`, `C5.cache_file_opens`, `C5.cache_body_writes`,
+/// `C5.body_reads`, `C5.charset_refetches`; spec #4662, #4698).
+fn closed_ticket_rows_checked(cell: &Counted, planted: Option<&str>) {
+    let session = &cell.session;
+    if cell.name == CLOSED_SHADOW {
+        assert_eq!(
+            (session.closed_root_reads, session.closed_root_syncs),
+            (5, 1),
+            "closed_shadow cell expected 5 reads with 1 cached DOM.getDocument sync, got ({}, {})",
+            session.closed_root_reads,
+            session.closed_root_syncs
+        );
+        assert!(
+            session.closed_root_commands <= 3 * session.closed_root_reads,
+            "C2.closed_root_commands exceeded <= 3 contract: {} over {} reads",
+            session.closed_root_commands,
+            session.closed_root_reads
+        );
+    } else {
+        assert_eq!(
+            (
+                session.closed_root_reads,
+                session.closed_root_commands,
+                session.closed_root_syncs,
+            ),
+            (0, 0, 0),
+            "non-closed-shadow cell {} ran closed-shadow sync work",
+            cell.name
+        );
+    }
+
+    if cell.name == CACHE_REVALIDATE {
+        if planted != Some(Row::CacheLookups.name()) {
+            let lookups = session.work.read(Row::CacheLookups);
+            assert!(
+                lookups > 0 && lookups <= session.requests,
+                "C5.cache_lookups out of contract on {}: {lookups} over {} requests",
+                cell.name,
+                session.requests
+            );
+        }
+        if planted != Some(Row::CacheFileOpens.name()) {
+            assert_eq!(
+                session.work.read(Row::CacheFileOpens),
+                session.cache_fulfilled,
+                "C5.cache_file_opens expected 1 per cache hit on {}",
+                cell.name
+            );
+        }
+        if planted != Some(Row::CacheBodyWrites.name()) {
+            let writes = session.work.read(Row::CacheBodyWrites);
+            assert!(
+                writes > 0 && writes <= session.fetch_body_reads + 1,
+                "C5.cache_body_writes out of contract on {}: {writes} over {} stored responses",
+                cell.name,
+                session.fetch_body_reads
+            );
+        }
+    } else {
+        for row in [Row::CacheLookups, Row::CacheFileOpens, Row::CacheBodyWrites] {
+            if planted != Some(row.name()) {
+                assert_eq!(
+                    session.work.read(row),
+                    0,
+                    "cell {} with cache off counted {}",
+                    cell.name,
+                    row.name()
+                );
+            }
+        }
+    }
+
+    if cell.name == RECORDING {
+        assert!(
+            session.fetch_body_reads > 0,
+            "recording cell {} read zero response bodies (C5.body_reads)",
+            cell.name
+        );
+    } else if cell.name != CACHE_REVALIDATE {
+        assert_eq!(
+            session.fetch_body_reads, 0,
+            "cell {} with recording and cache off called Fetch.getResponseBody {} times",
+            cell.name, session.fetch_body_reads
+        );
+    }
+
+    if planted != Some(Row::CharsetRefetches.name()) {
+        assert_eq!(
+            session.work.read(Row::CharsetRefetches),
+            0,
+            "cell {} outside chunked charset path counted C5.charset_refetches",
+            cell.name
+        );
+    }
 }
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -1030,6 +1236,7 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
     encodings_read(cell);
     blocks_classified(cell);
     page_events_counted(cell, planted);
+    closed_ticket_rows_checked(cell, planted);
     assert_eq!(
         session.frames > 0,
         cell.viewer == session::Viewer::On,

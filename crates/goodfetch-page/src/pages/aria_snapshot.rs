@@ -188,6 +188,7 @@ async fn poll_locator_tree(
     let script = aria_snapshot::locator_script();
     let mut expired = std::pin::pin!(page.run.progress.sleep_unpaused(&page.clock, remaining));
     let mut sync_closed_roots = true;
+    let mut after_miss = false;
     let mut pending = Pending::Missing;
 
     loop {
@@ -198,7 +199,11 @@ async fn poll_locator_tree(
                 biased;
                 res = page.life.call(read_event, async {
                     if let Ok(ctx) = cdp.main_guard_world().await {
-                        let _ = cdp.sync_main_closed_shadow_roots(ctx).await;
+                        if after_miss {
+                            let _ = cdp.sync_main_closed_shadow_roots_after_miss(ctx).await;
+                        } else {
+                            let _ = cdp.sync_main_closed_shadow_roots(ctx).await;
+                        }
                     }
                     Ok::<(), CallError>(())
                 }) => res?,
@@ -231,6 +236,7 @@ async fn poll_locator_tree(
             Some(LocatorAnswer::Missing) | None => {
                 pending = Pending::Missing;
                 sync_closed_roots = true;
+                after_miss = true;
             }
             Some(LocatorAnswer::Ambiguous { matches }) => {
                 pending = Pending::Ambiguous(matches);

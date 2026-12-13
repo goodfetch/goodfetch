@@ -661,6 +661,88 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let status = navigate_and_settle_w8_page(lines, writer, next_id, page_id, url, label).await?;
+
+    let formats_reply = rpc_call(
+        lines,
+        writer,
+        *next_id,
+        "page.formats",
+        &json!({
+            "page_id": page_id,
+            "formats": {
+                "html": { "kind": "raw" },
+                "metadata": true,
+            },
+        }),
+        label,
+    )
+    .await?;
+    *next_id += 1;
+    check_rpc_ok(&formats_reply, "page.formats", label)?;
+
+    let final_url = formats_reply["result"]["url"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .unwrap_or(url)
+        .to_owned();
+    let title = formats_reply["result"]["metadata"]["title"]
+        .as_str()
+        .map(str::to_owned);
+    let raw_html = formats_reply["result"]["html"].as_str().unwrap_or_default();
+    let bytes = raw_html.len() as u64;
+
+    let records = if task.task_id == "access/4" || task.path == "/version" {
+        evaluate_w8_version_records(
+            lines,
+            writer,
+            next_id,
+            page_id,
+            raw_html,
+            effective_dims,
+            observed_ua,
+            label,
+        )
+        .await?
+    } else {
+        parse_w8_html_records(raw_html)
+    };
+
+    let mut fields = BTreeMap::new();
+    fields.insert("task_id".to_owned(), json!(task.task_id));
+    fields.insert("records".to_owned(), Value::Array(records));
+    if let Ok(dims_json) = serde_json::to_value(&*effective_dims) {
+        fields.insert("access_dimensions".to_owned(), dims_json);
+    }
+    if let Some(ua) = observed_ua.as_deref() {
+        fields.insert("user_agent".to_owned(), json!(ua));
+    }
+
+    Ok(AdapterItem {
+        url: final_url,
+        status,
+        title,
+        main_text: None,
+        format: Some("html".to_owned()),
+        fields: Some(fields),
+        script_marker: None,
+        rendered_page: None,
+        bytes,
+    })
+}
+
+async fn navigate_and_settle_w8_page<R, W>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    writer: &mut W,
+    next_id: &mut u64,
+    page_id: &str,
+    url: &str,
+    label: &str,
+) -> Result<u16, MicroError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let navigated = rpc_call(
         lines,
         writer,
@@ -701,103 +783,67 @@ where
         check_rpc_ok(&settled, "page.wait_for_load_state", label)?;
     }
 
-    let status = navigated["result"]["response"]["status"]
+    Ok(navigated["result"]["response"]["status"]
         .as_u64()
         .and_then(|code| u16::try_from(code).ok())
-        .unwrap_or(200);
+        .unwrap_or(200))
+}
 
-    let formats_reply = rpc_call(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "version-page UA backfill threads JSON-RPC handles, page id, HTML body, mutable dimensions, observed UA, and label"
+)]
+async fn evaluate_w8_version_records<R, W>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    writer: &mut W,
+    next_id: &mut u64,
+    page_id: &str,
+    raw_html: &str,
+    effective_dims: &mut W8AccessDimensions,
+    observed_ua: &mut Option<String>,
+    label: &str,
+) -> Result<Vec<Value>, MicroError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    // Only evaluate `navigator.userAgent` on the static `/version` page (never on
+    // `/probe` or `/cdp-probe`) so we report the exact claimed major version
+    // graded by Proving ground without touching CDP state on detector pages.
+    let ua_reply = rpc_call(
         lines,
         writer,
         *next_id,
-        "page.formats",
+        "page.evaluate",
         &json!({
             "page_id": page_id,
-            "formats": {
-                "html": { "kind": "raw" },
-                "metadata": true,
-            },
+            "function": "() => navigator.userAgent",
         }),
         label,
     )
     .await?;
     *next_id += 1;
-    check_rpc_ok(&formats_reply, "page.formats", label)?;
-
-    let final_url = formats_reply["result"]["url"]
-        .as_str()
-        .filter(|u| !u.is_empty())
-        .unwrap_or(url)
-        .to_owned();
-    let title = formats_reply["result"]["metadata"]["title"]
-        .as_str()
-        .map(str::to_owned);
-    let raw_html = formats_reply["result"]["html"].as_str().unwrap_or_default();
-    let bytes = raw_html.len() as u64;
-
-    let records = if task.task_id == "access/4" || task.path == "/version" {
-        // Only evaluate `navigator.userAgent` on the static `/version` page (never on
-        // `/probe` or `/cdp-probe`) so we report the exact claimed major version
-        // graded by Proving ground without touching CDP state on detector pages.
-        let ua_reply = rpc_call(
-            lines,
-            writer,
-            *next_id,
-            "page.evaluate",
-            &json!({
-                "page_id": page_id,
-                "function": "() => navigator.userAgent",
-            }),
-            label,
-        )
-        .await?;
-        *next_id += 1;
-        if let Some(ua) = ua_reply
-            .pointer("/result/value")
-            .or_else(|| ua_reply.get("result"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            *observed_ua = Some(ua.to_owned());
-            if let Some((engine, major)) = claimed_browser_from_version_string(ua) {
-                effective_dims.engine = engine;
-                effective_dims.browser_major = major;
-                effective_dims.build_age = grade_build_age(engine, major);
-            }
+    if let Some(ua) = ua_reply
+        .pointer("/result/value")
+        .or_else(|| ua_reply.get("result"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        *observed_ua = Some(ua.to_owned());
+        if let Some((engine, major)) = claimed_browser_from_version_string(ua) {
+            effective_dims.engine = engine;
+            effective_dims.browser_major = major;
+            effective_dims.build_age = grade_build_age(engine, major);
         }
-        let as_of = parse_version_as_of_date(raw_html).unwrap_or(W8_BUILD_AGE_AS_OF);
-        let graded = grade_build_age_on(effective_dims.engine, as_of, effective_dims.browser_major);
-        effective_dims.build_age = graded.clone();
-        vec![json!({
-            "id": "version-check",
-            "major": effective_dims.browser_major.to_string(),
-            "level": graded.level.map_or("current", BuildAgeLevel::label),
-        })]
-    } else {
-        parse_w8_html_records(raw_html)
-    };
-
-    let mut fields = BTreeMap::new();
-    fields.insert("task_id".to_owned(), json!(task.task_id));
-    fields.insert("records".to_owned(), Value::Array(records));
-    if let Ok(dims_json) = serde_json::to_value(&*effective_dims) {
-        fields.insert("access_dimensions".to_owned(), dims_json);
     }
-    if let Some(ua) = observed_ua.as_deref() {
-        fields.insert("user_agent".to_owned(), json!(ua));
-    }
-
-    Ok(AdapterItem {
-        url: final_url,
-        status,
-        title,
-        main_text: None,
-        format: Some("html".to_owned()),
-        fields: Some(fields),
-        script_marker: None,
-        rendered_page: None,
-        bytes,
-    })
+    let as_of = parse_version_as_of_date(raw_html).unwrap_or(W8_BUILD_AGE_AS_OF);
+    let graded = grade_build_age_on(effective_dims.engine, as_of, effective_dims.browser_major);
+    effective_dims.build_age = graded.clone();
+    Ok(vec![json!({
+        "id": "version-check",
+        "major": effective_dims.browser_major.to_string(),
+        "level": graded.level.map_or("current", BuildAgeLevel::label),
+    })])
 }
 
 #[cfg(test)]
@@ -904,64 +950,67 @@ mod tests {
         assert!(std_settings.get("stealth").is_none());
     }
 
+    async fn serve_w8_mock_rpc<R, W>(srv_r: R, mut srv_w: W) -> Vec<String>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let mut lines = BufReader::new(srv_r).lines();
+        let mut seen_methods = Vec::new();
+        let mut last_url = String::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
+            let id = msg["id"].clone();
+            let method = msg["method"].as_str().expect("method").to_owned();
+            seen_methods.push(method.clone());
+            let result = match method.as_str() {
+                "run.new_page" => json!({ "page_id": "p-w8" }),
+                "page.goto" => {
+                    assert_eq!(msg["params"]["wait_until"], json!("load"));
+                    last_url = msg["params"]["url"].as_str().unwrap_or_default().to_owned();
+                    json!({ "response": { "status": 200 } })
+                }
+                "page.wait_for_load_state" => {
+                    assert_eq!(msg["params"]["state"], json!("networkidle"));
+                    json!({})
+                }
+                "page.formats" => {
+                    let html = if last_url.ends_with("/probe") {
+                        r#"<article class="record" data-id="probe"><p>Code: <span class="code">aa11bb22</span></p></article>"#
+                    } else if last_url.ends_with("/cdp-probe") {
+                        r#"<article class="record" data-id="cdp-probe"><p>Code: <span class="code">cc33dd44</span></p></article>"#
+                    } else {
+                        r#"<p>as of <time datetime="2026-12-08">2026-12-08</time>.</p>"#
+                    };
+                    json!({
+                        "url": last_url,
+                        "html": html,
+                        "metadata": { "title": "w8" },
+                    })
+                }
+                "page.evaluate" => {
+                    json!({ "value": "Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36" })
+                }
+                _ => json!({}),
+            };
+            let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+            srv_w
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write");
+            srv_w.flush().await.expect("flush");
+        }
+        seen_methods
+    }
+
     #[test]
     fn drives_w8_session_with_networkidle_raw_html_and_version_user_agent_backfill() {
         let runtime = crate::bricks::build_runtime("w8-rpc-test", 2, 1).expect("runtime");
         runtime.block_on(async {
             let (client_io, server_io) = tokio::io::duplex(64 * 1024);
-            let (srv_r, mut srv_w) = tokio::io::split(server_io);
+            let (srv_r, srv_w) = tokio::io::split(server_io);
             let mut srv_set = JoinSet::new();
-            srv_set.spawn(async move {
-                let mut lines = BufReader::new(srv_r).lines();
-                let mut seen_methods = Vec::new();
-                let mut last_url = String::new();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
-                    let id = msg["id"].clone();
-                    let method = msg["method"].as_str().expect("method").to_owned();
-                    seen_methods.push(method.clone());
-                    let result = match method.as_str() {
-                        "run.new_page" => json!({ "page_id": "p-w8" }),
-                        "page.goto" => {
-                            assert_eq!(msg["params"]["wait_until"], json!("load"));
-                            last_url = msg["params"]["url"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned();
-                            json!({ "response": { "status": 200 } })
-                        }
-                        "page.wait_for_load_state" => {
-                            assert_eq!(msg["params"]["state"], json!("networkidle"));
-                            json!({})
-                        }
-                        "page.formats" => {
-                            let html = if last_url.ends_with("/probe") {
-                                r#"<article class="record" data-id="probe"><p>Code: <span class="code">aa11bb22</span></p></article>"#
-                            } else if last_url.ends_with("/cdp-probe") {
-                                r#"<article class="record" data-id="cdp-probe"><p>Code: <span class="code">cc33dd44</span></p></article>"#
-                            } else {
-                                r#"<p>as of <time datetime="2026-12-08">2026-12-08</time>.</p>"#
-                            };
-                            json!({
-                                "url": last_url,
-                                "html": html,
-                                "metadata": { "title": "w8" },
-                            })
-                        }
-                        "page.evaluate" => {
-                            json!({ "value": "Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36" })
-                        }
-                        _ => json!({}),
-                    };
-                    let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
-                    srv_w
-                        .write_all(format!("{reply}\n").as_bytes())
-                        .await
-                        .expect("write");
-                    srv_w.flush().await.expect("flush");
-                }
-                seen_methods
-            });
+            srv_set.spawn(serve_w8_mock_rpc(srv_r, srv_w));
 
             let (cli_r, mut cli_w) = tokio::io::split(client_io);
             let mut lines = BufReader::new(cli_r).lines();
@@ -1018,7 +1067,10 @@ mod tests {
             );
             // `page.evaluate` ran ONLY once (for `/version`, never on `/probe` or `/cdp-probe`).
             assert_eq!(
-                methods.iter().filter(|m| m.as_str() == "page.evaluate").count(),
+                methods
+                    .iter()
+                    .filter(|m| m.as_str() == "page.evaluate")
+                    .count(),
                 1
             );
         });

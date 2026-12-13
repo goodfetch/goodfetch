@@ -277,6 +277,36 @@ pub struct FoxhoundScenarioSettings {
     pub settings_json: Value,
 }
 
+fn foxhound_scenario_profile(
+    scenario: &str,
+    guarantee_axis: GuaranteeAxis,
+) -> (&'static str, &'static str, bool, &'static str, bool, bool) {
+    match (scenario, guarantee_axis) {
+        // A4, #4723 & #4777: `auto` (both axes) and `handled` Default honor real
+        // `"auto"` fetch-tier selection; `auto` Matched uses `durability = "off"` + aligned TLS.
+        ("auto", GuaranteeAxis::Matched) => ("auto", "off", false, "run", true, false),
+        ("auto" | "handled", GuaranteeAxis::Default) => {
+            ("auto", "batch", true, "shared", false, false)
+        }
+        // A2 fix: `polite` respects robots.txt and run-private politeness pacing.
+        ("polite", GuaranteeAxis::Matched) => ("http", "off", true, "run", false, false),
+        // A5 fix: `extraction` aligns storage (`durability = "off"` in Matched) and extracts content.
+        ("extraction", GuaranteeAxis::Matched) => ("http", "off", false, "run", false, true),
+        ("extraction", GuaranteeAxis::Default) => ("http", "batch", true, "shared", false, true),
+        // M1 #2183 & #4675: `rendered` and `w8-antibot` force the browser tier on both axes.
+        ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Matched) => {
+            ("browser", "off", false, "run", false, false)
+        }
+        ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Default) => {
+            ("browser", "batch", true, "shared", false, false)
+        }
+        // A1 (`raw`) & A3/#4777 (`handled` Matched): HTTP-only tier with `durability = "off"` and zero Chrome on static HTML.
+        (_, GuaranteeAxis::Matched) => ("http", "off", false, "run", false, false),
+        // General Default: `durability = "batch"` (never `full`) and default switches.
+        (_, GuaranteeAxis::Default) => ("http", "batch", true, "shared", false, false),
+    }
+}
+
 /// Builds canonical Foxhound settings for `(scenario, guarantee_axis)` fixing `A1`-`A5`.
 #[must_use]
 pub fn foxhound_settings_for_scenario(
@@ -289,32 +319,7 @@ pub fn foxhound_settings_for_scenario(
 ) -> FoxhoundScenarioSettings {
     let matched = guarantee_axis == GuaranteeAxis::Matched;
     let (fetch_tier, durability, respect_robots_txt, politeness_sharing, tls_aligned, extraction) =
-        match (scenario, guarantee_axis) {
-            // A4, #4723 & #4777: `auto` (both axes) and `handled` Default honor real
-            // `"auto"` fetch-tier selection; `auto` Matched uses `durability = "off"` + aligned TLS.
-            ("auto", GuaranteeAxis::Matched) => ("auto", "off", false, "run", true, false),
-            ("auto" | "handled", GuaranteeAxis::Default) => {
-                ("auto", "batch", true, "shared", false, false)
-            }
-            // A2 fix: `polite` respects robots.txt and run-private politeness pacing.
-            ("polite", GuaranteeAxis::Matched) => ("http", "off", true, "run", false, false),
-            // A5 fix: `extraction` aligns storage (`durability = "off"` in Matched) and extracts content.
-            ("extraction", GuaranteeAxis::Matched) => ("http", "off", false, "run", false, true),
-            ("extraction", GuaranteeAxis::Default) => {
-                ("http", "batch", true, "shared", false, true)
-            }
-            // M1 #2183 & #4675: `rendered` and `w8-antibot` force the browser tier on both axes.
-            ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Matched) => {
-                ("browser", "off", false, "run", false, false)
-            }
-            ("rendered" | "w8-antibot" | "w8", GuaranteeAxis::Default) => {
-                ("browser", "batch", true, "shared", false, false)
-            }
-            // A1 (`raw`) & A3/#4777 (`handled` Matched): HTTP-only tier with `durability = "off"` and zero Chrome on static HTML.
-            (_, GuaranteeAxis::Matched) => ("http", "off", false, "run", false, false),
-            // General Default: `durability = "batch"` (never `full`) and default switches.
-            (_, GuaranteeAxis::Default) => ("http", "batch", true, "shared", false, false),
-        };
+        foxhound_scenario_profile(scenario, guarantee_axis);
 
     let mut resolve_map = serde_json::Map::new();
     for host in hosts {

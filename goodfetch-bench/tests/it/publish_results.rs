@@ -4217,4 +4217,1084 @@ maintainer_corrected = false
             std::fs::read_to_string(fx.repo_root.join(BENCHMARKS_DOC_REL_PATH)).expect("read doc");
         assert!(bench_doc_c4.contains("## Crawl4AI Attribution"));
     }
+
+    fn make_w8_sample_evidence(
+        arm: &str,
+        reason: Option<&str>,
+    ) -> goodfetch_bench::antibot_w8::AntibotW8TrialEvidence {
+        use goodfetch_bench::antibot_w8::{
+            AntibotW8TrialEvidence, ChallengeRung, W8TaskOutcome, W8VerificationOutcome,
+            default_dimensions_for_arm,
+        };
+        let dims = default_dimensions_for_arm(arm, GuaranteeAxis::Default, Some(159));
+        AntibotW8TrialEvidence::from_task_outcomes(
+            dims,
+            vec![W8TaskOutcome {
+                task_id: "access/2".to_owned(),
+                rung: ChallengeRung::Rung1Local,
+                vendor: None,
+                detector: Some("probe".to_owned()),
+                outcome: W8VerificationOutcome::Verified,
+                oracle_outcome: Some("verified".to_owned()),
+                vendor_verdict_outcome: None,
+                reason: reason.map(str::to_owned),
+                findings: Vec::new(),
+            }],
+        )
+    }
+
+    fn write_w8_adr0150_bundle(run_dir: &Path, bundle_host: HostIdentity, w8_reason: Option<&str>) {
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for b in 0..12u32 {
+            let mut col = TrialBuilder::new("w8-antibot", "collie", "collie-stealth-engine", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&bundle_host.host_hard_hash)
+                .guarantee_axis(GuaranteeAxis::Default)
+                .workload_size(1)
+                .verified(1)
+                .window_and_wall_ms(120.0 + f64::from(b), 120.0 + f64::from(b))
+                .cpu_seconds(0.2)
+                .ram_gb_seconds(0.05)
+                .sum_pss_bytes(64 * 1024 * 1024)
+                .build();
+            col.key.attempt_id = format!("col-w8-b{b}");
+            col.antibot_w8 = Some(make_w8_sample_evidence(
+                "collie-stealth-engine",
+                if b == 0 { w8_reason } else { None },
+            ));
+            let mut pw = TrialBuilder::new("w8-antibot", "playwright", "playwright", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("1.64.1")
+                .host_id(&bundle_host.host_hard_hash)
+                .guarantee_axis(GuaranteeAxis::Default)
+                .workload_size(1)
+                .verified(1)
+                .window_and_wall_ms(220.0 + f64::from(b), 220.0 + f64::from(b))
+                .cpu_seconds(0.35)
+                .ram_gb_seconds(0.08)
+                .sum_pss_bytes(96 * 1024 * 1024)
+                .build();
+            pw.key.attempt_id = format!("pw-w8-b{b}");
+            pw.antibot_w8 = Some(make_w8_sample_evidence("playwright", None));
+            planned_blocks.push(col.planned_block_join_key());
+            trials.extend([col, pw]);
+        }
+        let manifest = ClaimsManifest {
+            claims: vec![PreRegisteredClaim {
+                id: Some("w8-adr0150".to_owned()),
+                candidate_arm: "collie-stealth-engine".to_owned(),
+                rival_arm: "playwright".to_owned(),
+                family: "w8-antibot".to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Default,
+                concurrency: 16,
+                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                workload_size: Some(1),
+                workload_digest: Some("workload-w8-antibot-sz1".to_owned()),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some(bundle_host.host_hard_hash.clone()),
+                settings_profile: None,
+                candidate_allocator: None,
+                rival_allocator: None,
+                candidate_build: None,
+                rival_build: None,
+            }],
+            planned_blocks,
+        };
+        std::fs::create_dir_all(run_dir).expect("mkdir w8 run");
+        write_run_bundle(run_dir, VERSION_COMMIT, bundle_host, &trials, &manifest);
+    }
+
+    #[test]
+    fn publish_rejects_adr0150_wording_violations_fail_closed() {
+        let fx = TwoScopeFixture::new();
+        fx.write_review_state(&fx.spider_digest_v1, "2026-12-01", false);
+        let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+
+        // 1. Forbidden ADR 0150 wording inside a W8 trial outcome reason fails closed before any write.
+        let bad_reason_dir = fx.tmp.path().join("run-w8-bad-reason");
+        write_w8_adr0150_bundle(
+            &bad_reason_dir,
+            host.clone(),
+            Some("unblocker required to bypass Cloudflare Turnstile"),
+        );
+        let mut req_reason = PublishRequest::new(bad_reason_dir, fx.repo_root.clone());
+        req_reason.version = Some("0.2.0".to_owned());
+        req_reason.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        let err_reason =
+            publish_run_with_git(&req_reason, &fx.git).expect_err("forbidden W8 reason rejected");
+        assert!(
+            matches!(
+                &err_reason,
+                PublishError::Adr0150WordingViolation { family, matched, location }
+                    if !family.is_empty() && !matched.is_empty() && location.contains("col-w8-b0")
+            ),
+            "expected Adr0150WordingViolation naming W8 trial, got {err_reason:?}"
+        );
+        assert!(
+            !fx.repo_root.join("bench/results/0.2.0").exists(),
+            "fail-closed rejection must write zero result files"
+        );
+
+        // 2. Clean W8 trial reasons with forbidden ADR 0150 prose rendered into `compare/report.md`
+        //    also fails closed before any result file is written.
+        let mut bad_prose_host = host;
+        bad_prose_host.soft.hardware = "Hetzner CCX53 undetectable anti-bot bypass host".to_owned();
+        let bad_prose_dir = fx.tmp.path().join("run-w8-bad-prose");
+        write_w8_adr0150_bundle(&bad_prose_dir, bad_prose_host, None);
+        let mut req_prose = PublishRequest::new(bad_prose_dir, fx.repo_root.clone());
+        req_prose.version = Some("0.2.0".to_owned());
+        req_prose.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        let err_prose =
+            publish_run_with_git(&req_prose, &fx.git).expect_err("forbidden report prose rejected");
+        assert!(
+            matches!(
+                &err_prose,
+                PublishError::Adr0150WordingViolation { family, matched, location }
+                    if !family.is_empty() && !matched.is_empty() && location == "compare/report.md"
+            ),
+            "expected Adr0150WordingViolation at compare/report.md, got {err_prose:?}"
+        );
+        assert!(
+            !fx.repo_root.join("bench/results/0.2.0").exists(),
+            "fail-closed report rejection must write zero result files"
+        );
+    }
+
+    mod w8_antibot_e2e {
+        use std::collections::BTreeMap;
+        use std::io::{Read as _, Write as _};
+        use std::net::SocketAddr;
+        use std::path::Path;
+        use std::time::Duration;
+
+        use goodfetch_bench::HostBackend;
+        use goodfetch_bench::adapter::{AdapterItem, AdapterTrialOutput, AdapterTrialSpec};
+        use goodfetch_bench::antibot_w8::{
+            AntibotW8TrialEvidence, BuildAgeLevel, ChallengeRung, W8_BUILD_AGE_AS_OF,
+            W8_SCENARIO_NAME, W8TaskOutcome, W8TaskPlan, W8VerificationOutcome,
+            default_dimensions_for_arm, grade_build_age_on, validate_adr0150_wording,
+        };
+        use goodfetch_bench::calibration::save_calibration_to_path;
+        use goodfetch_bench::chrome::resolve_canonical_chrome;
+        use goodfetch_bench::compare::{
+            CampaignTier, CompareRequest, run_competitive_campaign_with_backend,
+        };
+        use goodfetch_bench::competitor::{
+            CompileAxis, GuaranteeAxis, LifecycleKind, default_workspace_root,
+        };
+        use goodfetch_bench::publish::{
+            DependentConclusionStatus, IsoDate, PublishRequest, compute_config_digest_from_parts,
+            publish_run_with_git,
+        };
+        use goodfetch_bench::stats::{
+            ClaimsManifest, PreRegisteredClaim, PrimaryMetric, StandingVerdict,
+        };
+        use goodfetch_bench::trial_schema::parse_ndjson;
+        use goodfetch_bench::types::{
+            CommandSpec, CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, HostError,
+            HostProbe, MemorySample, Metric, NetworkLatencyProfile, OptionalCapabilities,
+            OptionalCapabilityState, PageCacheMode, ProcessTreeUsage, RunTermination, ThermalState,
+            TransparentHugePagesState, WorkloadRun,
+        };
+        use goodfetch_bench::witness::antibot_w8::resolve_w8_plan_from_spec;
+        use serde_json::{Value, json};
+
+        use super::{
+            TwoScopeFixture, VERSION_COMMIT, sample_host, write_review_windows, write_run_bundle,
+        };
+        use crate::common::TrialBuilder;
+
+        const CLEAN_CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+        const HEADLESS_CHROME_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36";
+
+        #[expect(
+            clippy::disallowed_types,
+            reason = "E2E W8 test backend sends HTTP/1.1 requests with explicit User-Agent headers to the live local Proving ground"
+        )]
+        fn http_exchange(
+            addr: SocketAddr,
+            method: &str,
+            host: &str,
+            path: &str,
+            user_agent: &str,
+            body: Option<&str>,
+        ) -> (u16, String) {
+            let mut stream =
+                std::net::TcpStream::connect(addr).expect("connect live proving-ground");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            let payload = body.unwrap_or("");
+            let req = if body.is_some() {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {user_agent}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+            } else {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {user_agent}\r\nConnection: close\r\n\r\n"
+                )
+            };
+            stream.write_all(req.as_bytes()).expect("write http req");
+            stream.flush().expect("flush http req");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).expect("read http resp");
+            let text = String::from_utf8_lossy(&raw);
+            let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            let status = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok())
+                .unwrap_or(0);
+            (status, resp_body.to_owned())
+        }
+
+        fn extract_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+            let needle = format!("{attr}=\"");
+            let start = tag.find(&needle)? + needle.len();
+            let rest = &tag[start..];
+            Some(&rest[..rest.find('"')?])
+        }
+
+        fn parse_record_articles(html: &str) -> Vec<Value> {
+            let mut out = Vec::new();
+            let mut cur = html;
+            while let Some(idx) = cur.find("<article") {
+                let after = &cur[idx..];
+                let Some(open_end) = after.find('>') else {
+                    break;
+                };
+                let open_tag = &after[..=open_end];
+                let after_open = &after[open_end + 1..];
+                let Some(close_idx) = after_open.find("</article>") else {
+                    break;
+                };
+                let body = &after_open[..close_idx];
+                if open_tag.contains("record")
+                    && let Some(id) = extract_attr(open_tag, "data-id")
+                    && let Some(span_idx) = body.find("class=\"code\"")
+                {
+                    let rest = &body[span_idx..];
+                    if let Some(gt) = rest.find('>')
+                        && let Some(end) = rest[gt + 1..].find("</span>")
+                    {
+                        let code = rest[gt + 1..gt + 1 + end].trim();
+                        out.push(json!({ "id": id, "code": code }));
+                    }
+                }
+                cur = &after_open[close_idx + "</article>".len()..];
+            }
+            out
+        }
+
+        fn execute_rung1_task_against_pg(
+            pg_addr: SocketAddr,
+            arm: &str,
+            task: &W8TaskPlan,
+            dims: &goodfetch_bench::antibot_w8::W8AccessDimensions,
+        ) -> AdapterItem {
+            let ua = if arm == "puppeteer" && task.task_id == "access/2" {
+                HEADLESS_CHROME_UA
+            } else {
+                CLEAN_CHROME_UA
+            };
+            let (status, html) = http_exchange(pg_addr, "GET", &task.host, &task.path, ua, None);
+            assert_eq!(
+                status, 200,
+                "live Proving ground GET {}{} failed",
+                task.host, task.path
+            );
+
+            if task.task_id == "access/2" || task.task_id == "access/3" {
+                let report = json!({
+                    "page": task.path,
+                    "check": "ran",
+                    "observed": if task.task_id == "access/2" { "probe" } else { "cdp-probe" },
+                })
+                .to_string();
+                let (rs, _) =
+                    http_exchange(pg_addr, "POST", &task.host, "/reports", ua, Some(&report));
+                assert_eq!(rs, 204);
+            } else if let Some(slug) = task.detector.as_deref() {
+                let ran_report = json!({
+                    "page": task.path,
+                    "check": "ran",
+                    "observed": slug,
+                })
+                .to_string();
+                let (rs, _) = http_exchange(
+                    pg_addr,
+                    "POST",
+                    &task.host,
+                    "/reports",
+                    ua,
+                    Some(&ran_report),
+                );
+                assert_eq!(rs, 204);
+                let det_payload = json!({
+                    "detector": slug,
+                    "role": "candidate",
+                    "bot": false,
+                    "triggered": [],
+                    "lies": [],
+                    "tampering": [],
+                    "visitor_id": "v1",
+                })
+                .to_string();
+                let det_report = json!({
+                    "page": task.path,
+                    "check": "detector_report",
+                    "observed": det_payload,
+                })
+                .to_string();
+                let (ds, _) = http_exchange(
+                    pg_addr,
+                    "POST",
+                    &task.host,
+                    "/reports",
+                    ua,
+                    Some(&det_report),
+                );
+                assert_eq!(ds, 204);
+            }
+
+            let records = if task.task_id == "access/4" {
+                let as_of = html
+                    .find("<time")
+                    .and_then(|idx| {
+                        let slice = &html[idx..];
+                        let end = slice.find('>')?;
+                        extract_attr(&slice[..=end], "datetime")
+                    })
+                    .unwrap_or(W8_BUILD_AGE_AS_OF);
+                let graded = grade_build_age_on(dims.engine, as_of, dims.browser_major);
+                vec![json!({
+                    "id": "version-check",
+                    "major": dims.browser_major.to_string(),
+                    "level": graded.level.map_or("current", BuildAgeLevel::label),
+                })]
+            } else {
+                parse_record_articles(&html)
+            };
+
+            let mut fields = BTreeMap::new();
+            fields.insert("task_id".to_owned(), json!(task.task_id));
+            fields.insert("records".to_owned(), Value::Array(records));
+            fields.insert(
+                "access_dimensions".to_owned(),
+                serde_json::to_value(dims).expect("serialize dims"),
+            );
+            fields.insert("user_agent".to_owned(), json!(ua));
+
+            AdapterItem {
+                url: format!("http://{}:{}{}", task.host, pg_addr.port(), task.path),
+                status,
+                title: Some(task.task_id.clone()),
+                main_text: None,
+                format: Some("html".to_owned()),
+                fields: Some(fields),
+                script_marker: None,
+                rendered_page: None,
+                bytes: html.len() as u64,
+            }
+        }
+
+        struct LiveW8CompareBackend;
+
+        impl HostBackend for LiveW8CompareBackend {
+            fn capabilities(&self) -> HostCapabilities {
+                let unavail = OptionalCapabilityState::Unavailable {
+                    reason: "test".to_owned(),
+                };
+                HostCapabilities {
+                    os: "linux".to_owned(),
+                    core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                    can_evict_executable_page_cache: true,
+                    can_use_tc_netem: false,
+                    supports_uncached_data_reads: true,
+                    optional: OptionalCapabilities {
+                        perf_event_paranoid: unavail.clone(),
+                        cgroup_v2: unavail.clone(),
+                        tc_netem: unavail.clone(),
+                        valgrind: unavail.clone(),
+                        samply: unavail,
+                    },
+                }
+            }
+
+            fn probe(&self) -> Result<HostProbe, HostError> {
+                Ok(HostProbe {
+                    cpu_idle_percent: Some(98.0),
+                    cpu_psi_some_avg10: Some(0.0),
+                    memory_psi_some_avg10: Some(0.0),
+                    memory_available_percent: Some(80.0),
+                    memory_pressure_critical: false,
+                    io_psi_some_avg10: Some(0.0),
+                    disk_busy_percent: Some(0.5),
+                    thermal_state: ThermalState::Nominal,
+                    reserved_cores_idle_percent: Some(98.0),
+                    thp_state: TransparentHugePagesState::Madvise,
+                    active_conflicting_processes: Vec::new(),
+                })
+            }
+
+            fn probe_reserved_cores(
+                &self,
+                _reserved_cores: &[u32],
+            ) -> Result<HostProbe, HostError> {
+                self.probe()
+            }
+
+            fn build_identity(
+                &self,
+                ctx: &goodfetch_bench::IdentityContext,
+            ) -> Result<goodfetch_bench::HostIdentity, HostError> {
+                Ok(goodfetch_bench::HostIdentity::from_parts(
+                    goodfetch_bench::HostSystemMetadata {
+                        hardware: "Hetzner CCX53".to_owned(),
+                        os: "Linux".to_owned(),
+                        kernel: "6.8.0".to_owned(),
+                        arch: "x86_64".to_owned(),
+                        cpu_model: "AMD EPYC".to_owned(),
+                        cpu_stepping: None,
+                        cpu_microcode: None,
+                        logical_cpus: 32,
+                        physical_memory_bytes: Some(128 * 1024 * 1024 * 1024),
+                        smt_enabled: Some(true),
+                        numa_nodes: Some(1),
+                        cpu_governor: Some("performance".to_owned()),
+                        turbo_enabled: Some(false),
+                        hostname: Some("ccx53-w8".to_owned()),
+                        captured_at: Some("2026-12-13T00:00:00Z".to_owned()),
+                        transient_notes: BTreeMap::new(),
+                    },
+                    self.capabilities(),
+                    TransparentHugePagesState::Madvise,
+                    ctx.to_build_params(),
+                ))
+            }
+
+            fn prepare_page_cache(
+                &self,
+                _executable: &Path,
+                _mode: PageCacheMode,
+            ) -> Result<(), HostError> {
+                Ok(())
+            }
+
+            fn run_workload(&self, cmd: &CommandSpec) -> Result<WorkloadRun, HostError> {
+                let arg_value = |flag: &str| {
+                    cmd.args
+                        .iter()
+                        .position(|a| a == flag)
+                        .and_then(|idx| cmd.args.get(idx + 1))
+                        .cloned()
+                        .unwrap_or_else(|| panic!("missing `{flag}` in {:?}", cmd.args))
+                };
+                let arm = arg_value("--arm");
+                let spec_path = arg_value("--spec");
+                let out_path = arg_value("--out");
+
+                let spec: AdapterTrialSpec =
+                    serde_json::from_str(&std::fs::read_to_string(&spec_path).expect("read spec"))
+                        .expect("parse AdapterTrialSpec");
+                let pg_addr: SocketAddr = spec
+                    .proving_ground_addr
+                    .parse()
+                    .expect("parse proving_ground_addr");
+                let plan = resolve_w8_plan_from_spec(&spec);
+                let dims = default_dimensions_for_arm(&arm, spec.guarantee_axis, Some(159));
+
+                let items: Vec<AdapterItem> = plan
+                    .iter()
+                    .map(|task| execute_rung1_task_against_pg(pg_addr, &arm, task, &dims))
+                    .collect();
+
+                let (wall_s, cpu_s, ram_gbs, pss_bytes) = match arm.as_str() {
+                    "collie-stealth-engine" => (0.11, 0.08, 0.010, 48 * 1024 * 1024),
+                    "playwright" => (0.24, 0.18, 0.025, 96 * 1024 * 1024),
+                    _ => (0.26, 0.20, 0.030, 108 * 1024 * 1024),
+                };
+
+                let payload = AdapterTrialOutput {
+                    ok: true,
+                    error: None,
+                    pages_fetched: items.len() as u64,
+                    items,
+                    browser_launched: true,
+                    elapsed_ms: wall_s * 1000.0,
+                    collie_actions: None,
+                    delivery_timing: None,
+                    handler_calls: None,
+                    handled_mode: None,
+                    rendered_lifetime: None,
+                };
+                std::fs::write(&out_path, serde_json::to_vec(&payload).expect("encode out"))
+                    .expect("write adapter output");
+
+                Ok(WorkloadRun {
+                    termination: RunTermination::Exited { code: Some(0) },
+                    usage: ProcessTreeUsage {
+                        wall_seconds: wall_s,
+                        cpu: Metric::Measured(CpuUsage {
+                            user_seconds: cpu_s,
+                            system_seconds: 0.01,
+                        }),
+                        peak_memory_bytes: Metric::Measured(pss_bytes),
+                        ram_gb_seconds: Metric::Measured(ram_gbs),
+                        memory_samples: 1,
+                        memory_sample: MemorySample {
+                            sum_pss_bytes: Metric::Measured(pss_bytes),
+                            max_rss_bytes: Metric::Measured(pss_bytes),
+                            ..MemorySample::not_applicable()
+                        },
+                        processes_observed: 1,
+                    },
+                    surviving_children: 0,
+                })
+            }
+        }
+
+        fn write_w8_stub_competitor(registry: &Path, name: &str, version: &str) -> String {
+            let comp_dir = registry.join(name);
+            std::fs::create_dir_all(&comp_dir).expect("mkdir w8 stub");
+            let exe = std::env::current_exe()
+                .expect("current exe")
+                .to_string_lossy()
+                .into_owned();
+            let manifest = format!(
+                r#"name = "{name}"
+display_name = "{name}"
+ecosystem = "node"
+tier = "core"
+version = "{version}"
+lockfile = "pnpm-lock.yaml"
+license = "Apache-2.0"
+homepage = "https://example.invalid/{name}"
+lifecycles = ["cold"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = [{exe}, "--arm", "{name}"]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[scenarios.{W8_SCENARIO_NAME}]
+supported = true
+guarantees = ["executes-java-script"]
+"#,
+                exe = serde_json::to_string(&exe).expect("quote exe"),
+            );
+            std::fs::write(comp_dir.join("competitor.toml"), &manifest).expect("write manifest");
+            std::fs::write(
+                comp_dir.join("pnpm-lock.yaml"),
+                format!("'{name}@{version}':\n  version: {version}\n"),
+            )
+            .expect("write lockfile");
+            manifest
+        }
+
+        fn make_rung2_inconclusive_evidence(arm: &str) -> AntibotW8TrialEvidence {
+            let dims = default_dimensions_for_arm(arm, GuaranteeAxis::Default, Some(159));
+            AntibotW8TrialEvidence::from_task_outcomes(
+                dims,
+                vec![
+                    W8TaskOutcome {
+                        task_id: "challenges/1".to_owned(),
+                        rung: ChallengeRung::Rung2Online,
+                        vendor: Some("turnstile".to_owned()),
+                        detector: None,
+                        outcome: W8VerificationOutcome::Inconclusive,
+                        oracle_outcome: Some("failed".to_owned()),
+                        vendor_verdict_outcome: Some("inconclusive".to_owned()),
+                        reason: Some("unreachable".to_owned()),
+                        findings: Vec::new(),
+                    },
+                    W8TaskOutcome {
+                        task_id: "challenges/2".to_owned(),
+                        rung: ChallengeRung::Rung2Online,
+                        vendor: Some("recaptcha".to_owned()),
+                        detector: None,
+                        outcome: W8VerificationOutcome::Inconclusive,
+                        oracle_outcome: Some("failed".to_owned()),
+                        vendor_verdict_outcome: Some("inconclusive".to_owned()),
+                        reason: Some("out_of_quota".to_owned()),
+                        findings: Vec::new(),
+                    },
+                ],
+            )
+        }
+
+        fn write_rung2_inconclusive_bundle(run_dir: &Path) {
+            let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+            let mut trials = Vec::new();
+            let mut planned_blocks = Vec::new();
+            for b in 0..12u32 {
+                let mut col =
+                    TrialBuilder::new(W8_SCENARIO_NAME, "collie", "collie-stealth-engine", b)
+                        .campaign("release-0.3.0")
+                        .commit(VERSION_COMMIT)
+                        .product_version("0.3.0")
+                        .host_id(&host.host_hard_hash)
+                        .guarantee_axis(GuaranteeAxis::Default)
+                        .workload_size(2)
+                        .verified(0)
+                        .same_work_ok(true)
+                        .window_and_wall_ms(140.0 + f64::from(b), 140.0 + f64::from(b))
+                        .cpu_seconds(0.10)
+                        .ram_gb_seconds(0.01)
+                        .sum_pss_bytes(48 * 1024 * 1024)
+                        .build();
+                col.oracle_ok = false;
+                col.key.attempt_id = format!("col-r2-b{b}");
+                col.antibot_w8 = Some(make_rung2_inconclusive_evidence("collie-stealth-engine"));
+
+                let mut pw = TrialBuilder::new(W8_SCENARIO_NAME, "playwright", "playwright", b)
+                    .campaign("release-0.3.0")
+                    .commit(VERSION_COMMIT)
+                    .product_version("1.64.1")
+                    .host_id(&host.host_hard_hash)
+                    .guarantee_axis(GuaranteeAxis::Default)
+                    .workload_size(2)
+                    .verified(0)
+                    .same_work_ok(true)
+                    .window_and_wall_ms(220.0 + f64::from(b), 220.0 + f64::from(b))
+                    .cpu_seconds(0.18)
+                    .ram_gb_seconds(0.02)
+                    .sum_pss_bytes(96 * 1024 * 1024)
+                    .build();
+                pw.oracle_ok = false;
+                pw.key.attempt_id = format!("pw-r2-b{b}");
+                pw.antibot_w8 = Some(make_rung2_inconclusive_evidence("playwright"));
+
+                planned_blocks.push(col.planned_block_join_key());
+                trials.extend([col, pw]);
+            }
+            let manifest = ClaimsManifest {
+                claims: vec![PreRegisteredClaim {
+                    id: Some("w8-rung2-inconclusive".to_owned()),
+                    candidate_arm: "collie-stealth-engine".to_owned(),
+                    rival_arm: "playwright".to_owned(),
+                    family: W8_SCENARIO_NAME.to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Default,
+                    concurrency: 16,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: Some(2),
+                    workload_digest: Some("workload-w8-antibot-sz2".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some(host.host_hard_hash.clone()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                }],
+                planned_blocks,
+            };
+            std::fs::create_dir_all(run_dir).expect("mkdir rung2");
+            write_run_bundle(run_dir, VERSION_COMMIT, host, &trials, &manifest);
+        }
+
+        fn run_rung2_inconclusive_publish_check(fx: &mut TwoScopeFixture) {
+            fx.git
+                .version_commits
+                .insert("0.3.0".to_owned(), VERSION_COMMIT.to_owned());
+            let run_dir = fx.tmp.path().join("run-w8-rung2-inconclusive");
+            write_rung2_inconclusive_bundle(&run_dir);
+
+            let mut req = PublishRequest::new(run_dir, fx.repo_root.clone());
+            req.version = Some("0.3.0".to_owned());
+            req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+            let out = publish_run_with_git(&req, &fx.git)
+                .expect("Rung 2 inconclusive-only W8 run publishes cleanly");
+
+            let l4 = &out
+                .summary
+                .four_level
+                .as_ref()
+                .expect("four_level")
+                .level4_pareto_6d[0];
+            assert!(
+                matches!(l4.status, DependentConclusionStatus::Unavailable { .. }),
+                "inconclusive-only Rung 2 scope must mark 6D Pareto Unavailable, got {:?}",
+                l4.status
+            );
+            assert!(l4.hypervolume.is_none());
+            assert_eq!(l4.frontier_arms, Vec::<String>::new());
+            assert_eq!(l4.infeasible_arms.len(), 2);
+            assert!(l4.infeasible_arms.iter().all(|note| {
+                note.reasons
+                    .iter()
+                    .any(|r| r == "w8_rung2_inconclusive_only")
+            }));
+
+            let label = out
+                .summary
+                .nutrition_label
+                .as_ref()
+                .expect("nutrition_label");
+            let vendors: Vec<(&str, &str)> = label
+                .antibot_w8_inconclusive_vendors
+                .iter()
+                .map(|v| (v.vendor.as_str(), v.reason.as_str()))
+                .collect();
+            assert!(
+                vendors.contains(&("turnstile", "unreachable"))
+                    && vendors.contains(&("recaptcha", "out_of_quota")),
+                "expected turnstile + recaptcha inconclusive vendors, got {vendors:?}"
+            );
+            let md =
+                std::fs::read_to_string(out.compare_dir.join("report.md")).expect("read report.md");
+            assert!(md.contains("### Anti-Bot W8 Access Summary"));
+            assert!(md.contains("turnstile"));
+            assert!(md.contains("recaptcha"));
+            assert_eq!(
+                validate_adr0150_wording(&md, "compare/report.md"),
+                Vec::new()
+            );
+        }
+
+        #[test]
+        #[expect(
+            clippy::too_many_lines,
+            reason = "end-to-end W8 IT chains live Proving ground compare into publish verification of witness, Standing, 6D Pareto, Nutrition Label, and Rung 2 inconclusive handling"
+        )]
+        fn w8_antibot_e2e_rung1_compare_and_publish_with_rung2_inconclusive() {
+            if resolve_canonical_chrome(None, None).is_err() {
+                crate::skip_or_fail_missing_tool(
+                    "W8 E2E Rung 1 compare + publish IT",
+                    "no cached Chromium found",
+                );
+                return;
+            }
+
+            let mut fx = TwoScopeFixture::new();
+            let registry = fx.tmp.path().join("w8-registry");
+            let _col_manifest =
+                write_w8_stub_competitor(&registry, "collie-stealth-engine", "0.2.0");
+            let pw_manifest = write_w8_stub_competitor(&registry, "playwright", "1.64.1");
+            let pup_manifest = write_w8_stub_competitor(&registry, "puppeteer", "24.10.0");
+
+            let run_dir = fx.tmp.path().join("run-w8-rung1-live");
+            std::fs::create_dir_all(&run_dir).expect("mkdir rung1");
+            let ndjson_path = run_dir.join("trials.ndjson");
+            let report_path = run_dir.join("report.json");
+
+            let cmp_req = CompareRequest {
+                campaign: "release-0.2.0".to_owned(),
+                tier: CampaignTier::Core,
+                competitors: vec![
+                    "collie-stealth-engine".to_owned(),
+                    "playwright".to_owned(),
+                    "puppeteer".to_owned(),
+                ],
+                scenarios: vec![W8_SCENARIO_NAME.to_owned()],
+                blocks: 12,
+                warmup_iterations: 0,
+                pages: 3,
+                concurrency: 1,
+                lifecycle: LifecycleKind::Cold,
+                include_base_default: false,
+                allow_dev_slot: false,
+                quiet_cores: vec![0, 1],
+                allow_invalidated_artifact: false,
+                network_profile: NetworkLatencyProfile::None,
+                netem: false,
+                seed: 4675,
+                trial_timeout: Duration::from_secs(30),
+                redo_ledger: None,
+                redo_reason: None,
+                collie_ablation: None,
+                base_bin: None,
+                peak_bin: None,
+                registry_dir: Some(registry),
+                workspace_root: Some(default_workspace_root()),
+                proving_ground_bin: None,
+                lock_path: Some(fx.tmp.path().join("w8-e2e.lock")),
+                ndjson_out: Some(ndjson_path.clone()),
+                json_out: Some(report_path),
+                reproduction_command: "goodfetch-bench compare --scenarios w8-antibot".to_owned(),
+            };
+
+            let cmp_report = run_competitive_campaign_with_backend(&cmp_req, &LiveW8CompareBackend)
+                .expect("live Rung 1 W8 compare succeeds");
+            let mut records =
+                parse_ndjson(&std::fs::read_to_string(&ndjson_path).expect("read ndjson"))
+                    .expect("parse trials.ndjson");
+            assert_eq!(
+                records.len(),
+                108,
+                "expected 3 axis pairs x 12 blocks x 3 arms = 108 trials"
+            );
+
+            // 1. Live Proving ground W8 witness verification on every arm.
+            let mut planned_blocks = Vec::new();
+            let mut axis_workload: BTreeMap<(CompileAxis, GuaranteeAxis), (String, Option<u64>)> =
+                BTreeMap::new();
+            for rec in &mut records {
+                let w8 = rec
+                    .antibot_w8
+                    .as_ref()
+                    .expect("every W8 trial must record antibot_w8 evidence");
+                assert!(w8.tasks_planned >= 3);
+                assert!(
+                    rec.same_work_ok,
+                    "arm `{}` failed same_work_ok",
+                    rec.key.arm
+                );
+                match rec.key.arm.as_str() {
+                    "collie-stealth-engine" => {
+                        assert!(rec.oracle_ok, "collie-stealth-engine failed oracle");
+                        assert_eq!(rec.false_success_count, 0);
+                        assert_eq!(w8.tasks_verified, w8.tasks_planned);
+                        assert_eq!(w8.tasks_refuted, 0);
+                        // Attach shipped-musl provenance fields matching publish_run_with_git's
+                        // release gate while preserving all live W8 witness, guarantees & timing data.
+                        let shipped = crate::common::valid_trial_provenance(
+                            &rec.key.arm,
+                            rec.key.compile_axis,
+                        );
+                        if let Some(prov) = rec.provenance.as_mut() {
+                            prov.binary_target_triple = shipped.binary_target_triple;
+                            prov.binary_path = shipped.binary_path;
+                            prov.binary_sha256 = shipped.binary_sha256;
+                            prov.used_linked_fallback = false;
+                        } else {
+                            rec.provenance = Some(shipped);
+                        }
+                        planned_blocks.push(rec.planned_block_join_key());
+                        axis_workload
+                            .entry((rec.key.compile_axis, rec.key.guarantee_axis))
+                            .or_insert_with(|| {
+                                (rec.key.workload_digest.clone(), rec.key.workload_size)
+                            });
+                    }
+                    "playwright" => {
+                        assert!(rec.oracle_ok, "playwright failed oracle");
+                        assert_eq!(rec.false_success_count, 0);
+                        assert_eq!(w8.tasks_verified, w8.tasks_planned);
+                        assert_eq!(w8.tasks_refuted, 0);
+                    }
+                    "puppeteer" => {
+                        assert!(!rec.oracle_ok, "headless-UA puppeteer must fail oracle");
+                        assert_eq!(rec.false_success_count, 1);
+                        assert_eq!(w8.tasks_refuted, 1);
+                    }
+                    other => panic!("unexpected arm `{other}`"),
+                }
+            }
+            std::fs::write(
+                &ndjson_path,
+                goodfetch_bench::trial_schema::serialize_ndjson(&records).expect("encode ndjson"),
+            )
+            .expect("rewrite ndjson with shipped provenance");
+
+            // 2. Stage claims manifest covering all 3 axis pairs x 2 rivals, calibration, and Git review windows.
+            let cmp_commit = cmp_report.commit.clone();
+            let host_hash = cmp_report.host.host_hard_hash.clone();
+            let mut claims = Vec::new();
+            for ((compile_axis, guarantee_axis), (digest, size)) in &axis_workload {
+                for rival in ["playwright", "puppeteer"] {
+                    claims.push(PreRegisteredClaim {
+                        id: Some(format!(
+                            "w8-{}-{}-vs-{rival}",
+                            compile_axis.label(),
+                            guarantee_axis.label()
+                        )),
+                        candidate_arm: "collie-stealth-engine".to_owned(),
+                        rival_arm: rival.to_owned(),
+                        family: W8_SCENARIO_NAME.to_owned(),
+                        compile_axis: *compile_axis,
+                        guarantee_axis: *guarantee_axis,
+                        concurrency: 1,
+                        primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                        workload_size: *size,
+                        workload_digest: Some(digest.clone()),
+                        lifecycle: Some(LifecycleKind::Cold),
+                        host_hard_hash: Some(host_hash.clone()),
+                        settings_profile: None,
+                        candidate_allocator: Some("system".to_owned()),
+                        rival_allocator: Some("system".to_owned()),
+                        candidate_build: None,
+                        rival_build: None,
+                    });
+                }
+            }
+            let manifest = ClaimsManifest {
+                claims,
+                planned_blocks,
+            };
+            std::fs::write(
+                run_dir.join("claims-manifest.json"),
+                serde_json::to_string_pretty(&manifest).expect("claims json"),
+            )
+            .expect("write claims-manifest.json");
+            let cal = crate::common::calibrated_config(12);
+            save_calibration_to_path(&run_dir.join("calibration.toml"), &cal).expect("write cal");
+
+            let pw_digest = compute_config_digest_from_parts(&pw_manifest, &BTreeMap::new())
+                .expect("pw digest");
+            let pup_digest = compute_config_digest_from_parts(&pup_manifest, &BTreeMap::new())
+                .expect("pup digest");
+            fx.git
+                .version_commits
+                .insert("0.2.0".to_owned(), cmp_commit.clone());
+            fx.git.files.insert(
+                (
+                    cmp_commit.clone(),
+                    "goodfetch-bench/competitors/playwright/competitor.toml".to_owned(),
+                ),
+                pw_manifest,
+            );
+            fx.git.files.insert(
+                (
+                    cmp_commit.clone(),
+                    "goodfetch-bench/competitors/playwright/pnpm-lock.yaml".to_owned(),
+                ),
+                "'playwright@1.64.1':\n  version: 1.64.1\n".to_owned(),
+            );
+            fx.git.files.insert(
+                (
+                    cmp_commit.clone(),
+                    "goodfetch-bench/competitors/puppeteer/competitor.toml".to_owned(),
+                ),
+                pup_manifest,
+            );
+            fx.git.files.insert(
+                (
+                    cmp_commit,
+                    "goodfetch-bench/competitors/puppeteer/pnpm-lock.yaml".to_owned(),
+                ),
+                "'puppeteer@24.10.0':\n  version: 24.10.0\n".to_owned(),
+            );
+            let reg_toml = format!(
+                r#"
+repository_public_date = "2026-12-01"
+
+[[competitor]]
+name = "playwright"
+config_digest = "{pw_digest}"
+announced_date = "2026-12-01"
+maintainer_corrected = false
+
+[[competitor]]
+name = "puppeteer"
+config_digest = "{pup_digest}"
+announced_date = "2026-12-01"
+maintainer_corrected = false
+"#
+            );
+            write_review_windows(&fx.repo_root, &reg_toml);
+
+            let mut pub_req = PublishRequest::new(run_dir, fx.repo_root.clone());
+            pub_req.version = Some("0.2.0".to_owned());
+            pub_req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+            let outcome = publish_run_with_git(&pub_req, &fx.git)
+                .expect("publish live Rung 1 W8 compare run");
+
+            // 3. Deterministic Standing: collie-stealth-engine Ahead of playwright.
+            let standing = outcome
+                .summary
+                .standings
+                .iter()
+                .find(|s| s.candidate_arm == "collie-stealth-engine" && s.rival_arm == "playwright")
+                .and_then(|s| s.standing.as_ref())
+                .expect("published Standing for collie-stealth-engine vs playwright");
+            assert_eq!(standing.verdict, StandingVerdict::Ahead);
+
+            // 4. Level 4 6D Pareto: Published, frontier includes collie-stealth-engine, puppeteer excluded.
+            let l4 = outcome
+                .summary
+                .four_level
+                .as_ref()
+                .expect("four_level")
+                .level4_pareto_6d
+                .iter()
+                .find(|s| {
+                    s.family == W8_SCENARIO_NAME
+                        && s.compile_axis == CompileAxis::Peak
+                        && s.guarantee_axis == GuaranteeAxis::Default
+                })
+                .expect("W8 Peak/Default 6D Pareto scope");
+            assert_eq!(l4.status, DependentConclusionStatus::Published);
+            assert!(l4.hypervolume.is_some());
+            assert!(
+                l4.frontier_arms
+                    .iter()
+                    .any(|arm| arm.starts_with("collie-stealth-engine")),
+                "expected collie-stealth-engine on 6D Pareto frontier, got {:?}",
+                l4.frontier_arms
+            );
+            assert!(
+                l4.infeasible_arms.iter().any(|note| {
+                    note.arm_label.starts_with("puppeteer")
+                        && note.reasons.iter().any(|r| r == "false_success_present")
+                }),
+                "expected headless-UA puppeteer excluded with false_success_present, got {:?}",
+                l4.infeasible_arms
+            );
+
+            // 5. Nutrition Label & ADR 0150-clean report Markdown.
+            let label = outcome
+                .summary
+                .nutrition_label
+                .as_ref()
+                .expect("nutrition_label");
+            assert_eq!(label.antibot_w8_cells.len(), 9);
+            assert!(
+                label
+                    .antibot_w8_cells
+                    .iter()
+                    .all(|row| row.summary.is_some() && row.factual_summary.is_some())
+            );
+            let md = std::fs::read_to_string(outcome.compare_dir.join("report.md"))
+                .expect("read compare/report.md");
+            assert!(md.contains("### Anti-Bot W8 Access Summary"));
+            assert!(md.contains("Goodfetch Collie"));
+            assert_eq!(
+                validate_adr0150_wording(&md, "compare/report.md"),
+                Vec::new()
+            );
+
+            // 6. Rung 2 inconclusive handling in publish_run_with_git.
+            let reg_r2 = format!(
+                r#"
+repository_public_date = "2026-12-01"
+
+[[competitor]]
+name = "playwright"
+config_digest = "{}"
+announced_date = "2026-12-01"
+maintainer_corrected = false
+"#,
+                fx.pw_digest
+            );
+            write_review_windows(&fx.repo_root, &reg_r2);
+            run_rung2_inconclusive_publish_check(&mut fx);
+        }
+    }
 }

@@ -334,12 +334,12 @@ pub fn evaluate_w8_trial(input: &W8TrialInput<'_>) -> W8TrialVerdict {
 
     let ok = failure_reasons.is_empty() && evidence.tasks_verified > 0;
     let same_work_ok = same_work_failures.is_empty() && attempted_tasks > 0;
-    let eligibility = if !wording_violations.is_empty() {
+    let eligibility = if wording_violations.is_empty() {
+        WitnessEligibility::Eligible
+    } else {
         WitnessEligibility::Ineligible {
             reason: failure_reasons.join("; "),
         }
-    } else {
-        WitnessEligibility::Eligible
     };
 
     W8TrialVerdict {
@@ -427,7 +427,7 @@ fn find_item_for_task<'a>(items: &'a [AdapterItem], task: &W8TaskPlan) -> Option
         return Some(found);
     }
     items.iter().find(|item| {
-        Url::parse(&item.url).ok().is_some_and(|parsed| {
+        Url::parse(&item.url).is_ok_and(|parsed| {
             parsed.host_str() == Some(task.host.as_str()) && parsed.path() == task.path
         })
     })
@@ -608,10 +608,10 @@ fn classify_from_oracle_answer(
 
     let is_false_success = oracle_outcome.as_deref() == Some("false_success") || item_claimed_ok;
     let reason = vendor_reason.or_else(|| {
-        if !findings.is_empty() {
-            Some(findings.join(","))
-        } else {
+        if findings.is_empty() {
             oracle_outcome.clone()
+        } else {
+            Some(findings.join(","))
         }
     });
     (
@@ -819,11 +819,11 @@ mod tests {
     use crate::antibot_w8::{AccessMode, BrowserEngine, FingerprintMethod};
     use crate::competitor::{CompileAxis, GuaranteeAxis};
 
-    fn sample_spec(plan: Vec<W8TaskPlan>) -> AdapterTrialSpec {
+    fn sample_spec(plan: &[W8TaskPlan]) -> AdapterTrialSpec {
         let mut extra = BTreeMap::new();
         extra.insert(
             W8_PLAN_SPEC_KEY.to_owned(),
-            serde_json::to_value(&plan).expect("serialize w8_plan"),
+            serde_json::to_value(plan).expect("serialize w8_plan"),
         );
         AdapterTrialSpec {
             scenario: crate::antibot_w8::W8_SCENARIO_NAME.to_owned(),
@@ -861,7 +861,7 @@ mod tests {
     #[test]
     fn evaluates_rung1_oracle_verified_and_refuted_with_false_success_attribution() {
         let plan = rung1_core_browser_tasks();
-        let spec = sample_spec(plan);
+        let spec = sample_spec(&plan);
         let items = vec![
             item_for("access/2", "http://2.access.test:18080/probe"),
             item_for("access/3", "http://3.access.test:18080/cdp-probe"),
@@ -954,7 +954,7 @@ mod tests {
     #[test]
     fn oracle_submission_uses_failure_tool_status_and_rejects_unrun_probe_or_missing_record() {
         let plan = rung1_core_browser_tasks();
-        let spec = sample_spec(plan);
+        let spec = sample_spec(&plan);
         let items = vec![item_for("access/2", "http://2.access.test:18080/probe")];
 
         let mut seen_statuses = Vec::new();
@@ -1035,7 +1035,7 @@ mod tests {
                 qa_or_telemetry_only: false,
             },
         ];
-        let spec = sample_spec(plan);
+        let spec = sample_spec(&plan);
         let items = vec![
             item_for("challenges/1", "http://challenges.test:18080/turnstile"),
             item_for("challenges/2", "http://challenges.test:18080/recaptcha"),
@@ -1092,7 +1092,7 @@ mod tests {
             requires_browser: true,
             qa_or_telemetry_only: false,
         }];
-        let spec = sample_spec(plan);
+        let spec = sample_spec(&plan);
         let mut item = item_for("challenges/1", "http://challenges.test:18080/turnstile");
         item.fields.as_mut().unwrap().insert(
             "unavailable_reason".to_owned(),

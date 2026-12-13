@@ -2149,26 +2149,15 @@ fn evaluate_scenario_witnesses(
             handler_calls,
         )
     });
-    let rendered_verdict = (scenario == "rendered").then(|| {
-        let contract = crate::witness::rendered::RenderedExpectedContract::from_spec(spec);
-        let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
-        let rendered_lifetime = exec
-            .output
-            .as_ref()
-            .and_then(|o| o.rendered_lifetime.as_ref());
-        crate::witness::rendered::verify_rendered_trial(
-            &crate::witness::rendered::RenderedTrialInput {
-                spec,
-                adapter_ok,
-                reported_pages: adapter_reported,
-                items: adapter_items,
-                browser_launched,
-                observations,
-                rendered_lifetime,
-                contract: &contract,
-            },
-        )
-    });
+    let rendered_verdict = evaluate_rendered_if_applicable(
+        scenario,
+        spec,
+        exec,
+        adapter_ok,
+        adapter_reported,
+        adapter_items,
+        observations,
+    );
     let raw_visit_verdict = evaluate_raw_visit_if_applicable(
         scenario,
         spec,
@@ -2180,19 +2169,16 @@ fn evaluate_scenario_witnesses(
     let action_verdict = (scenario == collie::COLLIE_SCENARIO_NAME).then(|| {
         evaluate_collie_action_witness(arm_name, spec, adapter_ok, collie_actions.as_ref())
     });
-    let empty_w8_answers = BTreeMap::new();
-    let w8_verdict = crate::antibot_w8::is_w8_scenario(scenario).then(|| {
-        let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
-        crate::witness::antibot_w8::evaluate_w8_trial(&crate::witness::antibot_w8::W8TrialInput {
-            arm: arm_name,
-            spec,
-            adapter_ok,
-            browser_launched,
-            items: adapter_items,
-            observations,
-            oracle_answers: w8_oracle_answers.unwrap_or(&empty_w8_answers),
-        })
-    });
+    let w8_verdict = evaluate_w8_if_applicable(
+        arm_name,
+        scenario,
+        spec,
+        exec,
+        adapter_ok,
+        adapter_items,
+        observations,
+        w8_oracle_answers,
+    );
     let witness_eligibility = handled_verdict
         .as_ref()
         .map(|v| v.eligibility.clone())
@@ -2231,6 +2217,66 @@ fn evaluate_scenario_witnesses(
         action_witness: action_verdict,
         antibot_w8: w8_verdict.map(|v| v.evidence),
     }
+}
+
+fn evaluate_rendered_if_applicable(
+    scenario: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    adapter_ok: bool,
+    adapter_reported: u64,
+    adapter_items: &[crate::adapter::AdapterItem],
+    observations: Option<&serde_json::Value>,
+) -> Option<crate::witness::rendered::RenderedTrialVerdict> {
+    (scenario == "rendered").then(|| {
+        let contract = crate::witness::rendered::RenderedExpectedContract::from_spec(spec);
+        let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
+        let rendered_lifetime = exec
+            .output
+            .as_ref()
+            .and_then(|o| o.rendered_lifetime.as_ref());
+        crate::witness::rendered::verify_rendered_trial(
+            &crate::witness::rendered::RenderedTrialInput {
+                spec,
+                adapter_ok,
+                reported_pages: adapter_reported,
+                items: adapter_items,
+                browser_launched,
+                observations,
+                rendered_lifetime,
+                contract: &contract,
+            },
+        )
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "W8 witness evaluation threads arm name, scenario, trial spec, execution output, observations, and oracle answers"
+)]
+fn evaluate_w8_if_applicable(
+    arm_name: &str,
+    scenario: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    adapter_ok: bool,
+    adapter_items: &[crate::adapter::AdapterItem],
+    observations: Option<&serde_json::Value>,
+    w8_oracle_answers: Option<&BTreeMap<String, serde_json::Value>>,
+) -> Option<crate::witness::antibot_w8::W8TrialVerdict> {
+    let empty_w8_answers = BTreeMap::new();
+    crate::antibot_w8::is_w8_scenario(scenario).then(|| {
+        let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
+        crate::witness::antibot_w8::evaluate_w8_trial(&crate::witness::antibot_w8::W8TrialInput {
+            arm: arm_name,
+            spec,
+            adapter_ok,
+            browser_launched,
+            items: adapter_items,
+            observations,
+            oracle_answers: w8_oracle_answers.unwrap_or(&empty_w8_answers),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -2738,30 +2784,13 @@ fn evaluate_trial_verification(
         );
     }
     if let Some(verdict) = extraction_verdict {
-        let verified = if adapter_ok {
-            observed_200
-                .min(adapter_reported)
-                .min(verdict.verified_pages)
-        } else {
-            0
-        };
-        let false_success = if adapter_ok {
-            adapter_reported.saturating_sub(verified)
-        } else {
-            0
-        };
-        let same_work_ok = adapter_ok && verdict.ok && verified >= spec.expected_pages;
-        let oracle_ok = adapter_ok
-            && verdict.ok
-            && observed_200 >= spec.expected_pages
-            && verdict.verified_pages >= spec.expected_pages
-            && false_success == 0;
-        let err = if adapter_ok {
-            verdict.failure_reason.clone()
-        } else {
-            None
-        };
-        return (verified, false_success, same_work_ok, oracle_ok, err);
+        return project_extraction_verdict(
+            adapter_ok,
+            adapter_reported,
+            observed_200,
+            spec.expected_pages,
+            verdict,
+        );
     }
     if let Some(v) = action_verdict {
         let err = adapter_ok.then(|| v.failure_reason.clone()).flatten();
@@ -2801,6 +2830,35 @@ fn evaluate_trial_verification(
         false,
         Some("collie scenario trial missing independent action witness verdict".to_owned()),
     )
+}
+
+fn project_extraction_verdict(
+    adapter_ok: bool,
+    adapter_reported: u64,
+    observed_200: u64,
+    expected_pages: u64,
+    verdict: &ExtractionOracleVerdict,
+) -> (u64, u64, bool, bool, Option<String>) {
+    let verified = if adapter_ok {
+        observed_200
+            .min(adapter_reported)
+            .min(verdict.verified_pages)
+    } else {
+        0
+    };
+    let false_success = if adapter_ok {
+        adapter_reported.saturating_sub(verified)
+    } else {
+        0
+    };
+    let same_work_ok = adapter_ok && verdict.ok && verified >= expected_pages;
+    let oracle_ok = adapter_ok
+        && verdict.ok
+        && observed_200 >= expected_pages
+        && verdict.verified_pages >= expected_pages
+        && false_success == 0;
+    let err = adapter_ok.then(|| verdict.failure_reason.clone()).flatten();
+    (verified, false_success, same_work_ok, oracle_ok, err)
 }
 
 fn apply_collie_scenario_spec(spec: &mut AdapterTrialSpec, mode: collie::CollieGuardMode) {

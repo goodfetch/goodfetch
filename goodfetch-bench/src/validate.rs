@@ -650,79 +650,9 @@ pub fn build_smoke_spec(
     )
     .then(|| discover_w8_rung1_tasks(pg));
 
+    let w8_expected = w8_plan.as_ref().map_or(3, Vec::len) as u64;
     let (seed_url, expected_pages, respect_robots, render_js, extract_main_content) =
-        match KnownScenario::parse(scenario) {
-            Some(KnownScenario::Raw | KnownScenario::Auto) => (
-                format!("http://realistic.localhost:{port}/sites/{pages}/1"),
-                pages,
-                false,
-                false,
-                false,
-            ),
-            Some(KnownScenario::Handled) => (
-                format!("http://article.localhost:{port}/sites/{pages}/1"),
-                pages,
-                guarantee_axis == GuaranteeAxis::Default,
-                false,
-                false,
-            ),
-            Some(KnownScenario::Realistic) => {
-                let realistic_pages = pages.max(REALISTIC_MIN_SMOKE_PAGES);
-                (
-                    format!("http://realistic.localhost:{port}/sites/{realistic_pages}/1"),
-                    realistic_pages,
-                    false,
-                    false,
-                    false,
-                )
-            }
-            Some(KnownScenario::Polite) => (
-                format!("http://polite-1.localhost:{port}/sites/{pages}/1"),
-                pages,
-                true,
-                false,
-                false,
-            ),
-            Some(KnownScenario::Rendered) => (
-                format!("http://rendered.localhost:{port}/sites/{pages}/1"),
-                pages,
-                false,
-                true,
-                false,
-            ),
-            Some(KnownScenario::Extraction) => (
-                format!("http://article.localhost:{port}/sites/{pages}/1"),
-                pages,
-                false,
-                false,
-                true,
-            ),
-            Some(KnownScenario::Browser) => (
-                format!("http://page-load.test:{port}/plain"),
-                1,
-                false,
-                true,
-                false,
-            ),
-            Some(KnownScenario::Collie) => (
-                format!("http://1.actionability.test:{port}/"),
-                collie_smoke_actionability_tasks().len() as u64,
-                false,
-                true,
-                false,
-            ),
-            Some(KnownScenario::W8Antibot) => {
-                let expected = w8_plan.as_ref().map_or(3, Vec::len) as u64;
-                (
-                    format!("http://2.access.test:{port}/probe"),
-                    expected,
-                    false,
-                    true,
-                    false,
-                )
-            }
-            None => (String::new(), pages, false, false, false),
-        };
+        smoke_spec_defaults(scenario, port, pages, guarantee_axis, w8_expected);
 
     let mut extra = BTreeMap::new();
     insert_smoke_network_metadata(&mut extra, pg);
@@ -740,13 +670,13 @@ pub fn build_smoke_spec(
         if let Ok(plan_json) = serde_json::to_value(&tasks) {
             extra.insert("plan".to_owned(), plan_json);
         }
-    } else if let Some(plan) = w8_plan {
-        if let Ok(plan_json) = serde_json::to_value(&plan) {
-            extra.insert(
-                crate::witness::antibot_w8::W8_PLAN_SPEC_KEY.to_owned(),
-                plan_json,
-            );
-        }
+    } else if let Some(plan) = w8_plan
+        && let Ok(plan_json) = serde_json::to_value(&plan)
+    {
+        extra.insert(
+            crate::witness::antibot_w8::W8_PLAN_SPEC_KEY.to_owned(),
+            plan_json,
+        );
     }
 
     AdapterTrialSpec {
@@ -763,6 +693,84 @@ pub fn build_smoke_spec(
         extract_main_content,
         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(30_000),
         extra,
+    }
+}
+
+fn smoke_spec_defaults(
+    scenario: &str,
+    port: u16,
+    pages: u64,
+    guarantee_axis: GuaranteeAxis,
+    w8_expected: u64,
+) -> (String, u64, bool, bool, bool) {
+    match KnownScenario::parse(scenario) {
+        Some(KnownScenario::Raw | KnownScenario::Auto) => (
+            format!("http://realistic.localhost:{port}/sites/{pages}/1"),
+            pages,
+            false,
+            false,
+            false,
+        ),
+        Some(KnownScenario::Handled) => (
+            format!("http://article.localhost:{port}/sites/{pages}/1"),
+            pages,
+            guarantee_axis == GuaranteeAxis::Default,
+            false,
+            false,
+        ),
+        Some(KnownScenario::Realistic) => {
+            let realistic_pages = pages.max(REALISTIC_MIN_SMOKE_PAGES);
+            (
+                format!("http://realistic.localhost:{port}/sites/{realistic_pages}/1"),
+                realistic_pages,
+                false,
+                false,
+                false,
+            )
+        }
+        Some(KnownScenario::Polite) => (
+            format!("http://polite-1.localhost:{port}/sites/{pages}/1"),
+            pages,
+            true,
+            false,
+            false,
+        ),
+        Some(KnownScenario::Rendered) => (
+            format!("http://rendered.localhost:{port}/sites/{pages}/1"),
+            pages,
+            false,
+            true,
+            false,
+        ),
+        Some(KnownScenario::Extraction) => (
+            format!("http://article.localhost:{port}/sites/{pages}/1"),
+            pages,
+            false,
+            false,
+            true,
+        ),
+        Some(KnownScenario::Browser) => (
+            format!("http://page-load.test:{port}/plain"),
+            1,
+            false,
+            true,
+            false,
+        ),
+        Some(KnownScenario::Collie) => (
+            format!("http://1.actionability.test:{port}/"),
+            collie_smoke_actionability_tasks().len() as u64,
+            false,
+            true,
+            false,
+        ),
+        Some(KnownScenario::W8Antibot) => (
+            format!("http://2.access.test:{port}/probe"),
+            w8_expected,
+            false,
+            true,
+            false,
+        ),
+        None => (String::new(), pages, false, false, false),
     }
 }
 

@@ -1000,13 +1000,15 @@ pub fn default_dimensions_for_arm(
     let default_firefox_major = browser_major.unwrap_or(162);
 
     match lower.as_str() {
-        "collie-stealth-engine" | "foxhound-stealth-engine" => W8AccessDimensions::new(
-            FingerprintMethod::Engine,
-            BrowserEngine::Chromium,
-            AccessMode::Stealth,
-            default_chrome_major,
-            None,
-        ),
+        "collie-stealth-engine" | "foxhound-stealth-engine" | "patchright" => {
+            W8AccessDimensions::new(
+                FingerprintMethod::Engine,
+                BrowserEngine::Chromium,
+                AccessMode::Stealth,
+                default_chrome_major,
+                None,
+            )
+        }
         "collie-stealth-basic" | "foxhound-stealth-basic" => W8AccessDimensions::new(
             FingerprintMethod::Basic,
             BrowserEngine::Chromium,
@@ -1041,13 +1043,6 @@ pub fn default_dimensions_for_arm(
                 None,
             )
         }
-        "patchright" => W8AccessDimensions::new(
-            FingerprintMethod::Engine,
-            BrowserEngine::Chromium,
-            AccessMode::Stealth,
-            default_chrome_major,
-            None,
-        ),
         "camoufox" => W8AccessDimensions::new(
             FingerprintMethod::Engine,
             BrowserEngine::Firefox,

@@ -1,6 +1,6 @@
 # V1 scope counts capabilities, is tracked in one matrix, and goes to `/to-spec` in dependency order
 
-V1 is complete when it covers the core capabilities of Crawlee, Spider-rs and Stagehand v4, and each of the 24 ranked pains of `rnd/research/market/pains-ranking.md`, unless an item is excluded with a reason. Parity counts **capabilities**, not call signatures or who operates them. A row that a reference offers only through its vendor's paid cloud counts when the public framework delivers it self-hosted:
+V1 is complete when it covers the core capabilities of Crawlee, Spider-rs and Stagehand v4, and each of the 24 ranked pains of `rnd/research/market-and-cloud/demand-421-signals/pains-ranking.md`, unless an item is excluded with a reason. Parity counts **capabilities**, not call signatures or who operates them. A row that a reference offers only through its vendor's paid cloud counts when the public framework delivers it self-hosted:
 - a gateway or local model server by URL (ADR 0012);
 - committed Plans as the AI cache (ADR 0009);
 - the Challenge solver (ADR 0035);

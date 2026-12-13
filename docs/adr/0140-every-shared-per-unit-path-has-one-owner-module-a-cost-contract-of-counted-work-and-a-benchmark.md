@@ -10,7 +10,7 @@ On 2026-10-30, Foxhound crawled about 80 pages a second against Spider's 11,145,
 - **135 SQL statement preparations**, about 8 run-state commits and 7.5 fsyncs (in `full`) per page;
 - **329 system calls** per page against Spider's 12, among them `provenance.jsonl` opened twice per page, `configuration.toml` and `operator-policy.toml` read 650 times and `/proc/meminfo` opened 177 times during the crawl.
 
-ADR 0138 decides the page path's fix. A read of the code at `203f17f42`, checked again at `779a2ffa0` (strand E of [the 2026-10-31 research](../../rnd/research/2026-10-31-llm-planning-cross-cutting-failures/strands/e-codebase-scan.md)), found the same pattern on twelve more paths, in 17 confirmed and 5 suspected cases:
+ADR 0138 decides the page path's fix. A read of the code at `203f17f42`, checked again at `779a2ffa0` (strand E of [the 2026-10-31 research](../../rnd/research/engineering-methods/2026-10-31-llm-planning-cross-cutting-failures/strands/e-codebase-scan.md)), found the same pattern on twelve more paths, in 17 confirmed and 5 suspected cases:
 
 - every CDP command opens, writes and closes `trace/cdp-commands.jsonl`;
 - every page read creates its isolated world again, and every guard check sends the 9,631-byte `check.js` source again;
@@ -22,7 +22,7 @@ ADR 0138 decides the page path's fix. A read of the code at `203f17f42`, checked
 
 Each spec added its own per-unit work: its own parse, open, commit or settings read. Each piece was correct on its own. No decision owned any path's total cost, so no review could see the sum. ADR 0071's +5 % comparison sees one change against its base, never the slow accretion of many. ADR 0134 made the absolute ceilings informative until the optimization pass, and they measured 234 times against 2.
 
-How proven projects own these paths. Each was read at a pinned version on 2026-11-01, in [the per-unit path research](../../rnd/research/2026-11-01-per-unit-path-architecture/):
+How proven projects own these paths. Each was read at a pinned version on 2026-11-01, in [the per-unit path research](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-11-01-per-unit-path-architecture/):
 
 - **One owner per path, built once, walked per unit.** Scrapy's middleware and pipeline managers precompute their method chains at start. Crawlee keeps hook arrays and a `Router`. Spider has one `Website` coordinator. Playwright sends every command through one connection object.
 - **"Off" is free by construction.** Scrapy removes a disabled component from its chain (`NotConfigured`), and Spider compiles a feature out. Neither tests an `if` per unit inside shared code.
@@ -578,7 +578,7 @@ These are recorded here, and each blocks only the tickets that would extend its 
   1. **[The gate's spec](https://github.com/goodfetch/goodfetch/issues/1837):** the benchmarks B1 to B3, the counters, the commands of the Enforced rows, the floor guard and the register check. It measures every row's first figure, and each of its per-path tickets blocks the tickets that extend that path. GitHub holds at most 50 blocking links per issue, so no one ticket can carry them all.
   2. **[#1577](https://github.com/goodfetch/goodfetch/issues/1577),** ADR 0138's optimization pass, which removes F1's, F2's and the Datasets' Exceptions.
   3. **[The Shared paths spec](https://github.com/goodfetch/goodfetch/issues/1838),** which removes the Exceptions of C1 to C5, E1 to E5, F3 and F4. Its audit tickets run earlier, after the gate's spec and before #1577: the owner's entry point is read with the LSP's call hierarchy, so that cases strand E's grep could not see are found. A finding on the page path goes to #1577's tickets and may go stale once #1577 lands; any other goes to this spec. Each is an Exception.
-- **The open tickets were swept once on 2026-11-01** ([its proposal](../../rnd/research/2026-11-01-shared-paths-ticket-sweep/proposal.md)): 874 untouched, 189 given their rows as acceptance criteria, 9 rewritten and 35 sent to the owner. The Politeness, Hook and Sink paths and the corrections above come from those 35. The gate's per-path tickets block each ticket that extends their path.
+- **The open tickets were swept once on 2026-11-01** ([its proposal](../../rnd/research/architecture-and-engines/crawl-and-storage/2026-11-01-shared-paths-ticket-sweep/proposal.md)): 874 untouched, 189 given their rows as acceptance criteria, 9 rewritten and 35 sent to the owner. The Politeness, Hook and Sink paths and the corrections above come from those 35. The gate's per-path tickets block each ticket that extends their path.
 - **Every later step applies the path check** of `system-qualities` (`/to-spec`, `/to-tickets`, `/implement-spec`, `code-review`), through the pointers in `docs/agents/domain.md` and `AGENTS.md`.
 - **C6 and E7 were added on 2026-11-01 by the owner's decision,** from the specs #1937 and #1995: four features feed a Working-copy update, and no path owned a Live view frame. E7 was removed on 2026-11-29 when Working copies and the Merge host left the engine for `goodfetch-platform` (see the note below the Shared paths table); C6 stays.
 - **Amends ADR 0133:** the repository may add standards the skills consult at their own steps, which is how the path check applies; it still adds no step, review or approval.

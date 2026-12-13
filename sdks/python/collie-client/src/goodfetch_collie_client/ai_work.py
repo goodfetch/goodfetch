@@ -31,15 +31,17 @@ if TYPE_CHECKING:
 __all__ = ["AIWorkResult", "Claim", "Ended", "Finished", "Reported", "Stopped"]
 
 
-def __getattr__(name: str) -> object:
-    """Lazily resolves re-exported generated models on attribute access."""
-    if name == "Reported":
-        from goodfetch_collie_client.generated.models import Reported
+if not TYPE_CHECKING:
 
-        globals()["Reported"] = Reported
-        return Reported
-    message = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(message)
+    def __getattr__(name: str) -> object:
+        """Lazily resolves re-exported generated models on attribute access."""
+        if name == "Reported":
+            from goodfetch_collie_client.generated.models import Reported
+
+            globals()["Reported"] = Reported
+            return Reported
+        message = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(message)
 
 
 _Output = TypeVar("_Output", covariant=True)

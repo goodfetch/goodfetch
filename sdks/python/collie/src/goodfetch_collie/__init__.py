@@ -491,22 +491,24 @@ _LAZY_PLUGIN_ALIASES = frozenset(
 )
 
 
-def __getattr__(name: str) -> object:
-    """Lazily resolves re-exported generated models and handler aliases."""
-    if name in _LAZY_MODELS:
-        from goodfetch_collie_client.generated import models
+if not TYPE_CHECKING:
 
-        value: object = getattr(models, name)
-        globals()[name] = value
-        return value
-    if name in _LAZY_PLUGIN_ALIASES:
-        from goodfetch_collie_client.generated import plugins
+    def __getattr__(name: str) -> object:
+        """Lazily resolves re-exported generated models and handler aliases."""
+        if name in _LAZY_MODELS:
+            from goodfetch_collie_client.generated import models
 
-        value = getattr(plugins, name)
-        globals()[name] = value
-        return value
-    message = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(message)
+            value: object = getattr(models, name)
+            globals()[name] = value
+            return value
+        if name in _LAZY_PLUGIN_ALIASES:
+            from goodfetch_collie_client.generated import plugins
+
+            value = getattr(plugins, name)
+            globals()[name] = value
+            return value
+        message = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(message)
 
 
 __all__ = [

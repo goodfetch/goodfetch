@@ -122,22 +122,24 @@ _LAZY_FOXHOUND_MODELS = frozenset(
 )
 
 
-def __getattr__(name: str) -> object:
-    """Lazily resolves re-exported generated models on attribute access."""
-    if name in _LAZY_COLLIE_MODELS:
-        from goodfetch_collie_client.generated import models as collie_models
+if not TYPE_CHECKING:
 
-        value: object = getattr(collie_models, name)
-        globals()[name] = value
-        return value
-    if name in _LAZY_FOXHOUND_MODELS:
-        from goodfetch_foxhound.generated import models as foxhound_models
+    def __getattr__(name: str) -> object:
+        """Lazily resolves re-exported generated models on attribute access."""
+        if name in _LAZY_COLLIE_MODELS:
+            from goodfetch_collie_client.generated import models as collie_models
 
-        value = getattr(foxhound_models, name)
-        globals()[name] = value
-        return value
-    message = f"module {__name__!r} has no attribute {name!r}"
-    raise AttributeError(message)
+            value: object = getattr(collie_models, name)
+            globals()[name] = value
+            return value
+        if name in _LAZY_FOXHOUND_MODELS:
+            from goodfetch_foxhound.generated import models as foxhound_models
+
+            value = getattr(foxhound_models, name)
+            globals()[name] = value
+            return value
+        message = f"module {__name__!r} has no attribute {name!r}"
+        raise AttributeError(message)
 
 
 __all__ = [

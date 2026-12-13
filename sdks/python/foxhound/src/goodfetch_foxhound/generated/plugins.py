@@ -45,28 +45,30 @@ _HANDLER_ALIAS_SPECS: Final[Mapping[str, tuple[str, str, str, str, bool, bool]]]
 }
 
 
-def __getattr__(name: str) -> object:
-    """Lazily resolves handler `TypeAlias` objects without eager `models` import."""
-    spec = _HANDLER_ALIAS_SPECS.get(name)
-    if spec is None:
-        message = f"module {__name__!r} has no attribute {name!r}"
-        raise AttributeError(message)
-    params_mod, params_name, result_mod, result_name, is_async, optional_none = spec
-    import collections.abc
-    import importlib
+if not TYPE_CHECKING:
 
-    params_type = getattr(importlib.import_module(params_mod), params_name)
-    result_type = getattr(importlib.import_module(result_mod), result_name)
-    return_type = result_type | None if optional_none else result_type
-    callable_cls = collections.abc.__dict__["Callable"]
-    awaitable_cls = collections.abc.__dict__["Awaitable"]
-    alias: object = (
-        callable_cls[[params_type], awaitable_cls[return_type]]
-        if is_async
-        else callable_cls[[params_type], return_type]
-    )
-    globals()[name] = alias
-    return alias
+    def __getattr__(name: str) -> object:
+        """Lazily resolves handler `TypeAlias` objects without eager `models` import."""
+        spec = _HANDLER_ALIAS_SPECS.get(name)
+        if spec is None:
+            message = f"module {__name__!r} has no attribute {name!r}"
+            raise AttributeError(message)
+        params_mod, params_name, result_mod, result_name, is_async, optional_none = spec
+        import collections.abc
+        import importlib
+
+        params_type = getattr(importlib.import_module(params_mod), params_name)
+        result_type = getattr(importlib.import_module(result_mod), result_name)
+        return_type = result_type | None if optional_none else result_type
+        callable_cls = collections.abc.__dict__["Callable"]
+        awaitable_cls = collections.abc.__dict__["Awaitable"]
+        alias: object = (
+            callable_cls[[params_type], awaitable_cls[return_type]]
+            if is_async
+            else callable_cls[[params_type], return_type]
+        )
+        globals()[name] = alias
+        return alias
 
 
 class FoxhoundAsyncSdkHandlerOptions(AsyncSdkHandlerOptions, total=False):

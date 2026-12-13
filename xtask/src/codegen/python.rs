@@ -525,13 +525,19 @@ fn init(layer: &Layer, submodules: &BTreeSet<&str>) -> String {
         "The layer generated from {}'s entries of the catalog (ADR 0095).",
         layer.product.name()
     ));
-    text.push_str(
-        "\nfrom typing import Final\n\n_SUBMODULES: Final[frozenset[str]] = frozenset({\n",
-    );
+    text.push_str("\nfrom typing import TYPE_CHECKING, Final\n");
+    if !submodules.is_empty() {
+        text.push_str("\nif TYPE_CHECKING:\n    from . import (\n");
+        for name in submodules {
+            let _ = writeln!(text, "        {name} as {name},");
+        }
+        text.push_str("    )\n");
+    }
+    text.push_str("\n_SUBMODULES: Final[frozenset[str]] = frozenset({\n");
     for name in submodules {
         let _ = writeln!(text, "    {name:?},");
     }
-    text.push_str("})\n\n\ndef __getattr__(name: str) -> object:\n    \"\"\"Lazily loads a generated submodule on attribute access.\"\"\"\n    if name in _SUBMODULES:\n        import importlib\n\n        module = importlib.import_module(f\"{__name__}.{name}\")\n        globals()[name] = module\n        return module\n    message = f\"module {__name__!r} has no attribute {name!r}\"\n    raise AttributeError(message)\n");
+    text.push_str("})\n\n\nif not TYPE_CHECKING:\n\n    def __getattr__(name: str) -> object:\n        \"\"\"Lazily loads a generated submodule on attribute access.\"\"\"\n        if name in _SUBMODULES:\n            import importlib\n\n            module = importlib.import_module(f\"{__name__}.{name}\")\n            globals()[name] = module\n            return module\n        message = f\"module {__name__!r} has no attribute {name!r}\"\n        raise AttributeError(message)\n");
     text
 }
 
@@ -1114,7 +1120,7 @@ fn push_plugin_lazy_aliases(text: &mut String, layer: &Layer) {
     );
     text.push_str(&rows);
     text.push_str(
-        "}\n\n\ndef __getattr__(name: str) -> object:\n    \"\"\"Lazily resolves handler `TypeAlias` objects without eager `models` import.\"\"\"\n    spec = _HANDLER_ALIAS_SPECS.get(name)\n    if spec is None:\n        message = f\"module {__name__!r} has no attribute {name!r}\"\n        raise AttributeError(message)\n    params_mod, params_name, result_mod, result_name, is_async, optional_none = spec\n    import collections.abc\n    import importlib\n\n    params_type = getattr(importlib.import_module(params_mod), params_name)\n    result_type = getattr(importlib.import_module(result_mod), result_name)\n    return_type = result_type | None if optional_none else result_type\n    callable_cls = collections.abc.__dict__[\"Callable\"]\n    awaitable_cls = collections.abc.__dict__[\"Awaitable\"]\n    alias: object = (\n        callable_cls[[params_type], awaitable_cls[return_type]]\n        if is_async\n        else callable_cls[[params_type], return_type]\n    )\n    globals()[name] = alias\n    return alias\n",
+        "}\n\n\nif not TYPE_CHECKING:\n\n    def __getattr__(name: str) -> object:\n        \"\"\"Lazily resolves handler `TypeAlias` objects without eager `models` import.\"\"\"\n        spec = _HANDLER_ALIAS_SPECS.get(name)\n        if spec is None:\n            message = f\"module {__name__!r} has no attribute {name!r}\"\n            raise AttributeError(message)\n        params_mod, params_name, result_mod, result_name, is_async, optional_none = spec\n        import collections.abc\n        import importlib\n\n        params_type = getattr(importlib.import_module(params_mod), params_name)\n        result_type = getattr(importlib.import_module(result_mod), result_name)\n        return_type = result_type | None if optional_none else result_type\n        callable_cls = collections.abc.__dict__[\"Callable\"]\n        awaitable_cls = collections.abc.__dict__[\"Awaitable\"]\n        alias: object = (\n            callable_cls[[params_type], awaitable_cls[return_type]]\n            if is_async\n            else callable_cls[[params_type], return_type]\n        )\n        globals()[name] = alias\n        return alias\n",
     );
 }
 

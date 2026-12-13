@@ -446,7 +446,7 @@ pub const SITE_PREFERENCES_MAX_CRAWL_DELAY: Setting = Setting {
 /// `provenance.log` (ADRs 0047 and 0138).
 pub const PROVENANCE_LOG: Setting = Setting {
     name: "provenance.log",
-    description: "Whether the Run writes its Provenance log, `trace/provenance.jsonl` in its Run trace (ADR 0047): an entry for each step of a page or a request that its Records' own Provenance does not hold, such as the tier that fetched it, what the Clean-up rules removed from a page read, a hedge sent or a response shared. On by default. Off, no entry is masked, encoded or written, so the Run trace holds no Provenance log, while each Record still carries its own Provenance; it is recorded in the Audit log, listed in the run's result, and the Run report's warning `provenance_off` says so.",
+    description: "Whether the Run writes its Provenance log, `trace/provenance.jsonl` in its Run trace (ADR 0047): an entry for each step of a page or a request that its Records' own Provenance does not hold, such as the tier that fetched it, what the Clean-up rules removed from a page read, a hedge sent or a response shared. On by default. Off, requested cleaned formats are still delivered while no log entry is masked, encoded or written, so the Run trace holds no Provenance log (an absent `formats` entry cannot establish that no `page.formats` call occurred), while each Record still carries its own Provenance; it is recorded in the Audit log, listed in the run's result, and the Run report's warning `provenance_off` says so.",
     kind: ValueKind::Boolean,
     default: yes,
     clearable: false,

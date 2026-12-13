@@ -3,13 +3,20 @@
 //! through its `Context`, the cosmetic matcher this module makes of the
 //! page's Session's cosmetic rules and of the prompts the Consent prompt
 //! runner hid (ADR 0048), before the main-content step and the Markdown
-//! converter only. Each call is a Provenance entry of the Run trace: the
-//! version of the rules applied, what they removed and, when the call read
-//! the main content, the share of its text the removal took, flagged above
-//! a fifth (G6), and how that share was measured: `estimate` by default, an
-//! upper bound read from what the removal took, or `exact` under
-//! `extraction.removal_share: exact`, one more main-content step on the page
-//! as served (ADR 0138).
+//! converter only. With `provenance.log` enabled, each cleaned-page read
+//! emits one `formats` Provenance entry (even when nothing was removed),
+//! recording the rules version, what was removed, and when Main content was
+//! read after a removal, the share of its text removed, flagged strictly
+//! above 20% (G6): `estimate` by default, an approximate ratio read from
+//! what removal took (which can miss loss when a removed shadow slot hides
+//! an article or overstate loss when an unrelated banner is removed), or
+//! `exact` under `extraction.removal_share: exact`, which compares the
+//! selected Extractor's Main content lengths before and after removal at the
+//! cost of an extra untouched-page read (length-only; different words of
+//! equal length yield zero loss). Empty, links-only, and raw-only requests
+//! emit no `formats` entry, and with `provenance.log` off cleaned output is
+//! still delivered with no log entry, so an absent entry cannot establish
+//! that no call occurred (ADR 0047, ADR 0138).
 
 use std::cell::RefCell;
 
@@ -50,13 +57,16 @@ pub(super) struct FormatsRead {
 /// chooses (ADR 0138).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum ShareMeasure {
-    /// The text removed over that text plus the main content's text left:
-    /// an upper bound of the exact share, so it never misses a removal the
-    /// exact one flags, read with no second main-content step.
+    /// Approximate share (`removed_text / (removed_text + after)`), run with
+    /// no second Main content read; can understate loss (e.g., removing a
+    /// shadow slot that hides an article) or overstate loss (e.g., removing an
+    /// unrelated banner outside Main content).
     #[default]
     Estimate,
-    /// The main content's text of the page as served against the cleaned
-    /// page's: one more main-content step.
+    /// Compares the selected Extractor's Main content lengths (white space
+    /// aside) on the untouched and cleaned documents at the cost of an extra
+    /// untouched-page read; measures length loss only (equal-length word
+    /// changes yield zero loss).
     Exact,
 }
 

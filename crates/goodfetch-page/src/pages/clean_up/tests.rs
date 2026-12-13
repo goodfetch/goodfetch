@@ -239,3 +239,533 @@ fn removal_report_lists_cleaned_fields_only_when_elements_were_removed() {
     );
     assert!(untouched.unwrap().removed_fields().is_empty());
 }
+
+/// An article projected through an open shadow `<slot class="ad-slot">`:
+/// removing the empty `<slot>` removes zero text directly (`removed_text == 0`)
+/// yet hides the entire slotted article once shadow roots compose.
+const SHADOW_SLOT_ARTICLE: &str = "<!doctype html><html><head><title>Slotted</title></head><body>\
+    <div id=\"host\"><template shadowrootmode=\"open\"><slot class=\"ad-slot\"></slot></template>\
+    <article><h1>Slotted article heading</h1>\
+    <p>This article lives in the host light DOM and is projected through the shadow slot so readers see every paragraph of the story when the slot stays intact.</p>\
+    <p>Removing the empty shadow slot removes zero characters directly, yet composing the cleaned shadow root excludes the entire article from Main content.</p>\
+    </article></div></body></html>";
+
+/// An article with an unrelated promotional banner outside Main content:
+/// removing the banner removes substantial text while leaving Main content intact.
+const UNRELATED_BANNER_ARTICLE: &str = "<!doctype html><html><head><title>Banner</title></head><body>\
+    <nav class=\"ad-slot\"><a href=\"/sale\">Seasonal sale announcement with lengthy promotional copy and discounts across every category in our store today</a> \
+    <a href=\"/coupons\">Subscribe now for daily coupons and special seasonal newsletters</a></nav>\
+    <main><article><h1>Trimming a kite bridle</h1>\
+    <p>Set the tow point slightly forward in stronger wind so the kite climbs cleanly without spinning across the window and holds steady through sharp gusts along the ridge.</p>\
+    <p>Move the knot back a few millimeters in light air so the sail catches enough breeze to stay aloft when the evening thermal fades across the open meadow.</p>\
+    <p>Check both legs of the bridle for equal tension before launching, because a stretched cord pulls the nose to one side and makes the tail flutter unpredictably.</p>\
+    </article></main></body></html>";
+
+/// A deterministic Extractor that returns configured untouched vs cleaned HTML
+/// based on whether the `.ad-slot` marker is still in the document, proving
+/// `exact` compares the selected Extractor's own Main content lengths.
+struct SelectedExtractor {
+    untouched: Option<String>,
+    cleaned: Option<String>,
+    runs: Sender<()>,
+}
+
+impl Extractor for SelectedExtractor {
+    fn main_content(&self, document: ParsedHtml, _url: &str) -> Option<Found> {
+        self.runs.send(()).unwrap();
+        let html = if document.html().contains("ad-slot") {
+            self.untouched.as_ref()
+        } else {
+            self.cleaned.as_ref()
+        };
+        html.cloned().map(Found::of_html)
+    }
+}
+
+/// An Extractor that always yields `None`, exercising landmark fallback.
+struct NoMainContent;
+
+impl Extractor for NoMainContent {
+    fn main_content(&self, _document: ParsedHtml, _url: &str) -> Option<Found> {
+        None
+    }
+}
+
+/// `estimate` stays the default and can miss 100% Main content loss when a
+/// removed empty shadow `<slot>` hides a slotted article (`removed_text == 0`),
+/// while `exact` detects the full loss via its extra untouched-page read.
+#[test]
+fn estimate_default_misses_loss_from_removed_shadow_slot_hiding_article() {
+    assert_eq!(ShareMeasure::default(), ShareMeasure::Estimate);
+    let document = SerializedDocument {
+        html: SHADOW_SLOT_ARTICLE.into(),
+        url: "https://kites.test/slotted".to_owned(),
+        base_url: "https://kites.test/slotted".to_owned(),
+    };
+    let request: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+    let hidden = [".ad-slot".to_owned()];
+
+    let est_work = goodfetch_counted_work::CountedWork::default();
+    let (est_runs_tx, est_runs_rx) = mpsc::channel();
+    let est_extractor = Counted { runs: est_runs_tx };
+    let (est_formats, est_read) = read(
+        (&document, None),
+        Serialization::Dom,
+        request,
+        (&est_extractor, ShareMeasure::default()),
+        (None, &hidden),
+        &est_work,
+    );
+    let est_entry = est_read
+        .unwrap()
+        .entry(&PageId("page-slot-est".to_owned()), None);
+
+    assert_eq!(est_formats.markdown.as_deref(), Some(""));
+    assert_eq!(est_runs_rx.try_iter().count(), 0);
+    assert_eq!(
+        est_work.read(goodfetch_counted_work::Row::PageShareReadabilityRuns),
+        0
+    );
+    assert_eq!(
+        (
+            &est_entry["share_measure"],
+            &est_entry["removed_text"],
+            &est_entry["main_content"],
+            &est_entry["share"],
+            &est_entry["flagged"],
+        ),
+        (
+            &json!("estimate"),
+            &json!(0),
+            &json!({ "before": 0, "after": 0 }),
+            &json!(0.0),
+            &json!(false),
+        ),
+        "estimate must miss 100% loss when empty shadow slot hides article: {est_entry}"
+    );
+
+    let exact_work = goodfetch_counted_work::CountedWork::default();
+    let (exact_runs_tx, exact_runs_rx) = mpsc::channel();
+    let exact_extractor = Counted {
+        runs: exact_runs_tx,
+    };
+    let (_, exact_read) = read(
+        (&document, None),
+        Serialization::Dom,
+        request,
+        (&exact_extractor, ShareMeasure::Exact),
+        (None, &hidden),
+        &exact_work,
+    );
+    let exact_entry = exact_read
+        .unwrap()
+        .entry(&PageId("page-slot-exact".to_owned()), None);
+
+    assert_eq!(exact_runs_rx.try_iter().count(), 1);
+    assert_eq!(
+        exact_work.read(goodfetch_counted_work::Row::PageShareReadabilityRuns),
+        1
+    );
+    assert!(
+        exact_entry["main_content"]["before"].as_u64() > Some(100),
+        "exact must measure the slotted article before slot removal: {exact_entry}"
+    );
+    assert_eq!(
+        (
+            &exact_entry["share_measure"],
+            &exact_entry["main_content"]["after"],
+            &exact_entry["share"],
+            &exact_entry["flagged"],
+        ),
+        (&json!("exact"), &json!(0), &json!(1.0), &json!(true)),
+        "{exact_entry}"
+    );
+}
+
+/// `estimate` can overstate Main content loss (and flag > 20%) when an
+/// unrelated banner outside Main content is removed, while `exact` reports
+/// zero loss and stays unflagged.
+#[test]
+fn estimate_default_overstates_loss_when_unrelated_banner_is_removed() {
+    let document = SerializedDocument {
+        html: UNRELATED_BANNER_ARTICLE.into(),
+        url: "https://kites.test/banner".to_owned(),
+        base_url: "https://kites.test/banner".to_owned(),
+    };
+    let request: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+    let hidden = [".ad-slot".to_owned()];
+
+    let (_, est_read) = read(
+        (&document, None),
+        Serialization::Served,
+        request,
+        (Chosen::default().extractor(), ShareMeasure::default()),
+        (None, &hidden),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
+    let est_entry = est_read
+        .unwrap()
+        .entry(&PageId("page-banner-est".to_owned()), None);
+    assert_eq!(est_entry["share_measure"], json!("estimate"));
+    assert!(
+        est_entry["share"].as_f64() > Some(0.20),
+        "expected estimate to overstate unrelated banner removal above 20%: {est_entry}"
+    );
+    assert_eq!(est_entry["flagged"], json!(true), "{est_entry}");
+
+    let (_, exact_read) = read(
+        (&document, None),
+        Serialization::Served,
+        request,
+        (Chosen::default().extractor(), ShareMeasure::Exact),
+        (None, &hidden),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
+    let exact_entry = exact_read
+        .unwrap()
+        .entry(&PageId("page-banner-exact".to_owned()), None);
+    assert_eq!(exact_entry["share_measure"], json!("exact"));
+    assert!(
+        exact_entry["main_content"]["before"].as_u64() > Some(100),
+        "{exact_entry}"
+    );
+    assert_eq!(
+        exact_entry["main_content"]["before"], exact_entry["main_content"]["after"],
+        "unrelated banner removal must not reduce Main content: {exact_entry}"
+    );
+    assert_eq!(
+        (&exact_entry["share"], &exact_entry["flagged"]),
+        (&json!(0.0), &json!(false)),
+        "{exact_entry}"
+    );
+}
+
+/// Under `exact`, the selected Extractor's Main content lengths are compared
+/// before and after removal: exact 20% stays unflagged, just over 20% is
+/// flagged, missing measurements stay unflagged, and different words of equal
+/// length report zero measured loss.
+#[test]
+fn exact_compares_selected_extractor_lengths_at_boundary_missing_and_equal_words() {
+    let page = SerializedDocument {
+        html: "<!doctype html><html><head><title>Boundary</title></head><body>\
+               <div class=\"ad-slot\">ad</div><p>body</p></body></html>"
+            .into(),
+        url: "https://kites.test/boundary".to_owned(),
+        base_url: "https://kites.test/boundary".to_owned(),
+    };
+    let hidden = [".ad-slot".to_owned()];
+    let text_req: FormatsRequest = serde_json::from_value(json!({ "text": true })).unwrap();
+
+    // 1) Exactly 20% (100 -> 80): unflagged.
+    let (tx, rx) = mpsc::channel();
+    let exact_20 = SelectedExtractor {
+        untouched: Some(format!("<p>{}</p>", "a".repeat(100))),
+        cleaned: Some(format!("<p>{}</p>", "a".repeat(80))),
+        runs: tx,
+    };
+    let (_, read_20) = read(
+        (&page, None),
+        Serialization::Served,
+        text_req,
+        (&exact_20, ShareMeasure::Exact),
+        (None, &hidden),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
+    let entry_20 = read_20.unwrap().entry(&PageId("p-20".to_owned()), None);
+    assert_eq!(rx.try_iter().count(), 2);
+    assert_eq!(
+        (
+            &entry_20["main_content"],
+            &entry_20["share"],
+            &entry_20["flagged"],
+        ),
+        (
+            &json!({ "before": 100, "after": 80 }),
+            &json!(0.2),
+            &json!(false),
+        ),
+        "exact 20% loss must not be flagged: {entry_20}"
+    );
+
+    // 2) Just over 20% (500 -> 399): flagged.
+    let (tx, rx) = mpsc::channel();
+    let over_20 = SelectedExtractor {
+        untouched: Some(format!("<p>{}</p>", "b".repeat(500))),
+        cleaned: Some(format!("<p>{}</p>", "b".repeat(399))),
+        runs: tx,
+    };
+    let (_, read_over) = read(
+        (&page, None),
+        Serialization::Served,
+        text_req,
+        (&over_20, ShareMeasure::Exact),
+        (None, &hidden),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
+    let entry_over = read_over.unwrap().entry(&PageId("p-over".to_owned()), None);
+    assert_eq!(rx.try_iter().count(), 2);
+    assert_eq!(
+        entry_over["main_content"],
+        json!({ "before": 500, "after": 399 })
+    );
+    assert!(entry_over["share"].as_f64() > Some(0.20));
+    assert_eq!(entry_over["flagged"], json!(true), "{entry_over}");
+}
+
+/// Under `exact`, missing measurements stay unflagged (with no extra untouched
+/// read when nothing was removed), and different words of equal non-whitespace
+/// length yield zero measured loss.
+#[test]
+fn exact_handles_missing_measurements_and_equal_length_different_words() {
+    let page = SerializedDocument {
+        html: "<!doctype html><html><head><title>Boundary</title></head><body>\
+               <div class=\"ad-slot\">ad</div><p>body</p></body></html>"
+            .into(),
+        url: "https://kites.test/boundary".to_owned(),
+        base_url: "https://kites.test/boundary".to_owned(),
+    };
+    let hidden = [".ad-slot".to_owned()];
+    let text_req: FormatsRequest = serde_json::from_value(json!({ "text": true })).unwrap();
+
+    // Nothing removed -> no share, no second read.
+    let (tx, rx) = mpsc::channel();
+    let no_removal = SelectedExtractor {
+        untouched: Some("<p>untouched</p>".to_owned()),
+        cleaned: Some("<p>cleaned</p>".to_owned()),
+        runs: tx,
+    };
+    let (_, read_none) = read(
+        (&page, None),
+        Serialization::Served,
+        text_req,
+        (&no_removal, ShareMeasure::Exact),
+        (None, &[]),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
+    let entry_none = read_none.unwrap().entry(&PageId("p-none".to_owned()), None);
+    assert_eq!(rx.try_iter().count(), 1);
+    assert_eq!(
+        (
+            &entry_none["main_content"],
+            &entry_none["share"],
+            &entry_none["flagged"]
+        ),
+        (&Value::Null, &json!(0.0), &json!(false)),
+        "{entry_none}"
+    );
+
+    // (b) Untouched and cleaned both yield no Main content (landmark-only doc) -> before=0, unflagged.
+    let empty_doc = SerializedDocument {
+        html: "<!doctype html><html><head><title>Empty</title></head><body>\
+               <nav><div class=\"ad-slot\">ad</div></nav></body></html>"
+            .into(),
+        url: "https://kites.test/empty".to_owned(),
+        base_url: "https://kites.test/empty".to_owned(),
+    };
+    let (tx, _rx) = mpsc::channel();
+    let missing_mc = SelectedExtractor {
+        untouched: None,
+        cleaned: None,
+        runs: tx,
+    };
+    let (_, read_missing) = read(
+        (&empty_doc, None),
+        Serialization::Served,
+        text_req,
+        (&missing_mc, ShareMeasure::Exact),
+        (None, &hidden),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
+    let entry_missing = read_missing
+        .unwrap()
+        .entry(&PageId("p-missing".to_owned()), None);
+    assert_eq!(
+        (
+            &entry_missing["main_content"],
+            &entry_missing["share"],
+            &entry_missing["flagged"],
+        ),
+        (
+            &json!({ "before": 0, "after": 0 }),
+            &json!(0.0),
+            &json!(false),
+        ),
+        "{entry_missing}"
+    );
+}
+
+/// Under `exact`, different words of equal non-whitespace length yield zero
+/// measured loss because `exact` compares Main content lengths, not word
+/// identity.
+#[test]
+fn exact_equal_length_different_words_measures_zero_loss() {
+    let page = SerializedDocument {
+        html: "<!doctype html><html><head><title>Boundary</title></head><body>\
+               <div class=\"ad-slot\">ad</div><p>body</p></body></html>"
+            .into(),
+        url: "https://kites.test/boundary".to_owned(),
+        base_url: "https://kites.test/boundary".to_owned(),
+    };
+    let hidden = [".ad-slot".to_owned()];
+    let text_req: FormatsRequest = serde_json::from_value(json!({ "text": true })).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let equal_len = SelectedExtractor {
+        untouched: Some("<p>alpha beta gamma</p>".to_owned()),
+        cleaned: Some("<p>delta epsil zeta</p>".to_owned()),
+        runs: tx,
+    };
+    let (formats_eq, read_eq) = read(
+        (&page, None),
+        Serialization::Served,
+        text_req,
+        (&equal_len, ShareMeasure::Exact),
+        (None, &hidden),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
+    let entry_eq = read_eq.unwrap().entry(&PageId("p-eq".to_owned()), None);
+    assert_eq!(rx.try_iter().count(), 2);
+    assert_eq!(formats_eq.text.as_deref(), Some("delta epsil zeta"));
+    assert_eq!(
+        (
+            &entry_eq["main_content"],
+            &entry_eq["share"],
+            &entry_eq["flagged"]
+        ),
+        (
+            &json!({ "before": 14, "after": 14 }),
+            &json!(0.0),
+            &json!(false),
+        ),
+        "equal-length different words must measure 0% length loss: {entry_eq}"
+    );
+}
+
+/// With logging on, cleaned-page reads emit one `formats` entry even when
+/// nothing was removed, while empty, links-only, and raw-only requests emit
+/// none.
+#[test]
+fn cleaned_reads_emit_formats_entry_even_without_removal_while_uncleaned_emit_none() {
+    let document = SerializedDocument {
+        html: ARTICLE.into(),
+        url: "https://kites.test/journal/lines".to_owned(),
+        base_url: "https://kites.test/journal/lines".to_owned(),
+    };
+    let hidden = [".ad-slot".to_owned()];
+
+    for req_json in [
+        json!({ "markdown": true }),
+        json!({ "text": true }),
+        json!({ "html": { "kind": "cleaned" } }),
+    ] {
+        let request: FormatsRequest = serde_json::from_value(req_json.clone()).unwrap();
+        let (_, done) = read(
+            (&document, None),
+            Serialization::Served,
+            request,
+            (Chosen::default().extractor(), ShareMeasure::default()),
+            (None, &[]),
+            &goodfetch_counted_work::CountedWork::default(),
+        );
+        let entry = done
+            .unwrap_or_else(|| panic!("expected formats entry for {req_json}"))
+            .entry(&PageId("p-clean".to_owned()), None);
+        assert_eq!(
+            (
+                &entry["action"],
+                &entry["removed"],
+                &entry["removed_text"],
+                &entry["main_content"],
+                &entry["share"],
+                &entry["flagged"],
+            ),
+            (
+                &json!("formats"),
+                &json!([]),
+                &json!(0),
+                &Value::Null,
+                &json!(0.0),
+                &json!(false),
+            ),
+            "{req_json}: {entry}"
+        );
+    }
+
+    for req_json in [
+        json!({}),
+        json!({ "links": true }),
+        json!({ "html": { "kind": "raw" } }),
+    ] {
+        let request: FormatsRequest = serde_json::from_value(req_json.clone()).unwrap();
+        let work = goodfetch_counted_work::CountedWork::default();
+        let (_, done) = read(
+            (&document, None),
+            Serialization::Served,
+            request,
+            (Chosen::default().extractor(), ShareMeasure::Exact),
+            (None, &hidden),
+            &work,
+        );
+        assert!(done.is_none(), "expected no formats entry for {req_json}");
+        assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 0);
+        assert_eq!(
+            work.read(goodfetch_counted_work::Row::PageShareReadabilityRuns),
+            0
+        );
+    }
+}
+
+/// Preserves reader order (`html.raw` sees untouched markup before `CleanUp`),
+/// landmark fallback when the Extractor returns `None`, and F1 counts
+/// (`F1.parses`, `F1.selector_compilations`, `F1.tree_copies`) across three
+/// pages.
+#[test]
+fn preserves_reader_order_landmark_fallback_and_f1_counts_over_three_units() {
+    let work = goodfetch_counted_work::CountedWork::default();
+    let hidden = [".ad-slot".to_owned()];
+    let request: FormatsRequest =
+        serde_json::from_value(json!({ "text": true, "html": { "kind": "raw" } })).unwrap();
+    let mut compilations_after_first = 0;
+
+    for index in 0..3 {
+        let html = format!(
+            "<!doctype html><html><head><title>Page {index}</title></head><body>\
+             <nav>Site menu navigation</nav>\
+             <div class=\"ad-slot\">Ad banner {index}</div>\
+             <p>Primary fallback body paragraph {index}.</p>\
+             <footer>Copyright notice</footer></body></html>"
+        );
+        let document = SerializedDocument {
+            html: html.into(),
+            url: format!("https://kites.test/page/{index}"),
+            base_url: format!("https://kites.test/page/{index}"),
+        };
+        let (formats, done) = read(
+            (&document, None),
+            Serialization::Served,
+            request,
+            (&NoMainContent, ShareMeasure::default()),
+            (None, &hidden),
+            &work,
+        );
+        assert!(done.is_some());
+        // Reader order: raw HTML sees untouched ad; cleaned text removes ad and landmarks.
+        assert!(formats.html.as_deref().unwrap().contains("Ad banner"));
+        let text = formats.text.as_deref().unwrap();
+        assert!(text.contains(&format!("Primary fallback body paragraph {index}.")));
+        assert!(!text.contains("Ad banner"));
+        assert!(!text.contains("Site menu navigation"));
+        assert!(!text.contains("Copyright notice"));
+        if index == 0 {
+            compilations_after_first =
+                work.read(goodfetch_counted_work::Row::PageSelectorCompilations);
+        }
+    }
+
+    assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 3);
+    assert_eq!(
+        work.read(goodfetch_counted_work::Row::PageSelectorCompilations),
+        compilations_after_first,
+        "marginal F1.selector_compilations after first unit must be 0"
+    );
+    assert!(work.read(goodfetch_counted_work::Row::PageTreeCopies) <= 3);
+}

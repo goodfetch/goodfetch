@@ -11,12 +11,12 @@
 //!   entry from the Plugin lockfile, and clears its Operator policy approvals
 //!   (audited as `plugin_removed`).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use goodfetch_protocol::checkpoint::{FILE_WRITE_FAILED, FileWriteFailedDetails, WriteSide};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::plugin::PluginKindName;
-use goodfetch_protocol::plugin::lockfile::{LOCKFILE_NAME, PluginLockfile};
+use goodfetch_protocol::plugin::lockfile::PluginLockfile;
 use goodfetch_protocol::plugin::manage::{
     InstalledPluginApprovals, InstalledPluginInfo, PLUGIN_LIST, PLUGIN_REMOVE,
     PLUGIN_REMOVED_AUDIT, PluginApprovalsRemoval, PluginListParams, PluginListResult,
@@ -51,14 +51,10 @@ fn lockfile_path(
     project: Option<&goodfetch_protocol::settings::ProjectSettings>,
     context: &CallContext,
 ) -> PathBuf {
-    let beside = match project {
-        Some(project) => Path::new(&project.path),
-        None => context.engine().settings().files().user_configuration(),
-    };
-    beside
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(LOCKFILE_NAME)
+    plugin_lockfile::path_for(
+        project,
+        context.engine().settings().files().user_configuration(),
+    )
 }
 
 fn approvals_of(resolved: &Resolved, name: &str) -> Option<InstalledPluginApprovals> {
@@ -125,12 +121,17 @@ async fn list_operation(
             let name = item.manifest.name;
             let locked = pins.locked(&name);
             let index_entry = index.as_ref().and_then(|idx| idx.entry(&name));
-            let digest = item
-                .digest
-                .or_else(|| locked.map(|entry| entry.digest.clone()));
-            let signer = locked
-                .and_then(|entry| entry.signer.clone())
-                .or_else(|| index_entry.map(|entry| entry.signer.to_string()));
+            let digest = item.digest;
+            let matching_lock =
+                locked.filter(|entry| digest.as_deref() == Some(entry.digest.as_str()));
+            let matching_index =
+                index_entry.filter(|entry| digest.as_deref() == Some(entry.digest.as_str()));
+            let signer = item
+                .signer
+                .as_ref()
+                .map(ToString::to_string)
+                .or_else(|| matching_lock.and_then(|entry| entry.signer.clone()))
+                .or_else(|| matching_index.map(|entry| entry.signer.to_string()));
             let mut conformance: Vec<_> = index_entry
                 .map(|entry| entry.conformance.clone())
                 .unwrap_or_default();

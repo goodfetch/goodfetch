@@ -746,3 +746,45 @@ fn plugin_remove_refuses_json_and_piped_stdin_with_person_required() {
         .unwrap();
     assert_eq!(pipe_out.exit, Some(4), "{pipe_out:?}");
 }
+
+/// When another project updated the installed Plugin bundle to a different
+/// digest, `collie plugin add` refuses the stale project pin with
+/// `plugin_digest_mismatch` before displaying permissions, asking for approval,
+/// or writing Operator policy.
+///
+/// Covers: story:7-5, story:7-81, command:plugin.add
+#[test]
+fn plugin_add_stale_pin_beside_another_installed_build_refuses_before_approval() {
+    let env = TestEnv::new();
+    placed(&env);
+    let other_digest = "sha256:9999999999999999999999999999999999999999999999999999999999999999";
+    std::fs::write(
+        env.home()
+            .join("plugins")
+            .join("kettle")
+            .join("1.0.0.digest"),
+        other_digest,
+    )
+    .unwrap();
+    let policy = HomeLayout::of(env.home()).operator_policy();
+
+    let mut proc = pty(&env, COLLIE)
+        .args(["plugin", "add", &reference()])
+        .spawn()
+        .unwrap();
+    proc.expect("[y/N]").unwrap();
+    proc.send_line("y").unwrap();
+    let output = proc.finish().unwrap();
+
+    let shown = output.stripped();
+    assert_ne!(output.exit, Some(0), "{shown}");
+    assert!(
+        shown.contains(DIGEST) && shown.contains(other_digest),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("in the Operator policy?"),
+        "stale pin must refuse before offering approval: {shown}"
+    );
+    assert!(!policy.exists(), "Operator policy must not be written");
+}

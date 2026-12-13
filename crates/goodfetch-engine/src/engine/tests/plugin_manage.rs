@@ -900,3 +900,70 @@ fn runtime_collie_recipe_plugin_refusal_includes_install_only_on_local_collie_en
         );
     }
 }
+
+/// When a project's lockfile pins a Plugin to one digest while another project
+/// updated the shared Plugin store and Operator policy to a different digest,
+/// `run.start` exposes `plugin_digest_mismatch` before execution in both
+/// Collie and Foxhound, while a matching lockfile without Operator policy
+/// still confers no load right.
+///
+/// Covers: story:7-81, error:plugin_digest_mismatch
+#[test]
+fn run_start_exposes_lockfile_digest_mismatch_before_execution_in_both_products() {
+    let env = TestEnv::new();
+    let updated_digest = "sha256:9999999999999999999999999999999999999999999999999999999999999999";
+    place_plugin(&env, "kettle", &["extract"], updated_digest, "none", None);
+
+    // Project A's lockfile still pins the older digest (`DIGEST_KETTLE`), while
+    // Operator policy was updated by another project to allow `updated_digest`.
+    let project = env.home().join("project-a");
+    std::fs::create_dir_all(&project).unwrap();
+    let lockfile_path = project.join(LOCKFILE_NAME);
+    std::fs::write(
+        &lockfile_path,
+        format!(
+            "version = \"0.1\"\n\n[[plugin]]\nname = \"kettle\"\nversion = \"1.0.0\"\ndigest = \"{DIGEST_KETTLE}\"\n"
+        ),
+    )
+    .unwrap();
+    let project_path = project.join("goodfetch.toml").display().to_string();
+
+    let policy_path = per_major(&env).join(OPERATOR_POLICY_FILE);
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &policy_path,
+        format!(
+            "version = \"0.1\"\n\n[settings.plugins.kettle]\nallow = true\ndigest = \"{updated_digest}\"\n"
+        ),
+    )
+    .unwrap();
+
+    for product in [Product::Collie, Product::Foxhound] {
+        let project_path = project_path.clone();
+        let response = attached_on(&engine_with(product, None), &env, |mut client| async move {
+            client
+                .send(&[hello_for("sdk_typescript", product.as_str())])
+                .await;
+            client.next().await.unwrap();
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({
+                    "run_id": format!("r-mismatch-{}", product.as_str()),
+                    "project": { "path": project_path, "settings": {} },
+                    "settings": { "plugins": { "kettle": { "settings": {} } } },
+                }),
+            )
+            .await
+        });
+        let data = &response["error"]["data"];
+        assert_eq!(
+            data["code"],
+            json!("plugin_digest_mismatch"),
+            "product={product:?}: {response}"
+        );
+        assert_eq!(data["locked"], json!(DIGEST_KETTLE), "{response}");
+        assert_eq!(data["found"], json!(updated_digest), "{response}");
+    }
+}

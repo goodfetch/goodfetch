@@ -192,3 +192,171 @@ fn a_malformed_plugin_bundle_is_refused_with_plugin_artifact_refused() {
     assert!(!lockfile.exists());
     assert!(!store(&env).exists());
 }
+
+/// When another project updated the shared Plugin store to a different digest
+/// (or left an un-digested bundle), repeating `plugin add` with a stale
+/// project pin refuses with `plugin_digest_mismatch` before pulling or
+/// offering permissions, naming both the locked and installed digests.
+///
+/// Covers: story:7-5, story:7-81, error:plugin_digest_mismatch
+#[test]
+fn a_stale_project_pin_beside_another_installed_build_returns_digest_mismatch() {
+    let env = TestEnv::new();
+    let artifact_v1 = kettle(&env);
+    let digest_v1 = Digest::of(&artifact_v1.index).to_string();
+    let digest_v2 = Digest::of(b"second build installed by another project").to_string();
+    let lockfile = lockfile(&env, "project-a");
+
+    // Project A installs and pins v1.
+    let [(first, pulled)]: [_; 1] = add(&env, &artifact_v1, &[&lockfile]).try_into().unwrap();
+    first.unwrap();
+    assert_eq!(pulled.len(), 3);
+    assert!(!env.home().join("ran").exists());
+
+    // Another project replaces the installed build in the shared Plugin store with v2.
+    std::fs::write(store(&env).join("kettle").join("1.0.0.digest"), &digest_v2).unwrap();
+
+    // Project A repeats its pinned add after restart: must refuse with
+    // `plugin_digest_mismatch` and zero pulls instead of pretending v2 is v1.
+    let [(refused, requests)]: [_; 1] = add(&env, &artifact_v1, &[&lockfile]).try_into().unwrap();
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), "plugin_digest_mismatch");
+    let details = refused.details().unwrap();
+    assert_eq!(details["locked"], digest_v1.as_str());
+    assert_eq!(details["found"], digest_v2.as_str());
+    assert_eq!(requests, []);
+
+    // An installed bundle with no recorded digest cannot satisfy a pin either.
+    std::fs::remove_file(store(&env).join("kettle").join("1.0.0.digest")).unwrap();
+    let [(missing_digest, requests_missing)]: [_; 1] =
+        add(&env, &artifact_v1, &[&lockfile]).try_into().unwrap();
+    let missing_digest = missing_digest.unwrap_err();
+    assert_eq!(missing_digest.code(), "plugin_digest_mismatch");
+    assert_eq!(
+        missing_digest.details().unwrap()["locked"],
+        digest_v1.as_str()
+    );
+    assert_eq!(missing_digest.details().unwrap()["found"], "unknown");
+    assert_eq!(requests_missing, []);
+}
+
+/// Repeating an exact attested add after restart (even with no cached index)
+/// pulls nothing and reports the actual installed verified signer recorded
+/// beside the bundle; conflicting signer evidence between the lockfile and
+/// installed bundle is refused.
+///
+/// Covers: story:7-5, story:7-7
+#[test]
+fn repeat_add_returns_installed_signer_after_restart_and_refuses_signer_conflict() {
+    use goodfetch_engine::browser_cache::{BrowserCache, CacheLocation};
+    use goodfetch_engine::plugin_add::ProvenancePolicy;
+    use goodfetch_engine::plugin_provenance::AttestationTrustRoot;
+    use goodfetch_engine::plugin_runtime::RuntimeCatalog;
+    use goodfetch_protocol::plugin::index::SignerIdentity;
+
+    let env = TestEnv::new();
+    let artifact = kettle(&env);
+    let digest = Digest::of(&artifact.index).to_string();
+    let lockfile = lockfile(&env, "project");
+
+    let [(first, pulled)]: [_; 1] = add(&env, &artifact, &[&lockfile]).try_into().unwrap();
+    first.unwrap();
+    assert_eq!(pulled.len(), 3);
+
+    let installed_signer = SignerIdentity {
+        issuer: "https://token.actions.githubusercontent.com".to_owned(),
+        workflow: "https://github.com/vendor/kettle/.github/workflows/release.yml@refs/tags/v1.0.0"
+            .to_owned(),
+        repository: "github.com/vendor/kettle".to_owned(),
+    };
+    let plugin_store = PluginStore::new(store(&env));
+    let held = plugin_store.installed("kettle").unwrap();
+    plugin_store
+        .record_signer(&held.bundle, &installed_signer)
+        .unwrap();
+
+    // Update lockfile to record the matching verified signer.
+    let mut locked = pins(&lockfile);
+    locked.replace(LockedPlugin {
+        name: "kettle".to_owned(),
+        version: "1.0.0".to_owned(),
+        digest: digest.clone(),
+        signer: Some(installed_signer.to_string()),
+        approvals: None,
+    });
+    std::fs::write(&lockfile, plugin_lockfile::text(&locked)).unwrap();
+
+    // Restart: new TaskOwner, no cached Plugin index (`index: None`).
+    let blocking = TaskOwner::root(BlockingPolicy::Inline).blocking_threads();
+    let cache = BrowserCache::new(&CacheLocation::new(env.home(), None), blocking.clone());
+    let catalog = RuntimeCatalog::built_in();
+    let trust = AttestationTrustRoot::bundled();
+    let provenance = ProvenancePolicy {
+        index: None,
+        settings: None,
+        trust: &trust,
+    };
+
+    let (repeated, requests) = goodfetch_test_support::runtime().block_on(async {
+        let mut stand_in = StandIn::serve_with(artifact.answer(artifact.clone())).await;
+        let reference = artifact.reference(&stand_in).to_string();
+        let fetching = stand_in.fetching();
+        let now = fetching.now();
+        let outcome = plugin_add::add_checked(
+            &reference,
+            &provenance,
+            &fetching,
+            &blocking,
+            &plugin_store,
+            &lockfile,
+            &cache,
+            &catalog,
+            now,
+        )
+        .await;
+        (outcome, stand_in.requests())
+    });
+    let repeated = repeated.unwrap();
+    assert_eq!(requests, []);
+    assert_eq!(repeated.digest, digest);
+    assert_eq!(repeated.signer, Some(installed_signer.clone()));
+
+    // Now corrupt the lockfile's recorded signer to a different identity:
+    // conflicting signer evidence must be refused before offering rights.
+    let other_signer = SignerIdentity {
+        issuer: "https://token.actions.githubusercontent.com".to_owned(),
+        workflow: "https://github.com/other/kettle/.github/workflows/release.yml@refs/tags/v1.0.0"
+            .to_owned(),
+        repository: "github.com/other/kettle".to_owned(),
+    };
+    locked.replace(LockedPlugin {
+        name: "kettle".to_owned(),
+        version: "1.0.0".to_owned(),
+        digest,
+        signer: Some(other_signer.to_string()),
+        approvals: None,
+    });
+    std::fs::write(&lockfile, plugin_lockfile::text(&locked)).unwrap();
+
+    let (conflicted, conflict_requests) = goodfetch_test_support::runtime().block_on(async {
+        let mut stand_in = StandIn::serve_with(artifact.answer(artifact.clone())).await;
+        let reference = artifact.reference(&stand_in).to_string();
+        let fetching = stand_in.fetching();
+        let now = fetching.now();
+        let outcome = plugin_add::add_checked(
+            &reference,
+            &provenance,
+            &fetching,
+            &blocking,
+            &plugin_store,
+            &lockfile,
+            &cache,
+            &catalog,
+            now,
+        )
+        .await;
+        (outcome, stand_in.requests())
+    });
+    assert_eq!(conflicted.unwrap_err().code(), "plugin_attestation_invalid");
+    assert_eq!(conflict_requests, []);
+}

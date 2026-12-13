@@ -988,3 +988,95 @@ fn first_party_direct_plugin_receives_cloud_secret_without_approved_secret_value
         "{report_plugins:?}"
     );
 }
+
+/// A lockfile pin alone confers no load right (`plugin_not_allowed` when
+/// Operator policy does not allow the third-party Plugin), and when Operator
+/// policy allows another installed build, a stale project lockfile refuses
+/// direct load with `plugin_digest_mismatch` before launching the Plugin.
+///
+/// Covers: story:7-16, story:7-81, error:plugin_not_allowed, error:plugin_digest_mismatch
+#[test]
+fn lockfile_confers_no_load_right_and_mismatch_refuses_direct_load() {
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    install(&home);
+    let installed_digest =
+        "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    std::fs::write(
+        home.plugins().join("scripted").join("1.0.0.digest"),
+        installed_digest,
+    )
+    .unwrap();
+
+    let lockfile = env.folder().join("goodfetch-plugins.lock");
+    let start_with_lockfile = |policy: Value, pinned_digest: &str| {
+        std::fs::write(
+            &lockfile,
+            format!(
+                "version = \"0.1\"\n\n[[plugin]]\nname = \"scripted\"\nversion = \"1.0.0\"\ndigest = \"{pinned_digest}\"\n"
+            ),
+        )
+        .unwrap();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let policy_map = if policy.is_null() {
+            Map::new()
+        } else {
+            object(json!({ "plugins": { "scripted": policy } }))
+        };
+        let run =
+            object(json!({ "plugins": { "scripted": { "settings": { "token": "env:TOKEN" } } } }));
+        let layers = Layers {
+            operator_policy: Policy {
+                settings: Values::read(SettingsLayer::OperatorPolicy, &policy_map, Product::Collie)
+                    .unwrap(),
+                ..Policy::default()
+            },
+            run: Values::read(SettingsLayer::Run, &run, Product::Collie).unwrap(),
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+        let probe = SandboxProbe::of(refusing_host, BTreeMap::new());
+        let audit = Arc::new(AuditLog::of(&home, None, Arc::clone(&owner)));
+        goodfetch_test_support::runtime().block_on(async {
+            let secrets = Secrets::new(
+                Carried {
+                    environment: BTreeMap::from([(OsString::from("TOKEN"), OsString::from(TOKEN))]),
+                    keychain: Keychain::absent(),
+                    home: home.clone(),
+                    entropy: Entropy::seeded(env.seed()),
+                },
+                Arc::clone(&audit),
+                Arc::clone(&owner),
+                Clock::paused(env.start_time()),
+            )
+            .for_run_under(&resolved, Duration::from_secs(30), Redaction::On);
+            let plugins = RunPlugins::new(
+                &home,
+                None,
+                Product::Collie,
+                RunId::parse("lock-check").unwrap(),
+                (Arc::clone(&owner), Clock::paused(env.start_time())),
+            )
+            .with_lockfile(lockfile.clone());
+            plugins
+                .extractor("scripted", Some(&resolved), &secrets, &probe)
+                .await
+                .map(|_| ())
+        })
+    };
+
+    // 1. Matching lockfile alone with no Operator policy -> `plugin_not_allowed`.
+    let (code, details) = refusal(start_with_lockfile(Value::Null, installed_digest));
+    assert_eq!(code, "plugin_not_allowed", "{details:?}");
+
+    // 2. Operator policy allows `installed_digest` (another project updated it),
+    //    but this project's lockfile still pins `DIGEST` -> `plugin_digest_mismatch`
+    //    before confinement probe or launch.
+    let (code, details) = refusal(start_with_lockfile(
+        json!({ "allow": true, "digest": installed_digest }),
+        DIGEST,
+    ));
+    assert_eq!(code, "plugin_digest_mismatch", "{details:?}");
+    assert_eq!(details["locked"], json!(DIGEST));
+    assert_eq!(details["found"], json!(installed_digest));
+}

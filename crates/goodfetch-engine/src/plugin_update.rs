@@ -86,6 +86,15 @@ async fn update_operation(
     )
     .await?;
     if updated.applied {
+        plugin_lockfile::verify_installed_identity(
+            &updated.name,
+            &updated.digest,
+            updated.signer.as_ref(),
+            &ctx.blocking,
+            &ctx.store,
+            &ctx.lockfile,
+        )
+        .await?;
         updated.approval = Some(
             plugin_add::approve_permissions(
                 updated.name.clone(),
@@ -144,15 +153,9 @@ pub async fn update_checked(
     let digest = reference.index().to_string();
 
     let installed = read_installed(store, &name, blocking).await?;
-    let path = lockfile.to_owned();
-    let mut pins = blocking
-        .run(move || plugin_add::read_lockfile(&path))
-        .await?;
-    let previous_signer = pins.locked(&name).and_then(|locked| locked.signer.clone());
-    let previous_digest = installed
-        .digest
-        .clone()
-        .or_else(|| pins.locked(&name).map(|locked| locked.digest.clone()));
+    let (expected_locked, previous_signer) =
+        verify_current_install_pin(&name, &installed, lockfile, provenance.index, blocking).await?;
+    let previous_digest = installed.digest.clone();
 
     let (verified_signer, signer_changed) = check_update_provenance(
         reference,
@@ -205,7 +208,11 @@ pub async fn update_checked(
             &name,
             &digest,
             verified_signer.as_ref(),
-            &mut pins,
+            (
+                previous_digest.as_deref(),
+                expected_locked.as_ref(),
+                provenance.index,
+            ),
             store,
             lockfile,
             (cache, catalog, now),
@@ -281,7 +288,11 @@ async fn commit_staged_update(
     name: &str,
     digest: &str,
     verified_signer: Option<&SignerIdentity>,
-    pins: &mut goodfetch_protocol::plugin::lockfile::PluginLockfile,
+    (expected_previous_digest, expected_locked, index): (
+        Option<&str>,
+        Option<&LockedPlugin>,
+        Option<&PluginIndex>,
+    ),
     store: &PluginStore,
     lockfile: &Path,
     (cache, catalog, now): (&BrowserCache, &RuntimeCatalog, jiff::Timestamp),
@@ -302,24 +313,151 @@ async fn commit_staged_update(
         blocking,
     )
     .await?;
+    // Re-check the installed build and lockfile pin before replacing the
+    // bundle so a concurrent update cannot be silently overwritten (ADR 0033,
+    // issue 4928).
+    let mut fresh_pins = recheck_before_replace(
+        name,
+        expected_previous_digest,
+        expected_locked,
+        index,
+        store,
+        lockfile,
+        blocking,
+    )
+    .await?;
     let held = staged
         .commit_replace(blocking, store)
         .await
         .map_err(|error| plugin_add::refusal(error, reference, store))?;
-    plugin_add::persist_verified_signer(blocking, store, name, &held.bundle, verified_signer).await;
-    pins.replace(LockedPlugin {
+    plugin_add::persist_verified_signer(blocking, store, name, &held.bundle, verified_signer)
+        .await?;
+    let installed_digest = held.digest.clone().unwrap_or_else(|| digest.to_owned());
+    fresh_pins.replace(LockedPlugin {
         name: name.to_owned(),
         version: held.manifest.version.clone(),
-        digest: digest.to_owned(),
+        digest: installed_digest,
         signer: verified_signer.map(ToString::to_string),
         approvals: None,
     });
-    let (path, text) = (lockfile.to_owned(), plugin_lockfile::text(pins));
+    let (path, text) = (lockfile.to_owned(), plugin_lockfile::text(&fresh_pins));
     blocking
         .run(move || plugin_add::write_lockfile(&path, &text))
         .await
         .map_err(|error| plugin_add::unwritten(&error, lockfile, name))?;
     Ok(held)
+}
+
+async fn verify_current_install_pin(
+    name: &str,
+    installed: &Installed,
+    lockfile: &Path,
+    index: Option<&PluginIndex>,
+    blocking: &BlockingThreads,
+) -> Result<(Option<LockedPlugin>, Option<String>), CallError> {
+    let path = lockfile.to_owned();
+    let pins = blocking
+        .run(move || plugin_add::read_lockfile(&path))
+        .await?;
+    let expected_locked = pins.locked(name).cloned();
+    let installed_signer = match expected_locked.as_ref() {
+        Some(locked) => plugin_lockfile::verify_pin_matches_installed(
+            name,
+            locked,
+            installed,
+            lockfile,
+            index,
+            plugin_lockfile::SignerCheck::RequireOnPin,
+        )?,
+        None => installed.signer.clone(),
+    };
+    let previous_signer = installed_signer
+        .as_ref()
+        .map(ToString::to_string)
+        .or_else(|| {
+            expected_locked
+                .as_ref()
+                .and_then(|locked| locked.signer.clone())
+        });
+    Ok((expected_locked, previous_signer))
+}
+
+async fn recheck_before_replace(
+    name: &str,
+    expected_previous_digest: Option<&str>,
+    expected_locked: Option<&LockedPlugin>,
+    index: Option<&PluginIndex>,
+    store: &PluginStore,
+    lockfile: &Path,
+    blocking: &BlockingThreads,
+) -> Result<goodfetch_protocol::plugin::lockfile::PluginLockfile, CallError> {
+    let store = store.clone();
+    let path = lockfile.to_owned();
+    let owned_name = name.to_owned();
+    let expected_digest = expected_previous_digest.map(str::to_owned);
+    let expected_locked = expected_locked.cloned();
+    let index = index.cloned();
+    blocking
+        .run(move || {
+            let current_installed = store.installed(&owned_name).map_err(|error| match error {
+                StoreError::NotInstalled(_) | StoreError::Versions { versions: 0, .. } => {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!(
+                            "the Plugin `{owned_name}` is not installed: install it with `plugin add` first"
+                        ),
+                    )
+                }
+                other => CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("the Plugin store cannot be read: {other}"),
+                ),
+            })?;
+            let pins = plugin_add::read_lockfile(&path)?;
+            let current_locked = pins.locked(&owned_name);
+            if current_installed.digest != expected_digest {
+                let locked_str = expected_locked
+                    .as_ref()
+                    .map(|entry| entry.digest.as_str())
+                    .or(expected_digest.as_deref())
+                    .unwrap_or("unknown");
+                return Err(plugin_lockfile::installed_digest_mismatch(
+                    &owned_name,
+                    locked_str,
+                    current_installed.digest.as_deref(),
+                    &path,
+                ));
+            }
+            if let Some(locked) = current_locked {
+                if let Some(expected) = &expected_locked
+                    && locked.digest != expected.digest
+                {
+                    return Err(plugin_lockfile::installed_digest_mismatch(
+                        &owned_name,
+                        &locked.digest,
+                        Some(&expected.digest),
+                        &path,
+                    ));
+                }
+                plugin_lockfile::verify_pin_matches_installed(
+                    &owned_name,
+                    locked,
+                    &current_installed,
+                    &path,
+                    index.as_ref(),
+                    plugin_lockfile::SignerCheck::RequireOnPin,
+                )?;
+            } else if let Some(expected) = &expected_locked {
+                return Err(plugin_lockfile::installed_digest_mismatch(
+                    &owned_name,
+                    &expected.digest,
+                    Some("unpinned"),
+                    &path,
+                ));
+            }
+            Ok(pins)
+        })
+        .await
 }
 
 #[expect(

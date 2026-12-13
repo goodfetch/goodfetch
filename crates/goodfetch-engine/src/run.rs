@@ -133,41 +133,7 @@ pub fn checkpoint_interval(resolved: &Resolved) -> Option<std::time::Duration> {
     resolved.get(&CHECKPOINT_INTERVAL)
 }
 
-/// The refusal of a file of `format` at the version `found`, which this
-/// engine, reading `format`'s own version, makes `compatibility` of: what
-/// to upgrade, or `upgrade-files` for an older major (ADRs 0030 and 0066).
-pub fn format_refusal(format: &Format, found: &str, compatibility: Compatibility) -> CallError {
-    let supported = format.version.to_string();
-    let (message, fix) = match compatibility {
-        Compatibility::OlderMajor => (
-            format!(
-                "The file is {} {found}, of an older major than this engine's {supported}; run `upgrade-files` to upgrade it.",
-                format.name
-            ),
-            "Run `upgrade-files`, then try again.".to_owned(),
-        ),
-        Compatibility::NewerMinor | Compatibility::NewerMajor | Compatibility::Compatible => (
-            format!(
-                "The file is {} {found}, newer than this engine's {supported}; upgrade Goodfetch to read it.",
-                format.name
-            ),
-            format!(
-                "Upgrade Goodfetch to a version that reads {} {found}.",
-                format.name
-            ),
-        ),
-    };
-    CallError::new(
-        &FORMAT_VERSION_UNSUPPORTED,
-        message,
-        &FormatVersionUnsupportedDetails {
-            format: format.name.to_owned(),
-            found: found.to_owned(),
-            supported,
-            fix,
-        },
-    )
-}
+pub use crate::call_error::format_refusal;
 
 /// Turns [`goodfetch_protocol::recipe::RecipeInvalidDetails`] into a
 /// `recipe_invalid` [`CallError`].
@@ -1281,6 +1247,79 @@ async fn check_run_plugins_in_product(
     Ok(())
 }
 
+/// Checks that any process Plugin explicitly configured by the Run (in
+/// `plugins.<name>` at Recipe/Run/Project layer, or as a non-built-in
+/// `content.extractor`) matches the project or home Plugin lockfile when
+/// installed, exposing `plugin_digest_mismatch` before execution (ADR 0033,
+/// issue 4928). Plugins named in `accept_plugin_change` are skipped so `#1036`
+/// resume checks remain authoritative.
+async fn check_run_plugin_pins(
+    project: Option<&goodfetch_protocol::settings::ProjectSettings>,
+    resolved: &crate::settings::Resolved,
+    accept_plugin_change: &[String],
+    context: &CallContext,
+) -> Result<(), CallError> {
+    let mut names = std::collections::BTreeSet::new();
+    if let Value::Object(plugins) = resolved.value(&goodfetch_protocol::plugin::settings::PLUGINS) {
+        for name in plugins.keys() {
+            if matches!(
+                resolved.entry_layer(&goodfetch_protocol::plugin::settings::PLUGINS, name),
+                Some(
+                    SettingsLayer::Recipe
+                        | SettingsLayer::Run
+                        | SettingsLayer::ProjectConfiguration
+                )
+            ) {
+                names.insert(name.clone());
+            }
+        }
+    }
+    if let Some(effective) = resolved.effective(&goodfetch_protocol::page::CONTENT_EXTRACTOR)
+        && let Some(extractor) = effective.value.as_str()
+        && !goodfetch_protocol::page::CONTENT_EXTRACTORS.contains(&extractor)
+        && !context
+            .sdk_handlers()
+            .get("extract")
+            .is_some_and(|registered| registered.contains(extractor))
+    {
+        names.insert(extractor.to_owned());
+    }
+    for accepted in accept_plugin_change {
+        names.remove(accepted);
+    }
+    if names.is_empty() {
+        return Ok(());
+    }
+    let lockfile = crate::plugin_lockfile::path_for(
+        project,
+        context.engine().settings().files().user_configuration(),
+    );
+    let store = crate::plugin_store::PluginStore::new(context.engine().home().plugins());
+    context
+        .engine()
+        .owner()
+        .blocking(move || {
+            let pins = crate::plugin_lockfile::read_file(&lockfile)?;
+            for name in names {
+                let Some(locked) = pins.locked(&name) else {
+                    continue;
+                };
+                if let Ok(installed) = store.installed(&name) {
+                    crate::plugin_lockfile::verify_pin_matches_installed(
+                        &name,
+                        locked,
+                        &installed,
+                        &lockfile,
+                        None,
+                        crate::plugin_lockfile::SignerCheck::RejectConflictOnly,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .await
+}
+
 /// Checks that `content.extractor`, when resolved to a non-built-in name on
 /// `run.start`, names either an installed Extractor Plugin or an SDK handler
 /// registered on this Connection (ADR 0104).
@@ -1339,8 +1378,14 @@ async fn open_collie_run_settings(
     project: Option<goodfetch_protocol::settings::ProjectSettings>,
     recipe: Option<goodfetch_protocol::recipe::RecipeManifest>,
     raw_settings: &serde_json::Map<String, serde_json::Value>,
+    accept_plugin_change: &[String],
     context: &CallContext,
-) -> Result<crate::settings::RunSettings, CallError> {
+) -> Result<(crate::settings::RunSettings, PathBuf), CallError> {
+    let lockfile = crate::plugin_lockfile::path_for(
+        project.as_ref(),
+        context.engine().settings().files().user_configuration(),
+    );
+    let project_for_lockfile = project.clone();
     let engine = context.identity().product;
     let run_recipe = recipe.as_ref().map(|manifest| RunRecipe {
         name: manifest.name.clone(),
@@ -1377,7 +1422,14 @@ async fn open_collie_run_settings(
     let settings = settings.with_unapplied(inherited_unapplied);
     check_run_plugins_in_product(settings.resolved(), run_recipe.as_ref(), context).await?;
     check_run_extractor_known(settings.resolved(), context).await?;
-    Ok(settings)
+    check_run_plugin_pins(
+        project_for_lockfile.as_ref(),
+        settings.resolved(),
+        accept_plugin_change,
+        context,
+    )
+    .await?;
+    Ok((settings, lockfile))
 }
 
 async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarted, CallError> {
@@ -1405,8 +1457,14 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         .recipe
         .as_ref()
         .map_or(Product::Collie, |manifest| manifest.product);
-    let settings =
-        open_collie_run_settings(params.project, params.recipe, &params.settings, &context).await?;
+    let (settings, lockfile) = open_collie_run_settings(
+        params.project,
+        params.recipe,
+        &params.settings,
+        &params.accept_plugin_change,
+        &context,
+    )
+    .await?;
     let prepared = prepare_recording(
         recording_mode,
         recording_bytes,
@@ -1438,6 +1496,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         .map_err(start_error)?;
     let started = match started {
         Started::New(run) => {
+            run.plugins.set_lockfile(lockfile).await;
             prepared.attach(&context, run.identity.id(), Some(run.state.clone()));
             RunStarted {
                 run_id: run.identity.id().clone(),

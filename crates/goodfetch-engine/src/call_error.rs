@@ -7,7 +7,9 @@
 use std::fmt;
 
 use goodfetch_protocol::catalog::ErrorCodeDefinition;
+use goodfetch_protocol::checkpoint::{FORMAT_VERSION_UNSUPPORTED, FormatVersionUnsupportedDetails};
 use goodfetch_protocol::connection::Form;
+use goodfetch_protocol::formats::{Compatibility, Format};
 use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, ProtocolFailure};
 use goodfetch_protocol::naming;
 use serde::Serialize;
@@ -279,6 +281,43 @@ impl fmt::Display for CallError {
 }
 
 impl std::error::Error for CallError {}
+
+/// The refusal of a file of `format` at the version `found`, which this
+/// engine, reading `format`'s own version, makes `compatibility` of: what
+/// to upgrade, or `upgrade-files` for an older major (ADRs 0030 and 0066).
+#[must_use]
+pub fn format_refusal(format: &Format, found: &str, compatibility: Compatibility) -> CallError {
+    let supported = format.version.to_string();
+    let (message, fix) = match compatibility {
+        Compatibility::OlderMajor => (
+            format!(
+                "The file is {} {found}, of an older major than this engine's {supported}; run `upgrade-files` to upgrade it.",
+                format.name
+            ),
+            "Run `upgrade-files`, then try again.".to_owned(),
+        ),
+        Compatibility::NewerMinor | Compatibility::NewerMajor | Compatibility::Compatible => (
+            format!(
+                "The file is {} {found}, newer than this engine's {supported}; upgrade Goodfetch to read it.",
+                format.name
+            ),
+            format!(
+                "Upgrade Goodfetch to a version that reads {} {found}.",
+                format.name
+            ),
+        ),
+    };
+    CallError::new(
+        &FORMAT_VERSION_UNSUPPORTED,
+        message,
+        &FormatVersionUnsupportedDetails {
+            format: format.name.to_owned(),
+            found: found.to_owned(),
+            supported,
+            fix,
+        },
+    )
+}
 
 #[cfg(test)]
 mod tests;

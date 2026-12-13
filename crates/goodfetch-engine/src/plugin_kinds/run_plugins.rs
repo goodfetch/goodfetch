@@ -188,6 +188,10 @@ pub struct RunPlugins {
     recorded_sdk_handlers: crate::sync::AsyncMutex<BTreeSet<(String, String)>>,
     /// The engine's shared confinement probe, set once when the Run opens.
     sandbox_probe: Option<SandboxProbe>,
+    /// Optional project or home Plugin lockfile whose pins are checked against
+    /// the installed bundle before launching a Plugin (ADR 0033, issue 4928).
+    /// A lockfile alone never confers load rights.
+    lockfile: crate::sync::AsyncMutex<Option<PathBuf>>,
 }
 
 impl std::fmt::Debug for RunPlugins {
@@ -251,6 +255,7 @@ impl RunPlugins {
                 BTreeSet::new(),
                 owner.state_owner(),
             ),
+            lockfile: crate::sync::AsyncMutex::owned(None, owner.state_owner()),
             owner,
             shim: PluginShim::CurrentExecutable,
             governor: None,
@@ -258,6 +263,55 @@ impl RunPlugins {
             sdk_handlers: None,
             sandbox_probe: None,
         }
+    }
+
+    /// Attaches the project or home Plugin lockfile checked against installed
+    /// bundles before starting a process Plugin (ADR 0033, issue 4928).
+    #[must_use]
+    pub fn with_lockfile(self, path: PathBuf) -> Self {
+        let owner = self.owner.state_owner();
+        Self {
+            lockfile: crate::sync::AsyncMutex::owned(Some(path), owner),
+            ..self
+        }
+    }
+
+    /// Sets the project or home Plugin lockfile path for this Run once opened.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: updates the stored path only after acquiring the lock.
+    pub async fn set_lockfile(&self, path: PathBuf) {
+        *self.lockfile.lock().await = Some(path);
+    }
+
+    async fn check_lockfile_pin(
+        &self,
+        name: &str,
+        installed: &Installed,
+    ) -> Result<(), StartError> {
+        let Some(lockfile) = self.lockfile.lock().await.clone() else {
+            return Ok(());
+        };
+        let plugin_name = name.to_owned();
+        let installed_snapshot = installed.clone();
+        self.owner
+            .blocking(move || {
+                let pins = crate::plugin_lockfile::read_file(&lockfile)?;
+                if let Some(locked) = pins.locked(&plugin_name) {
+                    crate::plugin_lockfile::verify_pin_matches_installed(
+                        &plugin_name,
+                        locked,
+                        &installed_snapshot,
+                        &lockfile,
+                        None,
+                        crate::plugin_lockfile::SignerCheck::RejectConflictOnly,
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(StartError::Refused)
     }
 
     /// Attaches the Recipe whose manifest opened this Run, if any (ADR 0096),
@@ -1283,6 +1337,7 @@ impl RunPlugins {
             )
             .await?;
         let entry = admitted(origin, resolved, &name, &installed, &unavailable_error)?;
+        self.check_lockfile_pin(&name, &installed).await?;
         let network_level = installed.manifest.network_level;
         check_direct_approval(&name, network_level, origin, &entry)?;
         check_unblocker_approval(&name, &installed.manifest, origin, &entry)?;

@@ -593,3 +593,131 @@ fn index_refresh_never_auto_updates_an_installed_plugin() {
     assert!(store(&h.env).join("kettle").join("1.0.0").exists());
     assert!(!store(&h.env).join("kettle").join("2.0.0").exists());
 }
+
+/// When the project lockfile pins an older digest while another project
+/// replaced the installed build in the shared Plugin store, both update
+/// preview and update application refuse with `plugin_digest_mismatch` before
+/// pulling or offering permissions.
+///
+/// Covers: story:7-11, story:7-81, error:plugin_digest_mismatch
+#[test]
+fn plugin_update_refuses_stale_project_pin_on_preview_and_apply() {
+    let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
+    let mut reg = RegistryRoutes::new();
+    let d1 = reg.publish("kettle", &v1_manifest(), &att_signer, original_signer());
+    let d2 = reg.publish(
+        "kettle",
+        &v2_wider_manifest(),
+        &att_signer,
+        original_signer(),
+    );
+    let mut h = UpdateHarness::new(reg);
+
+    // Install and pin v1.0.0 (`d1`).
+    let idx_v1 = index_entry(&h.server.authority(), &d1, original_signer(), 1);
+    h.add_kettle(&idx_v1, &trust);
+
+    // Another project replaces the shared store with another build digest.
+    let other_installed = Digest::of(b"another projects installed build").to_string();
+    std::fs::write(
+        store(&h.env).join("kettle").join("1.0.0.digest"),
+        &other_installed,
+    )
+    .unwrap();
+    let _ = h.server.requests();
+
+    // Update preview refuses immediately with `plugin_digest_mismatch` and zero pulls.
+    let idx_v2 = index_entry(&h.server.authority(), &d2, original_signer(), 2);
+    let preview_err = h
+        .update_kettle(
+            UpdateOptions {
+                preview: true,
+                ..UpdateOptions::default()
+            },
+            &idx_v2,
+            &trust,
+        )
+        .unwrap_err();
+    assert_eq!(preview_err.code(), "plugin_digest_mismatch");
+    let details = preview_err.details().unwrap();
+    assert_eq!(details["locked"], d1.as_str());
+    assert_eq!(details["found"], other_installed.as_str());
+    assert_eq!(h.server.requests(), []);
+
+    // Update apply also refuses immediately with `plugin_digest_mismatch` and zero pulls.
+    let apply_err = h
+        .update_kettle(
+            UpdateOptions {
+                approve: true,
+                ..UpdateOptions::default()
+            },
+            &idx_v2,
+            &trust,
+        )
+        .unwrap_err();
+    assert_eq!(apply_err.code(), "plugin_digest_mismatch");
+    assert_eq!(h.server.requests(), []);
+}
+
+/// Update detects a signer change from the installed bundle's recorded signer
+/// evidence even when the project lockfile omitted `signer`, and refuses
+/// conflicting signer evidence between lockfile and installed bundle.
+///
+/// Covers: story:7-11, story:7-12
+#[test]
+fn plugin_update_uses_installed_signer_evidence_and_refuses_signer_conflict() {
+    let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
+    let mut reg = RegistryRoutes::new();
+    let d1 = reg.publish("kettle", &v1_manifest(), &att_signer, original_signer());
+    let d2 = reg.publish(
+        "kettle",
+        &v2_wider_manifest(),
+        &att_signer,
+        new_owner_signer(),
+    );
+    let mut h = UpdateHarness::new(reg);
+
+    let idx_v1 = index_entry(&h.server.authority(), &d1, original_signer(), 1);
+    h.add_kettle(&idx_v1, &trust);
+
+    // Strip `signer` from the lockfile while keeping `<bundle>.signer` in the store:
+    // update must still see the installed verified signer and flag `signer_changed`.
+    let mut pins = plugin_lockfile::read(&std::fs::read_to_string(&h.lockfile).unwrap()).unwrap();
+    let mut locked = pins.locked("kettle").unwrap().clone();
+    locked.signer = None;
+    pins.replace(locked.clone());
+    std::fs::write(&h.lockfile, plugin_lockfile::text(&pins)).unwrap();
+
+    let idx_v2 = index_entry(&h.server.authority(), &d2, new_owner_signer(), 2);
+    let preview = h
+        .update_kettle(
+            UpdateOptions {
+                preview: true,
+                ..UpdateOptions::default()
+            },
+            &idx_v2,
+            &trust,
+        )
+        .unwrap();
+    assert!(preview.signer_changed);
+    assert_eq!(preview.previous_signer, Some(original_signer().to_string()));
+
+    // Now write a conflicting signer in the lockfile: preview refuses before pulling.
+    locked.signer = Some(new_owner_signer().to_string());
+    pins.replace(locked);
+    std::fs::write(&h.lockfile, plugin_lockfile::text(&pins)).unwrap();
+    let _ = h.server.requests();
+
+    let conflict = h
+        .update_kettle(
+            UpdateOptions {
+                preview: true,
+                ..UpdateOptions::default()
+            },
+            &idx_v2,
+            &trust,
+        )
+        .unwrap_err();
+    assert_eq!(conflict.code(), "plugin_attestation_invalid");
+    assert_eq!(h.server.requests(), []);
+}

@@ -17,10 +17,6 @@
 //! digest and approves each permission, recorded in the Audit log as
 //! `plugin_approved`; a policy managed elsewhere is left as it is and the
 //! answer carries the entry to add there.
-#![expect(
-    clippy::disallowed_methods,
-    reason = "the lockfile is read and written on the engine's blocking policy, never on an async worker"
-)]
 
 use std::io;
 use std::path::Path;
@@ -41,7 +37,7 @@ use goodfetch_protocol::plugin::approvals::{
     Approvals, Origin, PLUGIN_APPROVED, Permission, stated,
 };
 use goodfetch_protocol::plugin::index::{PluginIndex, SignerIdentity};
-use goodfetch_protocol::plugin::lockfile::{LOCKFILE_NAME, LockedPlugin, PluginLockfile};
+use goodfetch_protocol::plugin::lockfile::{LockedPlugin, PluginLockfile};
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
 use goodfetch_saved_file::{os_code, reason_of};
@@ -102,14 +98,10 @@ pub(crate) async fn open_install_context(
     context: &CallContext,
 ) -> Result<InstallContext, CallError> {
     let engine = context.engine();
-    let beside = match &project {
-        Some(project) => Path::new(&project.path),
-        None => engine.settings().files().user_configuration(),
-    };
-    let lockfile = beside
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(LOCKFILE_NAME);
+    let lockfile = plugin_lockfile::path_for(
+        project.as_ref(),
+        engine.settings().files().user_configuration(),
+    );
     let (settings, _) = engine
         .settings()
         .open(Opening {
@@ -180,6 +172,15 @@ async fn add_operation(
     )
     .await?;
     if params.approve {
+        plugin_lockfile::verify_installed_identity(
+            &added.name,
+            &added.digest,
+            added.signer.as_ref(),
+            &ctx.blocking,
+            &ctx.store,
+            &ctx.lockfile,
+        )
+        .await?;
         added.approval = Some(approve(&added, &context).await?);
     }
     Ok(added)
@@ -399,23 +400,22 @@ pub async fn add_checked(
     let reference = resolved_ref.reference();
     let name = reference.plugin().to_owned();
     let digest = reference.index().to_string();
-    let mut pins = {
+    let pins = {
         let path = lockfile.to_owned();
         blocking.run(move || read_lockfile(&path)).await?
     };
-    let pinned_signer = match pins.locked(&name) {
+    let locked_pin = match pins.locked(&name) {
         Some(locked) if locked.digest != digest => {
             return Err(mismatch(&name, &locked.digest, &digest, lockfile));
         }
-        Some(locked) => Some(locked.signer.clone()),
+        Some(locked) => Some(locked.clone()),
         None => None,
     };
-    let pinned = pinned_signer.is_some();
     if let Some(existing) = check_existing_install(
         blocking,
         store,
         (&name, &digest, lockfile),
-        (pinned, pinned_signer.flatten(), provenance.index),
+        (locked_pin.as_ref(), provenance.index),
     )
     .await?
     {
@@ -423,6 +423,13 @@ pub async fn add_checked(
     }
     let verified_signer =
         check_provenance(reference, &name, &digest, provenance, fetching, store).await?;
+    verify_pinned_signer_matches(
+        &name,
+        &digest,
+        locked_pin.as_ref(),
+        verified_signer.as_ref(),
+        provenance.index,
+    )?;
     let staged = plugin_install::stage(reference, fetching, blocking, store)
         .await
         .map_err(|error| refusal(error, reference, store))?;
@@ -449,6 +456,67 @@ pub async fn add_checked(
         blocking,
     )
     .await?;
+    commit_and_pin(
+        staged,
+        reference,
+        (&name, &digest),
+        verified_signer,
+        (blocking, store, lockfile),
+    )
+    .await
+}
+
+fn verify_pinned_signer_matches(
+    name: &str,
+    digest: &str,
+    locked_pin: Option<&LockedPlugin>,
+    verified_signer: Option<&SignerIdentity>,
+    index: Option<&PluginIndex>,
+) -> Result<(), CallError> {
+    let Some(pin_signer) = locked_pin.and_then(|locked| locked.signer.as_deref()) else {
+        return Ok(());
+    };
+    if verified_signer.is_some_and(|signer| signer.to_string() == pin_signer) {
+        return Ok(());
+    }
+    let reason = if verified_signer.is_some() {
+        AttestationFailureReason::SignerMismatch
+    } else {
+        AttestationFailureReason::Missing
+    };
+    let expected = index
+        .and_then(|idx| idx.entry(name))
+        .filter(|entry| entry.signer.to_string() == pin_signer)
+        .map(|entry| entry.signer.clone());
+    Err(plugin_provenance::attestation_invalid_error(
+        name,
+        digest,
+        reason,
+        expected,
+        verified_signer.cloned(),
+    ))
+}
+
+async fn commit_and_pin(
+    staged: plugin_install::StagedPlugin,
+    reference: &Reference,
+    (name, digest): (&str, &str),
+    verified_signer: Option<SignerIdentity>,
+    (blocking, store, lockfile): (&BlockingThreads, &PluginStore, &Path),
+) -> Result<PluginAdded, CallError> {
+    // Re-check the lockfile before committing so a pin written concurrently
+    // cannot be silently overwritten or contradicted (ADR 0033, issue 4928).
+    let mut fresh_pins = {
+        let path = lockfile.to_owned();
+        blocking.run(move || read_lockfile(&path)).await?
+    };
+    let already_pinned = match fresh_pins.locked(name) {
+        Some(locked) if locked.digest != digest => {
+            return Err(mismatch(name, &locked.digest, digest, lockfile));
+        }
+        Some(_) => true,
+        None => false,
+    };
     let held = staged
         .commit(blocking, store)
         .await
@@ -456,50 +524,65 @@ pub async fn add_checked(
     persist_verified_signer(
         blocking,
         store,
-        &name,
+        name,
         &held.bundle,
         verified_signer.as_ref(),
     )
-    .await;
-    if !pinned {
-        pins.lock(LockedPlugin {
-            name: name.clone(),
-            version: held.manifest.version.clone(),
-            digest: digest.clone(),
-            signer: verified_signer.as_ref().map(ToString::to_string),
-            approvals: None,
-        })
-        .map_err(|found| mismatch(&name, &found.locked, &digest, lockfile))?;
-        let (path, text) = (lockfile.to_owned(), plugin_lockfile::text(&pins));
+    .await?;
+    let installed_digest = held
+        .digest
+        .clone()
+        .expect("invariant: committing a staged bundle records its image index digest");
+    if !already_pinned {
+        fresh_pins
+            .lock(LockedPlugin {
+                name: name.to_owned(),
+                version: held.manifest.version.clone(),
+                digest: installed_digest.clone(),
+                signer: verified_signer.as_ref().map(ToString::to_string),
+                approvals: None,
+            })
+            .map_err(|found| mismatch(name, &found.locked, &installed_digest, lockfile))?;
+        let (path, text) = (lockfile.to_owned(), plugin_lockfile::text(&fresh_pins));
         blocking
             .run(move || write_lockfile(&path, &text))
             .await
-            .map_err(|error| unwritten(&error, lockfile, &name))?;
+            .map_err(|error| unwritten(&error, lockfile, name))?;
     }
-    Ok(added(held, digest, lockfile, verified_signer))
+    Ok(added(held, installed_digest, lockfile, verified_signer))
 }
 
 /// Checks whether `name` is already in `store`: returns `Ok(Some(_))` when
-/// pinned to the same digest, `Err(plugin_installed)` when unpinned, or
-/// `Ok(None)` when absent.
+/// `locked` pins the same digest and the installed bundle's digest and signer
+/// evidence match, `Err(plugin_digest_mismatch)` when pinned to another
+/// installed build, `Err(plugin_installed)` when unpinned, or `Ok(None)` when
+/// absent.
 async fn check_existing_install(
     blocking: &BlockingThreads,
     store: &PluginStore,
-    (name, digest, lockfile): (&str, &str, &Path),
-    (pinned, recorded_signer, index): (bool, Option<String>, Option<&PluginIndex>),
+    (name, _digest, lockfile): (&str, &str, &Path),
+    (locked, index): (Option<&LockedPlugin>, Option<&PluginIndex>),
 ) -> Result<Option<PluginAdded>, CallError> {
     let (store, owned_name) = (store.clone(), name.to_owned());
     match blocking.run(move || store.installed(&owned_name)).await {
-        Ok(held) if pinned => {
-            let signer = recorded_signer.and_then(|recorded| {
-                index
-                    .and_then(|idx| idx.entry(name))
-                    .filter(|entry| entry.signer.to_string() == recorded)
-                    .map(|entry| entry.signer.clone())
-            });
-            Ok(Some(added(held, digest.to_owned(), lockfile, signer)))
+        Ok(held) => {
+            let Some(locked) = locked else {
+                return Err(installed(name, &held.manifest.version));
+            };
+            let signer = plugin_lockfile::verify_pin_matches_installed(
+                name,
+                locked,
+                &held,
+                lockfile,
+                index,
+                plugin_lockfile::SignerCheck::RequireOnPin,
+            )?;
+            let installed_digest = held
+                .digest
+                .clone()
+                .expect("invariant: verify_pin_matches_installed proved digest equals locked");
+            Ok(Some(added(held, installed_digest, lockfile, signer)))
         }
-        Ok(held) => Err(installed(name, &held.manifest.version)),
         Err(StoreError::NotInstalled(_) | StoreError::Versions { versions: 0, .. }) => Ok(None),
         Err(error) => Err(CallError::protocol(
             ProtocolFailure::InternalError,
@@ -510,23 +593,25 @@ async fn check_existing_install(
 
 /// Persists `signer` beside `bundle` in `store` when provenance verification
 /// produced a verified [`SignerIdentity`].
+///
+/// # Errors
+///
+/// `file_write_failed` (engine side) if `<bundle>.signer` cannot be written.
 pub(crate) async fn persist_verified_signer(
     blocking: &BlockingThreads,
     store: &PluginStore,
     name: &str,
     bundle: &Path,
     signer: Option<&SignerIdentity>,
-) {
+) -> Result<(), CallError> {
     let Some(signer) = signer.cloned() else {
-        return;
+        return Ok(());
     };
     let (store_clone, bundle) = (store.clone(), bundle.to_owned());
-    if let Err(error) = blocking
+    blocking
         .run(move || store_clone.record_signer(&bundle, &signer))
         .await
-    {
-        tracing::warn!(plugin = %name, %error, "could not persist Plugin signer record");
-    }
+        .map_err(|error| store_unwritten(&error, store, name))
 }
 
 /// Fetches provenance attestations for `reference`, translating transport and
@@ -667,17 +752,7 @@ fn allow_exact_digest_policy(name: &str, digest: &str) -> Resolved {
 
 /// The lockfile at `path`, an empty one when there is none.
 pub(crate) fn read_lockfile(path: &Path) -> Result<PluginLockfile, CallError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => plugin_lockfile::read(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PluginLockfile::empty()),
-        Err(error) => Err(CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!(
-                "the Plugin lockfile {} cannot be read: {error}",
-                path.display()
-            ),
-        )),
-    }
+    plugin_lockfile::read_file(path)
 }
 
 /// Writes `text` as the lockfile at `path`, its folder made when missing.

@@ -16,7 +16,7 @@ use goodfetch_crawl::CrawlRuntime;
 use goodfetch_crawl::partition::{ForwardedItem, PartitionRouter};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_engine::tasks::TaskStarter;
+use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_engine::{CallContext, GroupPeer};
 use goodfetch_frontier::{DomainKeys, host_of};
 use goodfetch_protocol::run::RunId;
@@ -672,75 +672,31 @@ fn item_into_link(item: ForwardedItem) -> ForwardedLink {
     }
 }
 
-/// Durable + memory-bounded outbound link queue with SQLite spill (#4478).
-pub(super) struct ForwardOutbox {
-    policy: ForwardDurabilityPolicy,
-    spill_path: Option<PathBuf>,
+struct OutboxDb {
+    path: PathBuf,
+    sync_writes: bool,
     conn: Option<Connection>,
-    next_seq: u64,
-    windows: BTreeMap<u32, TargetQueue>,
-    in_memory_bytes: usize,
-    loaded_seqs: BTreeSet<u64>,
-    spilled_count: usize,
-    /// Domain keys currently represented in in-memory windows per target.
-    in_memory_domains: BTreeMap<u64, String>,
 }
 
-impl ForwardOutbox {
-    pub(super) fn open_or_recover(
-        run_folder: Option<&Path>,
-        policy: ForwardDurabilityPolicy,
-        map: &PartitionMap,
-        local_partition: u32,
-    ) -> (Self, Vec<(u64, ForwardedLink)>) {
-        let spill_path = run_folder.map(|folder| folder.join(FORWARD_OUTBOX_FILE));
-        let mut outbox = Self {
-            policy,
-            spill_path,
+impl OutboxDb {
+    fn new(path: PathBuf, sync_writes: bool) -> Self {
+        Self {
+            path,
+            sync_writes,
             conn: None,
-            next_seq: 1,
-            windows: BTreeMap::new(),
-            in_memory_bytes: 0,
-            loaded_seqs: BTreeSet::new(),
-            spilled_count: 0,
-            in_memory_domains: BTreeMap::new(),
-        };
-        let mut local_items = Vec::new();
-        if outbox.spill_path.as_ref().is_some_and(|p| p.exists()) && outbox.ensure_sqlite().is_ok()
-        {
-            if let Some(conn) = outbox.conn.as_ref() {
-                let stats: rusqlite::Result<(i64, i64)> = conn
-                    .prepare_cached("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM pending_forwards")
-                    .and_then(|mut stmt| stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?))));
-                if let Ok((count, max_seq)) = stats {
-                    outbox.spilled_count = usize::try_from(count.max(0)).unwrap_or(0);
-                    outbox.next_seq = u64::try_from(max_seq.max(0)).unwrap_or(0).saturating_add(1);
-                }
-            }
-            if outbox.spilled_count > 0 {
-                local_items = outbox.refill_from_spill(map, local_partition);
-            }
         }
-        (outbox, local_items)
     }
 
-    fn ensure_sqlite(&mut self) -> Result<(), String> {
+    fn ensure_open(&mut self) -> Result<(), String> {
         if self.conn.is_some() {
             return Ok(());
         }
-        let Some(path) = self.spill_path.as_ref() else {
-            return Err("no run folder configured for forward outbox spill".to_owned());
-        };
-        let conn = Connection::open(path).map_err(|e| format!("open forward outbox: {e}"))?;
+        let conn = Connection::open(&self.path).map_err(|e| format!("open forward outbox: {e}"))?;
         let busy_timeout = Duration::from_secs(5);
         let _ = conn.busy_timeout(busy_timeout);
         goodfetch_engine::sqlite_wal::enter(&conn, busy_timeout)
             .map_err(|e| format!("enter forward outbox WAL: {e}"))?;
-        let sync_level = if self.policy.sync_writes {
-            "FULL"
-        } else {
-            "NORMAL"
-        };
+        let sync_level = if self.sync_writes { "FULL" } else { "NORMAL" };
         conn.pragma_update(None, "synchronous", sync_level)
             .map_err(|e| format!("configure forward outbox: {e}"))?;
         conn.execute_batch(
@@ -754,11 +710,29 @@ impl ForwardOutbox {
         Ok(())
     }
 
-    fn persist_entries(&mut self, entries: &[(u64, &ForwardedLink)]) -> Result<(), String> {
+    fn open_existing_stats(&mut self) -> Result<Option<(usize, u64)>, String> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        self.ensure_open()?;
+        let Some(conn) = self.conn.as_ref() else {
+            return Ok(None);
+        };
+        let (count, max_seq): (i64, i64) = conn
+            .prepare_cached("SELECT COUNT(*), COALESCE(MAX(seq), 0) FROM pending_forwards")
+            .and_then(|mut stmt| stmt.query_row([], |row| Ok((row.get(0)?, row.get(1)?))))
+            .map_err(|e| format!("query forward outbox stats: {e}"))?;
+        Ok(Some((
+            usize::try_from(count.max(0)).unwrap_or(0),
+            u64::try_from(max_seq.max(0)).unwrap_or(0),
+        )))
+    }
+
+    fn persist_entries(&mut self, entries: &[(u64, ForwardedLink)]) -> Result<(), String> {
         if entries.is_empty() {
             return Ok(());
         }
-        self.ensure_sqlite()?;
+        self.ensure_open()?;
         let Some(conn) = self.conn.as_mut() else {
             return Ok(());
         };
@@ -783,7 +757,7 @@ impl ForwardOutbox {
     }
 
     fn delete_seqs(&mut self, seqs: &[u64]) {
-        if seqs.is_empty() || self.conn.is_none() {
+        if seqs.is_empty() {
             return;
         }
         let Some(conn) = self.conn.as_mut() else {
@@ -799,11 +773,201 @@ impl ForwardOutbox {
         }
     }
 
+    fn read_unloaded(
+        &self,
+        loaded_seqs: &BTreeSet<u64>,
+        limit: usize,
+    ) -> Vec<(u64, ForwardedLink)> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Vec::new();
+        };
+        conn.prepare_cached("SELECT seq, link_json FROM pending_forwards ORDER BY seq ASC")
+            .ok()
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .ok()
+                .map(|iter| {
+                    iter.flatten()
+                        .filter_map(|(seq_i64, json)| {
+                            let seq = u64::try_from(seq_i64).ok()?;
+                            if loaded_seqs.contains(&seq) {
+                                return None;
+                            }
+                            let link = serde_json::from_str::<ForwardedLink>(&json).ok()?;
+                            Some((seq, link))
+                        })
+                        .take(limit)
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn scan_domains(&self, target_filter: Option<(u32, &PartitionMap)>) -> BTreeSet<String> {
+        let mut domains = BTreeSet::new();
+        let Some(conn) = self.conn.as_ref() else {
+            return domains;
+        };
+        if let Ok(mut stmt) =
+            conn.prepare_cached("SELECT link_json FROM pending_forwards ORDER BY seq ASC")
+            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            for json in rows.flatten() {
+                if let Ok(link) = serde_json::from_str::<ForwardedLink>(&json)
+                    && target_filter.is_none_or(|(target, map)| {
+                        map.owner_of(&link.domain_key).partition == target
+                    })
+                {
+                    domains.insert(link.domain_key);
+                }
+            }
+        }
+        domains
+    }
+}
+
+/// Async facade running all [`OutboxDb`] SQLite and filesystem calls on the
+/// owner's tracked [`BlockingThreads`] (`STYLE.md`, ADR 0060).
+struct OutboxStore {
+    blocking: BlockingThreads,
+    db: Arc<Mutex<OutboxDb>>,
+}
+
+impl OutboxStore {
+    fn new(path: PathBuf, sync_writes: bool, blocking: BlockingThreads) -> Self {
+        Self {
+            blocking,
+            db: Arc::new(Mutex::new(OutboxDb::new(path, sync_writes))),
+        }
+    }
+
+    async fn open_existing_stats(&self) -> Result<Option<(usize, u64)>, String> {
+        let db = Arc::clone(&self.db);
+        self.blocking
+            .run(move || db.lock().open_existing_stats())
+            .await
+    }
+
+    async fn persist_entries(&self, entries: Vec<(u64, ForwardedLink)>) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let db = Arc::clone(&self.db);
+        self.blocking
+            .run(move || db.lock().persist_entries(&entries))
+            .await
+    }
+
+    async fn delete_seqs(&self, seqs: Vec<u64>) {
+        if seqs.is_empty() {
+            return;
+        }
+        let db = Arc::clone(&self.db);
+        self.blocking
+            .run(move || db.lock().delete_seqs(&seqs))
+            .await;
+    }
+
+    async fn read_unloaded(
+        &self,
+        loaded_seqs: BTreeSet<u64>,
+        limit: usize,
+    ) -> Vec<(u64, ForwardedLink)> {
+        let db = Arc::clone(&self.db);
+        self.blocking
+            .run(move || db.lock().read_unloaded(&loaded_seqs, limit))
+            .await
+    }
+
+    async fn scan_domains(&self, target_filter: Option<(u32, PartitionMap)>) -> BTreeSet<String> {
+        let db = Arc::clone(&self.db);
+        self.blocking
+            .run(move || {
+                let filter = target_filter.as_ref().map(|(target, map)| (*target, map));
+                db.lock().scan_domains(filter)
+            })
+            .await
+    }
+}
+
+/// Durable + memory-bounded outbound link queue with SQLite spill (#4478).
+pub(super) struct ForwardOutbox {
+    policy: ForwardDurabilityPolicy,
+    store: Option<OutboxStore>,
+    next_seq: u64,
+    windows: BTreeMap<u32, TargetQueue>,
+    in_memory_bytes: usize,
+    loaded_seqs: BTreeSet<u64>,
+    spilled_count: usize,
+    /// Domain keys currently represented in in-memory windows per target.
+    in_memory_domains: BTreeMap<u64, String>,
+}
+
+impl ForwardOutbox {
+    pub(super) async fn open_or_recover(
+        run_folder: Option<&Path>,
+        policy: ForwardDurabilityPolicy,
+        map: &PartitionMap,
+        local_partition: u32,
+        blocking: BlockingThreads,
+    ) -> (Self, Vec<(u64, ForwardedLink)>) {
+        let store = run_folder.map(|folder| {
+            OutboxStore::new(
+                folder.join(FORWARD_OUTBOX_FILE),
+                policy.sync_writes,
+                blocking,
+            )
+        });
+        let mut outbox = Self {
+            policy,
+            store,
+            next_seq: 1,
+            windows: BTreeMap::new(),
+            in_memory_bytes: 0,
+            loaded_seqs: BTreeSet::new(),
+            spilled_count: 0,
+            in_memory_domains: BTreeMap::new(),
+        };
+        let mut local_items = Vec::new();
+        if let Some(store) = outbox.store.as_ref()
+            && let Ok(Some((count, max_seq))) = store.open_existing_stats().await
+        {
+            outbox.spilled_count = count;
+            outbox.next_seq = max_seq.saturating_add(1);
+            if outbox.spilled_count > 0 {
+                local_items = outbox.refill_from_spill(map, local_partition).await;
+            }
+        }
+        (outbox, local_items)
+    }
+
+    async fn persist_entries(&self, entries: Vec<(u64, ForwardedLink)>) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let Some(store) = self.store.as_ref() else {
+            return Err("no run folder configured for forward outbox spill".to_owned());
+        };
+        store.persist_entries(entries).await
+    }
+
+    async fn delete_seqs(&self, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        store.delete_seqs(seqs.to_vec()).await;
+    }
+
     /// Enqueues newly discovered items, persisting under the effective
     /// durability policy and spilling excess items to SQLite whenever the
     /// memory budget (or per-target `CreditWindow` cap) would be exceeded.
     /// Returns any items already owned by `local_partition` under `map`.
-    pub(super) fn enqueue(
+    pub(super) async fn enqueue(
         &mut self,
         items: Vec<ForwardedItem>,
         map: &PartitionMap,
@@ -818,12 +982,11 @@ impl ForwardOutbox {
             self.next_seq = self.next_seq.saturating_add(1);
             assigned.push((seq, item_into_link(item)));
         }
-        if self.policy.persist_pending && self.spill_path.is_some() {
-            let refs: Vec<(u64, &ForwardedLink)> =
-                assigned.iter().map(|(seq, link)| (*seq, link)).collect();
-            if let Err(error) = self.persist_entries(&refs) {
-                tracing::warn!(%error, "failed persisting pending forwarded links to outbox");
-            }
+        if self.policy.persist_pending
+            && self.store.is_some()
+            && let Err(error) = self.persist_entries(assigned.clone()).await
+        {
+            tracing::warn!(%error, "failed persisting pending forwarded links to outbox");
         }
         let mut to_spill_only: Vec<(u64, ForwardedLink)> = Vec::new();
         let mut local_items: Vec<(u64, ForwardedLink)> = Vec::new();
@@ -837,7 +1000,7 @@ impl ForwardOutbox {
             let fits_budget = self.policy.memory_budget_bytes > 0
                 && self.in_memory_bytes.saturating_add(est_bytes)
                     <= self.policy.memory_budget_bytes;
-            let can_spill = self.spill_path.is_some();
+            let can_spill = self.store.is_some();
             if fits_budget || !can_spill {
                 let target_queue = self.windows.entry(owner).or_default();
                 let domain_key = link.domain_key.clone();
@@ -856,16 +1019,14 @@ impl ForwardOutbox {
             }
         }
         if !to_spill_only.is_empty() {
-            if !self.policy.persist_pending && self.spill_path.is_some() {
-                let refs: Vec<(u64, &ForwardedLink)> = to_spill_only
-                    .iter()
-                    .map(|(seq, link)| (*seq, link))
-                    .collect();
-                if let Err(error) = self.persist_entries(&refs) {
-                    tracing::warn!(%error, "failed spilling excess forwarded links to outbox");
-                }
+            let spill_len = to_spill_only.len();
+            if !self.policy.persist_pending
+                && self.store.is_some()
+                && let Err(error) = self.persist_entries(to_spill_only).await
+            {
+                tracing::warn!(%error, "failed spilling excess forwarded links to outbox");
             }
-            self.spilled_count = self.spilled_count.saturating_add(to_spill_only.len());
+            self.spilled_count = self.spilled_count.saturating_add(spill_len);
         }
         local_items
     }
@@ -873,7 +1034,7 @@ impl ForwardOutbox {
     /// Reloads spilled links from SQLite into in-memory windows as budget and
     /// `CreditWindow` capacity allow. At `memory_budget_bytes == 0`, reloads
     /// up to one batch (`MAX_BATCH_LINKS`) whenever no in-memory links remain.
-    pub(super) fn refill_from_spill(
+    pub(super) async fn refill_from_spill(
         &mut self,
         map: &PartitionMap,
         local_partition: u32,
@@ -888,7 +1049,7 @@ impl ForwardOutbox {
         if !zero_budget && self.in_memory_bytes >= self.policy.memory_budget_bytes {
             return Vec::new();
         }
-        let Some(conn) = self.conn.as_ref() else {
+        let Some(store) = self.store.as_ref() else {
             return Vec::new();
         };
         let limit = if zero_budget {
@@ -896,29 +1057,7 @@ impl ForwardOutbox {
         } else {
             MAX_BATCH_LINKS * 4
         };
-        let rows: Vec<(u64, ForwardedLink)> = conn
-            .prepare_cached("SELECT seq, link_json FROM pending_forwards ORDER BY seq ASC")
-            .ok()
-            .and_then(|mut stmt| {
-                stmt.query_map([], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .ok()
-                .map(|iter| {
-                    iter.flatten()
-                        .filter_map(|(seq_i64, json)| {
-                            let seq = u64::try_from(seq_i64).ok()?;
-                            if self.loaded_seqs.contains(&seq) {
-                                return None;
-                            }
-                            let link = serde_json::from_str::<ForwardedLink>(&json).ok()?;
-                            Some((seq, link))
-                        })
-                        .take(limit)
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
+        let rows = store.read_unloaded(self.loaded_seqs.clone(), limit).await;
 
         let mut local_items = Vec::new();
         for (seq, link) in rows {
@@ -958,7 +1097,7 @@ impl ForwardOutbox {
         self.windows.get_mut(&target)?.take_batch()
     }
 
-    pub(super) fn acknowledge_batch(&mut self, target: u32, credits_granted: u32) -> usize {
+    pub(super) async fn acknowledge_batch(&mut self, target: u32, credits_granted: u32) -> usize {
         let Some(queue) = self.windows.get_mut(&target) else {
             return 0;
         };
@@ -969,7 +1108,7 @@ impl ForwardOutbox {
             self.loaded_seqs.remove(seq);
             self.in_memory_domains.remove(seq);
         }
-        self.delete_seqs(&seqs);
+        self.delete_seqs(&seqs).await;
         acked_count
     }
 
@@ -997,12 +1136,12 @@ impl ForwardOutbox {
         }
     }
 
-    pub(super) fn mark_local_admitted(&mut self, seqs: &[u64]) {
+    pub(super) async fn mark_local_admitted(&mut self, seqs: &[u64]) {
         for seq in seqs {
             self.loaded_seqs.remove(seq);
             self.in_memory_domains.remove(seq);
         }
-        self.delete_seqs(seqs);
+        self.delete_seqs(seqs).await;
     }
 
     pub(super) fn fail_in_flight(&mut self, target: u32) {
@@ -1061,7 +1200,7 @@ impl ForwardOutbox {
 
     /// Distinct domain keys among all unacked (in-memory and spilled) links
     /// currently targeting `target` under `map`.
-    pub(super) fn domains_for_target(&self, target: u32, map: &PartitionMap) -> Vec<String> {
+    pub(super) async fn domains_for_target(&self, target: u32, map: &PartitionMap) -> Vec<String> {
         let mut domains = BTreeSet::new();
         if let Some(queue) = self.windows.get(&target) {
             for seq in queue.in_flight_seqs.iter().chain(queue.pending_seqs.iter()) {
@@ -1071,36 +1210,20 @@ impl ForwardOutbox {
             }
         }
         if self.spilled_count > 0
-            && let Some(conn) = self.conn.as_ref()
-            && let Ok(mut stmt) =
-                conn.prepare_cached("SELECT link_json FROM pending_forwards ORDER BY seq ASC")
-            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+            && let Some(store) = self.store.as_ref()
         {
-            for json in rows.flatten() {
-                if let Ok(link) = serde_json::from_str::<ForwardedLink>(&json)
-                    && map.owner_of(&link.domain_key).partition == target
-                {
-                    domains.insert(link.domain_key);
-                }
-            }
+            domains.extend(store.scan_domains(Some((target, map.clone()))).await);
         }
         domains.into_iter().collect()
     }
 
     /// Distinct domain keys across every unacked (in-memory and spilled) link.
-    pub(super) fn all_unacked_domains(&self) -> Vec<String> {
+    pub(super) async fn all_unacked_domains(&self) -> Vec<String> {
         let mut domains: BTreeSet<String> = self.in_memory_domains.values().cloned().collect();
         if self.spilled_count > 0
-            && let Some(conn) = self.conn.as_ref()
-            && let Ok(mut stmt) =
-                conn.prepare_cached("SELECT link_json FROM pending_forwards ORDER BY seq ASC")
-            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+            && let Some(store) = self.store.as_ref()
         {
-            for json in rows.flatten() {
-                if let Ok(link) = serde_json::from_str::<ForwardedLink>(&json) {
-                    domains.insert(link.domain_key);
-                }
-            }
+            domains.extend(store.scan_domains(None).await);
         }
         domains.into_iter().collect()
     }
@@ -1169,7 +1292,7 @@ async fn admit_local_reclassified(
         .await
     {
         Ok(_) => {
-            outbox.mark_local_admitted(&seqs);
+            outbox.mark_local_admitted(&seqs).await;
             ctx.handle.note_resolved(seqs.len());
             LocalAdmitOutcome::Admitted
         }
@@ -1223,7 +1346,7 @@ async fn report_incomplete_outcome(
     ctx: &ForwarderDrainContext<'_>,
 ) {
     let undelivered = u64::try_from(outbox.total_unacked_count().max(1)).unwrap_or(u64::MAX);
-    let domains = outbox.all_unacked_domains();
+    let domains = outbox.all_unacked_domains().await;
     let record = ForwardingIncompleteRecord {
         code: PARTITION_FORWARD_INCOMPLETE.to_owned(),
         message: detail,
@@ -1267,7 +1390,7 @@ async fn refresh_ownership_for_target(
     current_map: &PartitionMap,
     ctx: &ForwarderDrainContext<'_>,
 ) -> RefreshOutcome {
-    let domains = outbox.domains_for_target(target, current_map);
+    let domains = outbox.domains_for_target(target, current_map).await;
     if domains.is_empty() {
         return RefreshOutcome::Refreshed;
     }
@@ -1338,7 +1461,7 @@ async fn refresh_ownership_for_target(
     }
 }
 
-fn absorb_ready_channels(
+async fn absorb_ready_channels(
     outbox: &mut ForwardOutbox,
     rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
     map: &PartitionMap,
@@ -1348,12 +1471,12 @@ fn absorb_ready_channels(
     let mut local_items = Vec::new();
     let overflow = handle.take_overflow_inbox();
     if !overflow.is_empty() {
-        local_items.extend(outbox.enqueue(overflow, map, local_partition));
+        local_items.extend(outbox.enqueue(overflow, map, local_partition).await);
     }
     while let Ok(more) = rx.try_recv() {
-        local_items.extend(outbox.enqueue(more, map, local_partition));
+        local_items.extend(outbox.enqueue(more, map, local_partition).await);
     }
-    local_items.extend(outbox.refill_from_spill(map, local_partition));
+    local_items.extend(outbox.refill_from_spill(map, local_partition).await);
     local_items
 }
 
@@ -1439,7 +1562,8 @@ pub(super) async fn drain_outbound_windows(
             }
         }
 
-        let local_absorbed = absorb_ready_channels(outbox, rx, &map, local_partition, ctx.handle);
+        let local_absorbed =
+            absorb_ready_channels(outbox, rx, &map, local_partition, ctx.handle).await;
         if let Err((reason, detail)) = handle_local_items(outbox, local_absorbed, &map, ctx).await {
             report_incomplete_outcome(outbox, &reason, detail, ctx).await;
             return DrainOutcome::TerminalIncomplete;
@@ -1544,7 +1668,7 @@ pub(super) async fn drain_outbound_windows(
                 Ok(raw) => match serde_json::from_value::<ForwardLinksResponse>(raw) {
                     Ok(resp) => {
                         not_live_streak.remove(&target);
-                        let acked = outbox.acknowledge_batch(target, resp.credits_granted);
+                        let acked = outbox.acknowledge_batch(target, resp.credits_granted).await;
                         ctx.handle.note_resolved(acked);
                         stall_deadline = None;
                         if resp.credits_granted == 0 && outbox.is_credit_stalled(target) {
@@ -1699,7 +1823,9 @@ async fn run_forwarder_task(
         task.target.durability,
         &initial_map,
         task.target.local_partition,
-    );
+        task.starter.blocking_threads(),
+    )
+    .await;
     let recovered_total = outbox.total_unacked_count() + recovered_local.len();
     if recovered_total > 0 {
         task.handle.set_pending_count(recovered_total);
@@ -1773,7 +1899,9 @@ async fn run_forwarder_task(
             }
         };
         let map = Arc::clone(&task.target.map.read());
-        let local_items = outbox.enqueue(pending_items, &map, task.target.local_partition);
+        let local_items = outbox
+            .enqueue(pending_items, &map, task.target.local_partition)
+            .await;
         let mut drain_ctx = ForwarderDrainContext {
             target: &task.target,
             state: task.state.as_ref(),
@@ -1920,10 +2048,12 @@ mod tests {
             fixture.durability,
             fixture.map,
             0,
-        );
+            owner.blocking_threads(),
+        )
+        .await;
         if let Some(items) = enqueue_items {
             handle.note_enqueued(items.len());
-            let local = outbox.enqueue(items, fixture.map, 0);
+            let local = outbox.enqueue(items, fixture.map, 0).await;
             assert_eq!(local.len(), 0);
         } else {
             handle.set_pending_count(outbox.total_unacked_count());
@@ -2251,13 +2381,17 @@ mod tests {
         drop(outbox);
 
         // Verify recovery from durable outbox recovers all 65 links intact.
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let (recovered, _) = ForwardOutbox::open_or_recover(
             Some(env.folder()),
             ForwardDurabilityPolicy::default(),
             &map,
             0,
-        );
+            owner.blocking_threads(),
+        )
+        .await;
         assert_eq!(recovered.total_unacked_count(), 65);
+        owner.stop().await;
     }
 
     /// Memory vs spill recovery: at `memory_budget_bytes == 0` (spill mode) and
@@ -2281,11 +2415,20 @@ mod tests {
         map_e2.domain_overrides.insert("beta.test".to_owned(), 2);
 
         // 1. Enqueue 65 items under `memory_budget_bytes = 0` (pure spill mode).
+        let spill_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let spill_policy = ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0);
         {
-            let (mut outbox, _) =
-                ForwardOutbox::open_or_recover(Some(env.folder()), spill_policy, &map_e1, 0);
-            let _ = outbox.enqueue(forwarded_items(65, "beta.test", 1), &map_e1, 0);
+            let (mut outbox, _) = ForwardOutbox::open_or_recover(
+                Some(env.folder()),
+                spill_policy,
+                &map_e1,
+                0,
+                spill_owner.blocking_threads(),
+            )
+            .await;
+            let _ = outbox
+                .enqueue(forwarded_items(65, "beta.test", 1), &map_e1, 0)
+                .await;
             assert_eq!(
                 outbox.in_memory_bytes(),
                 0,
@@ -2348,13 +2491,21 @@ mod tests {
         assert_eq!(handle.pending_count(), 0);
 
         // 3. Re-opening after drain must see zero leftover rows in SQLite.
-        let (reopened, _) =
-            ForwardOutbox::open_or_recover(Some(env.folder()), spill_policy, &map_e2, 0);
+        let (reopened, _) = ForwardOutbox::open_or_recover(
+            Some(env.folder()),
+            spill_policy,
+            &map_e2,
+            0,
+            spill_owner.blocking_threads(),
+        )
+        .await;
         assert_eq!(reopened.total_unacked_count(), 0);
+        spill_owner.stop().await;
     }
 
-    #[test]
-    fn partial_spill_budget_memory_recovery_and_durability_off_policy() {
+    #[tokio::test]
+    async fn partial_spill_budget_memory_recovery_and_durability_off_policy() {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let mut map = test_map(
             2,
             vec![
@@ -2369,9 +2520,17 @@ mod tests {
         let partial_policy =
             ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_BATCH, 2048);
         {
-            let (mut outbox_p, _) =
-                ForwardOutbox::open_or_recover(Some(env_partial.folder()), partial_policy, &map, 0);
-            let _ = outbox_p.enqueue(forwarded_items(65, "beta.test", 2), &map, 0);
+            let (mut outbox_p, _) = ForwardOutbox::open_or_recover(
+                Some(env_partial.folder()),
+                partial_policy,
+                &map,
+                0,
+                owner.blocking_threads(),
+            )
+            .await;
+            let _ = outbox_p
+                .enqueue(forwarded_items(65, "beta.test", 2), &map, 0)
+                .await;
             assert!(outbox_p.in_memory_bytes() <= 2048);
             assert!(outbox_p.spilled_count() > 0);
             assert_eq!(outbox_p.total_unacked_count(), 65);
@@ -2379,8 +2538,14 @@ mod tests {
         // 2. Restart recovery under memory budget reloads all 65 into memory.
         let mem_policy =
             ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_BATCH, MEMORY_BUDGET);
-        let (recovered_mem, _) =
-            ForwardOutbox::open_or_recover(Some(env_partial.folder()), mem_policy, &map, 0);
+        let (recovered_mem, _) = ForwardOutbox::open_or_recover(
+            Some(env_partial.folder()),
+            mem_policy,
+            &map,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
         assert_eq!(recovered_mem.total_unacked_count(), 65);
         assert_eq!(recovered_mem.spilled_count(), 0);
 
@@ -2388,15 +2553,25 @@ mod tests {
         let env_off = TestEnv::new();
         let off_policy =
             ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_OFF, MEMORY_BUDGET);
-        let (mut outbox_off, _) =
-            ForwardOutbox::open_or_recover(Some(env_off.folder()), off_policy, &map, 0);
-        let _ = outbox_off.enqueue(forwarded_items(10, "beta.test", 2), &map, 0);
+        let (mut outbox_off, _) = ForwardOutbox::open_or_recover(
+            Some(env_off.folder()),
+            off_policy,
+            &map,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
+        let _ = outbox_off
+            .enqueue(forwarded_items(10, "beta.test", 2), &map, 0)
+            .await;
         assert_eq!(outbox_off.spilled_count(), 0);
         assert!(!env_off.folder().join(FORWARD_OUTBOX_FILE).exists());
+        owner.stop().await;
     }
 
-    #[test]
-    fn forward_outbox_switches_to_wal_beside_concurrent_write_lock() {
+    #[tokio::test]
+    async fn forward_outbox_switches_to_wal_beside_concurrent_write_lock() {
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
         let env = TestEnv::new();
         let path = env.folder().join(FORWARD_OUTBOX_FILE);
         let other = Connection::open(&path).unwrap();
@@ -2415,8 +2590,17 @@ mod tests {
         );
         map.domain_overrides.insert("beta.test".to_owned(), 1);
         let policy = ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0);
-        let (mut outbox, _) = ForwardOutbox::open_or_recover(Some(env.folder()), policy, &map, 0);
-        let _ = outbox.enqueue(forwarded_items(2, "beta.test", 1), &map, 0);
+        let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            Some(env.folder()),
+            policy,
+            &map,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
+        let _ = outbox
+            .enqueue(forwarded_items(2, "beta.test", 1), &map, 0)
+            .await;
         release.join().unwrap();
         drop(outbox);
 
@@ -2425,8 +2609,16 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
         assert_eq!(mode.to_ascii_lowercase(), "wal");
-        let (recovered, _) = ForwardOutbox::open_or_recover(Some(env.folder()), policy, &map, 0);
+        let (recovered, _) = ForwardOutbox::open_or_recover(
+            Some(env.folder()),
+            policy,
+            &map,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
         assert_eq!(recovered.total_unacked_count(), 2);
+        owner.stop().await;
     }
 
     #[tokio::test]
@@ -2529,6 +2721,95 @@ mod tests {
         assert!(
             handle.take_overflow_inbox().is_empty(),
             "SendError on blocking_send must not append to overflow_inbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbox_sqlite_runs_on_blocking_threads_without_stalling_async_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let env = TestEnv::new();
+        let path = env.folder().join(FORWARD_OUTBOX_FILE);
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let release_lock = Arc::new(AtomicBool::new(false));
+        let release_for_thread = Arc::clone(&release_lock);
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let timed_out_for_thread = Arc::clone(&timed_out);
+        let holder = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !release_for_thread.load(Ordering::Acquire) {
+                if start.elapsed() >= Duration::from_millis(400) {
+                    timed_out_for_thread.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other.execute_batch("COMMIT").unwrap();
+        });
+
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-blocking-p0"),
+                slot(1, "part-1", "fwd-blocking-p1"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let starter: TaskStarter = (**owner).clone();
+        let (tx, rx) = mpsc::channel(4);
+        let (handle, cancel_rx) = ForwarderHandle::new();
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "part-0",
+            |_, payload| {
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: req.links.len(),
+                    rerouted: 0,
+                    credits_granted: u32::try_from(req.links.len()).unwrap(),
+                    current_map_epoch: 1,
+                })
+                .unwrap())
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+        let task = ForwarderTask {
+            target: ForwarderTarget {
+                crawl_id: RunId::parse("fwd-blocking").unwrap(),
+                local_partition: 0,
+                local_run_id: RunId::parse("fwd-blocking-p0").unwrap(),
+                map: Arc::new(RwLock::new(Arc::new(map))),
+                domain_keys: Arc::new(DomainKeys::default()),
+                run_folder: Some(env.folder().to_path_buf()),
+                durability: ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0),
+                delivery_deadline: Duration::from_secs(2),
+            },
+            state: None,
+            runtime: CrawlRuntime::default(),
+            peer,
+            clock: Clock::system(),
+            starter: starter.clone(),
+            handle: Arc::clone(&handle),
+        };
+        starter.spawn(run_forwarder_task(task, rx, cancel_rx));
+
+        // Let the forwarder task enter `open_or_recover` (`sqlite_wal::enter`),
+        // then prove the single-threaded Tokio worker can still drive timers
+        // and release the SQLite lock before the 400ms stall timeout.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        release_lock.store(true, Ordering::Release);
+
+        tx.send(forwarded_items(1, "beta.test", 1)).await.unwrap();
+        drop(tx);
+        owner.stop().await;
+        holder.join().unwrap();
+
+        assert!(
+            !timed_out.load(Ordering::Acquire),
+            "async Tokio worker was blocked by forward outbox SQLite I/O"
         );
     }
 }

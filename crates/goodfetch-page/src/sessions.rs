@@ -140,7 +140,7 @@ use crate::cdp::driver::{
     AttachedTarget, OnPopup, PageDriver, PopupHandler, SessionEgress, Visibility,
     counted_as_opening,
 };
-use crate::cdp::launch::{Launcher, Window};
+use crate::cdp::launch::{LaunchMode, Launcher, Window};
 use crate::cdp::live_view::WatchedTabs;
 use crate::cdp::{CREATE_TARGET, TargetId};
 use crate::consent::Consent;
@@ -1621,13 +1621,13 @@ impl Sessions {
                 None => None,
             };
             let runs = reached(&mut state, &run.identity)?;
-            let (browser_placement, window) =
+            let (browser_placement, window, mode) =
                 placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile());
             let seat = open_seat(
                 &runs.pool,
                 borrowed,
                 carried,
-                (browser_placement, window),
+                (browser_placement, window, mode),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -2020,7 +2020,7 @@ impl Sessions {
         } else {
             None
         };
-        let (browser_placement, window) =
+        let (browser_placement, window, mode) =
             placement(run, own, fingerprint.as_ref(), gpc, source.profile());
         let seat = match (borrowed, local_cdp) {
             (None, Some(ws_url)) => Seat::local_cdp(&pool, ws_url, TaskStarter::clone(&owner)),
@@ -2028,7 +2028,7 @@ impl Sessions {
                 &pool,
                 borrowed,
                 carried,
-                (browser_placement, window),
+                (browser_placement, window, mode),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -4799,7 +4799,8 @@ async fn reopened_session(
         None,
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
     ));
-    let (browser_placement, window) = placement(run, &settings, fingerprint.as_ref(), gpc, None);
+    let (browser_placement, window, mode) =
+        placement(run, &settings, fingerprint.as_ref(), gpc, None);
     let (seat, attributes) = match &borrowed {
         Some(target) => (
             match &target.running_browser_key {
@@ -4822,7 +4823,7 @@ async fn reopened_session(
         None => (
             Seat::with_carried(
                 pool,
-                (browser_placement, window),
+                (browser_placement, window, mode),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
                 emulation,
                 carried,
@@ -5911,7 +5912,7 @@ fn open_seat(
     pool: &Pool,
     borrowed: Option<&BorrowedTarget>,
     carried: Option<&Carried>,
-    placement: (BrowserPlacement, Window),
+    placement: (BrowserPlacement, Window, LaunchMode),
     egress: SessionEgress,
     emulation: SessionEmulation,
     tasks: TaskStarter,
@@ -5949,7 +5950,12 @@ fn placement(
     fingerprint: Option<&FingerprintPlan>,
     gpc: GpcPlan,
     profile: Option<&crate::profile_directory::ProfileDirectory>,
-) -> (BrowserPlacement, Window) {
+) -> (BrowserPlacement, Window, LaunchMode) {
+    let mode = if fingerprint.is_some() {
+        LaunchMode::Stealth
+    } else {
+        LaunchMode::Standard
+    };
     let window = if let Some(fingerprint) = fingerprint {
         fingerprint.window()
     } else {
@@ -5982,7 +5988,7 @@ fn placement(
     } else {
         BrowserPlacement::Shared
     };
-    (browser_placement, window)
+    (browser_placement, window, mode)
 }
 
 /// Resolves `named` into a Borrowed browser URL (if any) and the Session's

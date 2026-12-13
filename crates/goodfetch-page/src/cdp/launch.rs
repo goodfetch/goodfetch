@@ -13,7 +13,7 @@
 //! debugging pipe attachment, launch, supervision, and graceful shutdown).
 
 mod arguments;
-pub(crate) use arguments::{is_host_window_user_agent, wpt_base_arguments};
+pub(crate) use arguments::{LaunchMode, is_host_window_user_agent, wpt_base_arguments};
 mod gui_session;
 #[cfg(target_os = "linux")]
 mod headful;
@@ -538,9 +538,10 @@ fn exit_of(status: std::process::ExitStatus) -> BrowserExit {
 pub(crate) async fn launch(
     (run, on): (&BrowserRun, &RunIdentity),
     (launcher, home, pins): (&Launcher, &Home, &Pins),
-    (number, window, relay_authority, gpc_feature, profile, custom_user_agent): (
+    (number, window, mode, relay_authority, gpc_feature, profile, custom_user_agent): (
         u64,
         Window,
+        LaunchMode,
         Option<&str>,
         bool,
         Option<&crate::profile_directory::ProfileDirectory>,
@@ -580,7 +581,7 @@ pub(crate) async fn launch(
         on,
         settings,
         &data_folder,
-        (headless, shell.is_some(), user_agent.as_deref()),
+        (headless, shell.is_some(), user_agent.as_deref(), mode),
         (sandbox, gpc_feature),
         relay_authority,
         profile,
@@ -826,7 +827,7 @@ async fn command_line(
     on: &RunIdentity,
     settings: Option<&Resolved>,
     data_folder: &Path,
-    (headless, headless_shell, user_agent): (bool, bool, Option<&str>),
+    (headless, headless_shell, user_agent, mode): (bool, bool, Option<&str>, LaunchMode),
     (sandbox, gpc_feature): (bool, bool),
     relay_authority: Option<&str>,
     profile: Option<&crate::profile_directory::ProfileDirectory>,
@@ -861,6 +862,7 @@ async fn command_line(
             },
             None => arguments::ProfileMode::Fresh,
         },
+        mode,
     });
     for warning in &built.warnings {
         tracing::warn!(%warning, "the Run's browser launches degraded");

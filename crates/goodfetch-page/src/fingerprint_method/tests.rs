@@ -597,6 +597,22 @@ fn wpt_launch_args_carry_engine_flags_without_per_process_arguments(#[case] meth
         "{method} missing engine launch flag: {args:?}"
     );
     assert!(
+        args.contains(&"--disable-extensions"),
+        "{method} missing engine launch flag: {args:?}"
+    );
+    for omitted in [
+        "--disable-popup-blocking",
+        "--disable-ipc-flooding-protection",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+    ] {
+        assert!(
+            !args.contains(&omitted),
+            "{method} WPT stealth launch args must omit {omitted}: {args:?}"
+        );
+    }
+    assert!(
         args.contains(&"--webrtc-ip-handling-policy=disable_non_proxied_udp"),
         "{method} missing engine launch flag: {args:?}"
     );

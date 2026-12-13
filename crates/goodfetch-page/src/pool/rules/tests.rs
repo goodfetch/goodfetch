@@ -19,7 +19,7 @@ use super::{
     Limits, Opens, Placement, Recycle, Seats, Stage, Use, WarmUp, leaves, place, recycle,
     recycle_pages,
 };
-use crate::cdp::launch::Window;
+use crate::cdp::launch::{LaunchMode, Window};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -587,6 +587,7 @@ fn seats(contexts: u64, retiring: bool, own: bool) -> Seats {
         retiring,
         own,
         window: Window::Headless,
+        mode: LaunchMode::Standard,
     }
 }
 
@@ -603,7 +604,11 @@ fn a_session_shares_the_first_browser_of_its_run_with_room_or_gets_a_new_one(
     #[case] expected: Option<u64>,
 ) {
     assert_eq!(
-        place(browsers, (placement, Window::Headless), &defaults()),
+        place(
+            browsers,
+            (placement, Window::Headless, LaunchMode::Standard),
+            &defaults()
+        ),
         expected
     );
 }
@@ -628,7 +633,40 @@ fn a_session_goes_only_to_a_browser_of_its_window(
     )];
 
     assert_eq!(
-        place(browsers, (Placement::Shared, session), &defaults()),
+        place(
+            browsers,
+            (Placement::Shared, session, LaunchMode::Standard),
+            &defaults()
+        ),
+        expected
+    );
+}
+
+/// A `stealth` Session never shares a `standard`-launched browser process,
+/// nor the reverse, so page-observable switches never leak across modes (#4621).
+#[rstest]
+#[case::stealth_shares_stealth(LaunchMode::Stealth, LaunchMode::Stealth, Some(1))]
+#[case::standard_does_not_take_stealth(LaunchMode::Standard, LaunchMode::Stealth, None)]
+#[case::stealth_does_not_take_standard(LaunchMode::Stealth, LaunchMode::Standard, None)]
+fn a_session_goes_only_to_a_browser_of_its_launch_mode(
+    #[case] browser: LaunchMode,
+    #[case] session: LaunchMode,
+    #[case] expected: Option<u64>,
+) {
+    let browsers = vec![(
+        1,
+        Seats {
+            mode: browser,
+            ..seats(0, false, false)
+        },
+    )];
+
+    assert_eq!(
+        place(
+            browsers,
+            (Placement::Shared, Window::Headless, session),
+            &defaults()
+        ),
         expected
     );
 }
@@ -644,12 +682,12 @@ fn a_contexts_per_process_of_zero_still_seats_one_session_a_browser() {
         (
             place(
                 vec![(1, seats(0, false, false))],
-                (Placement::Shared, Window::Headless),
+                (Placement::Shared, Window::Headless, LaunchMode::Standard),
                 &limits
             ),
             place(
                 vec![(1, seats(1, false, false))],
-                (Placement::Shared, Window::Headless),
+                (Placement::Shared, Window::Headless, LaunchMode::Standard),
                 &limits
             ),
         ),

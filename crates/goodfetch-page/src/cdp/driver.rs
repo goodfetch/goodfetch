@@ -98,7 +98,7 @@ use self::popups::{AttachDisposition, EngineCreatingGuard, LentTargetsGuard};
 pub(crate) use self::targets::{mouse_event, pointer_click};
 use super::borrowed::{self, CdpUrl, ConnectError, ConnectedBorrowed};
 use super::failures::call_error;
-use super::launch::{Launcher, Window, launch};
+use super::launch::{LaunchMode, Launcher, Window, launch};
 use super::provider_limits::{PermitOutcome, ProviderLimits, ProviderPermit};
 use super::{FrameId, TargetId};
 use crate::browser_run::BrowserRun;
@@ -2305,6 +2305,7 @@ pub(crate) struct LocalBrowser {
     pins: Pins,
     number: u64,
     window: Window,
+    mode: LaunchMode,
     /// The browser's owner, beside its Run's Sessions (ADR 0146): it
     /// supervises the browser's process, reads its own events and holds
     /// every task started for it, so its stop closes the browser and ends
@@ -2341,7 +2342,7 @@ impl LocalBrowser {
         (run, launcher): (Arc<BrowserRun>, Launcher),
         home: Home,
         pins: Pins,
-        (number, window): (u64, Window),
+        (number, window, mode): (u64, Window, LaunchMode),
         authority: Option<Arc<Authority>>,
         (gpc, profile, user_agent): (
             bool,
@@ -2358,6 +2359,7 @@ impl LocalBrowser {
             pins,
             number,
             window,
+            mode,
             owner,
             close_browser: CancellationToken::new(),
             state,
@@ -2492,6 +2494,7 @@ impl Connect for LocalBrowser {
                     (
                         self.number,
                         self.window,
+                        self.mode,
                         self.authority.as_deref().map(Authority::spki_sha256),
                         self.gpc,
                         self.profile.as_ref(),

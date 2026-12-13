@@ -56,7 +56,7 @@ export function phaseExceeded(
     fix,
     limit,
     details: {
-      elapsed: Date.now() - startedAt,
+      elapsed: Math.max(0, Date.now() - startedAt),
       waited_for: waitedFor,
     },
   });
@@ -226,6 +226,8 @@ interface Waiting {
   readonly again: (() => Resent) | undefined;
   /** Its timeout, which fails it while the Client holds it back; `undefined` for none. */
   readonly deadline: HeldDeadline | undefined;
+  /** The exact request first dispatched on the wire, preserved across a permitted resend. */
+  dispatched: Uint8Array | undefined;
 }
 
 /**
@@ -253,6 +255,13 @@ function heldDeadline(
   }
   const startedAt = Date.now();
   if (deadline.value !== undefined) {
+    if (
+      typeof deadline.value !== "number" ||
+      !Number.isSafeInteger(deadline.value) ||
+      deadline.value < 1
+    ) {
+      return undefined;
+    }
     const limit = {
       key: deadline.key,
       value: deadline.value,
@@ -263,7 +272,10 @@ function heldDeadline(
   }
   const setting = settings.get(deadline.key);
   const value = setting?.value;
-  return setting === undefined || typeof value !== "number"
+  return setting === undefined ||
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 1
     ? undefined
     : { limit: { ...setting, value }, own: false, startedAt };
 }
@@ -327,6 +339,8 @@ interface Queued {
   readonly notes: Uint8Array[];
   /** A call the program gave its own timeout, sent with what is left of it. */
   readonly timed?: Timed | undefined;
+  /** The deadline bounding this queued wait, checked again at dispatch if a timer fires late. */
+  readonly deadline?: HeldDeadline | undefined;
 }
 
 /** The id a notification's params name, such as a `$/credit`'s call. */
@@ -537,6 +551,7 @@ export class Channel {
         notified: options.notified,
         again,
         deadline,
+        dispatched: undefined,
       });
     });
     let result = answer;
@@ -560,7 +575,12 @@ export class Channel {
     } else {
       const timed =
         deadline?.own === true && isRecord(params) ? { method, params, deadline } : undefined;
-      this.#enqueue(id, method, { request, timer: undefined, notes: [], timed }, deadline);
+      this.#enqueue(
+        id,
+        method,
+        { request, timer: undefined, notes: [], timed, deadline },
+        deadline,
+      );
     }
     if (signal === undefined) {
       return { id, result: answer };
@@ -590,7 +610,9 @@ export class Channel {
         return { request: encodeMessage({ id, method, params }), notes };
       };
     }
-    return notified === undefined ? () => ({ request, notes: [] }) : undefined;
+    return notified === undefined
+      ? () => ({ request: this.#waiting.get(id)?.dispatched ?? request, notes: [] })
+      : undefined;
   }
 
   /**
@@ -609,6 +631,7 @@ export class Channel {
         notified: undefined,
         again: undefined,
         deadline: undefined,
+        dispatched: undefined,
       });
     });
     this.#dispatch(id, request);
@@ -635,6 +658,10 @@ export class Channel {
 
   /** Sends the call `id`, which holds a place in flight until it is answered. */
   #dispatch(id: MessageId, request: Uint8Array): void {
+    const waiting = this.#waiting.get(id);
+    if (waiting !== undefined) {
+      waiting.dispatched = request;
+    }
     this.#inFlight.add(id);
     this.#write(request);
   }
@@ -732,11 +759,34 @@ export class Channel {
       if (next.done === true) {
         return;
       }
-      const [id, { request, notes, timed }] = next.value;
+      const [id, { request, notes, timed, deadline }] = next.value;
+      const waiting = this.#waiting.get(id);
+      if (deadline !== undefined && waiting !== undefined) {
+        const remaining = deadline.startedAt + deadline.limit.value - Date.now();
+        if (remaining <= 0) {
+          this.#expire(id, waiting.method, deadline);
+          continue;
+        }
+      }
       this.#unqueue(id);
       this.#dispatch(id, timed === undefined ? request : withTimeLeft(id, timed, request));
       for (const note of notes) {
         this.#write(note);
+      }
+    }
+  }
+
+  /** Fails any queued calls whose deadline already passed while held for reconnect. */
+  #expireLateHeld(): void {
+    const now = Date.now();
+    for (const [id, { deadline }] of this.#queued) {
+      const waiting = this.#waiting.get(id);
+      if (
+        deadline !== undefined &&
+        waiting !== undefined &&
+        deadline.startedAt + deadline.limit.value - now <= 0
+      ) {
+        this.#expire(id, waiting.method, deadline);
       }
     }
   }
@@ -947,6 +997,7 @@ export class Channel {
       const attempt = await this.#attempt(relinking, left);
       switch (attempt.kind) {
         case "greeted":
+          this.#expireLateHeld();
           this.#held = false;
           this.#drain();
           return { reading: attempt.reading };
@@ -986,8 +1037,14 @@ export class Channel {
         const lost = waiting.notified === undefined ? lostCall() : lostStream();
         waiting.reject(this.#inCall(lost, waiting.method));
       } else {
-        const queued = { request: again.request, timer: undefined, notes: again.notes };
-        this.#enqueue(id, waiting.method, queued, waiting.deadline);
+        const deadline =
+          waiting.deadline === undefined
+            ? undefined
+            : waiting.deadline.own
+              ? waiting.deadline
+              : { ...waiting.deadline, startedAt: Date.now() };
+        const queued = { request: again.request, timer: undefined, notes: again.notes, deadline };
+        this.#enqueue(id, waiting.method, queued, deadline);
       }
     }
     // The calls queued before the drop follow, their timers still running.

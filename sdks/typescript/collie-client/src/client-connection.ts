@@ -1255,10 +1255,9 @@ export class ClientConnection implements AsyncDisposable {
       collieWire.types,
     ) as HelloResult;
     // The engine refuses a call past its cap with `too_many_calls`: the
-    // Channel queues the rest under it (ADR 0038; issue 2529).
-    if (result.maxCallsInFlight !== undefined && result.maxCallsInFlight !== null) {
-      this.#channel.capCallsInFlight(result.maxCallsInFlight);
-    }
+    // Channel queues the rest under it (ADR 0038; issue 2529). When a greeting
+    // announces no cap, leave the Channel uncapped.
+    this.#channel.capCallsInFlight(result.maxCallsInFlight ?? Number.POSITIVE_INFINITY);
     // A call queued under that cap with no timeout of its own waits no
     // longer than its setting's value (ADR 0038; issue 3193).
     this.#channel.boundByTimeoutSettings(result.timeouts ?? []);

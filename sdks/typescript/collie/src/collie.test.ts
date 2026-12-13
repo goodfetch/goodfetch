@@ -286,20 +286,24 @@ describe("connect() over a transport whose writes the engine's side rejects", ()
  * `calls` for `answer`.
  */
 function cappingEngine(
-  cap: number,
+  cap: number | undefined,
   timeouts: readonly unknown[] = [],
 ): {
   transport: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
   calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[];
+  notifications: { readonly method: unknown; readonly params: unknown }[];
   callAt(
     index: number,
   ): Promise<{ readonly id: unknown; readonly method: unknown; readonly params: unknown }>;
   answer(id: unknown, result: unknown): void;
+  fail(id: unknown, error: unknown): void;
+  notify(method: string, params: unknown): void;
   close(): void;
 } {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   const calls: { readonly id: unknown; readonly method: unknown; readonly params: unknown }[] = [];
+  const notifications: { readonly method: unknown; readonly params: unknown }[] = [];
   const waiting: {
     readonly index: number;
     readonly resolve: (call: {
@@ -317,6 +321,10 @@ function cappingEngine(
   };
   const reply = (id: unknown, result: unknown): void =>
     replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`));
+  const fail = (id: unknown, error: unknown): void =>
+    replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id, error })}\n`));
+  const notify = (method: string, params: unknown): void =>
+    replies?.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`));
   const readable = new ReadableStream<Uint8Array>({
     start(controller) {
       replies = controller;
@@ -330,21 +338,25 @@ function cappingEngine(
       const lines = decoder.decode(bytes).split("\n");
       for (const line of lines.filter((text) => text !== "")) {
         const message: unknown = JSON.parse(line);
-        if (typeof message !== "object" || message === null || !("id" in message)) {
+        if (typeof message !== "object" || message === null) {
           continue;
         }
         const method = "method" in message ? message.method : undefined;
+        const params = "params" in message ? message.params : undefined;
+        if (!("id" in message)) {
+          notifications.push({ method, params });
+          continue;
+        }
         if (method === "hello") {
           reply(message.id, {
             protocol_version: "0.1",
             product: "collie",
             product_version: "0.0.0",
             engine_instance: "0123456789abcdef",
-            max_calls_in_flight: cap,
+            ...(cap === undefined ? {} : { max_calls_in_flight: cap }),
             timeouts,
           });
         } else {
-          const params = "params" in message ? message.params : undefined;
           calls.push({ id: message.id, method, params });
           for (let index = waiting.length - 1; index >= 0; index -= 1) {
             const waiter = waiting[index];
@@ -369,7 +381,16 @@ function cappingEngine(
       waiting.push({ index, resolve });
     });
   };
-  return { transport: { readable, writable }, calls, callAt, answer: reply, close: closeReplies };
+  return {
+    transport: { readable, writable },
+    calls,
+    notifications,
+    callAt,
+    answer: reply,
+    fail,
+    notify,
+    close: closeReplies,
+  };
 }
 
 /** Answers with `result` the call `engine` reads in place `index`, once it is sent. */
@@ -491,6 +512,259 @@ describe("a Connection whose engine caps its calls in flight", () => {
         details: { waited_for: "calls_in_flight" },
       });
       expect(engine.calls.map((call) => call.method)).toEqual(["run.start", "run.list"]);
+    },
+  );
+
+  test("handles out-of-order replies under a higher cap, control traffic under load, and greetings without a cap", async () => {
+    const capped = cappingEngine(2);
+    const collie = await connectOver(capped.transport);
+    onTestFinished(async () => {
+      capped.close();
+      await collie.close().catch(() => undefined);
+    });
+    const abortFirst = new AbortController();
+    const first = failure(collie.call("run.list", {}, { signal: abortFirst.signal }));
+    const second = collie.call("run.list", {});
+    const third = collie.call("run.list", {});
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(capped.calls).toHaveLength(2);
+
+    // Out-of-order reply frees a place for the third call; $/cancel still flows while full.
+    capped.answer(capped.calls[1]?.id, { runs: ["second"] });
+    await expect(second).resolves.toEqual({ runs: ["second"] });
+    await capped.callAt(2);
+    abortFirst.abort();
+    await first;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(capped.notifications).toContainEqual(
+      expect.objectContaining({ method: "$/cancel", params: { id: capped.calls[0]?.id } }),
+    );
+    capped.answer(capped.calls[0]?.id, { runs: [] });
+    capped.answer(capped.calls[2]?.id, { runs: ["third"] });
+    await expect(third).resolves.toEqual({ runs: ["third"] });
+
+    // A greeting that announces no cap imposes no client-side cap.
+    const uncapped = cappingEngine(undefined);
+    const open = await connectOver(uncapped.transport);
+    onTestFinished(async () => {
+      uncapped.close();
+      await open.close().catch(() => undefined);
+    });
+    const burst = [open.call("run.list", {}), open.call("run.list", {}), open.call("run.list", {})];
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(uncapped.calls).toHaveLength(3);
+    for (const call of uncapped.calls) {
+      uncapped.answer(call.id, { runs: [] });
+    }
+    await Promise.all(burst);
+  });
+
+  test("sends 600 ms after waiting 400 ms of 1,000 ms, leaves default-bounded calls their full engine setting, preserves Run lifetime, and never retries too_many_calls", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const navigation = { key: "timeout.navigation", value: 1_000, layer: "user_configuration" };
+      const engine = cappingEngine(1, [navigation]);
+      const collie = await connectOver(engine.transport);
+      onTestFinished(async () => {
+        engine.close();
+        await collie.close().catch(() => undefined);
+      });
+      const starting = collie.start();
+      await answerCall(engine, 0, {
+        run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
+        lifecycle: "running",
+        needs: "collie",
+        started_as: "new",
+      });
+      const run = await starting;
+      const page = pageOf(run, "page-1", "session-1", new AbortController().signal);
+
+      // Explicit 1,000 ms timeout queued for 400 ms dispatches with 600 ms.
+      const hold1 = collie.call("run.list", {});
+      const explicitGoto = page.goto("https://explicit.test/", { timeout: 1_000 });
+      await vi.advanceTimersByTimeAsync(400);
+      await answerCall(engine, 1, { runs: [] });
+      await hold1;
+      const sentExplicit = await engine.callAt(2);
+      expect(sentExplicit.params).toMatchObject({ timeout: 600 });
+      engine.answer(sentExplicit.id, {});
+      await explicitGoto;
+
+      // Default-bounded call waits 400 ms (< 1,000 ms) and dispatches WITHOUT a wire timeout.
+      const hold2 = collie.call("run.list", {});
+      const defaultGoto = page.goto("https://default.test/");
+      await vi.advanceTimersByTimeAsync(400);
+      await answerCall(engine, 3, { runs: [] });
+      await hold2;
+      const sentDefault = await engine.callAt(4);
+      expect(sentDefault.params).not.toHaveProperty("timeout");
+      engine.answer(sentDefault.id, {});
+      await defaultGoto;
+
+      // Run start timeout is the Run lifetime, not shortened or expired by queue wait.
+      const hold3 = collie.call("run.list", {});
+      const secondRun = collie.start({ timeout: 1_000 });
+      await vi.advanceTimersByTimeAsync(1_500);
+      await answerCall(engine, 5, { runs: [] });
+      await hold3;
+      const sentStart = await engine.callAt(6);
+      expect(sentStart.method).toBe("run.start");
+      expect(sentStart.params).toMatchObject({ timeout: 1_000 });
+      engine.answer(sentStart.id, {
+        run_id: "01ke6p4ym0j8x3v5wq2rtbn7hd",
+        lifecycle: "running",
+        needs: "collie",
+        started_as: "new",
+      });
+      await secondRun;
+
+      // too_many_calls is surfaced directly without automatic retry.
+      const refused = failure(collie.call("run.list", {}));
+      const sentRefused = await engine.callAt(7);
+      engine.fail(sentRefused.id, {
+        code: -32000,
+        message: "too many calls in flight",
+        data: { code: "too_many_calls", group: "unavailable", retryable: true, max: 1 },
+      });
+      expect(await refused).toMatchObject({ code: "too_many_calls" });
+      expect(engine.calls).toHaveLength(8);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test(
+    "admits one oversized message when no bytes wait, refuses excess unsent with connection_overloaded, and isolates a slow listener through logging",
+    { tags: ["error:connection_overloaded"] },
+    async () => {
+      const engine = cappingEngine(1);
+      const logged: { readonly message: string; readonly error?: unknown }[] = [];
+      const collie = await connectOver(engine.transport, {
+        settings: {
+          connection: { maxQueuedWriteBytes: 64, maxListenerQueue: 2 },
+        },
+        logger: {
+          debug() {},
+          info() {},
+          warn(message, fields) {
+            logged.push({ message, error: fields?.["error"] });
+          },
+          error(message, fields) {
+            logged.push({ message, error: fields?.["error"] });
+          },
+        },
+      });
+      onTestFinished(async () => {
+        engine.close();
+        await collie.close().catch(() => undefined);
+      });
+
+      // While no bytes wait, one message larger than 64 bytes is admitted.
+      const first = collie.call("run.list", { pad: "x".repeat(128) });
+      await engine.callAt(0);
+      await new Promise((resolve) => setImmediate(resolve));
+      // Now #queuedWriteBytes is 0 again; queueing one message > 64 bytes is admitted,
+      // and a further call while bytes wait fails unsent with connection_overloaded.
+      const queued = collie.call("run.list", { pad: "y".repeat(80) });
+      const overloaded = await failure(collie.call("run.list", { pad: "z".repeat(10) }));
+      expect(overloaded).toMatchObject({
+        code: "connection_overloaded",
+        details: { bound: "queued_write_bytes", value: 64 },
+      });
+      expect(engine.calls).toHaveLength(1);
+      engine.answer(engine.calls[0]?.id, { runs: [] });
+      await first;
+      await answerCall(engine, 1, { runs: [] });
+      await queued;
+
+      // Slow published listener overflows its 2-event queue and logs without blocking other calls.
+      const subEngine = cappingEngine(4);
+      const subLogged: { readonly message: string; readonly error?: unknown }[] = [];
+      const subCollie = await connectOver(subEngine.transport, {
+        settings: { connection: { maxListenerQueue: 2 } },
+        logger: {
+          debug() {},
+          info() {},
+          warn(message, fields) {
+            subLogged.push({ message, error: fields?.["error"] });
+          },
+          error(message, fields) {
+            subLogged.push({ message, error: fields?.["error"] });
+          },
+        },
+      });
+      onTestFinished(async () => {
+        subEngine.close();
+        await subCollie.close().catch(() => undefined);
+      });
+      const startRun = subCollie.start();
+      await answerCall(subEngine, 0, {
+        run_id: "01ke6p4ym0j8x3v5wq2rtbn7hc",
+        lifecycle: "running",
+        needs: "collie",
+        started_as: "new",
+      });
+      const run = await startRun;
+      const openSession = run.newSession();
+      await answerCall(subEngine, 1, { session_id: "session-1" });
+      const session = await openSession;
+      let releaseListener: (() => void) | undefined;
+      const blocked = new Promise<void>((resolve) => {
+        releaseListener = resolve;
+      });
+      const seen: unknown[] = [];
+      const sub = session.on("page", (p) => {
+        seen.push(p);
+        return blocked;
+      });
+      const subscribeCall = await subEngine.callAt(2);
+      expect(subscribeCall.method).toBe("events.subscribe");
+      subEngine.notify("$/events", {
+        id: subscribeCall.id,
+        events: [
+          {
+            position: 1,
+            event: "session.page",
+            data: { session_id: "session-1", page_id: "p1" },
+          },
+          {
+            position: 2,
+            event: "session.page",
+            data: { session_id: "session-1", page_id: "p2" },
+          },
+          {
+            position: 3,
+            event: "session.page",
+            data: { session_id: "session-1", page_id: "p3" },
+          },
+          {
+            position: 4,
+            event: "session.page",
+            data: { session_id: "session-1", page_id: "p4" },
+          },
+        ],
+      });
+      // Other calls still make progress while the slow listener is blocked.
+      const otherCall = subCollie.call("run.list", {});
+      const otherSent = await subEngine.callAt(4);
+      subEngine.answer(otherSent.id, { runs: ["still-moving"] });
+      await expect(otherCall).resolves.toEqual({ runs: ["still-moving"] });
+
+      releaseListener?.();
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(seen).toHaveLength(2);
+      expect(
+        subLogged.some(
+          (entry) =>
+            typeof entry.error === "object" &&
+            entry.error !== null &&
+            "code" in entry.error &&
+            entry.error.code === "listener_events_lost",
+        ),
+      ).toBe(true);
+      sub.close();
+      subEngine.answer(subscribeCall.id, {});
     },
   );
 });

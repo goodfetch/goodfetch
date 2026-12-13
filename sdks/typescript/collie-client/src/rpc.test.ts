@@ -618,6 +618,236 @@ describe("a Channel under the engine's cap on calls in flight", () => {
       expect(engine.written).toHaveLength(1);
     },
   );
+
+  test(
+    "checks elapsed time at dispatch even when timer callbacks are late, failing expired explicit and default-bounded calls unsent",
+    { tags: ["error:deadline_exceeded"] },
+    async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      try {
+        const engine = playedEngine();
+        const channel = openedChannel(engine);
+        channel.capCallsInFlight(1);
+        channel.boundByTimeoutSettings([
+          { key: "timeout.navigation", value: 500, layer: "user_configuration" },
+        ]);
+        const first = channel.call("sample.echo", {});
+        const explicitExpired = failure(
+          channel.call(
+            "page.goto",
+            { url: "https://expired-explicit.test", timeout: 1_000 },
+            { deadline: { key: "timeout.navigation", value: 1_000 } },
+          ),
+        );
+        const defaultExpired = failure(
+          channel.call(
+            "page.goto",
+            { url: "https://expired-default.test" },
+            { deadline: { key: "timeout.navigation", value: undefined } },
+          ),
+        );
+        const stillEligible = channel.call(
+          "page.goto",
+          { url: "https://eligible.test", timeout: 2_000 },
+          { deadline: { key: "timeout.navigation", value: 2_000 } },
+        );
+
+        // Move the clock past the first two deadlines without firing timers (late callbacks).
+        vi.setSystemTime(Date.now() + 1_000);
+        engine.send({ id: 0, result: "first" });
+        await first;
+        await settled();
+
+        const [explicitErr, defaultErr] = await Promise.all([explicitExpired, defaultExpired]);
+        expect(explicitErr).toMatchObject({
+          code: "deadline_exceeded",
+          limit: { key: "timeout.navigation", value: 1_000, layer: "run", origin: "argument" },
+          details: { waited_for: "calls_in_flight" },
+        });
+        expect(defaultErr).toMatchObject({
+          code: "deadline_exceeded",
+          limit: { key: "timeout.navigation", value: 500, layer: "user_configuration" },
+          details: { waited_for: "calls_in_flight" },
+        });
+
+        // Only call 0 and the eligible call 3 were ever sent; expired calls stayed unsent.
+        expect(engine.written).toHaveLength(2);
+        const sent = engine.written[1];
+        const params = isRecord(sent) && isRecord(sent["params"]) ? sent["params"] : {};
+        expect(sent).toMatchObject({ id: 3 });
+        expect(params["url"]).toBe("https://eligible.test");
+        expect(params["timeout"]).toBe(1_000);
+
+        engine.send({ id: 3, result: "navigated" });
+        await expect(stillEligible).resolves.toBe("navigated");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test("rounds a positive sub-millisecond remainder up to 1 ms and preserves invalid explicit timeouts for engine validation", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const engine = playedEngine();
+      const channel = openedChannel(engine);
+      channel.capCallsInFlight(1);
+      const first = channel.call("sample.echo", {});
+      const nearExpiry = channel.call(
+        "page.goto",
+        { url: "https://near.test", timeout: 1_000 },
+        { deadline: { key: "timeout.navigation", value: 1_000 } },
+      );
+      const zeroRaw = channel.call(
+        "page.goto",
+        { url: "https://zero.test", timeout: 0 },
+        { deadline: { key: "timeout", value: 0 } },
+      );
+
+      vi.setSystemTime(Date.now() + 999.4);
+      engine.send({ id: 0, result: "first" });
+      await first;
+      await settled();
+
+      const sentNear = engine.written[1];
+      const nearParams =
+        isRecord(sentNear) && isRecord(sentNear["params"]) ? sentNear["params"] : {};
+      expect(nearParams["timeout"]).toBe(1);
+
+      engine.send({ id: 1, result: "near" });
+      await expect(nearExpiry).resolves.toBe("near");
+      await settled();
+
+      const sentZero = engine.written[2];
+      const zeroParams =
+        isRecord(sentZero) && isRecord(sentZero["params"]) ? sentZero["params"] : {};
+      expect(zeroParams["timeout"]).toBe(0);
+      engine.send({ id: 2, result: "validated" });
+      await expect(zeroRaw).resolves.toBe("validated");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("preserves the reduced wire timeout across a permitted resend after queued dispatch and respects the new cap", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const [first, second] = [playedEngine(), playedEngine()];
+      const closing = new AbortController();
+      const channel = new Channel(first.transport, owner);
+      channel.capCallsInFlight(1);
+      channel.relinkWith({
+        resends: (method) => method === "run.report" || method === "page.goto",
+        within: 30_000,
+        signal: closing.signal,
+        reopen: () => Promise.resolve(second.transport),
+        greet: async (call) => {
+          await call("hello", { protocol_version: "1" });
+          channel.capCallsInFlight(1);
+        },
+        gaveUp: (cause) => new ConnectionLostError("reconnect failed", { cause }),
+      });
+
+      const holding = channel.call("run.report", {});
+      const queuedRead = channel.call(
+        "page.goto",
+        { url: "https://example.test", timeout: 1_000 },
+        { deadline: { key: "timeout.navigation", value: 1_000 } },
+      );
+      const queuedSecond = channel.call("run.report", { second: true });
+
+      await vi.advanceTimersByTimeAsync(400);
+      first.send({ id: 0, result: "held" });
+      await expect(holding).resolves.toBe("held");
+      await settled();
+
+      // First wire dispatch after 400 ms wait carries 600 ms.
+      const firstSent = first.written[1];
+      const firstParams =
+        isRecord(firstSent) && isRecord(firstSent["params"]) ? firstSent["params"] : {};
+      expect(firstParams["timeout"]).toBe(600);
+
+      // Drop the socket after that write and reopen 250 ms later (t = 650 < 1000).
+      first.end();
+      await vi.advanceTimersByTimeAsync(250);
+      await settled();
+      const hello = second.written[0];
+      if (!isRecord(hello) || typeof hello["id"] !== "number") {
+        throw new Error("expected hello on second link");
+      }
+      second.send({ id: hello["id"], result: { protocol_version: "1" } });
+      await settled();
+
+      // Respects the new cap of 1: only the resent page.goto goes out, still carrying 600 ms.
+      expect(second.written).toHaveLength(2);
+      const resent = second.written[1];
+      const resentParams = isRecord(resent) && isRecord(resent["params"]) ? resent["params"] : {};
+      expect(resent).toMatchObject({ id: 1, method: "page.goto" });
+      expect(resentParams["timeout"]).toBe(600);
+
+      second.send({ id: 1, result: "resent-ok" });
+      await expect(queuedRead).resolves.toBe("resent-ok");
+      await settled();
+
+      expect(second.written).toHaveLength(3);
+      expect(second.written[2]).toMatchObject({ id: 2, method: "run.report" });
+      second.send({ id: 2, result: "second-ok" });
+      await expect(queuedSecond).resolves.toBe("second-ok");
+
+      closing.abort();
+      second.end();
+      await channel.ended;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("releases a cancelled in-flight place once on normal completion or engine_panicked", async () => {
+    const engine = playedEngine();
+    const channel = openedChannel(engine);
+    channel.capCallsInFlight(1);
+
+    // Case 1: cancel races with normal answer; next call sends exactly once.
+    const abort1 = new AbortController();
+    const first = failure(channel.call("sample.echo", { n: 1 }, { signal: abort1.signal }));
+    await engine.next();
+    const second = channel.call("sample.echo", { n: 2 });
+    abort1.abort(new CallCancelledError("cancelled"));
+    await first;
+    await engine.next(); // $/cancel
+    await settled();
+    expect(engine.written).toHaveLength(2);
+
+    engine.send({ id: 0, result: "late-normal" });
+    await engine.next();
+    expect(engine.written.filter((m) => isRecord(m) && m["id"] === 1)).toHaveLength(1);
+
+    // Case 2: cancel races with engine_panicked; next call sends exactly once.
+    const abort2 = new AbortController();
+    const third = failure(channel.call("sample.echo", { n: 3 }, { signal: abort2.signal }));
+    const fourth = channel.call("sample.echo", { n: 4 });
+    engine.send({ id: 1, result: "second-ok" });
+    await expect(second).resolves.toBe("second-ok");
+    await engine.next(); // id 2 dispatched
+    abort2.abort(new CallCancelledError("cancelled"));
+    await third;
+    await engine.next(); // $/cancel for id 2
+    await settled();
+    expect(engine.written.filter((m) => isRecord(m) && m["id"] === 3)).toHaveLength(0);
+
+    engine.send({
+      id: 2,
+      error: {
+        code: -32000,
+        message: "engine panicked",
+        data: { code: "engine_panicked", group: "internal", retryable: false },
+      },
+    });
+    await engine.next(); // id 3 dispatched once
+    expect(engine.written.filter((m) => isRecord(m) && m["id"] === 3)).toHaveLength(1);
+    engine.send({ id: 3, result: "fourth-ok" });
+    await expect(fourth).resolves.toBe("fourth-ok");
+  });
 });
 
 /** A Channel to `engine` whose owner serves `crawl_request.handle` with `served`, and no other method. */

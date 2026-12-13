@@ -25,6 +25,7 @@ use std::time::Duration;
 use chacha20::ChaCha20Rng;
 use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::backend::HostBackend;
 use crate::bricks::resolve_target;
@@ -62,6 +63,139 @@ pub const DEFAULT_AA_BLOCKS: u32 = 15;
 /// Number of sign-flip A/A replicates evaluated through the production
 /// `Standing` evaluator (`0/299` calibration target, `#4455`).
 pub const AA_CALIBRATION_REPLICATES: usize = 299;
+
+/// Minimum confirmatory paired-block floor enforced for `#4178` / `#4179` plans (`B >= 12`).
+pub const MIN_CONFIRMATORY_CALIBRATION_BLOCKS: u32 = 12;
+
+/// Fail-closed plan verification errors for `#4178` strict A/A calibration (`#4791`).
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CalibrationPlanError {
+    /// Fewer than `299` A/A evaluations were executed.
+    #[error("strict calibration requires >= {required} A/A evaluations (got {tested})")]
+    InsufficientReplicates {
+        /// Number of A/A replicates actually evaluated.
+        tested: usize,
+        /// Minimum required replicates (`299`).
+        required: usize,
+    },
+    /// One or more false positives occurred in the A/A calibration evaluations.
+    #[error(
+        "strict calibration requires 0/{tested} false positives (got {false_positives}/{tested})"
+    )]
+    NonZeroFalsePositives {
+        /// Observed false positives.
+        false_positives: usize,
+        /// Total A/A replicates evaluated.
+        tested: usize,
+    },
+    /// Observed unflipped A/A Standing was a directional false positive (`Ahead` or `Behind`).
+    #[error("observed A/A Standing was directional false positive `{standing:?}`")]
+    ObservedStandingFalsePositive {
+        /// Observed directional Standing verdict.
+        standing: StandingVerdict,
+    },
+    /// Strict-exclusive A/A data contained `invalidated_host` blocks.
+    #[error("strict calibration recorded {count} invalidated_host block(s) (must be 0)")]
+    InvalidatedHostBlocks {
+        /// Count of host-invalidated blocks.
+        count: usize,
+    },
+    /// Planned paired block count `B` falls short of `max(12, confirmatory_block_floor(m, alpha), variance_blocks)`.
+    #[error(
+        "planned paired blocks B={planned} < required {required} (min=12, claims_floor={claims_floor}, variance_blocks={variance_blocks})"
+    )]
+    InsufficientPairedBlocks {
+        /// Configured paired block count.
+        planned: u32,
+        /// Required effective block floor.
+        required: u32,
+        /// Floor from `ceil(log2(2m / alpha))` for the planned claims.
+        claims_floor: u32,
+        /// Variance-sized paired block requirement.
+        variance_blocks: u32,
+    },
+    /// Underlying [`CalibrationConfig`] validation failed.
+    #[error("invalid calibration config: {detail}")]
+    InvalidConfig {
+        /// Validation failure detail.
+        detail: String,
+    },
+}
+
+/// Verifies strict `#4178` A/A calibration and paired-block plan requirements (`#4791`):
+/// - zero false positives across at least `299` evaluations (`0/299`)
+/// - zero observed directional false positives and zero `invalidated_host` blocks
+/// - paired block count `B >= max(12, ceil(log2(2m / alpha)), derived_params.blocks)`
+///
+/// Returns the required effective paired-block floor on success.
+///
+/// # Errors
+///
+/// Returns [`CalibrationPlanError`] if any strict calibration or block-floor invariant fails.
+pub fn verify_strict_calibration_plan(
+    aa: &IntraBinaryAaResult,
+    derived_params: &DerivedCalibrationParams,
+    config: &CalibrationConfig,
+    planned_claims: usize,
+) -> Result<u32, CalibrationPlanError> {
+    verify_aa_zero_of_299(aa)?;
+    config
+        .validate()
+        .map_err(|err| CalibrationPlanError::InvalidConfig {
+            detail: err.to_string(),
+        })?;
+    let claims_floor =
+        u32::try_from(confirmatory_block_floor(planned_claims, config.alpha)).unwrap_or(u32::MAX);
+    let variance_blocks = derived_params.blocks;
+    let required = MIN_CONFIRMATORY_CALIBRATION_BLOCKS
+        .max(claims_floor)
+        .max(variance_blocks);
+    if config.blocks < required {
+        return Err(CalibrationPlanError::InsufficientPairedBlocks {
+            planned: config.blocks,
+            required,
+            claims_floor,
+            variance_blocks,
+        });
+    }
+    Ok(required)
+}
+
+/// Validates the strict `0/299` A/A evaluation requirement shared by `#4178` and `#4179`.
+///
+/// # Errors
+///
+/// Returns [`CalibrationPlanError`] if fewer than `299` evaluations ran, any false positive
+/// occurred, or any host-invalidated block was retained.
+pub fn verify_aa_zero_of_299(aa: &IntraBinaryAaResult) -> Result<(), CalibrationPlanError> {
+    if aa.replicates_tested < AA_CALIBRATION_REPLICATES {
+        return Err(CalibrationPlanError::InsufficientReplicates {
+            tested: aa.replicates_tested,
+            required: AA_CALIBRATION_REPLICATES,
+        });
+    }
+    if matches!(
+        aa.observed_standing,
+        StandingVerdict::Ahead | StandingVerdict::Behind
+    ) {
+        return Err(CalibrationPlanError::ObservedStandingFalsePositive {
+            standing: aa.observed_standing,
+        });
+    }
+    if aa.false_positives > 0 || !aa.zero_false_positives_target_met {
+        return Err(CalibrationPlanError::NonZeroFalsePositives {
+            false_positives: aa.false_positives,
+            tested: aa.replicates_tested,
+        });
+    }
+    if aa.invalidated_host_blocks > 0 {
+        return Err(CalibrationPlanError::InvalidatedHostBlocks {
+            count: aa.invalidated_host_blocks,
+        });
+    }
+    Ok(())
+}
 
 /// Default deterministic Layer 1 brick executed by live `calibrate-aa` probes.
 pub const DEFAULT_AA_PROBE_BRICK: &str = "parse-extract/dom-query-tree";
@@ -834,9 +968,21 @@ pub fn run_calibration_self_checks(
 ) -> CalibrationSelfCheck {
     let mut failures = Vec::new();
 
-    let false_positive_rate_ok =
-        aa.false_positive_rate_within_alpha && aa.zero_false_positives_target_met;
+    let false_positive_rate_ok = aa.replicates_tested >= AA_CALIBRATION_REPLICATES
+        && aa.false_positives == 0
+        && !matches!(
+            aa.observed_standing,
+            StandingVerdict::Ahead | StandingVerdict::Behind
+        )
+        && aa.false_positive_rate_within_alpha
+        && aa.zero_false_positives_target_met;
     if !false_positive_rate_ok {
+        if aa.replicates_tested < AA_CALIBRATION_REPLICATES {
+            failures.push(format!(
+                "Standing A/A calibration evaluated {} replicate(s) (< {} minimum for 0/299 target)",
+                aa.replicates_tested, AA_CALIBRATION_REPLICATES
+            ));
+        }
         if matches!(
             aa.observed_standing,
             StandingVerdict::Ahead | StandingVerdict::Behind
@@ -867,8 +1013,9 @@ pub fn run_calibration_self_checks(
         ));
     }
 
-    let required_floor = derived_params
-        .confirmatory_block_floor
+    let required_floor = MIN_CONFIRMATORY_CALIBRATION_BLOCKS
+        .max(derived_params.confirmatory_block_floor)
+        .max(derived_params.blocks)
         .max(MIN_CALIBRATED_BLOCKS);
     let derived_blocks_ge_floor = derived.blocks >= required_floor;
     if !derived_blocks_ge_floor {

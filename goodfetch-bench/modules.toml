@@ -19,6 +19,7 @@ baseline = [
     "ablation",
     "backend",
     "bricks",
+    "calibrate",
     "calibration",
     "compare",
     "competitor",

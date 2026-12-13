@@ -22,13 +22,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::calibration::{
-    CalibrationConfig, CalibrationConfigError, load_builtin_calibrated, load_builtin_calibration,
-    load_calibrated_from_path,
+    CalibrationConfig, CalibrationConfigError, LiteralMarginBounds, load_builtin_calibrated,
+    load_builtin_calibration, load_calibrated_from_path,
 };
 use crate::collie_actions::{ActionTaskOutcomeKind, ActionTrialVerdict};
 use crate::stats::{
-    ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PairingError, StandingComparison,
-    StandingVerdict, audit_spider_http_claims_primary, compare_campaign_claims,
+    ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PairingError, PrimaryMetric,
+    StandingComparison, StandingVerdict, audit_spider_http_claims_primary, compare_campaign_claims,
 };
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, parse_ndjson};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, audit_trials_provenance, build_views};
@@ -111,6 +111,27 @@ pub struct BehindCompetitorRow {
     pub next_cut: String,
 }
 
+/// Non-blocking rival-only failure surfaced for auditability without vetoing a
+/// Goodfetch Product release (`#4791`, ADR 0025).
+///
+/// A rival-only failure removes the rival's comparative ranking eligibility
+/// (`eligible_for_ranking == false`) without creating a standalone Goodfetch veto.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RivalFailureRow {
+    /// Rival competitor arm identifier.
+    pub competitor: String,
+    /// ADR 0025 family / scenario name.
+    pub family: String,
+    /// Machine-readable failure kind (for example `rival_zero_verified_attempts`,
+    /// `rival_oracle_false_success`, `rival_trial_failure`, `rival_tool_failed`,
+    /// `rival_reported_success_contradicted`, `rival_forced_dispatch_violation`).
+    pub kind: String,
+    /// Always `false`: this rival is ineligible for comparative ranking on the affected cell.
+    pub eligible_for_ranking: bool,
+    /// Actionable human explanation.
+    pub message: String,
+}
+
 /// Explicit owner-approved dated waiver authorizing one acknowledged
 /// performance regression in `release-gate` (`#4704`, ADR 0025 / ADR 0140 R4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,6 +148,73 @@ pub struct RegressionWaiver {
     pub expires_on: String,
     /// Actionable rationale / tracking issue reference for the acknowledged regression.
     pub reason: String,
+}
+
+/// Explicit owner-approved dated decision authorizing promotion when a valid,
+/// complete, calibrated primary `@previous` Standing is `Inconclusive` and the
+/// adverse end of its 95% confidence interval allows a loss strictly beyond
+/// the metric's literal reference-relative margin (`#4791`, ADR 0025).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InconclusivePromotionDecision {
+    /// Goodfetch Product name (`collie` or `foxhound`).
+    pub product: String,
+    /// ADR 0025 family name covered by this decision.
+    pub family: String,
+    /// Optional primary metric scope (`None` applies to any primary metric in `(product, family)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_metric: Option<PrimaryMetric>,
+    /// Approving owner identity (must be non-empty).
+    pub approved_by: String,
+    /// UTC approval date (`YYYY-MM-DD`).
+    pub approved_on: String,
+    /// UTC expiry date (`YYYY-MM-DD`, must be `>= approved_on` and active on the evaluation date).
+    pub expires_on: String,
+    /// Actionable rationale / tracking issue reference explaining why promotion is justified.
+    pub reason: String,
+}
+
+/// Returns `true` when the adverse (lower) 95% CI endpoint on the favorable log-ratio
+/// scale allows a loss strictly beyond `rope_delta` under literal reference-relative
+/// margins (`#4791`, ADR 0025).
+///
+/// At reference `100` and `5%` margin:
+/// - Higher-is-better throughput: `91` (`ln(0.91)`) returns `true`; `95` (`ln(0.95)`) returns `false`.
+/// - Lower-is-better cost: upper endpoint `> 105` (`ln(100 / upper) < -ln(1.05)`) returns `true`;
+///   exactly `105` (`ln(100 / 105)`) returns `false`.
+#[must_use]
+pub fn adverse_ci_endpoint_requires_owner_decision(
+    metric: PrimaryMetric,
+    rope_delta: f64,
+    ci95_log_low: f64,
+) -> bool {
+    LiteralMarginBounds::from_relative_margin(rope_delta, metric.higher_is_better())
+        .adverse_endpoint_exceeds_loss_margin(ci95_log_low)
+}
+
+/// Returns `true` when a valid, complete primary `@previous` [`StandingComparison`]
+/// has `StandingVerdict::Inconclusive` and its 95% CI adverse endpoint allows a loss
+/// strictly beyond the metric's literal reference-relative margin (`#4791`, ADR 0025).
+///
+/// Never triggers for rival comparisons, non-inconclusive standings, invalidated evidence,
+/// or under-powered block counts below `confirmatory_block_floor`.
+#[must_use]
+pub fn inconclusive_previous_requires_owner_decision(standing: &StandingComparison) -> bool {
+    if standing.rival_arm.strip_suffix("@previous") != Some(standing.candidate_arm.as_str()) {
+        return false;
+    }
+    if standing.verdict != StandingVerdict::Inconclusive
+        || !standing.invalidation.is_valid()
+        || standing.blocks_total < standing.confirmatory_block_floor
+    {
+        return false;
+    }
+    standing.ci95_log_low.is_some_and(|ci_low| {
+        adverse_ci_endpoint_requires_owner_decision(
+            standing.primary_metric,
+            standing.rope_delta,
+            ci_low,
+        )
+    })
 }
 
 /// Structured input manifest accepted by `goodfetch-bench release-gate <input>`.
@@ -182,6 +270,10 @@ pub struct ReleaseGateInput {
     /// Explicit owner-approved dated waivers permitting acknowledged regressions (`#4704`).
     #[serde(default)]
     pub regression_waivers: Vec<RegressionWaiver>,
+    /// Explicit owner-approved dated decisions authorizing promotion on an inconclusive
+    /// primary `@previous` Standing whose adverse 95% CI endpoint exceeds the literal margin (`#4791`).
+    #[serde(default)]
+    pub inconclusive_promotion_decisions: Vec<InconclusivePromotionDecision>,
     /// Optional deterministic UTC evaluation date (`YYYY-MM-DD`) used to evaluate
     /// waiver expiry; defaults to today's UTC date when omitted.
     #[serde(default)]
@@ -225,6 +317,10 @@ pub struct ReleaseGateDecision {
     pub blocking_reasons: Vec<BlockingReason>,
     /// Behind-competitor rows for owner acceptance (never block release alone).
     pub behind_competitors: Vec<BehindCompetitorRow>,
+    /// Non-blocking rival-only failures that remove rival eligibility without vetoing
+    /// Goodfetch's release (`#4791`, ADR 0025).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rival_failures: Vec<RivalFailureRow>,
     /// Invalidated cells discovered and propagated.
     pub invalidated_cells: Vec<String>,
     /// Computed ADR 0025 3+1 views for candidate trials.
@@ -318,6 +414,7 @@ pub fn evaluate_release_gate_path(path: &Path, mode: ReleaseGateMode) -> Release
                     message: format!("failed parsing `{}`: {err}", input_file.display()),
                 }],
                 behind_competitors: Vec::new(),
+                rival_failures: Vec::new(),
                 invalidated_cells: Vec::new(),
                 views: Vec::new(),
                 standings: Vec::new(),
@@ -388,6 +485,7 @@ pub fn evaluate_release_gate_input(
 ) -> ReleaseGateDecision {
     let mut blocking = Vec::new();
     let mut behind_competitors = Vec::new();
+    let mut rival_failures = Vec::new();
     let mut invalidated_cells = Vec::new();
     let mut saw_insufficient = false;
     let mut saw_hard_failure = false;
@@ -398,25 +496,32 @@ pub fn evaluate_release_gate_input(
         &mut saw_hard_failure,
     );
 
-    if mode == ReleaseGateMode::Release {
+    let calibration_ok = if mode == ReleaseGateMode::Release {
         let calibration_check = match &input.calibration {
             Some(cfg) => cfg.require_calibrated(),
             None => load_builtin_calibrated().map(|_| ()),
         };
+        let ok = calibration_check.is_ok();
         record_calibration_error(
             calibration_check,
             &mut blocking,
             &mut saw_insufficient,
             &mut saw_hard_failure,
         );
+        ok
     } else if let Some(cfg) = &input.calibration {
+        let check = cfg.validate();
+        let ok = check.is_ok();
         record_calibration_error(
-            cfg.validate(),
+            check,
             &mut blocking,
             &mut saw_insufficient,
             &mut saw_hard_failure,
         );
-    }
+        ok
+    } else {
+        true
+    };
 
     if input.required_products.is_empty() {
         saw_insufficient = true;
@@ -470,6 +575,7 @@ pub fn evaluate_release_gate_input(
                     message: err.to_string(),
                 }],
                 behind_competitors,
+                rival_failures,
                 invalidated_cells,
                 views: Vec::new(),
                 standings: Vec::new(),
@@ -483,6 +589,7 @@ pub fn evaluate_release_gate_input(
         input,
         &views,
         &mut blocking,
+        &mut rival_failures,
         &mut invalidated_cells,
         &mut saw_insufficient,
         &mut saw_hard_failure,
@@ -501,8 +608,10 @@ pub fn evaluate_release_gate_input(
         });
     }
     let action_outcomes = check_action_witness_outcomes(
+        input,
         &active_candidates,
         &mut blocking,
+        &mut rival_failures,
         &mut saw_insufficient,
         &mut saw_hard_failure,
     );
@@ -511,6 +620,7 @@ pub fn evaluate_release_gate_input(
     let standings = evaluate_standings_and_regressions(
         input,
         mode,
+        calibration_ok,
         evaluated_on,
         &mut blocking,
         &mut behind_competitors,
@@ -548,6 +658,7 @@ pub fn evaluate_release_gate_input(
         mode,
         blocking_reasons: blocking,
         behind_competitors,
+        rival_failures,
         invalidated_cells,
         views,
         standings,
@@ -580,10 +691,17 @@ fn build_baseline_established(
     }
 }
 
+fn is_rival_arm(input: &ReleaseGateInput, arm: &str) -> bool {
+    !crate::types::is_first_party_arm_name(arm)
+        && !arm.ends_with("@previous")
+        && !input.required_products.iter().any(|p| p == arm)
+}
+
 fn check_invalidations_and_correctness(
     input: &ReleaseGateInput,
     views: &[CellThreePlusOneViews],
     blocking: &mut Vec<BlockingReason>,
+    rival_failures: &mut Vec<RivalFailureRow>,
     invalidated_cells: &mut Vec<String>,
     saw_insufficient: &mut bool,
     saw_hard_failure: &mut bool,
@@ -605,37 +723,78 @@ fn check_invalidations_and_correctness(
     }
 
     for view in views {
-        if !view.invalidation.is_valid() {
-            let cell_id = format!(
-                "{}:{}:{}:c{}",
-                view.product, view.family, view.arm, view.concurrency
-            );
-            invalidated_cells.push(cell_id);
-            match &view.invalidation {
-                InvalidationState::InvalidatedHost { reason }
-                | InvalidationState::InvalidatedNetwork { reason } => {
-                    *saw_insufficient = true;
-                    blocking.push(BlockingReason {
-                        product: view.product.clone(),
-                        family_or_capability: view.family.clone(),
-                        kind: view.invalidation.label().to_owned(),
-                        message: reason.clone(),
-                    });
-                }
-                InvalidationState::InvalidatedOracle { reason } => {
-                    *saw_hard_failure = true;
-                    blocking.push(BlockingReason {
-                        product: view.product.clone(),
-                        family_or_capability: view.family.clone(),
-                        kind: "invalidated_oracle".to_owned(),
-                        message: reason.clone(),
-                    });
-                }
-                InvalidationState::Valid => {}
-            }
-        }
+        record_view_invalidation_and_counts(
+            input,
+            view,
+            blocking,
+            rival_failures,
+            invalidated_cells,
+            saw_insufficient,
+            saw_hard_failure,
+        );
+    }
 
-        if view.view1_raw.verified_results == 0 {
+    check_first_party_and_rival_trial_correctness(
+        input,
+        blocking,
+        rival_failures,
+        saw_hard_failure,
+    );
+}
+
+fn record_view_invalidation_and_counts(
+    input: &ReleaseGateInput,
+    view: &CellThreePlusOneViews,
+    blocking: &mut Vec<BlockingReason>,
+    rival_failures: &mut Vec<RivalFailureRow>,
+    invalidated_cells: &mut Vec<String>,
+    saw_insufficient: &mut bool,
+    saw_hard_failure: &mut bool,
+) {
+    if !view.invalidation.is_valid() {
+        let cell_id = format!(
+            "{}:{}:{}:c{}",
+            view.product, view.family, view.arm, view.concurrency
+        );
+        invalidated_cells.push(cell_id);
+        match &view.invalidation {
+            InvalidationState::InvalidatedHost { reason }
+            | InvalidationState::InvalidatedNetwork { reason } => {
+                *saw_insufficient = true;
+                blocking.push(BlockingReason {
+                    product: view.product.clone(),
+                    family_or_capability: view.family.clone(),
+                    kind: view.invalidation.label().to_owned(),
+                    message: reason.clone(),
+                });
+            }
+            InvalidationState::InvalidatedOracle { reason } => {
+                *saw_hard_failure = true;
+                blocking.push(BlockingReason {
+                    product: view.product.clone(),
+                    family_or_capability: view.family.clone(),
+                    kind: "invalidated_oracle".to_owned(),
+                    message: reason.clone(),
+                });
+            }
+            InvalidationState::Valid => {}
+        }
+    }
+
+    let is_rival = is_rival_arm(input, &view.arm);
+    if view.view1_raw.verified_results == 0 {
+        if is_rival {
+            rival_failures.push(RivalFailureRow {
+                competitor: view.arm.clone(),
+                family: view.family.clone(),
+                kind: "rival_zero_verified_attempts".to_owned(),
+                eligible_for_ranking: false,
+                message: format!(
+                    "rival `{}` reported 0 verified results across {} block(s); removed from ranking eligibility without vetoing Goodfetch",
+                    view.arm, view.blocks_total
+                ),
+            });
+        } else {
             *saw_insufficient = true;
             blocking.push(BlockingReason {
                 product: view.product.clone(),
@@ -647,8 +806,21 @@ fn check_invalidations_and_correctness(
                 ),
             });
         }
+    }
 
-        if view.view1_raw.false_success_count > 0 {
+    if view.view1_raw.false_success_count > 0 {
+        if is_rival {
+            rival_failures.push(RivalFailureRow {
+                competitor: view.arm.clone(),
+                family: view.family.clone(),
+                kind: "rival_oracle_false_success".to_owned(),
+                eligible_for_ranking: false,
+                message: format!(
+                    "rival `{}` had {} false-success count(s) refuted by the independent oracle; removed from ranking eligibility without vetoing Goodfetch",
+                    view.arm, view.view1_raw.false_success_count
+                ),
+            });
+        } else {
             *saw_hard_failure = true;
             blocking.push(BlockingReason {
                 product: view.product.clone(),
@@ -661,35 +833,46 @@ fn check_invalidations_and_correctness(
             });
         }
     }
-
-    check_first_party_trial_correctness(input, blocking, saw_hard_failure);
 }
 
-fn check_first_party_trial_correctness(
+fn check_first_party_and_rival_trial_correctness(
     input: &ReleaseGateInput,
     blocking: &mut Vec<BlockingReason>,
+    rival_failures: &mut Vec<RivalFailureRow>,
     saw_hard_failure: &mut bool,
 ) {
-    // Separate Product correctness failures from the 95% completion feasibility floor (#4788):
-    // any active first-party candidate trial failing `same_work_ok`, `oracle_ok`, or witness
-    // eligibility remains a hard release-gate failure at any completion rate (94/100 or 95/100).
+    // Separate Product correctness failures from the 95% completion feasibility floor (#4788)
+    // and from rival-only failures (#4791): any active first-party candidate trial failing
+    // `same_work_ok`, `oracle_ok`, or witness eligibility remains a hard release-gate failure,
+    // whereas rival-only failures remove rival eligibility without vetoing Goodfetch.
     let mut correctness_failures: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
+    let mut rival_trial_failures: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for rec in &input.candidate_trials {
-        if !rec.is_active() || rec.is_descriptive_site_ledger() {
-            continue;
-        }
-        if rec.key.arm.ends_with("@previous")
-            || !crate::types::is_first_party_arm_name(&rec.key.arm)
+        if !rec.is_active()
+            || rec.is_descriptive_site_ledger()
+            || rec.key.arm.ends_with("@previous")
         {
             continue;
         }
-        if !rec.same_work_ok || !rec.oracle_ok || !rec.witness_eligibility.is_eligible() {
-            *correctness_failures
-                .entry((
-                    rec.product.as_str(),
-                    rec.family.as_str(),
-                    rec.key.arm.as_str(),
-                ))
+        if crate::types::is_first_party_arm_name(&rec.key.arm) {
+            if !rec.same_work_ok || !rec.oracle_ok || !rec.witness_eligibility.is_eligible() {
+                *correctness_failures
+                    .entry((
+                        rec.product.as_str(),
+                        rec.family.as_str(),
+                        rec.key.arm.as_str(),
+                    ))
+                    .or_insert(0) += 1;
+            }
+        } else if is_rival_arm(input, &rec.key.arm)
+            && (!rec.same_work_ok
+                || !rec.oracle_ok
+                || !rec.witness_eligibility.is_eligible()
+                || rec.timed_out
+                || rec.failed_reason.is_some())
+        {
+            *rival_trial_failures
+                .entry((rec.key.arm.as_str(), rec.family.as_str()))
                 .or_insert(0) += 1;
         }
     }
@@ -704,29 +887,72 @@ fn check_first_party_trial_correctness(
             ),
         });
     }
+    for ((competitor, family), count) in rival_trial_failures {
+        rival_failures.push(RivalFailureRow {
+            competitor: competitor.to_owned(),
+            family: family.to_owned(),
+            kind: "rival_trial_failure".to_owned(),
+            eligible_for_ranking: false,
+            message: format!(
+                "rival `{competitor}` failed {count} active trial(s) on `{family}`; removed from ranking eligibility without vetoing Goodfetch"
+            ),
+        });
+    }
 }
 
-fn check_action_witness_outcomes(
-    active_candidates: &[&Layer3TrialRecord],
-    blocking: &mut Vec<BlockingReason>,
-    saw_insufficient: &mut bool,
-    saw_hard_failure: &mut bool,
-) -> Vec<ActionTrialVerdict> {
-    let mut collected = Vec::new();
-    for rec in active_candidates {
-        let Some(verdict) = rec.action_witness.as_ref() else {
-            continue;
-        };
-        collected.push(verdict.clone());
+struct ActionGateSink<'a> {
+    blocking: &'a mut Vec<BlockingReason>,
+    rival_failures: &'a mut Vec<RivalFailureRow>,
+    saw_insufficient: &'a mut bool,
+    saw_hard_failure: &'a mut bool,
+}
+
+impl ActionGateSink<'_> {
+    fn push_failure(
+        &mut self,
+        is_rival: bool,
+        rec: &Layer3TrialRecord,
+        arm: &str,
+        kinds: (&str, &str),
+        detail: String,
+    ) {
+        let (first_party_kind, rival_kind) = kinds;
+        if is_rival {
+            self.rival_failures.push(RivalFailureRow {
+                competitor: arm.to_owned(),
+                family: rec.family.clone(),
+                kind: rival_kind.to_owned(),
+                eligible_for_ranking: false,
+                message: format!(
+                    "{detail}; removed from ranking eligibility without vetoing Goodfetch"
+                ),
+            });
+        } else {
+            *self.saw_hard_failure = true;
+            self.blocking.push(BlockingReason {
+                product: rec.product.clone(),
+                family_or_capability: rec.family.clone(),
+                kind: first_party_kind.to_owned(),
+                message: detail,
+            });
+        }
+    }
+
+    fn evaluate_trial(
+        &mut self,
+        is_rival: bool,
+        rec: &Layer3TrialRecord,
+        verdict: &ActionTrialVerdict,
+    ) {
         if verdict.totals.invalid_observation > 0 || !verdict.totals.reconciles_to_plan() {
-            *saw_insufficient = true;
+            *self.saw_insufficient = true;
             let tasks: Vec<&str> = verdict
                 .task_outcomes
                 .iter()
                 .filter(|o| o.kind == ActionTaskOutcomeKind::InvalidObservation)
                 .map(|o| o.task.as_str())
                 .collect();
-            blocking.push(BlockingReason {
+            self.blocking.push(BlockingReason {
                 product: rec.product.clone(),
                 family_or_capability: rec.family.clone(),
                 kind: "action_invalid_observation".to_owned(),
@@ -745,64 +971,94 @@ fn check_action_witness_outcomes(
             });
         }
         if !verdict.forced_dispatch_contract_ok {
-            *saw_hard_failure = true;
             let guarantees: Vec<&str> = verdict
                 .forced_violations
                 .iter()
                 .map(|v| v.guarantee.label())
                 .collect();
-            blocking.push(BlockingReason {
-                product: rec.product.clone(),
-                family_or_capability: rec.family.clone(),
-                kind: "forced_dispatch_contract_violation".to_owned(),
-                message: format!(
+            self.push_failure(
+                is_rival,
+                rec,
+                &verdict.arm,
+                (
+                    "forced_dispatch_contract_violation",
+                    "rival_forced_dispatch_violation",
+                ),
+                format!(
                     "arm `{}` violated forced-dispatch guarantee(s): {}",
                     verdict.arm,
                     guarantees.join(", ")
                 ),
-            });
+            );
         }
         if verdict.totals.reported_success_contradicted_by_site > 0 {
-            *saw_hard_failure = true;
             let tasks: Vec<&str> = verdict
                 .task_outcomes
                 .iter()
                 .filter(|o| o.kind == ActionTaskOutcomeKind::ReportedSuccessContradictedBySite)
                 .map(|o| o.task.as_str())
                 .collect();
-            blocking.push(BlockingReason {
-                product: rec.product.clone(),
-                family_or_capability: rec.family.clone(),
-                kind: "action_reported_success_contradicted".to_owned(),
-                message: format!(
+            self.push_failure(
+                is_rival,
+                rec,
+                &verdict.arm,
+                (
+                    "action_reported_success_contradicted",
+                    "rival_reported_success_contradicted",
+                ),
+                format!(
                     "arm `{}` had {} reported success(es) contradicted by site ({} forced without intended effect; tasks: {})",
                     verdict.arm,
                     verdict.totals.reported_success_contradicted_by_site,
                     verdict.totals.forced_dispatch_without_intended_effect,
                     tasks.join(", ")
                 ),
-            });
+            );
         }
         if verdict.totals.tool_failed > 0 {
-            *saw_hard_failure = true;
             let tasks: Vec<&str> = verdict
                 .task_outcomes
                 .iter()
                 .filter(|o| o.kind == ActionTaskOutcomeKind::ToolFailed)
                 .map(|o| o.task.as_str())
                 .collect();
-            blocking.push(BlockingReason {
-                product: rec.product.clone(),
-                family_or_capability: rec.family.clone(),
-                kind: "action_tool_failed".to_owned(),
-                message: format!(
+            self.push_failure(
+                is_rival,
+                rec,
+                &verdict.arm,
+                ("action_tool_failed", "rival_tool_failed"),
+                format!(
                     "arm `{}` failed {} action task(s) (tasks: {})",
                     verdict.arm,
                     verdict.totals.tool_failed,
                     tasks.join(", ")
                 ),
-            });
+            );
         }
+    }
+}
+
+fn check_action_witness_outcomes(
+    input: &ReleaseGateInput,
+    active_candidates: &[&Layer3TrialRecord],
+    blocking: &mut Vec<BlockingReason>,
+    rival_failures: &mut Vec<RivalFailureRow>,
+    saw_insufficient: &mut bool,
+    saw_hard_failure: &mut bool,
+) -> Vec<ActionTrialVerdict> {
+    let mut sink = ActionGateSink {
+        blocking,
+        rival_failures,
+        saw_insufficient,
+        saw_hard_failure,
+    };
+    let mut collected = Vec::new();
+    for rec in active_candidates {
+        let Some(verdict) = rec.action_witness.as_ref() else {
+            continue;
+        };
+        collected.push(verdict.clone());
+        sink.evaluate_trial(is_rival_arm(input, &rec.key.arm), rec, verdict);
     }
     collected
 }
@@ -819,7 +1075,11 @@ fn check_required_coverage(
     let mut blocks_by_product_family: BTreeMap<(&str, &str), usize> = BTreeMap::new();
 
     for view in views {
-        if view.view1_raw.verified_results > 0 && view.invalidation.is_valid() {
+        if view.view1_raw.verified_results > 0
+            && view.invalidation.is_valid()
+            && !is_rival_arm(input, &view.arm)
+            && !view.arm.ends_with("@previous")
+        {
             products_present.insert(view.product.as_str());
             families_by_product
                 .entry(view.product.as_str())
@@ -1237,11 +1497,13 @@ fn prepare_previous_trials(
 
 #[expect(
     clippy::too_many_lines,
-    reason = "release-gate standing and previous-release regression evaluation keeps manifest enforcement, waiver checks, and behind-competitor surfacing cohesive"
+    clippy::too_many_arguments,
+    reason = "release-gate standing and previous-release regression evaluation keeps manifest enforcement, waiver/owner-decision checks, and behind-competitor surfacing cohesive"
 )]
 fn evaluate_standings_and_regressions(
     input: &ReleaseGateInput,
     mode: ReleaseGateMode,
+    calibration_ok: bool,
     evaluated_on: CalendarDate,
     blocking: &mut Vec<BlockingReason>,
     behind_competitors: &mut Vec<BehindCompetitorRow>,
@@ -1324,6 +1586,11 @@ fn evaluate_standings_and_regressions(
                 continue;
             }
             let cell_key = PreviousCellKey::from_standing(st);
+            let is_complete_cell = !prepared.flagged_pair_cells.contains(&cell_key)
+                && prepared
+                    .expected_blocks_by_cell
+                    .get(&cell_key)
+                    .is_none_or(|&expected| st.blocks_total >= expected);
             let entry = paired_previous_blocks.entry(cell_key).or_insert(0);
             *entry = (*entry).max(st.blocks_total);
 
@@ -1357,6 +1624,48 @@ fn evaluate_standings_and_regressions(
                             message: format!(
                                 "regression vs previous release on `{}` (waiver rejected: {why}): {}",
                                 st.primary_metric.label(),
+                                st.reason
+                            ),
+                        });
+                    }
+                }
+            } else if mode == ReleaseGateMode::Release
+                && calibration_ok
+                && is_complete_cell
+                && inconclusive_previous_requires_owner_decision(st)
+            {
+                match check_inconclusive_promotion_decision(
+                    &input.inconclusive_promotion_decisions,
+                    &st.candidate_arm,
+                    &st.family,
+                    st.primary_metric,
+                    evaluated_on,
+                ) {
+                    WaiverCheck::Authorized => {}
+                    WaiverCheck::NotFound => {
+                        *saw_hard_failure = true;
+                        blocking.push(BlockingReason {
+                            product: st.candidate_arm.clone(),
+                            family_or_capability: st.family.clone(),
+                            kind: "inconclusive_promotion_decision_required".to_owned(),
+                            message: format!(
+                                "inconclusive Standing vs previous release on `{}` allows a loss strictly beyond the {:.1}% literal margin (no valid dated owner decision): {}",
+                                st.primary_metric.label(),
+                                st.rope_delta * 100.0,
+                                st.reason
+                            ),
+                        });
+                    }
+                    WaiverCheck::Rejected(why) => {
+                        *saw_hard_failure = true;
+                        blocking.push(BlockingReason {
+                            product: st.candidate_arm.clone(),
+                            family_or_capability: st.family.clone(),
+                            kind: "inconclusive_promotion_decision_required".to_owned(),
+                            message: format!(
+                                "inconclusive Standing vs previous release on `{}` allows a loss strictly beyond the {:.1}% literal margin (owner decision rejected: {why}): {}",
+                                st.primary_metric.label(),
+                                st.rope_delta * 100.0,
                                 st.reason
                             ),
                         });
@@ -1578,6 +1887,42 @@ enum WaiverCheck {
     Rejected(String),
 }
 
+fn validate_dated_owner_approval(
+    label: &str,
+    approved_by: &str,
+    approved_on_raw: &str,
+    expires_on_raw: &str,
+    reason: &str,
+    evaluated_on: CalendarDate,
+) -> Result<(), String> {
+    if approved_by.trim().is_empty() {
+        return Err(format!("{label} `approved_by` must not be empty"));
+    }
+    if reason.trim().is_empty() {
+        return Err(format!("{label} `reason` must not be empty"));
+    }
+    let approved_on = CalendarDate::parse(approved_on_raw)
+        .map_err(|err| format!("invalid {label} `approved_on`: {err}"))?;
+    let expires_on = CalendarDate::parse(expires_on_raw)
+        .map_err(|err| format!("invalid {label} `expires_on`: {err}"))?;
+    if expires_on < approved_on {
+        return Err(format!(
+            "{label} `expires_on` ({expires_on_raw}) precedes `approved_on` ({approved_on_raw})"
+        ));
+    }
+    if evaluated_on < approved_on {
+        return Err(format!(
+            "{label} is not yet active: `approved_on` ({approved_on_raw}) is after evaluation date ({evaluated_on})"
+        ));
+    }
+    if evaluated_on > expires_on {
+        return Err(format!(
+            "{label} expired on {expires_on_raw} (approved by `{approved_by}` on {approved_on_raw})"
+        ));
+    }
+    Ok(())
+}
+
 fn check_regression_waiver(
     waivers: &[RegressionWaiver],
     product: &str,
@@ -1589,50 +1934,46 @@ fn check_regression_waiver(
         .iter()
         .filter(|w| w.product == product && w.family == family)
     {
-        if waiver.approved_by.trim().is_empty() {
-            last_rejection = Some("waiver `approved_by` must not be empty".to_owned());
-            continue;
+        match validate_dated_owner_approval(
+            "waiver",
+            &waiver.approved_by,
+            &waiver.approved_on,
+            &waiver.expires_on,
+            &waiver.reason,
+            evaluated_on,
+        ) {
+            Ok(()) => return WaiverCheck::Authorized,
+            Err(why) => last_rejection = Some(why),
         }
-        if waiver.reason.trim().is_empty() {
-            last_rejection = Some("waiver `reason` must not be empty".to_owned());
-            continue;
+    }
+    match last_rejection {
+        Some(why) => WaiverCheck::Rejected(why),
+        None => WaiverCheck::NotFound,
+    }
+}
+
+fn check_inconclusive_promotion_decision(
+    decisions: &[InconclusivePromotionDecision],
+    product: &str,
+    family: &str,
+    metric: PrimaryMetric,
+    evaluated_on: CalendarDate,
+) -> WaiverCheck {
+    let mut last_rejection: Option<String> = None;
+    for decision in decisions.iter().filter(|d| {
+        d.product == product && d.family == family && d.primary_metric.is_none_or(|m| m == metric)
+    }) {
+        match validate_dated_owner_approval(
+            "owner decision",
+            &decision.approved_by,
+            &decision.approved_on,
+            &decision.expires_on,
+            &decision.reason,
+            evaluated_on,
+        ) {
+            Ok(()) => return WaiverCheck::Authorized,
+            Err(why) => last_rejection = Some(why),
         }
-        let approved_on = match CalendarDate::parse(&waiver.approved_on) {
-            Ok(d) => d,
-            Err(err) => {
-                last_rejection = Some(format!("invalid waiver `approved_on`: {err}"));
-                continue;
-            }
-        };
-        let expires_on = match CalendarDate::parse(&waiver.expires_on) {
-            Ok(d) => d,
-            Err(err) => {
-                last_rejection = Some(format!("invalid waiver `expires_on`: {err}"));
-                continue;
-            }
-        };
-        if expires_on < approved_on {
-            last_rejection = Some(format!(
-                "waiver `expires_on` ({}) precedes `approved_on` ({})",
-                waiver.expires_on, waiver.approved_on
-            ));
-            continue;
-        }
-        if evaluated_on < approved_on {
-            last_rejection = Some(format!(
-                "waiver is not yet active: `approved_on` ({}) is after evaluation date ({evaluated_on})",
-                waiver.approved_on
-            ));
-            continue;
-        }
-        if evaluated_on > expires_on {
-            last_rejection = Some(format!(
-                "waiver expired on {} (approved by `{}` on {})",
-                waiver.expires_on, waiver.approved_by, waiver.approved_on
-            ));
-            continue;
-        }
-        return WaiverCheck::Authorized;
     }
     match last_rejection {
         Some(why) => WaiverCheck::Rejected(why),
@@ -1729,6 +2070,7 @@ fn fail_closed_insufficient(
             message,
         }],
         behind_competitors: Vec::new(),
+        rival_failures: Vec::new(),
         invalidated_cells: Vec::new(),
         views: Vec::new(),
         standings: Vec::new(),
@@ -1804,6 +2146,7 @@ fn fail_closed_failed(mode: ReleaseGateMode, kind: &str, message: String) -> Rel
             message,
         }],
         behind_competitors: Vec::new(),
+        rival_failures: Vec::new(),
         invalidated_cells: Vec::new(),
         views: Vec::new(),
         standings: Vec::new(),
@@ -1976,6 +2319,7 @@ fn evaluate_summary_gate_value(
         mode,
         blocking_reasons: blocking,
         behind_competitors: parsed.behind_competitors,
+        rival_failures: Vec::new(),
         invalidated_cells: Vec::new(),
         views: Vec::new(),
         standings: Vec::new(),

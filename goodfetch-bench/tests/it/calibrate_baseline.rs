@@ -1414,3 +1414,213 @@ fn checkpoint_metric_extraction_scopes_all_coordinates_and_rejects_duplicates() 
         .expect_err("empty host_hard_hash must fail closed");
     assert!(err_empty_host.to_string().contains("host_hard_hash"));
 }
+
+mod strict_plan_verification_4791 {
+    use super::*;
+    use goodfetch_bench::baseline::{
+        Baseline0PlanError, plan_baseline_0_campaign, verify_baseline_0_campaign_plan,
+    };
+    use goodfetch_bench::calibrate::{
+        CalibrationPlanError, MIN_CONFIRMATORY_CALIBRATION_BLOCKS, evaluate_intra_binary_aa,
+        run_calibration_self_checks, verify_strict_calibration_plan,
+    };
+    use goodfetch_bench::calibration::{
+        CalibrationConfig, RopeMarginClass, derive_calibration_params,
+    };
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "strict #4178/#4179 plan verification exercises 0/299, 12-block floor, claims floor, and variance floor together"
+    )]
+    #[test]
+    fn strict_4178_and_4179_plan_verifiers_enforce_0_of_299_12_block_floor_and_claims_or_variance_floors()
+     {
+        // Clean 0/299 A/A run on low-noise pairs.
+        let clean_pairs = vec![
+            0.004, -0.003, 0.002, -0.004, 0.001, -0.002, 0.003, -0.001, 0.002, -0.003, 0.001,
+            -0.002, 0.004, -0.001, 0.000,
+        ];
+        let aa = evaluate_intra_binary_aa(&clean_pairs, 0.05, 0.05, 4791, 0);
+        assert_eq!(aa.replicates_tested, 299);
+        assert_eq!(aa.false_positives, 0);
+        assert!(aa.zero_false_positives_target_met);
+
+        let derived_low = derive_calibration_params(
+            0.005,
+            Some(0.002),
+            0.001,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        assert_eq!(derived_low.blocks, 12);
+
+        let mut cfg = CalibrationConfig {
+            calibrated: true,
+            source: "ccx53-4178".to_owned(),
+            blocks: 12,
+            ..load_builtin_calibration()
+        };
+
+        // 1. Valid 0/299 + B=12 for m=100 passes with required floor 12.
+        assert_eq!(
+            verify_strict_calibration_plan(&aa, &derived_low, &cfg, 100)
+                .expect("valid 0/299 + B=12 plan must pass"),
+            MIN_CONFIRMATORY_CALIBRATION_BLOCKS
+        );
+
+        // 2. Fewer than 299 evaluations must be rejected even if false_positives == 0.
+        let mut short_aa = aa.clone();
+        short_aa.replicates_tested = 298;
+        assert!(matches!(
+            verify_strict_calibration_plan(&short_aa, &derived_low, &cfg, 100),
+            Err(CalibrationPlanError::InsufficientReplicates {
+                tested: 298,
+                required: 299
+            })
+        ));
+
+        // 3. Any false positive in 299 evaluations must be rejected.
+        let mut fp_aa = aa.clone();
+        fp_aa.false_positives = 1;
+        fp_aa.zero_false_positives_target_met = false;
+        assert!(matches!(
+            verify_strict_calibration_plan(&fp_aa, &derived_low, &cfg, 100),
+            Err(CalibrationPlanError::NonZeroFalsePositives {
+                false_positives: 1,
+                tested: 299
+            })
+        ));
+
+        // 4. Blocks below 12 must be rejected even for m=1 (confirmatory_block_floor(1, 0.05) = 6).
+        let derived_m1 = derive_calibration_params(
+            0.005,
+            Some(0.002),
+            0.001,
+            0.05,
+            1,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        let mut cfg_11 = cfg.clone();
+        cfg_11.blocks = 11;
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived_m1, &cfg_11, 1),
+            Err(CalibrationPlanError::InsufficientPairedBlocks {
+                planned: 11,
+                required: 12,
+                ..
+            })
+        ));
+
+        // 5. Higher planned claims floor (m=256, alpha=0.05 -> ceil(log2(512/0.05)) = 14) overrides 12!
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived_low, &cfg, 256),
+            Err(CalibrationPlanError::InsufficientPairedBlocks {
+                planned: 12,
+                required: 14,
+                claims_floor: 14,
+                ..
+            })
+        ));
+        cfg.blocks = 14;
+        assert_eq!(
+            verify_strict_calibration_plan(&aa, &derived_low, &cfg, 256)
+                .expect("B=14 meets m=256 floor"),
+            14
+        );
+
+        // 6. Higher variance-derived block requirement overrides both 12 and claims floor!
+        let derived_high_var = derive_calibration_params(
+            0.06,
+            Some(0.025),
+            0.015,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        assert!(
+            derived_high_var.blocks > 14,
+            "high variance must require > 14 blocks, got {}",
+            derived_high_var.blocks
+        );
+        assert!(matches!(
+            verify_strict_calibration_plan(&aa, &derived_high_var, &cfg, 100),
+            Err(CalibrationPlanError::InsufficientPairedBlocks {
+                planned: 14,
+                required,
+                variance_blocks,
+                ..
+            }) if required == derived_high_var.blocks && variance_blocks == derived_high_var.blocks
+        ));
+        cfg.blocks = derived_high_var.blocks;
+        assert_eq!(
+            verify_strict_calibration_plan(&aa, &derived_high_var, &cfg, 100)
+                .expect("B meeting variance requirement passes"),
+            derived_high_var.blocks
+        );
+
+        // 7. Calibration self-check also catches replicates_tested < 299 and blocks < max(12, variance).
+        let backend = MockHostBackend::quiet_linux(true);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dry_report = run_calibrate_aa_with_backend(
+            &CalibrateAaRequest {
+                dry_run: true,
+                lock_path: Some(dir.path().join("cal.lock")),
+                ..CalibrateAaRequest::default()
+            },
+            &backend,
+        )
+        .expect("dry calibrate-aa");
+        let self_check_short = run_calibration_self_checks(
+            &dry_report.precheck,
+            &short_aa,
+            &dry_report.variance,
+            &derived_low,
+            &cfg_11,
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(!self_check_short.passed);
+        assert!(!self_check_short.false_positive_rate_ok);
+        assert!(!self_check_short.derived_blocks_ge_floor);
+
+        // 8. #4179 Baseline 0 campaign plan verifier enforces calibrated=true, 0/299, B>=12,
+        //    and >= max(claims_floor, variance_blocks).
+        let req = Baseline0Request::default();
+        let plan_ok = plan_baseline_0_campaign(&cfg, &req);
+        assert_eq!(
+            verify_baseline_0_campaign_plan(
+                &plan_ok,
+                &cfg,
+                Some(&aa),
+                100,
+                derived_high_var.blocks
+            )
+            .expect("calibrated plan meeting variance blocks passes"),
+            derived_high_var.blocks
+        );
+
+        let uncal_cfg = load_builtin_calibration();
+        let uncal_plan = plan_baseline_0_campaign(&uncal_cfg, &req);
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&uncal_plan, &uncal_cfg, Some(&aa), 100, 12),
+            Err(Baseline0PlanError::UncalibratedOrInvalidConfig { .. })
+        ));
+
+        let plan_short = plan_baseline_0_campaign(&cfg_11, &req);
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan_short, &cfg_11, Some(&aa), 100, 12),
+            Err(Baseline0PlanError::InsufficientPlanBlocks {
+                planned: 11,
+                required: 12,
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            verify_baseline_0_campaign_plan(&plan_ok, &cfg, Some(&fp_aa), 100, 12),
+            Err(Baseline0PlanError::CalibrationPlan(
+                CalibrationPlanError::NonZeroFalsePositives { .. }
+            ))
+        ));
+    }
+}

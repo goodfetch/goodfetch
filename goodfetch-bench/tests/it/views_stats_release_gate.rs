@@ -467,6 +467,7 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
         calibration: Some(calibrated_fixture),
         calibration_path: None,
         regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: None,
     };
     let empty_res = evaluate_release_gate_input(&empty_input, ReleaseGateMode::Release);
@@ -642,6 +643,7 @@ fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
         calibration: None,
         calibration_path: None,
         regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: None,
     };
     // 1. Omitted calibration falls back to built-in pre-Baseline-0 default (`calibrated = false`) -> rejected.
@@ -908,6 +910,7 @@ fn cross_campaign_regression_gate_input() -> ReleaseGateInput {
         calibration: Some(calibrated_test_config()),
         calibration_path: None,
         regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: Some("2026-12-10".to_owned()),
     }
 }
@@ -1165,6 +1168,7 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
         calibration: Some(calibrated_test_config()),
         calibration_path: None,
         regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: None,
     };
     let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
@@ -1307,6 +1311,7 @@ fn compare_campaign_arms_and_release_gate_never_cross_pair_foreign_previous_arms
         calibration: Some(calibrated_test_config()),
         calibration_path: None,
         regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: Some("2026-12-10".to_owned()),
     };
     let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
@@ -1474,6 +1479,7 @@ fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without
         calibration: Some(calibrated_test_config()),
         calibration_path: None,
         regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: Some("2026-12-10".to_owned()),
     };
 
@@ -1656,6 +1662,7 @@ fn make_action_release_gate_input(product: &str, trial: Layer3TrialRecord) -> Re
         calibration: None,
         calibration_path: None,
         regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: None,
     }
 }
@@ -1866,6 +1873,7 @@ fn descriptive_site_ledger_families_never_enter_views_standings_or_release_gate_
         calibration: None,
         calibration_path: None,
         regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: None,
     };
     let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
@@ -2920,6 +2928,7 @@ lifecycles = ["cold", "warm"]
             calibration: Some(cal.clone()),
             calibration_path: None,
             regression_waivers: Vec::new(),
+            inconclusive_promotion_decisions: Vec::new(),
             evaluated_on: None,
         };
         let gate_res = evaluate_release_gate_input(&no_manifest_gate, ReleaseGateMode::Release);
@@ -3636,6 +3645,7 @@ mod literal_margins_and_reliability_4788 {
                 calibration: Some(cal.clone()),
                 calibration_path: None,
                 regression_waivers: Vec::new(),
+                inconclusive_promotion_decisions: Vec::new(),
                 evaluated_on: Some("2026-12-12".to_owned()),
             };
             let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
@@ -5261,6 +5271,1529 @@ mod provenance_and_config_4790 {
                 .violations
                 .iter()
                 .any(|v| v.kind == ProvenanceViolationKind::UnauthorizedDefaultWorkWeakening)
+        );
+    }
+}
+
+mod reconcile_report_and_release_gate_4791 {
+    use super::*;
+    use goodfetch_bench::calibration::MarginConvention;
+    use goodfetch_bench::release_gate::{
+        InconclusivePromotionDecision, adverse_ci_endpoint_requires_owner_decision,
+        inconclusive_previous_requires_owner_decision,
+    };
+    use goodfetch_bench::stats::StandingComparison;
+
+    fn calibrated_config() -> CalibrationConfig {
+        CalibrationConfig {
+            calibrated: true,
+            source: "ccx53-4791-fixture".to_owned(),
+            blocks: 12,
+            ..load_builtin_calibration()
+        }
+    }
+
+    fn synthetic_previous_standing(
+        metric: PrimaryMetric,
+        ci95_log_low: f64,
+        ci95_log_high: f64,
+        verdict: StandingVerdict,
+    ) -> StandingComparison {
+        let bounds = goodfetch_bench::calibration::LiteralMarginBounds::from_relative_margin(
+            0.05,
+            metric.higher_is_better(),
+        );
+        StandingComparison {
+            claim_id: Some("foxhound-vs-previous".to_owned()),
+            campaign: "c-4791".to_owned(),
+            family: "raw".to_owned(),
+            host_hard_hash: "ccx53-quiet".to_owned(),
+            lifecycle: LifecycleKind::Warm,
+            workload_digest: "workload-raw-c16".to_owned(),
+            workload_size: Some(100),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            settings_profile: None,
+            concurrency: 16,
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "foxhound@previous".to_owned(),
+            candidate_allocator: None,
+            rival_allocator: None,
+            candidate_build: None,
+            rival_build: None,
+            primary_metric: metric,
+            blocks_total: 12,
+            confirmatory_block_floor: 6,
+            exploratory: false,
+            publishable: true,
+            candidate_blocks_ok: 12,
+            rival_blocks_ok: 12,
+            candidate_completion_rate: 1.0,
+            rival_completion_rate: 1.0,
+            candidate_completion_ci95: None,
+            rival_completion_ci95: None,
+            candidate_feasibility: goodfetch_bench::stats::FeasibilityStatus::MeetsFloor,
+            rival_feasibility: goodfetch_bench::stats::FeasibilityStatus::MeetsFloor,
+            effect_ratio_geomean: Some(1.0),
+            effect_ratio_hodges_lehmann: Some(1.0),
+            candidate_absolute: Some(100.0),
+            rival_absolute: Some(100.0),
+            ci95_log_low: Some(ci95_log_low),
+            ci95_log_high: Some(ci95_log_high),
+            tost90_log_low: Some(ci95_log_low),
+            tost90_log_high: Some(ci95_log_high),
+            hodges_lehmann_log_ratio: Some(0.0),
+            wilcoxon_p_value: Some(0.5),
+            raw_p_value: Some(0.5),
+            adjusted_p_value: Some(0.5),
+            rope_delta: 0.05,
+            margin_convention: MarginConvention::current(),
+            rope_log_low: Some(bounds.favorable_log_low),
+            rope_log_high: Some(bounds.favorable_log_high),
+            verdict,
+            reason: "synthetic test standing".to_owned(),
+            invalidation: InvalidationState::Valid,
+        }
+    }
+
+    #[test]
+    fn literal_adverse_endpoint_distinguishes_91_102_vs_95_102_throughput_and_above_105_vs_105_cost()
+     {
+        // Reference 100, 5% margin:
+        // Throughput 91-102 -> adverse end 91 < 95 -> requires owner review.
+        assert!(adverse_ci_endpoint_requires_owner_decision(
+            PrimaryMetric::ThroughputVerifiedPerSec,
+            0.05,
+            (91.0_f64 / 100.0).ln(),
+        ));
+        let tp_91_102 = synthetic_previous_standing(
+            PrimaryMetric::ThroughputVerifiedPerSec,
+            (91.0_f64 / 100.0).ln(),
+            (102.0_f64 / 100.0).ln(),
+            StandingVerdict::Inconclusive,
+        );
+        assert!(inconclusive_previous_requires_owner_decision(&tp_91_102));
+
+        // Throughput 95-102 -> adverse end == 95 (not strictly beyond 5%) -> NO owner review needed.
+        assert!(!adverse_ci_endpoint_requires_owner_decision(
+            PrimaryMetric::ThroughputVerifiedPerSec,
+            0.05,
+            (95.0_f64 / 100.0).ln(),
+        ));
+        let tp_95_102 = synthetic_previous_standing(
+            PrimaryMetric::ThroughputVerifiedPerSec,
+            (95.0_f64 / 100.0).ln(),
+            (102.0_f64 / 100.0).ln(),
+            StandingVerdict::Inconclusive,
+        );
+        assert!(!inconclusive_previous_requires_owner_decision(&tp_95_102));
+
+        // Cost (lower-is-better): upper cost endpoint strictly above 105 (e.g. 105.5) ->
+        // favorable log-ratio = ln(100 / 105.5) = -ln(1.055) < -ln(1.05) -> requires owner review.
+        assert!(adverse_ci_endpoint_requires_owner_decision(
+            PrimaryMetric::ComputeDensityUsdPer1k,
+            0.05,
+            (100.0_f64 / 105.5).ln(),
+        ));
+        let cost_above_105 = synthetic_previous_standing(
+            PrimaryMetric::ComputeDensityUsdPer1k,
+            (100.0_f64 / 105.5).ln(),
+            (100.0_f64 / 98.0).ln(),
+            StandingVerdict::Inconclusive,
+        );
+        assert!(inconclusive_previous_requires_owner_decision(
+            &cost_above_105
+        ));
+
+        // Cost upper endpoint exactly 105 -> favorable log-ratio = ln(100 / 105) == -ln(1.05) -> NO review needed.
+        assert!(!adverse_ci_endpoint_requires_owner_decision(
+            PrimaryMetric::ComputeDensityUsdPer1k,
+            0.05,
+            (100.0_f64 / 105.0).ln(),
+        ));
+        let cost_exact_105 = synthetic_previous_standing(
+            PrimaryMetric::ComputeDensityUsdPer1k,
+            (100.0_f64 / 105.0).ln(),
+            (100.0_f64 / 98.0).ln(),
+            StandingVerdict::Inconclusive,
+        );
+        assert!(!inconclusive_previous_requires_owner_decision(
+            &cost_exact_105
+        ));
+    }
+
+    fn make_paired_previous_input(
+        metric: PrimaryMetric,
+        candidate_scales: &[f64],
+    ) -> ReleaseGateInput {
+        let mut candidate_trials = Vec::new();
+        let mut previous_release_trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for (idx, &scale) in candidate_scales.iter().enumerate() {
+            let block = u32::try_from(idx).expect("small block");
+            let mut prev = make_trial(
+                "raw", "foxhound", "foxhound", 16, block, "t0", 1000.0, 1000.0, 100,
+            );
+            prev.usage.cpu = Metric::Measured(CpuUsage {
+                user_seconds: 8.0,
+                system_seconds: 2.0,
+            });
+            prev.usage.ram_gb_seconds = Metric::Measured(1.0);
+
+            let mut cand = prev.clone();
+            match metric {
+                PrimaryMetric::ThroughputVerifiedPerSec => {
+                    // Throughput ratio = prev_window / cand_window = scale.
+                    cand.window_ms = 1000.0 / scale;
+                    cand.wall_ms = cand.window_ms;
+                }
+                PrimaryMetric::ComputeDensityUsdPer1k => {
+                    // Cost ratio = cand_cost / prev_cost = scale.
+                    cand.usage.cpu = Metric::Measured(CpuUsage {
+                        user_seconds: 8.0 * scale,
+                        system_seconds: 2.0 * scale,
+                    });
+                    cand.usage.ram_gb_seconds = Metric::Measured(1.0 * scale);
+                }
+                _ => {}
+            }
+            planned_blocks.push(cand.planned_block_join_key());
+            candidate_trials.push(cand);
+            previous_release_trials.push(prev);
+        }
+
+        let claim = PreRegisteredClaim {
+            id: Some("foxhound-vs-previous-raw".to_owned()),
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "foxhound@previous".to_owned(),
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 16,
+            primary_metric: metric,
+            workload_size: None,
+            workload_digest: Some("workload-raw-c16".to_owned()),
+            lifecycle: Some(LifecycleKind::Warm),
+            host_hard_hash: Some("ccx53-quiet".to_owned()),
+            settings_profile: None,
+            candidate_allocator: None,
+            rival_allocator: None,
+            candidate_build: None,
+            rival_build: None,
+        };
+
+        ReleaseGateInput {
+            candidate_version: "0.2.0".to_owned(),
+            required_products: vec!["foxhound".to_owned()],
+            required_families: BTreeMap::from([("foxhound".to_owned(), vec!["raw".to_owned()])]),
+            candidate_trials,
+            candidate_trials_path: None,
+            previous_release_trials,
+            previous_release_trials_path: None,
+            claims: vec!["foxhound-vs-previous-raw".to_owned()],
+            claims_manifest: Some(ClaimsManifest {
+                claims: vec![claim],
+                planned_blocks,
+            }),
+            claims_manifest_path: None,
+            rate_card: ComputeRateCard::default_public(),
+            rope_delta: 0.05,
+            declared_views_valid: Some(true),
+            calibration: Some(calibrated_config()),
+            calibration_path: None,
+            regression_waivers: Vec::new(),
+            inconclusive_promotion_decisions: Vec::new(),
+            evaluated_on: Some("2026-12-13".to_owned()),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises throughput/cost adverse CI boundaries, owner approval/expiry, first baseline, and uncalibrated separation end-to-end"
+    )]
+    #[test]
+    fn release_gate_inconclusive_previous_requires_dated_owner_decision_only_when_adverse_ci_exceeds_margin()
+     {
+        // Throughput blocks producing Inconclusive Standing whose 95% CI adverse end drops below 95% (~0.91..1.02).
+        let tp_adverse = make_paired_previous_input(
+            PrimaryMetric::ThroughputVerifiedPerSec,
+            &[
+                0.88, 0.90, 0.92, 0.94, 0.96, 0.97, 0.99, 1.00, 1.01, 1.02, 1.03, 1.04,
+            ],
+        );
+        let blocked = evaluate_release_gate_input(&tp_adverse, ReleaseGateMode::Release);
+        assert_eq!(blocked.standings.len(), 1);
+        assert_eq!(blocked.standings[0].verdict, StandingVerdict::Inconclusive);
+        assert!(
+            blocked.standings[0].ci95_log_low.expect("ci95_log_low") < 0.95_f64.ln(),
+            "expected adverse CI endpoint strictly below 0.95, got {:?}",
+            blocked.standings[0].ci95_log_low
+        );
+        assert_eq!(blocked.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            blocked
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "inconclusive_promotion_decision_required"),
+            "expected inconclusive_promotion_decision_required blocker, got {:?}",
+            blocked.blocking_reasons
+        );
+
+        // Supplying a valid dated owner decision authorizes promotion while preserving Inconclusive Standing.
+        let mut approved = tp_adverse.clone();
+        approved
+            .inconclusive_promotion_decisions
+            .push(InconclusivePromotionDecision {
+                product: "foxhound".to_owned(),
+                family: "raw".to_owned(),
+                primary_metric: Some(PrimaryMetric::ThroughputVerifiedPerSec),
+                approved_by: "Jbmanllr".to_owned(),
+                approved_on: "2026-12-12".to_owned(),
+                expires_on: "2026-12-20".to_owned(),
+                reason: "variance reviewed under #4791; promoting rc".to_owned(),
+            });
+        let passed = evaluate_release_gate_input(&approved, ReleaseGateMode::Release);
+        assert_eq!(
+            passed.decision,
+            ReleaseGateDecisionKind::Pass,
+            "valid dated owner decision should unblock promotion: {:?}",
+            passed.blocking_reasons
+        );
+        assert_eq!(
+            passed.standings[0].verdict,
+            StandingVerdict::Inconclusive,
+            "Standing must remain Inconclusive even after owner decision"
+        );
+
+        // An expired owner decision must be rejected.
+        let mut expired = approved.clone();
+        expired.inconclusive_promotion_decisions[0].expires_on = "2026-12-12".to_owned();
+        let expired_res = evaluate_release_gate_input(&expired, ReleaseGateMode::Release);
+        assert_eq!(expired_res.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            expired_res
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "inconclusive_promotion_decision_required"
+                    && r.message.contains("expired")),
+            "expected expired owner decision rejection, got {:?}",
+            expired_res.blocking_reasons
+        );
+
+        // Throughput blocks producing Inconclusive Standing (TOST crosses +5%) whose 95% CI adverse end stays >= 0.95:
+        // NO owner decision required!
+        let tp_safe = make_paired_previous_input(
+            PrimaryMetric::ThroughputVerifiedPerSec,
+            &[
+                0.96, 0.97, 0.99, 1.01, 1.03, 1.04, 1.05, 1.06, 1.07, 1.08, 1.09, 1.10,
+            ],
+        );
+        let safe_res = evaluate_release_gate_input(&tp_safe, ReleaseGateMode::Release);
+        assert_eq!(safe_res.standings[0].verdict, StandingVerdict::Inconclusive);
+        assert!(
+            safe_res.standings[0].ci95_log_low.expect("ci95_log_low") >= 0.95_f64.ln(),
+            "expected adverse CI endpoint >= 0.95, got {:?}",
+            safe_res.standings[0].ci95_log_low
+        );
+        assert_eq!(
+            safe_res.decision,
+            ReleaseGateDecisionKind::Pass,
+            "inconclusive standing with adverse endpoint >= 95% must not require owner decision: {:?}",
+            safe_res.blocking_reasons
+        );
+
+        // Cost (lower-is-better) blocks producing Inconclusive Standing whose upper cost endpoint exceeds 105%:
+        let cost_adverse = make_paired_previous_input(
+            PrimaryMetric::ComputeDensityUsdPer1k,
+            &[
+                1.12, 1.10, 1.08, 1.06, 1.04, 1.03, 1.01, 1.00, 0.99, 0.98, 0.97, 0.96,
+            ],
+        );
+        let cost_blocked = evaluate_release_gate_input(&cost_adverse, ReleaseGateMode::Release);
+        assert_eq!(
+            cost_blocked.standings[0].verdict,
+            StandingVerdict::Inconclusive
+        );
+        assert!(
+            cost_blocked.standings[0]
+                .ci95_log_low
+                .expect("ci95_log_low")
+                < -(1.05_f64.ln()),
+            "expected adverse cost CI endpoint strictly above 105%, got {:?}",
+            cost_blocked.standings[0].ci95_log_low
+        );
+        assert_eq!(cost_blocked.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            cost_blocked
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "inconclusive_promotion_decision_required")
+        );
+
+        // Cost (lower-is-better) blocks producing Inconclusive Standing whose upper cost endpoint stays <= 105%:
+        let cost_safe = make_paired_previous_input(
+            PrimaryMetric::ComputeDensityUsdPer1k,
+            &[
+                1.04, 1.03, 1.01, 0.99, 0.97, 0.96, 0.95, 0.94, 0.93, 0.92, 0.91, 0.90,
+            ],
+        );
+        let cost_safe_res = evaluate_release_gate_input(&cost_safe, ReleaseGateMode::Release);
+        assert_eq!(
+            cost_safe_res.standings[0].verdict,
+            StandingVerdict::Inconclusive
+        );
+        assert!(
+            cost_safe_res.standings[0]
+                .ci95_log_low
+                .expect("ci95_log_low")
+                >= -(1.05_f64.ln()),
+            "expected adverse cost CI endpoint <= 105%, got {:?}",
+            cost_safe_res.standings[0].ci95_log_low
+        );
+        assert_eq!(
+            cost_safe_res.decision,
+            ReleaseGateDecisionKind::Pass,
+            "inconclusive cost standing with upper endpoint <= 105% must not require owner decision: {:?}",
+            cost_safe_res.blocking_reasons
+        );
+
+        // First baseline (no @previous trials): passes with baseline_established and no previous comparison.
+        let mut first_baseline = tp_adverse.clone();
+        first_baseline.previous_release_trials.clear();
+        first_baseline.claims_manifest = None;
+        let baseline_res = evaluate_release_gate_input(&first_baseline, ReleaseGateMode::Release);
+        assert_eq!(baseline_res.decision, ReleaseGateDecisionKind::Pass);
+        assert_eq!(baseline_res.standings, Vec::new());
+        assert!(baseline_res.baseline_established.is_some());
+
+        // Uncalibrated config remains a separate blocker without conflating inconclusive decision checkpoint.
+        let mut uncal = tp_adverse.clone();
+        uncal.calibration = Some(load_builtin_calibration());
+        let uncal_res = evaluate_release_gate_input(&uncal, ReleaseGateMode::Release);
+        assert_eq!(
+            uncal_res.decision,
+            ReleaseGateDecisionKind::InsufficientData
+        );
+        assert!(
+            uncal_res
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "uncalibrated_config")
+        );
+        assert!(
+            !uncal_res
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "inconclusive_promotion_decision_required"),
+            "uncalibrated evidence must report its own calibration blocker rather than asking for inconclusive owner review"
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies rival-only trial/action failures, invalid witness blocking, non-blocking rival timing miss, and proven regression waiver separation"
+    )]
+    #[test]
+    fn rival_only_failures_remove_eligibility_without_vetoing_goodfetch_while_real_blockers_hold() {
+        use goodfetch_bench::witness::action::evaluate_action_witness_file;
+
+        // 1. Rival fails trials (0 verified + false_success + !same_work_ok) while Goodfetch passes cleanly:
+        //    must NOT block Goodfetch release, must surface non-blocking rival_failures with eligible_for_ranking=false.
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for block in 0..12u32 {
+            let fox = make_trial(
+                "raw", "foxhound", "foxhound", 16, block, "t0", 200.0, 200.0, 100,
+            );
+            let mut spider =
+                make_trial("raw", "spider", "spider", 16, block, "t0", 120.0, 120.0, 0);
+            spider.same_work_ok = false;
+            spider.oracle_ok = false;
+            spider.false_success_count = 3;
+            spider.failed_reason = Some("rival crashed before delivery".to_owned());
+            planned_blocks.push(fox.planned_block_join_key());
+            trials.push(fox);
+            trials.push(spider);
+        }
+
+        let claim = PreRegisteredClaim {
+            id: Some("foxhound-vs-spider-raw".to_owned()),
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "spider".to_owned(),
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 16,
+            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+            workload_size: None,
+            workload_digest: Some("workload-raw-c16".to_owned()),
+            lifecycle: Some(LifecycleKind::Warm),
+            host_hard_hash: Some("ccx53-quiet".to_owned()),
+            settings_profile: None,
+            candidate_allocator: None,
+            rival_allocator: None,
+            candidate_build: None,
+            rival_build: None,
+        };
+
+        let rival_fail_input = ReleaseGateInput {
+            candidate_version: "0.2.0".to_owned(),
+            required_products: vec!["foxhound".to_owned()],
+            required_families: BTreeMap::from([("foxhound".to_owned(), vec!["raw".to_owned()])]),
+            candidate_trials: trials,
+            candidate_trials_path: None,
+            previous_release_trials: Vec::new(),
+            previous_release_trials_path: None,
+            claims: vec!["foxhound-vs-spider-raw".to_owned()],
+            claims_manifest: Some(ClaimsManifest {
+                claims: vec![claim.clone()],
+                planned_blocks: planned_blocks.clone(),
+            }),
+            claims_manifest_path: None,
+            rate_card: ComputeRateCard::default_public(),
+            rope_delta: 0.05,
+            declared_views_valid: Some(true),
+            calibration: Some(calibrated_config()),
+            calibration_path: None,
+            regression_waivers: Vec::new(),
+            inconclusive_promotion_decisions: Vec::new(),
+            evaluated_on: Some("2026-12-13".to_owned()),
+        };
+
+        let res = evaluate_release_gate_input(&rival_fail_input, ReleaseGateMode::Release);
+        assert_eq!(
+            res.decision,
+            ReleaseGateDecisionKind::Pass,
+            "rival-only failure must NOT veto Goodfetch release: {:?}",
+            res.blocking_reasons
+        );
+        assert_eq!(res.blocking_reasons, Vec::new());
+        assert!(
+            !res.rival_failures.is_empty(),
+            "rival-only failures must be surfaced in rival_failures"
+        );
+        assert!(
+            res.rival_failures
+                .iter()
+                .all(|f| f.competitor == "spider" && !f.eligible_for_ranking),
+            "every rival failure must name spider and remove ranking eligibility: {:?}",
+            res.rival_failures
+        );
+        assert_eq!(
+            res.standings[0].rival_feasibility,
+            goodfetch_bench::stats::FeasibilityStatus::BelowFloor
+        );
+        assert_ne!(res.standings[0].verdict, StandingVerdict::Behind);
+
+        // 2. Rival action failure (tool_failed + contradicted success, zero invalid observations)
+        //    alongside passing Collie must NOT block Goodfetch; invalid observation STILL blocks!
+        let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/action_witness");
+        let collie_pos = evaluate_action_witness_file(&fixtures.join("positive_guard_on.json"))
+            .expect("positive fixture");
+        let mut rival_mixed = evaluate_action_witness_file(
+            &fixtures.join("negative_mixed_outcomes_and_invalid_observation.json"),
+        )
+        .expect("mixed fixture");
+        // Clear invalid_observation first so it is a pure rival tool/false-success failure.
+        rival_mixed.totals.invalid_observation = 0;
+        rival_mixed.totals.planned_tasks = rival_mixed.totals.accounted_tasks();
+        rival_mixed.task_outcomes.retain(|o| {
+            o.kind != goodfetch_bench::collie_actions::ActionTaskOutcomeKind::InvalidObservation
+        });
+
+        let mut action_trials = Vec::new();
+        for block in 0..12u32 {
+            let mut c = make_trial(
+                "collie", "collie", "collie", 1, block, "t0", 300.0, 300.0, 5,
+            );
+            c.action_witness = Some(collie_pos.clone());
+            let mut pw = make_trial(
+                "collie",
+                "playwright",
+                "playwright",
+                1,
+                block,
+                "t0",
+                250.0,
+                250.0,
+                2,
+            );
+            pw.false_success_count = rival_mixed.totals.reported_success_contradicted_by_site;
+            pw.action_witness = Some(rival_mixed.clone());
+            action_trials.push(c);
+            action_trials.push(pw);
+        }
+        let action_input = ReleaseGateInput {
+            candidate_version: "0.2.0".to_owned(),
+            required_products: vec!["collie".to_owned()],
+            required_families: BTreeMap::from([("collie".to_owned(), vec!["collie".to_owned()])]),
+            candidate_trials: action_trials.clone(),
+            candidate_trials_path: None,
+            previous_release_trials: Vec::new(),
+            previous_release_trials_path: None,
+            claims: vec!["collie-actions".to_owned()],
+            claims_manifest: None,
+            claims_manifest_path: None,
+            rate_card: ComputeRateCard::default_public(),
+            rope_delta: 0.05,
+            declared_views_valid: Some(true),
+            calibration: Some(calibrated_config()),
+            calibration_path: None,
+            regression_waivers: Vec::new(),
+            inconclusive_promotion_decisions: Vec::new(),
+            evaluated_on: Some("2026-12-13".to_owned()),
+        };
+        let action_res =
+            evaluate_release_gate_input(&action_input, ReleaseGateMode::PatchCorrectnessOnly);
+        assert_eq!(
+            action_res.decision,
+            ReleaseGateDecisionKind::Pass,
+            "rival-only action failure must not block Goodfetch: {:?}",
+            action_res.blocking_reasons
+        );
+        assert!(
+            action_res
+                .rival_failures
+                .iter()
+                .any(|f| f.competitor == "playwright" && !f.eligible_for_ranking),
+            "expected playwright rival failure surfaced: {:?}",
+            action_res.rival_failures
+        );
+
+        // Now re-introduce an invalid observation on the rival witness -> invalid evidence MUST block!
+        let mut invalid_witness_trials = action_trials;
+        let raw_mixed = evaluate_action_witness_file(
+            &fixtures.join("negative_mixed_outcomes_and_invalid_observation.json"),
+        )
+        .expect("mixed fixture");
+        invalid_witness_trials[1].action_witness = Some(raw_mixed);
+        let mut invalid_witness_input = action_input;
+        invalid_witness_input.candidate_trials = invalid_witness_trials;
+        let invalid_res = evaluate_release_gate_input(
+            &invalid_witness_input,
+            ReleaseGateMode::PatchCorrectnessOnly,
+        );
+        assert_eq!(
+            invalid_res.decision,
+            ReleaseGateDecisionKind::InsufficientData
+        );
+        assert!(
+            invalid_res
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "action_invalid_observation"),
+            "invalid witness observation must remain blocking: {:?}",
+            invalid_res.blocking_reasons
+        );
+
+        // 3. Rival faster than Goodfetch (timing miss against rival): stays visible in behind_competitors
+        //    WITHOUT blocking release!
+        let mut timing_trials = Vec::new();
+        for block in 0..12u32 {
+            let fox = make_trial(
+                "raw", "foxhound", "foxhound", 16, block, "t0", 250.0, 250.0, 100,
+            );
+            let spider = make_trial(
+                "raw", "spider", "spider", 16, block, "t0", 100.0, 100.0, 100,
+            );
+            timing_trials.push(fox);
+            timing_trials.push(spider);
+        }
+        let timing_input = ReleaseGateInput {
+            candidate_trials: timing_trials,
+            claims_manifest: Some(ClaimsManifest {
+                claims: vec![claim],
+                planned_blocks,
+            }),
+            ..rival_fail_input
+        };
+        let timing_res = evaluate_release_gate_input(&timing_input, ReleaseGateMode::Release);
+        assert_eq!(
+            timing_res.decision,
+            ReleaseGateDecisionKind::Pass,
+            "rival timing miss must NOT veto release: {:?}",
+            timing_res.blocking_reasons
+        );
+        assert_eq!(timing_res.behind_competitors.len(), 1);
+        assert_eq!(timing_res.behind_competitors[0].competitor, "spider");
+
+        // 4. Proven @previous regression is NOT waived by an InconclusivePromotionDecision alone.
+        let mut regressed =
+            make_paired_previous_input(PrimaryMetric::ThroughputVerifiedPerSec, &[0.80; 12]);
+        regressed
+            .inconclusive_promotion_decisions
+            .push(InconclusivePromotionDecision {
+                product: "foxhound".to_owned(),
+                family: "raw".to_owned(),
+                primary_metric: None,
+                approved_by: "Jbmanllr".to_owned(),
+                approved_on: "2026-12-12".to_owned(),
+                expires_on: "2026-12-20".to_owned(),
+                reason: "inconclusive decision cannot waive a proven regression".to_owned(),
+            });
+        let reg_res = evaluate_release_gate_input(&regressed, ReleaseGateMode::Release);
+        assert_eq!(reg_res.standings[0].verdict, StandingVerdict::Behind);
+        assert_eq!(reg_res.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            reg_res
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "performance_regression"),
+            "proven regression must still require a RegressionWaiver: {:?}",
+            reg_res.blocking_reasons
+        );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end offline fixture suite reconciles all 5 required workloads and all 6 failure modes through real publish and release-gate file entry points"
+    )]
+    #[test]
+    fn offline_fixture_reports_reconcile_all_five_workloads_and_six_failure_modes_across_publish_and_release_gate()
+     {
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        use goodfetch_bench::calibration::CalibrationConfigError;
+        use goodfetch_bench::compare::{
+            COMPETITIVE_REPORT_SCHEMA_VERSION, CompetitiveReport, TargetsSummary,
+        };
+        use goodfetch_bench::identity::{
+            HostIdentity, HostIdentityBuildParams, HostSystemMetadata,
+        };
+        use goodfetch_bench::publish::{
+            DependentConclusionStatus, GitInspector, IsoDate, PublishError, PublishRequest,
+            PublishVersion, REVIEW_WINDOWS_REL_PATH, compute_config_digest_from_parts,
+            publish_run_with_git,
+        };
+        use goodfetch_bench::types::{
+            CoreIsolationMode, DeliveryTiming, ExecutionClass, HostCapabilities, NetworkShaperMode,
+            OptimizationFlag, OptionalCapabilities, OptionalCapabilityState, PageCacheMode,
+            PgoDisclosure, RecoveryCapability, TransparentHugePagesState, TrialProvenance,
+        };
+        use goodfetch_bench::views::{
+            OriginDispatchTimestamp, OriginPacingPolicy, evaluate_fixed_rate_work,
+        };
+        use goodfetch_bench::witness::action::evaluate_action_witness_file;
+
+        const FIXTURE_COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        struct FixtureGit {
+            files: BTreeMap<(String, String), String>,
+        }
+        impl FixtureGit {
+            fn new() -> Self {
+                let mut files = BTreeMap::new();
+                files.insert(
+                    (
+                        FIXTURE_COMMIT.to_owned(),
+                        "goodfetch-bench/competitors/spider/competitor.toml".to_owned(),
+                    ),
+                    "name = \"spider\"\nversion = \"2.53.9\"\nlockfile = \"Cargo.lock\"\n"
+                        .to_owned(),
+                );
+                files.insert(
+                    (
+                        FIXTURE_COMMIT.to_owned(),
+                        "goodfetch-bench/competitors/spider/Cargo.lock".to_owned(),
+                    ),
+                    "[[package]]\nname = \"spider\"\nversion = \"2.53.9\"\n".to_owned(),
+                );
+                files.insert(
+                    (
+                        FIXTURE_COMMIT.to_owned(),
+                        "goodfetch-bench/competitors/spider/adapter.rs".to_owned(),
+                    ),
+                    "fn main() {}\n".to_owned(),
+                );
+                files.insert(
+                    (
+                        FIXTURE_COMMIT.to_owned(),
+                        "goodfetch-bench/competitors/playwright/competitor.toml".to_owned(),
+                    ),
+                    "name = \"playwright\"\nversion = \"1.64.1\"\nlockfile = \"pnpm-lock.yaml\"\n"
+                        .to_owned(),
+                );
+                files.insert(
+                    (
+                        FIXTURE_COMMIT.to_owned(),
+                        "goodfetch-bench/competitors/playwright/pnpm-lock.yaml".to_owned(),
+                    ),
+                    "'playwright@1.64.1':\n  version: 1.64.1\n".to_owned(),
+                );
+                files.insert(
+                    (
+                        FIXTURE_COMMIT.to_owned(),
+                        "goodfetch-bench/competitors/playwright/adapter.mjs".to_owned(),
+                    ),
+                    "console.log('pw');\n".to_owned(),
+                );
+                Self { files }
+            }
+        }
+        impl GitInspector for FixtureGit {
+            fn version_commit(
+                &self,
+                _repo_root: &Path,
+                _version: &PublishVersion,
+            ) -> Result<String, PublishError> {
+                Ok(FIXTURE_COMMIT.to_owned())
+            }
+            fn diff_files(
+                &self,
+                _repo_root: &Path,
+                _from_commit: &str,
+                _to_commit: &str,
+            ) -> Result<Vec<String>, PublishError> {
+                Ok(Vec::new())
+            }
+            fn is_on_main(&self, _repo_root: &Path, commit: &str) -> Result<bool, PublishError> {
+                Ok(commit == FIXTURE_COMMIT)
+            }
+            fn file_at_commit(
+                &self,
+                _repo_root: &Path,
+                commit: &str,
+                rel_path: &str,
+            ) -> Result<Option<String>, PublishError> {
+                Ok(self
+                    .files
+                    .get(&(commit.to_owned(), rel_path.to_owned()))
+                    .cloned())
+            }
+            fn list_dir_at_commit(
+                &self,
+                _repo_root: &Path,
+                commit: &str,
+                rel_dir: &str,
+            ) -> Result<Vec<String>, PublishError> {
+                let prefix = format!("{rel_dir}/");
+                let mut out: Vec<String> = self
+                    .files
+                    .keys()
+                    .filter(|(c, p)| c == commit && p.starts_with(&prefix))
+                    .map(|(_, p)| p.clone())
+                    .collect();
+                out.sort();
+                Ok(out)
+            }
+            fn dirty_files(&self, _repo_root: &Path) -> Result<Vec<String>, PublishError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let fixture_host = || -> HostIdentity {
+            let mut pinned = BTreeMap::new();
+            pinned.insert("foxhound".to_owned(), "0.2.0".to_owned());
+            pinned.insert("collie".to_owned(), "0.2.0".to_owned());
+            pinned.insert("spider".to_owned(), "2.53.9".to_owned());
+            pinned.insert("playwright".to_owned(), "1.64.1".to_owned());
+            HostIdentity::from_parts(
+                HostSystemMetadata {
+                    hardware: "Hetzner CCX53".to_owned(),
+                    os: "Ubuntu 24.04".to_owned(),
+                    kernel: "6.8.0-generic".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    cpu_model: "AMD EPYC-Milan".to_owned(),
+                    cpu_stepping: Some("1".to_owned()),
+                    cpu_microcode: Some("0xa0011d5".to_owned()),
+                    logical_cpus: 32,
+                    physical_memory_bytes: Some(128 * 1024 * 1024 * 1024),
+                    smt_enabled: Some(false),
+                    numa_nodes: Some(1),
+                    cpu_governor: Some("performance".to_owned()),
+                    turbo_enabled: Some(false),
+                    hostname: Some("ccx53-fixture".to_owned()),
+                    captured_at: Some("2026-12-13T00:00:00Z".to_owned()),
+                    transient_notes: BTreeMap::new(),
+                },
+                HostCapabilities {
+                    os: "linux".to_owned(),
+                    core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                    can_evict_executable_page_cache: true,
+                    can_use_tc_netem: true,
+                    supports_uncached_data_reads: true,
+                    optional: OptionalCapabilities {
+                        perf_event_paranoid: OptionalCapabilityState::Available {
+                            detail: "1".to_owned(),
+                        },
+                        cgroup_v2: OptionalCapabilityState::Available {
+                            detail: "delegated".to_owned(),
+                        },
+                        tc_netem: OptionalCapabilityState::Available {
+                            detail: "tc".to_owned(),
+                        },
+                        valgrind: OptionalCapabilityState::Available {
+                            detail: "3.24".to_owned(),
+                        },
+                        samply: OptionalCapabilityState::Available {
+                            detail: "0.13".to_owned(),
+                        },
+                    },
+                },
+                TransparentHugePagesState::Madvise,
+                HostIdentityBuildParams {
+                    allocator: "mimalloc".to_owned(),
+                    build_profile: "release".to_owned(),
+                    pgo: PgoDisclosure::Disabled,
+                    symbol_ordering: OptimizationFlag::Disabled,
+                    pinned_versions: pinned,
+                    execution_class: ExecutionClass::StrictExclusive,
+                    core_assignment: None,
+                    page_cache_mode: PageCacheMode::Unchanged,
+                    network_shaper_mode: NetworkShaperMode::KernelTcNetem,
+                    reproduction_command: "just bench compare --tier core".to_owned(),
+                },
+            )
+        };
+
+        let make_fixture_trial = |family: &str,
+                                  product: &str,
+                                  arm: &str,
+                                  ver: &str,
+                                  block: u32,
+                                  window_ms: f64,
+                                  cpu_s: f64,
+                                  pss_bytes: u64,
+                                  verified: u64,
+                                  ok: bool|
+         -> Layer3TrialRecord {
+            let mut rec = make_trial(
+                family, product, arm, 16, block, "t0", window_ms, window_ms, verified,
+            );
+            rec.key.campaign = "offline-4791".to_owned();
+            rec.key.commit = FIXTURE_COMMIT.to_owned();
+            rec.key.product_version = ver.to_owned();
+            rec.key.host_id = "ccx53-quiet".to_owned();
+            rec.same_work_ok = ok;
+            rec.oracle_ok = ok;
+            rec.usage.cpu = Metric::Measured(CpuUsage {
+                user_seconds: cpu_s * 0.8,
+                system_seconds: cpu_s * 0.2,
+            });
+            rec.usage.ram_gb_seconds = Metric::Measured(0.05 * (window_ms / 1000.0));
+            rec.usage.peak_memory_bytes = Metric::Measured(pss_bytes);
+            rec.usage.memory_sample.sum_pss_bytes = Metric::Measured(pss_bytes);
+            rec
+        };
+
+        // Build all 5 required offline fixture workloads (12 blocks each):
+        // 1. finite-delivery (foxhound vs spider, throughput, with DeliveryTiming)
+        // 2. fixed-pace (foxhound vs spider, compute-density cost at equal useful flow)
+        // 3. scale (foxhound vs spider, simultaneous sum(PSS) PeakMemoryBytes)
+        // 4. rendered (collie vs playwright, throughput)
+        // 5. recovery (foxhound vs spider, equal loss 11/12 on both arms with verified recovery provenance)
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for b in 0..12u32 {
+            let jitter = f64::from(b % 3) * 0.5;
+            // 1. Finite delivery (with mandatory close timing)
+            let mut fd_fox = make_fixture_trial(
+                "finite-delivery",
+                "foxhound",
+                "foxhound",
+                "0.2.0",
+                b,
+                100.0 + jitter,
+                0.5,
+                40_000_000,
+                100,
+                true,
+            );
+            fd_fox.delivery_timing = Some(DeliveryTiming {
+                first_result_ms: Some(10.0),
+                last_consumed_ms: Some(92.0 + jitter),
+                close_completed_ms: 100.0 + jitter,
+                steady_rate_per_sec: Some(1200.0),
+            });
+            let mut fd_spi = make_fixture_trial(
+                "finite-delivery",
+                "spider",
+                "spider",
+                "2.53.9",
+                b,
+                160.0 + jitter,
+                0.9,
+                55_000_000,
+                100,
+                true,
+            );
+            fd_spi.delivery_timing = Some(DeliveryTiming {
+                first_result_ms: Some(15.0),
+                last_consumed_ms: Some(148.0 + jitter),
+                close_completed_ms: 160.0 + jitter,
+                steady_rate_per_sec: Some(740.0),
+            });
+            planned_blocks.push(fd_fox.planned_block_join_key());
+            trials.push(fd_fox);
+            trials.push(fd_spi);
+
+            // 2. Fixed pace (equal useful flow 1000ms / 100 verified, compare CPU/RAM cost)
+            let pace_fox = make_fixture_trial(
+                "fixed-pace",
+                "foxhound",
+                "foxhound",
+                "0.2.0",
+                b,
+                1000.0,
+                0.40 + jitter * 0.01,
+                42_000_000,
+                100,
+                true,
+            );
+            let pace_spi = make_fixture_trial(
+                "fixed-pace",
+                "spider",
+                "spider",
+                "2.53.9",
+                b,
+                1000.0,
+                0.90 + jitter * 0.01,
+                60_000_000,
+                100,
+                true,
+            );
+            planned_blocks.push(pace_fox.planned_block_join_key());
+            trials.push(pace_fox);
+            trials.push(pace_spi);
+
+            // 3. Scale (simultaneous sum(PSS) ranking)
+            let sc_fox = make_fixture_trial(
+                "scale",
+                "foxhound",
+                "foxhound",
+                "0.2.0",
+                b,
+                200.0 + jitter,
+                1.0,
+                48_000_000 + u64::from(b) * 100_000,
+                100,
+                true,
+            );
+            let sc_spi = make_fixture_trial(
+                "scale",
+                "spider",
+                "spider",
+                "2.53.9",
+                b,
+                200.0 + jitter,
+                1.2,
+                96_000_000 + u64::from(b) * 100_000,
+                100,
+                true,
+            );
+            planned_blocks.push(sc_fox.planned_block_join_key());
+            trials.push(sc_fox);
+            trials.push(sc_spi);
+
+            // 4. Rendering (collie vs playwright)
+            let rn_col = make_fixture_trial(
+                "rendered",
+                "collie",
+                "collie",
+                "0.2.0",
+                b,
+                220.0 + jitter,
+                1.1,
+                140_000_000,
+                100,
+                true,
+            );
+            let rn_pw = make_fixture_trial(
+                "rendered",
+                "playwright",
+                "playwright",
+                "1.64.1",
+                b,
+                340.0 + jitter,
+                1.8,
+                220_000_000,
+                100,
+                true,
+            );
+            planned_blocks.push(rn_col.planned_block_join_key());
+            trials.push(rn_col);
+            trials.push(rn_pw);
+
+            // 5. Recovery at equal loss (block 11 fails on BOTH arms -> equal 11/12 loss;
+            //    verify equal-loss handling + verified recovery provenance).
+            let mut rec_fox = make_fixture_trial(
+                "recovery",
+                "foxhound",
+                "foxhound",
+                "0.2.0",
+                b,
+                150.0 + jitter,
+                0.8,
+                52_000_000,
+                100,
+                true,
+            );
+            let mut rec_spi = make_fixture_trial(
+                "recovery",
+                "spider",
+                "spider",
+                "2.53.9",
+                b,
+                150.0 + jitter,
+                0.8,
+                52_000_000,
+                100,
+                true,
+            );
+            let p_rec = TrialProvenance {
+                recovery_capability: Some(RecoveryCapability::Supported {
+                    mode: "checkpoint-resume".to_owned(),
+                }),
+                ..TrialProvenance::default()
+            };
+            rec_fox.provenance = Some(p_rec.clone());
+            rec_spi.provenance = Some(p_rec);
+            if b == 11 {
+                // Simulate equal-loss block with reduced verified deliveries (95 of 100) on both sides.
+                rec_fox.verified_results = 95;
+                rec_spi.verified_results = 95;
+            }
+            planned_blocks.push(rec_fox.planned_block_join_key());
+            trials.push(rec_fox);
+            trials.push(rec_spi);
+        }
+
+        // Cross-check fixed-pace work evaluation directly at equal useful flow.
+        let fp_trials: Vec<Layer3TrialRecord> = trials
+            .iter()
+            .filter(|t| t.family == "fixed-pace" && t.key.arm == "foxhound")
+            .cloned()
+            .collect();
+        let fp_eval = evaluate_fixed_rate_work(
+            &[OriginPacingPolicy {
+                origin: "site-a.localhost".to_owned(),
+                min_interval_ms: 100.0,
+                max_in_flight: 1,
+            }],
+            &[
+                OriginDispatchTimestamp {
+                    origin: "site-a.localhost".to_owned(),
+                    dispatched_at_ms: 0.0,
+                    completed_at_ms: 40.0,
+                    is_retry: false,
+                    verified: true,
+                },
+                OriginDispatchTimestamp {
+                    origin: "site-a.localhost".to_owned(),
+                    dispatched_at_ms: 110.0,
+                    completed_at_ms: 150.0,
+                    is_retry: false,
+                    verified: true,
+                },
+            ],
+            &fp_trials,
+            &ComputeRateCard::default_public(),
+        );
+        assert!(fp_eval.all_origin_policies_respected);
+        assert!(fp_eval.compute_usd_per_1k_verified.as_usd().is_some());
+
+        let claim = |id: &str, cand: &str, rival: &str, family: &str, metric: PrimaryMetric| {
+            PreRegisteredClaim {
+                id: Some(id.to_owned()),
+                candidate_arm: cand.to_owned(),
+                rival_arm: rival.to_owned(),
+                family: family.to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 16,
+                primary_metric: metric,
+                workload_size: None,
+                workload_digest: Some(format!("workload-{family}-c16")),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some("ccx53-quiet".to_owned()),
+                settings_profile: None,
+                candidate_allocator: None,
+                rival_allocator: None,
+                candidate_build: None,
+                rival_build: None,
+            }
+        };
+        let manifest = ClaimsManifest {
+            claims: vec![
+                claim(
+                    "fd",
+                    "foxhound",
+                    "spider",
+                    "finite-delivery",
+                    PrimaryMetric::ThroughputVerifiedPerSec,
+                ),
+                claim(
+                    "fp",
+                    "foxhound",
+                    "spider",
+                    "fixed-pace",
+                    PrimaryMetric::ComputeDensityUsdPer1k,
+                ),
+                claim(
+                    "sc",
+                    "foxhound",
+                    "spider",
+                    "scale",
+                    PrimaryMetric::PeakMemoryBytes,
+                ),
+                claim(
+                    "rn",
+                    "collie",
+                    "playwright",
+                    "rendered",
+                    PrimaryMetric::ThroughputVerifiedPerSec,
+                ),
+                claim(
+                    "rc",
+                    "foxhound",
+                    "spider",
+                    "recovery",
+                    PrimaryMetric::ThroughputVerifiedPerSec,
+                ),
+            ],
+            planned_blocks: planned_blocks.clone(),
+        };
+
+        let tmp = TempDir::new().expect("tempdir");
+        let repo_root = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run-clean");
+        std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+
+        let spider_digest = compute_config_digest_from_parts(
+            "name = \"spider\"\nversion = \"2.53.9\"\nlockfile = \"Cargo.lock\"\n",
+            &BTreeMap::from([("adapter.rs".to_owned(), b"fn main() {}\n".to_vec())]),
+        )
+        .expect("spider digest");
+        let pw_digest = compute_config_digest_from_parts(
+            "name = \"playwright\"\nversion = \"1.64.1\"\nlockfile = \"pnpm-lock.yaml\"\n",
+            &BTreeMap::from([("adapter.mjs".to_owned(), b"console.log('pw');\n".to_vec())]),
+        )
+        .expect("pw digest");
+        let rw_path = repo_root.join(REVIEW_WINDOWS_REL_PATH);
+        std::fs::create_dir_all(rw_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &rw_path,
+            format!(
+                r#"repository_public_date = "2026-11-01"
+[[competitor]]
+name = "spider"
+config_digest = "{spider_digest}"
+announced_date = "2026-11-01"
+
+[[competitor]]
+name = "playwright"
+config_digest = "{pw_digest}"
+announced_date = "2026-11-01"
+"#
+            ),
+        )
+        .expect("write review windows");
+
+        let write_fixture_bundle = |dir: &Path,
+                                    bundle_trials: &[Layer3TrialRecord],
+                                    bundle_manifest: &ClaimsManifest,
+                                    cal: &CalibrationConfig| {
+            std::fs::create_dir_all(dir).expect("mkdir bundle");
+            let rate_card = ComputeRateCard::default_public();
+            let views = build_views(bundle_trials, &rate_card).expect("views");
+            let report = CompetitiveReport {
+                schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
+                campaign: "offline-4791".to_owned(),
+                commit: FIXTURE_COMMIT.to_owned(),
+                execution_class: ExecutionClass::StrictExclusive,
+                publishable: true,
+                host: fixture_host(),
+                axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
+                rate_card: rate_card.clone(),
+                views,
+                standings: Vec::new(),
+                claims_manifest: Some(bundle_manifest.clone()),
+                unsupported_rivals: Vec::new(),
+                defaults_settlement: None,
+                marginal_callgrind: Vec::new(),
+                targets_summary: TargetsSummary::default(),
+                collie_scenario: None,
+                site_ledger: None,
+                total_trial_records: bundle_trials.len(),
+                warmup_iterations_configured: 0,
+                warmup_iterations_discarded: 0,
+            };
+            std::fs::write(
+                dir.join("report.json"),
+                serde_json::to_string_pretty(&report).expect("report json"),
+            )
+            .expect("write report.json");
+            std::fs::write(
+                dir.join("trials.ndjson"),
+                serialize_ndjson(bundle_trials).expect("ndjson"),
+            )
+            .expect("write trials.ndjson");
+            std::fs::write(
+                dir.join("claims-manifest.json"),
+                serde_json::to_string_pretty(bundle_manifest).expect("manifest json"),
+            )
+            .expect("write claims-manifest.json");
+            save_calibration_to_path(&dir.join("calibration.toml"), cal).expect("write cal");
+
+            let gate_input = ReleaseGateInput {
+                candidate_version: "0.2.0".to_owned(),
+                required_products: vec!["foxhound".to_owned(), "collie".to_owned()],
+                required_families: BTreeMap::from([
+                    (
+                        "foxhound".to_owned(),
+                        vec![
+                            "finite-delivery".to_owned(),
+                            "fixed-pace".to_owned(),
+                            "scale".to_owned(),
+                            "recovery".to_owned(),
+                        ],
+                    ),
+                    ("collie".to_owned(), vec!["rendered".to_owned()]),
+                ]),
+                candidate_trials: Vec::new(),
+                candidate_trials_path: Some(std::path::PathBuf::from("trials.ndjson")),
+                previous_release_trials: Vec::new(),
+                previous_release_trials_path: None,
+                claims: vec!["offline-4791".to_owned()],
+                claims_manifest: None,
+                claims_manifest_path: Some(std::path::PathBuf::from("claims-manifest.json")),
+                rate_card,
+                rope_delta: cal.rope_delta,
+                declared_views_valid: Some(true),
+                calibration: None,
+                calibration_path: Some(std::path::PathBuf::from("calibration.toml")),
+                regression_waivers: Vec::new(),
+                inconclusive_promotion_decisions: Vec::new(),
+                evaluated_on: Some("2026-12-13".to_owned()),
+            };
+            std::fs::write(
+                dir.join("gate-input.json"),
+                serde_json::to_string_pretty(&gate_input).expect("gate input json"),
+            )
+            .expect("write gate-input.json");
+        };
+
+        let cal_ok = calibrated_config();
+        let git = FixtureGit::new();
+        write_fixture_bundle(&run_dir, &trials, &manifest, &cal_ok);
+
+        // Run BOTH real offline entry points on identical raw NDJSON files and compare decisions!
+        let gate_clean = evaluate_release_gate_path(&run_dir, ReleaseGateMode::Release);
+        assert_eq!(
+            gate_clean.decision,
+            ReleaseGateDecisionKind::Pass,
+            "clean 5-workload offline fixture must pass release-gate: {:?}",
+            gate_clean.blocking_reasons
+        );
+        let mut pub_req = PublishRequest::new(run_dir.clone(), repo_root.clone());
+        pub_req.version = Some("0.2.0".to_owned());
+        pub_req.publish_date = Some(IsoDate::parse("2026-12-13").expect("date"));
+        let pub_clean = publish_run_with_git(&pub_req, &git)
+            .expect("clean 5-workload offline fixture must publish");
+        assert_eq!(pub_clean.summary.holm_family_size, 5);
+        assert_eq!(gate_clean.standings.len(), 5);
+        assert_eq!(pub_clean.summary.standings.len(), 5);
+        for g_st in &gate_clean.standings {
+            let p_st = pub_clean
+                .summary
+                .standings
+                .iter()
+                .find(|s| s.family == g_st.family && s.rival_arm == g_st.rival_arm)
+                .and_then(|s| s.standing.as_ref())
+                .expect("matching published standing");
+            assert_eq!(
+                g_st.verdict, p_st.verdict,
+                "release-gate and publish must agree on verdict for `{}`",
+                g_st.family
+            );
+            assert_eq!(g_st.adjusted_p_value, p_st.adjusted_p_value);
+        }
+        // Recovery at equal loss must NOT claim a directional win.
+        let rec_st = gate_clean
+            .standings
+            .iter()
+            .find(|s| s.family == "recovery")
+            .expect("recovery standing");
+        assert_eq!(rec_st.verdict, StandingVerdict::Equivalent);
+
+        // Failure mode 1: Missing coverage (drop `rendered` trials).
+        let miss_dir = tmp.path().join("run-missing-coverage");
+        let missing_trials: Vec<Layer3TrialRecord> = trials
+            .iter()
+            .filter(|t| t.family != "rendered")
+            .cloned()
+            .collect();
+        write_fixture_bundle(&miss_dir, &missing_trials, &manifest, &cal_ok);
+        let gate_miss = evaluate_release_gate_path(&miss_dir, ReleaseGateMode::Release);
+        assert_eq!(
+            gate_miss.decision,
+            ReleaseGateDecisionKind::InsufficientData
+        );
+        assert!(
+            gate_miss.blocking_reasons.iter().any(
+                |r| r.kind == "missing_required_family" || r.kind == "missing_required_product"
+            )
+        );
+        let mut pub_miss_req = PublishRequest::new(miss_dir, repo_root.clone());
+        pub_miss_req.version = Some("0.2.0".to_owned());
+        pub_miss_req.publish_date = Some(IsoDate::parse("2026-12-13").expect("date"));
+        assert!(matches!(
+            publish_run_with_git(&pub_miss_req, &git),
+            Err(PublishError::InvalidClaimsEvidence { .. })
+        ));
+
+        // Failure mode 2: Rival-only failure (spider fails every scale block -> ineligible, NO Goodfetch veto).
+        let rival_dir = tmp.path().join("run-rival-failure");
+        let mut rival_trials = trials.clone();
+        for rec in &mut rival_trials {
+            if rec.family == "scale" && rec.key.arm == "spider" {
+                rec.same_work_ok = false;
+                rec.oracle_ok = false;
+                rec.verified_results = 0;
+                rec.false_success_count = 2;
+            }
+        }
+        write_fixture_bundle(&rival_dir, &rival_trials, &manifest, &cal_ok);
+        let gate_rival = evaluate_release_gate_path(&rival_dir, ReleaseGateMode::Release);
+        assert_eq!(
+            gate_rival.decision,
+            ReleaseGateDecisionKind::Pass,
+            "rival-only failure must not veto Goodfetch: {:?}",
+            gate_rival.blocking_reasons
+        );
+        assert!(
+            gate_rival
+                .rival_failures
+                .iter()
+                .any(|f| f.competitor == "spider"
+                    && f.family == "scale"
+                    && !f.eligible_for_ranking)
+        );
+        let mut pub_rival_req = PublishRequest::new(rival_dir, tmp.path().join("repo-rival"));
+        std::fs::create_dir_all(pub_rival_req.repo_root.join("bench")).expect("mkdir");
+        std::fs::copy(
+            &rw_path,
+            pub_rival_req.repo_root.join(REVIEW_WINDOWS_REL_PATH),
+        )
+        .expect("copy rw");
+        pub_rival_req.version = Some("0.2.0".to_owned());
+        pub_rival_req.publish_date = Some(IsoDate::parse("2026-12-13").expect("date"));
+        let pub_rival = publish_run_with_git(&pub_rival_req, &git)
+            .expect("rival-only failure publishes with rival marked ineligible");
+        let scale_best = pub_rival
+            .summary
+            .best_rival_conclusions
+            .iter()
+            .find(|c| c.family == "scale")
+            .expect("scale best-rival");
+        assert_eq!(scale_best.status, DependentConclusionStatus::Published);
+        assert!(scale_best.best_rival_arm.is_none());
+        assert!(scale_best.ineligible_rivals.contains(&"spider".to_owned()));
+
+        // Failure mode 3: Invalid witness (`InvalidatedOracle`).
+        let inv_dir = tmp.path().join("run-invalid-witness");
+        let mut inv_trials = trials.clone();
+        inv_trials[0].invalidation = InvalidationState::InvalidatedOracle {
+            reason: "oracle checksum mismatch".to_owned(),
+        };
+        write_fixture_bundle(&inv_dir, &inv_trials, &manifest, &cal_ok);
+        let gate_inv = evaluate_release_gate_path(&inv_dir, ReleaseGateMode::Release);
+        assert_eq!(gate_inv.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            gate_inv
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "invalidated_oracle")
+        );
+        let mut pub_inv_req = PublishRequest::new(inv_dir, repo_root.clone());
+        pub_inv_req.version = Some("0.2.0".to_owned());
+        pub_inv_req.publish_date = Some(IsoDate::parse("2026-12-13").expect("date"));
+        assert!(matches!(
+            publish_run_with_git(&pub_inv_req, &git),
+            Err(PublishError::FailedSameWork { .. })
+        ));
+
+        // Failure mode 4: Uncalibrated claim (`calibrated = false`).
+        let uncal_dir = tmp.path().join("run-uncalibrated");
+        let mut cal_false = cal_ok.clone();
+        cal_false.calibrated = false;
+        write_fixture_bundle(&uncal_dir, &trials, &manifest, &cal_false);
+        let gate_uncal = evaluate_release_gate_path(&uncal_dir, ReleaseGateMode::Release);
+        assert_eq!(
+            gate_uncal.decision,
+            ReleaseGateDecisionKind::InsufficientData
+        );
+        assert!(
+            gate_uncal
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "uncalibrated_config")
+        );
+        let mut pub_uncal_req = PublishRequest::new(uncal_dir, repo_root.clone());
+        pub_uncal_req.version = Some("0.2.0".to_owned());
+        pub_uncal_req.publish_date = Some(IsoDate::parse("2026-12-13").expect("date"));
+        assert!(matches!(
+            publish_run_with_git(&pub_uncal_req, &git),
+            Err(PublishError::Calibration(
+                CalibrationConfigError::Uncalibrated { .. }
+            ))
+        ));
+
+        // Failure mode 5: Forced dispatch violation on Goodfetch Collie blocks release-gate.
+        let fd_dir = tmp.path().join("run-forced-dispatch");
+        let fixtures = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/action_witness");
+        let mut forced_verdict =
+            evaluate_action_witness_file(&fixtures.join("positive_guard_on.json"))
+                .expect("positive action witness");
+        forced_verdict.forced_dispatch_contract_ok = false;
+        let mut forced_trials = trials.clone();
+        let col_trial = forced_trials
+            .iter_mut()
+            .find(|t| t.family == "rendered" && t.key.arm == "collie")
+            .expect("collie rendered trial");
+        col_trial.action_witness = Some(forced_verdict);
+        write_fixture_bundle(&fd_dir, &forced_trials, &manifest, &cal_ok);
+        let gate_fd = evaluate_release_gate_path(&fd_dir, ReleaseGateMode::Release);
+        assert_eq!(gate_fd.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            gate_fd
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "forced_dispatch_contract_violation")
+        );
+
+        // Failure mode 6: Genuine Goodfetch product failure blocks release-gate.
+        let prod_dir = tmp.path().join("run-product-failure");
+        let mut prod_trials = trials;
+        prod_trials[0].same_work_ok = false;
+        prod_trials[0].oracle_ok = false;
+        write_fixture_bundle(&prod_dir, &prod_trials, &manifest, &cal_ok);
+        let gate_prod = evaluate_release_gate_path(&prod_dir, ReleaseGateMode::Release);
+        assert_eq!(gate_prod.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            gate_prod
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == "product_correctness_failure")
+        );
+        let covered_families: BTreeSet<&str> = gate_clean
+            .standings
+            .iter()
+            .map(|s| s.family.as_str())
+            .collect();
+        assert_eq!(
+            covered_families,
+            BTreeSet::from([
+                "finite-delivery",
+                "fixed-pace",
+                "recovery",
+                "rendered",
+                "scale"
+            ])
         );
     }
 }

@@ -13,15 +13,20 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::ablation::{
     AblationProduct, AblationReport, AblationRequest, run_ablation_with_backend_locked,
 };
 use crate::backend::HostBackend;
 use crate::bricks::all_bricks;
+use crate::calibrate::{
+    CalibrationPlanError, IntraBinaryAaResult, MIN_CONFIRMATORY_CALIBRATION_BLOCKS,
+    verify_aa_zero_of_299,
+};
 use crate::calibration::{
-    CalibrationConfig, load_builtin_calibration, load_calibration_from_path,
-    save_calibration_to_path,
+    CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES, confirmatory_block_floor,
+    load_builtin_calibration, load_calibration_from_path, save_calibration_to_path,
 };
 use crate::compare::{
     CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED,
@@ -435,6 +440,79 @@ pub fn plan_baseline_0_campaign(
     }
 }
 
+/// Fail-closed plan verification errors for `#4179` Baseline 0 campaign plans (`#4791`).
+#[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Baseline0PlanError {
+    /// Calibration configuration is uncalibrated (`calibrated = false`) or invalid.
+    #[error("Baseline 0 plan requires a valid calibrated config: {detail}")]
+    UncalibratedOrInvalidConfig {
+        /// Validation or uncalibrated diagnostic.
+        detail: String,
+    },
+    /// Supplied `#4178` A/A calibration evidence failed strict `0/299` verification.
+    #[error(transparent)]
+    CalibrationPlan(#[from] CalibrationPlanError),
+    /// Planned Layer 3 block count falls short of `max(12, confirmatory_block_floor(m, alpha), variance_blocks)`.
+    #[error(
+        "Baseline 0 Layer 3 paired blocks B={planned} < required {required} (min=12, claims_floor={claims_floor}, variance_blocks={variance_blocks})"
+    )]
+    InsufficientPlanBlocks {
+        /// Planned paired block count.
+        planned: u32,
+        /// Required effective block floor.
+        required: u32,
+        /// Floor from `ceil(log2(2m / alpha))` for the planned claims.
+        claims_floor: u32,
+        /// Variance-sized paired block requirement.
+        variance_blocks: u32,
+    },
+}
+
+/// Verifies strict `#4179` Baseline 0 campaign plan requirements against `#4178`
+/// calibration evidence (`#4791`):
+/// - `calibration` is valid and `calibrated == true`
+/// - optional `aa` result passes strict `0/299` verification
+/// - both `plan.layer3_blocks` and `calibration.blocks` are
+///   `>= max(12, ceil(log2(2 * planned_claims / alpha)), variance_blocks)`
+///
+/// Returns the required effective paired-block floor on success.
+///
+/// # Errors
+///
+/// Returns [`Baseline0PlanError`] if any strict calibration or block-floor invariant fails.
+pub fn verify_baseline_0_campaign_plan(
+    plan: &Baseline0CampaignPlan,
+    calibration: &CalibrationConfig,
+    aa: Option<&IntraBinaryAaResult>,
+    planned_claims: usize,
+    variance_blocks: u32,
+) -> Result<u32, Baseline0PlanError> {
+    calibration.require_calibrated().map_err(|err| {
+        Baseline0PlanError::UncalibratedOrInvalidConfig {
+            detail: err.to_string(),
+        }
+    })?;
+    if let Some(aa_result) = aa {
+        verify_aa_zero_of_299(aa_result)?;
+    }
+    let claims_floor = u32::try_from(confirmatory_block_floor(planned_claims, calibration.alpha))
+        .unwrap_or(u32::MAX);
+    let required = MIN_CONFIRMATORY_CALIBRATION_BLOCKS
+        .max(claims_floor)
+        .max(variance_blocks);
+    let planned = plan.layer3_blocks.min(calibration.blocks);
+    if planned < required {
+        return Err(Baseline0PlanError::InsufficientPlanBlocks {
+            planned,
+            required,
+            claims_floor,
+            variance_blocks,
+        });
+    }
+    Ok(required)
+}
+
 /// Runs `just bench baseline-0` on the native [`HostBackend`].
 ///
 /// # Errors
@@ -471,6 +549,16 @@ pub fn run_baseline_0_with_backend(
     } else {
         ExecutionClass::StrictExclusive
     };
+    if !req.dry_run && execution_class == ExecutionClass::StrictExclusive {
+        verify_baseline_0_campaign_plan(
+            &plan,
+            &calibration,
+            None,
+            DEFAULT_PLANNED_HYPOTHESES,
+            calibration.blocks,
+        )
+        .map_err(|err| MicroError::InvalidArgument(err.to_string()))?;
+    }
 
     // Fail closed upfront: never emit milestone checkpoints from dry-run or non-publishable runs (#4448).
     if let Some(checkpoint_path) = req.checkpoint_out.as_deref() {
@@ -557,6 +645,7 @@ pub fn run_baseline_0_with_backend(
         calibration: Some(gate_calibration),
         calibration_path: None,
         regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
         evaluated_on: None,
     };
     let release_gate = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);

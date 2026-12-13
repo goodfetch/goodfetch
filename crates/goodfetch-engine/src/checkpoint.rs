@@ -71,24 +71,73 @@ pub(crate) enum WriteError {
     Source(#[from] RunStateError),
 }
 
-/// Writes a Checkpoint of the run file at `source`, read through the VFS
-/// `vfs`, to `destination`, whole or not at all; `nonce` names its
-/// temporary file. It blocks: run it under a blocking policy.
+/// Whether a Checkpoint copies a live writer's sealed run file or an offline
+/// run file left on disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckpointSource {
+    /// A live writer sealed its open batch first; an in-flight `unclean` mark
+    /// from `run_state.durability: off` is cleared in the copy alone.
+    Live,
+    /// No writer owns the file; an `unclean` mark means an abrupt exit at
+    /// `off` left the file unsafe to copy and must be refused.
+    Offline,
+}
+
+/// Writes a Checkpoint of the offline run file at `source`, read through the
+/// VFS `vfs`, to `destination`, whole or not at all; `nonce` names its
+/// temporary file. Refuses an unclean run file left by an abrupt exit at
+/// `run_state.durability: off` before creating any file. It blocks: run it
+/// under a blocking policy.
 ///
 /// # Errors
 ///
-/// `Source` when the run file cannot be read, `Storage` when the
-/// Checkpoint cannot be written; neither leaves a file at `destination` or
-/// beside it.
+/// `Source` when the run file cannot be read or holds an `unclean` mark,
+/// `Storage` when the Checkpoint cannot be written; neither leaves a file at
+/// `destination` or beside it.
 pub(crate) fn write(
     source: &Path,
     vfs: Option<&str>,
     destination: &Path,
     nonce: u64,
 ) -> Result<Written, WriteError> {
+    write_with_source(source, vfs, destination, nonce, CheckpointSource::Offline)
+}
+
+/// Writes a Checkpoint of a live writer's sealed run file at `source`, read
+/// through the VFS `vfs`, to `destination`, whole or not at all; `nonce` names
+/// its temporary file. Clears any live `off` `unclean` mark in the copy while
+/// leaving the source run file untouched. It blocks: run it under a blocking
+/// policy.
+///
+/// # Errors
+///
+/// `Source` when the run file cannot be read, `Storage` when the Checkpoint
+/// cannot be written; neither leaves a file at `destination` or beside it.
+pub(crate) fn write_live(
+    source: &Path,
+    vfs: Option<&str>,
+    destination: &Path,
+    nonce: u64,
+) -> Result<Written, WriteError> {
+    write_with_source(source, vfs, destination, nonce, CheckpointSource::Live)
+}
+
+fn write_with_source(
+    source: &Path,
+    vfs: Option<&str>,
+    destination: &Path,
+    nonce: u64,
+    source_kind: CheckpointSource,
+) -> Result<Written, WriteError> {
     let reader = open_reader(source, vfs)?;
+    if source_kind == CheckpointSource::Offline && has_unclean_mark(&reader, source)? {
+        return Err(WriteError::Source(RunStateError::Sqlite {
+            path: source.to_owned(),
+            message: "the run file holds an unclean mark from an abrupt exit at `run_state.durability: off` and cannot be copied into a Checkpoint".to_owned(),
+        }));
+    }
     let temporary = Temporary::create(destination, nonce)?;
-    let copied = copy_into(&reader, source, temporary.path());
+    let copied = copy_into(&reader, source, temporary.path(), source_kind);
     drop(reader);
     let (run_epoch, journal_position) = copied?;
     let (size, digest) = sync_and_digest(temporary.path())?;
@@ -99,6 +148,25 @@ pub(crate) fn write(
         run_epoch,
         journal_position,
     })
+}
+
+/// Whether `reader` holds an `unclean` mark written at `run_state.durability: off`.
+fn has_unclean_mark(reader: &Connection, path: &Path) -> Result<bool, RunStateError> {
+    let query = reader
+        .prepare_cached("SELECT count(*) FROM unclean")
+        .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)));
+    match query {
+        Ok(marks) => Ok(marks > 0),
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message.contains("no such table: unclean") =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(RunStateError::Sqlite {
+            path: path.to_owned(),
+            message: error.to_string(),
+        }),
+    }
 }
 
 /// Makes the Checkpoint at `checkpoint` the run file at `run_file`, opened
@@ -275,7 +343,12 @@ pub fn fuzz_checkpoint(data: &[u8]) {
 /// Copies `reader`'s database into the empty file at `into` in one step of
 /// SQLite's online backup, so it holds one commit's state, and answers its
 /// run epoch and journal position.
-fn copy_into(reader: &Connection, source: &Path, into: &Path) -> Result<(u64, u64), WriteError> {
+fn copy_into(
+    reader: &Connection,
+    source: &Path,
+    into: &Path,
+    source_kind: CheckpointSource,
+) -> Result<(u64, u64), WriteError> {
     let failed = |error: rusqlite::Error| sqlite_storage(&error);
     let mut copy = sqlite_store::File::new(into, None)
         .connect(Access::ReadWrite)
@@ -298,9 +371,13 @@ fn copy_into(reader: &Connection, source: &Path, into: &Path) -> Result<(u64, u6
     )]
     copy.pragma_update_and_check(None, "journal_mode", "DELETE", |_| Ok(()))
         .map_err(failed)?;
-    // A Checkpoint holds one commit's whole state, so it is never "unclean"
-    // (ADR 0138): a Run at `off` resumes from it.
-    sqlite_store::run_cached(&copy, "DELETE FROM unclean").map_err(failed)?;
+    // A live Checkpoint holds one sealed commit's whole state, so its copy
+    // clears the writer's in-flight `unclean` mark (ADR 0138): a Run at `off`
+    // resumes from it while an offline copy of an unclean file was refused
+    // before copying.
+    if source_kind == CheckpointSource::Live {
+        sqlite_store::run_cached(&copy, "DELETE FROM unclean").map_err(failed)?;
+    }
     if let Some(folder) = source.parent() {
         run_files::pack(&copy, folder).map_err(|error| carry_failed(error, source))?;
     }

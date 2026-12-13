@@ -247,7 +247,7 @@ impl Stored {
         let this = self.clone();
         match ask {
             Ask::Seed { seed, answer } => {
-                let written = self.writer.write(move |connection| {
+                let written = self.writer.write_one_off(move |connection| {
                     let mut positions = Positions::keying(connection, this.keys.clone())?;
                     let admitted = this.intake.admitting(|| {
                         admission::seed(
@@ -264,7 +264,7 @@ impl Stored {
                 return Some(answered(answer, written.await));
             }
             Ask::Seeds { seeds, answer } => {
-                let written = self.writer.write(move |connection| {
+                let written = self.writer.write_one_off(move |connection| {
                     let mut positions = Positions::keying(connection, this.keys.clone())?;
                     let admitted = this.intake.admitting(|| {
                         admission::seeds(
@@ -281,7 +281,7 @@ impl Stored {
             Ask::Readmit { blocked, answer } => {
                 let written = self
                     .writer
-                    .write(move |connection| this.readmit(connection, blocked));
+                    .write_one_off(move |connection| this.readmit(connection, blocked));
                 return Some(answered(answer, written.await));
             }
             Ask::StagedSeed {

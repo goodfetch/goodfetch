@@ -8393,8 +8393,13 @@ impl Taking {
                         }
                     },
                 };
-                checkpoint::write(&folder.join(RUN_FILE), vfs.as_deref(), &destination, nonce)
-                    .map(Some)
+                let run_file = folder.join(RUN_FILE);
+                let written = if live_epoch.is_some() {
+                    checkpoint::write_live(&run_file, vfs.as_deref(), &destination, nonce)
+                } else {
+                    checkpoint::write(&run_file, vfs.as_deref(), &destination, nonce)
+                };
+                written.map(Some)
             })
             .await
             .map_err(|error| RunError::of_write(&self.run_id, &self.folder, error))?;

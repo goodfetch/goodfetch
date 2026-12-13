@@ -549,6 +549,13 @@ pub enum Syncing {
     /// acknowledges: the default.
     #[default]
     Required,
+    /// An explicit program-level one-off call ("a call no page will make
+    /// again", such as `key_value_store.set` outside a handler or
+    /// `run.add_seed`): commits at the end of its group under the effective
+    /// `run_state.batch.sync` policy like [`Self::Required`], while classifying
+    /// a batch sealed solely for one-off calls separately from unrelated early
+    /// seals on `F2.batches` (ADR 0140, ADR 0142).
+    OneOff,
     /// As `Required`, its group also declaring how the Run's charges reach
     /// the file ([`Charges`]) when the file does not yet: the start of a
     /// Run whose claims defer their charges, so that no claim's group syncs
@@ -869,6 +876,19 @@ impl ReservedWrite {
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
         self.write_with(Syncing::Required, work)
+    }
+
+    /// As [`ReservedWrite::write`], classified as an explicit program-level
+    /// one-off call ([`Syncing::OneOff`]).
+    pub fn write_one_off<T, F>(
+        self,
+        work: F,
+    ) -> impl Future<Output = Result<T, RunStateError>> + Send + 'static
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.write_with(Syncing::OneOff, work)
     }
 
     /// As [`ReservedWrite::write`], its commit synced as `syncing` says.
@@ -1239,6 +1259,27 @@ impl RunState {
         F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
         self.queue(work, Job::Write, Syncing::Required).await
+    }
+
+    /// Runs `work` as [`RunState::write`] does, classified as an explicit
+    /// program-level one-off call ([`Syncing::OneOff`]): commits at the end of
+    /// its group under the effective `run_state.batch.sync` policy, counted
+    /// separately from unrelated early seals on `F2.batches` (ADR 0140,
+    /// ADR 0142).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunState::write`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`RunState::write`]'s.
+    pub async fn write_one_off<T, F>(&self, work: F) -> Result<T, RunStateError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.queue(work, Job::Write, Syncing::OneOff).await
     }
 
     /// Runs `work` as [`RunState::write`] does, its commit synced as
@@ -1832,7 +1873,9 @@ impl Deferral {
         let mut charged = 0_u64;
         for queued in group {
             match queued.syncing {
-                Syncing::Required | Syncing::Attempt { .. } | Syncing::Sent => required = true,
+                Syncing::Required | Syncing::OneOff | Syncing::Attempt { .. } | Syncing::Sent => {
+                    required = true;
+                }
                 Syncing::Declaring => {
                     required = true;
                     declaring = true;

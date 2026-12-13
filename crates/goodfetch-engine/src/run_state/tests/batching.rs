@@ -7,13 +7,13 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_counted_work::Row;
+use goodfetch_counted_work::{BatchSealCounts, Row};
 use goodfetch_protocol::run::durability::BatchThreshold;
 use goodfetch_test_support::{CountingVfs, CrashKind, CrashVfs, IoFault, TestEnv, after_crash};
 
 use super::{insert, items, run_row, with_writer_options};
 use crate::run_state::{
-    Durability, RunState, RunStateError, RunStateOptions, Syncing, open_reader,
+    BatchSync, Durability, RunState, RunStateError, RunStateOptions, Syncing, open_reader,
 };
 use crate::sync::{AtomicBool, Ordering};
 
@@ -646,4 +646,275 @@ fn counted_writes_seal_at_byte_threshold_exclude_rollback_and_allow_concurrent_g
     assert_eq!(visible_after_overshoot, vec![1, 3, 4, 5]);
     assert_eq!(overshoot_txs, 1);
     assert_eq!(open_after_seal, (false, 0));
+}
+
+fn seal_delta(before: BatchSealCounts, after: BatchSealCounts) -> BatchSealCounts {
+    BatchSealCounts {
+        planned: after.planned - before.planned,
+        one_off: after.one_off - before.one_off,
+        early: after.early - before.early,
+    }
+}
+
+/// Three independent real byte seals classify as planned (zero early seals on
+/// `F2.batches`) and reconcile 1:1 with commits and transactions
+/// (spec #4746, #4781).
+///
+/// Covers: setting:run_state.batch.bytes, story:3-25
+#[test]
+fn three_independent_byte_seals_count_planned_with_zero_early_seals() {
+    let env = TestEnv::new();
+    let durability = batching(BatchThreshold::Never, BatchThreshold::Never, at(100));
+    let opts = options(durability);
+    let work = opts.work.clone();
+
+    let (commits_delta, txs, seals) = with_writer_options(&env, &opts, async |state| {
+        let commits_start = *state.commits().borrow();
+        let tx_before = work.read(Row::RunTransactions);
+        let seals_before = work.batch_seals();
+        for batch_idx in 0..3_i64 {
+            let commits_before = *state.commits().borrow();
+            state
+                .write_counting(Syncing::Attempt { ended: 1, bytes: 0 }, move |conn| {
+                    insert(batch_idx * 10 + 1)(conn).map(|()| ((), 60))
+                })
+                .await
+                .unwrap();
+            state
+                .write_counting(Syncing::Attempt { ended: 1, bytes: 0 }, move |conn| {
+                    insert(batch_idx * 10 + 2)(conn).map(|()| ((), 60))
+                })
+                .await
+                .unwrap();
+            committed_after(state, commits_before).await;
+        }
+        (
+            *state.commits().borrow() - commits_start,
+            work.read(Row::RunTransactions) - tx_before,
+            seal_delta(seals_before, work.batch_seals()),
+        )
+    });
+
+    assert_eq!(commits_delta, 3);
+    assert_eq!(txs, 3);
+    assert_eq!(
+        seals,
+        BatchSealCounts {
+            planned: 3,
+            one_off: 0,
+            early: 0,
+        },
+        "three real byte seals must count as 3 planned, 0 one-off, 0 early"
+    );
+    assert_eq!(seals.total(), commits_delta);
+}
+
+/// Simultaneous planned thresholds (`pages` + `bytes`) combined with a one-off
+/// call in one group count once as a single `Planned` seal (spec #4746, #4781).
+///
+/// Covers: setting:run_state.batch.bytes, setting:run_state.batch.pages,
+/// setting:run_state.batch.interval, story:3-25
+#[test]
+fn simultaneous_planned_triggers_and_one_off_call_count_once() {
+    let sim_env = TestEnv::new();
+    let sim_opts = options(batching(at(2), at(250), at(100)));
+    let sim_work = sim_opts.work.clone();
+    let (sim_commits, sim_txs, sim_seals) =
+        with_writer_options(&sim_env, &sim_opts, async |state| {
+            let commits_start = *state.commits().borrow();
+            let tx_before = sim_work.read(Row::RunTransactions);
+            let seals_before = sim_work.batch_seals();
+            state
+                .write_counting(Syncing::Attempt { ended: 1, bytes: 0 }, |conn| {
+                    insert(1)(conn).map(|()| ((), 50))
+                })
+                .await
+                .unwrap();
+            let w1 = state
+                .reserve()
+                .await
+                .unwrap()
+                .write_counting(Syncing::Attempt { ended: 1, bytes: 0 }, |conn| {
+                    insert(2)(conn).map(|()| ((), 70))
+                });
+            let w2 = state.reserve().await.unwrap().write_one_off(insert(3));
+            let (r1, r2) = tokio::join!(w1, w2);
+            r1.unwrap();
+            r2.unwrap();
+            committed_after(state, commits_start).await;
+            (
+                *state.commits().borrow() - commits_start,
+                sim_work.read(Row::RunTransactions) - tx_before,
+                seal_delta(seals_before, sim_work.batch_seals()),
+            )
+        });
+
+    assert_eq!(sim_commits, 1);
+    assert_eq!(sim_txs, 1);
+    assert_eq!(
+        sim_seals,
+        BatchSealCounts {
+            planned: 1,
+            one_off: 0,
+            early: 0,
+        },
+        "simultaneous planned thresholds and one-off call must count once"
+    );
+}
+
+/// Shared one-off calls (`write_one_off`) count once as `one_off` without
+/// incrementing `F2.batches`, repeated empty drains commit nothing, a one-off
+/// call never hides an unrelated early barrier, and a third genuinely early
+/// seal exceeds the bound of two (spec #4746, #4781).
+///
+/// Covers: story:3-25
+#[test]
+fn one_off_calls_count_separately_without_hiding_early_seals_and_empty_drains_commit_nothing() {
+    let env = TestEnv::new();
+    let opts = options(batching(
+        BatchThreshold::Never,
+        BatchThreshold::Never,
+        at(1_000),
+    ));
+    let work = opts.work.clone();
+
+    let (shared_one_off, empty_drain_txs, empty_drain_seals, mixed_early, third_early_total) =
+        with_writer_options(&env, &opts, async |state| {
+            let before = work.batch_seals();
+            let tx_before = work.read(Row::RunTransactions);
+            let a = state.reserve().await.unwrap().write_one_off(insert(1));
+            let b = state.reserve().await.unwrap().write_one_off(insert(2));
+            let (ra, rb) = tokio::join!(a, b);
+            ra.unwrap();
+            rb.unwrap();
+            let shared_one_off = (
+                work.read(Row::RunTransactions) - tx_before,
+                seal_delta(before, work.batch_seals()),
+            );
+
+            let tx_before_drain = work.read(Row::RunTransactions);
+            let seals_before_drain = work.batch_seals();
+            state.seal().await.unwrap();
+            state.seal().await.unwrap();
+            let empty_drain_txs = work.read(Row::RunTransactions) - tx_before_drain;
+            let empty_drain_seals = seal_delta(seals_before_drain, work.batch_seals());
+
+            let before_mixed = work.batch_seals();
+            let one_off = state.reserve().await.unwrap().write_one_off(insert(3));
+            let premature = state.reserve().await.unwrap().write(insert(4));
+            let (ro, rp) = tokio::join!(one_off, premature);
+            ro.unwrap();
+            rp.unwrap();
+            let mixed_early = seal_delta(before_mixed, work.batch_seals());
+
+            state.write(insert(5)).await.unwrap();
+            ended(state, 6).await;
+            state.seal().await.unwrap();
+            (
+                shared_one_off,
+                empty_drain_txs,
+                empty_drain_seals,
+                mixed_early,
+                work.read(Row::RunBatches),
+            )
+        });
+
+    assert_eq!(
+        shared_one_off,
+        (
+            1,
+            BatchSealCounts {
+                planned: 0,
+                one_off: 1,
+                early: 0,
+            }
+        )
+    );
+    assert_eq!(empty_drain_txs, 0);
+    assert_eq!(empty_drain_seals, BatchSealCounts::default());
+    assert_eq!(
+        mixed_early,
+        BatchSealCounts {
+            planned: 0,
+            one_off: 0,
+            early: 1,
+        }
+    );
+    assert_eq!(
+        third_early_total, 3,
+        "a third genuinely early seal must exceed the bound of two"
+    );
+}
+
+/// Default `batch` uses effective sync `each` (syncing every planned batch),
+/// while `run_state.batch.sync = interval` defers fsync until the configured
+/// `commit_interval` elapses and performs zero commits on subsequent idle
+/// ticks with no new work (spec #4746, #4781).
+///
+/// Covers: setting:run_state.durability, setting:run_state.batch.sync,
+/// setting:run_state.commit_interval
+#[test]
+fn default_batch_syncs_each_and_configured_interval_syncs_on_commit_interval() {
+    assert_eq!(Durability::BATCH.sync, BatchSync::Each);
+    let each_env = TestEnv::new();
+    let each_vfs = CountingVfs::register();
+    let each_opts = RunStateOptions {
+        vfs: Some(each_vfs.name().to_owned()),
+        ..options(batching(
+            at(2),
+            BatchThreshold::Never,
+            BatchThreshold::Never,
+        ))
+    };
+    let each_syncs = with_writer_options(&each_env, &each_opts, async |state| {
+        state.write(run_row).await.unwrap();
+        let syncs_before = each_vfs.syncs();
+        let commits_before = *state.commits().borrow();
+        ended(state, 1).await;
+        ended(state, 2).await;
+        committed_after(state, commits_before).await;
+        each_vfs.syncs() - syncs_before
+    });
+    assert_eq!(each_syncs, 1);
+
+    let interval_env = TestEnv::new();
+    let interval_vfs = CountingVfs::register();
+    let sync_interval = Duration::from_millis(250);
+    let interval_opts = RunStateOptions {
+        vfs: Some(interval_vfs.name().to_owned()),
+        ..options(Durability {
+            sync: BatchSync::Interval(sync_interval),
+            ..batching(at(2), BatchThreshold::Never, BatchThreshold::Never)
+        })
+    };
+    let interval_work = interval_opts.work.clone();
+    let (unsynced_batch_syncs, synced_after_interval, idle_extra_txs, early_during_interval) =
+        with_writer_options(&interval_env, &interval_opts, async |state| {
+            state.write(run_row).await.unwrap();
+            let early_before = interval_work.read(Row::RunBatches);
+            let syncs_before_batch = interval_vfs.syncs();
+            let commits_before = *state.commits().borrow();
+            ended(state, 1).await;
+            ended(state, 2).await;
+            committed_after(state, commits_before).await;
+            let unsynced_batch_syncs = interval_vfs.syncs() - syncs_before_batch;
+
+            let syncs_before_wait = interval_vfs.syncs();
+            tokio::time::sleep(sync_interval + Duration::from_millis(150)).await;
+            let synced_after_interval = interval_vfs.syncs() - syncs_before_wait;
+
+            let tx_before_idle = interval_work.read(Row::RunTransactions);
+            tokio::time::sleep(sync_interval + Duration::from_millis(150)).await;
+            (
+                unsynced_batch_syncs,
+                synced_after_interval,
+                interval_work.read(Row::RunTransactions) - tx_before_idle,
+                interval_work.read(Row::RunBatches) - early_before,
+            )
+        });
+
+    assert_eq!(unsynced_batch_syncs, 0);
+    assert_eq!(synced_after_interval, 1);
+    assert_eq!(idle_extra_txs, 0);
+    assert_eq!(early_during_interval, 0);
 }

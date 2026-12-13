@@ -30,7 +30,7 @@ use crate::backend::HostBackend;
 use crate::bricks::resolve_target;
 use crate::calibration::{
     CALIBRATION_SCHEMA_VERSION, CalibrationConfig, DEFAULT_PLANNED_HYPOTHESES,
-    DerivedCalibrationParams, MIN_CALIBRATED_BLOCKS, ROPE_DELTA_CHROMIUM_CONTROL,
+    DerivedCalibrationParams, MIN_CALIBRATED_BLOCKS, MarginConvention, ROPE_DELTA_CHROMIUM_CONTROL,
     ROPE_DELTA_COUNTED_WORK, ROPE_DELTA_THROUGHPUT_MEMORY_COST, RopeMarginClass,
     confirmatory_block_floor, derive_calibration_params, load_builtin_calibration,
     save_calibration_to_path,
@@ -41,7 +41,9 @@ use crate::schema::MicroError;
 use crate::session::{
     ActiveHostSession, HostSessionParams, native_backend, open_host_session, write_pretty_json,
 };
-use crate::stats::{CorrectionMode, PairedStatsConfig, StandingVerdict, compare_paired_blocks};
+use crate::stats::{
+    CorrectionMode, PairedStatsConfig, PrimaryMetric, StandingVerdict, compare_paired_blocks,
+};
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
 };
@@ -109,8 +111,11 @@ pub struct IntraBinaryAaResult {
     pub blocks: u32,
     /// Target two-sided significance threshold `alpha`.
     pub alpha: f64,
-    /// Fixed `D1` `ROPE` half-width used by the `Standing` evaluator.
+    /// Fixed `D1` literal relative margin used by the `Standing` evaluator.
     pub rope_delta: f64,
+    /// Margin convention applied (`literal_reference_relative` for current runs).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// Paired intra-block log-ratios `ln(arm_b / arm_a)`.
     pub pair_log_ratios: Vec<f64>,
     /// Production `Standing` verdict on the unflipped observed A/A pairs.
@@ -577,16 +582,38 @@ pub fn decompose_variance(
 }
 
 /// Evaluates intra-binary A/A paired log-ratios through the production exact
-/// sign-flip `Standing` evaluator (including Holm-Bonferroni and `TOST`/`ROPE`)
-/// over [`AA_CALIBRATION_REPLICATES`] (`299`) deterministic sign-flip
-/// replicates plus the unflipped observed A/A series (`#4455`).
+/// sign-flip `Standing` evaluator (including Holm-Bonferroni and literal
+/// reference-relative `TOST`/`ROPE`) over [`AA_CALIBRATION_REPLICATES`] (`299`)
+/// deterministic sign-flip replicates plus the unflipped observed A/A series (`#4455`, `#4788`).
+#[must_use]
+pub fn evaluate_intra_binary_aa(
+    pair_log_ratios: &[f64],
+    rope_delta: f64,
+    alpha: f64,
+    seed: u64,
+    invalidated_host_blocks: usize,
+) -> IntraBinaryAaResult {
+    evaluate_intra_binary_aa_with_metric(
+        pair_log_ratios,
+        PrimaryMetric::ThroughputVerifiedPerSec,
+        rope_delta,
+        alpha,
+        seed,
+        invalidated_host_blocks,
+    )
+}
+
+/// Evaluates intra-binary A/A paired favorable log-ratios for a specific [`PrimaryMetric`]
+/// (supporting both higher-is-better and lower-is-better literal margin directions)
+/// through the exact production [`compare_paired_blocks`] evaluator (`#4788`).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     reason = "replicate counts and block counts fit exactly in f64"
 )]
-pub fn evaluate_intra_binary_aa(
+pub fn evaluate_intra_binary_aa_with_metric(
     pair_log_ratios: &[f64],
+    metric: PrimaryMetric,
     rope_delta: f64,
     alpha: f64,
     seed: u64,
@@ -602,9 +629,16 @@ pub fn evaluate_intra_binary_aa(
     let mut stats_cfg = PairedStatsConfig::confirmatory("aa-arm-b").with_rope_delta(rope_delta);
     stats_cfg.alpha = alpha;
     stats_cfg.correction = CorrectionMode::HolmBonferroni;
+    stats_cfg
+        .primary_metrics
+        .insert("calibrate-aa".to_owned(), metric);
 
-    let observed_standing =
-        evaluate_aa_standing_series("calibrate-aa-observed", pair_log_ratios, &stats_cfg);
+    let observed_standing = evaluate_aa_standing_series_with_metric(
+        "calibrate-aa-observed",
+        pair_log_ratios,
+        metric,
+        &stats_cfg,
+    );
 
     let mut false_positives = 0usize;
     let mut equivalent_replicates = 0usize;
@@ -615,8 +649,12 @@ pub fn evaluate_intra_binary_aa(
             .iter()
             .map(|&d| if rng.next_u64() & 1 == 0 { d } else { -d })
             .collect();
-        let verdict =
-            evaluate_aa_standing_series(&format!("calibrate-aa-rep-{rep}"), &flipped, &stats_cfg);
+        let verdict = evaluate_aa_standing_series_with_metric(
+            &format!("calibrate-aa-rep-{rep}"),
+            &flipped,
+            metric,
+            &stats_cfg,
+        );
         match verdict {
             StandingVerdict::Ahead | StandingVerdict::Behind => false_positives += 1,
             StandingVerdict::Equivalent => equivalent_replicates += 1,
@@ -637,6 +675,7 @@ pub fn evaluate_intra_binary_aa(
         blocks: u32::try_from(pair_log_ratios.len()).unwrap_or(u32::MAX),
         alpha,
         rope_delta,
+        margin_convention: MarginConvention::current(),
         pair_log_ratios: pair_log_ratios.to_vec(),
         observed_standing,
         replicates_tested: replicates,
@@ -656,10 +695,27 @@ pub fn evaluate_intra_binary_aa(
 }
 
 /// Evaluates one paired A/A log-ratio series through the production
-/// [`compare_paired_blocks`] `Standing` evaluator.
+/// [`compare_paired_blocks`] `Standing` evaluator (throughput).
+#[cfg(test)]
 fn evaluate_aa_standing_series(
     campaign: &str,
     pair_log_ratios: &[f64],
+    stats_cfg: &PairedStatsConfig,
+) -> StandingVerdict {
+    evaluate_aa_standing_series_with_metric(
+        campaign,
+        pair_log_ratios,
+        PrimaryMetric::ThroughputVerifiedPerSec,
+        stats_cfg,
+    )
+}
+
+/// Evaluates one paired A/A favorable log-ratio series for `metric` through
+/// the production [`compare_paired_blocks`] `Standing` evaluator.
+fn evaluate_aa_standing_series_with_metric(
+    campaign: &str,
+    pair_log_ratios: &[f64],
+    metric: PrimaryMetric,
     stats_cfg: &PairedStatsConfig,
 ) -> StandingVerdict {
     if pair_log_ratios.is_empty() {
@@ -668,23 +724,27 @@ fn evaluate_aa_standing_series(
     let mut records = Vec::with_capacity(pair_log_ratios.len() * 2);
     for (idx, &lr) in pair_log_ratios.iter().enumerate() {
         let block = u32::try_from(idx).unwrap_or(u32::MAX);
-        // Under ThroughputVerifiedPerSec (verified_results = 100):
-        // arm_a throughput = 100 / 0.1 = 1000/s;
-        // arm_b window_ms = 100 * exp(-lr) => throughput = 1000 * exp(lr) => ln(b/a) == lr.
+        // `lr` is the favorable log-ratio:
+        // - For higher-is-better (Throughput): `lr = ln(arm_b / arm_a) => window_b = window_a * exp(-lr)`.
+        // - For lower-is-better (WallMs/Cost/PSS): `lr = ln(arm_a / arm_b) => metric_b = metric_a * exp(-lr)`.
+        // In both cases scaling arm_b's time/CPU/RAM/memory by `exp(-lr)` yields exact favorable log-ratio `lr`.
+        let scale = (-lr.clamp(-10.0, 10.0)).exp();
         let baseline_window_ms = 100.0;
-        let candidate_window_ms = (100.0 * (-lr.clamp(-10.0, 10.0)).exp()).max(1e-6);
-        records.push(aa_trial_record(
-            campaign,
-            block,
-            "aa-arm-a",
-            baseline_window_ms,
-        ));
-        records.push(aa_trial_record(
-            campaign,
-            block,
-            "aa-arm-b",
-            candidate_window_ms,
-        ));
+        let candidate_window_ms = (100.0 * scale).max(1e-6);
+        let mut arm_a = aa_trial_record(campaign, block, "aa-arm-a", baseline_window_ms);
+        let mut arm_b = aa_trial_record(campaign, block, "aa-arm-b", candidate_window_ms);
+        if matches!(metric, PrimaryMetric::PeakMemoryBytes) {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "synthetic peak memory scales around 100 MiB well within u64"
+            )]
+            let cand_peak = ((100_000_000.0_f64 * scale).round().max(1.0)) as u64;
+            arm_a.usage.peak_memory_bytes = Metric::Measured(100_000_000);
+            arm_b.usage.peak_memory_bytes = Metric::Measured(cand_peak);
+        }
+        records.push(arm_a);
+        records.push(arm_b);
     }
     compare_paired_blocks(&records, stats_cfg)
         .into_iter()

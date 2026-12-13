@@ -2728,6 +2728,7 @@ lifecycles = ["cold", "warm"]
                     comparator: c.rival_arm.clone(),
                     direction: goodfetch_bench::publish::ClaimDirection::HigherIsBetter,
                     minimum_effect_delta: cal.rope_delta,
+                    margin_convention: goodfetch_bench::calibration::MarginConvention::current(),
                     verdict: Some(StandingVerdict::Equivalent),
                     hold_status: goodfetch_bench::publish::HoldStatus::Published,
                 })
@@ -2989,5 +2990,1051 @@ lifecycles = ["cold", "warm"]
             block: 0,
             task_id: String::new(),
         };
+    }
+}
+
+mod literal_margins_and_reliability_4788 {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+
+    use goodfetch_bench::calibrate::{
+        evaluate_intra_binary_aa, evaluate_intra_binary_aa_with_metric,
+    };
+    use goodfetch_bench::calibration::{
+        LiteralMarginBounds, MarginConvention, ROPE_DELTA_CHROMIUM_CONTROL,
+        ROPE_DELTA_COUNTED_WORK, ROPE_DELTA_THROUGHPUT_MEMORY_COST, RopeMarginClass,
+        derive_calibration_params, load_builtin_calibration, save_calibration_to_path,
+    };
+    use goodfetch_bench::compare::{
+        COMPETITIVE_REPORT_SCHEMA_VERSION, CompetitiveReport, TargetsSummary,
+    };
+    use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
+    use goodfetch_bench::identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
+    use goodfetch_bench::publish::{
+        GitInspector, IsoDate, PublishError, PublishRequest, PublishVersion, PublishedSummary,
+        REVIEW_WINDOWS_REL_PATH, compute_config_digest_from_parts, publish_run_with_git,
+        regenerate_benchmarks_page,
+    };
+    use goodfetch_bench::release_gate::{
+        ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode, evaluate_release_gate_input,
+    };
+    use goodfetch_bench::stats::{
+        COMPLETION_FEASIBILITY_FLOOR, ClaimsManifest, FeasibilityStatus, PairedStatsConfig,
+        PreRegisteredClaim, PrimaryMetric, StandingVerdict, compare_campaign_claims,
+        compare_paired_blocks, wilson_ci95,
+    };
+    use goodfetch_bench::trial_schema::{
+        InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
+        serialize_ndjson,
+    };
+    use goodfetch_bench::types::{
+        CoreIsolationMode, CpuUsage, ExecutionClass, HostCapabilities, MemorySample, Metric,
+        NetworkLatencyProfile, NetworkShaperMode, OptimizationFlag, OptionalCapabilities,
+        OptionalCapabilityState, PageCacheMode, PgoDisclosure, ProcessTreeUsage,
+        TransparentHugePagesState, WitnessEligibility,
+    };
+    use goodfetch_bench::views::{ComputeRateCard, build_views};
+    use tempfile::TempDir;
+
+    const COMMIT_SHA: &str = "2222222222222222222222222222222222222222";
+
+    fn trial_for_value(
+        family: &str,
+        arm: &str,
+        block: u32,
+        metric: PrimaryMetric,
+        value: f64,
+    ) -> Layer3TrialRecord {
+        let verified = 1_000_u32;
+        let verified_f64 = f64::from(verified);
+        let mut window_ms = 10_000.0;
+        let mut cpu_seconds = 1.0;
+        let mut ram_gb_seconds = 0.0;
+        let mut peak_bytes = 100_000_000_u64;
+
+        match metric {
+            PrimaryMetric::ThroughputVerifiedPerSec => {
+                // verified / (window_ms / 1000) == value => window_ms = verified * 1000 / value
+                window_ms = (verified_f64 / value) * 1_000.0;
+            }
+            PrimaryMetric::WallMsPerVerified => {
+                window_ms = value * verified_f64;
+            }
+            PrimaryMetric::PeakMemoryBytes => {
+                // Scale value by 1_000_000 so fractional values like 95.05 / 105.05 stay exact integers.
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "test fixture memory values are positive and well within u64"
+                )]
+                {
+                    peak_bytes = (value * 1_000_000.0).round() as u64;
+                }
+            }
+            PrimaryMetric::ComputeDensityUsdPer1k => {
+                // With rate_card usd_per_cpu_second = 1.0, usd_per_ram_gb_second = 0.0, verified = 1000:
+                // cost = ((cpu * 1.0 + 0) / 1000) * 1000 == cpu == value.
+                cpu_seconds = value;
+                ram_gb_seconds = 0.0;
+            }
+            PrimaryMetric::DedicatedUsdPer1k => {
+                // With dedicated_host_usd_per_hour = 3600.0 and verified = 1000:
+                // cost = ((window_secs / 3600) * 3600 / 1000) * 1000 == window_secs == value.
+                window_ms = value * 1_000.0;
+            }
+        }
+
+        Layer3TrialRecord {
+            schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+            key: PairingKey {
+                campaign: "campaign-4788".to_owned(),
+                product_version: if arm == "foxhound" || arm == "collie" {
+                    "0.2.0".to_owned()
+                } else {
+                    "2.53.9".to_owned()
+                },
+                commit: COMMIT_SHA.to_owned(),
+                run_id: "run-4788".to_owned(),
+                host_id: "host-4788".to_owned(),
+                workload_digest: format!("digest-{family}"),
+                workload_size: Some(1_000),
+                allocator: Some("mimalloc".to_owned()),
+                settings_profile: Some("matched-default".to_owned()),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 4,
+                block,
+                task: "t0".to_owned(),
+                arm: arm.to_owned(),
+                attempt_id: format!("{family}-{arm}-b{block}"),
+            },
+            family: family.to_owned(),
+            product: arm.to_owned(),
+            lifecycle: LifecycleKind::Warm,
+            network_profile: NetworkLatencyProfile::None,
+            window_ms,
+            wall_ms: window_ms,
+            verified_results: u64::from(verified),
+            false_success_count: 0,
+            same_work_ok: true,
+            oracle_ok: true,
+            timed_out: false,
+            failed_reason: None,
+            usage: ProcessTreeUsage {
+                cpu: Metric::Measured(CpuUsage {
+                    user_seconds: cpu_seconds,
+                    system_seconds: 0.0,
+                }),
+                peak_memory_bytes: Metric::Measured(peak_bytes),
+                ram_gb_seconds: Metric::Measured(ram_gb_seconds),
+                memory_samples: 4,
+                memory_sample: MemorySample::not_applicable(),
+                processes_observed: 1,
+                wall_seconds: window_ms / 1_000.0,
+            },
+            surviving_children: 0,
+            open_loop: None,
+            latency_histogram: None,
+            invalidation: InvalidationState::Valid,
+            archived: false,
+            archived_at_utc: None,
+            redo_generation: 0,
+            redo_seed: None,
+            redo_reason: None,
+            extraction_f1: None,
+            extraction_rouge_lsum: None,
+            collie_actions: None,
+            delivery_timing: None,
+            witness_eligibility: WitnessEligibility::Eligible,
+            rendered_lifetime: None,
+            action_witness: None,
+        }
+    }
+
+    fn unit_rate_card() -> ComputeRateCard {
+        ComputeRateCard {
+            version: "unit-rate-card.v1".to_owned(),
+            effective_date: "2026-12-12".to_owned(),
+            source: "unit-test".to_owned(),
+            dedicated_host_usd_per_hour: Some(3600.0),
+            usd_per_cpu_second: Some(1.0),
+            usd_per_ram_gb_second: Some(0.0),
+        }
+    }
+
+    fn eval_constant_pair(
+        metric: PrimaryMetric,
+        margin: f64,
+        candidate_val: f64,
+        reference_val: f64,
+    ) -> StandingVerdict {
+        let mut rows = Vec::new();
+        for b in 0..8_u32 {
+            rows.push(trial_for_value("raw", "foxhound", b, metric, candidate_val));
+            rows.push(trial_for_value("raw", "spider", b, metric, reference_val));
+        }
+        let mut cfg = PairedStatsConfig::confirmatory("foxhound")
+            .with_rope_delta(margin)
+            .with_rate_card(unit_rate_card());
+        cfg.primary_metrics.insert("raw".to_owned(), metric);
+        let res = compare_paired_blocks(&rows, &cfg);
+        assert_eq!(res.len(), 1);
+        assert_eq!(
+            res[0].margin_convention,
+            MarginConvention::LiteralReferenceRelative
+        );
+        res[0].verdict
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises 5%, 2%, and 1% literal reference-relative boundaries across higher- and lower-is-better metrics"
+    )]
+    fn literal_reference_relative_margins_at_5_2_and_1_percent_for_both_directions() {
+        // Direct mathematical bounds check at reference 100:
+        let hi_5 = LiteralMarginBounds::from_class(RopeMarginClass::ThroughputMemoryCost, true);
+        assert!((hi_5.favorable_log_low - 0.95_f64.ln()).abs() < 1e-12);
+        assert!((hi_5.favorable_log_high - 1.05_f64.ln()).abs() < 1e-12);
+
+        let lo_5 = LiteralMarginBounds::from_class(RopeMarginClass::ThroughputMemoryCost, false);
+        assert!((lo_5.favorable_log_low - (-1.05_f64.ln())).abs() < 1e-12);
+        assert!((lo_5.favorable_log_high - (-0.95_f64.ln())).abs() < 1e-12);
+
+        // 1. Higher-is-better (Throughput) at ref 100 and 5% margin:
+        //    95.0 and 105.0 are exact boundaries (Equivalent, not Behind/Ahead).
+        //    95.05 is inside [95, 105] (old symmetric ±0.05 wrongly called it Behind!).
+        //    105.05 is strictly > 105 (old symmetric ±0.05 wrongly called it Equivalent!).
+        assert_eq!(
+            eval_constant_pair(PrimaryMetric::ThroughputVerifiedPerSec, 0.05, 94.95, 100.0),
+            StandingVerdict::Behind
+        );
+        assert_eq!(
+            eval_constant_pair(PrimaryMetric::ThroughputVerifiedPerSec, 0.05, 95.0, 100.0),
+            StandingVerdict::Equivalent
+        );
+        assert_eq!(
+            eval_constant_pair(PrimaryMetric::ThroughputVerifiedPerSec, 0.05, 95.05, 100.0),
+            StandingVerdict::Equivalent
+        );
+        assert_eq!(
+            eval_constant_pair(PrimaryMetric::ThroughputVerifiedPerSec, 0.05, 104.95, 100.0),
+            StandingVerdict::Equivalent
+        );
+        assert_eq!(
+            eval_constant_pair(PrimaryMetric::ThroughputVerifiedPerSec, 0.05, 105.0, 100.0),
+            StandingVerdict::Equivalent
+        );
+        assert_eq!(
+            eval_constant_pair(PrimaryMetric::ThroughputVerifiedPerSec, 0.05, 105.05, 100.0),
+            StandingVerdict::Ahead
+        );
+
+        // 2. Lower-is-better (Peak sum PSS, ComputeDensity cost, Dedicated cost) at ref 100 and 5%:
+        //    Direction reverses: < 95 is Ahead, 95..=105 is Equivalent, > 105 is Behind!
+        //    95.05 is inside [95, 105] (old symmetric ±0.05 wrongly called it Ahead!).
+        //    105.05 is strictly > 105 (old symmetric ±0.05 wrongly called it Equivalent!).
+        for metric in [
+            PrimaryMetric::PeakMemoryBytes,
+            PrimaryMetric::ComputeDensityUsdPer1k,
+            PrimaryMetric::DedicatedUsdPer1k,
+        ] {
+            assert_eq!(
+                eval_constant_pair(metric, 0.05, 94.95, 100.0),
+                StandingVerdict::Ahead,
+                "{metric:?}: 94.95 vs 100 must be Ahead"
+            );
+            assert_eq!(
+                eval_constant_pair(metric, 0.05, 95.0, 100.0),
+                StandingVerdict::Equivalent,
+                "{metric:?}: 95.0 vs 100 equality must be Equivalent"
+            );
+            assert_eq!(
+                eval_constant_pair(metric, 0.05, 95.05, 100.0),
+                StandingVerdict::Equivalent,
+                "{metric:?}: 95.05 vs 100 must be Equivalent (not legacy Ahead)"
+            );
+            assert_eq!(
+                eval_constant_pair(metric, 0.05, 104.95, 100.0),
+                StandingVerdict::Equivalent,
+                "{metric:?}: 104.95 vs 100 must be Equivalent"
+            );
+            assert_eq!(
+                eval_constant_pair(metric, 0.05, 105.0, 100.0),
+                StandingVerdict::Equivalent,
+                "{metric:?}: 105.0 vs 100 equality must be Equivalent"
+            );
+            assert_eq!(
+                eval_constant_pair(metric, 0.05, 105.05, 100.0),
+                StandingVerdict::Behind,
+                "{metric:?}: 105.05 vs 100 must be Behind (not legacy Equivalent)"
+            );
+        }
+
+        // 3. 2% margin for Chromium controls (WallMsPerVerified, lower-is-better: 98 / 102).
+        assert_eq!(
+            eval_constant_pair(
+                PrimaryMetric::WallMsPerVerified,
+                ROPE_DELTA_CHROMIUM_CONTROL,
+                97.95,
+                100.0
+            ),
+            StandingVerdict::Ahead
+        );
+        assert_eq!(
+            eval_constant_pair(
+                PrimaryMetric::WallMsPerVerified,
+                ROPE_DELTA_CHROMIUM_CONTROL,
+                98.0,
+                100.0
+            ),
+            StandingVerdict::Equivalent
+        );
+        assert_eq!(
+            eval_constant_pair(
+                PrimaryMetric::WallMsPerVerified,
+                ROPE_DELTA_CHROMIUM_CONTROL,
+                102.0,
+                100.0
+            ),
+            StandingVerdict::Equivalent
+        );
+        assert_eq!(
+            eval_constant_pair(
+                PrimaryMetric::WallMsPerVerified,
+                ROPE_DELTA_CHROMIUM_CONTROL,
+                102.05,
+                100.0
+            ),
+            StandingVerdict::Behind
+        );
+
+        // 4. 1% margin for deterministic counted work (lower-is-better: 99 / 101).
+        assert_eq!(
+            eval_constant_pair(
+                PrimaryMetric::WallMsPerVerified,
+                ROPE_DELTA_COUNTED_WORK,
+                98.95,
+                100.0
+            ),
+            StandingVerdict::Ahead
+        );
+        assert_eq!(
+            eval_constant_pair(
+                PrimaryMetric::WallMsPerVerified,
+                ROPE_DELTA_COUNTED_WORK,
+                99.0,
+                100.0
+            ),
+            StandingVerdict::Equivalent
+        );
+        assert_eq!(
+            eval_constant_pair(
+                PrimaryMetric::WallMsPerVerified,
+                ROPE_DELTA_COUNTED_WORK,
+                101.0,
+                100.0
+            ),
+            StandingVerdict::Equivalent
+        );
+        assert_eq!(
+            eval_constant_pair(
+                PrimaryMetric::WallMsPerVerified,
+                ROPE_DELTA_COUNTED_WORK,
+                101.05,
+                100.0
+            ),
+            StandingVerdict::Behind
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises forward, reverse, perfect, imperfect, timeout, failure, and invalidation completion-rate rules"
+    )]
+    fn faster_98_of_100_cannot_beat_99_of_100_in_either_direction_and_preserves_intervals() {
+        // Build 100 paired blocks:
+        // - Arm "fast-98": 200/s on completed blocks, 1 hard failure (b=0) + 1 timeout (b=1) => 98/100
+        // - Arm "steady-99": 100/s on completed blocks, 1 timeout (b=2) => 99/100
+        let mut rows = Vec::with_capacity(200);
+        for b in 0..100_u32 {
+            let mut fast = trial_for_value(
+                "raw",
+                "fast-98",
+                b,
+                PrimaryMetric::ThroughputVerifiedPerSec,
+                200.0,
+            );
+            if b == 0 {
+                fast.failed_reason = Some("worker crash".to_owned());
+                fast.verified_results = 0;
+            } else if b == 1 {
+                fast.timed_out = true;
+                fast.verified_results = 0;
+            }
+            let mut steady = trial_for_value(
+                "raw",
+                "steady-99",
+                b,
+                PrimaryMetric::ThroughputVerifiedPerSec,
+                100.0,
+            );
+            if b == 2 {
+                steady.timed_out = true;
+                steady.verified_results = 0;
+            }
+            rows.push(fast);
+            rows.push(steady);
+        }
+
+        // Forward order: fast-98 (candidate) vs steady-99 (rival) -> MUST NOT earn Ahead!
+        let forward = compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory("fast-98"));
+        assert_eq!(forward.len(), 1);
+        let fwd = &forward[0];
+        assert_eq!(fwd.blocks_total, 100);
+        assert_eq!(fwd.candidate_blocks_ok, 98);
+        assert_eq!(fwd.rival_blocks_ok, 99);
+        assert_eq!(
+            fwd.verdict,
+            StandingVerdict::Inconclusive,
+            "faster 98/100 must never beat 99/100: {fwd:#?}"
+        );
+        assert!(fwd.reason.contains("blocked ahead"));
+        // Completed pairs ONLY feed effect ratio (exact 2.0x, zero synthetic penalty distortion).
+        assert!((fwd.effect_ratio_geomean.expect("geomean") - 2.0).abs() < 1e-6);
+        assert!((fwd.effect_ratio_hodges_lehmann.expect("hl") - 2.0).abs() < 1e-6);
+        // Unconditional Wilson 95% completion intervals retained for both arms.
+        assert_eq!(fwd.candidate_completion_ci95, wilson_ci95(98, 100));
+        assert_eq!(fwd.rival_completion_ci95, wilson_ci95(99, 100));
+        // Ordinal Lachin worst-rank p-value is retained and strictly positive.
+        assert!(fwd.raw_p_value.is_some_and(|p| p > 0.0 && p < 0.05));
+
+        // Reverse order: steady-99 (candidate) vs fast-98 (rival) -> MUST NOT be marked Behind!
+        let reverse = compare_paired_blocks(&rows, &PairedStatsConfig::confirmatory("steady-99"));
+        assert_eq!(reverse.len(), 1);
+        let rev = &reverse[0];
+        assert_eq!(rev.candidate_blocks_ok, 99);
+        assert_eq!(rev.rival_blocks_ok, 98);
+        assert_eq!(
+            rev.verdict,
+            StandingVerdict::Inconclusive,
+            "slower 99/100 must not lose Behind to faster 98/100: {rev:#?}"
+        );
+        assert!(rev.reason.contains("blocked behind"));
+        assert!((rev.effect_ratio_geomean.expect("geomean") - 0.5).abs() < 1e-6);
+
+        // Perfect peer (100/100) vs faster imperfect peer (99/100) in both directions:
+        let mut perfect_vs_imperfect = Vec::with_capacity(200);
+        for b in 0..100_u32 {
+            let mut fast = trial_for_value(
+                "raw",
+                "fast-99",
+                b,
+                PrimaryMetric::ThroughputVerifiedPerSec,
+                200.0,
+            );
+            if b == 0 {
+                fast.timed_out = true;
+                fast.verified_results = 0;
+            }
+            let perfect = trial_for_value(
+                "raw",
+                "perfect-100",
+                b,
+                PrimaryMetric::ThroughputVerifiedPerSec,
+                100.0,
+            );
+            perfect_vs_imperfect.push(fast);
+            perfect_vs_imperfect.push(perfect);
+        }
+        assert_eq!(
+            compare_paired_blocks(
+                &perfect_vs_imperfect,
+                &PairedStatsConfig::confirmatory("fast-99")
+            )[0]
+            .verdict,
+            StandingVerdict::Inconclusive
+        );
+        assert_eq!(
+            compare_paired_blocks(
+                &perfect_vs_imperfect,
+                &PairedStatsConfig::confirmatory("perfect-100")
+            )[0]
+            .verdict,
+            StandingVerdict::Inconclusive
+        );
+
+        // Equal imperfect peers (98/100 vs 98/100): faster peer CAN win Ahead / rival Behind.
+        let mut equal_imperfect = rows.clone();
+        for rec in &mut equal_imperfect {
+            if rec.key.arm == "steady-99" && rec.key.block == 3 {
+                rec.failed_reason = Some("transient rival failure".to_owned());
+                rec.verified_results = 0;
+            }
+        }
+        assert_eq!(
+            compare_paired_blocks(
+                &equal_imperfect,
+                &PairedStatsConfig::confirmatory("fast-98")
+            )[0]
+            .verdict,
+            StandingVerdict::Ahead
+        );
+        assert_eq!(
+            compare_paired_blocks(
+                &equal_imperfect,
+                &PairedStatsConfig::confirmatory("steady-99")
+            )[0]
+            .verdict,
+            StandingVerdict::Behind
+        );
+
+        // Invalidation propagates unconditionally over speed and completion rate.
+        let mut invalidated = equal_imperfect;
+        invalidated[0].invalidation = InvalidationState::InvalidatedHost {
+            reason: "PSI spike".to_owned(),
+        };
+        let inv_res =
+            compare_paired_blocks(&invalidated, &PairedStatsConfig::confirmatory("fast-98"));
+        assert_eq!(inv_res[0].verdict, StandingVerdict::Invalidated);
+        assert!(!inv_res[0].publishable);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies 94/100 vs 95/100 feasibility floor separately from release-gate correctness failures"
+    )]
+    fn feasibility_floor_separates_94_vs_95_of_100_and_correctness_always_fails() {
+        assert!((COMPLETION_FEASIBILITY_FLOOR - 0.95).abs() < 1e-12);
+        assert_eq!(
+            FeasibilityStatus::from_counts(94, 100),
+            FeasibilityStatus::BelowFloor
+        );
+        assert_eq!(
+            FeasibilityStatus::from_counts(95, 100),
+            FeasibilityStatus::MeetsFloor
+        );
+
+        // Build 100-block datasets for 94/100 and 95/100 via timeouts (no correctness violation).
+        let build_dataset = |ok_blocks: u32, correctness_fail: bool| -> Vec<Layer3TrialRecord> {
+            let mut rows = Vec::with_capacity(200);
+            for b in 0..100_u32 {
+                let mut fox = trial_for_value(
+                    "raw",
+                    "foxhound",
+                    b,
+                    PrimaryMetric::ThroughputVerifiedPerSec,
+                    150.0,
+                );
+                if b >= ok_blocks {
+                    if correctness_fail {
+                        fox.same_work_ok = false;
+                        fox.oracle_ok = false;
+                    } else {
+                        fox.timed_out = true;
+                        fox.verified_results = 0;
+                    }
+                }
+                let rival = trial_for_value(
+                    "raw",
+                    "spider",
+                    b,
+                    PrimaryMetric::ThroughputVerifiedPerSec,
+                    100.0,
+                );
+                rows.push(fox);
+                rows.push(rival);
+            }
+            rows
+        };
+
+        // 94/100 -> BelowFloor; 95/100 -> MeetsFloor in both views and standings.
+        let rows_94 = build_dataset(94, false);
+        let views_94 = build_views(&rows_94, &unit_rate_card()).expect("views 94");
+        let fox_view_94 = views_94
+            .iter()
+            .find(|v| v.arm == "foxhound")
+            .expect("fox 94");
+        assert_eq!(fox_view_94.feasibility, FeasibilityStatus::BelowFloor);
+        let st_94 = compare_paired_blocks(&rows_94, &PairedStatsConfig::confirmatory("foxhound"));
+        assert_eq!(
+            st_94[0].candidate_feasibility,
+            FeasibilityStatus::BelowFloor
+        );
+        assert_eq!(st_94[0].rival_feasibility, FeasibilityStatus::MeetsFloor);
+
+        let rows_95 = build_dataset(95, false);
+        let views_95 = build_views(&rows_95, &unit_rate_card()).expect("views 95");
+        let fox_view_95 = views_95
+            .iter()
+            .find(|v| v.arm == "foxhound")
+            .expect("fox 95");
+        assert_eq!(fox_view_95.feasibility, FeasibilityStatus::MeetsFloor);
+        let st_95 = compare_paired_blocks(&rows_95, &PairedStatsConfig::confirmatory("foxhound"));
+        assert_eq!(
+            st_95[0].candidate_feasibility,
+            FeasibilityStatus::MeetsFloor
+        );
+
+        // Correctness failure remains a hard release-gate failure at BOTH 94/100 AND 95/100!
+        let mut cal = load_builtin_calibration();
+        cal.calibrated = true;
+        "ccx53-4788".clone_into(&mut cal.source);
+
+        for (ok_blocks, expected_feasibility) in [
+            (94_u32, FeasibilityStatus::BelowFloor),
+            (95_u32, FeasibilityStatus::MeetsFloor),
+        ] {
+            let mut candidate_trials: Vec<Layer3TrialRecord> = build_dataset(ok_blocks, true)
+                .into_iter()
+                .filter(|r| r.key.arm == "foxhound")
+                .collect();
+            for b in 0..6_u32 {
+                candidate_trials.push(trial_for_value(
+                    "browser",
+                    "collie",
+                    b,
+                    PrimaryMetric::ThroughputVerifiedPerSec,
+                    50.0,
+                ));
+            }
+            let input = ReleaseGateInput {
+                candidate_version: "0.2.0".to_owned(),
+                required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+                required_families: BTreeMap::from([
+                    ("collie".to_owned(), vec!["browser".to_owned()]),
+                    ("foxhound".to_owned(), vec!["raw".to_owned()]),
+                ]),
+                candidate_trials,
+                candidate_trials_path: None,
+                previous_release_trials: Vec::new(),
+                previous_release_trials_path: None,
+                claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
+                claims_manifest: None,
+                claims_manifest_path: None,
+                rate_card: unit_rate_card(),
+                rope_delta: 0.05,
+                declared_views_valid: None,
+                calibration: Some(cal.clone()),
+                calibration_path: None,
+                regression_waivers: Vec::new(),
+                evaluated_on: Some("2026-12-12".to_owned()),
+            };
+            let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+            let fox_view = decision
+                .views
+                .iter()
+                .find(|v| v.arm == "foxhound")
+                .expect("fox view");
+            assert_eq!(fox_view.feasibility, expected_feasibility);
+            assert_eq!(
+                decision.decision,
+                ReleaseGateDecisionKind::Failed,
+                "correctness failure at {ok_blocks}/100 must remain Failed, got {:?}",
+                decision.blocking_reasons
+            );
+            assert!(
+                decision
+                    .blocking_reasons
+                    .iter()
+                    .any(|b| b.kind == "product_correctness_failure"),
+                "expected product_correctness_failure at {ok_blocks}/100, got {:?}",
+                decision.blocking_reasons
+            );
+        }
+    }
+
+    #[test]
+    fn calibration_uses_production_literal_evaluator_rejects_short_blocks_and_never_widens() {
+        // 1. High host variance never widens fixed 5%/2%/1% margins.
+        let derived = derive_calibration_params(
+            0.09,
+            Some(0.03),
+            0.02,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        assert!((derived.rope_delta - ROPE_DELTA_THROUGHPUT_MEMORY_COST).abs() < 1e-12);
+        assert_eq!(
+            derived.margin_convention,
+            MarginConvention::LiteralReferenceRelative
+        );
+
+        // 2. Same-build check in calibrate.rs uses the exact production literal-margin evaluator:
+        //    +5.05% throughput (ln(1.0505) = +0.049266) exceeds literal 105 boundary -> Ahead (caught!).
+        //    -4.95% throughput (ln(0.9505) = -0.050767) stays inside literal 95 boundary -> Equivalent!
+        let plus_5_05 = vec![1.0505_f64.ln(); 12];
+        let res_plus =
+            evaluate_intra_binary_aa(&plus_5_05, ROPE_DELTA_THROUGHPUT_MEMORY_COST, 0.05, 4788, 0);
+        assert_eq!(
+            res_plus.margin_convention,
+            MarginConvention::LiteralReferenceRelative
+        );
+        assert_eq!(res_plus.observed_standing, StandingVerdict::Ahead);
+        assert!(!res_plus.zero_false_positives_target_met);
+
+        let minus_4_95 = vec![0.9505_f64.ln(); 12];
+        let res_minus = evaluate_intra_binary_aa(
+            &minus_4_95,
+            ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+            0.05,
+            4788,
+            0,
+        );
+        assert_eq!(res_minus.observed_standing, StandingVerdict::Equivalent);
+
+        // Lower-is-better calibration check reverses direction:
+        // candidate = 105.05 vs ref 100 -> favorable log-ratio = ln(100/105.05) = -0.049266 -> Behind!
+        let cost_plus_5_05 = vec![(100.0_f64 / 105.05_f64).ln(); 12];
+        let res_cost = evaluate_intra_binary_aa_with_metric(
+            &cost_plus_5_05,
+            PrimaryMetric::ComputeDensityUsdPer1k,
+            ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+            0.05,
+            4788,
+            0,
+        );
+        assert_eq!(res_cost.observed_standing, StandingVerdict::Behind);
+
+        // 3. Rejects insufficient blocks (B=5 < floor 6 at alpha=0.05) while preserving 95% & 90% CIs.
+        let short_pairs = vec![1.20_f64.ln(); 5];
+        let res_short = evaluate_intra_binary_aa(
+            &short_pairs,
+            ROPE_DELTA_THROUGHPUT_MEMORY_COST,
+            0.05,
+            4788,
+            0,
+        );
+        assert_eq!(res_short.observed_standing, StandingVerdict::Inconclusive);
+        assert!(!res_short.false_positive_rate_within_alpha);
+    }
+
+    #[derive(Default)]
+    struct FakeGit4788 {
+        version_commits: BTreeMap<String, String>,
+        files: BTreeMap<(String, String), String>,
+        main_commits: BTreeSet<String>,
+    }
+
+    impl GitInspector for FakeGit4788 {
+        fn version_commit(
+            &self,
+            _repo_root: &Path,
+            version: &PublishVersion,
+        ) -> Result<String, PublishError> {
+            self.version_commits
+                .get(version.as_str())
+                .cloned()
+                .ok_or_else(|| PublishError::GitError {
+                    detail: format!("unknown fake version v{version}"),
+                })
+        }
+
+        fn diff_files(
+            &self,
+            _repo_root: &Path,
+            _from_commit: &str,
+            _to_commit: &str,
+        ) -> Result<Vec<String>, PublishError> {
+            Ok(Vec::new())
+        }
+
+        fn is_on_main(&self, _repo_root: &Path, commit: &str) -> Result<bool, PublishError> {
+            Ok(self.main_commits.contains(commit))
+        }
+
+        fn file_at_commit(
+            &self,
+            _repo_root: &Path,
+            commit: &str,
+            rel_path: &str,
+        ) -> Result<Option<String>, PublishError> {
+            Ok(self
+                .files
+                .get(&(commit.to_owned(), rel_path.to_owned()))
+                .cloned())
+        }
+
+        fn list_dir_at_commit(
+            &self,
+            _repo_root: &Path,
+            commit: &str,
+            rel_dir: &str,
+        ) -> Result<Vec<String>, PublishError> {
+            let prefix = format!("{rel_dir}/");
+            let mut out: Vec<String> = self
+                .files
+                .keys()
+                .filter(|(c, p)| c == commit && p.starts_with(&prefix))
+                .map(|(_, p)| p.clone())
+                .collect();
+            out.sort();
+            Ok(out)
+        }
+
+        fn dirty_files(&self, _repo_root: &Path) -> Result<Vec<String>, PublishError> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end publish integration test sets up host, git, review windows, and legacy summary preservation"
+    )]
+    fn publish_discloses_literal_convention_and_preserves_legacy_historical_reports() {
+        let tmp = TempDir::new().expect("tempdir");
+        let run_dir = tmp.path().join("run");
+        let repo_root = tmp.path().join("repo");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+        std::fs::create_dir_all(&repo_root).expect("mkdir repo");
+
+        let mut git = FakeGit4788::default();
+        git.version_commits
+            .insert("0.2.0".to_owned(), COMMIT_SHA.to_owned());
+        git.main_commits.insert(COMMIT_SHA.to_owned());
+        let spider_toml = r#"name = "spider"
+display_name = "Spider"
+ecosystem = "rust"
+tier = "core"
+version = "2.53.9"
+lockfile = "Cargo.lock"
+license = "MIT"
+homepage = "https://github.com/spider-rs/spider"
+lifecycles = ["cold", "warm"]
+"#;
+        let spider_lock = "[[package]]\nname = \"spider\"\nversion = \"2.53.9\"\n";
+        git.files.insert(
+            (
+                COMMIT_SHA.to_owned(),
+                "goodfetch-bench/competitors/spider/competitor.toml".to_owned(),
+            ),
+            spider_toml.to_owned(),
+        );
+        git.files.insert(
+            (
+                COMMIT_SHA.to_owned(),
+                "goodfetch-bench/competitors/spider/Cargo.lock".to_owned(),
+            ),
+            spider_lock.to_owned(),
+        );
+
+        let digest =
+            compute_config_digest_from_parts(spider_toml, &BTreeMap::new()).expect("config digest");
+        let windows_path = repo_root.join(REVIEW_WINDOWS_REL_PATH);
+        std::fs::create_dir_all(windows_path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &windows_path,
+            format!(
+                "repository_public_date = \"2026-11-01\"\n\n[[competitor]]\nname = \"spider\"\nconfig_digest = \"{digest}\"\nannounced_date = \"2026-11-01\"\n"
+            ),
+        )
+        .expect("write review windows");
+
+        let mut pinned = BTreeMap::new();
+        pinned.insert("foxhound".to_owned(), "0.2.0".to_owned());
+        pinned.insert("spider".to_owned(), "2.53.9".to_owned());
+        let unavailable = || OptionalCapabilityState::Unavailable {
+            reason: "synthetic test host".to_owned(),
+        };
+        let host = HostIdentity::from_parts(
+            HostSystemMetadata {
+                hardware: "Hetzner CCX53".to_owned(),
+                os: "Ubuntu 24.04 LTS".to_owned(),
+                kernel: "6.8.0-49-generic".to_owned(),
+                arch: "x86_64".to_owned(),
+                cpu_model: "AMD EPYC 9654".to_owned(),
+                cpu_stepping: Some("1".to_owned()),
+                cpu_microcode: Some("0xa101144".to_owned()),
+                logical_cpus: 32,
+                physical_memory_bytes: Some(128 * 1024 * 1024 * 1024),
+                smt_enabled: Some(true),
+                numa_nodes: Some(1),
+                cpu_governor: Some("performance".to_owned()),
+                turbo_enabled: Some(false),
+                hostname: Some("ccx53-4788-test".to_owned()),
+                captured_at: Some("2026-12-12T12:00:00Z".to_owned()),
+                transient_notes: BTreeMap::new(),
+            },
+            HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: false,
+                supports_uncached_data_reads: true,
+                optional: OptionalCapabilities {
+                    perf_event_paranoid: unavailable(),
+                    cgroup_v2: unavailable(),
+                    tc_netem: unavailable(),
+                    valgrind: unavailable(),
+                    samply: unavailable(),
+                },
+            },
+            TransparentHugePagesState::Madvise,
+            HostIdentityBuildParams {
+                allocator: "mimalloc".to_owned(),
+                build_profile: "release".to_owned(),
+                pgo: PgoDisclosure::Disabled,
+                symbol_ordering: OptimizationFlag::Disabled,
+                pinned_versions: pinned,
+                execution_class: ExecutionClass::StrictExclusive,
+                core_assignment: None,
+                page_cache_mode: PageCacheMode::Warm,
+                network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
+                reproduction_command: "just bench compare".to_owned(),
+            },
+        );
+        let host_hash = host.host_hard_hash().to_owned();
+
+        let mut trials = Vec::new();
+        for b in 0..8_u32 {
+            let mut fox = trial_for_value(
+                "raw",
+                "foxhound",
+                b,
+                PrimaryMetric::ThroughputVerifiedPerSec,
+                105.05,
+            );
+            fox.key.host_id.clone_from(&host_hash);
+            let mut spider = trial_for_value(
+                "raw",
+                "spider",
+                b,
+                PrimaryMetric::ThroughputVerifiedPerSec,
+                100.0,
+            );
+            spider.key.host_id.clone_from(&host_hash);
+            trials.push(fox);
+            trials.push(spider);
+        }
+        let manifest = ClaimsManifest {
+            claims: vec![PreRegisteredClaim {
+                id: Some("claim-4788-literal".to_owned()),
+                candidate_arm: "foxhound".to_owned(),
+                rival_arm: "spider".to_owned(),
+                family: "raw".to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 4,
+                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                workload_size: Some(1_000),
+                workload_digest: Some("digest-raw".to_owned()),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some(host_hash),
+                settings_profile: Some("matched-default".to_owned()),
+                candidate_allocator: Some("mimalloc".to_owned()),
+                rival_allocator: Some("mimalloc".to_owned()),
+                candidate_build: Some(COMMIT_SHA.to_owned()),
+                rival_build: Some("2.53.9".to_owned()),
+            }],
+            planned_blocks: Vec::new(),
+        };
+
+        let report = CompetitiveReport {
+            schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
+            commit: COMMIT_SHA.to_owned(),
+            campaign: "campaign-4788".to_owned(),
+            execution_class: ExecutionClass::StrictExclusive,
+            publishable: true,
+            host,
+            axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
+            rate_card: unit_rate_card(),
+            views: build_views(&trials, &unit_rate_card()).expect("views"),
+            standings: Vec::new(),
+            claims_manifest: Some(manifest.clone()),
+            unsupported_rivals: Vec::new(),
+            defaults_settlement: None,
+            marginal_callgrind: Vec::new(),
+            targets_summary: TargetsSummary::default(),
+            collie_scenario: None,
+            site_ledger: None,
+            total_trial_records: trials.len(),
+            warmup_iterations_configured: 0,
+            warmup_iterations_discarded: 0,
+        };
+
+        std::fs::write(
+            run_dir.join("report.json"),
+            serde_json::to_string_pretty(&report).expect("report json"),
+        )
+        .expect("write report");
+        std::fs::write(
+            run_dir.join("trials.ndjson"),
+            serialize_ndjson(&trials).expect("ndjson"),
+        )
+        .expect("write trials");
+        let mut cal = load_builtin_calibration();
+        cal.calibrated = true;
+        "ccx53-4788".clone_into(&mut cal.source);
+        save_calibration_to_path(&run_dir.join("calibration.toml"), &cal).expect("write cal");
+
+        let mut req = PublishRequest::new(run_dir, repo_root.clone());
+        req.version = Some("0.2.0".to_owned());
+        req.publish_date = Some(IsoDate::parse("2026-12-12").expect("date"));
+        let out = publish_run_with_git(&req, &git).expect("publish 0.2.0");
+
+        assert_eq!(
+            out.summary.margin_convention,
+            MarginConvention::LiteralReferenceRelative
+        );
+        assert_eq!(
+            out.summary.standings[0]
+                .standing
+                .as_ref()
+                .expect("standing")
+                .verdict,
+            StandingVerdict::Ahead
+        );
+
+        let report_md =
+            std::fs::read_to_string(out.compare_dir.join("report.md")).expect("report md");
+        assert!(report_md.contains("literal_reference_relative"));
+        assert!(report_md.contains("legacy_symmetric_log_delta"));
+
+        // Write a historical 0.1.0 summary.json WITHOUT `margin_convention` (simulating an existing
+        // pre-#4788 historical report) and verify it deserializes as LegacySymmetricLogDelta
+        // and is disclosed separately on docs/root/benchmarks.md without rewriting 0.1.0/summary.json.
+        let mut legacy_val = serde_json::to_value(&out.summary).expect("to value");
+        legacy_val["version"] = serde_json::json!("0.1.0");
+        legacy_val["folder_name"] = serde_json::json!("0.1.0");
+        legacy_val["published_date"] = serde_json::json!("2026-11-15");
+        legacy_val
+            .as_object_mut()
+            .expect("obj")
+            .remove("margin_convention");
+        let legacy_dir = repo_root.join("bench").join("results").join("0.1.0");
+        std::fs::create_dir_all(&legacy_dir).expect("mkdir 0.1.0");
+        let legacy_json_path = legacy_dir.join("summary.json");
+        let legacy_raw = serde_json::to_string_pretty(&legacy_val).expect("legacy json");
+        std::fs::write(&legacy_json_path, &legacy_raw).expect("write legacy");
+
+        let parsed_legacy: PublishedSummary =
+            serde_json::from_str(&legacy_raw).expect("parse legacy summary");
+        assert_eq!(
+            parsed_legacy.margin_convention,
+            MarginConvention::LegacySymmetricLogDelta
+        );
+
+        let page_path = regenerate_benchmarks_page(&repo_root).expect("regen page");
+        let page_md = std::fs::read_to_string(&page_path).expect("read benchmarks.md");
+        assert!(page_md.contains("literal_reference_relative"));
+        assert!(page_md.contains("legacy_symmetric_log_delta"));
+        // Historical report file itself was NOT rewritten.
+        assert_eq!(
+            std::fs::read_to_string(&legacy_json_path).expect("re-read legacy"),
+            legacy_raw
+        );
+
+        // Sanity: compare_campaign_claims agrees with published standing verdict.
+        let recomputed = compare_campaign_claims(
+            &trials,
+            &manifest,
+            &PairedStatsConfig::confirmatory("foxhound").with_rate_card(unit_rate_card()),
+        )
+        .expect("recompute claims");
+        assert_eq!(recomputed[0].verdict, StandingVerdict::Ahead);
     }
 }

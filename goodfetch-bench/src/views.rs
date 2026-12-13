@@ -28,6 +28,56 @@ use crate::types::{Metric, MissingReason, NetworkLatencyProfile};
 /// (aligned with Layer 2 ablation `USD_PER_CPU_SECOND` / `USD_PER_RAM_GB_SECOND`).
 pub const DEFAULT_RATE_CARD_VERSION: &str = "goodfetch-rate-card.v1";
 
+/// Unconditional completion-rate feasibility floor (`95%`), reported separately
+/// from correctness and comparative superiority (Spec #4749, #4788).
+pub const COMPLETION_FEASIBILITY_FLOOR: f64 = 0.95;
+
+/// Feasibility status relative to [`COMPLETION_FEASIBILITY_FLOOR`] (`95%`), kept
+/// strictly separate from correctness (`same_work_ok` / `oracle_ok`) and
+/// comparative Standing superiority (`Ahead` / `Behind` / `Equivalent`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeasibilityStatus {
+    /// Unconditional completion rate meets or exceeds 95% (`>= 95/100`).
+    MeetsFloor,
+    /// Unconditional completion rate is strictly below 95% (`< 95/100`, e.g. `94/100`).
+    BelowFloor,
+    /// Zero planned blocks; feasibility is undefined.
+    Unavailable,
+}
+
+impl FeasibilityStatus {
+    /// Evaluates feasibility from exact integer counts `completed / total`
+    /// against 95% (`20 * completed >= 19 * total`, free of float rounding drift).
+    #[must_use]
+    pub const fn from_counts(completed: usize, total: usize) -> Self {
+        if total == 0 {
+            return Self::Unavailable;
+        }
+        if (completed as u128) * 20 >= (total as u128) * 19 {
+            Self::MeetsFloor
+        } else {
+            Self::BelowFloor
+        }
+    }
+
+    /// Default serde fallback for historical artifacts predating `feasibility`.
+    #[must_use]
+    pub const fn unavailable() -> Self {
+        Self::Unavailable
+    }
+
+    /// Stable `snake_case` label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MeetsFloor => "meets_floor",
+            Self::BelowFloor => "below_floor",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// Versioned public compute rate card pricing dedicated hosts and normalized
 /// compute density (`vCPU·s` and `RAM·GB·s`).
 ///
@@ -226,6 +276,9 @@ pub struct CellThreePlusOneViews {
     pub blocks_completed: usize,
     /// Completion rate `k_ok / B`.
     pub completion_rate: f64,
+    /// 95% completion feasibility status, reported separately from correctness and superiority (`#4788`).
+    #[serde(default = "FeasibilityStatus::unavailable")]
+    pub feasibility: FeasibilityStatus,
     /// Propagated invalidation state across every active trial in this cell.
     pub invalidation: InvalidationState,
     /// Rate card version applied to Views 3 and 4.
@@ -566,6 +619,7 @@ fn aggregate_cell_view(
         blocks_total,
         blocks_completed,
         completion_rate,
+        feasibility: FeasibilityStatus::from_counts(blocks_completed, blocks_total),
         invalidation,
         rate_card_version: rate_card.version.clone(),
         view1_raw: RawView {

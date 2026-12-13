@@ -648,6 +648,49 @@ fn check_invalidations_and_correctness(
             });
         }
     }
+
+    check_first_party_trial_correctness(input, blocking, saw_hard_failure);
+}
+
+fn check_first_party_trial_correctness(
+    input: &ReleaseGateInput,
+    blocking: &mut Vec<BlockingReason>,
+    saw_hard_failure: &mut bool,
+) {
+    // Separate Product correctness failures from the 95% completion feasibility floor (#4788):
+    // any active first-party candidate trial failing `same_work_ok`, `oracle_ok`, or witness
+    // eligibility remains a hard release-gate failure at any completion rate (94/100 or 95/100).
+    let mut correctness_failures: BTreeMap<(&str, &str, &str), usize> = BTreeMap::new();
+    for rec in &input.candidate_trials {
+        if !rec.is_active() || rec.is_descriptive_site_ledger() {
+            continue;
+        }
+        if rec.key.arm.ends_with("@previous")
+            || !crate::types::is_first_party_arm_name(&rec.key.arm)
+        {
+            continue;
+        }
+        if !rec.same_work_ok || !rec.oracle_ok || !rec.witness_eligibility.is_eligible() {
+            *correctness_failures
+                .entry((
+                    rec.product.as_str(),
+                    rec.family.as_str(),
+                    rec.key.arm.as_str(),
+                ))
+                .or_insert(0) += 1;
+        }
+    }
+    for ((product, family, arm), count) in correctness_failures {
+        *saw_hard_failure = true;
+        blocking.push(BlockingReason {
+            product: product.to_owned(),
+            family_or_capability: family.to_owned(),
+            kind: "product_correctness_failure".to_owned(),
+            message: format!(
+                "arm `{arm}` failed correctness (`same_work_ok`/`oracle_ok`/witness eligibility) on {count} active trial(s); correctness failures remain blocking regardless of feasibility rate"
+            ),
+        });
+    }
 }
 
 fn check_action_witness_outcomes(

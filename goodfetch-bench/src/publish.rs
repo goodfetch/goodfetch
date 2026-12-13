@@ -28,7 +28,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::calibration::{
-    CalibrationConfig, CalibrationConfigError, load_builtin_calibrated, load_calibrated_from_path,
+    CalibrationConfig, CalibrationConfigError, MarginConvention, load_builtin_calibrated,
+    load_calibrated_from_path,
 };
 use crate::compare::CompetitiveReport;
 use crate::competitor::{
@@ -1505,8 +1506,12 @@ pub struct PublishedClaim {
     pub comparator: String,
     /// Declared favorable direction (`higher_is_better` or `lower_is_better`).
     pub direction: ClaimDirection,
-    /// Minimum effect size `Δ` on the log-ratio scale.
+    /// Minimum relative effect margin `m` (for example `0.05` for 5%).
     pub minimum_effect_delta: f64,
+    /// Margin convention applied to this claim (`literal_reference_relative` for current reports;
+    /// defaults to `legacy_symmetric_log_delta` when deserializing historical reports).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// Verdict (or `None` while competitor is held under 14-day review).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<StandingVerdict>,
@@ -1703,6 +1708,10 @@ pub struct PublishedVerdicts {
     pub target_label: String,
     /// Products reached by this run (`Goodfetch Collie`, `Goodfetch Foxhound`).
     pub products: Vec<String>,
+    /// Margin convention applied (`literal_reference_relative` for current reports;
+    /// historical reports without this field deserialize as `legacy_symmetric_log_delta`).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// All paired Standings (losses and inconclusive included; held rivals named).
     pub standings: Vec<PublishedStandingRow>,
     /// Declared claims linked to published verdicts (`story:2-22`).
@@ -1741,6 +1750,10 @@ pub struct PublishedSummary {
     pub published_date: IsoDate,
     /// Products reached by this run (`Goodfetch Collie`, `Goodfetch Foxhound`, ADR 0094/0097).
     pub products: Vec<String>,
+    /// Margin convention applied (`literal_reference_relative` for current reports;
+    /// historical reports without this field deserialize as `legacy_symmetric_log_delta`).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// Named machine identity card.
     pub host: HostIdentity,
     /// Optional harness-only correction annotation (`#2452`).
@@ -1776,6 +1789,10 @@ pub struct PublishedCompareReport {
     pub published_date: IsoDate,
     /// Products reached by this comparison report.
     pub products: Vec<String>,
+    /// Margin convention applied (`literal_reference_relative` for current reports;
+    /// historical reports without this field deserialize as `legacy_symmetric_log_delta`).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// Named machine identity card.
     pub host: HostIdentity,
     /// Optional harness-only correction annotation.
@@ -2120,6 +2137,7 @@ pub fn publish_run_with_git(
         folder_name: folder_name.clone(),
         published_date: publish_date,
         products: products.clone(),
+        margin_convention: MarginConvention::current(),
         host: report.host.clone(),
         harness_correction: harness_correction.clone(),
         redo_disclosure: redo_disclosure.clone(),
@@ -2136,6 +2154,7 @@ pub fn publish_run_with_git(
         published_date: publish_date,
         target_label: folder_name.clone(),
         products: products.clone(),
+        margin_convention: MarginConvention::current(),
         standings: standings.clone(),
         claims,
     };
@@ -2154,6 +2173,7 @@ pub fn publish_run_with_git(
         commit: report.commit.clone(),
         published_date: publish_date,
         products,
+        margin_convention: MarginConvention::current(),
         host: report.host.clone(),
         harness_correction,
         redo_disclosure,
@@ -3230,6 +3250,7 @@ fn published_claim_from_standing(
             ClaimDirection::LowerIsBetter
         },
         minimum_effect_delta: st.rope_delta,
+        margin_convention: st.margin_convention,
         verdict: (!hold_status.is_held()).then_some(st.verdict),
         hold_status,
     }
@@ -3514,6 +3535,12 @@ fn render_report_header(md: &mut String, report: &PublishedCompareReport) {
         "- **Rerun command:** `{}`",
         report.host.reproduction_command()
     );
+    let _ = writeln!(
+        md,
+        "- **Margin convention:** `{}` — {}",
+        report.margin_convention.label(),
+        report.margin_convention.disclosure()
+    );
     if report.redo_disclosure.total_redo_blocks == 0 {
         let _ = writeln!(md, "- **Interleaved --redo retries:** 0\n");
     } else {
@@ -3767,44 +3794,7 @@ pub fn regenerate_benchmarks_page(repo_root: &Path) -> Result<PathBuf, PublishEr
     );
 
     let _ = writeln!(md, "## Published results and comparison reports\n");
-    if entries.is_empty() {
-        let _ = writeln!(
-            md,
-            "No benchmark results or comparison reports are published yet. The first report publishes after the repository is public and the 14-day maintainer review window closes.\n"
-        );
-    } else {
-        let _ = writeln!(
-            md,
-            "| Version / Commit | Date | Products reached | Machine | Comparison report | Summary |"
-        );
-        let _ = writeln!(md, "|---|---|---|---|---|---|");
-        for item in &entries {
-            let label = item
-                .version
-                .as_deref()
-                .map_or_else(|| format!("`{}`", item.folder_name), |v| format!("`{v}`"));
-            let products = if item.products.is_empty() {
-                "Goodfetch Collie, Goodfetch Foxhound".to_owned()
-            } else {
-                item.products.join(", ")
-            };
-            let machine = format!("{} ({})", item.host.soft.hardware, item.host.hard.os);
-            let report_url = format!(
-                "https://github.com/goodfetch/goodfetch/blob/main/{}",
-                item.compare_report_path
-            );
-            let summary_url = format!(
-                "https://github.com/goodfetch/goodfetch/blob/main/bench/results/{}/summary.json",
-                item.folder_name
-            );
-            let _ = writeln!(
-                md,
-                "| {label} | {} | {products} | {machine} | [Comparison report]({report_url}) | [Summary JSON]({summary_url}) |",
-                item.published_date
-            );
-        }
-        let _ = writeln!(md);
-    }
+    render_benchmarks_entries_table(&mut md, &entries);
 
     let _ = writeln!(md, "## Reproducing a run\n");
     let _ = writeln!(
@@ -3821,6 +3811,51 @@ pub fn regenerate_benchmarks_page(repo_root: &Path) -> Result<PathBuf, PublishEr
     let doc_path = repo_root.join(BENCHMARKS_DOC_REL_PATH);
     write_text_file(&doc_path, &md)?;
     Ok(doc_path)
+}
+
+fn render_benchmarks_entries_table(md: &mut String, entries: &[PublishedSummary]) {
+    if entries.is_empty() {
+        let _ = writeln!(
+            md,
+            "No benchmark results or comparison reports are published yet. The first report publishes after the repository is public and the 14-day maintainer review window closes.\n"
+        );
+        return;
+    }
+    let _ = writeln!(
+        md,
+        "| Version / Commit | Date | Products reached | Machine | Margin convention | Comparison report | Summary |"
+    );
+    let _ = writeln!(md, "|---|---|---|---|---|---|---|");
+    for item in entries {
+        let label = item
+            .version
+            .as_deref()
+            .map_or_else(|| format!("`{}`", item.folder_name), |v| format!("`{v}`"));
+        let products = if item.products.is_empty() {
+            "Goodfetch Collie, Goodfetch Foxhound".to_owned()
+        } else {
+            item.products.join(", ")
+        };
+        let machine = format!("{} ({})", item.host.soft.hardware, item.host.hard.os);
+        let convention = format!("`{}`", item.margin_convention.label());
+        let report_url = format!(
+            "https://github.com/goodfetch/goodfetch/blob/main/{}",
+            item.compare_report_path
+        );
+        let summary_url = format!(
+            "https://github.com/goodfetch/goodfetch/blob/main/bench/results/{}/summary.json",
+            item.folder_name
+        );
+        let _ = writeln!(
+            md,
+            "| {label} | {} | {products} | {machine} | {convention} | [Comparison report]({report_url}) | [Summary JSON]({summary_url}) |",
+            item.published_date
+        );
+    }
+    let _ = writeln!(
+        md,
+        "\n> Margin convention note: reports marked `literal_reference_relative` classify against exact reference-relative boundaries `[1 - m, 1 + m]` (reversed for lower-is-better metrics). Historical reports marked `legacy_symmetric_log_delta` remain preserved unmodified under their original symmetric log-ratio `±Δ` convention.\n"
+    );
 }
 
 fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<(), PublishError> {

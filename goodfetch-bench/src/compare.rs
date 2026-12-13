@@ -4022,6 +4022,7 @@ done\n",
             blocks_total: 1,
             blocks_completed: 1,
             completion_rate: 1.0,
+            feasibility: crate::views::FeasibilityStatus::MeetsFloor,
             invalidation,
             rate_card_version: "goodfetch-rate-card.v1".to_owned(),
             view1_raw: crate::views::RawView {

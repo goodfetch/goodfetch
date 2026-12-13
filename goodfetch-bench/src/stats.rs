@@ -48,12 +48,14 @@ use chacha20::rand_core::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use crate::calibration::{LiteralMarginBounds, MarginConvention, RopeMarginClass};
 use crate::calibration::{
     confirmatory_block_floor as calibration_confirmatory_block_floor, load_builtin_calibration,
 };
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord, PlannedBlockJoinKey};
 use crate::types::ExecutionClass;
+pub use crate::views::{COMPLETION_FEASIBILITY_FLOOR, FeasibilityStatus};
 use crate::views::{ComputeRateCard, geometric_mean};
 
 /// Minimum number of paired blocks `B` permitted for exploratory `dev-isolated` runs.
@@ -429,10 +431,17 @@ impl PairedStatsConfig {
         self
     }
 
-    /// Overrides the Region of Practical Equivalence half-width `Δ` on the log-ratio scale.
+    /// Overrides the relative practical equivalence margin `m` (e.g. `0.05`, `0.02`, `0.01`).
     #[must_use]
     pub const fn with_rope_delta(mut self, rope_delta: f64) -> Self {
         self.rope_delta = rope_delta;
+        self
+    }
+
+    /// Sets the relative practical equivalence margin from a fixed ADR 0025 [`RopeMarginClass`].
+    #[must_use]
+    pub const fn with_margin_class(mut self, margin_class: RopeMarginClass) -> Self {
+        self.rope_delta = margin_class.rope_delta();
         self
     }
 
@@ -538,6 +547,9 @@ impl PairedStatsConfig {
             .and_then(|b| rival_blocks.get(b))
             .and_then(|v| v.first().copied());
 
+        let bounds =
+            LiteralMarginBounds::from_relative_margin(self.rope_delta, metric.higher_is_better());
+
         let mut base = StandingComparison {
             claim_id: None,
             campaign: scope.experiment.clone(),
@@ -570,6 +582,8 @@ impl PairedStatsConfig {
             rival_completion_rate: rival_rate,
             candidate_completion_ci95: wilson_ci95(cand_ok, blocks_total),
             rival_completion_ci95: wilson_ci95(rival_ok, blocks_total),
+            candidate_feasibility: FeasibilityStatus::from_counts(cand_ok, blocks_total),
+            rival_feasibility: FeasibilityStatus::from_counts(rival_ok, blocks_total),
             effect_ratio_geomean: None,
             effect_ratio_hodges_lehmann: None,
             candidate_absolute,
@@ -583,6 +597,9 @@ impl PairedStatsConfig {
             raw_p_value: None,
             adjusted_p_value: None,
             rope_delta: self.rope_delta,
+            margin_convention: MarginConvention::current(),
+            rope_log_low: Some(bounds.favorable_log_low),
+            rope_log_high: Some(bounds.favorable_log_high),
             verdict: StandingVerdict::Inconclusive,
             reason: String::new(),
             invalidation: invalidation.clone(),
@@ -733,6 +750,12 @@ pub struct StandingComparison {
     /// Wilson 95% score confidence interval for rival unconditional completion rate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rival_completion_ci95: Option<WilsonInterval>,
+    /// Candidate 95% completion feasibility status, reported separately from correctness and superiority (`#4788`).
+    #[serde(default = "FeasibilityStatus::unavailable")]
+    pub candidate_feasibility: FeasibilityStatus,
+    /// Rival 95% completion feasibility status, reported separately from correctness and superiority (`#4788`).
+    #[serde(default = "FeasibilityStatus::unavailable")]
+    pub rival_feasibility: FeasibilityStatus,
     /// Geometric mean of completed-pair favorable ratios (`> 1.0` favors candidate;
     /// never distorted by synthetic worst-rank failure penalties).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -770,8 +793,20 @@ pub struct StandingComparison {
     /// FWER (single-family Holm-Bonferroni) or exploratory FDR (BH) adjusted p-value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adjusted_p_value: Option<f64>,
-    /// Configured ROPE half-width `Δ` on the log-ratio scale.
+    /// Configured relative practical equivalence margin `m` (`0.05` / `0.02` / `0.01`).
     pub rope_delta: f64,
+    /// Margin convention applied (`literal_reference_relative` for current runs;
+    /// defaults to `legacy_symmetric_log_delta` when reading historical artifacts).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
+    /// Adverse (lower) literal ROPE bound on favorable log-ratio scale
+    /// (`ln(1 - m)` for higher-is-better, `-ln(1 + m)` for lower-is-better).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_log_low: Option<f64>,
+    /// Favorable (upper) literal ROPE bound on favorable log-ratio scale
+    /// (`ln(1 + m)` for higher-is-better, `-ln(1 - m)` for lower-is-better).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rope_log_high: Option<f64>,
     /// Final Standing verdict.
     pub verdict: StandingVerdict,
     /// Machine- and human-readable explanation of the verdict.
@@ -2117,7 +2152,14 @@ fn assign_final_verdict(
         return;
     }
 
-    let delta = comp.rope_delta.abs();
+    let bounds = LiteralMarginBounds::from_relative_margin(
+        comp.rope_delta,
+        comp.primary_metric.higher_is_better(),
+    );
+    comp.margin_convention = MarginConvention::current();
+    comp.rope_log_low = Some(bounds.favorable_log_low);
+    comp.rope_log_high = Some(bounds.favorable_log_high);
+
     let (Some(ci_lo), Some(ci_hi), Some(tost_lo), Some(tost_hi)) = (
         comp.ci95_log_low,
         comp.ci95_log_high,
@@ -2130,46 +2172,75 @@ fn assign_final_verdict(
     };
     let adj_p = comp.adjusted_p_value.unwrap_or(1.0);
 
-    // TOST equivalence: 90% CI lies completely inside [-delta, +delta] without
-    // unilateral candidate failure deficit.
-    if tost_lo >= -delta
-        && tost_hi <= delta
-        && comp.candidate_completion_rate + 1e-12 >= comp.rival_completion_rate
-    {
+    // TOST equivalence: 90% CI lies completely inside literal reference-relative ROPE
+    // `[favorable_log_low, favorable_log_high]` without unilateral candidate failure deficit.
+    if bounds.is_within_rope(tost_lo, tost_hi) && comp.candidate_blocks_ok >= comp.rival_blocks_ok {
         comp.verdict = StandingVerdict::Equivalent;
-        comp.reason =
-            format!("90% TOST CI [{tost_lo:.4}, {tost_hi:.4}] lies within ROPE ±{delta:.4}");
+        comp.reason = format!(
+            "90% TOST CI [{tost_lo:.4}, {tost_hi:.4}] lies within literal {:.1}% ROPE [{:.4}, {:.4}]",
+            bounds.margin * 100.0,
+            bounds.favorable_log_low,
+            bounds.favorable_log_high,
+        );
         return;
     }
 
-    // Ahead: 95% CI entirely > +delta AND significant after FWER AND completion-rate rule.
-    if ci_lo > delta && adj_p < alpha {
-        if comp.candidate_completion_rate < 1.0 && (comp.rival_completion_rate - 1.0).abs() < 1e-12
-        {
+    // Ahead: 95% CI strictly > literal favorable boundary AND significant after FWER
+    // AND candidate completion rate is not strictly below rival completion rate (#4788).
+    if bounds.exceeds_ahead_margin(ci_lo) && adj_p < alpha {
+        if comp.candidate_blocks_ok < comp.rival_blocks_ok {
             comp.verdict = StandingVerdict::Inconclusive;
             comp.reason = format!(
-                "blocked ahead verdict: candidate completion {:.1}% < 100% against 100% rival",
-                comp.candidate_completion_rate * 100.0
+                "blocked ahead verdict: candidate completion {}/{} ({:.1}%) < rival completion {}/{} ({:.1}%)",
+                comp.candidate_blocks_ok,
+                comp.blocks_total,
+                comp.candidate_completion_rate * 100.0,
+                comp.rival_blocks_ok,
+                comp.blocks_total,
+                comp.rival_completion_rate * 100.0,
             );
             return;
         }
         comp.verdict = StandingVerdict::Ahead;
-        comp.reason =
-            format!("95% CI [{ci_lo:.4}, {ci_hi:.4}] > +ROPE ({delta:.4}), p_adj={adj_p:.4}");
+        comp.reason = format!(
+            "95% CI [{ci_lo:.4}, {ci_hi:.4}] > literal +{:.1}% ROPE ({:.4}), p_adj={adj_p:.4}",
+            bounds.margin * 100.0,
+            bounds.favorable_log_high,
+        );
         return;
     }
 
-    // Behind: 95% CI entirely < -delta AND significant after FWER.
-    if ci_hi < -delta && adj_p < alpha {
+    // Behind: 95% CI strictly < literal adverse boundary AND significant after FWER
+    // AND rival completion rate is not strictly below candidate completion rate (#4788).
+    if bounds.exceeds_behind_margin(ci_hi) && adj_p < alpha {
+        if comp.rival_blocks_ok < comp.candidate_blocks_ok {
+            comp.verdict = StandingVerdict::Inconclusive;
+            comp.reason = format!(
+                "blocked behind verdict: rival completion {}/{} ({:.1}%) < candidate completion {}/{} ({:.1}%)",
+                comp.rival_blocks_ok,
+                comp.blocks_total,
+                comp.rival_completion_rate * 100.0,
+                comp.candidate_blocks_ok,
+                comp.blocks_total,
+                comp.candidate_completion_rate * 100.0,
+            );
+            return;
+        }
         comp.verdict = StandingVerdict::Behind;
-        comp.reason =
-            format!("95% CI [{ci_lo:.4}, {ci_hi:.4}] < -ROPE (-{delta:.4}), p_adj={adj_p:.4}");
+        comp.reason = format!(
+            "95% CI [{ci_lo:.4}, {ci_hi:.4}] < literal -{:.1}% ROPE ({:.4}), p_adj={adj_p:.4}",
+            bounds.margin * 100.0,
+            bounds.favorable_log_low,
+        );
         return;
     }
 
     comp.verdict = StandingVerdict::Inconclusive;
     comp.reason = format!(
-        "95% CI [{ci_lo:.4}, {ci_hi:.4}] overlaps ROPE ±{delta:.4} or p_adj={adj_p:.4} >= {alpha}"
+        "95% CI [{ci_lo:.4}, {ci_hi:.4}] overlaps literal {:.1}% ROPE [{:.4}, {:.4}] or p_adj={adj_p:.4} >= {alpha}",
+        bounds.margin * 100.0,
+        bounds.favorable_log_low,
+        bounds.favorable_log_high,
     );
 }
 

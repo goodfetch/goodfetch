@@ -133,6 +133,11 @@ pub struct PartitionedCrawlRecord {
     pub map: PartitionMap,
     /// Unix epoch milliseconds when created.
     pub created_at: i64,
+    /// Unique per-start-attempt token preventing failed-start cleanup from
+    /// matching another `crawl.start` attempt created within the same
+    /// wall-clock millisecond (ADR 0055, #4426).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_token: Option<String>,
     /// Resolved `crawl.domain_keys` host-to-key overrides preserved across
     /// Daemon restarts and `run.resume` (ADR 0004 and ADR 0054).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -154,6 +159,73 @@ pub struct PartitionedCrawlRecord {
     /// Q22, #4478).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub incomplete_forwards: Vec<ForwardingIncompleteRecord>,
+}
+
+/// Guard criteria scoping failed-start cleanup (`partition.unregister` and
+/// local rollback) to the exact unmodified `map_epoch == 1` start attempt that
+/// failed, preventing rollback from deleting a pre-existing, same-millisecond
+/// racing, or already-rebalanced (`map_epoch > 1`) crawl (#4426).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FailedStartGuard {
+    expected_created_at: Option<i64>,
+    expected_start_token: Option<String>,
+}
+
+impl FailedStartGuard {
+    /// Builds a guard matching `record`'s `created_at` and `start_token` at
+    /// `map_epoch == 1`.
+    #[must_use]
+    pub fn for_record(record: &PartitionedCrawlRecord) -> Self {
+        Self {
+            expected_created_at: Some(record.created_at),
+            expected_start_token: record.start_token.clone(),
+        }
+    }
+
+    /// Builds a guard from an explicit `created_at` timestamp and optional
+    /// `start_token` (`None` only for legacy older-minor callers, ADR 0055).
+    #[must_use]
+    pub fn new(expected_created_at: i64, expected_start_token: Option<String>) -> Self {
+        Self {
+            expected_created_at: Some(expected_created_at),
+            expected_start_token,
+        }
+    }
+
+    /// Builds a guard from optional wire fields (`partition.unregister`),
+    /// returning `None` only when neither guard field was supplied.
+    #[must_use]
+    pub fn from_wire(
+        expected_created_at: Option<i64>,
+        expected_start_token: Option<String>,
+    ) -> Option<Self> {
+        if expected_created_at.is_none() && expected_start_token.is_none() {
+            None
+        } else {
+            Some(Self {
+                expected_created_at,
+                expected_start_token,
+            })
+        }
+    }
+}
+
+impl PartitionedCrawlRecord {
+    /// Canonical predicate checking whether this record still represents the
+    /// exact unmodified `map_epoch == 1` start attempt described by `guard`
+    /// (#4426).
+    #[must_use]
+    pub fn matches_failed_start(&self, guard: &FailedStartGuard) -> bool {
+        if self.map.map_epoch != 1 {
+            return false;
+        }
+        if let Some(expected_ts) = guard.expected_created_at
+            && self.created_at != expected_ts
+        {
+            return false;
+        }
+        self.start_token == guard.expected_start_token
+    }
 }
 
 /// Records `membership` inside a Partition's own run-state SQLite file.
@@ -324,6 +396,57 @@ pub async fn delete_record(store: &UserStore, crawl_id: &RunId) -> Result<(), Us
         .await
 }
 
+/// Deletes a Partitioned crawl record by `crawl_id` from the Lead Daemon's
+/// store only when the persisted row still satisfies
+/// [`PartitionedCrawlRecord::matches_failed_start`], executed atomically inside
+/// one `IMMEDIATE` transaction via [`UserStore::write`] (#4426).
+///
+/// Returns `Ok(true)` when a matching row was deleted, or `Ok(false)` when the
+/// row was absent or no longer matched `guard`.
+///
+/// # Errors
+///
+/// Store read/write errors.
+///
+/// # Cancel safety
+///
+/// Dropping the future stops waiting for confirmation; a delete already queued
+/// on the store actor may still commit.
+pub async fn delete_record_if_unmodified(
+    store: &UserStore,
+    crawl_id: &RunId,
+    guard: &FailedStartGuard,
+) -> Result<bool, UserStoreError> {
+    let key = crawl_id.as_str().to_owned();
+    let guard = guard.clone();
+    store
+        .write(move |connection| {
+            let row: Option<String> = connection
+                .prepare_cached("SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1")?
+                .query_row([key.as_str()], |row| row.get(0))
+                .optional()?;
+            let Some(record_json) = row else {
+                return Ok(false);
+            };
+            let existing: PartitionedCrawlRecord =
+                serde_json::from_str(&record_json).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+            if !existing.matches_failed_start(&guard) {
+                return Ok(false);
+            }
+            let deleted = connection
+                .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
+                .execute([key.as_str()])?;
+            Ok(deleted > 0)
+        })
+        .await
+}
+
 #[cfg(test)]
 #[expect(
     clippy::disallowed_methods,
@@ -338,7 +461,10 @@ mod tests {
     use goodfetch_protocol::run::RunId;
     use goodfetch_test_support::TestEnv;
 
-    use super::{PartitionedCrawlRecord, STORE, delete_record, load_record, save_record};
+    use super::{
+        FailedStartGuard, PartitionedCrawlRecord, STORE, delete_record,
+        delete_record_if_unmodified, load_record, save_record,
+    };
     use crate::rendezvous::{PartitionMap, PartitionSlot};
 
     #[tokio::test]
@@ -361,6 +487,7 @@ mod tests {
                 }],
             ),
             created_at: 42,
+            start_token: None,
             domain_keys: BTreeMap::new(),
             start_params: None,
             known_domains: BTreeSet::from(["alpha.test".to_owned()]),
@@ -376,6 +503,114 @@ mod tests {
 
         // Idempotent second delete succeeds.
         delete_record(&store, &crawl_id).await.unwrap();
+        owner.stop().await;
+    }
+
+    #[tokio::test]
+    async fn delete_record_if_unmodified_guards_epoch_timestamp_and_start_token() {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let path = env.home().join("0.1").join(STORE.file());
+        let store = UserStore::open(path, &STORE, None, Arc::clone(&owner));
+
+        let crawl_id = RunId::parse("guarded-delete-crawl").unwrap();
+        let slot = PartitionSlot {
+            partition: 0,
+            member: "lead".to_owned(),
+            run_id: RunId::parse("guarded-delete-crawl-p0").unwrap(),
+            peer_address: "lead:9671".to_owned(),
+        };
+        let record = PartitionedCrawlRecord {
+            crawl_id: crawl_id.clone(),
+            map: PartitionMap::new(1, vec![slot.clone()]),
+            created_at: 1000,
+            start_token: Some("tok-a".to_owned()),
+            domain_keys: BTreeMap::new(),
+            start_params: None,
+            known_domains: BTreeSet::new(),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        };
+        save_record(&store, record.clone()).await.unwrap();
+
+        // Different created_at, same-ms different start_token, and legacy None token must NOT delete.
+        assert!(
+            !delete_record_if_unmodified(
+                &store,
+                &crawl_id,
+                &FailedStartGuard::new(999, Some("tok-a".to_owned())),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !delete_record_if_unmodified(
+                &store,
+                &crawl_id,
+                &FailedStartGuard::new(1000, Some("tok-b".to_owned())),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !delete_record_if_unmodified(&store, &crawl_id, &FailedStartGuard::new(1000, None))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            load_record(&store, &crawl_id).await.unwrap(),
+            Some(record.clone())
+        );
+
+        // Concurrent scale-up bumping map_epoch to 2 must NOT delete even with identical ts + token.
+        let epoch2 = PartitionedCrawlRecord {
+            map: PartitionMap::new(2, vec![slot]),
+            ..record.clone()
+        };
+        save_record(&store, epoch2.clone()).await.unwrap();
+        assert!(
+            !delete_record_if_unmodified(&store, &crawl_id, &FailedStartGuard::for_record(&record))
+                .await
+                .unwrap()
+        );
+        assert_eq!(load_record(&store, &crawl_id).await.unwrap(), Some(epoch2));
+
+        // Exact unmodified epoch-1 match deletes the row and returns true; repeat returns false.
+        save_record(&store, record.clone()).await.unwrap();
+        assert!(
+            delete_record_if_unmodified(&store, &crawl_id, &FailedStartGuard::for_record(&record))
+                .await
+                .unwrap()
+        );
+        assert_eq!(load_record(&store, &crawl_id).await.unwrap(), None);
+        assert!(
+            !delete_record_if_unmodified(&store, &crawl_id, &FailedStartGuard::for_record(&record))
+                .await
+                .unwrap()
+        );
+
+        // Legacy row (`start_token: None`) matches legacy guard (`None`), rejects `Some`.
+        let legacy = PartitionedCrawlRecord {
+            start_token: None,
+            ..record
+        };
+        save_record(&store, legacy.clone()).await.unwrap();
+        assert!(
+            !delete_record_if_unmodified(
+                &store,
+                &crawl_id,
+                &FailedStartGuard::new(1000, Some("tok-a".to_owned())),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            delete_record_if_unmodified(&store, &crawl_id, &FailedStartGuard::for_record(&legacy))
+                .await
+                .unwrap()
+        );
+        assert_eq!(load_record(&store, &crawl_id).await.unwrap(), None);
+
         owner.stop().await;
     }
 }

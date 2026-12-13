@@ -62,6 +62,7 @@ type RpcFn = Box<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>
 
 pub(super) struct ScriptedPeer {
     member: String,
+    eligible: Vec<MemberRoute>,
     on_extension: ExtFn,
     on_lead_extension: ExtFn,
     on_rpc: RpcFn,
@@ -89,10 +90,16 @@ impl ScriptedPeer {
     ) -> Self {
         Self {
             member: member.to_owned(),
+            eligible: Vec::new(),
             on_extension: Box::new(on_extension),
             on_lead_extension: Box::new(on_lead_extension),
             on_rpc: Box::new(on_rpc),
         }
+    }
+
+    pub(super) fn with_eligible(mut self, eligible: Vec<MemberRoute>) -> Self {
+        self.eligible = eligible;
+        self
     }
 
     fn ok(member: &str) -> Self {
@@ -137,7 +144,8 @@ impl GroupPeer for ScriptedPeer {
         &self,
         _request: PlacementRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<MemberRoute>, CallError>> + Send>> {
-        Box::pin(async { Ok(Vec::new()) })
+        let eligible = self.eligible.clone();
+        Box::pin(async move { Ok(eligible) })
     }
 
     fn call_lead_extension(
@@ -789,6 +797,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         crawl_id: crawl_id.clone(),
         map: PartitionMap::new(3, vec![slot_0.clone(), slot_1.clone()]),
         created_at: 1,
+        start_token: None,
         domain_keys: BTreeMap::new(),
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
@@ -815,6 +824,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         crawl_id: crawl_id.clone(),
         map: map_e4,
         created_at: 1,
+        start_token: None,
         domain_keys: BTreeMap::new(),
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned(), "adopted.test".to_owned()]),
@@ -1103,6 +1113,7 @@ async fn run_on_member_added_fixture(
             }],
         ),
         created_at: 1,
+        start_token: None,
         domain_keys: BTreeMap::new(),
         start_params: Some(start_params),
         known_domains: BTreeSet::new(),
@@ -1336,6 +1347,7 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
                     crawl_id: reg_crawl,
                     map: reg_map,
                     created_at: 1,
+                    start_token: None,
                     domain_keys: BTreeMap::new(),
                     start_params: None,
                     known_domains: BTreeSet::new(),
@@ -1607,6 +1619,7 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
         crawl_id: crawl_id.clone(),
         map,
         created_at: 1,
+        start_token: None,
         domain_keys: BTreeMap::new(),
         start_params: None,
         known_domains: BTreeSet::from(["alpha.test".to_owned()]),
@@ -1982,6 +1995,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler() {
             crawl_id: crawl_id.clone(),
             map: map_e2,
             created_at: 100,
+            start_token: None,
             domain_keys: BTreeMap::new(),
             start_params: None,
             known_domains: BTreeSet::from(["alpha.test".to_owned()]),
@@ -2598,6 +2612,7 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot() {
             crawl_id: crawl_id.clone(),
             map: map_e1.clone(),
             created_at: 100,
+            start_token: None,
             domain_keys: BTreeMap::new(),
             start_params: Some(start_params),
             known_domains: BTreeSet::from(["alpha.test".to_owned()]),

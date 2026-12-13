@@ -87,10 +87,10 @@ use crate::handoff::{
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
-    self, ForwardingIncompleteRecord, PartitionedCrawlRecord, RUN_STATE_TABLES, STORE,
-    read_partition_limit_scopes, write_partition_membership,
+    self, FailedStartGuard, ForwardingIncompleteRecord, PartitionedCrawlRecord, RUN_STATE_TABLES,
+    STORE, read_partition_limit_scopes, write_partition_membership,
 };
-use crate::sync::{AsyncMutex, Mutex, RwLock};
+use crate::sync::{AsyncMutex, AtomicU64, Mutex, Ordering, RwLock};
 use crate::validation::{
     PartitionedStartCheck, ValidatedPartitions, check_session_source_for_partitions,
     validate_and_select,
@@ -231,6 +231,10 @@ struct UnregisterCrawlRequest {
     /// cleanup from touching a pre-existing or already-rebalanced crawl.
     #[serde(default)]
     expected_created_at: Option<i64>,
+    /// Optional per-attempt start token distinguishing start attempts created
+    /// within the same wall-clock millisecond (ADR 0055, #4426).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_start_token: Option<String>,
 }
 
 /// Request payload for `partition.read_records`.
@@ -403,18 +407,19 @@ struct CrawlRegistry {
 }
 
 impl CrawlRegistry {
-    /// Removes all in-memory state associated with `crawl_id`. When
-    /// `expected_created_at` is `Some(ts)`, refuses to remove a record whose
-    /// `created_at != ts` or `map.map_epoch != 1` so failed-start cleanup never
-    /// touches a pre-existing or rebalanced crawl (#4426).
+    /// Removes all in-memory state associated with `crawl_id`. When `guard` is
+    /// `Some`, refuses to remove any record failing
+    /// [`PartitionedCrawlRecord::matches_failed_start`] so failed-start cleanup
+    /// never touches a pre-existing, same-millisecond racing, or rebalanced
+    /// crawl (#4426).
     fn remove_crawl(
         &mut self,
         crawl_id: &RunId,
-        expected_created_at: Option<i64>,
+        guard: Option<&FailedStartGuard>,
     ) -> Option<Vec<RunId>> {
-        if let Some(expected_ts) = expected_created_at {
+        if let Some(failed_guard) = guard {
             let record = self.known.get(crawl_id)?;
-            if record.created_at != expected_ts || record.map.map_epoch != 1 {
+            if !record.matches_failed_start(failed_guard) {
                 return None;
             }
         }
@@ -626,6 +631,10 @@ struct State {
     /// Serializes writes to `partitioned-crawls.sqlite` so concurrent map
     /// updates never persist a lower epoch after a higher epoch (#4501).
     store_write_lock: Arc<Mutex<()>>,
+    /// Per-`State` monotonic nonce mixed with `EngineContext::draw_u64()` to
+    /// mint unique per-attempt `start_token` values even within the same wall
+    /// millisecond (#4426).
+    start_token_nonce: AtomicU64,
 }
 
 impl State {
@@ -641,7 +650,17 @@ impl State {
             active_forwarders: Mutex::new(BTreeMap::new()),
             reconcilers: Mutex::new(ReconcilerTable::default()),
             store_write_lock: Arc::new(Mutex::new(())),
+            start_token_nonce: AtomicU64::new(0),
         }
+    }
+
+    fn next_start_token(&self, context: &CallContext) -> String {
+        let random_bits = context.engine().draw_u64();
+        let nonce = self
+            .start_token_nonce
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        format!("{random_bits:016x}-{nonce:016x}")
     }
 
     fn resolve_owner_lock(&self, crawl_id: &RunId, domain_key: &str) -> Arc<AsyncMutex<()>> {
@@ -1268,11 +1287,8 @@ impl State {
         }
     }
 
-    fn remove_crawl_metadata(&self, crawl_id: &RunId, expected_created_at: Option<i64>) -> bool {
-        let removed_parts = self
-            .registry
-            .write()
-            .remove_crawl(crawl_id, expected_created_at);
+    fn remove_crawl_metadata(&self, crawl_id: &RunId, guard: Option<&FailedStartGuard>) -> bool {
+        let removed_parts = self.registry.write().remove_crawl(crawl_id, guard);
         let Some(part_ids) = removed_parts else {
             return false;
         };
@@ -1440,6 +1456,7 @@ impl State {
                     crawl_id: crawl_id.clone(),
                     map,
                     created_at: 0,
+                    start_token: None,
                     domain_keys: BTreeMap::new(),
                     start_params: None,
                     known_domains: BTreeSet::new(),
@@ -1654,7 +1671,7 @@ impl State {
         .await;
     }
 
-    async fn delete_record_async(&self, crawl_id: RunId, expected_created_at: Option<i64>) {
+    async fn delete_record_async(&self, crawl_id: RunId, guard: Option<FailedStartGuard>) {
         let path = self.host.lock().store_path.clone();
         let Some(path) = path else {
             return;
@@ -1663,9 +1680,9 @@ impl State {
         let registry = Arc::clone(&self.registry);
         self.run_blocking(move || {
             let _guard = write_lock.lock();
-            if let Some(expected_ts) = expected_created_at
+            if let Some(ref failed_guard) = guard
                 && let Some(known) = registry.read().known.get(&crawl_id)
-                && (known.created_at != expected_ts || known.map.map_epoch != 1)
+                && !known.matches_failed_start(failed_guard)
             {
                 return;
             }
@@ -1675,9 +1692,9 @@ impl State {
             if let Ok(mut conn) = Connection::open(&path) {
                 let _ = conn.busy_timeout(Duration::from_secs(5));
                 if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                    let should_delete = match expected_created_at {
+                    let should_delete = match guard.as_ref() {
                         None => true,
-                        Some(expected_ts) => tx
+                        Some(failed_guard) => tx
                             .prepare_cached(
                                 "SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1",
                             )
@@ -1691,9 +1708,7 @@ impl State {
                             .and_then(|json| {
                                 serde_json::from_str::<PartitionedCrawlRecord>(&json).ok()
                             })
-                            .is_some_and(|existing| {
-                                existing.created_at == expected_ts && existing.map.map_epoch == 1
-                            }),
+                            .is_some_and(|existing| existing.matches_failed_start(failed_guard)),
                     };
                     if should_delete
                         && let Ok(mut stmt) =
@@ -2524,11 +2539,11 @@ impl PeerExtensionHandler for UnregisterHandler {
                     format!("invalid `partition.unregister` payload: {error}"),
                 )
             })?;
-            let removed = state.remove_crawl_metadata(&req.crawl_id, req.expected_created_at);
+            let guard =
+                FailedStartGuard::from_wire(req.expected_created_at, req.expected_start_token);
+            let removed = state.remove_crawl_metadata(&req.crawl_id, guard.as_ref());
             if removed {
-                state
-                    .delete_record_async(req.crawl_id, req.expected_created_at)
-                    .await;
+                state.delete_record_async(req.crawl_id, guard).await;
             }
             Ok(json!({ "ok": true, "removed": removed }))
         })
@@ -2991,6 +3006,7 @@ async fn register_and_launch_partitioned_crawl(
         crawl_id: crawl_id.clone(),
         map: map.clone(),
         created_at,
+        start_token: Some(state.next_start_token(context)),
         domain_keys: domain_keys.overrides().clone(),
         start_params: Some(params.clone()),
         known_domains: initial_domains.clone(),
@@ -3120,17 +3136,17 @@ async fn register_partitioned_record(
     record: &PartitionedCrawlRecord,
     context: &CallContext,
 ) -> Result<(), CallError> {
+    let merged = state.cache_record(record.clone());
     if let Some(user_store) = context.engine().user_store(&STORE) {
-        let _ = store::save_record(user_store, record.clone()).await;
+        let _ = store::save_record(user_store, merged.clone()).await;
     }
-    state.cache_record(record.clone());
     let record_json =
-        serde_json::to_value(record).expect("invariant: PartitionedCrawlRecord encodes");
+        serde_json::to_value(&merged).expect("invariant: PartitionedCrawlRecord encodes");
     let _ = peer
         .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
         .await?;
     let local_member = peer.member_name();
-    let pending: Vec<_> = record
+    let pending: Vec<_> = merged
         .map
         .slots
         .iter()
@@ -3154,17 +3170,21 @@ async fn unregister_failed_start(
     record: &PartitionedCrawlRecord,
     context: &CallContext,
 ) {
-    let _ = state.remove_crawl_metadata(&record.crawl_id, Some(record.created_at));
+    let guard = FailedStartGuard::for_record(record);
+    if !state.remove_crawl_metadata(&record.crawl_id, Some(&guard)) {
+        return;
+    }
     if let Some(user_store) = context.engine().user_store(&STORE) {
-        let _ = store::delete_record(user_store, &record.crawl_id).await;
+        let _ = store::delete_record_if_unmodified(user_store, &record.crawl_id, &guard).await;
     } else {
         state
-            .delete_record_async(record.crawl_id.clone(), Some(record.created_at))
+            .delete_record_async(record.crawl_id.clone(), Some(guard))
             .await;
     }
     let payload = serde_json::to_value(UnregisterCrawlRequest {
         crawl_id: record.crawl_id.clone(),
         expected_created_at: Some(record.created_at),
+        expected_start_token: record.start_token.clone(),
     })
     .expect("invariant: UnregisterCrawlRequest encodes");
     if let Err(error) = peer
@@ -4213,6 +4233,7 @@ mod tests {
             crawl_id: crawl_id.clone(),
             map: map_e2.clone(),
             created_at: 1,
+            start_token: None,
             domain_keys: BTreeMap::new(),
             start_params: None,
             known_domains: BTreeSet::from(["alpha.test".to_owned()]),
@@ -4352,6 +4373,7 @@ mod tests {
             crawl_id: crawl_id.clone(),
             map: map_e2,
             created_at: 1,
+            start_token: None,
             domain_keys: BTreeMap::new(),
             start_params: None,
             known_domains: BTreeSet::new(),
@@ -4830,6 +4852,7 @@ mod tests {
                 }],
             ),
             created_at: 12345,
+            start_token: Some("attempt-tok-1".to_owned()),
             domain_keys: BTreeMap::from([("alpha.test".to_owned(), "alpha.test".to_owned())]),
             start_params: Some(start_params),
             known_domains: BTreeSet::from(["alpha.test".to_owned()]),
@@ -4891,6 +4914,7 @@ mod tests {
                 serde_json::to_value(UnregisterCrawlRequest {
                     crawl_id: crawl_id.clone(),
                     expected_created_at: Some(99999),
+                    expected_start_token: Some("attempt-tok-1".to_owned()),
                 })
                 .unwrap(),
             )
@@ -4899,8 +4923,32 @@ mod tests {
         assert_eq!(wrong_ts.get("removed"), Some(&json!(false)));
         assert!(state.get_known(&crawl_id).is_some());
 
-        // Matching `expected_created_at` at epoch 1 reclaims all in-memory
-        // state AND deletes the SQLite row.
+        // Same-ms `expected_created_at` with mismatched `expected_start_token`
+        // MUST NOT remove a racing crawl either.
+        let wrong_tok = unregister
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(UnregisterCrawlRequest {
+                    crawl_id: crawl_id.clone(),
+                    expected_created_at: Some(12345),
+                    expected_start_token: Some("attempt-tok-2".to_owned()),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_tok.get("removed"), Some(&json!(false)));
+        assert!(state.get_known(&crawl_id).is_some());
+        assert!(
+            store::load_record(&user_store, &crawl_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Matching `expected_created_at` + `expected_start_token` at epoch 1
+        // reclaims all in-memory state AND deletes the SQLite row.
         let right_ts = unregister
             .handle(
                 "lead".to_owned(),
@@ -4908,6 +4956,7 @@ mod tests {
                 serde_json::to_value(UnregisterCrawlRequest {
                     crawl_id: crawl_id.clone(),
                     expected_created_at: Some(12345),
+                    expected_start_token: Some("attempt-tok-1".to_owned()),
                 })
                 .unwrap(),
             )
@@ -4951,6 +5000,7 @@ mod tests {
                 crawl_id: crawl_id.clone(),
                 map: map.clone(),
                 created_at: i64::try_from(idx).unwrap(),
+                start_token: None,
                 domain_keys: BTreeMap::new(),
                 start_params: None,
                 known_domains: BTreeSet::from([format!("d{idx}.test")]),
@@ -5043,6 +5093,7 @@ mod tests {
             crawl_id: crawl_id.clone(),
             map: PartitionMap::new(1, vec![slot.clone()]),
             created_at: 100,
+            start_token: None,
             domain_keys: BTreeMap::from([("a.test".to_owned(), "group-a".to_owned())]),
             start_params: None,
             known_domains: BTreeSet::new(),
@@ -5086,6 +5137,70 @@ mod tests {
         );
     }
 
+    fn build_coordinator_test_engine(
+        env: &goodfetch_test_support::TestEnv,
+        runtime: &super::CrawlRuntime,
+        state: &Arc<super::State>,
+        peer: Arc<dyn super::GroupPeer>,
+        clock: super::Clock,
+        seed: u64,
+    ) -> (goodfetch_engine::Engine, goodfetch_engine::Dependencies) {
+        use std::collections::BTreeMap;
+
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::politeness::PolitenessOptions;
+        use goodfetch_engine::run_state::RunStateOptions;
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::tasks::BlockingPolicy;
+        use goodfetch_engine::{
+            Channel, Composition, Contribution, Dependencies, Engine, Identity,
+        };
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::connection::ProductVersion;
+
+        let test_contribution = Contribution::new("goodfetch-partitioned-crawl-test")
+            .with_user_store(&super::STORE)
+            .with_run_state_tables(super::RUN_STATE_TABLES)
+            .with_operation_guard(
+                &[super::CRAWL_START.name],
+                super::build_crawl_start_guard(Arc::clone(state)),
+            )
+            .with_operation_guard(
+                super::PARTITIONED_RUN_OPS,
+                super::build_run_ops_guard(Arc::clone(state)),
+            );
+
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_frontier::contribution())
+            .with(goodfetch_session_pool::contribution())
+            .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
+            .with(goodfetch_crawl::contribution_with(runtime))
+            .with(test_contribution);
+
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let engine = Engine::new(identity, &composition)
+            .unwrap()
+            .with_group_peer(peer);
+        let dependencies = Dependencies {
+            home: Home::new(env.home().to_path_buf()),
+            clock,
+            entropy: Entropy::seeded(seed),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::default(),
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+        };
+        (engine, dependencies)
+    }
+
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -5094,19 +5209,8 @@ mod tests {
     async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_and_attach_cancels_prior()
      {
         use goodfetch_engine::clock::Clock;
-        use goodfetch_engine::entropy::Entropy;
-        use goodfetch_engine::home::{Home, RunStateLocation};
-        use goodfetch_engine::politeness::PolitenessOptions;
-        use goodfetch_engine::run_state::RunStateOptions;
-        use goodfetch_engine::secrets::Keychain;
-        use goodfetch_engine::tasks::BlockingPolicy;
         use goodfetch_engine::transport::{self, Network};
-        use goodfetch_engine::{
-            Channel, Composition, Contribution, Dependencies, Engine, Identity,
-        };
         use goodfetch_memory_site::{MemorySite, Page};
-        use goodfetch_protocol::catalog::Product;
-        use goodfetch_protocol::connection::ProductVersion;
         use goodfetch_sink::Sinks;
         use goodfetch_test_support::TestEnv;
 
@@ -5126,43 +5230,8 @@ mod tests {
             |_, _| Ok(json!({ "ok": true })),
             |_, _| Ok(json!({ "ok": true })),
         ));
-
-        let test_contribution = Contribution::new("goodfetch-partitioned-crawl-test-7a")
-            .with_user_store(&STORE)
-            .with_run_state_tables(RUN_STATE_TABLES)
-            .with_operation_guard(
-                &[CRAWL_START.name],
-                build_crawl_start_guard(Arc::clone(&state)),
-            )
-            .with_operation_guard(PARTITIONED_RUN_OPS, build_run_ops_guard(Arc::clone(&state)));
-
-        let composition = Composition::default()
-            .with(goodfetch_engine::contribution())
-            .with(goodfetch_frontier::contribution())
-            .with(goodfetch_session_pool::contribution())
-            .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
-            .with(goodfetch_crawl::contribution_with(&runtime))
-            .with(test_contribution);
-
-        let identity = Identity {
-            product: Product::Foxhound,
-            product_version: ProductVersion::parse("0.1.0").unwrap(),
-            channel: Channel::CratesIo,
-        };
-        let engine = Engine::new(identity, &composition)
-            .unwrap()
-            .with_group_peer(peer);
-        let dependencies = Dependencies {
-            home: Home::new(env.home().to_path_buf()),
-            clock: Clock::system(),
-            entropy: Entropy::seeded(71),
-            blocking: BlockingPolicy::Inline,
-            run_state_location: RunStateLocation::default(),
-            run_state: RunStateOptions::default(),
-            politeness: PolitenessOptions::default(),
-            environment: BTreeMap::new(),
-            keychain: Keychain::absent(),
-        };
+        let (engine, dependencies) =
+            build_coordinator_test_engine(&env, &runtime, &state, peer, Clock::system(), 71);
         let (network, dialer) = transport::in_memory();
 
         let state_driver = Arc::clone(&state);
@@ -5185,6 +5254,7 @@ mod tests {
                     }],
                 ),
                 created_at: 100,
+                start_token: None,
                 domain_keys: BTreeMap::from([("base.test".to_owned(), "base-group".to_owned())]),
                 start_params: None,
                 known_domains: BTreeSet::new(),
@@ -5251,6 +5321,7 @@ mod tests {
                 crawl_id: live_crawl.clone(),
                 map: live_map.clone(),
                 created_at: 200,
+                start_token: None,
                 domain_keys: BTreeMap::from([("stay.test".to_owned(), "stay-group".to_owned())]),
                 start_params: None,
                 known_domains: BTreeSet::new(),
@@ -5374,6 +5445,236 @@ mod tests {
                 json!({ "run_id": live_part.as_str() }),
             )
             .await;
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives real Engine crawl.start to prove unregister_failed_start honors remove_crawl_metadata == false, register merges before save, and same-ms attempts emit distinct start_tokens"
+    )]
+    async fn unregister_failed_start_honors_guard_preserves_rebalanced_sqlite_and_mints_distinct_tokens()
+     {
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_memory_site::{MemorySite, Page};
+        use goodfetch_protocol::group::MemberRoute;
+        use goodfetch_sink::Sinks;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
+        use super::*;
+
+        let env = TestEnv::new();
+        let store_path = env.home().join("0.1").join(STORE.file());
+        let site = MemorySite::new(|_url: &goodfetch_frontier::Url| {
+            Page::html("<html><body>ok</body></html>")
+        });
+        let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+        let state = Arc::new(State::new(runtime.clone()));
+
+        let unregister_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let unregister_for_lead = Arc::clone(&unregister_payloads);
+        let state_for_ext = Arc::clone(&state);
+        let store_path_for_ext = store_path.clone();
+
+        let read_sqlite_record = |path: &Path, id: &str| -> Option<PartitionedCrawlRecord> {
+            let conn = Connection::open(path).ok()?;
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            raw.and_then(|s| serde_json::from_str(&s).ok())
+        };
+
+        let peer: Arc<dyn GroupPeer> = Arc::new(
+            ScriptedPeer::with_lead(
+                "lead",
+                move |method, payload| {
+                    if method == PEER_PREPARE_MEMBER {
+                        let crawl_id_str = payload["crawl_id"].as_str().unwrap_or_default();
+                        let run_id_str = payload["run_id"].as_str().unwrap_or_default();
+                        if crawl_id_str == "scaleup-race" && run_id_str.ends_with("-p0") {
+                            // Simulate concurrent scale-up bumping map_epoch 1 -> 2 in both
+                            // memory and SQLite before Phase 1 fails.
+                            let crawl_id = RunId::parse("scaleup-race").unwrap();
+                            let current = state_for_ext.get_known(&crawl_id).unwrap();
+                            let mut bumped_map = current.map.clone();
+                            bumped_map.map_epoch = 2;
+                            let (_, updated) = state_for_ext
+                                .apply_published_map(&crawl_id, bumped_map)
+                                .unwrap();
+                            if let Some(updated) = updated
+                                && let Ok(conn) = Connection::open(&store_path_for_ext)
+                            {
+                                let json = serde_json::to_string(&updated).unwrap();
+                                let _ = conn.execute(
+                                    "UPDATE partitioned_crawls SET record_json = ?1 WHERE crawl_id = ?2",
+                                    (json, crawl_id.as_str()),
+                                );
+                            }
+                        }
+                        return Err(CallError::new(
+                            &RUN_BUSY,
+                            "simulated prepare failure",
+                            &RunDetails {
+                                run_id: RunId::parse(run_id_str).unwrap(),
+                                path: None,
+                            },
+                        ));
+                    }
+                    Ok(json!({ "ok": true }))
+                },
+                move |method, payload| {
+                    if method == PEER_UNREGISTER {
+                        unregister_for_lead.lock().push(payload.clone());
+                    }
+                    Ok(json!({ "ok": true }))
+                },
+                |_, _| Ok(json!({ "ok": true })),
+            )
+            .with_eligible(vec![
+                MemberRoute {
+                    member: "lead".to_owned(),
+                    peer_address: "lead:9671".to_owned(),
+                    advertise_url: None,
+                },
+                MemberRoute {
+                    member: "worker-a".to_owned(),
+                    peer_address: "worker-a:9671".to_owned(),
+                    advertise_url: None,
+                },
+            ]),
+        );
+
+        let fixed_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(50);
+        let (engine, dependencies) = build_coordinator_test_engine(
+            &env,
+            &runtime,
+            &state,
+            peer,
+            Clock::paused(fixed_wall),
+            72,
+        );
+        let (network, dialer) = transport::in_memory();
+
+        let state_driver = Arc::clone(&state);
+        let store_path_driver = store_path.clone();
+        let unregister_driver = Arc::clone(&unregister_payloads);
+        let driver = async move {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+
+            // 1. Concurrent scale-up bumped `scaleup-race` to map_epoch 2 before
+            //    Phase 1 failed: `unregister_failed_start` MUST honor
+            //    `remove_crawl_metadata == false`, preserve SQLite row at epoch 2,
+            //    and NOT emit `partition.unregister`.
+            let resp1 = send_rpc(
+                &mut writer,
+                &mut lines,
+                "2",
+                "crawl.start",
+                json!({
+                    "run_id": "scaleup-race",
+                    "partitions": 2,
+                    "seeds": [{ "url": "https://alpha.test/1", "label": "page" }],
+                    "extraction": { "formats": { "text": true } }
+                }),
+            )
+            .await;
+            assert!(
+                resp1.get("error").is_some(),
+                "expected failed start: {resp1}"
+            );
+            let scaleup_id = RunId::parse("scaleup-race").unwrap();
+            assert_eq!(
+                state_driver.get_known(&scaleup_id).map(|r| r.map.map_epoch),
+                Some(2),
+                "in-memory rebalanced epoch=2 record must remain intact"
+            );
+            let persisted = read_sqlite_record(&store_path_driver, "scaleup-race")
+                .expect("SQLite epoch=2 row must NOT be wiped by failed-start unregister");
+            assert_eq!(persisted.map.map_epoch, 2);
+            assert!(
+                unregister_driver.lock().is_empty(),
+                "must not broadcast partition.unregister when local guard did not match"
+            );
+
+            // 2. Registering an already-known higher-epoch crawl must merge via
+            //    `cache_record` BEFORE `store::save_record` so SQLite is never
+            //    downgraded to epoch 1.
+            let resp_existing = send_rpc(
+                &mut writer,
+                &mut lines,
+                "3",
+                "crawl.start",
+                json!({
+                    "run_id": "scaleup-race",
+                    "partitions": 2,
+                    "seeds": [{ "url": "https://alpha.test/2", "label": "page" }],
+                    "extraction": { "formats": { "text": true } }
+                }),
+            )
+            .await;
+            assert!(resp_existing.get("error").is_some());
+            let still_epoch2 = read_sqlite_record(&store_path_driver, "scaleup-race")
+                .expect("existing epoch=2 row must stay in SQLite");
+            assert_eq!(
+                still_epoch2.map.map_epoch, 2,
+                "register_partitioned_record must merge before save_record, never clobbering epoch=2"
+            );
+
+            // 3. Two genuine failed starts within the SAME wall millisecond must
+            //    each delete their SQLite row and emit distinct non-empty
+            //    `expected_start_token` values.
+            for (req_id, crawl_name) in [("4", "genuine-fail-1"), ("5", "genuine-fail-2")] {
+                let resp = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    req_id,
+                    "crawl.start",
+                    json!({
+                        "run_id": crawl_name,
+                        "partitions": 2,
+                        "seeds": [{ "url": "https://alpha.test/1", "label": "page" }],
+                        "extraction": { "formats": { "text": true } }
+                    }),
+                )
+                .await;
+                assert!(resp.get("error").is_some(), "expected failed start: {resp}");
+                let cid = RunId::parse(crawl_name).unwrap();
+                assert!(state_driver.get_known(&cid).is_none());
+                assert!(read_sqlite_record(&store_path_driver, crawl_name).is_none());
+            }
+            let unregs = unregister_driver.lock().clone();
+            assert_eq!(
+                unregs.len(),
+                2,
+                "expected two unregister payloads: {unregs:?}"
+            );
+            let tok1 = unregs[0]
+                .get("expected_start_token")
+                .and_then(Value::as_str)
+                .expect("first failed start must carry expected_start_token");
+            let tok2 = unregs[1]
+                .get("expected_start_token")
+                .and_then(Value::as_str)
+                .expect("second failed start must carry expected_start_token");
+            assert_ne!(tok1, "");
+            assert_ne!(
+                tok1, tok2,
+                "two same-ms crawl.start attempts must mint distinct start_tokens"
+            );
         };
 
         let (served, ()) = tokio::join!(

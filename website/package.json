@@ -8,7 +8,10 @@
     "build:site": "pnpm run render && docusaurus build --out-dir ../target/docs-site/build",
     "build": "pnpm run build:site && node scripts/prepare-size-limit.mts",
     "start": "pnpm run render && docusaurus start",
-    "typecheck": "tsc -p tsconfig.json"
+    "typecheck": "tsc -p tsconfig.json",
+    "lab:cwv": "playwright test --config playwright.lab.config.ts tests/lab/cwv-loaf.lab.ts",
+    "lab:fuite": "playwright test --config playwright.lab.config.ts tests/lab/fuite-soak.lab.ts",
+    "lab": "playwright test --config playwright.lab.config.ts"
   },
   "devDependencies": {
     "@docusaurus/core": "3.10.2",

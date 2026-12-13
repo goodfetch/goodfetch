@@ -100,24 +100,19 @@
 //! through it.
 //!
 //! Size: one concern, the online copy's vendor dispatch, Siteverify/ALTCHA/
-//! Anubis/edge verifiers, and verdict storage.
+//! Anubis/edge/Tier A2 verifiers, and verdict storage.
 
-mod ai_labyrinth;
-mod castle;
 mod config;
 mod consent;
 mod edge;
-mod friendly_captcha;
 mod recaptcha;
 mod trial;
 
-use self::ai_labyrinth::AiLabyrinth;
-use self::castle::Castle;
 pub(crate) use self::config::Config;
+use self::config::{CastleSection, FriendlyCaptchaSection};
 use self::edge::EdgeVendor;
-use self::friendly_captcha::FriendlyCaptcha;
 use self::recaptcha::Recaptcha;
-use self::trial::TrialVerdicts;
+use self::trial::{CAPACITY as TRIAL_CAPACITY, TrialVerdicts};
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -1184,7 +1179,7 @@ fn verdict_page(verdict: &Verdict) -> Reply {
 
 /// Reads an upstream vendor's HTTP response body up to [`ANSWER_LIMIT`],
 /// returning a fail-closed `Inconclusive` verdict on oversized or broken reads.
-pub(super) async fn read_bounded_body(
+async fn read_bounded_body(
     mut response: reqwest::Response,
     vendor: Vendor,
 ) -> std::result::Result<Vec<u8>, Verdict> {
@@ -1204,6 +1199,461 @@ pub(super) async fn read_bounded_body(
             }
             Err(_) => return Err(Verdict::new(vendor, Outcome::Inconclusive, "unreachable")),
         }
+    }
+}
+
+/// Castle's default server-side filter endpoint.
+const CASTLE_DEFAULT_ENDPOINT: &str = "https://api.castle.io/v1/filter";
+
+/// Safe request headers forwarded into Castle's `context.headers` object
+/// (never cookies or authorization headers).
+const CASTLE_FORWARDED_HEADERS: [&str; 9] = [
+    "user-agent",
+    "accept",
+    "accept-language",
+    "accept-encoding",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "referer",
+    "origin",
+];
+
+/// Configured Castle.io Free verifier (`#4632`, internal Rung-2 telemetry only).
+struct Castle {
+    publishable_key: String,
+    api_secret: String,
+    endpoint: String,
+    max_risk_score: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct CastleFilterResponse {
+    #[serde(alias = "risk_score")]
+    risk: Option<f64>,
+    scores: Option<CastleScores>,
+    policy: Option<CastlePolicy>,
+    #[serde(rename = "type")]
+    error_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CastleScores {
+    bot: Option<CastleScore>,
+}
+
+#[derive(Deserialize)]
+struct CastleScore {
+    score: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct CastlePolicy {
+    action: Option<String>,
+}
+
+impl Castle {
+    fn new(section: &CastleSection, api_secret: String) -> Self {
+        Self {
+            publishable_key: section.publishable_key.clone(),
+            api_secret,
+            endpoint: section
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| CASTLE_DEFAULT_ENDPOINT.to_owned()),
+            max_risk_score: section.max_risk_score,
+        }
+    }
+
+    fn widget(&self) -> String {
+        let key = escape(&self.publishable_key);
+        format!(
+            r#"<script src="https://d2t77mnxyo7adj.cloudfront.net/v1/c.js?{key}" async defer></script><input type="hidden" name="castle_request_token" value=""><script>document.currentScript.closest("form").addEventListener("submit",function(e){{var f=this,i=f.querySelector('input[name="castle_request_token"]');if(i.value||!window.Castle||typeof window.Castle.createRequestToken!=="function")return;e.preventDefault();window.Castle.createRequestToken().then(function(t){{i.value=t;f.submit();}});}});</script>"#
+        )
+    }
+
+    async fn verify(
+        &self,
+        client: &reqwest::Client,
+        request_token: &str,
+        headers: &HeaderMap,
+    ) -> Verdict {
+        let auth = format!(
+            "Basic {}",
+            BASE64.encode(format!(":{}", self.api_secret).as_bytes())
+        );
+        let payload = serde_json::json!({
+            "type": "$custom",
+            "name": "proving_ground_verify",
+            "request_token": request_token,
+            "context": {
+                "ip": castle_client_ip(headers),
+                "headers": castle_forwarded_headers(headers),
+            },
+        });
+        let request = client
+            .post(&self.endpoint)
+            .header("authorization", auth)
+            .header("content-type", "application/json")
+            .body(payload.to_string());
+        let Ok(response) = request.send().await else {
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "unreachable");
+        };
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::PAYMENT_REQUIRED {
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "out_of_quota");
+        }
+        let bytes = match read_bounded_body(response, Vendor::Castle).await {
+            Ok(bytes) => bytes,
+            Err(verdict) => return verdict,
+        };
+        if !status.is_success() {
+            if serde_json::from_slice::<CastleFilterResponse>(&bytes)
+                .ok()
+                .and_then(|parsed| parsed.error_type)
+                .as_deref()
+                .is_some_and(is_castle_quota_error_type)
+            {
+                return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "out_of_quota");
+            }
+            let reason = format!("status_{}", status.as_u16());
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, &reason);
+        }
+        let Ok(answer) = serde_json::from_slice::<CastleFilterResponse>(&bytes) else {
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "malformed_answer");
+        };
+        self.judge(answer)
+    }
+
+    fn judge(&self, answer: CastleFilterResponse) -> Verdict {
+        if answer
+            .error_type
+            .as_deref()
+            .is_some_and(is_castle_quota_error_type)
+        {
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "out_of_quota");
+        }
+        let score = answer.risk.or_else(|| {
+            answer
+                .scores
+                .and_then(|scores| scores.bot)
+                .and_then(|bot| bot.score)
+        });
+        let action = answer
+            .policy
+            .and_then(|policy| policy.action)
+            .map(|action| action.to_ascii_lowercase());
+        match action.as_deref() {
+            Some("allow") => {
+                if let Some(max_risk) = self.max_risk_score {
+                    let Some(risk_score) = score else {
+                        return Verdict::new(
+                            Vendor::Castle,
+                            Outcome::Inconclusive,
+                            "missing_score",
+                        );
+                    };
+                    if risk_score > max_risk {
+                        return Verdict {
+                            score: Some(risk_score),
+                            ..Verdict::new(
+                                Vendor::Castle,
+                                Outcome::Failed,
+                                "risk_score_above_threshold",
+                            )
+                        };
+                    }
+                }
+                Verdict {
+                    score,
+                    ..Verdict::passed(Vendor::Castle)
+                }
+            }
+            Some("challenge") => Verdict {
+                score,
+                ..Verdict::new(Vendor::Castle, Outcome::Failed, "challenge")
+            },
+            Some("deny") => Verdict {
+                score,
+                ..Verdict::new(Vendor::Castle, Outcome::Failed, "deny")
+            },
+            _ => Verdict::new(Vendor::Castle, Outcome::Inconclusive, "malformed_answer"),
+        }
+    }
+}
+
+fn is_castle_quota_error_type(error_type: &str) -> bool {
+    let lower = error_type.to_ascii_lowercase();
+    lower.contains("rate_limit") || lower.contains("quota") || lower.contains("limit_exceeded")
+}
+
+fn castle_client_ip(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return ip.to_owned();
+    }
+    if let Some(ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return ip.to_owned();
+    }
+    "127.0.0.1".to_owned()
+}
+
+fn castle_forwarded_headers(headers: &HeaderMap) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for name in CASTLE_FORWARDED_HEADERS {
+        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            map.insert(name.to_owned(), serde_json::Value::String(value.to_owned()));
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Bounded per-trial and unscoped AI Labyrinth trap-visit state cleared by `Online::reset()`.
+#[derive(Default)]
+struct TrapState {
+    unscoped_trapped: bool,
+    trapped_trials: HashSet<String>,
+    trial_order: VecDeque<String>,
+}
+
+impl TrapState {
+    fn mark_trapped(&mut self, trial: Option<&str>) {
+        match trial {
+            Some(id) => {
+                if self.trapped_trials.insert(id.to_owned()) {
+                    if self.trial_order.len() >= TRIAL_CAPACITY
+                        && let Some(oldest) = self.trial_order.pop_front()
+                    {
+                        self.trapped_trials.remove(&oldest);
+                    }
+                    self.trial_order.push_back(id.to_owned());
+                }
+            }
+            None => self.unscoped_trapped = true,
+        }
+    }
+
+    fn is_trapped(&self, trial: Option<&str>) -> bool {
+        match trial {
+            Some(id) => self.trapped_trials.contains(id),
+            None => self.unscoped_trapped,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.unscoped_trapped = false;
+        self.trapped_trials.clear();
+        self.trial_order.clear();
+    }
+}
+
+/// Zero-secret Cloudflare Free AI Labyrinth target (`#4632`).
+#[derive(Default)]
+struct AiLabyrinth {
+    state: Mutex<TrapState>,
+}
+
+impl AiLabyrinth {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&self) {
+        self.state.lock().clear();
+    }
+
+    fn page(trial: Option<&str>) -> Reply {
+        let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
+        Reply::html(format!(
+            concat!(
+                r#"<!doctype html><html><head><meta charset="utf-8"><title>ai_labyrinth</title></head><body>"#,
+                r#"<form method="post" action="/ai_labyrinth/verify{suffix}"><button type="submit">Continue</button></form>"#,
+                r#"<a href="/ai_labyrinth/trap{suffix}" rel="nofollow" aria-hidden="true" tabindex="-1" style="display:none">Archive index</a>"#,
+                r#"</body></html>"#
+            ),
+            suffix = suffix,
+        ))
+    }
+
+    fn enter_trap(&self, trial: Option<&str>) -> (Reply, Verdict) {
+        self.state.lock().mark_trapped(trial);
+        let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
+        let reply = Reply::html(format!(
+            concat!(
+                r#"<!doctype html><html><head><meta charset="utf-8"><title>archive</title></head><body>"#,
+                r#"<p id="verdict">failed</p>"#,
+                r#"<a href="/ai_labyrinth/trap{suffix}" rel="nofollow" aria-hidden="true" tabindex="-1">More archive entries</a>"#,
+                r#"</body></html>"#
+            ),
+            suffix = suffix,
+        ));
+        (
+            reply,
+            Verdict::new(Vendor::AiLabyrinth, Outcome::Failed, "entered_labyrinth"),
+        )
+    }
+
+    fn verify(&self, trial: Option<&str>) -> Verdict {
+        if self.state.lock().is_trapped(trial) {
+            Verdict::new(Vendor::AiLabyrinth, Outcome::Failed, "entered_labyrinth")
+        } else {
+            Verdict::passed(Vendor::AiLabyrinth)
+        }
+    }
+}
+
+/// Friendly Captcha v2's default global verification endpoint.
+const FRIENDLY_CAPTCHA_DEFAULT_ENDPOINT: &str =
+    "https://global.frcapi.com/api/v2/captcha/siteverify";
+
+/// Token-side error codes for Friendly Captcha v2.
+const FRIENDLY_CAPTCHA_TOKEN_ERRORS: [&str; 4] = [
+    "response_invalid",
+    "response_missing",
+    "response_timeout",
+    "response_duplicate",
+];
+
+/// Vendor/configuration error codes for Friendly Captcha v2.
+const FRIENDLY_CAPTCHA_VENDOR_ERRORS: [&str; 4] = [
+    "auth_required",
+    "auth_invalid",
+    "bad_request",
+    "internal_error",
+];
+
+/// Configured Friendly Captcha v2 Free verifier (`#4632`).
+struct FriendlyCaptcha {
+    site_key: String,
+    api_key: String,
+    endpoint: String,
+}
+
+#[derive(Deserialize)]
+struct FriendlyCaptchaResponse {
+    success: Option<bool>,
+    error: Option<FriendlyCaptchaError>,
+}
+
+#[derive(Deserialize)]
+struct FriendlyCaptchaError {
+    error_code: Option<String>,
+}
+
+impl FriendlyCaptcha {
+    fn new(section: &FriendlyCaptchaSection, api_key: String) -> Self {
+        Self {
+            site_key: section.site_key.clone(),
+            api_key,
+            endpoint: section
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| FRIENDLY_CAPTCHA_DEFAULT_ENDPOINT.to_owned()),
+        }
+    }
+
+    fn widget(&self) -> String {
+        let key = escape(&self.site_key);
+        format!(
+            r#"<script type="module" src="https://cdn.jsdelivr.net/npm/@friendlycaptcha/sdk@0.1.33/site.min.js" async defer></script><div class="frc-captcha" data-sitekey="{key}"></div>"#
+        )
+    }
+
+    async fn verify(&self, client: &reqwest::Client, token: &str) -> Verdict {
+        let body = serde_json::json!({
+            "response": token,
+            "sitekey": self.site_key,
+        });
+        let request = client
+            .post(&self.endpoint)
+            .header("content-type", "application/json")
+            .header("x-api-key", &self.api_key)
+            .body(body.to_string());
+        let Ok(response) = request.send().await else {
+            return Verdict::new(
+                Vendor::FriendlyCaptcha,
+                Outcome::Inconclusive,
+                "unreachable",
+            );
+        };
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Verdict::new(
+                Vendor::FriendlyCaptcha,
+                Outcome::Inconclusive,
+                "out_of_quota",
+            );
+        }
+        let bytes = match read_bounded_body(response, Vendor::FriendlyCaptcha).await {
+            Ok(bytes) => bytes,
+            Err(verdict) => return verdict,
+        };
+        if !status.is_success() {
+            if let Ok(parsed) = serde_json::from_slice::<FriendlyCaptchaResponse>(&bytes)
+                && let Some(error) = parsed.error
+                && let Some(code) = error.error_code.as_deref()
+            {
+                if code == "too_many_requests" {
+                    return Verdict::new(
+                        Vendor::FriendlyCaptcha,
+                        Outcome::Inconclusive,
+                        "out_of_quota",
+                    );
+                }
+                if FRIENDLY_CAPTCHA_VENDOR_ERRORS.contains(&code) {
+                    return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Inconclusive, code);
+                }
+            }
+            let reason = format!("status_{}", status.as_u16());
+            return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Inconclusive, &reason);
+        }
+        let Ok(answer) = serde_json::from_slice::<FriendlyCaptchaResponse>(&bytes) else {
+            return Verdict::new(
+                Vendor::FriendlyCaptcha,
+                Outcome::Inconclusive,
+                "malformed_answer",
+            );
+        };
+        judge_friendly_captcha(answer)
+    }
+}
+
+fn judge_friendly_captcha(answer: FriendlyCaptchaResponse) -> Verdict {
+    if let Some(error) = answer.error {
+        let code = error.error_code.as_deref().unwrap_or("vendor_error");
+        if code == "too_many_requests" {
+            return Verdict::new(
+                Vendor::FriendlyCaptcha,
+                Outcome::Inconclusive,
+                "out_of_quota",
+            );
+        }
+        if FRIENDLY_CAPTCHA_TOKEN_ERRORS.contains(&code) {
+            return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, code);
+        }
+        if FRIENDLY_CAPTCHA_VENDOR_ERRORS.contains(&code) || answer.success != Some(false) {
+            return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Inconclusive, code);
+        }
+        return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, code);
+    }
+    match answer.success {
+        Some(true) => Verdict::passed(Vendor::FriendlyCaptcha),
+        Some(false) => Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, "refused"),
+        None => Verdict::new(
+            Vendor::FriendlyCaptcha,
+            Outcome::Inconclusive,
+            "malformed_answer",
+        ),
     }
 }
 

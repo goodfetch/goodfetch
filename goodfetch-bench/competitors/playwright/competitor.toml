@@ -34,7 +34,7 @@ guarantees = ["executes-java-script"]
 
 [scenarios.browser]
 supported = true
-guarantees = []
+guarantees = ["executes-java-script"]
 
 [scenarios.collie]
 supported = true

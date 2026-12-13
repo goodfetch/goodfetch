@@ -1256,6 +1256,9 @@ mod tests {
                 run_id: "run-1".to_owned(),
                 host_id: "host-1".to_owned(),
                 workload_digest: "wl".to_owned(),
+                workload_size: Some(pages),
+                allocator: None,
+                settings_profile: None,
                 compile_axis: CompileAxis::Base,
                 guarantee_axis: GuaranteeAxis::Matched,
                 concurrency: 1,
@@ -1277,6 +1280,8 @@ mod tests {
             timed_out: false,
             failed_reason,
             usage: ProcessTreeUsage::default(),
+            client_usage: None,
+            external_service_charge_usd: None,
             surviving_children: 0,
             open_loop: None,
             latency_histogram: None,
@@ -1304,6 +1309,7 @@ mod tests {
             witness_eligibility: crate::types::WitnessEligibility::Eligible,
             rendered_lifetime: None,
             action_witness: witness,
+            provenance: None,
         }
     }
 

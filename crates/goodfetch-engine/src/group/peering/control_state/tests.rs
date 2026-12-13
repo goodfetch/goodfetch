@@ -22,6 +22,7 @@ use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_NAVIGATION};
 use goodfetch_protocol::usage::{INSTALL, Limit, PERSON, REQUESTS};
 use goodfetch_test_support::{TestEnv, real_time_runtime};
 use jiff::Timestamp;
+use rstest::rstest;
 use serde_json::json;
 
 use super::super::loopback::{clock_at, identity, name, now};
@@ -384,7 +385,22 @@ fn make_limit(scope_kind: &str, scope_id: &str, amount: u64) -> Limit {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AdmitNotification {
+    Notify,
+    Silent,
+}
+
 async fn admit_member(lead: &PeerNode, member_name: &str, peer_address: String) -> KeptIdentity {
+    admit_member_with_notification(lead, member_name, peer_address, AdmitNotification::Notify).await
+}
+
+async fn admit_member_with_notification(
+    lead: &PeerNode,
+    member_name: &str,
+    peer_address: String,
+    notification: AdmitNotification,
+) -> KeptIdentity {
     let authority = lead.authority.as_ref().unwrap();
     let key = GroupMemberKey::generate().unwrap();
     let signed = authority
@@ -411,7 +427,9 @@ async fn admit_member(lead: &PeerNode, member_name: &str, peer_address: String) 
     .unwrap();
     assert_eq!(admitted, store::Admission::Admitted);
     lead.peering.on_member_added(member_name.to_owned());
-    lead.peering.notify_control_state();
+    if matches!(notification, AdmitNotification::Notify) {
+        lead.peering.notify_control_state();
+    }
 
     KeptIdentity {
         name: member_name.to_owned(),
@@ -427,11 +445,21 @@ async fn admit_member(lead: &PeerNode, member_name: &str, peer_address: String) 
     }
 }
 
-async fn start_sync_only_lead_node(clock: crate::clock::Clock) -> (PeerNode, Ledger) {
+#[derive(Clone, Copy)]
+enum ControlStateReplication {
+    SyncOnly,
+    Replicated,
+}
+
+async fn start_ledger_lead_node(
+    clock: crate::clock::Clock,
+    blocking: BlockingPolicy,
+    replication: ControlStateReplication,
+) -> (PeerNode, Ledger) {
     let env = TestEnv::new();
     let id = identity();
     let home = Home::new(env.home().to_path_buf());
-    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let owner = Arc::new(TaskOwner::root(blocking));
     let settings = Settings::new(
         SettingsFiles::of(&home, &id.product_version),
         Product::Collie,
@@ -471,8 +499,18 @@ async fn start_sync_only_lead_node(clock: crate::clock::Clock) -> (PeerNode, Led
         .unwrap(),
     );
     peering.hydrate_control_state().await;
-    // Serve peer RPCs without spawning `replicate_control_state` so the
-    // sync RPC handler itself must publish fresh `usage_limits`.
+    match replication {
+        ControlStateReplication::Replicated => {
+            owner.spawn(replicate_control_state(
+                Arc::clone(&peering),
+                owner.part("control state replication"),
+            ));
+        }
+        ControlStateReplication::SyncOnly => {
+            // Serve peer RPCs without spawning `replicate_control_state` so the
+            // sync RPC handler itself must publish fresh `usage_limits`.
+        }
+    }
     owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     let lead = PeerNode {
         _env: env,
@@ -484,6 +522,24 @@ async fn start_sync_only_lead_node(clock: crate::clock::Clock) -> (PeerNode, Led
         authority: Some(authority),
     };
     (lead, ledger)
+}
+
+async fn start_sync_only_lead_node(clock: crate::clock::Clock) -> (PeerNode, Ledger) {
+    start_ledger_lead_node(
+        clock,
+        BlockingPolicy::Inline,
+        ControlStateReplication::SyncOnly,
+    )
+    .await
+}
+
+async fn start_replicated_ledger_lead_node(clock: crate::clock::Clock) -> (PeerNode, Ledger) {
+    start_ledger_lead_node(
+        clock,
+        BlockingPolicy::Threads,
+        ControlStateReplication::Replicated,
+    )
+    .await
 }
 
 async fn run_one_sync(
@@ -588,6 +644,21 @@ async fn start_push_only_worker_node(
     member_name: &str,
     clock: crate::clock::Clock,
 ) -> PeerNode {
+    start_push_only_worker_node_with_notification(
+        lead,
+        member_name,
+        clock,
+        AdmitNotification::Notify,
+    )
+    .await
+}
+
+async fn start_push_only_worker_node_with_notification(
+    lead: &PeerNode,
+    member_name: &str,
+    clock: crate::clock::Clock,
+    notification: AdmitNotification,
+) -> PeerNode {
     let env = TestEnv::new();
     let id = identity();
     let home = Home::new(env.home().to_path_buf());
@@ -606,7 +677,7 @@ async fn start_push_only_worker_node(
     );
     let listener = listen_peer("127.0.0.1:0").await.unwrap();
     let address = listener.local_address().unwrap().to_string();
-    let kept = admit_member(lead, member_name, address).await;
+    let kept = admit_member_with_notification(lead, member_name, address, notification).await;
     assert!(
         store::joined(&store, kept.clone(), LeadEpoch::new(1))
             .await
@@ -638,6 +709,24 @@ async fn start_push_only_worker_node(
         store,
         authority: None,
     }
+}
+
+async fn wait_for_active_links_empty_within(node: &PeerNode, limit: Duration) {
+    tokio::time::timeout(limit, async {
+        loop {
+            if node.peering.active_links.lock().links.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "node {} still had open peer links after {limit:?}",
+            node.kept.name
+        )
+    });
 }
 
 async fn wait_for_store_version_within(
@@ -886,67 +975,6 @@ fn healthy_peer_receives_updates_immediately_when_many_dead_peers_retry() {
     });
 }
 
-async fn start_replicated_ledger_lead_node(clock: crate::clock::Clock) -> (PeerNode, Ledger) {
-    let env = TestEnv::new();
-    let id = identity();
-    let home = Home::new(env.home().to_path_buf());
-    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
-    let settings = Settings::new(
-        SettingsFiles::of(&home, &id.product_version),
-        Product::Collie,
-        owner.part("settings"),
-    );
-    settings.set_group_member(Some("lead".to_owned()));
-    let ledger = Ledger::at(home.usage_ledger(), None);
-    ledger.set_own_redirect_member(Some("lead".to_owned()));
-    let store = UserStore::open(
-        home.per_major(&id.product_version).join(STORE.file()),
-        &STORE,
-        None,
-        Arc::clone(&owner),
-    );
-    let listener = listen_peer("127.0.0.1:0").await.unwrap();
-    let address = listener.local_address().unwrap().to_string();
-    let mut authority = GroupAuthority::create(now()).unwrap();
-    let kept = KeptIdentity::lead(&mut authority, &name("lead"), address, now()).unwrap();
-    let epoch = store::form(&store, authority.kept(), kept.clone(), now())
-        .await
-        .unwrap()
-        .unwrap();
-    let peering = Arc::new(
-        Peering::new(
-            id,
-            store.clone(),
-            &kept,
-            epoch,
-            vec![kept.name.clone()],
-            clock,
-            PeerServices {
-                ledger: Some(ledger.clone()),
-                owner: Some(Arc::clone(&owner)),
-                ..PeerServices::default()
-            },
-        )
-        .unwrap(),
-    );
-    peering.hydrate_control_state().await;
-    owner.spawn(replicate_control_state(
-        Arc::clone(&peering),
-        owner.part("control state replication"),
-    ));
-    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
-    let lead = PeerNode {
-        _env: env,
-        owner,
-        settings,
-        peering,
-        kept,
-        store,
-        authority: Some(authority),
-    };
-    (lead, ledger)
-}
-
 fn parse_usage_limit_count(result: &PeerControlStateSyncResult) -> Option<(u64, usize)> {
     let snapshot = result
         .snapshots
@@ -1068,15 +1096,29 @@ fn departed_member_rejoining_with_same_name_receives_existing_policy_push() {
         let fast_budget = Duration::from_secs(3);
         let worker_first = start_push_only_worker_node(&lead, "worker-rejoin", clock).await;
         wait_for_store_version_within(&worker_first, STORE_OPERATOR_POLICY, 1, fast_budget).await;
+        // Wait for the Lead Daemon to receive the push acknowledgement and
+        // close the peer link before stopping the departing worker.
+        wait_for_active_links_empty_within(&worker_first, fast_budget).await;
         worker_first.owner.stop().await;
 
-        // Remove the member from the group store and notify Peering, then allow
-        // the replicator to wake and prune departed member state before rejoin.
+        // Revoke the departed member from the group store, register a silent
+        // sentinel worker without waking replication, then notify Peering of
+        // the removal. Because the sentinel is admitted after `store::revoke`
+        // and only `on_member_removed` wakes the replicator, the sentinel
+        // receiving version 1 proves `dispatch_pushes` ran and pruned the
+        // departed member's push state before the same name rejoins.
         let _ = store::revoke(&lead.store, "worker-rejoin".to_owned(), now())
             .await
             .unwrap();
+        let prune_fence = start_push_only_worker_node_with_notification(
+            &lead,
+            "worker-prune-fence",
+            clock,
+            AdmitNotification::Silent,
+        )
+        .await;
         lead.peering.on_member_removed("worker-rejoin");
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        wait_for_store_version_within(&prune_fence, STORE_OPERATOR_POLICY, 1, fast_budget).await;
 
         // Rejoin with the same name and empty local state without writing a new
         // policy version: the Lead Daemon must push version 1 again.
@@ -1090,41 +1132,28 @@ fn departed_member_rejoining_with_same_name_receives_existing_policy_push() {
         .await;
 
         worker_rejoined.owner.stop().await;
+        prune_fence.owner.stop().await;
         lead.owner.stop().await;
     });
 }
 
 /// Per-peer control-state push retry backoff doubles on consecutive failures
 /// and caps cleanly without overflow.
-#[test]
-fn control_push_retry_backoff_doubles_and_caps() {
+#[rstest]
+#[case::first_failure_uses_base_delay(1, 200)]
+#[case::second_failure_doubles(2, 400)]
+#[case::third_failure_quadruples(3, 800)]
+#[case::fourth_failure_is_8x(4, 1_600)]
+#[case::eighth_failure_hits_cap(8, 25_600)]
+#[case::ninth_failure_stays_at_cap(9, 25_600)]
+#[case::max_failures_caps_without_overflow(u32::MAX, 25_600)]
+fn control_push_retry_backoff_doubles_and_caps(
+    #[case] consecutive_failures: u32,
+    #[case] expected_ms: u64,
+) {
     let base = Duration::from_millis(200);
     assert_eq!(
-        super::retry_backoff_delay(base, 1),
-        Duration::from_millis(200)
-    );
-    assert_eq!(
-        super::retry_backoff_delay(base, 2),
-        Duration::from_millis(400)
-    );
-    assert_eq!(
-        super::retry_backoff_delay(base, 3),
-        Duration::from_millis(800)
-    );
-    assert_eq!(
-        super::retry_backoff_delay(base, 4),
-        Duration::from_millis(1_600)
-    );
-    assert_eq!(
-        super::retry_backoff_delay(base, 8),
-        Duration::from_millis(25_600)
-    );
-    assert_eq!(
-        super::retry_backoff_delay(base, 9),
-        Duration::from_millis(25_600)
-    );
-    assert_eq!(
-        super::retry_backoff_delay(base, u32::MAX),
-        Duration::from_millis(25_600)
+        super::retry_backoff_delay(base, consecutive_failures),
+        Duration::from_millis(expected_ms)
     );
 }

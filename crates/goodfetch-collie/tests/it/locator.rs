@@ -228,6 +228,7 @@ fn outcome(proving_ground: &ProvingGround, task: &str, status: ToolStatus) -> Va
 #[case::overlay("actionability/2", &[Step::Click("#target")])]
 #[case::delayed("actionability/3", &[Step::Click("#target")])]
 #[case::hidden("actionability/4", &[Step::Click("#target")])]
+#[case::moving("actionability/5", &[Step::Click("#target")])]
 #[case::rerender("actionability/6", &[Step::Click("#target")])]
 #[case::moved("actionability/18", &[Step::Click("#target")])]
 #[case::ambiguous_until_rerendered("actionability/27", &[Step::Click("#target")])]

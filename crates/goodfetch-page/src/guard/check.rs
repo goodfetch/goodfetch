@@ -104,6 +104,17 @@ pub(crate) enum Target<'a> {
     Handle(u64),
 }
 
+/// Semantic identity of a verified target control (role, action name, tag, and
+/// control type) carried across protected observations so a post-verification
+/// substitution (such as Save mutating to Delete) is never activated (ADR 0019).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TargetIdentity {
+    pub(crate) tag: String,
+    pub(crate) role: Option<String>,
+    pub(crate) r#type: String,
+    pub(crate) name: String,
+}
+
 /// Optional extra payload carried on a guard check argument.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CheckExtras<'a> {
@@ -119,6 +130,13 @@ pub(crate) struct CheckExtras<'a> {
     /// Deterministic normalized truncated 2D Gaussian click-offset candidates
     /// tested inside the single guard check for human-like pointer actions.
     pub(crate) click_offsets: Option<&'a [[f64; 2]]>,
+    /// Verified semantic identity locked after the first protected verification
+    /// in an action attempt; subsequent checks reject a materially different
+    /// substitute (ADR 0019).
+    pub(crate) expected_identity: Option<&'a TargetIdentity>,
+    /// Return immediately when `step === "attached"` (no element matched in
+    /// this isolated root/frame) while still waiting for stability if matched.
+    pub(crate) fast_miss: bool,
 }
 
 /// Borrowed wire payload for `check.js` action checks, serialized directly into
@@ -138,6 +156,10 @@ pub(crate) struct CheckArgument<'a> {
     options: Option<&'a [SelectOption]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     files: Option<&'a [InputFile]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_identity: Option<&'a TargetIdentity>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fast_miss: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     test_id_attribute: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -209,6 +231,8 @@ pub(crate) fn argument<'a>(
         force: extras.force,
         options: extras.options,
         files: extras.files,
+        expected_identity: extras.expected_identity,
+        fast_miss: extras.fast_miss,
         test_id_attribute: (test_id_attribute
             != goodfetch_protocol::page::DEFAULT_TEST_ID_ATTRIBUTE)
             .then_some(test_id_attribute),
@@ -273,6 +297,9 @@ pub(crate) enum Seen {
         /// interception listener was armed and no disarm/replay runs.
         #[serde(default)]
         forced: bool,
+        /// Verified semantic identity captured when armed in protected mode.
+        #[serde(default)]
+        identity: Option<TargetIdentity>,
     },
     /// A pointer action's target lies outside the viewport under
     /// human-like input: scroll by `(dx, dy)` using wheel notches first.

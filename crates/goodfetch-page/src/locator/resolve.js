@@ -55,6 +55,12 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     return trimmed.startsWith("xpath=") ? trimmed.slice(6) : trimmed;
   };
 
+  const badSelector = (raw, error) => {
+    const thrown = new Error(String(error?.message ?? error));
+    thrown.goodfetchSelector = raw;
+    throw thrown;
+  };
+
   const queryXPath = (root, raw) => {
     const expr = xpathBody(raw);
     const doc = root.nodeType === Node.DOCUMENT_NODE ? root : root.ownerDocument || document;
@@ -62,9 +68,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     try {
       snapshot = doc.evaluate(expr, root, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
     } catch (error) {
-      const thrown = new Error(String(error?.message ?? error));
-      thrown.goodfetchSelector = raw;
-      throw thrown;
+      badSelector(raw, error);
     }
     const found = [];
     const seen = new Set();
@@ -93,9 +97,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       try {
         matches = node.querySelectorAll(css);
       } catch (error) {
-        const thrown = new Error(String(error?.message ?? error));
-        thrown.goodfetchSelector = css;
-        throw thrown;
+        badSelector(css, error);
       }
       for (let index = 0; index < matches.length; index += 1) {
         push(matches[index]);
@@ -146,6 +148,8 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       .replace(/\s+/g, " ")
       .trim();
 
+  const SKIP_TAGS = new Set(["script", "style", "noscript", "template"]);
+  const BUTTON_INPUT_TYPES = new Set(["button", "submit", "reset"]);
   const collectText = (node, parts, skipElement) => {
     if (node === skipElement) return;
     if (node.nodeType === Node.TEXT_NODE) {
@@ -155,11 +159,8 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     if (!(node instanceof Element || node instanceof ShadowRoot)) return;
     if (node instanceof Element) {
       const tag = node.localName;
-      if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return;
-      if (
-        tag === "input" &&
-        (node.type === "button" || node.type === "submit" || node.type === "reset")
-      ) {
+      if (SKIP_TAGS.has(tag)) return;
+      if (tag === "input" && BUTTON_INPUT_TYPES.has(node.type)) {
         parts.push(node.value ?? "");
         return;
       }
@@ -215,117 +216,54 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     });
 
   // Explicit WAI-ARIA 1.2 non-abstract roles supported by Playwright 1.64.1.
-  const VALID_ROLES = new Set([
-    "alert",
-    "alertdialog",
-    "application",
-    "article",
-    "banner",
-    "blockquote",
-    "button",
-    "caption",
-    "cell",
-    "checkbox",
-    "code",
-    "columnheader",
-    "combobox",
-    "complementary",
-    "contentinfo",
-    "definition",
-    "deletion",
-    "dialog",
-    "directory",
-    "document",
-    "emphasis",
-    "feed",
-    "figure",
-    "form",
-    "generic",
-    "grid",
-    "gridcell",
-    "group",
-    "heading",
-    "img",
-    "insertion",
-    "link",
-    "list",
-    "listbox",
-    "listitem",
-    "log",
-    "main",
-    "marquee",
-    "math",
-    "meter",
-    "menu",
-    "menubar",
-    "menuitem",
-    "menuitemcheckbox",
-    "menuitemradio",
-    "navigation",
-    "none",
-    "note",
-    "option",
-    "paragraph",
-    "presentation",
-    "progressbar",
-    "radio",
-    "radiogroup",
-    "region",
-    "row",
-    "rowgroup",
-    "rowheader",
-    "scrollbar",
-    "search",
-    "searchbox",
-    "separator",
-    "slider",
-    "spinbutton",
-    "status",
-    "strong",
-    "subscript",
-    "superscript",
-    "switch",
-    "tab",
-    "table",
-    "tablist",
-    "tabpanel",
-    "term",
-    "textbox",
-    "time",
-    "timer",
-    "toolbar",
-    "tooltip",
-    "tree",
-    "treegrid",
-    "treeitem",
-  ]);
+  const VALID_ROLES = new Set(
+    "alert alertdialog application article banner blockquote button caption cell checkbox code columnheader combobox complementary contentinfo definition deletion dialog directory document emphasis feed figure form generic grid gridcell group heading img insertion link list listbox listitem log main marquee math meter menu menubar menuitem menuitemcheckbox menuitemradio navigation none note option paragraph presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status strong subscript superscript switch tab table tablist tabpanel term textbox time timer toolbar tooltip tree treegrid treeitem".split(
+      " ",
+    ),
+  );
 
-  const NAME_FROM_CONTENT_ROLES = new Set([
-    "button",
-    "caption",
-    "cell",
-    "checkbox",
-    "columnheader",
-    "definition",
-    "gridcell",
-    "heading",
-    "link",
-    "listitem",
-    "menuitem",
-    "menuitemcheckbox",
-    "menuitemradio",
-    "option",
-    "radio",
-    "row",
-    "rowheader",
-    "switch",
-    "tab",
-    "term",
-    "tooltip",
-    "treeitem",
-  ]);
+  const NAME_FROM_CONTENT_ROLES = new Set(
+    "button caption cell checkbox columnheader definition gridcell heading link listitem menuitem menuitemcheckbox menuitemradio option radio row rowheader switch tab term tooltip treeitem".split(
+      " ",
+    ),
+  );
 
   const SECTIONING_ANCESTORS = new Set(["article", "aside", "main", "nav", "section"]);
+  const SAME_IMPLICIT_ROLES = new Set(
+    "article blockquote caption code dialog figure main math meter option search strong table time".split(
+      " ",
+    ),
+  );
+  const TAG_ROLES = {
+    aside: "complementary",
+    button: "button",
+    summary: "button",
+    dd: "definition",
+    del: "deletion",
+    details: "group",
+    fieldset: "group",
+    optgroup: "group",
+    address: "group",
+    dfn: "term",
+    dt: "term",
+    em: "emphasis",
+    hr: "separator",
+    ins: "insertion",
+    menu: "list",
+    ol: "list",
+    ul: "list",
+    nav: "navigation",
+    output: "status",
+    p: "paragraph",
+    progress: "progressbar",
+    sub: "subscript",
+    sup: "superscript",
+    tbody: "rowgroup",
+    tfoot: "rowgroup",
+    thead: "rowgroup",
+    textarea: "textbox",
+    tr: "row",
+  };
 
   const isCssHidden = (element) => {
     const style = getComputedStyle(element);
@@ -338,13 +276,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     let current = element;
     while (current) {
       const tag = current.localName;
-      if (
-        tag === "script" ||
-        tag === "style" ||
-        tag === "noscript" ||
-        tag === "template" ||
-        (tag === "input" && current.type === "hidden")
-      ) {
+      if (SKIP_TAGS.has(tag) || (tag === "input" && current.type === "hidden")) {
         return true;
       }
       if (
@@ -402,7 +334,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     if (!(node instanceof Element || node instanceof ShadowRoot)) return;
     if (node instanceof Element) {
       const tag = node.localName;
-      if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return;
+      if (SKIP_TAGS.has(tag)) return;
       if (!includeHidden && (node.getAttribute("aria-hidden") === "true" || isCssHidden(node))) {
         return;
       }
@@ -416,10 +348,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         if (alt) parts.push(" ", alt, " ");
         return;
       }
-      if (
-        tag === "input" &&
-        (node.type === "button" || node.type === "submit" || node.type === "reset")
-      ) {
+      if (tag === "input" && BUTTON_INPUT_TYPES.has(node.type)) {
         parts.push(" ", node.value ?? "", " ");
         return;
       }
@@ -480,56 +409,19 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
 
   const implicitRoleOf = (element) => {
     const tag = element.localName;
+    if (SAME_IMPLICIT_ROLES.has(tag)) return tag;
+    if (Object.hasOwn(TAG_ROLES, tag)) return TAG_ROLES[tag];
+    if (tag.length === 2 && tag[0] === "h" && tag[1] >= "1" && tag[1] <= "6") return "heading";
     switch (tag) {
       case "a":
       case "area":
         return element.hasAttribute("href") ? "link" : null;
-      case "article":
-        return "article";
-      case "aside":
-        return "complementary";
-      case "blockquote":
-        return "blockquote";
-      case "button":
-      case "summary":
-        return "button";
-      case "caption":
-        return "caption";
-      case "code":
-        return "code";
-      case "dd":
-        return "definition";
-      case "del":
-        return "deletion";
-      case "details":
-      case "fieldset":
-      case "optgroup":
-      case "address":
-        return "group";
-      case "dfn":
-      case "dt":
-        return "term";
-      case "dialog":
-        return "dialog";
-      case "em":
-        return "emphasis";
-      case "figure":
-        return "figure";
       case "footer":
         return hasAncestorTag(element, SECTIONING_ANCESTORS) ? null : "contentinfo";
       case "form":
         return accessibleNameRaw(element, false) ? "form" : null;
-      case "h1":
-      case "h2":
-      case "h3":
-      case "h4":
-      case "h5":
-      case "h6":
-        return "heading";
       case "header":
         return hasAncestorTag(element, SECTIONING_ANCESTORS) ? null : "banner";
-      case "hr":
-        return "separator";
       case "img": {
         const alt = element.getAttribute("alt");
         if (
@@ -563,63 +455,20 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         }
         return null;
       }
-      case "ins":
-        return "insertion";
       case "li": {
         const parentTag = element.parentElement?.localName;
         return parentTag === "ul" || parentTag === "ol" || parentTag === "menu" ? "listitem" : null;
       }
-      case "main":
-        return "main";
-      case "math":
-        return "math";
-      case "menu":
-      case "ol":
-      case "ul":
-        return "list";
-      case "meter":
-        return "meter";
-      case "nav":
-        return "navigation";
-      case "option":
-        return "option";
-      case "output":
-        return "status";
-      case "p":
-        return "paragraph";
-      case "progress":
-        return "progressbar";
-      case "search":
-        return "search";
       case "section":
         return accessibleNameRaw(element, false) ? "region" : null;
       case "select":
         return element.multiple || element.size > 1 ? "listbox" : "combobox";
-      case "strong":
-        return "strong";
-      case "sub":
-        return "subscript";
-      case "sup":
-        return "superscript";
-      case "table":
-        return "table";
-      case "tbody":
-      case "tfoot":
-      case "thead":
-        return "rowgroup";
       case "td":
         return element.closest('[role="grid"],[role="treegrid"]') ? "gridcell" : "cell";
-      case "textarea":
-        return "textbox";
       case "th": {
         const scopeAttr = element.getAttribute("scope");
-        if (scopeAttr === "row" || scopeAttr === "rowgroup") return "rowheader";
-        return "columnheader";
+        return scopeAttr === "row" || scopeAttr === "rowgroup" ? "rowheader" : "columnheader";
       }
-      case "time":
-        return "time";
-      case "tr":
-        return "row";
       default:
         return null;
     }
@@ -678,19 +527,17 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         if (type === "reset") return "Reset";
       }
     }
-    if (tag === "fieldset") {
+    const childTag =
+      tag === "fieldset"
+        ? "legend"
+        : tag === "table"
+          ? "caption"
+          : tag === "figure"
+            ? "figcaption"
+            : null;
+    if (childTag) {
       for (let child = element.firstElementChild; child; child = child.nextElementSibling) {
-        if (child.localName === "legend") return textOf(child, null);
-      }
-    }
-    if (tag === "table") {
-      for (let child = element.firstElementChild; child; child = child.nextElementSibling) {
-        if (child.localName === "caption") return textOf(child, null);
-      }
-    }
-    if (tag === "figure") {
-      for (let child = element.firstElementChild; child; child = child.nextElementSibling) {
-        if (child.localName === "figcaption") return textOf(child, null);
+        if (child.localName === childTag) return textOf(child, null);
       }
     }
 
@@ -732,43 +579,28 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     return null;
   };
 
-  const checkedState = (element) => {
-    const aria = element.getAttribute("aria-checked");
-    if (aria === "true") return true;
-    if (aria === "false") return false;
-    if (
-      element.localName === "input" &&
-      (element.type === "checkbox" || element.type === "radio")
-    ) {
-      return Boolean(element.checked);
-    }
-    return null;
+  const ariaBool = (element, attr) => {
+    const aria = element.getAttribute(attr);
+    return aria === "true" ? true : aria === "false" ? false : null;
   };
 
-  const expandedState = (element) => {
-    const aria = element.getAttribute("aria-expanded");
-    if (aria === "true") return true;
-    if (aria === "false") return false;
-    if (element.localName === "summary" && element.parentElement?.localName === "details") {
-      return Boolean(element.parentElement.open);
-    }
-    return null;
-  };
+  const checkedState = (element) =>
+    ariaBool(element, "aria-checked") ??
+    (element.localName === "input" && (element.type === "checkbox" || element.type === "radio")
+      ? Boolean(element.checked)
+      : null);
 
-  const pressedState = (element) => {
-    const aria = element.getAttribute("aria-pressed");
-    if (aria === "true") return true;
-    if (aria === "false") return false;
-    return null;
-  };
+  const expandedState = (element) =>
+    ariaBool(element, "aria-expanded") ??
+    (element.localName === "summary" && element.parentElement?.localName === "details"
+      ? Boolean(element.parentElement.open)
+      : null);
 
-  const selectedState = (element) => {
-    const aria = element.getAttribute("aria-selected");
-    if (aria === "true") return true;
-    if (aria === "false") return false;
-    if (element.localName === "option") return Boolean(element.selected);
-    return null;
-  };
+  const pressedState = (element) => ariaBool(element, "aria-pressed");
+
+  const selectedState = (element) =>
+    ariaBool(element, "aria-selected") ??
+    (element.localName === "option" ? Boolean(element.selected) : null);
 
   const disabledState = (element) =>
     element.matches(":disabled") || element.closest('[aria-disabled="true"]') !== null;
@@ -781,9 +613,7 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     const walk = (node) => {
       if (!(node instanceof Element)) return false;
       const tag = node.localName;
-      if (tag === "script" || tag === "style" || tag === "noscript" || tag === "template") {
-        return false;
-      }
+      if (SKIP_TAGS.has(tag)) return false;
       let childMatched = false;
       const sr = shadowOf(node);
       if (sr) {
@@ -886,15 +716,11 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     return found;
   };
 
-  const queryByAttribute = (root, attribute, spec, exact) => {
-    const matcher = compileMatcher(spec, exact);
-    const elements = collectElements(root);
+  const queryByAttribute = (root, attribute, matcher) => {
     const found = [];
-    for (const element of elements) {
+    for (const element of collectElements(root)) {
       const value = element.getAttribute(attribute);
-      if (value !== null && matcher(value)) {
-        found.push(element);
-      }
+      if (value !== null && matcher(value)) found.push(element);
     }
     return found;
   };
@@ -908,23 +734,13 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
       case "label":
         return queryByLabel(root, spec.text, spec.exact);
       case "placeholder":
-        return queryByAttribute(root, "placeholder", spec.text, spec.exact);
+        return queryByAttribute(root, "placeholder", compileMatcher(spec.text, spec.exact));
       case "alt_text":
-        return queryByAttribute(root, "alt", spec.text, spec.exact);
+        return queryByAttribute(root, "alt", compileMatcher(spec.text, spec.exact));
       case "title":
-        return queryByAttribute(root, "title", spec.text, spec.exact);
-      case "test_id": {
-        const matcher = compileTestIdMatcher(spec.test_id);
-        const elements = collectElements(root);
-        const found = [];
-        for (const element of elements) {
-          const value = element.getAttribute(testIdAttr);
-          if (value !== null && matcher(value)) {
-            found.push(element);
-          }
-        }
-        return found;
-      }
+        return queryByAttribute(root, "title", compileMatcher(spec.text, spec.exact));
+      case "test_id":
+        return queryByAttribute(root, testIdAttr, compileTestIdMatcher(spec.test_id));
       default:
         throw new Error(`unknown locator constructor kind: ${String(spec.kind)}`);
     }
@@ -970,18 +786,14 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
         try {
           document.evaluate(xpathBody(candidate), document, null, XPathResult.ANY_TYPE, null);
         } catch (error) {
-          const thrown = new Error(String(error?.message ?? error));
-          thrown.goodfetchSelector = candidate;
-          throw thrown;
+          badSelector(candidate, error);
         }
         return;
       }
       try {
         probe.querySelectorAll(candidate);
       } catch (error) {
-        const thrown = new Error(String(error?.message ?? error));
-        thrown.goodfetchSelector = candidate;
-        throw thrown;
+        badSelector(candidate, error);
       }
     };
     const walk = (candidate, candidateBy, list) => {
@@ -1103,6 +915,18 @@ function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
     return current;
   };
 
+  if (selector === null && by && by.kind === "identity") {
+    const ctrl = by.control;
+    const tag = ctrl.localName;
+    const role = roleOf(ctrl);
+    const type = tag === "input" || tag === "button" ? (ctrl.type ?? "").toLowerCase() : "";
+    let name = accessibleName(ctrl, role, false);
+    if (!name && tag !== "input" && tag !== "textarea" && tag !== "select") {
+      name = textOf(ctrl, null);
+    }
+    if (!name && scope !== ctrl) name = textOf(scope, null);
+    return { tag, role, type, name: name.length > 200 ? `${name.slice(0, 199)}…` : name };
+  }
   if (Array.isArray(steps) && steps.length > 0) {
     prevalidate(selector, by, steps);
   }

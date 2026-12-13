@@ -780,6 +780,7 @@ fn check_argument_serializes_exact_wire_json() {
             options: Some(&options),
             files: Some(&files),
             click_offsets: Some(&click_offsets),
+            ..CheckExtras::default()
         },
     );
     assert_eq!(
@@ -1548,5 +1549,124 @@ fn delayed_left_click_under_human_input_routes_to_human_press_and_hold() {
         );
         drop((turn, driver, played));
         connection.await;
+    });
+}
+
+fn scripted_identity_reply(
+    command: &Value,
+    check_calls: &mut usize,
+    seen_expected: &mut Vec<Option<Value>>,
+) -> Value {
+    match command["method"].as_str().unwrap_or_default() {
+        "Page.createIsolatedWorld" => json!({ "executionContextId": 1 }),
+        "Runtime.evaluate" => json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+        "Runtime.callFunctionOn" => {
+            let func = command["params"]["functionDeclaration"]
+                .as_str()
+                .unwrap_or_default();
+            if func.contains("this.check(") {
+                let arg = &command["params"]["arguments"][0]["value"];
+                seen_expected.push(arg.get("expected_identity").cloned());
+                *check_calls += 1;
+                let value = if *check_calls == 1 {
+                    json!({
+                        "state": "armed", "x": 50.0, "y": 50.0,
+                        "width": 1280.0, "height": 720.0, "forced": false,
+                        "identity": {
+                            "tag": "button", "role": "button",
+                            "type": "submit", "name": "Save",
+                        },
+                    })
+                } else {
+                    json!({
+                        "state": "armed", "x": 60.0, "y": 60.0,
+                        "width": 1280.0, "height": 720.0, "forced": false,
+                    })
+                };
+                json!({ "result": { "type": "object", "value": value } })
+            } else {
+                let state = if *check_calls == 1 {
+                    json!({ "state": "intercepted", "observed": "target moved" })
+                } else {
+                    json!({ "state": "landed" })
+                };
+                json!({ "result": { "type": "object", "value": state } })
+            }
+        }
+        _ => json!({}),
+    }
+}
+
+/// `guard::act` locks `verified_identity` from the first protected `Armed`
+/// observation and passes `expected_identity` to subsequent checks on retry
+/// so a materially different substitute cannot be armed (#4782).
+#[test]
+fn guard_act_carries_verified_identity_across_protected_retries() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-1".to_owned());
+        let session_id = SessionId("s-1".to_owned());
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let parts = page_owner_tests::parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+        let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session_tasks, session_tasks.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            CallError::new(
+                &CLOSED,
+                "the page is closed",
+                &json!({ "page_id": page_id }),
+            ),
+            &Metrics::default(),
+        );
+        let request = click_request(Duration::from_millis(500), &live, &owner, &page_id, &session_id);
+        let mut seen_expected = Vec::new();
+        let mut check_calls = 0usize;
+
+        let outcome = {
+            let action = act(&driver, request, &clock);
+            tokio::pin!(action);
+            loop {
+                tokio::select! {
+                    biased;
+                    res = &mut action => break res,
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let reply = scripted_identity_reply(&command, &mut check_calls, &mut seen_expected);
+                        played.send(&[replay::answer(&command, reply)]).await;
+                    }
+                }
+            }
+        };
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(
+            seen_expected,
+            vec![
+                None,
+                Some(json!({
+                    "tag": "button",
+                    "role": "button",
+                    "type": "submit",
+                    "name": "Save",
+                })),
+            ]
+        );
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
     });
 }

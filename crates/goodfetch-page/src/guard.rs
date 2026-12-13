@@ -12,10 +12,13 @@
 //! that navigation's document committed, or once it ended without one
 //! (ADR 0085), within `timeout.navigation`, the page's turn, and the pointer
 //! with it, let go of meanwhile. Each check and the arming of the interception
-//! listener are one round trip into the guard's isolated world, and stability
-//! is waited for only while an animation or a transition runs. The locator is
-//! resolved again at every check, so a re-render that replaces its element
-//! changes nothing. A target live hiding hid has its rule lifted for the
+//! listener are one round trip into the guard's isolated world, requiring
+//! independent observations of stable geometry and semantic identity even
+//! without CSS animations or transitions, and rechecking identity at input.
+//! The locator is resolved again before verification, so a re-render that
+//! replaces its element can establish fresh stability while a post-verification
+//! material change in role, action name or control type never activates the
+//! substitute. A target live hiding hid has its rule lifted for the
 //! Session, and is looked at again at once (ADR 0047). At the deadline the
 //! last observation decides: still ambiguous raises `target_not_unique` with
 //! every match, anything else `deadline_exceeded` naming the step it waited
@@ -58,7 +61,7 @@ use tokio::time::Instant;
 
 use self::check::{
     CALL_CHECK, CHECK, CLICK_EVENTS, CheckExtras, DISARM, GUARD_BUNDLE, HOVER_EVENTS, Seen, Step,
-    TAP_EVENTS, Target,
+    TAP_EVENTS, Target, TargetIdentity,
 };
 use crate::cdp::driver::PageDriver;
 use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, SyncMode, TargetSession, keys};
@@ -667,6 +670,7 @@ async fn attempt(
         request.sent.mark(request.operation).await?;
     }
     let mut isolated_probed = false;
+    let mut verified_identity: Option<TargetIdentity> = None;
     loop {
         // The pointer is the turn's from the check that arms the listener
         // to the disarm, and lent between two checks to the Consent prompt
@@ -710,6 +714,10 @@ async fn attempt(
                 _ => None,
             },
             click_offsets: click_offsets.as_ref().map(AsRef::as_ref),
+            expected_identity: (!request.force)
+                .then_some(verified_identity.as_ref())
+                .flatten(),
+            fast_miss: false,
         };
         let argument = check::argument(
             target,
@@ -745,6 +753,7 @@ async fn attempt(
         {
             let sync_mode = SyncMode::from_probed(isolated_probed);
             isolated_probed = true;
+            let probe_slice = budget.remaining().min(SLICE);
             let Some(isolated) = budget
                 .run_before_deadline(Box::pin(probe_isolated_action(
                     page,
@@ -752,6 +761,7 @@ async fn attempt(
                     &request,
                     human_scroll,
                     extras,
+                    probe_slice,
                     sync_mode,
                 )))
                 .await
@@ -804,7 +814,11 @@ async fn attempt(
                 width,
                 height,
                 forced,
+                identity,
             } => {
+                if !forced && verified_identity.is_none() {
+                    verified_identity = identity;
+                }
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
                     return Err(deadline_error(&request, last, budget.spent()));
@@ -1925,7 +1939,8 @@ async fn probe_isolated_action(
     turn: &mut Turn,
     request: &Request<'_>,
     human_scroll: bool,
-    extras: CheckExtras<'_>,
+    mut extras: CheckExtras<'_>,
+    slice: Duration,
     sync_mode: SyncMode,
 ) -> Option<Seen> {
     let cdp = CdpPage::of(page);
@@ -1934,10 +1949,11 @@ async fn probe_isolated_action(
         request.locator.by,
         request.locator.steps,
     );
+    extras.fast_miss = true;
     let probe_arg = check::argument(
         target,
         request.action.kind(),
-        Duration::ZERO,
+        slice,
         human_scroll,
         request.test_id_attribute,
         extras,

@@ -1311,19 +1311,21 @@ fn a_challenge_task_the_vendor_never_judged_fails_with_no_verdict() {
 }
 
 fn reset_observations(proving_ground: &ProvingGround, method: &str) {
-    let request = match method {
-        "POST" => format!(
-            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            proving_ground.address()
-        ),
-        "DELETE" => format!(
-            "DELETE /observations HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            proving_ground.address()
-        ),
+    match method {
+        "POST" => {
+            let reply = proving_ground.reset_observations();
+            assert_eq!(reply.status, 204, "{}", reply.body);
+        }
+        "DELETE" => {
+            let request = format!(
+                "DELETE /observations HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                proving_ground.address()
+            );
+            let reply = crate::clients::raw(proving_ground.address(), request.as_bytes());
+            assert_eq!(reply.status(), 204);
+        }
         other => panic!("unexpected reset method: {other}"),
-    };
-    let reply = crate::clients::raw(proving_ground.address(), request.as_bytes());
-    assert_eq!(reply.status(), 204);
+    }
 }
 
 #[test]

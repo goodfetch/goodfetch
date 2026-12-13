@@ -483,6 +483,16 @@ impl ProvingGround {
         Self::answer(response)
     }
 
+    /// Calls `POST /observations/reset` on the Proving ground's control address.
+    pub(crate) fn reset_observations(&self) -> Answer {
+        let response = self
+            .agent
+            .post(format!("http://{}/observations/reset", self.address))
+            .send_empty()
+            .expect("the Proving ground answers");
+        Self::answer(response)
+    }
+
     fn answer(mut response: ureq::http::Response<ureq::Body>) -> Answer {
         let status = response.status().as_u16();
         let headers = response

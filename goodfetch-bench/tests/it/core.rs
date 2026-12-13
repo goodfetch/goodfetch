@@ -671,9 +671,15 @@ fn write_stub_oha_script(dir: &Path, log_file: &Path) -> std::path::PathBuf {
         "#!/bin/sh\n\
 if [ \"$1\" = \"--version\" ]; then echo 'oha 1.4.0'; exit 0; fi\n\
 echo \"$*\" >> '{}'\n\
-cat <<'EOF'\n\
-{{\"summary\":{{\"successRate\":1.0,\"total\":1.0,\"average\":0.0015,\"requestsPerSec\":600.0}},\"latencyPercentiles\":{{\"p95\":0.003,\"p99\":0.005}},\"statusCodeDistribution\":{{\"200\":600}},\"errorDistribution\":{{}}}}\n\
-EOF\n",
+cap=\"\"\n\
+prev=\"\"\n\
+for arg in \"$@\"; do\n\
+  if [ \"$prev\" = \"-q\" ]; then cap=\"$arg\"; prev=\"\"; continue; fi\n\
+  prev=\"$arg\"\n\
+done\n\
+rps=480\n\
+if [ -n \"$cap\" ] && [ \"$cap\" -lt \"$rps\" ] 2>/dev/null; then rps=\"$cap\"; fi\n\
+printf '{{\"summary\":{{\"successRate\":1.0,\"total\":1.0,\"average\":0.0015,\"requestsPerSec\":%s.0}},\"latencyPercentiles\":{{\"p95\":0.003,\"p99\":0.005}},\"statusCodeDistribution\":{{\"200\":%s}},\"errorDistribution\":{{}}}}\\n' \"$rps\" \"$rps\"\n",
         log_file.display()
     );
     std::fs::write(&stub_oha, script).expect("write stub oha");
@@ -737,6 +743,26 @@ fn run_headroom_cli_case(
 }
 
 #[cfg(unix)]
+fn assert_oha_invocation_rate_cap(log_file: &Path, expected_count: usize, expected_qps: u64) {
+    let invoked = std::fs::read_to_string(log_file).expect("read oha log");
+    let lines: Vec<&str> = invoked.lines().collect();
+    assert_eq!(
+        lines.len(),
+        expected_count,
+        "expected {expected_count} oha invocation(s): {invoked}"
+    );
+    let last = lines[expected_count - 1];
+    assert!(
+        last.contains("--no-tui --output-format json -z 1s -c 4 -H Host: realistic.localhost:"),
+        "unexpected oha prefix: {last}"
+    );
+    assert!(
+        last.contains(&format!(" -q {expected_qps} http://")),
+        "expected computed rate cap `-q {expected_qps}`, got: {last}"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn certify_headroom_cli_passes_with_stub_oha_and_fails_closed_on_breach_or_missing_binary() {
     use goodfetch_bench::headroom::{
@@ -763,7 +789,7 @@ fn certify_headroom_cli_passes_with_stub_oha_and_fails_closed_on_breach_or_missi
         );
     let oha_str = stub_oha.to_str().expect("utf-8");
 
-    // 1. Passing certification: 600 req/s >= 3 * 150 req/s, low PG CPU, 0 listen overflows.
+    // 1. Passing certification: 480 req/s (<= -q 495) >= 3 * 150 req/s, low PG CPU, 0 listen overflows.
     let pass_json = dir.path().join("headroom-pass.json");
     let pass = run_headroom_cli_case(
         "150",
@@ -786,12 +812,9 @@ fn certify_headroom_cli_passes_with_stub_oha_and_fails_closed_on_breach_or_missi
     assert!(pass_report.benchmark_observations_enabled);
     assert_eq!(pass_report.proving_ground_workers, 1);
     assert_eq!(pass_report.breaches, Vec::<HeadroomBreach>::new());
-    let invoked = std::fs::read_to_string(&log_file).expect("read oha log");
-    assert!(
-        invoked.contains("--no-tui --output-format json -z 1s -c 4 -H Host: realistic.localhost:")
-    );
+    assert_oha_invocation_rate_cap(&log_file, 1, 495);
 
-    // 2. Fail-closed headroom ratio breach: 600 req/s / 250 req/s = 2.4x < 3.0x.
+    // 2. Fail-closed headroom ratio breach: 480 req/s (<= -q 825) / 250 req/s = 1.92x < 3.0x.
     let fail_json = dir.path().join("headroom-fail.json");
     let fail = run_headroom_cli_case(
         "250",
@@ -815,6 +838,7 @@ fn certify_headroom_cli_passes_with_stub_oha_and_fails_closed_on_breach_or_missi
             .iter()
             .any(|b| matches!(b, HeadroomBreach::InsufficientHeadroomRatio { .. }))
     );
+    assert_oha_invocation_rate_cap(&log_file, 2, 825);
 
     // 3. Fail-closed missing oha binary.
     let missing = run_headroom_cli_case(

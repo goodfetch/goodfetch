@@ -162,11 +162,119 @@ and allowlisted in `ci/secrets.toml`):
   `cap.goodfetch.dev` (`127.0.0.1:8924`), while standalone Cap / `capd` Workers
   deployment is tracked under `#4591`.
 
-## Declined: paid options
+### Tier A2 `$0` commercial and edge adapters
 
-Goodfetch spends nothing (ADR 0076), so the vendors that only a paid plan
-gives stay off:
+Three additional `$0` adapters append strictly after existing `challenges`
+ordinals (`challenges/14`–`challenges/16`), preserve `?trial=<id>` through the
+bounded-LRU verdict store, and clear cleanly on `Online::reset()`:
 
-- Cloudflare's bot score, which needs Bot Management (Enterprise).
-- AWS WAF Bot Control, billed per request.
-- BotID's Deep Analysis, which needs Vercel Pro. The basic mode above is free.
+- **Castle.io Free (`challenges/14`, `1,000` `/v1/filter` calls/month, no credit card — internal Rung-2 telemetry only):**
+  Create a Castle Free app, add `[castle]` with its `publishable_key` and
+  `secret_env = "PROVING_GROUND_CASTLE_SECRET"` (sent via HTTP Basic auth
+  `:<secret>`). `telemetry_only` defaults to `true` and cannot be set to
+  `false`. Quota exhaustion (`429`/`402`) records `inconclusive`
+  (`out_of_quota`). Castle scores stay strictly internal Rung-2 telemetry and
+  are never published.
+  ```toml
+  [castle]
+  publishable_key = "pk_..."
+  secret_env = "PROVING_GROUND_CASTLE_SECRET"
+  # max_risk_score = 0.5
+  telemetry_only = true
+  ```
+- **Cloudflare Free AI Labyrinth (`challenges/15`, zero secrets):**
+  Enable Cloudflare Free AI Labyrinth on `challenges.goodfetch.dev`
+  (`Security > Settings > Bot traffic > AI Labyrinth`) and add an empty
+  `[ai_labyrinth]` section. `/ai_labyrinth` pairs a visible completion form
+  (`/ai_labyrinth/verify`) with a hidden `rel="nofollow"` decoy trap link
+  (`/ai_labyrinth/trap`); visiting the trap before or after verification records
+  a sticky `failed` (`entered_labyrinth`) verdict for that trial until
+  `Online::reset()`.
+  ```toml
+  [ai_labyrinth]
+  ```
+- **Optional — Friendly Captcha v2 Free (`challenges/16`, `1,000` verifications/month — pre-release non-commercial evaluation only):**
+  If desired during pre-release evaluation, add `[friendly_captcha]` with its
+  `site_key` and `secret_env = "PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET"` (sent
+  in `X-API-Key` to Friendly Captcha v2 `siteverify`). Disable or upgrade before
+  commercial GA.
+  ```toml
+  [friendly_captcha]
+  site_key = "FCM..."
+  secret_env = "PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET"
+  ```
+
+## Factual verdict publication rules (ADRs 0025, 0076, and 0150)
+
+Public reports derived from the Proving ground online copy follow strict
+factual-verdict governance:
+
+- **Owned Proving ground domains only:** Publish verdict tables strictly from
+  runs executed against Goodfetch-owned Proving ground domains
+  (`challenges.goodfetch.dev`, `botid.goodfetch.dev`, `cap.goodfetch.dev`),
+  carrying verified counts, false-success counts, inconclusive counts, and
+  `HostIdentity` per ADR 0025.
+- **Strict per-vendor publication exclusions:**
+  - `Castle.io Free` verdicts and risk scores remain **internal Rung-2 telemetry
+    only** and are never published.
+  - `hCaptcha Basic` remains **Human pause and Block detection QA only** and
+    never appears in published pass-rate tables.
+- **ADR 0150 wording and Product page boundary:** Product stealth documentation
+  never publishes pass or success rates against named defenses and never uses
+  any ADR 0150 disallowed wording family (enforced across documentation by
+  `xtask wording`).
+
+## Declined & unmeasured vendor register (ADR 0076)
+
+Goodfetch has zero revenue and spends nothing beyond owner-approved items in
+ADR 0076. The following vendors are explicitly declined or unmeasured:
+
+### Declined `$0` and commercial candidates
+
+- **DDoS-Guard dCAPTCHA Free:** Declined due to fail-open verification
+  architecture and geopolitical/GDPR compliance risk.
+- **Fingerprint.com (commercial):** Declined because its terms of service
+  explicitly prohibit benchmarking. Rung 1 relies on MIT-licensed
+  `FingerprintJS` under `#4591` instead.
+
+### Unmeasured Enterprise vendor list (ADR 0076)
+
+While Goodfetch has zero revenue, paid Enterprise bot-management contracts stay
+declined and unmeasured on Rung 2:
+
+- Cloudflare Bot Management (Enterprise bot score)
+- DataDome
+- Akamai Bot Manager
+- HUMAN Security
+- F5 Shape / Shape Security
+- Imperva
+- PerimeterX
+
+Coverage for these categories relies on local Rung-1 stand-ins and Block
+detection fixtures rather than paid Enterprise contracts.
+
+## Tier B single-switch readiness (declined today under ADR 0076)
+
+Both Tier B paid targets below remain **declined today at `$0` under ADR 0076**
+and MUST NOT be enabled or billed without explicit owner budget authorization.
+The runtime code already supports both with zero Rust or serverless rewrites if
+the owner later approves spend:
+
+- **Vercel Pro (`$20/mo` -> BotID Deep Analysis / real Kasada ML):**
+  Zero Rust or serverless code changes. Upgrade the existing
+  `botid.goodfetch.dev` Vercel project from Hobby to Pro and toggle BotID Deep
+  Analysis on; `botid/api/verify.js` already forwards `human`, `verified_bot`,
+  `bot`, and `bypassed` verdicts with `?trial=<id>` to the online copy.
+- **AWS WAF Bot Control (post-`2027-02-01` `$0.01/hr` pricing on DNS-Only `aws.challenges.goodfetch.dev`):**
+  Zero Rust code changes. Attach CloudFront/ALB + AWS WAF Bot Control inserting
+  `x-amzn-waf-bot-control` and `x-proving-ground-edge`, point DNS-Only
+  (gray-cloud) `aws.challenges.goodfetch.dev` at it (never proxied through
+  Cloudflare), and enable `[aws_waf]` in `online.toml` to feed `#4604`'s
+  existing label classifier:
+  ```toml
+  [edge]
+  secret_env = "PROVING_GROUND_EDGE_SECRET"
+
+  [aws_waf]
+  origin = "https://aws.challenges.goodfetch.dev"
+  ```

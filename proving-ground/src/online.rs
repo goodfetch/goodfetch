@@ -61,6 +61,17 @@
 //! client_id = "..."
 //!
 //! [klaro]
+//!
+//! [castle]
+//! publishable_key = "pk_..."
+//! secret_env = "PROVING_GROUND_CASTLE_SECRET"
+//! telemetry_only = true
+//!
+//! [ai_labyrinth]
+//!
+//! [friendly_captcha]
+//! site_key = "FCM..."
+//! secret_env = "PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET"
 //! ```
 //!
 //! Four kinds of vendor are judged:

@@ -557,3 +557,34 @@ fn tier_a2_secrets_are_scoped_to_proving_ground_online_and_allowlisted_for_deplo
         );
     }
 }
+
+#[test]
+fn tier_b_aws_waf_single_switch_config_uses_dns_only_edge_origin_with_zero_code_changes() {
+    let config = r#"
+origin = "https://challenges.goodfetch.dev"
+
+[edge]
+secret_env = "PROVING_GROUND_EDGE_SECRET"
+
+[aws_waf]
+origin = "https://aws.challenges.goodfetch.dev"
+"#;
+    assert_tasks_start_on_configured_origins(
+        config,
+        &[("PROVING_GROUND_EDGE_SECRET", "edge-secret")],
+    );
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start_with_env(
+        &online_arguments(&env, config),
+        &[("PROVING_GROUND_EDGE_SECRET", "edge-secret")],
+    );
+    let tasks = challenge_tasks(&proving_ground);
+    assert_eq!(
+        tasks,
+        vec![(
+            "challenges/8".to_owned(),
+            "https://aws.challenges.goodfetch.dev/aws_waf".to_owned(),
+        )]
+    );
+}

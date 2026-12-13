@@ -6,6 +6,7 @@ use std::sync::mpsc::{self, Sender};
 use goodfetch_counted_work::ParsedHtml;
 use goodfetch_extractor::{Chosen, Extractor, Found, Serialization};
 use goodfetch_protocol::page::{FormatsRequest, PageId};
+use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::{ShareMeasure, read};
@@ -446,11 +447,10 @@ fn estimate_default_overstates_loss_when_unrelated_banner_is_removed() {
 }
 
 /// Under `exact`, the selected Extractor's Main content lengths are compared
-/// before and after removal: exact 20% stays unflagged, just over 20% is
-/// flagged, missing measurements stay unflagged, and different words of equal
-/// length report zero measured loss.
+/// before and after removal: exact 20% stays unflagged and just over 20% is
+/// flagged.
 #[test]
-fn exact_compares_selected_extractor_lengths_at_boundary_missing_and_equal_words() {
+fn exact_compares_selected_extractor_lengths_at_the_twenty_percent_boundary() {
     let page = SerializedDocument {
         html: "<!doctype html><html><head><title>Boundary</title></head><body>\
                <div class=\"ad-slot\">ad</div><p>body</p></body></html>"
@@ -523,11 +523,11 @@ fn exact_compares_selected_extractor_lengths_at_boundary_missing_and_equal_words
     assert_eq!(entry_over["flagged"], json!(true), "{entry_over}");
 }
 
-/// Under `exact`, missing measurements stay unflagged (with no extra untouched
-/// read when nothing was removed), and different words of equal non-whitespace
-/// length yield zero measured loss.
+/// Under `exact`, missing measurements stay unflagged, with no extra untouched
+/// read when nothing was removed and zero measured loss when neither document
+/// yields Main content.
 #[test]
-fn exact_handles_missing_measurements_and_equal_length_different_words() {
+fn exact_keeps_no_removal_and_missing_main_content_unflagged() {
     let page = SerializedDocument {
         html: "<!doctype html><html><head><title>Boundary</title></head><body>\
                <div class=\"ad-slot\">ad</div><p>body</p></body></html>"
@@ -568,7 +568,7 @@ fn exact_handles_missing_measurements_and_equal_length_different_words() {
         "{entry_none}"
     );
 
-    // (b) Untouched and cleaned both yield no Main content (landmark-only doc) -> before=0, unflagged.
+    // Untouched and cleaned both yield no Main content (landmark-only doc) -> before=0, unflagged.
     let empty_doc = SerializedDocument {
         html: "<!doctype html><html><head><title>Empty</title></head><body>\
                <nav><div class=\"ad-slot\">ad</div></nav></body></html>"
@@ -659,78 +659,80 @@ fn exact_equal_length_different_words_measures_zero_loss() {
 }
 
 /// With logging on, cleaned-page reads emit one `formats` entry even when
-/// nothing was removed, while empty, links-only, and raw-only requests emit
-/// none.
-#[test]
-fn cleaned_reads_emit_formats_entry_even_without_removal_while_uncleaned_emit_none() {
+/// nothing was removed.
+#[rstest]
+#[case::markdown(json!({ "markdown": true }))]
+#[case::text(json!({ "text": true }))]
+#[case::cleaned_html(json!({ "html": { "kind": "cleaned" } }))]
+fn cleaned_reads_emit_formats_entry_even_without_removal(#[case] req_json: Value) {
+    let document = SerializedDocument {
+        html: ARTICLE.into(),
+        url: "https://kites.test/journal/lines".to_owned(),
+        base_url: "https://kites.test/journal/lines".to_owned(),
+    };
+    let request: FormatsRequest = serde_json::from_value(req_json.clone()).unwrap();
+    let (_, done) = read(
+        (&document, None),
+        Serialization::Served,
+        request,
+        (Chosen::default().extractor(), Some(ShareMeasure::default())),
+        (None, &[]),
+        &goodfetch_counted_work::CountedWork::default(),
+    );
+    let entry = done
+        .unwrap_or_else(|| panic!("expected formats entry for {req_json}"))
+        .entry(&PageId("p-clean".to_owned()), None)
+        .unwrap();
+    assert_eq!(
+        (
+            &entry["action"],
+            &entry["removed"],
+            &entry["removed_text"],
+            &entry["main_content"],
+            &entry["share"],
+            &entry["flagged"],
+        ),
+        (
+            &json!("formats"),
+            &json!([]),
+            &json!(0),
+            &Value::Null,
+            &json!(0.0),
+            &json!(false),
+        ),
+        "{req_json}: {entry}"
+    );
+}
+
+/// With logging on, empty, links-only, and raw-only requests emit no `formats`
+/// entry and skip page parse and share-readability work.
+#[rstest]
+#[case::empty(json!({}))]
+#[case::links_only(json!({ "links": true }))]
+#[case::raw_html(json!({ "html": { "kind": "raw" } }))]
+fn uncleaned_reads_emit_no_formats_entry(#[case] req_json: Value) {
     let document = SerializedDocument {
         html: ARTICLE.into(),
         url: "https://kites.test/journal/lines".to_owned(),
         base_url: "https://kites.test/journal/lines".to_owned(),
     };
     let hidden = [".ad-slot".to_owned()];
-
-    for req_json in [
-        json!({ "markdown": true }),
-        json!({ "text": true }),
-        json!({ "html": { "kind": "cleaned" } }),
-    ] {
-        let request: FormatsRequest = serde_json::from_value(req_json.clone()).unwrap();
-        let (_, done) = read(
-            (&document, None),
-            Serialization::Served,
-            request,
-            (Chosen::default().extractor(), Some(ShareMeasure::default())),
-            (None, &[]),
-            &goodfetch_counted_work::CountedWork::default(),
-        );
-        let entry = done
-            .unwrap_or_else(|| panic!("expected formats entry for {req_json}"))
-            .entry(&PageId("p-clean".to_owned()), None)
-            .unwrap();
-        assert_eq!(
-            (
-                &entry["action"],
-                &entry["removed"],
-                &entry["removed_text"],
-                &entry["main_content"],
-                &entry["share"],
-                &entry["flagged"],
-            ),
-            (
-                &json!("formats"),
-                &json!([]),
-                &json!(0),
-                &Value::Null,
-                &json!(0.0),
-                &json!(false),
-            ),
-            "{req_json}: {entry}"
-        );
-    }
-
-    for req_json in [
-        json!({}),
-        json!({ "links": true }),
-        json!({ "html": { "kind": "raw" } }),
-    ] {
-        let request: FormatsRequest = serde_json::from_value(req_json.clone()).unwrap();
-        let work = goodfetch_counted_work::CountedWork::default();
-        let (_, done) = read(
-            (&document, None),
-            Serialization::Served,
-            request,
-            (Chosen::default().extractor(), Some(ShareMeasure::Exact)),
-            (None, &hidden),
-            &work,
-        );
-        assert!(done.is_none(), "expected no formats entry for {req_json}");
-        assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 0);
-        assert_eq!(
-            work.read(goodfetch_counted_work::Row::PageShareReadabilityRuns),
-            0
-        );
-    }
+    let request: FormatsRequest = serde_json::from_value(req_json.clone()).unwrap();
+    let work = goodfetch_counted_work::CountedWork::default();
+    let (_, done) = read(
+        (&document, None),
+        Serialization::Served,
+        request,
+        (Chosen::default().extractor(), Some(ShareMeasure::Exact)),
+        (None, &hidden),
+        &work,
+    );
+    assert!(done.is_none(), "expected no formats entry for {req_json}");
+    assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 0);
+    assert_eq!(
+        work.read(goodfetch_counted_work::Row::PageShareReadabilityRuns),
+        0
+    );
 }
 
 /// Preserves reader order (`html.raw` sees untouched markup before `CleanUp`),

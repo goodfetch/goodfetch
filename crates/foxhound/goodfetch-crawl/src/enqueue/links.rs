@@ -492,59 +492,31 @@ async fn prepared(
 /// What the task that serves a links call reads each of its links with:
 /// the Run's invariants and its domain policy, the call's Label and
 /// patterns, and the document's base URL and encoding.
-pub(super) struct Reading<'a> {
-    pub(super) invariants: &'a Invariants,
-    pub(super) egress: &'a Policy,
-    pub(super) label: &'a str,
+struct Reading<'a> {
+    invariants: &'a Invariants,
+    egress: &'a Policy,
+    label: &'a str,
     /// Whether a request of the call's Label keeps its URL's fragment.
-    pub(super) keeps_fragment: bool,
+    keeps_fragment: bool,
     /// Whether links enqueued to the call's Label avoid trap links
     /// (`crawl.trap_links.avoid`).
-    pub(super) avoids_trap_links: bool,
-    pub(super) base: &'a Url,
-    pub(super) encoding: &'static goodfetch_frontier::Encoding,
-    pub(super) narrowing: Narrowing<'a>,
-    pub(super) work: &'a CountedWork,
+    avoids_trap_links: bool,
+    base: &'a Url,
+    encoding: &'static goodfetch_frontier::Encoding,
+    narrowing: Narrowing<'a>,
+    work: &'a CountedWork,
 }
 
 impl Reading<'_> {
-    /// Keys `href` under this batch's constant invariants, egress policy,
-    /// base URL, encoding, fragment policy and narrowing.
-    pub(super) fn key(&self, href: &str) -> goodfetch_frontier::Keyed {
-        key_link(
-            self.invariants.frontier(),
-            self.egress,
-            goodfetch_frontier::Link {
-                href,
-                base: self.base,
-                encoding: self.encoding,
-                keeps_fragment: self.keeps_fragment,
-                narrowing: self.narrowing,
-            },
-        )
-    }
-
-    /// Reads every matched element of `items` in order for one batch.
-    pub(super) fn read<I>(&self, items: I, refused: &mut Option<CallError>) -> Vec<Link>
-    where
-        I: IntoIterator<Item = (Option<String>, Sight, Chosen)>,
-        I::IntoIter: ExactSizeIterator,
-    {
-        self.read_with(items, refused, |href| self.key(href))
-    }
-
-    /// Reads every matched element of `items` in order using `key` to compute
-    /// [`goodfetch_frontier::Keyed`] for each link that reaches keying,
-    /// caching `key(href)` by raw `href` for this batch alone (every other
-    /// input to [`key_link`] is constant across a `Reading` batch). Payload
-    /// validation, trap-link judgement (`Sight`), and element order still run
-    /// per occurrence (#4793).
-    pub(super) fn read_with<I>(
-        &self,
-        items: I,
-        refused: &mut Option<CallError>,
-        mut key: impl FnMut(&str) -> goodfetch_frontier::Keyed,
-    ) -> Vec<Link>
+    /// Reads every matched element of `items` in order for one batch: the part
+    /// of admission that takes no run file (#2244). The refusal of the first
+    /// Payload that does not fit the Label's schema or the cap is kept in
+    /// `refused`, each link that has one being checked. Caches [`key_link`] by
+    /// raw `href` for this batch alone (every other input to [`key_link`] is
+    /// constant across a `Reading` batch) while still running Payload
+    /// validation, trap-link judgement (`Sight`), and element order per
+    /// occurrence (#4793).
+    fn read<I>(&self, items: I, refused: &mut Option<CallError>) -> Vec<Link>
     where
         I: IntoIterator<Item = (Option<String>, Sight, Chosen)>,
         I::IntoIter: ExactSizeIterator,
@@ -558,71 +530,66 @@ impl Reading<'_> {
         // `key_link` again.
         let mut keyed_at: HashMap<String, usize> = HashMap::new();
         for (index, (href, sight, chosen)) in iter.enumerate() {
-            let cache_for_later = index + 1 < total;
-            let link = self.link(href, sight, chosen, refused, |href| {
-                if let Some(&prior) = keyed_at.get(href) {
-                    let Link::Keyed { keyed, .. } = &links[prior] else {
-                        unreachable!("invariant: keyed_at indexes only Link::Keyed entries");
-                    };
-                    keyed.clone()
-                } else {
-                    let keyed = key(href);
-                    if cache_for_later {
-                        keyed_at.insert(href.to_owned(), links.len());
+            let Some(href) = href else {
+                links.push(Link::NoHref);
+                continue;
+            };
+            if let Chosen::Payload(payload) = &chosen
+                && refused.is_none()
+            {
+                *refused = self
+                    .invariants
+                    .payloads()
+                    .check(self.label, payload.as_deref(), self.work)
+                    .err();
+            }
+            let trap = if self.avoids_trap_links {
+                match Judged::of(sight) {
+                    Some(Judged::Trap(trap)) => {
+                        links.push(Link::Trap { href, trap });
+                        continue;
                     }
-                    keyed
+                    Some(Judged::Suspected(trap)) => Some(Suspected::Hidden(trap)),
+                    Some(Judged::Revealable) => Some(Suspected::Revealable),
+                    None => None,
                 }
+            } else {
+                None
+            };
+            let Chosen::Payload(payload) = chosen else {
+                links.push(Link::Skipped { href });
+                continue;
+            };
+            let keyed = if let Some(&prior) = keyed_at.get(&href) {
+                let Link::Keyed { keyed, .. } = &links[prior] else {
+                    unreachable!("invariant: keyed_at indexes only Link::Keyed entries");
+                };
+                keyed.clone()
+            } else {
+                let keyed = key_link(
+                    self.invariants.frontier(),
+                    self.egress,
+                    goodfetch_frontier::Link {
+                        href: &href,
+                        base: self.base,
+                        encoding: self.encoding,
+                        keeps_fragment: self.keeps_fragment,
+                        narrowing: self.narrowing,
+                    },
+                );
+                if index + 1 < total {
+                    keyed_at.insert(href.clone(), links.len());
+                }
+                keyed
+            };
+            links.push(Link::Keyed {
+                href,
+                keyed,
+                payload,
+                trap,
             });
-            links.push(link);
         }
         links
-    }
-
-    /// Reads one matched element, its `href`, how a person sees it and the
-    /// Payload `chosen` for it: the part of its admission that takes no run
-    /// file (#2244). The refusal of the first Payload that does not fit the
-    /// Label's schema or the cap is kept in `refused`, each link that has
-    /// one being checked.
-    fn link(
-        &self,
-        href: Option<String>,
-        sight: Sight,
-        chosen: Chosen,
-        refused: &mut Option<CallError>,
-        key: impl FnOnce(&str) -> goodfetch_frontier::Keyed,
-    ) -> Link {
-        let Some(href) = href else {
-            return Link::NoHref;
-        };
-        if let Chosen::Payload(payload) = &chosen
-            && refused.is_none()
-        {
-            *refused = self
-                .invariants
-                .payloads()
-                .check(self.label, payload.as_deref(), self.work)
-                .err();
-        }
-        let trap = if self.avoids_trap_links {
-            match Judged::of(sight) {
-                Some(Judged::Trap(trap)) => return Link::Trap { href, trap },
-                Some(Judged::Suspected(trap)) => Some(Suspected::Hidden(trap)),
-                Some(Judged::Revealable) => Some(Suspected::Revealable),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let Chosen::Payload(payload) = chosen else {
-            return Link::Skipped { href };
-        };
-        let keyed = key(&href);
-        Link::Keyed {
-            href,
-            keyed,
-            payload,
-            trap,
-        }
     }
 }
 
@@ -653,7 +620,7 @@ fn payloads_fit(
 }
 
 /// What the program chose for one matched element's link.
-pub(super) enum Chosen {
+enum Chosen {
     /// Its Payload, if any, serialized once.
     Payload(Option<Arc<Payload>>),
     /// Its Payload function skipped it.

@@ -6820,11 +6820,8 @@ done\n",
     }
 
     #[cfg(unix)]
-    #[test]
-    fn compare_container_guard_cleans_up_leaked_containers_and_fails_records() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        use crate::container_pod::{ContainerRunLabelGuard, ContainerRuntime};
+    fn run_compare_container_guard_child() {
+        use crate::container_pod::ContainerRunLabelGuard;
 
         let ws = default_workspace_root();
         let comp = load_competitor_dir(&default_registry_dir(&ws).join("firecrawl-local"), &ws)
@@ -6857,37 +6854,7 @@ done\n",
         guarded_rec.surviving_children = 0;
         guarded_rec.failed_reason = None;
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let log_path = tmp.path().join("compare-podman.log");
-        let fake_podman = tmp.path().join("podman");
-        let script = format!(
-            concat!(
-                "#!/usr/bin/env python3\n",
-                "import pathlib, sys\n",
-                "log = pathlib.Path({})\n",
-                "args = sys.argv[1:]\n",
-                "with log.open('a', encoding='utf-8') as f:\n",
-                "    f.write(' '.join(args) + '\\n')\n",
-                "if args[:2] == ['ps', '-a']:\n",
-                "    if not any('pod=' in a for a in args):\n",
-                "        print('cid-cmp-1')\n",
-                "    sys.exit(0)\n",
-                "if args[:2] == ['pod', 'ps']:\n",
-                "    print('pod-cmp-1')\n",
-                "    sys.exit(0)\n",
-                "sys.exit(0)\n",
-            ),
-            serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
-        );
-        std::fs::write(&fake_podman, script).expect("write fake podman");
-        std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake podman");
-
-        let guard = ContainerRunLabelGuard::with_binary(
-            ContainerRuntime::Podman,
-            fake_podman.as_os_str(),
-            "compare-firecrawl-local-99-8080-b0",
-        );
+        let guard = ContainerRunLabelGuard::new("compare-firecrawl-local-99-8080-b0");
         verify_and_propagate_surviving_containers(
             std::slice::from_mut(&mut guarded_rec),
             "firecrawl-local",
@@ -6906,11 +6873,25 @@ done\n",
             "expected run label in failed_reason, got {:?}",
             guarded_rec.failed_reason
         );
-        let calls: Vec<String> = std::fs::read_to_string(&log_path)
-            .expect("read log")
-            .lines()
-            .map(str::to_owned)
-            .collect();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_container_guard_cleans_up_leaked_containers_and_fails_records() {
+        use crate::container_pod::tests::run_test_with_fake_podman_on_path;
+
+        const CHILD_ENV: &str = "GF_TEST_COMPARE_CONTAINER_GUARD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            run_compare_container_guard_child();
+            return;
+        }
+
+        let calls = run_test_with_fake_podman_on_path(
+            "compare::tests::compare_container_guard_cleans_up_leaked_containers_and_fails_records",
+            (CHILD_ENV, "1"),
+            &["cid-cmp-1"],
+            "pod-cmp-1",
+        );
         assert!(
             calls
                 .iter()

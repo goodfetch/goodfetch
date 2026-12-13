@@ -2808,63 +2808,39 @@ mod tests {
     #[test]
     #[expect(
         clippy::disallowed_methods,
-        reason = "synchronous unit test writes a fake podman binary and reads its invocation log"
+        reason = "unit test reads child-mode env marker when re-executed with fake podman on PATH"
     )]
     fn verify_no_surviving_containers_cleans_up_leaked_containers_and_records_violation() {
-        use std::os::unix::fs::PermissionsExt as _;
+        use crate::container_pod::{
+            ContainerRunLabelGuard, tests::run_test_with_fake_podman_on_path,
+        };
 
-        use crate::container_pod::{ContainerRunLabelGuard, ContainerRuntime};
+        const CHILD_ENV: &str = "GF_TEST_VALIDATE_CONTAINER_GUARD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let guard = ContainerRunLabelGuard::new("validate-firecrawl-99-8080");
+            let mut violations = Vec::new();
+            verify_no_surviving_containers(Some(guard), &mut violations);
 
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let log_path = tmp.path().join("validate-podman.log");
-        let fake_podman = tmp.path().join("podman");
-        let script = format!(
-            concat!(
-                "#!/usr/bin/env python3\n",
-                "import pathlib, sys\n",
-                "log = pathlib.Path({})\n",
-                "args = sys.argv[1:]\n",
-                "with log.open('a', encoding='utf-8') as f:\n",
-                "    f.write(' '.join(args) + '\\n')\n",
-                "if args[:2] == ['ps', '-a']:\n",
-                "    if not any('pod=' in a for a in args):\n",
-                "        print('cid-val-1\\ncid-val-2')\n",
-                "    sys.exit(0)\n",
-                "if args[:2] == ['pod', 'ps']:\n",
-                "    print('pod-val-1')\n",
-                "    sys.exit(0)\n",
-                "sys.exit(0)\n",
-            ),
-            serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
-        );
-        std::fs::write(&fake_podman, script).expect("write fake podman");
-        std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake podman");
+            assert_eq!(
+                violations.len(),
+                1,
+                "expected leak violation: {violations:?}"
+            );
+            assert!(
+                violations[0].contains("2 surviving container(s)")
+                    && violations[0].contains("validate-firecrawl-99-8080"),
+                "unexpected violation: {:?}",
+                violations[0]
+            );
+            return;
+        }
 
-        let guard = ContainerRunLabelGuard::with_binary(
-            ContainerRuntime::Podman,
-            fake_podman.as_os_str(),
-            "validate-firecrawl-99-8080",
+        let calls = run_test_with_fake_podman_on_path(
+            "validate::tests::verify_no_surviving_containers_cleans_up_leaked_containers_and_records_violation",
+            (CHILD_ENV, "1"),
+            &["cid-val-1", "cid-val-2"],
+            "pod-val-1",
         );
-        let mut violations = Vec::new();
-        verify_no_surviving_containers(Some(guard), &mut violations);
-
-        assert_eq!(
-            violations.len(),
-            1,
-            "expected leak violation: {violations:?}"
-        );
-        assert!(
-            violations[0].contains("2 surviving container(s)")
-                && violations[0].contains("validate-firecrawl-99-8080"),
-            "unexpected violation: {:?}",
-            violations[0]
-        );
-        let calls: Vec<String> = std::fs::read_to_string(&log_path)
-            .expect("read log")
-            .lines()
-            .map(str::to_owned)
-            .collect();
         assert!(
             calls
                 .iter()

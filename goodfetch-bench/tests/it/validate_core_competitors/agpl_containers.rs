@@ -995,7 +995,7 @@ fn python_container_pod_firecrawl_ports_are_bounded() {
 
     // Firecrawl port hygiene: _pick_distinct_ports bounds attempts and __init__ reserves proxy + pg ports.
     let port_check = r#"
-import importlib.util, inspect, sys
+import importlib.util, sys
 adapter_path = sys.argv[1]
 spec = importlib.util.spec_from_file_location("firecrawl_adapter", adapter_path)
 mod = importlib.util.module_from_spec(spec)
@@ -1003,20 +1003,66 @@ spec.loader.exec_module(mod)
 
 # 1. Bounded attempts when pick_free_port only returns >= 58000.
 orig_pick = mod.container_pod.pick_free_port
+attempts = 0
+def _high_port():
+    global attempts
+    attempts += 1
+    return 60000
 try:
-    mod.container_pod.pick_free_port = lambda: 60000
+    mod.container_pod.pick_free_port = _high_port
     try:
         mod._pick_distinct_ports(2, set(), max_attempts=8)
-    except RuntimeError as exc:
-        assert "8" in str(exc), f"unexpected error message: {exc}"
+    except RuntimeError:
+        assert attempts == 8, f"expected 8 bounded attempts, got {attempts}"
     else:
         raise AssertionError("_pick_distinct_ports must raise RuntimeError after max_attempts")
 finally:
     mod.container_pod.pick_free_port = orig_pick
 
-# 2. _FirecrawlFullPodSession reserves both self.proxy.port and pg_port.
-src = inspect.getsource(mod._FirecrawlFullPodSession.__init__)
-assert "self.proxy.port" in src and "pg_port" in src, f"missing port reservation in:\n{src}"
+# 2. _FirecrawlFullPodSession.__init__ reserves both self.proxy.port and pg_port at runtime.
+class _FakeProxy:
+    def __init__(self, host, port):
+        self.host = host
+        self.pg_port = port
+        self.port = 41234
+        self.url = f"http://127.0.0.1:{self.port}"
+
+seen_distinct = []
+seen_contiguous = []
+
+def _fake_pick_distinct(count, reserved, max_attempts=256):
+    seen_distinct.append((count, set(reserved)))
+    allocated = [20000 + i * 10 for i in range(count)]
+    reserved.update(allocated)
+    return allocated
+
+def _fake_pick_contiguous(width, reserved, max_attempts=256):
+    seen_contiguous.append((width, set(reserved)))
+    return 30000
+
+orig_detect = mod.container_pod.detect_runtime
+orig_proxy = mod.container_pod.LocalForwardProxy
+orig_distinct = mod._pick_distinct_ports
+orig_contiguous = mod._pick_contiguous_port_block
+orig_start = mod._FirecrawlFullPodSession._start
+try:
+    mod.container_pod.detect_runtime = lambda: "podman"
+    mod.container_pod.LocalForwardProxy = _FakeProxy
+    mod._pick_distinct_ports = _fake_pick_distinct
+    mod._pick_contiguous_port_block = _fake_pick_contiguous
+    mod._FirecrawlFullPodSession._start = lambda self: None
+    session = mod._FirecrawlFullPodSession("127.0.0.1", 45678)
+finally:
+    mod.container_pod.detect_runtime = orig_detect
+    mod.container_pod.LocalForwardProxy = orig_proxy
+    mod._pick_distinct_ports = orig_distinct
+    mod._pick_contiguous_port_block = orig_contiguous
+    mod._FirecrawlFullPodSession._start = orig_start
+
+assert seen_distinct == [(11, {41234, 45678})], f"unexpected distinct call: {seen_distinct}"
+assert len(seen_contiguous) == 1 and seen_contiguous[0][0] == 3, f"unexpected contiguous call: {seen_contiguous}"
+assert {41234, 45678}.issubset(seen_contiguous[0][1]), f"missing reserved ports in contiguous call: {seen_contiguous}"
+assert session.proxy.port == 41234 and session.nuq_worker_start_port == 30000
 "#;
     let out = Command::new("python3")
         .arg("-c")

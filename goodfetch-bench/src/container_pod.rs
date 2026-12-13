@@ -809,7 +809,6 @@ fn count_and_cleanup_surviving_containers_by_label_with_binary(
 #[derive(Debug)]
 pub struct ContainerRunLabelGuard {
     runtime: Option<ContainerRuntime>,
-    binary: Option<std::ffi::OsString>,
     run_label: String,
     cleaned: bool,
 }
@@ -820,23 +819,6 @@ impl ContainerRunLabelGuard {
     pub fn new(run_label: impl Into<String>) -> Self {
         Self {
             runtime: detect_container_runtime(),
-            binary: None,
-            run_label: run_label.into(),
-            cleaned: false,
-        }
-    }
-
-    /// Creates a guard targeting a specific container runtime executable (used in unit tests).
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn with_binary(
-        runtime: ContainerRuntime,
-        binary: impl Into<std::ffi::OsString>,
-        run_label: impl Into<String>,
-    ) -> Self {
-        Self {
-            runtime: Some(runtime),
-            binary: Some(binary.into()),
             run_label: run_label.into(),
             cleaned: false,
         }
@@ -860,13 +842,8 @@ impl ContainerRunLabelGuard {
         let Some(runtime) = self.runtime else {
             return Ok(0);
         };
-        let binary = self
-            .binary
-            .as_deref()
-            .unwrap_or_else(|| std::ffi::OsStr::new(runtime.binary()));
-        count_and_cleanup_surviving_containers_by_label_with_binary(
+        count_and_cleanup_surviving_containers_by_label(
             runtime,
-            binary,
             BENCH_POD_RUN_LABEL,
             &self.run_label,
         )
@@ -880,13 +857,8 @@ impl Drop for ContainerRunLabelGuard {
         }
         self.cleaned = true;
         if let Some(runtime) = self.runtime {
-            let binary = self
-                .binary
-                .as_deref()
-                .unwrap_or_else(|| std::ffi::OsStr::new(runtime.binary()));
-            let _ = count_and_cleanup_surviving_containers_by_label_with_binary(
+            let _ = count_and_cleanup_surviving_containers_by_label(
                 runtime,
-                binary,
                 BENCH_POD_RUN_LABEL,
                 &self.run_label,
             );
@@ -1596,7 +1568,7 @@ pub fn validate_container_pod_evidence(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn sample_services() -> Vec<ContainerServiceSpec> {
@@ -2063,13 +2035,18 @@ Private_Dirty:      1024 kB
     }
 
     #[cfg(unix)]
-    #[test]
-    fn container_run_label_guard_cleans_up_on_early_return_drop_and_avoids_double_cleanup() {
+    pub(crate) fn run_test_with_fake_podman_on_path(
+        test_name: &str,
+        child_env: (&str, &str),
+        leaked_containers: &[&str],
+        leaked_pod: &str,
+    ) -> Vec<String> {
         use std::os::unix::fs::PermissionsExt as _;
 
         let tmp = tempfile::tempdir().expect("tempdir");
-        let log_path = tmp.path().join("guard-podman.log");
+        let log_path = tmp.path().join("fake-podman.log");
         let fake_podman = tmp.path().join("podman");
+        let container_lines = leaked_containers.join("\n");
         let script = format!(
             concat!(
                 "#!/usr/bin/env python3\n",
@@ -2080,36 +2057,84 @@ Private_Dirty:      1024 kB
                 "    f.write(' '.join(args) + '\\n')\n",
                 "if args[:2] == ['ps', '-a']:\n",
                 "    if not any('pod=' in a for a in args):\n",
-                "        print('cid-early')\n",
+                "        print({})\n",
                 "    sys.exit(0)\n",
                 "if args[:2] == ['pod', 'ps']:\n",
-                "    print('pod-early')\n",
+                "    print({})\n",
                 "    sys.exit(0)\n",
                 "sys.exit(0)\n",
             ),
-            serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
+            serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path"),
+            serde_json::to_string(&container_lines).expect("encode container lines"),
+            serde_json::to_string(leaked_pod).expect("encode pod name"),
         );
         std::fs::write(&fake_podman, script).expect("write fake podman");
         std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
             .expect("chmod fake podman");
 
-        // 1. Early `?` return drops guard without verify_and_cleanup -> Drop MUST clean up.
-        let early_err = (|| -> Result<(), &'static str> {
-            let _guard = ContainerRunLabelGuard::with_binary(
-                ContainerRuntime::Podman,
-                fake_podman.as_os_str(),
-                "run-early-drop",
-            );
-            Err("simulated timeout or proving ground error")?;
-            Ok(())
-        })();
-        assert!(early_err.is_err());
-
-        let drop_calls: Vec<String> = std::fs::read_to_string(&log_path)
-            .expect("read drop log")
+        let mut path_entries = vec![tmp.path().to_path_buf()];
+        if let Some(existing) = std::env::var_os("PATH") {
+            path_entries.extend(std::env::split_paths(&existing));
+        }
+        let child_path = std::env::join_paths(path_entries).expect("join PATH");
+        let out = Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", test_name, "--nocapture"])
+            .env("PATH", child_path)
+            .env(child_env.0, child_env.1)
+            .output()
+            .expect("spawn child test with fake podman on PATH");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child test `{test_name}` failed:\nstdout={stdout}\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&log_path)
+            .expect("read fake podman log")
             .lines()
             .map(str::to_owned)
-            .collect();
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn run_container_guard_child_mode(mode: &str) {
+        match mode {
+            "early" => {
+                let early_err = (|| -> Result<(), &'static str> {
+                    let _guard = ContainerRunLabelGuard::new("run-early-drop");
+                    Err("simulated timeout or proving ground error")?;
+                    Ok(())
+                })();
+                assert!(early_err.is_err());
+            }
+            "explicit" => {
+                let guard = ContainerRunLabelGuard::new("run-explicit");
+                assert_eq!(guard.run_label(), "run-explicit");
+                let leaked = guard.verify_and_cleanup().expect("verify_and_cleanup");
+                assert_eq!(leaked, 1);
+            }
+            other => panic!("unexpected child mode: {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_run_label_guard_cleans_up_on_early_return_drop_and_avoids_double_cleanup() {
+        const CHILD_MODE_ENV: &str = "GF_TEST_CONTAINER_GUARD_CHILD_MODE";
+        if let Ok(mode) = std::env::var(CHILD_MODE_ENV) {
+            run_container_guard_child_mode(&mode);
+            return;
+        }
+
+        let test_name = "container_pod::tests::container_run_label_guard_cleans_up_on_early_return_drop_and_avoids_double_cleanup";
+
+        // 1. Early `?` return drops guard without verify_and_cleanup -> Drop MUST clean up.
+        let drop_calls = run_test_with_fake_podman_on_path(
+            test_name,
+            (CHILD_MODE_ENV, "early"),
+            &["cid-early"],
+            "pod-early",
+        );
         assert!(
             drop_calls
                 .iter()
@@ -2124,21 +2149,12 @@ Private_Dirty:      1024 kB
         );
 
         // 2. Explicit verify_and_cleanup cleans up once, reports leaked > 0, and Drop does NOT repeat.
-        std::fs::write(&log_path, "").expect("reset log");
-        let guard = ContainerRunLabelGuard::with_binary(
-            ContainerRuntime::Podman,
-            fake_podman.as_os_str(),
-            "run-explicit",
+        let explicit_calls = run_test_with_fake_podman_on_path(
+            test_name,
+            (CHILD_MODE_ENV, "explicit"),
+            &["cid-early"],
+            "pod-early",
         );
-        assert_eq!(guard.run_label(), "run-explicit");
-        let leaked = guard.verify_and_cleanup().expect("verify_and_cleanup");
-        assert_eq!(leaked, 1);
-
-        let explicit_calls: Vec<String> = std::fs::read_to_string(&log_path)
-            .expect("read explicit log")
-            .lines()
-            .map(str::to_owned)
-            .collect();
         let rm_count = explicit_calls
             .iter()
             .filter(|line| line.starts_with("rm -f --volumes -t 0 "))

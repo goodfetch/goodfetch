@@ -146,11 +146,15 @@ pub fn layer3_scenario_manifests() -> Vec<Layer3ScenarioManifest> {
         ("browser-ads", "page-load.test", "/ads"),
         ("scale", "scale.test", "/sites/"),
         ("w8-antibot", "*.access.test", "/detectors/"),
+        ("w8-antibot-bare", "access.test", "/detectors/"),
+        ("w8-antibot-localhost", "access.localhost", "/detectors/"),
         ("w8-antibot-probe", "*.access.test", "/probe"),
         ("w8-antibot-cdp-probe", "*.access.test", "/cdp-probe"),
         ("w8-antibot-version", "*.access.test", "/version"),
         ("w8-antibot-consistency", "*.access.test", "/consistency/"),
         ("w8-antibot-corpus", "*.access.test", "/corpus"),
+        ("w8-antibot-reports", "*.access.test", "/reports"),
+        ("w8-antibot-rung2", "challenges.test", "/turnstile"),
     ]
     .into_iter()
     .map(|(name, host_pattern, path_prefix)| Layer3ScenarioManifest {
@@ -691,6 +695,65 @@ mod tests {
         assert!(
             w8_errs.iter().any(|e| e.contains("w8-antibot")),
             "expected w8-antibot violation, got {w8_errs:?}"
+        );
+    }
+
+    #[test]
+    fn pgo_w8_disjointness_rejects_bare_rung1_rung2_reports_and_disguised_hosts() {
+        let scenarios = layer3_scenario_manifests();
+        assert!(scenarios.iter().any(|s| s.host_pattern == "access.test"));
+        assert!(
+            scenarios
+                .iter()
+                .any(|s| s.host_pattern == "access.localhost")
+        );
+        assert!(
+            scenarios
+                .iter()
+                .any(|s| s.host_pattern == "challenges.test")
+        );
+        assert!(scenarios.iter().any(|s| s.path_prefix == "/reports"));
+
+        let check_rejected = |id: &str, host: &str, path: &str, needle: &str| {
+            let candidate = PgoTrainingWorkload {
+                id: id.to_owned(),
+                product: "foxhound".to_owned(),
+                host: host.to_owned(),
+                path_prefix: path.to_owned(),
+                seed: PGO_TRAINING_SEED_BASE | 0x009C,
+                units: 100,
+            };
+            let errs = verify_pgo_held_out_disjoint(&[candidate], &scenarios)
+                .expect_err("disguised or bare W8 host/path must fail closed");
+            assert!(
+                errs.iter().any(|e| e.contains(needle)),
+                "expected `{needle}` violation for ({host}, {path}), got {errs:?}"
+            );
+        };
+
+        check_rejected(
+            "disguised-access-test",
+            "7.access.test.pgo-train.invalid",
+            "/pgo-train/leak/",
+            "access.test",
+        );
+        check_rejected(
+            "disguised-challenges-test",
+            "challenges.test.pgo-train.invalid",
+            "/pgo-train/leak/",
+            "challenges.test",
+        );
+        check_rejected(
+            "disguised-access-localhost",
+            "access.localhost.pgo-train.invalid",
+            "/pgo-train/leak/",
+            "access.localhost",
+        );
+        check_rejected(
+            "reports-path-leak",
+            "clean.pgo-train.invalid",
+            "/reports",
+            "/reports",
         );
     }
 

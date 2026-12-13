@@ -33,13 +33,16 @@ pub const DEV_PATH_PREFIX: &str = "/l1-micro/";
 pub const DEV_PAGE_MARKER: &str = "data-gf-workload=\"l1-micro-dev\"";
 
 /// Layer 3 published host patterns that Layer 1 dev workloads must never touch.
-pub const LAYER3_RESERVED_HOSTS: [&str; 12] = [
+pub const LAYER3_RESERVED_HOSTS: [&str; 15] = [
     "polite-",
     "rendered.localhost",
     "realistic.localhost",
     "article.localhost",
     "page-load.test",
     "scale.test",
+    "access.test",
+    "access.localhost",
+    "challenges.test",
     "ib.adnxs.com",
     "ads.pubmatic.com",
     "fastlane.rubiconproject.com",

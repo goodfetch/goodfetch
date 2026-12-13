@@ -134,7 +134,7 @@ pub(super) fn build_w8_settings_json(
     host_ips: &BTreeMap<String, String>,
     dims: &W8AccessDimensions,
     spec: &AdapterTrialSpec,
-) -> Value {
+) -> Result<Value, MicroError> {
     let resolved = ablation_row.resolved_settings();
     let mut resolve = serde_json::Map::new();
     let mut hosts = Vec::with_capacity(host_ips.len());
@@ -208,32 +208,39 @@ pub(super) fn build_w8_settings_json(
             let signing_key = spec
                 .extra
                 .get("identified_signing_key")
-                .and_then(Value::as_str);
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let signature_agent = spec
                 .extra
                 .get("identified_signature_agent")
-                .and_then(Value::as_str);
-            if let (Some(key), Some(agent)) = (signing_key, signature_agent) {
-                settings.insert("browser".to_owned(), json!({ "access_mode": "identified" }));
-                settings.insert(
-                    "identified".to_owned(),
-                    json!({
-                        "signing_key": key,
-                        "signature_agent": agent,
-                    }),
-                );
-            } else {
-                settings.insert("browser".to_owned(), json!({ "access_mode": "standard" }));
-            }
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (Some(key), Some(agent)) = (signing_key, signature_agent) else {
+                return Err(MicroError::WorkerFailed {
+                    brick: "first_party/w8_antibot".to_owned(),
+                    detail: "W8 AccessMode::Identified requires non-empty `identified_signing_key` and `identified_signature_agent` in spec.extra (refusing silent downgrade to standard)".to_owned(),
+                });
+            };
+            settings.insert("browser".to_owned(), json!({ "access_mode": "identified" }));
+            settings.insert(
+                "identified".to_owned(),
+                json!({
+                    "signing_key": key,
+                    "signature_agent": agent,
+                }),
+            );
         }
     }
 
-    Value::Object(settings)
+    Ok(Value::Object(settings))
 }
 
 pub(super) struct PreparedW8Plan {
     pub(super) plan: Vec<W8TaskPlan>,
     pub(super) port: u16,
+    pub(super) timeout_ms: u64,
     pub(super) dims: W8AccessDimensions,
     pub(super) settings: Value,
     pub(super) task_url_overrides: BTreeMap<String, String>,
@@ -256,7 +263,7 @@ pub(super) fn prepare_first_party_w8_plan(
         let ip = super::resolve_scenario_site_ip(spec, &host, pg_addr)?;
         host_ips.insert(host, ip);
     }
-    let settings = build_w8_settings_json(ablation_row, &host_ips, &dims, spec);
+    let settings = build_w8_settings_json(ablation_row, &host_ips, &dims, spec)?;
     let task_url_overrides = spec
         .extra
         .get("w8_task_urls")
@@ -271,6 +278,7 @@ pub(super) fn prepare_first_party_w8_plan(
     Ok(PreparedW8Plan {
         plan,
         port: pg_addr.port(),
+        timeout_ms: spec.timeout_ms.max(1),
         dims,
         settings,
         task_url_overrides,
@@ -561,73 +569,81 @@ where
     *next_id += 1;
     check_rpc_ok(&run_started, "run.start", label)?;
 
-    let opened = rpc_call(
-        lines,
-        writer,
-        *next_id,
-        "run.new_page",
-        &json!({ "run_id": run_id, "settings": {} }),
-        label,
-    )
-    .await?;
-    *next_id += 1;
-    check_rpc_ok(&opened, "run.new_page", label)?;
-    let page_id = opened["result"]["page_id"]
-        .as_str()
-        .ok_or_else(|| MicroError::WorkerFailed {
-            brick: label.to_owned(),
-            detail: format!("run.new_page returned no page_id: {opened}"),
-        })?
-        .to_owned();
-
-    let mut effective_dims = prepared.dims.clone();
-    let mut observed_ua: Option<String> = None;
-    let mut items = Vec::with_capacity(prepared.plan.len());
-    let mut first_result_ms: Option<f64> = None;
-    let mut last_consumed_ms: Option<f64> = None;
-
-    for task in &prepared.plan {
-        let url = prepared
-            .task_url_overrides
-            .get(&task.task_id)
-            .cloned()
-            .unwrap_or_else(|| format!("http://{}:{}{}", task.host, prepared.port, task.path));
-        let item = visit_w8_task_page(
+    let run_result: Result<(Vec<AdapterItem>, Option<f64>, Option<f64>), MicroError> = async {
+        let opened = rpc_call(
             lines,
             writer,
-            next_id,
-            &page_id,
-            task,
-            &url,
-            &mut effective_dims,
-            &mut observed_ua,
+            *next_id,
+            "run.new_page",
+            &json!({ "run_id": run_id, "settings": {} }),
             label,
         )
         .await?;
-        let now_ms = started.elapsed().as_secs_f64() * 1000.0;
-        if first_result_ms.is_none() {
-            first_result_ms = Some(now_ms);
-        }
-        last_consumed_ms = Some(now_ms);
-        items.push(item);
-    }
+        *next_id += 1;
+        check_rpc_ok(&opened, "run.new_page", label)?;
+        let page_id = opened["result"]["page_id"]
+            .as_str()
+            .ok_or_else(|| MicroError::WorkerFailed {
+                brick: label.to_owned(),
+                detail: format!("run.new_page returned no page_id: {opened}"),
+            })?
+            .to_owned();
 
-    // Backfill the final observed Access dimensions (engine, browser_major, build_age)
-    // onto every item so item 0 carries the exact observed User-Agent major.
-    if let Ok(dims_json) = serde_json::to_value(&effective_dims) {
-        for item in &mut items {
-            if let Some(fields) = item.fields.as_mut() {
-                fields.insert("access_dimensions".to_owned(), dims_json.clone());
-                if let Some(ua) = &observed_ua {
-                    fields
-                        .entry("user_agent".to_owned())
-                        .or_insert_with(|| json!(ua));
+        let mut effective_dims = prepared.dims.clone();
+        let mut observed_ua: Option<String> = None;
+        let mut items = Vec::with_capacity(prepared.plan.len());
+        let mut first_result_ms: Option<f64> = None;
+        let mut last_consumed_ms: Option<f64> = None;
+
+        for task in &prepared.plan {
+            let url = prepared
+                .task_url_overrides
+                .get(&task.task_id)
+                .cloned()
+                .unwrap_or_else(|| format!("http://{}:{}{}", task.host, prepared.port, task.path));
+            let item = visit_w8_task_page(
+                lines,
+                writer,
+                next_id,
+                &page_id,
+                task,
+                &url,
+                prepared.timeout_ms,
+                &mut effective_dims,
+                &mut observed_ua,
+                label,
+            )
+            .await?;
+            let now_ms = started.elapsed().as_secs_f64() * 1000.0;
+            if first_result_ms.is_none() {
+                first_result_ms = Some(now_ms);
+            }
+            last_consumed_ms = Some(now_ms);
+            items.push(item);
+        }
+
+        // Backfill the final observed Access dimensions (engine, browser_major, build_age)
+        // onto every item so item 0 carries the exact observed User-Agent major.
+        if let Ok(dims_json) = serde_json::to_value(&effective_dims) {
+            for item in &mut items {
+                if let Some(fields) = item.fields.as_mut() {
+                    fields.insert("access_dimensions".to_owned(), dims_json.clone());
+                    if let Some(ua) = &observed_ua {
+                        fields
+                            .entry("user_agent".to_owned())
+                            .or_insert_with(|| json!(ua));
+                    }
                 }
             }
         }
-    }
 
-    let finished = rpc_call(
+        Ok((items, first_result_ms, last_consumed_ms))
+    }
+    .await;
+
+    // Always invoke `run.finish` once `run.start` succeeded so the engine tears down
+    // spawned Chromium grandchildren cleanly even when a task RPC fails.
+    let finish_reply = rpc_call(
         lines,
         writer,
         *next_id,
@@ -635,16 +651,22 @@ where
         &json!({ "run_id": run_id }),
         label,
     )
-    .await?;
+    .await;
     *next_id += 1;
-    check_rpc_ok(&finished, "run.finish", label)?;
 
-    Ok((items, first_result_ms, last_consumed_ms))
+    match run_result {
+        Ok(outcome) => {
+            let finished = finish_reply?;
+            check_rpc_ok(&finished, "run.finish", label)?;
+            Ok(outcome)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single W8 task visit threads JSON-RPC handles, page id, task plan, URL, mutable effective dimensions, observed UA, and diagnostic label"
+    reason = "single W8 task visit threads JSON-RPC handles, page id, task plan, URL, timeout, mutable effective dimensions, observed UA, and diagnostic label"
 )]
 async fn visit_w8_task_page<R, W>(
     lines: &mut tokio::io::Lines<BufReader<R>>,
@@ -653,6 +675,7 @@ async fn visit_w8_task_page<R, W>(
     page_id: &str,
     task: &W8TaskPlan,
     url: &str,
+    timeout_ms: u64,
     effective_dims: &mut W8AccessDimensions,
     observed_ua: &mut Option<String>,
     label: &str,
@@ -661,7 +684,9 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let status = navigate_and_settle_w8_page(lines, writer, next_id, page_id, url, label).await?;
+    let status =
+        navigate_and_settle_w8_page(lines, writer, next_id, page_id, url, timeout_ms, label)
+            .await?;
 
     let formats_reply = rpc_call(
         lines,
@@ -737,6 +762,7 @@ async fn navigate_and_settle_w8_page<R, W>(
     next_id: &mut u64,
     page_id: &str,
     url: &str,
+    timeout_ms: u64,
     label: &str,
 ) -> Result<u16, MicroError>
 where
@@ -752,6 +778,7 @@ where
             "page_id": page_id,
             "url": url,
             "wait_until": "load",
+            "timeout": timeout_ms.max(1),
         }),
         label,
     )
@@ -823,6 +850,7 @@ where
     )
     .await?;
     *next_id += 1;
+    check_rpc_ok(&ua_reply, "page.evaluate", label)?;
     if let Some(ua) = ua_reply
         .pointer("/result/value")
         .or_else(|| ua_reply.get("result"))
@@ -910,7 +938,8 @@ mod tests {
             None,
         );
         let engine_settings =
-            build_w8_settings_json(CollieRow::Default, &host_ips, &engine_dims, &spec);
+            build_w8_settings_json(CollieRow::Default, &host_ips, &engine_dims, &spec)
+                .expect("stealth engine settings");
         assert_eq!(
             engine_settings.pointer("/browser/access_mode"),
             Some(&json!("stealth"))
@@ -928,7 +957,8 @@ mod tests {
             159,
             None,
         );
-        let js_settings = build_w8_settings_json(CollieRow::Default, &host_ips, &js_dims, &spec);
+        let js_settings = build_w8_settings_json(CollieRow::Default, &host_ips, &js_dims, &spec)
+            .expect("stealth js settings");
         assert_eq!(
             js_settings.pointer("/stealth/fingerprint_method"),
             Some(&json!("js_injection"))
@@ -942,7 +972,8 @@ mod tests {
             159,
             None,
         );
-        let std_settings = build_w8_settings_json(CollieRow::Row0, &host_ips, &std_dims, &spec);
+        let std_settings = build_w8_settings_json(CollieRow::Row0, &host_ips, &std_dims, &spec)
+            .expect("standard settings");
         assert_eq!(
             std_settings.pointer("/browser/access_mode"),
             Some(&json!("standard"))
@@ -1018,6 +1049,7 @@ mod tests {
             let prepared = PreparedW8Plan {
                 plan: rung1_core_browser_tasks(),
                 port: 18080,
+                timeout_ms: 30_000,
                 dims: W8AccessDimensions::new(
                     FingerprintMethod::Basic,
                     BrowserEngine::Chromium,
@@ -1072,6 +1104,132 @@ mod tests {
                     .filter(|m| m.as_str() == "page.evaluate")
                     .count(),
                 1
+            );
+        });
+    }
+
+    #[test]
+    fn identified_mode_without_signing_credentials_fails_closed_in_prepare_plan() {
+        let mut spec = sample_w8_spec(GuaranteeAxis::Default);
+        spec.extra
+            .insert("w8_arm".to_owned(), json!("collie-identified"));
+        let pg_addr: SocketAddr = "127.0.0.1:18080".parse().expect("addr");
+        let err = prepare_first_party_w8_plan("collie", &spec, pg_addr, CollieRow::Default)
+            .err()
+            .expect("Identified mode without signing credentials must fail closed");
+        assert!(
+            err.to_string().contains("identified"),
+            "error should mention identified mode, got: {err}"
+        );
+
+        // Providing both signing key and signature agent succeeds with `browser.access_mode = "identified"`.
+        spec.extra
+            .insert("identified_signing_key".to_owned(), json!("test-key-pem"));
+        spec.extra.insert(
+            "identified_signature_agent".to_owned(),
+            json!("https://agent.example"),
+        );
+        let prepared = prepare_first_party_w8_plan("collie", &spec, pg_addr, CollieRow::Default)
+            .expect("Identified mode with credentials must prepare cleanly");
+        assert_eq!(
+            prepared.settings.pointer("/browser/access_mode"),
+            Some(&json!("identified"))
+        );
+    }
+
+    #[test]
+    fn drive_w8_on_session_calls_run_finish_on_rpc_error_checks_evaluate_and_passes_timeout() {
+        let runtime = crate::bricks::build_runtime("w8-rpc-err-test", 2, 1).expect("runtime");
+
+        // 1. Verify `page.goto` receives spec timeout AND `page.evaluate` error fails closed AND `run.finish` runs.
+        runtime.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (srv_r, mut srv_w) = tokio::io::split(server_io);
+            let mut srv_set = JoinSet::new();
+            srv_set.spawn(async move {
+                let mut lines = BufReader::new(srv_r).lines();
+                let mut seen_methods = Vec::new();
+                let mut goto_timeouts = Vec::new();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let msg: Value = serde_json::from_str(&line).expect("valid JSON-RPC");
+                    let id = msg["id"].clone();
+                    let method = msg["method"].as_str().expect("method").to_owned();
+                    seen_methods.push(method.clone());
+                    let reply = match method.as_str() {
+                        "run.new_page" => {
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "page_id": "p-err" } })
+                        }
+                        "page.goto" => {
+                            goto_timeouts.push(msg["params"].get("timeout").cloned());
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "response": { "status": 200 } } })
+                        }
+                        "page.formats" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "url": "http://4.access.test:18080/version",
+                                "html": r#"<p>as of <time datetime="2026-12-08">2026-12-08</time>.</p>"#,
+                                "metadata": { "title": "v" }
+                            }
+                        }),
+                        "page.evaluate" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "eval_failed" }
+                        }),
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    };
+                    srv_w
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .expect("write");
+                    srv_w.flush().await.expect("flush");
+                }
+                (seen_methods, goto_timeouts)
+            });
+
+            let (cli_r, mut cli_w) = tokio::io::split(client_io);
+            let mut lines = BufReader::new(cli_r).lines();
+            let mut next_id = 1_u64;
+            let mut spec = sample_w8_spec(GuaranteeAxis::Default);
+            spec.timeout_ms = 12_345;
+            spec.extra.insert(
+                crate::witness::antibot_w8::W8_PLAN_SPEC_KEY.to_owned(),
+                serde_json::to_value(&rung1_core_browser_tasks()[2..3]).expect("plan"),
+            );
+            let pg_addr: SocketAddr = "127.0.0.1:18080".parse().expect("addr");
+            let prepared =
+                prepare_first_party_w8_plan("collie", &spec, pg_addr, CollieRow::Default)
+                    .expect("prepare");
+            let res = drive_w8_on_session(
+                &mut lines,
+                &mut cli_w,
+                &mut next_id,
+                "w8-err-test",
+                &prepared,
+                Instant::now(),
+                "test/w8-rpc-err",
+            )
+            .await;
+            let _ = cli_w.shutdown().await;
+            let (methods, goto_timeouts) = srv_set
+                .join_next()
+                .await
+                .expect("joined")
+                .expect("server ok");
+
+            assert!(
+                res.is_err(),
+                "page.evaluate RPC error must fail closed instead of fabricating major 159"
+            );
+            assert_eq!(
+                goto_timeouts,
+                vec![Some(json!(12_345))],
+                "page.goto must pass spec.timeout_ms"
+            );
+            assert!(
+                methods.iter().any(|m| m == "run.finish"),
+                "drive_w8_on_session MUST send run.finish on task RPC error, got {methods:?}"
             );
         });
     }

@@ -429,7 +429,7 @@ fn collect_ancestors<'a>(target: &NodeRef<'a>, max_hops: usize) -> Vec<NodeRef<'
     ancestors
 }
 
-fn semantic_segment(node: &NodeRef<'_>) -> String {
+pub(super) fn semantic_segment(node: &NodeRef<'_>) -> String {
     let tag = tag_name(node);
     if let Some(id) = usable_id(node) {
         return format!("{tag}#{}", escape_css_ident(&id));

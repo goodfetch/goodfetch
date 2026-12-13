@@ -8,8 +8,11 @@
 
 mod css;
 mod locate;
+mod suggest;
 #[cfg(test)]
 mod tests_locate;
+#[cfg(test)]
+mod tests_suggest;
 
 use goodfetch_counted_work::ParsedHtml;
 use sha2::{Digest, Sha256};
@@ -18,6 +21,11 @@ pub use locate::{
     LocateTextBounds, LocateTextError, LocateTextRequest, MatchSelector, SearchTruncation,
     TextLocateReport, TextMatch, TextQuery, UniqueSelectorFailure, UniqueSelectorFailureReason,
     locate_text,
+};
+pub use suggest::{
+    AmbiguityReason, ExampleLocator, ExampleTarget, RelatedNode, RelatedSuggestion,
+    RelatedSuggestionReport, SuggestRelatedBounds, SuggestRelatedError, SuggestRelatedRequest,
+    SuggestTruncation, SuggestionAmbiguity, suggest_related, verify_group_selector,
 };
 
 /// Branded revision token identifying one immutable document observation.
@@ -73,6 +81,26 @@ pub struct ElementIndex(pub usize);
 pub struct VerifiedSelector(String);
 
 impl VerifiedSelector {
+    pub(crate) fn from_verified(selector: String) -> Self {
+        Self(selector)
+    }
+
+    /// Returns the verified CSS selector string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A CSS selector verified on the originating [`DocumentSnapshot`] to
+/// reproduce its exact reported member group inside the declared subtree
+/// boundary.
+///
+/// Cannot be constructed outside same-snapshot exact-group verification.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VerifiedGroupSelector(String);
+
+impl VerifiedGroupSelector {
     pub(crate) fn from_verified(selector: String) -> Self {
         Self(selector)
     }

@@ -463,6 +463,9 @@ pub struct CellThreePlusOneViews {
     /// Optional mean extraction ROUGE-LSum across active trials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_extraction_rouge_lsum: Option<f64>,
+    /// Aggregated Level 3 anti-bot `W8` cell evidence (`#4675`, ADR 0035, ADR 0150).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antibot_w8: Option<crate::antibot_w8::W8CellSummary>,
 }
 
 /// Weighted harmonic mean for fixed-work rates: `sum(w_i) / sum(w_i / r_i)`.
@@ -1178,6 +1181,7 @@ struct CellBlockRollup<'a> {
     snapshots: Vec<&'a HdrHistogramSnapshot>,
     f1_values: Vec<(f64, f64)>,
     rouge_values: Vec<(f64, f64)>,
+    w8_evidence: Vec<&'a crate::antibot_w8::AntibotW8TrialEvidence>,
 }
 
 impl<'a> CellBlockRollup<'a> {
@@ -1204,6 +1208,7 @@ impl<'a> CellBlockRollup<'a> {
             snapshots: Vec::new(),
             f1_values: Vec::new(),
             rouge_values: Vec::new(),
+            w8_evidence: Vec::new(),
         };
 
         for block_recs in by_block.values() {
@@ -1235,6 +1240,9 @@ impl<'a> CellBlockRollup<'a> {
                 }
                 if let Some(rouge) = rec.extraction_rouge_lsum {
                     out.rouge_values.push((rouge, 1.0));
+                }
+                if let Some(ev) = &rec.antibot_w8 {
+                    out.w8_evidence.push(ev);
                 }
             }
 
@@ -1353,5 +1361,6 @@ fn aggregate_cell_view(
             .external_service_view(rollup.total_verified),
         mean_extraction_f1: weighted_arithmetic_mean(&rollup.f1_values),
         mean_extraction_rouge_lsum: weighted_arithmetic_mean(&rollup.rouge_values),
+        antibot_w8: crate::antibot_w8::W8CellSummary::aggregate(&rollup.w8_evidence),
     })
 }

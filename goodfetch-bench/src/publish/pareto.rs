@@ -1014,6 +1014,7 @@ mod tests {
             external_service_charges: ExternalServiceChargesView::not_applicable(),
             mean_extraction_f1: None,
             mean_extraction_rouge_lsum: None,
+            antibot_w8: None,
         }
     }
 

@@ -670,6 +670,7 @@ fn synthetic_collie_trial_with_axes(
         rendered_lifetime: None,
         action_witness: Some(action_witness),
         provenance: None,
+        antibot_w8: None,
     }
 }
 

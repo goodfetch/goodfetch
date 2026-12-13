@@ -4,8 +4,9 @@
 //! Drives real `goodfetch-collie` and `goodfetch-foxhound` engines (linked
 //! in-memory or attached binary, cold or warm) across Proving ground Rung 1
 //! (`*.access.test`) and Rung 2 (`challenges.test`) tasks using `page.goto`
-//! (`wait_until = "networkidle"`) and raw DOM `page.formats` extraction without
-//! turning on CDP `Runtime` on detector pages.
+//! (`wait_until = "load"`) + `page.wait_for_load_state` (`state = "networkidle"`)
+//! and raw DOM `page.formats` extraction without turning on CDP `Runtime` on
+//! detector pages.
 #![expect(
     clippy::disallowed_methods,
     reason = "first-party benchmark adapter manages temp homes and wall clocks synchronously (STYLE.md)"
@@ -668,13 +669,37 @@ where
         &json!({
             "page_id": page_id,
             "url": url,
-            "wait_until": "networkidle",
+            "wait_until": "load",
         }),
         label,
     )
     .await?;
     *next_id += 1;
     check_rpc_ok(&navigated, "page.goto", label)?;
+
+    let settled = rpc_call(
+        lines,
+        writer,
+        *next_id,
+        "page.wait_for_load_state",
+        &json!({
+            "page_id": page_id,
+            "state": "networkidle",
+            "timeout": 8_000,
+        }),
+        label,
+    )
+    .await?;
+    *next_id += 1;
+    // Detector pages such as CreepJS may leave background iframe/worker probes
+    // open past `networkidle` even after posting their `/reports` payload;
+    // tolerate `deadline_exceeded` on the settle wait while still failing closed
+    // on any other protocol error.
+    let is_settle_timeout =
+        settled.pointer("/error/data/code").and_then(Value::as_str) == Some("deadline_exceeded");
+    if !is_settle_timeout {
+        check_rpc_ok(&settled, "page.wait_for_load_state", label)?;
+    }
 
     let status = navigated["result"]["response"]["status"]
         .as_u64()
@@ -898,12 +923,16 @@ mod tests {
                     let result = match method.as_str() {
                         "run.new_page" => json!({ "page_id": "p-w8" }),
                         "page.goto" => {
-                            assert_eq!(msg["params"]["wait_until"], json!("networkidle"));
+                            assert_eq!(msg["params"]["wait_until"], json!("load"));
                             last_url = msg["params"]["url"]
                                 .as_str()
                                 .unwrap_or_default()
                                 .to_owned();
                             json!({ "response": { "status": 200 } })
+                        }
+                        "page.wait_for_load_state" => {
+                            assert_eq!(msg["params"]["state"], json!("networkidle"));
+                            json!({})
                         }
                         "page.formats" => {
                             let html = if last_url.ends_with("/probe") {

@@ -1415,6 +1415,16 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &spec,
                     );
                     let obs = pg.observations().ok();
+                    let w8_oracle_answers =
+                        crate::antibot_w8::is_w8_scenario(scenario).then(|| {
+                            let (adapter_ok, items) = exec
+                                .output
+                                .as_ref()
+                                .map_or((false, &[][..]), |o| (o.ok, o.items.as_slice()));
+                            crate::witness::antibot_w8::query_live_proving_ground_w8_oracle(
+                                &pg, arm_name, &spec, adapter_ok, items,
+                            )
+                        });
                     let record = build_trial_record_with_allocator(
                         req,
                         &commit_sha,
@@ -1430,6 +1440,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &exec,
                         obs.as_ref(),
                         extraction_answers.as_ref(),
+                        w8_oracle_answers.as_ref(),
                         &block_invalidation,
                         Some(&effective_profile.allocator),
                     );
@@ -2098,6 +2109,7 @@ struct ScenarioWitnessResults {
     extraction_rouge_lsum: Option<f64>,
     collie_actions: Option<collie::CollieActionSummary>,
     action_witness: Option<collie::ActionTrialVerdict>,
+    antibot_w8: Option<crate::antibot_w8::AntibotW8TrialEvidence>,
 }
 
 fn evaluate_scenario_witnesses(
@@ -2107,6 +2119,7 @@ fn evaluate_scenario_witnesses(
     exec: &AdapterTrialExecution,
     observations: Option<&serde_json::Value>,
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
+    w8_oracle_answers: Option<&BTreeMap<String, serde_json::Value>>,
 ) -> ScenarioWitnessResults {
     let observed_200 = count_observed_200_requests(scenario, observations);
     let (adapter_ok, adapter_reported, adapter_items, collie_actions, handler_calls) = exec
@@ -2167,12 +2180,26 @@ fn evaluate_scenario_witnesses(
     let action_verdict = (scenario == collie::COLLIE_SCENARIO_NAME).then(|| {
         evaluate_collie_action_witness(arm_name, spec, adapter_ok, collie_actions.as_ref())
     });
+    let empty_w8_answers = BTreeMap::new();
+    let w8_verdict = crate::antibot_w8::is_w8_scenario(scenario).then(|| {
+        let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
+        crate::witness::antibot_w8::evaluate_w8_trial(&crate::witness::antibot_w8::W8TrialInput {
+            arm: arm_name,
+            spec,
+            adapter_ok,
+            browser_launched,
+            items: adapter_items,
+            observations,
+            oracle_answers: w8_oracle_answers.unwrap_or(&empty_w8_answers),
+        })
+    });
     let witness_eligibility = handled_verdict
         .as_ref()
         .map(|v| v.eligibility.clone())
         .or_else(|| rendered_verdict.as_ref().map(|v| v.eligibility.clone()))
         .or_else(|| raw_visit_verdict.as_ref().map(|v| v.eligibility.clone()))
         .or_else(|| action_verdict.as_ref().map(|v| v.eligibility.clone()))
+        .or_else(|| w8_verdict.as_ref().map(|v| v.eligibility.clone()))
         .unwrap_or(crate::types::WitnessEligibility::Eligible);
     let (verified, false_success, same_work_ok, oracle_ok, verification_err) =
         evaluate_trial_verification(
@@ -2187,6 +2214,7 @@ fn evaluate_scenario_witnesses(
             handled_verdict.as_ref(),
             rendered_verdict.as_ref(),
             raw_visit_verdict.as_ref(),
+            w8_verdict.as_ref(),
         );
     let (extraction_f1, extraction_rouge_lsum) =
         extraction_verdict.map_or((None, None), |v| (v.mean_f1, v.mean_rouge_lsum));
@@ -2201,6 +2229,7 @@ fn evaluate_scenario_witnesses(
         extraction_rouge_lsum,
         collie_actions,
         action_witness: action_verdict,
+        antibot_w8: w8_verdict.map(|v| v.evidence),
     }
 }
 
@@ -2241,6 +2270,7 @@ pub(crate) fn build_trial_record(
         exec,
         observations,
         extraction_answers,
+        None,
         invalidation,
         None,
     )
@@ -2265,6 +2295,7 @@ fn build_trial_record_with_allocator(
     exec: &AdapterTrialExecution,
     observations: Option<&serde_json::Value>,
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
+    w8_oracle_answers: Option<&BTreeMap<String, serde_json::Value>>,
     invalidation: &InvalidationState,
     allocator_override: Option<&str>,
 ) -> Layer3TrialRecord {
@@ -2275,6 +2306,7 @@ fn build_trial_record_with_allocator(
         exec,
         observations,
         extraction_answers,
+        w8_oracle_answers,
     );
     let delivery_timing = exec
         .output
@@ -2346,6 +2378,7 @@ fn build_trial_record_with_allocator(
             exec,
             allocator_override,
         )),
+        antibot_w8: w.antibot_w8,
     }
 }
 
@@ -2659,7 +2692,21 @@ fn evaluate_trial_verification(
     handled_verdict: Option<&crate::witness::handled::HandledTrialVerdict>,
     rendered_verdict: Option<&crate::witness::rendered::RenderedTrialVerdict>,
     raw_visit_verdict: Option<&crate::witness::raw_visit::RawVisitTrialVerdict>,
+    w8_verdict: Option<&crate::witness::antibot_w8::W8TrialVerdict>,
 ) -> (u64, u64, bool, bool, Option<String>) {
+    if let Some(v) = w8_verdict {
+        let err = adapter_ok.then(|| v.failure_reason.clone()).flatten();
+        if !v.eligibility.is_eligible() {
+            return (0, 0, false, false, err);
+        }
+        return (
+            v.verified_tasks,
+            v.false_success_count,
+            v.same_work_ok,
+            v.ok,
+            err,
+        );
+    }
     if let Some(v) = handled_verdict {
         return project_witness_verdict(
             adapter_ok,
@@ -4389,6 +4436,7 @@ done\n",
             external_service_charges: crate::views::ExternalServiceChargesView::not_applicable(),
             mean_extraction_f1: None,
             mean_extraction_rouge_lsum: None,
+            antibot_w8: None,
         }
     }
 

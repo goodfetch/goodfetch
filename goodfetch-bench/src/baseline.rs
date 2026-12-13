@@ -1624,6 +1624,7 @@ fn synthesize_baseline_0_layer3_trials(
                         version_track: Some(ComparisonVersionTrack::Functional),
                         ..TrialProvenance::default()
                     }),
+                    antibot_w8: None,
                 });
             }
         }

@@ -2647,6 +2647,7 @@ mod tests {
             rendered_lifetime: None,
             action_witness: None,
             provenance: None,
+            antibot_w8: None,
         }
     }
 

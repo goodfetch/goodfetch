@@ -114,6 +114,7 @@ fn make_trial(
             arm,
             CompileAxis::Peak,
         )),
+        antibot_w8: None,
     }
 }
 

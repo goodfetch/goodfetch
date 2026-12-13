@@ -1374,6 +1374,7 @@ fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Lay
         rendered_lifetime: None,
         action_witness: None,
         provenance: None,
+        antibot_w8: None,
     }
 }
 

@@ -1515,8 +1515,40 @@ fn lift_then_deferred_final_hide_then_restore_records_effective_final_hide_over_
         let mut disarmed = false;
         let mut saw_restored_css = false;
         let mut answered_click = false;
-        while !answered_click {
-            let cmd = h.next_command().await;
+        while !(answered_click && saw_deferred_sheet_answer) {
+            if sent_deferred_sheet
+                && pending_pointer_cmd.is_some()
+                && !h.sheets.runner_hidden().is_empty()
+            {
+                assert!(
+                    !saw_restored_css,
+                    "deferred main-frame sheet must not write CSS over CDP while lifted"
+                );
+                assert!(
+                    !saw_deferred_sheet_answer,
+                    "deferred main-frame sheet must not reply ANSWER(id=2) while lifted"
+                );
+                let lifted_snap = h.live.run.navigation_provenance.snapshot();
+                assert!(
+                    lifted_snap.get(&nav).is_none_or(|r| !r.consent_acted()),
+                    "EffectiveFinalHide must NOT be recorded while sheet is lifted"
+                );
+                if let Some(pointer_cmd) = pending_pointer_cmd.take() {
+                    h.played
+                        .send(&[replay::answer(
+                            &pointer_cmd,
+                            json!({ "result": { "type": "string", "value": "over" } }),
+                        )])
+                        .await;
+                }
+            }
+            let cmd = tokio::select! {
+                biased;
+                cmd = h.played.command() => cmd,
+                () = tokio::task::yield_now(), if sent_deferred_sheet && pending_pointer_cmd.is_some() => continue,
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            };
             match cmd["method"].as_str() {
                 Some("Runtime.evaluate") => {
                     h.played
@@ -1607,22 +1639,9 @@ fn lift_then_deferred_final_hide_then_restore_records_effective_final_hide_over_
                         if answer_id == Some(2) {
                             saw_deferred_sheet_answer = true;
                             assert!(
-                                !saw_restored_css,
-                                "deferred main-frame sheet must not write CSS over CDP while lifted"
+                                saw_restored_css,
+                                "deferred main-frame sheet must reply ANSWER(id=2) only after restore() writes CSS"
                             );
-                            let lifted_snap = h.live.run.navigation_provenance.snapshot();
-                            assert!(
-                                lifted_snap.get(&nav).is_none_or(|r| !r.consent_acted()),
-                                "EffectiveFinalHide must NOT be recorded while sheet is lifted"
-                            );
-                            if let Some(pointer_cmd) = pending_pointer_cmd.take() {
-                                h.played
-                                    .send(&[replay::answer(
-                                        &pointer_cmd,
-                                        json!({ "result": { "type": "string", "value": "over" } }),
-                                    )])
-                                    .await;
-                            }
                         } else if answer_id == Some(1) {
                             answered_click = true;
                         }
@@ -1746,5 +1765,782 @@ fn consent_check_off_does_not_defer_ordinary_while_wall_pending() {
         );
 
         h.finish().await;
+    });
+}
+
+/// Regression for Bug 2: on a multi-frame navigation where `Ordinary` is
+/// already claimed and the main frame emitted a witnessed `Action::Failed`
+/// while running its heuristic fallback, a sibling/subframe `Message::Settled`
+/// MUST NOT prematurely flush the main frame's `pending_failed_extra` into
+/// `ConsentExtra` and starve the real `[Failed, Hidden]` fallback.
+#[test]
+fn subframe_settled_does_not_flush_main_frame_pending_failed_extra() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+
+        // 1. Main frame + subframe on the same navigation `loader-mf`.
+        start_main_frame(&mut h, "loader-mf", WALL_URL, 201).await;
+        start_subframe(
+            &mut h,
+            "subframe-fast",
+            "sub-loader-fast",
+            "https://consent.test/sub",
+            202,
+        )
+        .await;
+
+        let nav = crate::navigation_provenance::NavigationKey::new(h.page_id.clone(), "loader-mf");
+        assert!(
+            h.live
+                .run
+                .navigation_provenance
+                .claim_ordinary(&nav)
+                .is_some()
+        );
+        h.live.run.navigation_provenance.record_witness(
+            &nav,
+            crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+                frame_id: FRAME.to_owned(),
+            },
+        );
+        h.played
+            .send(&[binding_called(
+                201,
+                &json!({
+                    "kind": "outcome",
+                    "url": WALL_URL,
+                    "action": "failed",
+                    "rule": "Onetrust",
+                    "verified": false,
+                }),
+            )])
+            .await;
+
+        // Fast/empty subframe settles while main frame is mid-fallback; probe
+        // sheet on subframe-fast synchronizes until Settled is processed.
+        h.played
+            .send(&[
+                binding_called(202, &json!({ "kind": "settled" })),
+                binding_called(202, &json!({ "kind": "sheet", "id": 99, "text": "" })),
+            ])
+            .await;
+        await_probe_sheet_answer(&mut h, 99).await;
+
+        // Subframe Settled MUST NOT have consumed ConsentExtra!
+        let mid_snap = h.live.run.navigation_provenance.snapshot();
+        assert_eq!(
+            mid_snap[&nav].consent_extra_entries, 0,
+            "sibling subframe Settled must not steal main frame's pending_failed_extra"
+        );
+
+        // Now main frame finishes fallback with Hidden + Settled.
+        settle_and_await_verdict(
+            &mut h,
+            "loader-mf",
+            &[
+                binding_called(
+                    201,
+                    &json!({
+                        "kind": "outcome",
+                        "url": WALL_URL,
+                        "action": "hidden",
+                        "rule": "heuristic",
+                    }),
+                ),
+                binding_called(201, &json!({ "kind": "settled" })),
+            ],
+        )
+        .await;
+
+        let final_snap = h.live.run.navigation_provenance.snapshot();
+        assert_eq!(final_snap[&nav].ordinary_entries, 1);
+        assert_eq!(final_snap[&nav].consent_extra_entries, 1);
+        assert_eq!(final_snap[&nav].outcomes.len(), 2);
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        h.finish().await;
+
+        let entries = read_provenance_entries(&env, &run_id);
+        let consent_entries: Vec<Value> = entries
+            .into_iter()
+            .filter(|entry| {
+                entry["action"] == json!("consent") && entry["loader_id"] == json!("loader-mf")
+            })
+            .collect();
+        assert_eq!(consent_entries.len(), 1, "{consent_entries:?}");
+        assert_eq!(
+            consent_entries[0]["answer"],
+            json!("hidden"),
+            "{consent_entries:?}"
+        );
+        assert_eq!(consent_entries[0]["slot"], json!("consent_extra"));
+        assert_eq!(
+            consent_entries[0]["outcomes"].as_array().map(Vec::len),
+            Some(2),
+            "ordered outcomes must retain [Failed, Hidden]: {consent_entries:?}"
+        );
+    });
+}
+
+/// Regression for Bug 1: when `Message::Sheet` returns `DeferredWhileLifted`
+/// while another frame's `click()` holds `Sheets::lift`, `answer()` must NOT
+/// reply `ANSWER(id=2, true)` prematurely before `restore()` writes the sheet
+/// over CDP and records `EffectiveFinalHide`. Sending `Message::Outcome(Hidden)`
+/// immediately upon receiving `ANSWER(id=2, true)` must record `Hidden` as a
+/// witnessed `ConsentExtra` intervention (never dropping it when `Ordinary` was
+/// already claimed, and never burning an unwitnessed `Ordinary` slot).
+#[expect(
+    clippy::too_many_lines,
+    reason = "drives cross-frame lift, deferred sheet, restore, and immediate Outcome(Hidden) over scripted CDP"
+)]
+#[test]
+fn deferred_sheet_while_lifted_witnesses_hidden_outcome_without_burning_ordinary() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+
+        h.played
+            .send(&[frame_navigated("loader-lift-hidden", WALL_URL)])
+            .await;
+        let create_main = h.next_command().await;
+        assert_eq!(create_main["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_main, 211).await;
+
+        let subframe_nav = replay::event(
+            "Page.frameNavigated",
+            json!({
+                "frame": {
+                    "id": "subframe-lift",
+                    "parentId": FRAME,
+                    "loaderId": "sub-loader-lift",
+                    "url": "https://consent.test/iframe",
+                    "domainAndRegistry": "consent.test",
+                    "securityOrigin": "https://consent.test",
+                    "mimeType": "text/html",
+                    "secureContextType": "Secure",
+                    "crossOriginIsolatedContextType": "NotIsolated",
+                    "gatedAPIFeatures": [],
+                },
+                "type": "Navigation",
+            }),
+        );
+        h.played.send(&[subframe_nav]).await;
+        let create_sub = h.next_command().await;
+        assert_eq!(create_sub["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create_sub, 212).await;
+
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-lift-hidden",
+        );
+        // Leave Ordinary deferred (not yet claimed): if Outcome(Hidden) ran
+        // before restore() witnessed EffectiveFinalHide, it would burn Ordinary
+        // with `witnessed_intervention: false` instead of claiming ConsentExtra.
+        h.live.run.navigation_provenance.defer_ordinary(
+            &nav,
+            crate::navigation_provenance::DeferredOrdinary {
+                session_id: h.session_id.0.clone(),
+                url: WALL_URL.to_owned(),
+                verdict: "passed",
+            },
+        );
+
+        // Start a click in subframe-lift; hold `pointer()` right after `sheets.lift()`.
+        h.played
+            .send(&[binding_called(
+                212,
+                &json!({ "kind": "click", "id": 1, "handle": 1 }),
+            )])
+            .await;
+
+        let mut sent_deferred_sheet = false;
+        let mut pending_pointer_cmd: Option<Value> = None;
+        let mut saw_restored_css = false;
+        let mut saw_sheet_answer = false;
+        let mut sent_hidden_outcome = false;
+        let mut disarmed = false;
+        let mut answered_click = false;
+
+        while !(answered_click && saw_sheet_answer) {
+            if sent_deferred_sheet
+                && pending_pointer_cmd.is_some()
+                && !h.sheets.runner_hidden().is_empty()
+            {
+                // `Documents::set` already processed the deferred main-frame
+                // sheet while lifted. Verify no CSS write, no EffectiveFinalHide
+                // witness, and no premature ANSWER(id=2) occurred while lifted,
+                // then release `pointer()` so the click finishes and restores.
+                assert!(
+                    !saw_restored_css,
+                    "deferred sheet must not write CSS while lifted"
+                );
+                assert!(
+                    !saw_sheet_answer,
+                    "ANSWER(id=2) must not be sent while sheet write is still deferred under lift"
+                );
+                let lifted_snap = h.live.run.navigation_provenance.snapshot();
+                assert!(
+                    !lifted_snap[&nav].consent_acted(),
+                    "EffectiveFinalHide must NOT be recorded while sheet is lifted"
+                );
+                if let Some(pointer_cmd) = pending_pointer_cmd.take() {
+                    h.played
+                        .send(&[replay::answer(
+                            &pointer_cmd,
+                            json!({ "result": { "type": "string", "value": "over" } }),
+                        )])
+                        .await;
+                }
+            }
+
+            let cmd = tokio::select! {
+                biased;
+                cmd = h.played.command() => cmd,
+                () = tokio::task::yield_now(), if sent_deferred_sheet && pending_pointer_cmd.is_some() => continue,
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            };
+
+            match cmd["method"].as_str() {
+                Some("Runtime.evaluate") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "result": { "type": "object", "objectId": "sub-handle-lift" } }),
+                        )])
+                        .await;
+                }
+                Some("DOM.getFrameOwner") => {
+                    h.played
+                        .send(&[replay::answer(&cmd, json!({ "backendNodeId": 42 }))])
+                        .await;
+                }
+                Some("DOM.scrollIntoViewIfNeeded" | "Input.dispatchMouseEvent") => {
+                    h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                Some("DOM.getBoxModel") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({
+                                "model": {
+                                    "content": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                    "padding": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                    "border": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                    "margin": [10.0, 20.0, 110.0, 20.0, 110.0, 120.0, 10.0, 120.0],
+                                    "width": 100,
+                                    "height": 100,
+                                }
+                            }),
+                        )])
+                        .await;
+                }
+                Some("Runtime.callFunctionOn") => {
+                    let fn_decl = cmd["params"]["functionDeclaration"]
+                        .as_str()
+                        .unwrap_or_default();
+                    if fn_decl.contains("this.check(") {
+                        let value = if disarmed {
+                            json!({ "result": { "type": "object", "value": { "state": "done" } } })
+                        } else {
+                            json!({ "result": { "type": "object", "value": { "state": "armed", "x": 20.0, "y": 30.0 } } })
+                        };
+                        h.played.send(&[replay::answer(&cmd, value)]).await;
+                    } else if fn_decl.contains("function pointer(") {
+                        if sent_deferred_sheet {
+                            h.played
+                                .send(&[replay::answer(
+                                    &cmd,
+                                    json!({ "result": { "type": "string", "value": "over" } }),
+                                )])
+                                .await;
+                        } else {
+                            sent_deferred_sheet = true;
+                            pending_pointer_cmd = Some(cmd);
+                            h.played
+                                .send(&[binding_called(
+                                    211,
+                                    &json!({
+                                        "kind": "sheet",
+                                        "id": 2,
+                                        "text": "#notice { display: none !important; }",
+                                    }),
+                                )])
+                                .await;
+                        }
+                    } else if fn_decl.contains("this.disarm()") {
+                        // Intercepted click so no DeliveredInput is recorded;
+                        // restore() is the sole source of EffectiveFinalHide.
+                        disarmed = true;
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "object", "value": { "state": "intercepted", "observed": "overlay" } } }),
+                            )])
+                            .await;
+                    } else if fn_decl.contains("function answer(") {
+                        let answer_id = cmd["params"]["arguments"][0]["value"]["id"].as_u64();
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                        if answer_id == Some(2) {
+                            saw_sheet_answer = true;
+                            // Immediately emit Outcome(Hidden) right after ANSWER(id=2),
+                            // matching runner.js:610-611.
+                            sent_hidden_outcome = true;
+                            h.played
+                                .send(&[binding_called(
+                                    211,
+                                    &json!({
+                                        "kind": "outcome",
+                                        "url": WALL_URL,
+                                        "action": "hidden",
+                                        "rule": "heuristic",
+                                    }),
+                                )])
+                                .await;
+                            if let Some(pointer_cmd) = pending_pointer_cmd.take() {
+                                h.played
+                                    .send(&[replay::answer(
+                                        &pointer_cmd,
+                                        json!({ "result": { "type": "string", "value": "over" } }),
+                                    )])
+                                    .await;
+                            }
+                        } else if answer_id == Some(1) {
+                            answered_click = true;
+                        }
+                    } else {
+                        h.played
+                            .send(&[replay::answer(
+                                &cmd,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                    }
+                }
+                Some("CSS.createStyleSheet") => {
+                    h.played
+                        .send(&[replay::answer(
+                            &cmd,
+                            json!({ "styleSheetId": "s-lift-hidden" }),
+                        )])
+                        .await;
+                }
+                Some("CSS.setStyleSheetText") => {
+                    if cmd["params"]["text"] == "#notice { display: none !important; }" {
+                        saw_restored_css = true;
+                    }
+                    h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                other => panic!("unexpected CDP command: {other:?} ({cmd})"),
+            }
+        }
+
+        assert!(saw_restored_css);
+        assert!(sent_hidden_outcome);
+
+        // Settle main frame so Outcome(Hidden) is guaranteed to have finished recording.
+        h.walls.detected_for("loader-lift-hidden");
+        let clock = h.live.run.identity.clock();
+        {
+            let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+            tokio::pin!(verdict_fut);
+            h.played
+                .send(&[binding_called(211, &json!({ "kind": "settled" }))])
+                .await;
+            let ended = tokio::select! {
+                biased;
+                ended = &mut verdict_fut => ended,
+                () = &mut h.engine => panic!("engine ended unexpectedly"),
+                () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+            };
+            assert!(ended);
+        }
+
+        let snap = h.live.run.navigation_provenance.snapshot();
+        let record = &snap[&nav];
+        assert!(record.consent_acted());
+        assert_eq!(
+            record.ordinary_entries, 0,
+            "witnessed Hidden must NOT burn the deferred Ordinary slot"
+        );
+        assert_eq!(
+            record.consent_extra_entries, 1,
+            "witnessed Hidden must claim ConsentExtra after restore() writes CSS"
+        );
+        assert!(!record.proves_visitor_choice());
+        assert!(
+            h.live
+                .run
+                .navigation_provenance
+                .flush_deferred_ordinary(&nav)
+                .is_some(),
+            "deferred Ordinary must remain intact for built-in detector verdict"
+        );
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        h.finish().await;
+
+        let entries = read_provenance_entries(&env, &run_id);
+        let hidden_entries: Vec<Value> = entries
+            .into_iter()
+            .filter(|entry| {
+                entry["action"] == json!("consent")
+                    && entry["loader_id"] == json!("loader-lift-hidden")
+            })
+            .collect();
+        assert_eq!(hidden_entries.len(), 1);
+        assert_eq!(hidden_entries[0]["answer"], json!("hidden"));
+        assert_eq!(hidden_entries[0]["slot"], json!("consent_extra"));
+        assert_eq!(hidden_entries[0]["witnessed_intervention"], json!(true));
+        assert_eq!(hidden_entries[0]["proves_visitor_choice"], json!(false));
+    });
+}
+
+async fn start_main_frame(h: &mut Harness, loader: &str, url: &str, context: i64) {
+    h.played.send(&[frame_navigated(loader, url)]).await;
+    let create = h.next_command().await;
+    assert_eq!(create["method"], "Page.createIsolatedWorld");
+    h.answer_bind_and_start(&create, context).await;
+}
+
+async fn start_subframe(h: &mut Harness, frame_id: &str, loader: &str, url: &str, context: i64) {
+    let nav = replay::event(
+        "Page.frameNavigated",
+        json!({
+            "frame": {
+                "id": frame_id,
+                "parentId": FRAME,
+                "loaderId": loader,
+                "url": url,
+                "domainAndRegistry": "consent.test",
+                "securityOrigin": "https://consent.test",
+                "mimeType": "text/html",
+                "secureContextType": "Secure",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation",
+        }),
+    );
+    h.played.send(&[nav]).await;
+    let create = h.next_command().await;
+    assert_eq!(create["method"], "Page.createIsolatedWorld");
+    h.answer_bind_and_start(&create, context).await;
+}
+
+async fn await_probe_sheet_answer(h: &mut Harness, id: i64) {
+    loop {
+        let cmd = h.next_command().await;
+        if cmd["method"] == "Runtime.callFunctionOn"
+            && cmd["params"]["arguments"][0]["value"]["id"] == json!(id)
+        {
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "boolean", "value": true } }),
+                )])
+                .await;
+            break;
+        }
+        h.played.send(&[replay::answer(&cmd, json!({}))]).await;
+    }
+}
+
+async fn settle_and_await_verdict(h: &mut Harness, loader: &str, events: &[Value]) {
+    h.walls.detected_for(loader);
+    let clock = h.live.run.identity.clock();
+    let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+    tokio::pin!(verdict_fut);
+    h.played.send(events).await;
+    let ended = tokio::select! {
+        biased;
+        ended = &mut verdict_fut => ended,
+        () = &mut h.engine => panic!("engine ended unexpectedly"),
+        () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+    };
+    assert!(ended);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture reads provenance.jsonl after h.finish()"
+)]
+fn read_provenance_entries(env: &TestEnv, run_id: &goodfetch_protocol::run::RunId) -> Vec<Value> {
+    let version = goodfetch_protocol::connection::ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+        .expect("invariant: package version parses");
+    let prov_path = goodfetch_engine::home::Home::new(env.home().to_owned())
+        .runs(&version)
+        .join(run_id.as_str())
+        .join(goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+    let text = std::fs::read_to_string(&prov_path)
+        .unwrap_or_else(|err| panic!("provenance.jsonl missing at {}: {err}", prov_path.display()));
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+/// Regression for Bug 3: a late `recheck()`/`restart()` pass after the first
+/// `Message::Settled` flushes witnessed `Failed` into `ConsentExtra` when a
+/// post-pass `Message::Settled` arrives (emitted by `runner.js` when
+/// `pendingFailed` is unresolved).
+#[test]
+fn late_recheck_failed_flushes_on_second_settled() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+
+        start_main_frame(&mut h, "loader-late-settle", WALL_URL, 221).await;
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-late-settle",
+        );
+        assert!(
+            h.live
+                .run
+                .navigation_provenance
+                .claim_ordinary(&nav)
+                .is_some()
+        );
+
+        settle_and_await_verdict(
+            &mut h,
+            "loader-late-settle",
+            &[binding_called(221, &json!({ "kind": "settled" }))],
+        )
+        .await;
+
+        h.live.run.navigation_provenance.record_witness(
+            &nav,
+            crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+                frame_id: FRAME.to_owned(),
+            },
+        );
+        h.played
+            .send(&[
+                binding_called(
+                    221,
+                    &json!({
+                        "kind": "outcome",
+                        "url": WALL_URL,
+                        "action": "failed",
+                        "rule": "Onetrust",
+                        "verified": false,
+                    }),
+                ),
+                binding_called(221, &json!({ "kind": "settled" })),
+                binding_called(221, &json!({ "kind": "sheet", "id": 77, "text": "" })),
+            ])
+            .await;
+        await_probe_sheet_answer(&mut h, 77).await;
+
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].consent_extra_entries,
+            1
+        );
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        h.finish().await;
+
+        let entries = read_provenance_entries(&env, &run_id);
+        let matches: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| {
+                entry["action"] == json!("consent")
+                    && entry["loader_id"] == json!("loader-late-settle")
+                    && entry["answer"] == json!("failed")
+            })
+            .collect();
+        assert_eq!(matches.len(), 1, "{entries:?}");
+        assert_eq!(matches[0]["slot"], json!("consent_extra"));
+        assert_eq!(matches[0]["witnessed_intervention"], json!(true));
+    });
+}
+
+/// Regression for Bug 3: navigating away to a new main-frame document before
+/// `Settled` flushes any pending witnessed `Failed` outcome from the replaced
+/// navigation into `ConsentExtra`.
+#[test]
+fn late_recheck_failed_flushes_on_next_navigation() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+
+        start_main_frame(&mut h, "loader-late-nav-away", WALL_URL, 222).await;
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-late-nav-away",
+        );
+        assert!(
+            h.live
+                .run
+                .navigation_provenance
+                .claim_ordinary(&nav)
+                .is_some()
+        );
+        h.live.run.navigation_provenance.record_witness(
+            &nav,
+            crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+                frame_id: FRAME.to_owned(),
+            },
+        );
+        h.played
+            .send(&[
+                binding_called(
+                    222,
+                    &json!({
+                        "kind": "outcome",
+                        "url": WALL_URL,
+                        "action": "failed",
+                        "rule": "Cookiebot",
+                        "verified": false,
+                    }),
+                ),
+                frame_navigated("loader-next", WALL_URL),
+            ])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create, 223).await;
+
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].consent_extra_entries,
+            1,
+            "navigating main frame away must flush previous navigation's pending Failed"
+        );
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        h.finish().await;
+
+        let entries = read_provenance_entries(&env, &run_id);
+        let matches: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| {
+                entry["action"] == json!("consent")
+                    && entry["loader_id"] == json!("loader-late-nav-away")
+                    && entry["answer"] == json!("failed")
+            })
+            .collect();
+        assert_eq!(matches.len(), 1, "{entries:?}");
+        assert_eq!(matches[0]["slot"], json!("consent_extra"));
+        assert_eq!(matches[0]["witnessed_intervention"], json!(true));
+    });
+}
+
+/// Regression for Bug 4: releasing a page to the Spare pool under
+/// `SparePageMode::Live` (where `consent::listen` remains alive on the old
+/// document) fences late `Message::Outcome` calls on the released navigation
+/// so they can NEVER emit a 2nd `Ordinary` C4 entry for the pruned
+/// `NavigationKey`, while reusing the page for a new `PageId` and navigation
+/// still records cleanly.
+#[test]
+fn spare_live_release_fences_late_consent_outcome_from_second_ordinary() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+        let old_page_id = h.page_id.clone();
+
+        start_main_frame(&mut h, "loader-live-spare", WALL_URL, 231).await;
+        let old_nav = crate::navigation_provenance::NavigationKey::new(
+            old_page_id.clone(),
+            "loader-live-spare",
+        );
+        assert!(h.live.run.navigation_provenance.claim_ordinary(&old_nav).is_some());
+
+        // Release page into Spare pool (`SparePageMode::Live` keeps `consent::listen` running).
+        h.walls.new_document();
+        let drained = h
+            .live
+            .run
+            .navigation_provenance
+            .drain_and_prune_page(&old_page_id);
+        assert!(drained.is_empty());
+
+        let stale_outcome = binding_called(
+            231,
+            &json!({
+                "kind": "outcome",
+                "url": WALL_URL,
+                "action": "left",
+                "rule": "heuristic",
+            }),
+        );
+        // Late outcome arrives on the still-loaded old document while parked in Spare.
+        h.played.send(std::slice::from_ref(&stale_outcome)).await;
+
+        // Reuse Spare page for a fresh PageId (`page-reused-2`) and send one
+        // more stale message from ctx 231 before navigating to `loader-reused-2`.
+        let next_page_id = PageId("page-reused-2".to_owned());
+        h.owner.request_part().replace_request(next_page_id.clone());
+        h.walls.resume_from_spare();
+        h.played
+            .send(&[stale_outcome, frame_navigated("loader-reused-2", WALL_URL)])
+            .await;
+        let create2 = h.next_command().await;
+        assert_eq!(create2["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create2, 232).await;
+
+        settle_and_await_verdict(
+            &mut h,
+            "loader-reused-2",
+            &[
+                binding_called(
+                    232,
+                    &json!({
+                        "kind": "outcome",
+                        "url": WALL_URL,
+                        "action": "left",
+                        "rule": "heuristic",
+                    }),
+                ),
+                binding_called(232, &json!({ "kind": "settled" })),
+            ],
+        )
+        .await;
+
+        let snap = h.live.run.navigation_provenance.snapshot();
+        assert!(
+            !snap.contains_key(&old_nav),
+            "pruned old navigation must not be resurrected by late SparePageMode::Live outcomes"
+        );
+        let new_nav = crate::navigation_provenance::NavigationKey::new(
+            next_page_id,
+            "loader-reused-2",
+        );
+        assert_eq!(snap[&new_nav].ordinary_entries, 1);
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        h.finish().await;
+
+        let entries = read_provenance_entries(&env, &run_id);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["loader_id"] != json!("loader-live-spare")),
+            "late outcome after SparePageMode::Live release must emit zero Provenance entries: {entries:?}"
+        );
+        let fresh_entries: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| {
+                entry["action"] == json!("consent") && entry["loader_id"] == json!("loader-reused-2")
+            })
+            .collect();
+        assert_eq!(fresh_entries.len(), 1);
+        assert_eq!(fresh_entries[0]["slot"], json!("ordinary"));
     });
 }

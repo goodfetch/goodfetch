@@ -98,24 +98,36 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
       waiting.set(requests, resolve);
       send({ ...message, id: requests });
     });
-  const report = (outcome) => send({ kind: "outcome", url: location.href, ...outcome });
+  const report = (outcome) => {
+    pendingFailed = outcome.action === "failed";
+    send({ kind: "outcome", url: location.href, ...outcome });
+  };
 
   // The document's first detection pass and wall test, which the engine
   // waits on (ADR 0048): `detected` once the pass found a vendor's prompt, a
   // pre-hide rule's or a prompt the heuristics know, and `settled` once the
   // pass ended, so a navigation's call waits for the verdict and live hiding
-  // starts only after it.
+  // starts only after it. A later pass (`recheck()` / `restart()`) emits
+  // `settled` again only when it left an unresolved `failed` outcome with no
+  // fallback so the engine flushes `ConsentExtra` without adding traffic on
+  // ordinary passes.
   let firstDetected = false;
   let firstSettled = false;
+  let pendingFailed = false;
   const detected = () => {
     if (firstDetected || firstSettled) return;
     firstDetected = true;
     send({ kind: "detected" });
   };
-  const settle = () => {
-    if (firstSettled) return;
-    firstSettled = true;
-    send({ kind: "settled" });
+  const settle = (generation) => {
+    if (!firstSettled) {
+      firstSettled = true;
+      pendingFailed = false;
+      send({ kind: "settled" });
+    } else if (pendingFailed && (generation === undefined || generation === passes)) {
+      pendingFailed = false;
+      send({ kind: "settled" });
+    }
   };
 
   // The invisible style sheet the engine keeps for this document: pre-hiding
@@ -373,7 +385,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
           if (answering) acting = true;
           else {
             report({ action: "left", rule: message.cmp });
-            settle();
+            settle(generation);
           }
           break;
         case "optOutResult":
@@ -390,7 +402,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
           if (generation !== passes) return;
           acting = false;
           report({ action: message.isCosmetic ? "hidden" : "refused", rule: message.cmp });
-          settle();
+          settle(generation);
           break;
         case "report":
           if (message.state.lifecycle === "optOutSucceeded") {
@@ -563,7 +575,7 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     try {
       await heuristicLook(generation);
     } finally {
-      settle();
+      settle(generation);
     }
   };
   const heuristicLook = async (generation) => {

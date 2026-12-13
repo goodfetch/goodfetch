@@ -997,3 +997,228 @@ fn late_witnessed_failed_without_fallback_flushes_into_consent_extra() {
     assert!(ledger.flush_pending_failed(&nav_fb).is_none());
     assert!(ledger.verify_q4().is_ok());
 }
+
+#[test]
+fn is_final_hide_sheet_caps_nested_at_rule_recursion_depth() {
+    let build_nested = |depth: usize, inner: &str| {
+        let mut css = String::new();
+        for _ in 0..depth {
+            css.push_str("@media screen { ");
+        }
+        css.push_str(inner);
+        for _ in 0..depth {
+            css.push_str(" }");
+        }
+        css
+    };
+
+    // Within cap (depth 32) still parses normally.
+    assert!(is_final_hide_sheet(&build_nested(
+        32,
+        "#cookie { display: none !important; }"
+    )));
+    // Past cap (depth 33 and deep nesting 256) skips safely without recursing or overflowing.
+    assert!(!is_final_hide_sheet(&build_nested(
+        33,
+        "#cookie { display: none !important; }"
+    )));
+    assert!(!is_final_hide_sheet(&build_nested(
+        256,
+        "#cookie { display: none !important; }"
+    )));
+    // Sibling rule following an over-deep block is still parsed cleanly.
+    let mut with_sibling = build_nested(64, "#cookie { display: none !important; }");
+    with_sibling.push_str(" #fallback { display: none !important; }");
+    assert!(is_final_hide_sheet(&with_sibling));
+}
+
+#[test]
+fn flush_pending_failed_for_frame_scopes_to_matching_frame() {
+    let ledger = NavigationProvenance::new();
+    let nav = key("p1", "l-mf");
+
+    assert!(ledger.claim_ordinary(&nav).is_some());
+    ledger.record_witness(
+        &nav,
+        RunnerInterventionWitness::DeliveredInput {
+            frame_id: "main".to_owned(),
+        },
+    );
+    assert_eq!(
+        ledger
+            .record_consent_outcome(
+                &nav,
+                "main".to_owned(),
+                "https://example.test/mf".to_owned(),
+                ConsentOutcomeKind::Failed,
+                "Onetrust".to_owned(),
+                ConsentVerification::Unverified,
+            )
+            .slot,
+        None
+    );
+
+    // Sibling subframe settling must NOT flush main's pending_failed_extra.
+    assert!(
+        ledger
+            .flush_pending_failed_for_frame(&nav, "subframe-1")
+            .is_none(),
+        "sibling frame Settled must not consume main frame's pending_failed_extra"
+    );
+    assert_eq!(ledger.snapshot()[&nav].consent_extra_entries, 0);
+
+    // Matching frame settling with no fallback flushes main's Failed into ConsentExtra.
+    let flushed = ledger
+        .flush_pending_failed_for_frame(&nav, "main")
+        .expect("matching frame Settled must flush its pending_failed_extra");
+    assert_eq!(flushed.failed.frame_id, "main");
+    assert_eq!(ledger.snapshot()[&nav].consent_extra_entries, 1);
+    assert!(ledger.verify_q4().is_ok());
+
+    // When two frames both have pending Failed, the first settling waits for the
+    // second so the second's fallback still gets ConsentExtra if it succeeds.
+    let nav2 = key("p1", "l-mf-both");
+    assert!(ledger.claim_ordinary(&nav2).is_some());
+    ledger.record_witness(
+        &nav2,
+        RunnerInterventionWitness::DeliveredInput {
+            frame_id: "main".to_owned(),
+        },
+    );
+    assert_eq!(
+        ledger
+            .record_consent_outcome(
+                &nav2,
+                "main".to_owned(),
+                "https://example.test/mf2".to_owned(),
+                ConsentOutcomeKind::Failed,
+                "Onetrust".to_owned(),
+                ConsentVerification::Unverified,
+            )
+            .slot,
+        None
+    );
+    assert_eq!(
+        ledger
+            .record_consent_outcome(
+                &nav2,
+                "subframe-1".to_owned(),
+                "https://example.test/sub".to_owned(),
+                ConsentOutcomeKind::Failed,
+                "Cookiebot".to_owned(),
+                ConsentVerification::Unverified,
+            )
+            .slot,
+        None
+    );
+    assert!(
+        ledger
+            .flush_pending_failed_for_frame(&nav2, "subframe-1")
+            .is_none(),
+        "settling subframe must wait while main still has pending Failed"
+    );
+    let d_hidden = ledger.record_consent_outcome(
+        &nav2,
+        "main".to_owned(),
+        "https://example.test/mf2".to_owned(),
+        ConsentOutcomeKind::Hidden,
+        "heuristic".to_owned(),
+        ConsentVerification::Unknown,
+    );
+    assert_eq!(d_hidden.slot, Some(ProvenanceSlot::ConsentExtra));
+    assert_eq!(d_hidden.ordered_outcomes.len(), 3);
+    assert!(ledger.flush_pending_failed(&nav2).is_none());
+    assert!(ledger.verify_q4().is_ok());
+}
+
+#[test]
+fn late_outcome_after_prune_page_cannot_emit_second_ordinary_entry() {
+    let ledger = NavigationProvenance::new();
+    let page = PageId("page-pruned-late".to_owned());
+    let nav = NavigationKey::new(page.clone(), "loader-1");
+
+    // Ordinary claimed once while page was open.
+    assert!(ledger.claim_ordinary(&nav).is_some());
+    assert_eq!(ledger.snapshot()[&nav].ordinary_entries, 1);
+
+    // Page closes / releases to spare pool and is pruned.
+    ledger.prune_page(&page);
+    assert!(!ledger.snapshot().contains_key(&nav));
+
+    // A late or in-flight `recorded()` or `claim_ordinary()` for the pruned
+    // page MUST NOT recreate a zeroed NavigationRecord or emit a 2nd Ordinary.
+    let late = ledger.record_consent_outcome(
+        &nav,
+        "main".to_owned(),
+        "https://example.test/late".to_owned(),
+        ConsentOutcomeKind::Left,
+        "heuristic".to_owned(),
+        ConsentVerification::Unknown,
+    );
+    assert_eq!(
+        late.slot, None,
+        "late outcome after prune_page must never emit a 2nd Ordinary entry"
+    );
+    assert!(
+        ledger.claim_ordinary(&nav).is_none(),
+        "claim_ordinary after prune_page must never emit a 2nd Ordinary entry"
+    );
+    assert!(
+        !ledger.snapshot().contains_key(&nav),
+        "pruned page must not be resurrected into ledger records"
+    );
+
+    // drain_and_prune_page atomically flushes both pending_ordinary and
+    // pending_failed_extra before pruning and tombstoning, and second call is a no-op.
+    let page2 = PageId("page-drain-prune".to_owned());
+    let nav_ord = NavigationKey::new(page2.clone(), "loader-ord");
+    let nav_fail = NavigationKey::new(page2.clone(), "loader-fail");
+    ledger.defer_ordinary(
+        &nav_ord,
+        DeferredOrdinary {
+            session_id: "s1".to_owned(),
+            url: "https://example.test/ord".to_owned(),
+            verdict: "passed",
+        },
+    );
+    assert!(ledger.claim_ordinary(&nav_fail).is_some());
+    ledger.record_witness(
+        &nav_fail,
+        RunnerInterventionWitness::DeliveredInput {
+            frame_id: "main".to_owned(),
+        },
+    );
+    assert_eq!(
+        ledger
+            .record_consent_outcome(
+                &nav_fail,
+                "main".to_owned(),
+                "https://example.test/fail".to_owned(),
+                ConsentOutcomeKind::Failed,
+                "Onetrust".to_owned(),
+                ConsentVerification::Unverified,
+            )
+            .slot,
+        None
+    );
+
+    let drained = ledger.drain_and_prune_page(&page2);
+    assert_eq!(drained.ordinary.len(), 1);
+    assert_eq!(drained.ordinary[0].0, nav_ord);
+    assert_eq!(drained.failed.len(), 1);
+    assert_eq!(drained.failed[0].0, nav_fail);
+    assert!(ledger.drain_and_prune_page(&page2).is_empty());
+    assert_eq!(
+        ledger
+            .record_consent_outcome(
+                &nav_fail,
+                "main".to_owned(),
+                "https://example.test/fail".to_owned(),
+                ConsentOutcomeKind::Left,
+                "heuristic".to_owned(),
+                ConsentVerification::Unknown,
+            )
+            .slot,
+        None
+    );
+}

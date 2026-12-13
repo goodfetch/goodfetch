@@ -95,8 +95,8 @@ impl Sessions {
                 }
                 self.index.remove_page(&page_id);
                 drop(state);
-                run.navigation_provenance.prune_page(&page_id);
-                self.close_page_owners(&[page_id]);
+                self.close_page_owners(std::slice::from_ref(&page_id));
+                crate::recovery::flush_and_prune_page_provenance(run, &page_id).await;
             }
             // A crashed page releases what is left, its admission and its
             // place in its browser, and stays `Crashed`: its later calls
@@ -133,8 +133,8 @@ impl Sessions {
             self.index.remove_page(&page_id);
         }
         drop(state);
-        run.navigation_provenance.prune_page(&page_id);
-        self.close_page_owners(&[page_id]);
+        self.close_page_owners(std::slice::from_ref(&page_id));
+        crate::recovery::flush_and_prune_page_provenance(run, &page_id).await;
     }
 
     /// The Session `open` takes the loss `lost` of its browser `browser`: a

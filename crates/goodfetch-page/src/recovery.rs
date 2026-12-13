@@ -700,6 +700,35 @@ pub(crate) async fn flush_deferred_provenance(
     }
 }
 
+pub(crate) use crate::navigation_provenance::PrunedPageProvenance;
+
+/// Writes any pending deferred ordinary or witnessed-failed Provenance entries
+/// drained from [`NavigationProvenance::drain_and_prune_page`] to `run.trace`,
+/// doing zero work when `pruned` is empty (ADR 0140 Q4 & E5).
+pub(crate) async fn emit_pruned_page_provenance(run: &BrowserRun, pruned: PrunedPageProvenance) {
+    for (key, deferred, site_prefs) in pruned.ordinary {
+        trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+            build_weakly_checked_entry(&key, &deferred, site_prefs.as_ref())
+        })
+        .await;
+    }
+    for (key, flushed) in pruned.failed {
+        trace::counted_provenance_with(run, Row::NavigationProvenanceEntries, || {
+            crate::navigation_provenance::build_flushed_failed_consent_entry(&key, &flushed)
+        })
+        .await;
+    }
+}
+
+/// Atomically drains pending Provenance entries, removes `page_id`'s records,
+/// tombstones `page_id`, and writes any drained entries to `run.trace`.
+pub(crate) async fn flush_and_prune_page_provenance(run: &BrowserRun, page_id: &PageId) {
+    let pruned = run.navigation_provenance.drain_and_prune_page(page_id);
+    if !pruned.is_empty() {
+        emit_pruned_page_provenance(run, pruned).await;
+    }
+}
+
 /// Dispatches a Wall detected during Page check or built-in detection into
 /// `walls::handle_detected_wall` without duplicating the wiring.
 async fn observe_detected_wall(

@@ -3248,12 +3248,13 @@ impl Sessions {
             self.index.ended(session, open);
         }
         // Its pages go once the index no longer names it: a page kept
-        // meanwhile is among them.
+        // meanwhile is among them. Close owners first to fence `consent::listen`,
+        // then flush any pending provenance and prune/tombstone each page.
         let ended_pages = open.pages.end();
-        for page_id in &ended_pages {
-            open.run.navigation_provenance.prune_page(page_id);
-        }
         self.page_owners.close(&ended_pages);
+        for page_id in &ended_pages {
+            crate::recovery::flush_and_prune_page_provenance(&open.run, page_id).await;
+        }
         open.interception.close();
         open.seat.release_provider_permit().await;
         if open.life.pooled() {
@@ -3483,10 +3484,13 @@ impl Sessions {
         }
         // Remove the released Page ID from the open-page tables synchronously
         // so any subsequent call on the old Page ID immediately raises `closed`.
+        // Fence `consent::listen` via `new_document()` BEFORE draining/pruning
+        // so an idle `SparePageMode::Live` document cannot race a late outcome.
         let _ = self.index.remove_page(page_id);
         let _ = self.page_owners.take(page_id);
-        open.run.navigation_provenance.prune_page(page_id);
-        spare::park_spare_page(&open, &page, page_id, options);
+        page.owner.consent_walls().new_document();
+        let pruned = open.run.navigation_provenance.drain_and_prune_page(page_id);
+        spare::park_spare_page(&open, &page, page_id, options, pruned);
     }
 
     /// Tries to take the newest healthy Spare page from `open` (`session`) for
@@ -3512,6 +3516,7 @@ impl Sessions {
             .page
             .for_next_request(owner.clone(), Arc::clone(&page_check));
         owner.request_part().replace_request(next.clone());
+        owner.consent_walls().resume_from_spare();
         owner.events().replace_observer(observer);
         spare
             .page

@@ -22,7 +22,7 @@
 //! Q4 verifier, JSONL parser, and CSS/snippet classifiers), kept together so
 //! slot accounting and witness validation share one source of truth.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::ops::Bound;
 use std::sync::Arc;
@@ -271,6 +271,25 @@ pub struct FlushedFailedConsent {
     pub ordered_outcomes: Vec<ConsentOutcomeRecord>,
 }
 
+/// Pending deferred ordinary and witnessed-failed Provenance entries drained
+/// atomically when a Page closes or is released to the Spare pool.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrunedPageProvenance {
+    /// Deferred built-in detector ordinary entries whose `Ordinary` slot was
+    /// still unclaimed at teardown.
+    pub ordinary: Vec<(NavigationKey, DeferredOrdinary, Option<SitePreferencesNote>)>,
+    /// Deferred witnessed `Failed` consent entries whose `ConsentExtra` slot
+    /// was still unclaimed at teardown.
+    pub failed: Vec<(NavigationKey, FlushedFailedConsent)>,
+}
+
+impl PrunedPageProvenance {
+    /// Whether no pending Provenance entries needed flushing at teardown.
+    pub fn is_empty(&self) -> bool {
+        self.ordinary.is_empty() && self.failed.is_empty()
+    }
+}
+
 /// Per-navigation Provenance accounting record maintained by
 /// [`NavigationProvenance`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -299,9 +318,11 @@ pub struct NavigationRecord {
     pub site_preferences: Option<SitePreferencesNote>,
     /// Deferred built-in detector judgement waiting for `consent_verdict`.
     pending_ordinary: Option<DeferredOrdinary>,
-    /// Deferred witnessed `Failed` outcome waiting for either a fallback or
-    /// settlement so it can claim `ConsentExtra` without starving `Failed -> Hidden`.
-    pending_failed_extra: Option<PendingFailedConsent>,
+    /// Deferred witnessed `Failed` outcomes keyed by `frame_id`, waiting for
+    /// either a fallback or settlement so they can claim `ConsentExtra` without
+    /// starving `Failed -> Hidden` or letting a sibling frame's `Settled` steal
+    /// another frame's pending fallback.
+    pending_failed_extra: BTreeMap<String, PendingFailedConsent>,
     /// Monotonic highest sheet order applied per frame for `EffectiveFinalHide`
     /// witness updates, preventing an earlier concurrent task returning late
     /// from revoking or overwriting a newer sheet's witness.
@@ -311,8 +332,8 @@ pub struct NavigationRecord {
 impl NavigationRecord {
     /// Whether this navigation holds an active deferred Provenance entry that
     /// eviction should preserve over settled entries.
-    const fn has_pending(&self) -> bool {
-        self.pending_ordinary.is_some() || self.pending_failed_extra.is_some()
+    fn has_pending(&self) -> bool {
+        self.pending_ordinary.is_some() || !self.pending_failed_extra.is_empty()
     }
     /// Whether the Consent prompt runner actually acted on this navigation
     /// (at least one qualifying [`RunnerInterventionWitness`] was witnessed).
@@ -444,6 +465,12 @@ const MAX_RECORDS_PER_PAGE: usize = 32;
 /// entire Run before oldest settled navigations are evicted (ADR 0040).
 const MAX_RECORDS_PER_RUN: usize = 4096;
 
+/// Maximum closed/released `PageId` tombstones retained concurrently per Run
+/// so late or in-flight `recorded()` calls after `prune_page` cannot resurrect
+/// a zeroed `NavigationRecord` or emit a 2nd `Ordinary` C4 entry while memory
+/// stays strictly bounded (ADR 0040, ADR 0140 Q4).
+const MAX_CLOSED_PAGES: usize = 4096;
+
 #[derive(Clone, Debug)]
 struct LedgerEntry {
     last_touched: u64,
@@ -455,6 +482,8 @@ struct Ledger {
     records: BTreeMap<NavigationKey, LedgerEntry>,
     order: VecDeque<(u64, NavigationKey)>,
     next_seq: u64,
+    closed_pages: BTreeSet<PageId>,
+    closed_pages_order: VecDeque<PageId>,
 }
 
 impl Ledger {
@@ -578,18 +607,67 @@ impl Ledger {
         }
     }
 
-    fn prune_page(&mut self, page_id: &PageId) {
+    fn is_closed(&self, page_id: &PageId) -> bool {
+        self.closed_pages.contains(page_id)
+    }
+
+    fn tombstone_page(&mut self, page_id: &PageId) {
+        if self.closed_pages.insert(page_id.clone()) {
+            self.closed_pages_order.push_back(page_id.clone());
+            while self.closed_pages_order.len() > MAX_CLOSED_PAGES {
+                if let Some(evicted) = self.closed_pages_order.pop_front() {
+                    self.closed_pages.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    fn drain_and_prune_page(&mut self, page_id: &PageId) -> PrunedPageProvenance {
         let start = NavigationKey::new(page_id.clone(), String::new());
-        let victims: Vec<NavigationKey> = self
+        let mut pruned = PrunedPageProvenance::default();
+        let mut victims = Vec::new();
+        for (key, entry) in self
             .records
-            .range((Bound::Included(start), Bound::Unbounded))
-            .take_while(|(k, _)| &k.page_id == page_id)
-            .map(|(k, _)| k.clone())
-            .collect();
+            .range_mut((Bound::Included(start), Bound::Unbounded))
+        {
+            if &key.page_id != page_id {
+                break;
+            }
+            if let Some(deferred) = entry.record.pending_ordinary.take()
+                && entry.record.ordinary_entries == 0
+            {
+                entry.record.ordinary_entries = 1;
+                pruned.ordinary.push((
+                    key.clone(),
+                    deferred,
+                    entry.record.site_preferences.clone(),
+                ));
+            }
+            if let Some((_, failed)) = entry.record.pending_failed_extra.pop_last() {
+                entry.record.pending_failed_extra.clear();
+                if entry.record.consent_acted() && entry.record.consent_extra_entries == 0 {
+                    entry.record.consent_extra_entries = 1;
+                    pruned.failed.push((
+                        key.clone(),
+                        FlushedFailedConsent {
+                            failed,
+                            ordered_outcomes: entry.record.outcomes.clone(),
+                        },
+                    ));
+                }
+            }
+            victims.push(key.clone());
+        }
         for victim in victims {
             self.records.remove(&victim);
         }
+        self.tombstone_page(page_id);
         self.compact_order_if_needed();
+        pruned
+    }
+
+    fn prune_page(&mut self, page_id: &PageId) {
+        let _ = self.drain_and_prune_page(page_id);
     }
 }
 
@@ -616,8 +694,16 @@ impl NavigationProvenance {
         Self::default()
     }
 
-    /// Prunes all navigation provenance records belonging to `page_id` once
-    /// the Page closes or is released back to the spare pool.
+    /// Atomically drains any unflushed deferred ordinary and witnessed-failed
+    /// Provenance entries for `page_id`, removes `page_id`'s records, and
+    /// tombstones `page_id` so late or in-flight calls cannot resurrect a
+    /// zeroed `NavigationRecord` or emit a 2nd `Ordinary` C4 entry.
+    pub fn drain_and_prune_page(&self, page_id: &PageId) -> PrunedPageProvenance {
+        self.ledger.lock().drain_and_prune_page(page_id)
+    }
+
+    /// Prunes and tombstones all navigation provenance records belonging to
+    /// `page_id` once the Page closes or is released back to the spare pool.
     pub fn prune_page(&self, page_id: &PageId) {
         self.ledger.lock().prune_page(page_id);
     }
@@ -626,16 +712,20 @@ impl NavigationProvenance {
     /// ordinary navigation entry can carry it without emitting a duplicate C4
     /// event.
     pub fn attach_site_preferences(&self, key: &NavigationKey, note: SitePreferencesNote) {
-        self.ledger.lock().touch_or_insert(key).site_preferences = Some(note);
+        let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return;
+        }
+        ledger.touch_or_insert(key).site_preferences = Some(note);
     }
 
     /// Records a qualifying runner intervention witness on `key`.
     pub fn record_witness(&self, key: &NavigationKey, witness: RunnerInterventionWitness) {
-        self.ledger
-            .lock()
-            .touch_or_insert(key)
-            .witnesses
-            .push(witness);
+        let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return;
+        }
+        ledger.touch_or_insert(key).witnesses.push(witness);
     }
 
     /// Applies an ordered `EffectiveFinalHide` witness update for `frame_id` on
@@ -650,6 +740,9 @@ impl NavigationProvenance {
         is_final_hide: bool,
     ) {
         let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return;
+        }
         if !is_final_hide && order.is_none() && !ledger.records.contains_key(key) {
             return;
         }
@@ -712,29 +805,31 @@ impl NavigationProvenance {
         if event.actor == ProvenanceActor::Runner {
             return;
         }
-        self.ledger
-            .lock()
-            .touch_or_insert(key)
-            .non_runner_events
-            .push(event);
+        let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return;
+        }
+        ledger.touch_or_insert(key).non_runner_events.push(event);
     }
 
     /// Records a Filter-list retry Provenance entry on `key`, strictly separate
     /// from C4's ordinary and consent bounds.
     pub fn record_filter_list_retry(&self, key: &NavigationKey) {
-        self.ledger
-            .lock()
-            .touch_or_insert(key)
-            .filter_list_retry_entries += 1;
+        let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return;
+        }
+        ledger.touch_or_insert(key).filter_list_retry_entries += 1;
     }
 
     /// Records a learned-off `blocking_off` Provenance entry on `key`, strictly
     /// separate from C4's ordinary and consent bounds.
     pub fn record_filter_list_learned(&self, key: &NavigationKey) {
-        self.ledger
-            .lock()
-            .touch_or_insert(key)
-            .filter_list_learned_entries += 1;
+        let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return;
+        }
+        ledger.touch_or_insert(key).filter_list_learned_entries += 1;
     }
 
     /// Defers the built-in detector's ordinary C4 entry on `key` until
@@ -742,6 +837,9 @@ impl NavigationProvenance {
     /// `Wall`, `Failed`) can claim the single ordinary slot.
     pub fn defer_ordinary(&self, key: &NavigationKey, deferred: DeferredOrdinary) {
         let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return;
+        }
         let record = ledger.touch_or_insert(key);
         if record.ordinary_entries == 0 {
             record.pending_ordinary = Some(deferred);
@@ -753,6 +851,9 @@ impl NavigationProvenance {
     /// `None` when `ordinary_entries` is already `1`.
     pub fn claim_ordinary(&self, key: &NavigationKey) -> Option<Option<SitePreferencesNote>> {
         let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return None;
+        }
         let record = ledger.touch_or_insert(key);
         record.pending_ordinary = None;
         if record.ordinary_entries == 0 {
@@ -836,6 +937,15 @@ impl NavigationProvenance {
         verification: ConsentVerification,
     ) -> ConsentEmissionDecision {
         let mut ledger = self.ledger.lock();
+        if ledger.is_closed(&key.page_id) {
+            return ConsentEmissionDecision {
+                slot: None,
+                witnessed_intervention: false,
+                proves_visitor_choice: false,
+                ordered_outcomes: Vec::new(),
+                site_preferences: None,
+            };
+        }
         let record = ledger.touch_or_insert(key);
         let witnessed_intervention = record.consent_acted();
         let has_choice_witness = record
@@ -866,23 +976,26 @@ impl NavigationProvenance {
             if record.ordinary_entries == 0 {
                 record.ordinary_entries = 1;
                 record.pending_ordinary = None;
-                record.pending_failed_extra = None;
+                record.pending_failed_extra.clear();
                 Some(ProvenanceSlot::Ordinary)
             } else {
                 if witnessed_intervention && record.consent_extra_entries == 0 {
-                    record.pending_failed_extra = Some(PendingFailedConsent {
-                        frame_id,
-                        document_url,
-                        rule,
-                        verification,
-                    });
+                    record.pending_failed_extra.insert(
+                        frame_id.clone(),
+                        PendingFailedConsent {
+                            frame_id,
+                            document_url,
+                            rule,
+                            verification,
+                        },
+                    );
                 }
                 None
             }
         } else if witnessed_intervention {
             if record.consent_extra_entries == 0 {
                 record.consent_extra_entries = 1;
-                record.pending_failed_extra = None;
+                record.pending_failed_extra.clear();
                 Some(ProvenanceSlot::ConsentExtra)
             } else {
                 None
@@ -906,13 +1019,44 @@ impl NavigationProvenance {
         }
     }
 
-    /// Flushes a deferred witnessed `Action::Failed` consent outcome on `key`
-    /// into [`ProvenanceSlot::ConsentExtra`] when no fallback claimed that slot
-    /// and a qualifying witness is still present (`consent_acted() == true`).
+    /// Flushes a deferred witnessed `Action::Failed` consent outcome belonging
+    /// specifically to `frame_id` on `key` when that frame settles or detaches.
+    /// A sibling frame with no pending `Failed` returns `None` without touching
+    /// another frame's entry; if another frame on `key` is still mid-fallback
+    /// after its own witnessed `Failed`, returns `None` so that frame's
+    /// fallback or settlement decides `ConsentExtra` while `ordered_outcomes`
+    /// retains every failure.
+    pub fn flush_pending_failed_for_frame(
+        &self,
+        key: &NavigationKey,
+        frame_id: &str,
+    ) -> Option<FlushedFailedConsent> {
+        let mut ledger = self.ledger.lock();
+        let record = &mut ledger.records.get_mut(key)?.record;
+        let failed = record.pending_failed_extra.remove(frame_id)?;
+        if !record.pending_failed_extra.is_empty() {
+            return None;
+        }
+        if record.consent_acted() && record.consent_extra_entries == 0 {
+            record.consent_extra_entries = 1;
+            Some(FlushedFailedConsent {
+                failed,
+                ordered_outcomes: record.outcomes.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Flushes any deferred witnessed `Action::Failed` consent outcome across
+    /// all frames on `key` (used at navigation end / timeout) into
+    /// [`ProvenanceSlot::ConsentExtra`] when no fallback claimed that slot and
+    /// a qualifying witness is still present (`consent_acted() == true`).
     pub fn flush_pending_failed(&self, key: &NavigationKey) -> Option<FlushedFailedConsent> {
         let mut ledger = self.ledger.lock();
         let record = &mut ledger.records.get_mut(key)?.record;
-        let failed = record.pending_failed_extra.take()?;
+        let (_, failed) = record.pending_failed_extra.pop_last()?;
+        record.pending_failed_extra.clear();
         if record.consent_acted() && record.consent_extra_entries == 0 {
             record.consent_extra_entries = 1;
             Some(FlushedFailedConsent {
@@ -941,18 +1085,18 @@ impl NavigationProvenance {
             if &key.page_id != page_id {
                 break;
             }
-            if let Some(failed) = entry.record.pending_failed_extra.take()
-                && entry.record.consent_acted()
-                && entry.record.consent_extra_entries == 0
-            {
-                entry.record.consent_extra_entries = 1;
-                flushed.push((
-                    key.clone(),
-                    FlushedFailedConsent {
-                        failed,
-                        ordered_outcomes: entry.record.outcomes.clone(),
-                    },
-                ));
+            if let Some((_, failed)) = entry.record.pending_failed_extra.pop_last() {
+                entry.record.pending_failed_extra.clear();
+                if entry.record.consent_acted() && entry.record.consent_extra_entries == 0 {
+                    entry.record.consent_extra_entries = 1;
+                    flushed.push((
+                        key.clone(),
+                        FlushedFailedConsent {
+                            failed,
+                            ordered_outcomes: entry.record.outcomes.clone(),
+                        },
+                    ));
+                }
             }
         }
         flushed
@@ -1173,6 +1317,12 @@ pub fn build_flushed_failed_consent_entry(
     entry
 }
 
+/// Maximum nesting depth of CSS conditional/grouping at-rules (`@media`,
+/// `@supports`, `@layer`, `@container`, `@scope`, `@document`) walked by
+/// [`is_final_hide_sheet`] so adversarial nested input cannot overflow the
+/// call stack.
+const MAX_CSS_RULE_DEPTH: usize = 32;
+
 /// Whether CSS `text` sent in `Message::Sheet` contains an effective final
 /// hiding declaration (`display: none` or `visibility: hidden` winning within
 /// its rule block) inside a screen-applicable rule block with a non-empty
@@ -1188,7 +1338,7 @@ pub fn build_flushed_failed_consent_entry(
 pub fn is_final_hide_sheet(css: &str) -> bool {
     let tokens = tokenize_css(css);
     let mut pos = 0;
-    has_final_hide_in_rules(&tokens, &mut pos)
+    has_final_hide_in_rules(&tokens, &mut pos, 0)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1554,7 +1704,7 @@ fn declaration_block_hides(tokens: &[CssToken], pos: &mut usize) -> bool {
     display_state.hides() || visibility_state.hides()
 }
 
-fn has_final_hide_in_rules(tokens: &[CssToken], pos: &mut usize) -> bool {
+fn has_final_hide_in_rules(tokens: &[CssToken], pos: &mut usize, rule_depth: usize) -> bool {
     while *pos < tokens.len() {
         if tokens[*pos] == CssToken::RBrace {
             *pos += 1;
@@ -1597,8 +1747,10 @@ fn has_final_hide_in_rules(tokens: &[CssToken], pos: &mut usize) -> bool {
                 match &prelude[0] {
                     CssToken::AtKeyword(kw) => match kw.as_str() {
                         "media" => {
-                            if media_matches_screen(&prelude[1..]) {
-                                if has_final_hide_in_rules(tokens, pos) {
+                            if rule_depth < MAX_CSS_RULE_DEPTH
+                                && media_matches_screen(&prelude[1..])
+                            {
+                                if has_final_hide_in_rules(tokens, pos, rule_depth + 1) {
                                     return true;
                                 }
                             } else {
@@ -1606,8 +1758,12 @@ fn has_final_hide_in_rules(tokens: &[CssToken], pos: &mut usize) -> bool {
                             }
                         }
                         "supports" | "layer" | "container" | "scope" | "document" => {
-                            if has_final_hide_in_rules(tokens, pos) {
-                                return true;
+                            if rule_depth < MAX_CSS_RULE_DEPTH {
+                                if has_final_hide_in_rules(tokens, pos, rule_depth + 1) {
+                                    return true;
+                                }
+                            } else {
+                                skip_balanced_block(tokens, pos);
                             }
                         }
                         _ => skip_balanced_block(tokens, pos),

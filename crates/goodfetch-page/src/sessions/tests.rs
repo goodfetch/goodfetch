@@ -169,6 +169,12 @@ const POOLED_SOURCE_ORIGIN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const TEARDOWN_FLUSHES_LATE_FAILED: Operation = Operation {
+    name: "test.teardown_flushes_late_failed",
+    description: "Verifies page teardown flushes pending late witnessed Failed provenance without manual flush and prevents post-prune 2nd Ordinary emission.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -668,6 +674,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &CANCELLED_BORROWED_OPEN,
                     cancelled_borrowed_open,
+                ))
+                .with_handler(Handler::new(
+                    &TEARDOWN_FLUSHES_LATE_FAILED,
+                    teardown_flushes_late_failed,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -2877,4 +2887,108 @@ fn cdp_url_is_exclusive_honours_layer_model_and_recipe_rules() {
             false
         ));
     }
+}
+
+async fn teardown_flushes_late_failed(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let sessions = table();
+    let browser = browser_run(&run, &context);
+    sessions.reach(&browser, &context).await?;
+
+    let page_id = PageId("page-late-fail".to_owned());
+    let life = PageLife::new(page_id.clone(), None, watch::channel(0).1);
+    let nav = crate::navigation_provenance::NavigationKey::new(page_id.clone(), "loader-late-fail");
+
+    // 1. Ordinary already claimed after the first pass settled.
+    assert!(browser.navigation_provenance.claim_ordinary(&nav).is_some());
+
+    // 2. Late recheck() witnessed Failed arrives with no heuristic fallback and
+    //    NO manual flush call before page teardown.
+    browser.navigation_provenance.record_witness(
+        &nav,
+        crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+            frame_id: "main".to_owned(),
+        },
+    );
+    let decision = browser.navigation_provenance.record_consent_outcome(
+        &nav,
+        "main".to_owned(),
+        "https://example.test/late-recheck".to_owned(),
+        crate::navigation_provenance::ConsentOutcomeKind::Failed,
+        "Onetrust".to_owned(),
+        crate::navigation_provenance::ConsentVerification::Unverified,
+    );
+    assert_eq!(decision.slot, None);
+
+    // 3. Real page teardown via `page_ended` (no manual flush).
+    let closed = life.end(&Ending::Closed(
+        goodfetch_protocol::connection::ClosedValue::Page,
+    ))?;
+    let confirmed = life.end(&Ending::Destroyed)?;
+    let _ = closed;
+    sessions.page_ended(&browser, &life, confirmed).await;
+
+    // 4. Late in-flight outcome after teardown must NOT resurrect a 2nd Ordinary.
+    let late_after_close = browser.navigation_provenance.record_consent_outcome(
+        &nav,
+        "main".to_owned(),
+        "https://example.test/late-recheck".to_owned(),
+        crate::navigation_provenance::ConsentOutcomeKind::Left,
+        "heuristic".to_owned(),
+        crate::navigation_provenance::ConsentVerification::Unknown,
+    );
+
+    let_go(&run).await;
+    Ok(json!({
+        "late_after_close_slot": late_after_close.slot,
+    }))
+}
+
+/// Regression for Bugs 3 & 4: a late `recheck()` witnessed `Failed` outcome
+/// with no fallback must flush into `ConsentExtra` on page teardown without
+/// any manual flush call, and a late `recorded()` after teardown must never
+/// emit a 2nd `Ordinary` C4 entry for the same `NavigationKey`.
+#[test]
+fn late_recheck_failed_flushes_on_page_teardown_without_manual_flush() {
+    let env = TestEnv::new();
+    let run_id = "teardown-flushes-late-failed";
+    let reply = call(
+        &env,
+        "test.teardown_flushes_late_failed",
+        json!({ "run_id": run_id }),
+    );
+    assert_eq!(
+        reply["result"]["late_after_close_slot"],
+        json!(null),
+        "late outcome after page teardown must never emit a 2nd Ordinary slot: {reply}"
+    );
+
+    let version = ProductVersion::parse("1.4.0").unwrap();
+    let prov_path = Home::new(env.home().to_owned())
+        .runs(&version)
+        .join(run_id)
+        .join(goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+    let text = std::fs::read_to_string(&prov_path)
+        .unwrap_or_else(|err| panic!("provenance.jsonl missing at {}: {err}", prov_path.display()));
+    let failed_entries: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| {
+            entry["action"] == json!("consent")
+                && entry["loader_id"] == json!("loader-late-fail")
+                && entry["answer"] == json!("failed")
+        })
+        .collect();
+    assert_eq!(
+        failed_entries.len(),
+        1,
+        "page teardown must flush late witnessed Failed into ConsentExtra: {text}"
+    );
+    assert_eq!(failed_entries[0]["slot"], json!("consent_extra"));
+    assert_eq!(failed_entries[0]["witnessed_intervention"], json!(true));
+    assert_eq!(failed_entries[0]["proves_visitor_choice"], json!(false));
 }

@@ -86,9 +86,9 @@ use crate::guard::{self, Element, Readiness};
 use crate::hiding::{ConsentSheetOutcome, Sheets};
 use crate::interception::{ConsentHandling, domain_key};
 use crate::navigation_provenance::{
-    ConsentOutcomeKind, ConsentVerification, NavigationProvenance, ProvenanceActor,
-    RunnerInterventionWitness, build_flushed_failed_consent_entry, is_final_hide_sheet,
-    is_vendor_state_changing_snippet,
+    ConsentOutcomeKind, ConsentVerification, FlushedFailedConsent, NavigationKey,
+    NavigationProvenance, ProvenanceActor, RunnerInterventionWitness,
+    build_flushed_failed_consent_entry, is_final_hide_sheet, is_vendor_state_changing_snippet,
 };
 use crate::page_children::{Child, ChildKind, OnChild};
 use crate::trace::provenance_with;
@@ -210,6 +210,7 @@ impl Consent {
             accepted_consent: run.accepted_consent,
             navigation_provenance: run.navigation_provenance,
             in_flight: Arc::new(crate::sync::Mutex::new(InFlightAnswers::default())),
+            lift_active: Arc::new(watch::Sender::new(false)),
             pending_accept_snapshot: Mutex::new(None),
             runner: Arc::clone(runner),
             frames: Mutex::owned(
@@ -281,6 +282,12 @@ struct Shared {
     /// `Message::Outcome` drains pending fire-and-forget `Sheet`/`Click`/`Eval`
     /// witnesses before recording Provenance.
     in_flight: Arc<crate::sync::Mutex<InFlightAnswers>>,
+    /// Whether another frame's `click()` currently holds [`Sheets::lift`];
+    /// `Message::Sheet` returning `DeferredWhileLifted` for a final-hide sheet
+    /// waits until this returns to `false` (after `restore()` writes the sheet
+    /// over CDP and records `EffectiveFinalHide`) before releasing `in_flight`
+    /// and sending `ANSWER(true)`.
+    lift_active: Arc<watch::Sender<bool>>,
     /// Pre-acceptance cookies and `localStorage` snapshot captured right before
     /// answering `"accept"` to a consent wall, diffed once `Action::Accepted`
     /// arrives (#2380).
@@ -321,6 +328,27 @@ impl RunnerGuard {
 impl Drop for RunnerGuard {
     fn drop(&mut self) {
         self.0.close();
+    }
+}
+
+/// RAII guard marking an active cross-frame [`Sheets::lift`] until `restore()`
+/// writes deferred sheets over CDP and records their `EffectiveFinalHide`
+/// witnesses (always clearing to `false` on drop/cancellation so waiters never
+/// stall).
+struct LiftGuard {
+    lift_active: Arc<watch::Sender<bool>>,
+}
+
+impl Drop for LiftGuard {
+    fn drop(&mut self) {
+        self.lift_active.send_replace(false);
+    }
+}
+
+fn begin_lift(shared: &Shared) -> LiftGuard {
+    shared.lift_active.send_replace(true);
+    LiftGuard {
+        lift_active: Arc::clone(&shared.lift_active),
     }
 }
 
@@ -384,20 +412,36 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
                 .sheets
                 .navigated(session, &navigated.frame, &navigated.loader);
             let current_page_id = shared.page_id.borrow().clone();
-            let is_new_load = shared.frames.lock().await.navigated(
-                session,
-                &navigated.frame,
-                &navigated.loader,
-                &current_page_id,
-            );
+            let is_main = shared.driver.is_main_frame(session, &navigated.frame) && navigated.main;
+            let (is_new_load, previous_main_nav) = {
+                let mut frames = shared.frames.lock().await;
+                let prev = is_main
+                    .then(|| frames.navigation_of(session, &navigated.frame))
+                    .flatten();
+                let is_new = frames.navigated(
+                    session,
+                    &navigated.frame,
+                    &navigated.loader,
+                    &current_page_id,
+                );
+                (is_new, prev)
+            };
             if !is_new_load {
                 return;
             }
             // A new document in the page's main frame leaves the last one's
             // wall behind, guarded by loader ID so a late `Navigated` for the
-            // same document cannot wipe a detected first pass (#4553).
-            let is_main = shared.driver.is_main_frame(session, &navigated.frame) && navigated.main;
+            // same document cannot wipe a detected first pass (#4553). Flush
+            // any pending witnessed `Failed` outcome from the replaced
+            // navigation before moving on.
             if is_main {
+                if let Some(prev_nav) = previous_main_nav
+                    && prev_nav.loader_id != navigated.loader
+                    && let Some(flushed) =
+                        shared.navigation_provenance.flush_pending_failed(&prev_nav)
+                {
+                    emit_flushed_failed(shared, &prev_nav, &flushed).await;
+                }
                 shared.walls.navigated(&navigated.loader);
             }
             let started =
@@ -432,6 +476,14 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             }
         }
         ConsentEvent::FrameDetached { frame } => {
+            let nav = shared.frames.lock().await.navigation_of(session, &frame);
+            if let Some(nav) = nav
+                && let Some(flushed) = shared
+                    .navigation_provenance
+                    .flush_pending_failed_for_frame(&nav, &frame)
+            {
+                emit_flushed_failed(shared, &nav, &flushed).await;
+            }
             shared.frames.lock().await.forget_frame(session, &frame);
             shared.sheets.forget_frame(session, &frame);
         }
@@ -442,6 +494,19 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
         } if name == BINDING => called(shared, session, context, &payload).await,
         ConsentEvent::BindingCalled { .. } => {}
     }
+}
+
+/// Records a flushed pending witnessed `Failed` consent Provenance entry.
+async fn emit_flushed_failed(shared: &Shared, nav: &NavigationKey, flushed: &FlushedFailedConsent) {
+    shared
+        .identity
+        .metrics()
+        .counted_work()
+        .count(Row::NavigationProvenanceEntries);
+    provenance_with(&shared.trace, || {
+        build_flushed_failed_consent_entry(nav, flushed)
+    })
+    .await;
 }
 
 /// Tracks in-flight spawned `answer` tasks per `(TargetSession, FrameId)` so
@@ -512,11 +577,25 @@ async fn drain_in_flight(shared: &Shared, frame: &Frame) {
     }
 }
 
+/// Whether `frame`'s owning navigation is still active on this page (runner
+/// attached, page not parked in the Spare pool, loader not retired/superseded,
+/// and `PageId` unchanged). Prevents an idle `SparePageMode::Live` document or
+/// closing page from emitting late Provenance or acting after release/teardown.
+fn frame_navigation_live(shared: &Shared, frame: &Frame) -> bool {
+    shared
+        .walls
+        .accepts_navigation_loader(&frame.navigation.loader_id)
+        && frame.navigation.page_id == *shared.page_id.borrow()
+}
+
 /// Takes the message `payload` the runner sent from the world whose
 /// context is `context` on `session`.
 async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, payload: &str) {
     let frame = shared.frames.lock().await.frame_of(session, context);
     let Some(frame) = frame else { return };
+    if !frame_navigation_live(shared, &frame) {
+        return;
+    }
     let Some(message) = Message::read(payload) else {
         tracing::debug!("the Consent prompt runner sent a message the engine does not read");
         return;
@@ -534,6 +613,9 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             // already spawned for this frame so its witness is recorded before
             // `recorded()` decides the C4 slot.
             drain_in_flight(shared, &frame).await;
+            if !frame_navigation_live(shared, &frame) {
+                return;
+            }
             if outcome.action == Action::Wall {
                 left_wall(shared, &frame, &outcome).await;
             }
@@ -697,7 +779,11 @@ async fn answer(
                         // Defer recording `EffectiveFinalHide` until `restore()` actually
                         // writes the stylesheet over CDP; if the deferred update cleared
                         // the sheet to non-hiding, revoke any prior witness now since
-                        // the lifted sheet is already empty and will stay empty.
+                        // the lifted sheet is already empty and will stay empty. When
+                        // the deferred update IS a final-hide sheet, hold `in_flight`
+                        // and defer `ANSWER(true)` until the active lift's `restore()`
+                        // completes and applies `EffectiveFinalHide`, so JS cannot emit
+                        // `Outcome(Hidden)` before the witness exists.
                         if !shared.answering || !is_final_hide_sheet(&effective_consent) {
                             shared.navigation_provenance.apply_final_hide_witness(
                                 &frame.navigation,
@@ -705,6 +791,9 @@ async fn answer(
                                 sheet_order,
                                 false,
                             );
+                        } else {
+                            let mut lift_rx = shared.lift_active.subscribe();
+                            let _ = lift_rx.wait_for(|&active| !active).await;
                         }
                     }
                     Err(failure) => {
@@ -1011,17 +1100,9 @@ async fn first_pass(shared: &Shared, frame: &Frame, message: &Message) {
         Message::Settled => {
             if let Some(flushed) = shared
                 .navigation_provenance
-                .flush_pending_failed(&frame.navigation)
+                .flush_pending_failed_for_frame(&frame.navigation, &frame.id)
             {
-                shared
-                    .identity
-                    .metrics()
-                    .counted_work()
-                    .count(Row::NavigationProvenanceEntries);
-                provenance_with(&shared.trace, || {
-                    build_flushed_failed_consent_entry(&frame.navigation, &flushed)
-                })
-                .await;
+                emit_flushed_failed(shared, &frame.navigation, &flushed).await;
             }
             if main && let Some(loader) = loader.as_deref() {
                 shared.walls.settled_for(loader);
@@ -1072,6 +1153,7 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
                 let Ok((dx, dy)) = offset(shared, &chain).await else {
                     return false;
                 };
+                let lift_guard = (!main(shared, frame)).then(|| begin_lift(shared));
                 shared.sheets.lift(&frame.session, &frame.id).await;
                 let reached =
                     chain.is_empty() || reach(shared, &element, (x + dx, y + dy), end).await;
@@ -1108,6 +1190,7 @@ async fn click(shared: &Shared, frame: &Frame, handle: u64) -> bool {
                         }
                     }
                 }
+                drop(lift_guard);
                 drop(pointer);
                 if landed {
                     return true;

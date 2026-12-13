@@ -66,6 +66,7 @@ goodfetch-test-support.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 gungraun.workspace = true
+mimalloc.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 toml.workspace = true

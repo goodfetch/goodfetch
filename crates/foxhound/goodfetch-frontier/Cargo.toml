@@ -44,6 +44,7 @@ goodfetch-workspace-hack.workspace = true
 flate2.workspace = true
 goodfetch-test-support.workspace = true
 gungraun.workspace = true
+mimalloc.workspace = true
 # The admission example (#2318) reads `goodfetch.run_state.spilled_lookups`
 # as the ops listener renders it.
 opentelemetry = { workspace = true, features = ["metrics"] }

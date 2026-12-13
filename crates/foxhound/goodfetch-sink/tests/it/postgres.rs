@@ -467,6 +467,259 @@ async fn postgres_and_supabase_conformance_against_postgres_container() {
     );
 }
 
+/// Counts PostgreSQL wire-protocol frontend statement executions (`Execute` `'E'`
+/// or simple `Query` `'Q'`) flowing through a loopback TCP proxy so tests
+/// prove SQL round-trip bounds independently of in-process counters.
+#[cfg(target_os = "linux")]
+struct CountingPgProxy {
+    local_port: u16,
+    statements: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl CountingPgProxy {
+    async fn start(upstream_addr: String) -> Self {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_port = listener.local_addr().unwrap().port();
+        let statements = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&statements);
+        let task = tokio::spawn(async move {
+            while let Ok((client_stream, _)) = listener.accept().await {
+                let upstream_addr = upstream_addr.clone();
+                let counter = std::sync::Arc::clone(&counter);
+                tokio::spawn(async move {
+                    let Ok(server_stream) = tokio::net::TcpStream::connect(&upstream_addr).await
+                    else {
+                        return;
+                    };
+                    let (mut c_read, mut c_write) = client_stream.into_split();
+                    let (mut s_read, mut s_write) = server_stream.into_split();
+                    let s2c = tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut s_read, &mut c_write).await;
+                    });
+                    let mut buf = Vec::new();
+                    let mut tmp = [0_u8; 8192];
+                    let mut startup_done = false;
+                    while let Ok(n) = c_read.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if s_write.write_all(&tmp[..n]).await.is_err() {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        loop {
+                            if startup_done {
+                                if buf.len() < 5 {
+                                    break;
+                                }
+                                let tag = buf[0];
+                                let len =
+                                    u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
+                                if buf.len() < 1 + len {
+                                    break;
+                                }
+                                // Count every Extended Query Execute ('E') or Simple Query ('Q'),
+                                // excluding transaction framing (BEGIN / START TRANSACTION / COMMIT / ROLLBACK).
+                                if tag == b'E' {
+                                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                } else if tag == b'Q' {
+                                    let body = std::str::from_utf8(&buf[5..=len])
+                                        .unwrap_or("")
+                                        .trim_end_matches('\0')
+                                        .trim()
+                                        .to_ascii_uppercase();
+                                    if !matches!(
+                                        body.as_str(),
+                                        "BEGIN" | "START TRANSACTION" | "COMMIT" | "ROLLBACK"
+                                    ) {
+                                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                }
+                                buf.drain(..=len);
+                            } else {
+                                if buf.len() < 4 {
+                                    break;
+                                }
+                                let len =
+                                    u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                                if buf.len() < len {
+                                    break;
+                                }
+                                // SSLRequest is 8 bytes (code 80877103); StartupMessage follows.
+                                let is_ssl_req = len == 8
+                                    && u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]])
+                                        == 80_877_103;
+                                buf.drain(..len);
+                                if !is_ssl_req {
+                                    startup_done = true;
+                                }
+                            }
+                        }
+                    }
+                    s2c.abort();
+                });
+            }
+        });
+        Self {
+            local_port,
+            statements,
+            _task: task,
+        }
+    }
+
+    fn reset(&self) {
+        self.statements
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn count(&self) -> usize {
+        self.statements.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn check_duplicate_key_upsert_batch(proxied_dsn: &str, direct_dsn: &str) {
+    let dsn_dup = proxied_dsn.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let sink = PostgresSink::new(
+            &dsn_dup,
+            "upsert_dup_keys",
+            WriteMode::Upsert,
+            SchemaContract::Evolve,
+            false,
+        )
+        .unwrap();
+        let db = run_file(&[(
+            "items",
+            vec![
+                json!({ "sku": "DUP1", "price": 10, "note": "first" }),
+                json!({ "sku": "UNIQUE", "price": 5, "note": "only" }),
+                json!({ "sku": "DUP1", "price": 20, "note": "second" }),
+                json!({ "sku": "DUP2", "price": 100, "note": "a" }),
+                json!({ "sku": "DUP1", "price": 30, "note": "last-wins" }),
+                json!({ "sku": "DUP2", "price": 200, "note": "b-wins" }),
+            ],
+        )]);
+        let mut driver = Driver::new("pg_dup", sink, copy(1), vec!["items".to_owned()])
+            .with_clock(Clock::system())
+            .with_batch_records(256)
+            .keyed(Some(vec!["sku".to_owned()]));
+        assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+    })
+    .await
+    .unwrap();
+
+    let client = connect_pg(direct_dsn).await;
+    let rows = client
+        .query(
+            "SELECT sku, price, note FROM upsert_dup_keys ORDER BY sku",
+            &[],
+        )
+        .await
+        .unwrap();
+    let actual: Vec<(String, i64, String)> = rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            ("DUP1".to_owned(), 30, "last-wins".to_owned()),
+            ("DUP2".to_owned(), 200, "b-wins".to_owned()),
+            ("UNIQUE".to_owned(), 5, "only".to_owned()),
+        ]
+    );
+    let total_count: i64 = client
+        .query_one("SELECT COUNT(*) FROM batched_round_trips", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(total_count, 102);
+}
+
+/// PostgreSQL & Supabase batched writes execute in `<= 3` SQL round trips per
+/// batch regardless of batch size (batch size 100 == batch size 1), and
+/// `WriteMode::Upsert` deduplicates intra-batch duplicate conflict keys
+/// (last-write-wins) with zero PostgreSQL `ERROR 21000` (spec #4663 / #4703).
+///
+/// Covers: sink:postgres, sink:supabase
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_batched_writes_bounded_round_trips_and_upsert_dedup() {
+    let pg = PostgresContainer::start("batch-test-pass").await;
+    let parsed = url::Url::parse(&pg.dsn).unwrap();
+    let upstream = format!(
+        "{}:{}",
+        parsed.host_str().unwrap(),
+        parsed.port().unwrap_or(5432)
+    );
+    let proxy = CountingPgProxy::start(upstream).await;
+    let mut proxied_url = parsed.clone();
+    proxied_url.set_port(Some(proxy.local_port)).unwrap();
+    let proxied_dsn = proxied_url.to_string();
+
+    // 1. Verify batch size 1 and batch size 100 execute the exact same `<= 3`
+    // SQL statements per batch in steady state (after table/schema init).
+    let proxy_counter = std::sync::Arc::clone(&proxy.statements);
+    let dsn_rt = proxied_dsn.clone();
+    let (rt_1, rt_100) = tokio::task::spawn_blocking(move || {
+        let sink = PostgresSink::new(
+            &dsn_rt,
+            "batched_round_trips",
+            WriteMode::Append,
+            SchemaContract::Evolve,
+            false,
+        )
+        .unwrap();
+        let db = run_file(&[("items", vec![json!({ "sku": "warm", "qty": 0 })])]);
+        let mut driver = Driver::new(SINK, sink, copy(1), vec!["items".to_owned()])
+            .with_clock(Clock::system())
+            .with_batch_records(256);
+        assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+
+        commit(&db, "items", 2, &[json!({ "sku": "one", "qty": 1 })]);
+        proxy_counter.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+        let rt_1 = proxy_counter.load(std::sync::atomic::Ordering::SeqCst);
+
+        let hundred: Vec<Value> = (1..=100)
+            .map(|n| json!({ "sku": format!("item-{n}"), "qty": n }))
+            .collect();
+        commit(&db, "items", 3, &hundred);
+        proxy_counter.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+        let rt_100 = proxy_counter.load(std::sync::atomic::Ordering::SeqCst);
+        let sink_rt_100 = driver.into_sink().last_batch_round_trips();
+        assert_eq!(sink_rt_100, rt_1 as u64);
+        (rt_1, rt_100)
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        rt_1 <= 3,
+        "batch size 1 must execute <= 3 SQL round trips, got {rt_1}"
+    );
+    assert!(
+        rt_100 <= 3,
+        "batch size 100 must execute <= 3 SQL round trips, got {rt_100}"
+    );
+    assert_eq!(
+        rt_100, rt_1,
+        "batch size 100 ({rt_100}) must match batch size 1 ({rt_1}) SQL round trips"
+    );
+
+    // 2. Single-batch WriteMode::Upsert with duplicate conflict keys must not
+    // fail with PostgreSQL ERROR 21000 and must persist exact last-write-wins.
+    proxy.reset();
+    check_duplicate_key_upsert_batch(&proxied_dsn, &pg.dsn).await;
+    assert!(proxy.count() > 0);
+}
+
 /// Live check against a real PostgreSQL instance (disabled until owner approves;
 /// ADRs 0064 and 0076).
 #[test]

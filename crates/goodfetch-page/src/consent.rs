@@ -79,7 +79,7 @@ use crate::sync::AsyncMutex as Mutex;
 use self::frames::{Frame, Frames};
 use self::messages::{ANSWER, Action, BINDING, Message, Outcome, RESTART, START};
 use crate::cdp::driver::{GUARD_WORLD, PageDriver};
-use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, NotTaken, TargetSession};
+use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, FrameId, NotTaken, TargetSession};
 use crate::consent_walls::{Approval, Wall, Walls};
 use crate::gesture_order::PointerAsks;
 use crate::guard::{self, Element, Readiness};
@@ -403,25 +403,7 @@ async fn listen(
 /// What `event` of `session` asks of the runner.
 async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEvent) {
     match event {
-        ConsentEvent::Detached(detached) => {
-            let mut to_emit = Vec::new();
-            {
-                let mut frames = shared.frames.lock().await;
-                for (frame, nav) in frames.navigations_of_session(&detached) {
-                    if let Some(flushed) = shared
-                        .navigation_provenance
-                        .flush_pending_failed_for_frame(&nav, &frame)
-                    {
-                        to_emit.push((nav, flushed));
-                    }
-                }
-                frames.forget_session(&detached);
-            }
-            shared.sheets.forget_session(&detached);
-            for (nav, flushed) in to_emit {
-                emit_flushed_failed(shared, &nav, &flushed).await;
-            }
-        }
+        ConsentEvent::Detached(detached) => react_detached(shared, &detached).await,
         ConsentEvent::Navigated(navigated) => {
             shared
                 .sheets
@@ -506,23 +488,7 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             }
         }
         ConsentEvent::FrameDetached { frame } => {
-            let mut to_emit = Vec::new();
-            {
-                let mut frames = shared.frames.lock().await;
-                for nav in frames.navigations_of_frame(session, &frame) {
-                    if let Some(flushed) = shared
-                        .navigation_provenance
-                        .flush_pending_failed_for_frame(&nav, &frame)
-                    {
-                        to_emit.push((nav, flushed));
-                    }
-                }
-                frames.forget_frame(session, &frame);
-            }
-            shared.sheets.forget_frame(session, &frame);
-            for (nav, flushed) in to_emit {
-                emit_flushed_failed(shared, &nav, &flushed).await;
-            }
+            react_frame_detached(shared, session, &frame).await;
         }
         ConsentEvent::BindingCalled {
             name,
@@ -530,6 +496,50 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             payload,
         } if name == BINDING => called(shared, session, context, &payload).await,
         ConsentEvent::BindingCalled { .. } => {}
+    }
+}
+
+/// Flushes pending witnessed `Failed` consent outcomes for every frame of
+/// `detached` before forgetting its frame and stylesheet state.
+async fn react_detached(shared: &Arc<Shared>, detached: &TargetSession) {
+    let mut to_emit = Vec::new();
+    {
+        let mut frames = shared.frames.lock().await;
+        for (frame, nav) in frames.navigations_of_session(detached) {
+            if let Some(flushed) = shared
+                .navigation_provenance
+                .flush_pending_failed_for_frame(&nav, &frame)
+            {
+                to_emit.push((nav, flushed));
+            }
+        }
+        frames.forget_session(detached);
+    }
+    shared.sheets.forget_session(detached);
+    for (nav, flushed) in to_emit {
+        emit_flushed_failed(shared, &nav, &flushed).await;
+    }
+}
+
+/// Flushes any pending witnessed `Failed` consent outcome for `frame` before
+/// forgetting its frame and stylesheet state.
+async fn react_frame_detached(shared: &Arc<Shared>, session: &TargetSession, frame: &FrameId) {
+    let mut to_emit = Vec::new();
+    {
+        let mut frames = shared.frames.lock().await;
+        for nav in frames.navigations_of_frame(session, frame) {
+            if let Some(flushed) = shared
+                .navigation_provenance
+                .flush_pending_failed_for_frame(&nav, frame)
+            {
+                to_emit.push((nav, flushed));
+            }
+        }
+        frames.forget_frame(session, frame);
+    }
+    shared.sheets.forget_frame(session, frame);
+    for (nav, flushed) in to_emit {
+        emit_flushed_failed(shared, &nav, &flushed).await;
     }
 }
 

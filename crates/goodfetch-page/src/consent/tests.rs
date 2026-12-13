@@ -2546,7 +2546,7 @@ fn spare_live_release_fences_late_consent_outcome_from_second_ordinary() {
     });
 }
 
-fn session_event(session_id: &str, method: &str, params: Value) -> Value {
+fn session_event(session_id: &str, method: &str, params: &Value) -> Value {
     json!({
         "method": method,
         "sessionId": session_id,
@@ -2554,7 +2554,7 @@ fn session_event(session_id: &str, method: &str, params: Value) -> Value {
     })
 }
 
-fn session_answer(command: &Value, result: Value) -> Value {
+fn session_answer(command: &Value, result: &Value) -> Value {
     let mut answer = json!({
         "id": command["id"],
         "result": result,
@@ -2597,7 +2597,7 @@ async fn attach_and_start_oopif(
                     } else {
                         json!({})
                     };
-                    h.played.send(&[session_answer(&cmd, result)]).await;
+                    h.played.send(&[session_answer(&cmd, &result)]).await;
                 }
                 () = &mut h.engine => panic!("engine ended during OOPIF attach"),
                 () = &mut h.connection => panic!("CDP connection ended during OOPIF attach"),
@@ -2607,7 +2607,7 @@ async fn attach_and_start_oopif(
     let nav = session_event(
         child_session,
         "Page.frameNavigated",
-        json!({
+        &json!({
             "frame": {
                 "id": frame_id,
                 "loaderId": loader,
@@ -2628,20 +2628,70 @@ async fn attach_and_start_oopif(
     h.played
         .send(&[session_answer(
             &create,
-            json!({ "executionContextId": context }),
+            &json!({ "executionContextId": context }),
         )])
         .await;
     let bind = h.next_command().await;
     assert_eq!(bind["method"], "Runtime.addBinding");
-    h.played.send(&[session_answer(&bind, json!({}))]).await;
+    h.played.send(&[session_answer(&bind, &json!({}))]).await;
     let start_cmd = h.next_command().await;
     assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
     h.played
         .send(&[session_answer(
             &start_cmd,
-            json!({ "result": { "type": "string", "value": "started" } }),
+            &json!({ "result": { "type": "string", "value": "started" } }),
         )])
         .await;
+}
+
+async fn send_oopif_failed_and_await_probe(
+    h: &mut Harness,
+    child_session: &str,
+    context: i64,
+    url: &str,
+    probe_id: i64,
+    extra_events: &[Value],
+) {
+    let mut events = extra_events.to_vec();
+    events.push(session_event(
+        child_session,
+        "Runtime.bindingCalled",
+        &json!({
+            "name": BINDING,
+            "payload": json!({
+                "kind": "outcome",
+                "url": url,
+                "action": "failed",
+                "rule": "Sourcepoint",
+                "verified": false,
+            }).to_string(),
+            "executionContextId": context,
+        }),
+    ));
+    events.push(session_event(
+        child_session,
+        "Runtime.bindingCalled",
+        &json!({
+            "name": BINDING,
+            "payload": json!({ "kind": "sheet", "id": probe_id, "text": "" }).to_string(),
+            "executionContextId": context,
+        }),
+    ));
+    h.played.send(&events).await;
+    loop {
+        let cmd = h.next_command().await;
+        let is_probe = cmd["method"] == "Runtime.callFunctionOn"
+            && cmd["params"]["arguments"][0]["value"]["id"] == json!(probe_id);
+        h.played
+            .send(&[session_answer(
+                &cmd,
+                &json!({ "result": { "type": "boolean", "value": true } }),
+            )])
+            .await;
+        if is_probe {
+            break;
+        }
+    }
 }
 
 /// Regression for R4 Bug 2a: when an OOPIF records a witnessed `Failed`
@@ -2688,59 +2738,25 @@ fn oopif_detached_session_flushes_pending_failed_and_unblocks_sibling_settled() 
                 frame_id: "oopif-frame-1".to_owned(),
             },
         );
-        h.played
-            .send(&[
-                binding_called(
-                    241,
-                    &json!({
-                        "kind": "outcome",
-                        "url": WALL_URL,
-                        "action": "failed",
-                        "rule": "Onetrust",
-                        "verified": false,
-                    }),
-                ),
-                session_event(
-                    "oopif-session-1",
-                    "Runtime.bindingCalled",
-                    json!({
-                        "name": BINDING,
-                        "payload": json!({
-                            "kind": "outcome",
-                            "url": "https://cmp.consent.test/iframe",
-                            "action": "failed",
-                            "rule": "Sourcepoint",
-                            "verified": false,
-                        }).to_string(),
-                        "executionContextId": 242,
-                    }),
-                ),
-                session_event(
-                    "oopif-session-1",
-                    "Runtime.bindingCalled",
-                    json!({
-                        "name": BINDING,
-                        "payload": json!({ "kind": "sheet", "id": 81, "text": "" }).to_string(),
-                        "executionContextId": 242,
-                    }),
-                ),
-            ])
-            .await;
-        // Wait for the OOPIF binding messages to be processed by `listen`.
-        loop {
-            let cmd = h.next_command().await;
-            let is_probe = cmd["method"] == "Runtime.callFunctionOn"
-                && cmd["params"]["arguments"][0]["value"]["id"] == json!(81);
-            h.played
-                .send(&[session_answer(
-                    &cmd,
-                    json!({ "result": { "type": "boolean", "value": true } }),
-                )])
-                .await;
-            if is_probe {
-                break;
-            }
-        }
+        let main_failed = binding_called(
+            241,
+            &json!({
+                "kind": "outcome",
+                "url": WALL_URL,
+                "action": "failed",
+                "rule": "Onetrust",
+                "verified": false,
+            }),
+        );
+        send_oopif_failed_and_await_probe(
+            &mut h,
+            "oopif-session-1",
+            242,
+            "https://cmp.consent.test/iframe",
+            81,
+            &[main_failed],
+        )
+        .await;
 
         // OOPIF detaches (`Target.detachedFromTarget`, then `Page.frameDetached`
         // on main session), then main frame settles.
@@ -2831,48 +2847,15 @@ fn oopif_frame_detached_before_target_detached_flushes_pending_failed() {
                 frame_id: "oopif-frame-2".to_owned(),
             },
         );
-        h.played
-            .send(&[
-                session_event(
-                    "oopif-session-2",
-                    "Runtime.bindingCalled",
-                    json!({
-                        "name": BINDING,
-                        "payload": json!({
-                            "kind": "outcome",
-                            "url": "https://cmp.consent.test/iframe2",
-                            "action": "failed",
-                            "rule": "Sourcepoint",
-                            "verified": false,
-                        }).to_string(),
-                        "executionContextId": 252,
-                    }),
-                ),
-                session_event(
-                    "oopif-session-2",
-                    "Runtime.bindingCalled",
-                    json!({
-                        "name": BINDING,
-                        "payload": json!({ "kind": "sheet", "id": 82, "text": "" }).to_string(),
-                        "executionContextId": 252,
-                    }),
-                ),
-            ])
-            .await;
-        loop {
-            let cmd = h.next_command().await;
-            let is_probe = cmd["method"] == "Runtime.callFunctionOn"
-                && cmd["params"]["arguments"][0]["value"]["id"] == json!(82);
-            h.played
-                .send(&[session_answer(
-                    &cmd,
-                    json!({ "result": { "type": "boolean", "value": true } }),
-                )])
-                .await;
-            if is_probe {
-                break;
-            }
-        }
+        send_oopif_failed_and_await_probe(
+            &mut h,
+            "oopif-session-2",
+            252,
+            "https://cmp.consent.test/iframe2",
+            82,
+            &[],
+        )
+        .await;
 
         // Send ONLY `Page.frameDetached` on main session BEFORE `Target.detachedFromTarget`.
         h.played

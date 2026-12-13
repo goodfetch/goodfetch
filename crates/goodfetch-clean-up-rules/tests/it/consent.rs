@@ -2,6 +2,8 @@
 //! heuristics and rules with Goodfetch's runner and snippet table, as the
 //! engine evaluates it in the guard's isolated world of every frame.
 
+use std::io::Write as _;
+
 use goodfetch_clean_up_rules::consent::{self, Runner, World};
 use rstest::rstest;
 
@@ -79,14 +81,7 @@ fn the_bundle_carries_autoconsents_files_unmodified_and_the_runner() {
 /// spurious `settled` messages, and an in-flight `heuristicLook` must not
 /// settle prematurely.
 /// Covers: story:5-100
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "synchronous integration test executes runner.js directly under Node"
-)]
-fn late_cmp_failed_after_heuristics_already_ran_still_emits_settled() {
-    let runner_src = include_str!("../../consent/runner.js");
-    let harness = r#"
+const LATE_CMP_HARNESS: &str = r#"
 const vm = require("node:vm");
 const fs = require("node:fs");
 const runnerSrc = fs.readFileSync(0, "utf8");
@@ -277,14 +272,20 @@ function makeEnv({ asyncHeuristic = false } = {}) {
 });
 "#;
 
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test executes runner.js directly under Node"
+)]
+fn late_cmp_failed_after_heuristics_already_ran_still_emits_settled() {
+    let runner_src = include_str!("../../consent/runner.js");
     let mut child = std::process::Command::new("node")
-        .args(["-e", harness])
+        .args(["-e", LATE_CMP_HARNESS])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("node spawns for runner.js integration test");
-    use std::io::Write as _;
     child
         .stdin
         .take()

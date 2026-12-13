@@ -43,7 +43,20 @@ pub(crate) enum Command {
         /// Optional path to write a JUnit XML report for the `chromium-build` tier.
         #[arg(long)]
         junit: Option<PathBuf>,
+        /// Optional paired Goodfetch Chromium vs Control build performance delta
+        /// fixture (`Crossbench`, `Browsertime`/`Playwright`, `1`/`8`/`16`-page
+        /// `sum(PSS)`), evaluated only when `chromium/manifest.json` is non-empty.
+        #[arg(long)]
+        perf_delta: Option<PathBuf>,
+        /// Enforcement mode for `--perf-delta` (`informational` default during
+        /// Area 8 bring-up; `blocking` for owner promotion under `#4688` / `D6`).
+        #[arg(long, value_enum, default_value_t = super::perf_delta::GateMode::Informational)]
+        perf_delta_mode: super::perf_delta::GateMode,
     },
+    /// On-demand paired Goodfetch Chromium vs same-revision Control build
+    /// performance delta evaluation (`Crossbench`, `Browsertime`/`Playwright`,
+    /// multi-process `sum(PSS)` at `1`/`8`/`16` pages; ADR 0074, `D6`).
+    PerfDelta(super::perf_delta::Arguments),
 }
 
 #[derive(Default, Deserialize)]
@@ -99,6 +112,8 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
             event,
             attestations,
             junit,
+            perf_delta,
+            perf_delta_mode,
         } => {
             let (build_hash, test_hash) = input_tree_hashes(root)?;
             output::line(&format!("build_inputs={build_hash}"));
@@ -120,7 +135,7 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
                 Some(path) => read_attestations(&environment.path(path))?,
                 None => fetch_github_attestations(&manifest.builds),
             };
-            let findings = verify_builds(
+            let mut findings = verify_builds(
                 root,
                 &manifest.builds,
                 &attestations,
@@ -128,6 +143,17 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
                 &test_hash,
                 event,
             );
+            if let Some(perf_path) = perf_delta {
+                let report = super::perf_delta::evaluate_file(
+                    root,
+                    &environment.path(perf_path),
+                    *perf_delta_mode,
+                    super::perf_delta::DEFAULT_TOST_MARGIN_PCT,
+                )?;
+                if *perf_delta_mode == super::perf_delta::GateMode::Blocking {
+                    findings.extend(super::perf_delta::regression_findings(&report));
+                }
+            }
             if findings.is_empty() {
                 output::line("verdict=pass");
                 output::line("fast_path=hit");
@@ -149,6 +175,7 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
                 Ok(check::report(&findings))
             }
         }
+        Command::PerfDelta(arguments) => super::perf_delta::run(arguments, environment),
     }
 }
 

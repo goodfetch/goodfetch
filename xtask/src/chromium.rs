@@ -28,6 +28,7 @@ use crate::output;
 
 mod expectations;
 mod gate;
+mod perf_delta;
 mod protocol;
 mod regenerate;
 mod surfaces;

@@ -73,26 +73,42 @@ pub(crate) fn read(path: &Path) -> Result<Acceptance> {
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
-/// Marks each tripped figure the pull request accepts.
+/// Marks each tripped, removed, or missing figure the pull request accepts.
 pub(crate) fn accept(rows: &mut [Row], acceptance: &Acceptance) {
-    for row in rows
-        .iter_mut()
-        .filter(|row| row.verdict == Verdict::Tripped)
-    {
-        let Some(change) = row
-            .listed_change()
-            .and_then(|change| u64::try_from(change).ok())
-        else {
-            continue;
-        };
-        let unit = match row.limit.increase {
-            Increase::Percent(_) => "%",
-            Increase::Bytes(_) => "kB",
-        };
-        if acceptance.accepts(&row.measured.id(), &change, |text| {
-            acceptance::decimal(text, unit, DECIMALS)
-        }) {
-            row.verdict = Verdict::Accepted;
+    for row in rows.iter_mut() {
+        match row.verdict {
+            Verdict::Tripped => {
+                let Some(change) = row
+                    .listed_change()
+                    .and_then(|change| u64::try_from(change).ok())
+                else {
+                    continue;
+                };
+                let unit = match row.limit.increase {
+                    Increase::Percent(_) => "%",
+                    Increase::Bytes(_) => "kB",
+                };
+                if acceptance.accepts(&row.measured.id(), &change, |text| {
+                    acceptance::decimal(text, unit, DECIMALS)
+                }) {
+                    row.verdict = Verdict::Accepted;
+                }
+            }
+            Verdict::Removed => {
+                if acceptance.accepts_status(&row.measured.id(), "removed") {
+                    row.verdict = Verdict::Accepted;
+                }
+            }
+            Verdict::Missing => {
+                if acceptance.accepts_status(&row.measured.id(), "missing") {
+                    row.verdict = Verdict::Accepted;
+                }
+            }
+            Verdict::Within
+            | Verdict::Improved
+            | Verdict::New
+            | Verdict::Accepted
+            | Verdict::OverCeiling => {}
         }
     }
 }

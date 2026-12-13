@@ -10,18 +10,11 @@ use super::figure::Figure;
 /// A broken measurement (a benchmark that fails its admission, a ceiling
 /// whose figure the head lost, or a pinned reference build that measured none
 /// of the head's figures) fails either way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub(crate) enum Gating {
     /// Each is a note in the gate's log, and fails nothing.
     Informational,
-    /// Each fails the change.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "M1's optimization pass sets `GATING` to it (ADR 0134, as amended on 2026-10-22)"
-        )
-    )]
+    /// Each fails the change (D3 on-demand, `#1933`, and Release checkpoints).
     Enforced,
 }
 
@@ -38,10 +31,11 @@ impl Gating {
     }
 }
 
-/// ADR 0134, as amended on 2026-10-22 (owner decision): informational until
-/// M1's optimization pass (#1577). The pull request of that pass, which sets
-/// the tuned ceilings, sets this to `Gating::Enforced`, and the per-change
-/// budget and the ceilings gate again.
+/// Default pre-release gating mode (ADR 0134 as amended on 2026-10-22, ADR 0140
+/// Exception `X20`, and owner decision `D3` of 2026-12-09): remains
+/// `Gating::Informational` until `#1933` merges after `#1932` owner ceiling
+/// approval and `X3` resolution, while on-demand, `#1933`, and Release
+/// checkpoints can opt into `Gating::Enforced` via `--gating enforced`.
 pub(crate) const GATING: Gating = Gating::Informational;
 
 /// ADR 0071: a benchmark's figure trips at +5% over the base's.

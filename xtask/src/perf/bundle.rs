@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use super::figure::{Figure, Measured};
+use super::figure::{Figure, HeadValue, Measured};
 
 /// One entry of a `size-limit --json` report.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -32,10 +32,6 @@ pub(crate) struct BundleEntry {
 
 impl BundleEntry {
     /// Whether this entry breached its configured absolute `limit`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-    )]
     pub(crate) fn failed_limit(&self) -> bool {
         self.passed == Some(false) || self.size_limit.is_some_and(|limit| self.size > limit)
     }
@@ -43,10 +39,6 @@ impl BundleEntry {
 
 /// Outcome of running `size-limit --json` via `NODE_PATH` without symlinks.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-)]
 pub(crate) struct RunReport {
     /// Path where the raw JSON report was written.
     pub(crate) report_path: PathBuf,
@@ -56,10 +48,6 @@ pub(crate) struct RunReport {
     pub(crate) exited_zero: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-)]
 impl RunReport {
     /// Entries that breached their configured absolute limit.
     pub(crate) fn failed_entries(&self) -> Vec<&BundleEntry> {
@@ -67,29 +55,6 @@ impl RunReport {
             .iter()
             .filter(|entry| entry.failed_limit())
             .collect()
-    }
-
-    /// Fails closed when `size-limit` exited non-zero or any entry breached its limit.
-    pub(crate) fn ensure_passed(&self) -> Result<()> {
-        let failed = self.failed_entries();
-        if !failed.is_empty() {
-            let summary = failed
-                .iter()
-                .map(|entry| match entry.size_limit {
-                    Some(limit) => format!("{} ({} B > limit {} B)", entry.name, entry.size, limit),
-                    None => format!("{} ({} B, passed=false)", entry.name, entry.size),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            bail!("size-limit ceiling breached: {summary}");
-        }
-        if !self.exited_zero {
-            bail!(
-                "size-limit exited non-zero for {} with no passing status",
-                self.report_path.display()
-            );
-        }
-        Ok(())
     }
 }
 
@@ -111,10 +76,6 @@ pub(crate) fn read_entries(path: &Path) -> Result<Vec<BundleEntry>> {
 }
 
 /// Returns every entry in the report at `path` that breached its configured limit.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-)]
 pub(crate) fn failed_entries(path: &Path) -> Result<Vec<BundleEntry>> {
     Ok(read_entries(path)?
         .into_iter()
@@ -133,10 +94,6 @@ fn prepend_env_path(first: &Path, existing: Option<OsString>) -> Result<OsString
 /// Runs `size-limit --json` in `folder` using the `node_modules` installed under
 /// `root` via `NODE_PATH` — never creating a `node_modules` symlink inside `folder`
 /// — writes the raw JSON report to `report`, and returns the parsed outcome.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into perf::measure by #4726 (Spec P1-F)")
-)]
 pub(crate) fn run_with_node_path(root: &Path, folder: &Path, report: &Path) -> Result<RunReport> {
     let root_abs =
         std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
@@ -179,6 +136,27 @@ pub(crate) fn run_with_node_path(root: &Path, folder: &Path, report: &Path) -> R
     })
 }
 
+/// Runs `size-limit --json` in `folder` via `NODE_PATH` (using `root`'s
+/// `node_modules` with zero symlinks), writes the JSON report to `report`,
+/// and returns its path.
+///
+/// Limit breaches (`passed: false` or `size > sizeLimit`) are preserved in the
+/// JSON report rather than aborting measurement, so a pre-existing base or
+/// reference breach never poisons a fix PR and a head breach still runs
+/// worktree cleanup and reporting before `perf::compare` fails closed. A
+/// non-zero exit with no breached entries (or without valid JSON) still fails
+/// closed immediately.
+pub(crate) fn measure_with_node_path(root: &Path, folder: &Path, report: &Path) -> Result<PathBuf> {
+    let run = run_with_node_path(root, folder, report)?;
+    if !run.exited_zero && run.failed_entries().is_empty() {
+        bail!(
+            "size-limit exited non-zero for {} with no breached entries",
+            run.report_path.display()
+        );
+    }
+    Ok(run.report_path)
+}
+
 fn entries(path: &Path) -> Result<BTreeMap<String, u64>> {
     Ok(read_entries(path)?
         .into_iter()
@@ -192,18 +170,31 @@ pub(crate) fn entry_subjects(path: &Path) -> Result<BTreeSet<String>> {
 }
 
 /// Every head entry, with the base's size of the entry of the same name;
-/// with no base report, no entry has a base.
+/// with no base report, no entry has a base. Base entries absent from head
+/// are emitted with [`HeadValue::Removed`].
 pub(crate) fn read(base: Option<&Path>, head: &Path) -> Result<Vec<Measured>> {
     let base = base.map(entries).transpose()?.unwrap_or_default();
-    Ok(entries(head)?
-        .into_iter()
-        .map(|(name, size)| Measured {
-            subject: subject(&name),
+    let head = entries(head)?;
+    let mut measured: Vec<Measured> = head
+        .iter()
+        .map(|(name, &size)| Measured {
+            subject: subject(name),
             figure: Figure::Brotli,
-            base: base.get(&name).copied(),
-            head: size,
+            base: base.get(name).copied(),
+            head: HeadValue::Measured(size),
         })
-        .collect())
+        .collect();
+    for (name, base_size) in base {
+        if !head.contains_key(&name) {
+            measured.push(Measured {
+                subject: subject(&name),
+                figure: Figure::Brotli,
+                base: Some(base_size),
+                head: HeadValue::Removed,
+            });
+        }
+    }
+    Ok(measured)
 }
 
 #[cfg(test)]
@@ -273,7 +264,7 @@ mod tests {
             .expect("run_with_node_path should succeed");
 
         assert!(run.exited_zero);
-        assert!(run.ensure_passed().is_ok());
+        assert_eq!(run.failed_entries().len(), 0);
         assert_eq!(run.entries.len(), 1);
         assert_eq!(run.entries[0].name, "collie-client");
         assert_eq!(run.entries[0].size, 1234);
@@ -310,15 +301,31 @@ mod tests {
 
         assert!(!run.exited_zero);
         assert_eq!(run.failed_entries().len(), 1);
-        let err = run
-            .ensure_passed()
-            .expect_err("ensure_passed must fail closed on breached limit");
-        let msg = err.to_string();
-        assert!(msg.contains("website-route-js"), "unexpected error: {msg}");
-        assert!(msg.contains("90000"), "unexpected error: {msg}");
+        let collected = measure_with_node_path(&root, &base, &report_path)
+            .expect("measure_with_node_path collects JSON on ceiling breach so compare() can enforce head ceilings after cleanup");
+        assert_eq!(collected, report_path);
+        let failed = failed_entries(&collected).expect("read failed entries from collected report");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].name, "website-route-js");
+        assert_eq!(failed[0].size, 90_000);
         assert!(
             std::fs::symlink_metadata(base.join("node_modules")).is_err(),
             "zero symlinks created even on failure"
+        );
+
+        // Non-zero exit with zero breached entries is a tool failure and must fail closed immediately.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '[{\"name\":\"website-route-js\",\"passed\":true,\"size\":40000,\"sizeLimit\":83968}]\\n'\nexit 1\n",
+        )
+        .expect("invariant: write broken fake size-limit");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("invariant: chmod broken fake size-limit");
+        let err = measure_with_node_path(&root, &base, &report_path)
+            .expect_err("non-zero exit with no breached entries must fail closed");
+        assert!(
+            err.to_string().contains("exited non-zero"),
+            "unexpected error: {err}"
         );
     }
 }

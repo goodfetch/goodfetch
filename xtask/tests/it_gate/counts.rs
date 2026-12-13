@@ -68,10 +68,8 @@ fn rows_toml(entries: &[(&str, &str, Option<&str>, &str)]) -> String {
 /// them.
 fn not_run_yet_toml() -> String {
     rows_toml(&[
-        ("F6.opens", "B1", Some("0"), "not run yet (#1121)"),
-        ("F6.transactions", "B1", Some("1"), "not run yet (#1121)"),
-        ("F6.writer_reads", "B1", Some("0"), "not run yet (#1121)"),
         ("C6.seals", "B2", Some("1"), "not run yet (#1646)"),
+        ("E4.cpu_stat_opens", "B3", Some("1"), "not run yet (#1306)"),
     ])
 }
 
@@ -322,13 +320,13 @@ fn a_row_left_in_the_measured_table_is_read_beside_the_promoted_ones() {
     let (workspace, _) = workspace("8", &benchmark(&[("default", 104)], false));
     workspace.write(MANIFEST, promoted_register("8").as_bytes());
 
-    let outcome = workspace.xtask(&["counts", "--path", "F6"]);
+    let outcome = workspace.xtask(&["counts", "--row", "C6.seals"]);
 
     assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
     assert!(
         outcome
             .stdout
-            .contains("F6.transactions: not run yet, limit 1, until #1121 builds its path"),
+            .contains("C6.seals: not run yet, limit 1, until #1646 builds its path"),
         "{}",
         outcome.stdout
     );
@@ -788,20 +786,21 @@ fn proving_fails_a_valgrind_row_blind_to_its_plant() {
     );
 }
 
-/// The real register: each row of a path whose code does not exist yet has its
+/// The real register: each row whose code does not exist yet has its
 /// limit and a command that says it has not run, with nothing to build. The
 /// rows, their limits and their tickets are the register's and `xtask
 /// counts`' own, so only their lines' shape is held here; the fixture tests
 /// hold their values.
 #[rstest]
-#[case::sink_delivery("F6")]
-fn a_path_not_built_yet_reports_its_rows_as_not_run(#[case] path: &str) {
+#[case::relayed_seals("C6.seals")]
+#[case::cpu_stat_opens("E4.cpu_stat_opens")]
+fn a_path_not_built_yet_reports_its_rows_as_not_run(#[case] row: &str) {
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args(["counts", "--path", path])
+        .args(["counts", "--row", row])
         .current_dir(repository)
         .output()
         .unwrap();
@@ -812,9 +811,9 @@ fn a_path_not_built_yet_reports_its_rows_as_not_run(#[case] path: &str) {
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // `<path>.<row>: not run yet, limit <limit>, until #<ticket> builds its path`
+    // `<row>: not run yet, limit <limit>, until #<ticket> builds its path`
     let not_run = |line: &str| {
-        line.strip_prefix(&format!("{path}."))
+        line.strip_prefix(row)
             .and_then(|line| line.split_once(": not run yet, limit "))
             .and_then(|(_, line)| line.split_once(", until #"))
             .is_some_and(|(_, line)| line.ends_with(" builds its path"))
@@ -917,6 +916,10 @@ fn other_b1_rows() -> String {
         ("F5.messages_no_hook", "B1", Some("0"), "0"),
         ("F5.calls", "B1", Some("1"), "1"),
         ("F5.builds", "B1", Some("0"), "0"),
+        ("F6.opens", "B1", Some("0"), "0"),
+        ("F6.transactions", "B1", Some("1"), "1"),
+        ("F6.writer_reads", "B1", Some("0"), "0"),
+        ("F6.postgres_round_trips_per_batch", "B1", Some("3"), "3"),
     ])
 }
 
@@ -1005,6 +1008,10 @@ const OTHER_B1_COUNTS: &[(&str, u64)] = &[
     ("F5.messages_no_hook", 0),
     ("F5.calls", 1),
     ("F5.builds", 0),
+    ("F6.opens", 0),
+    ("F6.transactions", 1),
+    ("F6.writer_reads", 0),
+    ("F6.postgres_round_trips_per_batch", 3),
 ];
 
 /// A workspace whose register holds every counted row of B1, and whose
@@ -1028,7 +1035,7 @@ fn whole_b1(parses: u64, extra: &str) -> (Workspace, String) {
         .collect();
     let script = format!(
         "#!/bin/sh\nplant=$2\nplanted() {{ if [ \"$1\" = \"$plant\" ]; then echo 13; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"pages\":13,\"added_pages\":13,\"records\":13,\"links_batches\":1,\"hops\":1,\"chains\":1,\"sitemaps\":1,\"payloads\":1,\"attempts\":1,\"attempts_ended\":1,\"second_copies\":0,\"runs\":1,\"engines\":1,\"effects\":0,\"entries\":13,\"permits\":1,\"requests\":1,\"origins\":1,\"off_attempts\":0,\"private_attempts\":0,\"undelegated_attempts\":0,\"delegations\":1,\"shared_attempts\":0,\"learning_off_pages\":0,\"batched_pages\":13,\"batched_leases\":1,\"spilled_leases\":0,\"held_links_batches\":1,\"revisits\":0,\"full_pages\":0,\"stages\":1,\"hook_calls\":1}},\"counts\":{{{}{extra}}}}}'\n",
+         echo '{{\"cell\":\"default\",\"units\":{{\"pages\":13,\"added_pages\":13,\"records\":13,\"links_batches\":1,\"hops\":1,\"chains\":1,\"sitemaps\":1,\"payloads\":1,\"attempts\":1,\"attempts_ended\":1,\"second_copies\":0,\"runs\":1,\"engines\":1,\"effects\":0,\"entries\":13,\"permits\":1,\"requests\":1,\"origins\":1,\"off_attempts\":0,\"private_attempts\":0,\"undelegated_attempts\":0,\"delegations\":1,\"shared_attempts\":0,\"learning_off_pages\":0,\"batched_pages\":13,\"batched_leases\":1,\"spilled_leases\":0,\"held_links_batches\":1,\"revisits\":0,\"full_pages\":0,\"stages\":1,\"hook_calls\":1,\"batches\":1}},\"counts\":{{{}{extra}}}}}'\n",
         counts.join(",")
     );
     let path = executable_script(&workspace, "benchmark.sh", &script);
@@ -1038,15 +1045,28 @@ fn whole_b1(parses: u64, extra: &str) -> (Workspace, String) {
 
 #[test]
 fn a_whole_run_holds_the_counted_rows_and_reports_the_rest_as_not_run() {
-    let (workspace, executable) = whole_b1(105, "");
+    let (workspace, b1_exec) = whole_b1(105, "");
+    workspace.write(
+        MANIFEST,
+        format!(
+            "{}{}{}{}",
+            register("8"),
+            other_b1_rows(),
+            b2_rows(),
+            c3_rows()
+        )
+        .as_bytes(),
+    );
+    let b2_path = executable_script(&workspace, "B2.sh", &b2_benchmark("none", 0));
+    let b2_exec = format!("B2={}", b2_path.display());
 
-    let outcome = workspace.xtask(&["counts", "--executable", &executable]);
+    let outcome = workspace.xtask(&["counts", "--executable", &b1_exec, "--executable", &b2_exec]);
 
     assert_eq!(outcome.findings(), vec![finding("over-limit", "F1.parses")]);
     assert!(
         outcome
             .stdout
-            .contains("F6.opens: not run yet, limit 0, until #1121 builds its path"),
+            .contains("C6.seals: not run yet, limit 1, until #1646 builds its path"),
         "{}",
         outcome.stdout
     );
@@ -1054,50 +1074,76 @@ fn a_whole_run_holds_the_counted_rows_and_reports_the_rest_as_not_run() {
 
 #[test]
 fn a_row_not_run_yet_cannot_be_planted() {
-    let (workspace, executable) = workspace("8", &benchmark(&[("default", 104)], false));
+    let (workspace, _) = workspace("8", &benchmark(&[("default", 104)], false));
+    let b2_path = executable_script(&workspace, "B2.sh", &b2_benchmark("none", 0));
+    let b2_exec = format!("B2={}", b2_path.display());
 
-    let outcome = workspace.xtask(&[
-        "counts",
-        "--executable",
-        &executable,
-        "--plant",
-        "F6.transactions",
-    ]);
+    let outcome = workspace.xtask(&["counts", "--executable", &b2_exec, "--plant", "C6.seals"]);
 
     assert_eq!(outcome.code, 2, "{}", outcome.stdout);
-    assert!(outcome.stderr.contains("#1121"), "{}", outcome.stderr);
+    assert!(outcome.stderr.contains("#1646"), "{}", outcome.stderr);
 }
 
 #[test]
 fn a_row_not_run_yet_missing_from_the_register_reaches_no_verdict() {
     let (workspace, _) = workspace("8", &benchmark(&[("default", 104)], false));
-    let without = register("8").replace("\"F6.opens\"", "\"F6.renamed\"");
+    let without = register("8").replace("\"C6.seals\"", "\"C6.renamed\"");
     workspace.write(MANIFEST, without.as_bytes());
 
-    let outcome = workspace.xtask(&["counts", "--path", "F6"]);
+    let outcome = workspace.xtask(&["counts", "--row", "C6.seals"]);
 
     assert_eq!(outcome.code, 2, "{}", outcome.stdout);
-    assert!(outcome.stderr.contains("F6.opens"), "{}", outcome.stderr);
+    assert!(outcome.stderr.contains("C6.seals"), "{}", outcome.stderr);
 }
 
 /// The ticket that builds the path cannot leave its row saying it has not run.
 #[test]
 fn a_benchmark_that_does_the_work_of_a_row_not_run_yet_fails() {
-    let (workspace, executable) = whole_b1(104, ",\"F6.transactions\":13");
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        MANIFEST,
+        format!("{}{}{}", register("8"), b2_rows(), c3_rows()).as_bytes(),
+    );
+    let script = b2_benchmark("none", 0).replace(
+        "\"C6.acknowledgements\":'$(",
+        "\"C6.seals\":1,\"C6.acknowledgements\":'$(",
+    );
+    let b2_path = executable_script(&workspace, "B2.sh", &script);
+    let executable = format!("B2={}", b2_path.display());
 
     let outcome = workspace.xtask(&["counts", "--executable", &executable]);
 
     assert_eq!(
         outcome.findings(),
-        vec![finding("row-listed-as-not-run", "F6.transactions")]
+        vec![finding("row-listed-as-not-run", "C6.seals")]
     );
 }
 
 #[test]
 fn proving_leaves_a_row_not_run_yet_out() {
-    let (workspace, executable) = whole_b1(104, "");
+    let (workspace, b1_exec) = whole_b1(104, "");
+    workspace.write(
+        MANIFEST,
+        format!(
+            "{}{}{}{}",
+            register("8"),
+            other_b1_rows(),
+            b2_rows(),
+            c3_rows()
+        )
+        .as_bytes(),
+    );
+    let b2_path = executable_script(&workspace, "B2.sh", &b2_benchmark_prove());
+    let b2_exec = format!("B2={}", b2_path.display());
 
-    let outcome = workspace.xtask(&["counts", "--executable", &executable, "--prove"]);
+    let outcome = workspace.xtask(&[
+        "counts",
+        "--executable",
+        &b1_exec,
+        "--executable",
+        &b2_exec,
+        "--prove",
+    ]);
 
     assert_eq!(
         (outcome.code, outcome.findings()),
@@ -1106,7 +1152,7 @@ fn proving_leaves_a_row_not_run_yet_out() {
         outcome.stderr
     );
     assert!(
-        outcome.stdout.contains("F6.transactions: not run yet"),
+        outcome.stdout.contains("C6.seals: not run yet"),
         "{}",
         outcome.stdout
     );
@@ -1133,12 +1179,7 @@ fn b2_rows() -> String {
         ("C2.serialization_commands", "B2", Some("2"), "2"),
         ("C2.read_commands", "B2", Some("1"), "2"),
         ("C2.owner_round_trips", "B2", Some("1"), "1"),
-        (
-            "C2.closed_root_commands",
-            "B2",
-            Some("3"),
-            "not run yet (#726)",
-        ),
+        ("C2.closed_root_commands", "B2", Some("3"), "2"),
         ("C2.live_view_commands", "B2", None, "not run yet (#1683)"),
         ("C7.pool_walks", "B2", Some("0"), "after #1583"),
         ("C7.opening_commands", "B2", None, "12"),
@@ -1164,21 +1205,11 @@ fn b2_rows() -> String {
         ("C5.compilations", "B2", Some("0"), "after #1583"),
         ("C5.entries", "B2", Some("1"), "after #1583"),
         ("C5.observed_body_reads", "B2", Some("1"), "1"),
-        ("C5.cache_lookups", "B2", Some("1"), "not run yet (#796)"),
-        ("C5.cache_file_opens", "B2", Some("1"), "not run yet (#796)"),
-        (
-            "C5.cache_body_writes",
-            "B2",
-            Some("1"),
-            "not run yet (#796)",
-        ),
-        ("C5.body_reads", "B2", Some("1"), "not run yet (#1291)"),
-        (
-            "C5.charset_refetches",
-            "B2",
-            Some("1"),
-            "not run yet (#1783)",
-        ),
+        ("C5.cache_lookups", "B2", Some("1"), "1"),
+        ("C5.cache_file_opens", "B2", Some("1"), "1"),
+        ("C5.cache_body_writes", "B2", Some("1"), "1"),
+        ("C5.body_reads", "B2", Some("1"), "1"),
+        ("C5.charset_refetches", "B2", Some("1"), "1"),
         ("C6.file_opens", "B2", Some("0"), "0"),
         ("C6.compilations", "B2", Some("0"), "0"),
         ("C6.spawns", "B2", Some("0"), "0"),
@@ -1228,6 +1259,12 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C5.compilations", 0),
         ("C5.entries", 2),
         ("C5.observed_body_reads", 2),
+        ("C2.closed_root_commands", 2),
+        ("C5.cache_lookups", 4),
+        ("C5.cache_file_opens", 1),
+        ("C5.cache_body_writes", 1),
+        ("C5.body_reads", 1),
+        ("C5.charset_refetches", 2),
         ("C3.script_sends", 1),
         ("C3.check_commands", 1),
         ("C3.commands.click", 6),
@@ -1251,7 +1288,14 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
     format!(
         "#!/bin/sh\nplant=$2\n\
          planted() {{ if [ \"$1\" = \"$plant\" ] && [ \"$1\" = {planted} ]; then echo {extra}; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"pages_released\":1,\"hops\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"launches\":1,\"requests\":4,\"no_rule_requests\":4,\"default_requests\":4,\"pauses\":6,\"refusals\":2,\"observed_responses\":2,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"scroll_collect_attempts\":1,\"attempts\":4,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
+         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"pages_released\":1,\"hops\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"launches\":1,\"requests\":4,\"no_rule_requests\":4,\"default_requests\":4,\"pauses\":6,\"refusals\":2,\"observed_responses\":2,\"closed_root_reads\":1,\"hits\":1,\"stored_responses\":1,\"recorded_responses\":1,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"scroll_collect_attempts\":1,\"attempts\":4,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
+    )
+}
+
+fn b2_benchmark_prove() -> String {
+    b2_benchmark("none", 0).replace(
+        "if [ \"$1\" = \"$plant\" ] && [ \"$1\" = none ]; then echo 0;",
+        "if [ \"$1\" = \"$plant\" ]; then echo 20;",
     )
 }
 
@@ -1404,7 +1448,7 @@ fn a_plant_goes_to_the_family_of_its_row_alone() {
     assert!(
         outcome
             .stdout
-            .contains("C5.cache_lookups: not run yet, limit 1, until #796 builds its path"),
+            .contains("C6.seals: not run yet, limit 1, until #1646 builds its path"),
         "{}",
         outcome.stdout
     );
@@ -1491,7 +1535,7 @@ fn page_read_rows_divide_by_their_reads_and_a_ratchet_not_run_yet_passes() {
         "C2.document_worlds [default]: 2 per document, limit 2 (4 over 2)",
         "C2.serialization_commands [default]: 2 per serialization, limit 2 (4 over 2)",
         "C2.read_commands [default]: 2 per field_read, limit 2 (8 over 4)",
-        "C2.closed_root_commands: not run yet, limit 3, until #726 builds its path",
+        "C2.closed_root_commands [default]: 2 per closed-root read, limit 2 (2 over 1)",
         "C2.live_view_commands: not run yet, a ratchet with no figure yet, until #1683 builds its path",
     ] {
         assert!(held.stdout.contains(line), "{line}\n{}", held.stdout);

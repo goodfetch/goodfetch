@@ -673,9 +673,11 @@ impl<B: Connect> SessionDriver<B> {
     }
 
     /// Reads the live `localStorage` entries for a single departed `origin` in
-    /// the Session's browser context without hitting the network (#4784).
-    /// Returns `Ok(None)` if the context is not seated or the synthetic empty
-    /// document could not commit.
+    /// the Session's browser context without hitting the network (#4784, #4785).
+    /// Returns `Ok(None)` only when the browser context is not yet seated;
+    /// fails closed with `Err` if the synthetic empty document fails to commit
+    /// or returns an unreadable payload so stale departed-origin `localStorage`
+    /// is never masked.
     pub(crate) async fn capture_origin_local_storage(
         &self,
         origin: &str,
@@ -692,11 +694,19 @@ impl<B: Connect> SessionDriver<B> {
         )
         .await?
         else {
-            return Ok(None);
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "a Session's departed origin {origin} could not commit to capture localStorage"
+                ),
+            ));
         };
         let read = values.pop().unwrap_or(Value::Null);
         if read.is_null() {
-            return Ok(None);
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("a Session's storage of {origin} returned an empty payload"),
+            ));
         }
         let captured: CapturedOriginStorage = serde_json::from_value(read).map_err(|error| {
             CallError::protocol(
@@ -1004,18 +1014,12 @@ impl PageDriver {
             .map(cookie_param)
             .collect();
         let mut current_origin = None;
-        match self.read_origin_storage(&call).await {
-            Ok(Some((origin, items))) => {
-                current_origin = Some(origin.clone());
-                if items.is_empty() {
-                    stored.remove(&origin);
-                } else {
-                    stored.insert(origin, items);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!(%error, "could not read page localStorage for run state");
+        if let Some((origin, items)) = self.read_origin_storage(&call).await? {
+            current_origin = Some(origin.clone());
+            if items.is_empty() {
+                stored.remove(&origin);
+            } else {
+                stored.insert(origin, items);
             }
         }
         let carried = Carried::from_captured(

@@ -579,6 +579,24 @@ impl Sessions {
                     bodies,
                     on_document: reader,
                     charset_refetch: refetch,
+                    on_source_changed: Some({
+                        let weak_open = Arc::downgrade(open);
+                        let recovery_ledger = self.recovery_ledger.clone();
+                        Arc::new(move || {
+                            let weak_open = std::sync::Weak::clone(&weak_open);
+                            let recovery_ledger = recovery_ledger.clone();
+                            Box::pin(async move {
+                                if let Some(open) = weak_open.upgrade() {
+                                    super::persist_recorded_source_background(
+                                        &open,
+                                        &recovery_ledger,
+                                        goodfetch_protocol::settings::SESSION_SOURCE.name,
+                                    )
+                                    .await;
+                                }
+                            })
+                        })
+                    }),
                 },
             )
             .await?;

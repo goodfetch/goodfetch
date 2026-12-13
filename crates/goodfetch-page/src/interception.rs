@@ -1531,12 +1531,19 @@ pub(crate) trait CharsetRefetch: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = CharsetVerification> + Send + 'a>>;
 }
 
+/// Async hook invoked after dynamic Session source metadata (such as runtime
+/// person-approved `source_domains`) changes so the Session can re-seal
+/// `page_sessions.source` (#4784).
+pub(crate) type OnSourceChanged =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// Per-page document hooks wired into interception when a page opens.
 pub(crate) struct PageHooks {
     pub(crate) refusals: Refusals,
     pub(crate) bodies: PageBodies,
     pub(crate) on_document: Option<Arc<dyn OnDocument>>,
     pub(crate) charset_refetch: Option<Arc<dyn CharsetRefetch>>,
+    pub(crate) on_source_changed: Option<OnSourceChanged>,
 }
 
 /// Steps 3 to 8 of a page's pipeline, as its Session chose them, for a
@@ -1842,6 +1849,7 @@ impl Interception {
         }
         let scriptlets = scriptlets_state(resolved, session, extra_layer, page_scriptlets);
         let refusals = hooks.refusals.clone();
+        let on_source_changed = hooks.on_source_changed.clone();
         let needs_fetch = page_needs_fetch(session, driver, &blocking, page_scriptlets, &hooks);
         let (state, lookups) = self.page_state(
             session,
@@ -1907,6 +1915,7 @@ impl Interception {
                 session.id.clone(),
                 session.source_domains.clone(),
                 session.approvals.clone(),
+                on_source_changed,
             ),
         );
         run.identity().spawn(context.dispatch(events));
@@ -1995,6 +2004,7 @@ impl Interception {
             bodies,
             on_document,
             charset_refetch,
+            on_source_changed: _,
         } = hooks;
         let owner = run.identity().owner().state_owner();
         let deferred_driver = (!needs_fetch).then(|| navigating.driver.clone());

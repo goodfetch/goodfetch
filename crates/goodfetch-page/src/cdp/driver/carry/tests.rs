@@ -752,3 +752,150 @@ fn read_origin_storage_honors_call_deadline_when_cdp_stalls() {
         );
     });
 }
+
+/// `PageDriver::capture_page_state_with_origin` must propagate real CDP errors
+/// from `read_origin_storage` instead of swallowing them and returning stale
+/// cached `localStorage` (#4785).
+#[test]
+fn capture_page_state_with_origin_propagates_read_origin_storage_failure() {
+    runtime().block_on(async {
+        let ((connection, driver), mut played) = replay::connected();
+        let page = PageDriver::played(connection);
+        let mut stored = std::collections::BTreeMap::from([(
+            ORIGIN.to_owned(),
+            vec![("k".to_owned(), "stale".to_owned())],
+        )]);
+        let done = Notify::new();
+        let stopped = Notify::new();
+        let (_, outcome, ()) = tokio::join!(
+            driver.run(),
+            async {
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    page.capture_page_state_with_origin(&mut stored),
+                )
+                .await;
+                done.notify_one();
+                stopped.notified().await;
+                drop(page);
+                res
+            },
+            async {
+                let cookies = played.command().await;
+                assert_eq!(cookies["method"], "Storage.getCookies");
+                assert!(
+                    played
+                        .send(&[replay::answer(&cookies, json!({ "cookies": [] }))])
+                        .await
+                );
+                let create = played.command().await;
+                assert_eq!(create["method"], "Page.createIsolatedWorld");
+                assert!(
+                    played
+                        .send(&[replay::answer(&create, json!({ "executionContextId": 7 }))])
+                        .await
+                );
+                let read_cmd = played.command().await;
+                assert_eq!(read_cmd["method"], "Runtime.callFunctionOn");
+                let err = json!({
+                    "id": read_cmd["id"],
+                    "error": { "code": -32000, "message": "renderer localStorage read failed" }
+                });
+                assert!(played.send(&[err]).await);
+                done.notified().await;
+                stopped.notify_one();
+                drop(played);
+            },
+        );
+        let result = outcome.expect("capture_page_state_with_origin must not hang");
+        assert!(
+            result.is_err(),
+            "real CDP failure in read_origin_storage must fail closed instead of returning stale localStorage: {result:?}"
+        );
+    });
+}
+
+/// `SessionDriver::capture_origin_local_storage` must return `Err` when the
+/// departed-origin synthetic empty document fails to commit instead of
+/// returning `Ok(None)` and leaving stale departed-origin `localStorage`
+/// intact (#4785).
+#[test]
+fn capture_origin_local_storage_returns_error_when_commit_fails() {
+    runtime().block_on(async {
+        let ((connection, driver), mut played) = replay::connected();
+        let browser = Browser::played(connection);
+        let session_driver = SessionDriver::new(
+            Played(browser.clone()),
+            SessionEgress::default(),
+            crate::emulation::SessionEmulation::default(),
+            None,
+        );
+        session_driver
+            .context
+            .set("context".to_owned())
+            .expect("invariant: the driver was just made");
+        let done = Notify::new();
+        let stopped = Notify::new();
+        let (_, outcome, ()) = tokio::join!(
+            driver.run(),
+            async {
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    session_driver.capture_origin_local_storage(ORIGIN),
+                )
+                .await;
+                done.notify_one();
+                stopped.notified().await;
+                drop((session_driver, browser));
+                res
+            },
+            async {
+                let create = played.command().await;
+                assert_eq!(create["method"], "Target.createTarget");
+                assert!(
+                    played
+                        .send(&[replay::answer(&create, json!({ "targetId": "target-1" }))])
+                        .await
+                );
+                let attach = played.command().await;
+                assert_eq!(attach["method"], "Target.attachToTarget");
+                assert!(
+                    played
+                        .send(&[replay::answer(&attach, json!({ "sessionId": SESSION }))])
+                        .await
+                );
+                let fetch_en = played.command().await;
+                assert_eq!(fetch_en["method"], "Fetch.enable");
+                assert!(played.send(&[replay::answer(&fetch_en, json!({}))]).await);
+                let page_en = played.command().await;
+                assert_eq!(page_en["method"], "Page.enable");
+                assert!(played.send(&[replay::answer(&page_en, json!({}))]).await);
+                let nav = played.command().await;
+                assert_eq!(nav["method"], "Page.navigate");
+                assert!(
+                    played
+                        .send(&[replay::answer(
+                            &nav,
+                            json!({
+                                "frameId": FRAME,
+                                "loaderId": "loader-o",
+                                "errorText": "net::ERR_ABORTED"
+                            }),
+                        )])
+                        .await
+                );
+                let close = played.command().await;
+                assert_eq!(close["method"], "Target.closeTarget");
+                assert!(played.send(&[replay::answer(&close, json!({ "success": true }))]).await);
+                done.notified().await;
+                stopped.notify_one();
+                drop(played);
+            },
+        );
+        let result = outcome.expect("capture_origin_local_storage must not hang");
+        assert!(
+            result.is_err(),
+            "departed-origin commit failure must fail closed with Err instead of Ok(None): {result:?}"
+        );
+    });
+}

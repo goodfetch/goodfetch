@@ -1420,7 +1420,7 @@ fn linux_live_rootless_podman_sut_container_is_recognized_as_own_sut() {
     }
 
     let _ = Command::new("podman")
-        .args(["rm", "-f", &container_name])
+        .args(["rm", "-f", "-v", &container_name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

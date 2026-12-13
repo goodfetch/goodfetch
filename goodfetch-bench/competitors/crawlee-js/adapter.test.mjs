@@ -102,3 +102,74 @@ void test("crawlee-js sustains target concurrency immediately via minConcurrency
     await srv.close();
   }
 });
+
+void test("crawlee-js handled scenario extracts all twenty structured fields", async () => {
+  const html = `<!doctype html>
+<html>
+<head><title>  Oak Bench &amp; Co.  </title></head>
+<body>
+<header><p>Tidewater Supply masthead</p></header>
+<nav>
+<p>Catalogue index navigation</p>
+<a href="/sites/1/1">Home</a>
+<ul class="pages"></ul>
+</nav>
+<main>
+<article class="item" data-id="S-0000001">
+<h1 class="name">Oak Bench</h1>
+<p>First paragraph.</p>
+<div class="ad-slot"><p>Sponsored offer</p></div>
+<p>Second paragraph.</p>
+<p>Third paragraph.</p>
+</article>
+</main>
+<footer><p>Tidewater Supply imprint and terms</p></footer>
+</body>
+</html>`;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(html);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gf-crawlee-js-handled-"));
+  try {
+    const specPath = path.join(tmp, "spec.json");
+    const outPath = path.join(tmp, "out.json");
+    fs.writeFileSync(
+      specPath,
+      JSON.stringify({
+        scenario: "handled",
+        seed_url: `http://127.0.0.1:${port}/sites/1/1`,
+        proving_ground_addr: `127.0.0.1:${port}`,
+        expected_pages: 1,
+        concurrency: 1,
+        compile_axis: "base",
+        guarantee_axis: "matched",
+        profile_name: "base-matched",
+        respect_robots: false,
+        render_js: false,
+        extract_main_content: false,
+        timeout_ms: 15000,
+      }),
+    );
+    await execFileAsync(process.execPath, [ADAPTER, "--spec", specPath, "--out", outPath], {
+      timeout: 15000,
+    });
+    const result = JSON.parse(fs.readFileSync(outPath, "utf8"));
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.items.length, 1);
+    const fields = result.items[0].fields;
+    assert.equal(Object.keys(fields).length, 20);
+    assert.equal(fields.title, "Oak Bench & Co.");
+    assert.equal(fields.id, "S-0000001");
+    assert.equal(fields.home, "/sites/1/1");
+    assert.equal(fields.paragraph_1, "First paragraph.");
+    assert.equal(fields.paragraph_3, "Third paragraph.");
+    assert.equal(fields.paragraph_4, null);
+    assert.equal(fields.first_child, null);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    await new Promise((done) => server.close(done));
+  }
+});

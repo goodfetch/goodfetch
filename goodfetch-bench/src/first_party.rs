@@ -226,7 +226,7 @@ pub struct FoxhoundScenarioSettings {
     pub scenario: String,
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
-    /// `fetch.tier` (`"browser"` for `rendered`, `"auto"` for `auto`, `"http"` for static HTTP scenarios, fixing `A3` handled Chrome launch).
+    /// `fetch.tier` (`"browser"` for `rendered`, `"auto"` for `auto` and `handled` Default, `"http"` for static HTTP scenarios and `handled` Matched, fixing `A3` handled Chrome launch).
     pub fetch_tier: &'static str,
     /// `run_state.durability` (`"off"` in `Matched`, `"batch"` in `Default` — fixing `A4` `full`).
     pub durability: &'static str,
@@ -257,10 +257,12 @@ pub fn foxhound_settings_for_scenario(
     let matched = guarantee_axis == GuaranteeAxis::Matched;
     let (fetch_tier, durability, respect_robots_txt, politeness_sharing, tls_aligned, extraction) =
         match (scenario, guarantee_axis) {
-            // A4 & #4723: `auto` honors real `"auto"` fetch-tier selection on both axes,
-            // with `durability = "off"` + aligned TLS in Matched.
+            // A4, #4723 & #4777: `auto` (both axes) and `handled` Default honor real
+            // `"auto"` fetch-tier selection; `auto` Matched uses `durability = "off"` + aligned TLS.
             ("auto", GuaranteeAxis::Matched) => ("auto", "off", false, "run", true, false),
-            ("auto", GuaranteeAxis::Default) => ("auto", "batch", true, "shared", false, false),
+            ("auto" | "handled", GuaranteeAxis::Default) => {
+                ("auto", "batch", true, "shared", false, false)
+            }
             // A2 fix: `polite` respects robots.txt and run-private politeness pacing.
             ("polite", GuaranteeAxis::Matched) => ("http", "off", true, "run", false, false),
             // A5 fix: `extraction` aligns storage (`durability = "off"` in Matched) and extracts content.
@@ -273,7 +275,7 @@ pub fn foxhound_settings_for_scenario(
             ("rendered", GuaranteeAxis::Default) => {
                 ("browser", "batch", true, "shared", false, false)
             }
-            // A1 (`raw`) & A3 (`handled`): HTTP tier with `durability = "off"` and zero Chrome on static HTML.
+            // A1 (`raw`) & A3/#4777 (`handled` Matched): HTTP-only tier with `durability = "off"` and zero Chrome on static HTML.
             (_, GuaranteeAxis::Matched) => ("http", "off", false, "run", false, false),
             // General Default: `durability = "batch"` (never `full`) and default switches.
             (_, GuaranteeAxis::Default) => ("http", "batch", true, "shared", false, false),
@@ -322,6 +324,10 @@ pub fn foxhound_settings_for_scenario(
             json!({ "block_classification": false }),
         );
     }
+    if scenario == "handled" && matched {
+        // #4777: HTTP-only work in Matched `handled` must never launch a browser wall probe.
+        settings_obj.insert("consent".to_owned(), json!({ "handling": "off" }));
+    }
     settings_obj.insert("run_state".to_owned(), json!({ "durability": durability }));
     settings_obj.insert(
         "site_preferences".to_owned(),
@@ -333,7 +339,7 @@ pub fn foxhound_settings_for_scenario(
     settings_obj.insert("provenance".to_owned(), json!({ "log": defaults_on }));
     settings_obj.insert(
         "dataset".to_owned(),
-        json!({ "records": defaults_on || extraction }),
+        json!({ "records": defaults_on || extraction || scenario == "handled" }),
     );
     settings_obj.insert(
         "filter_lists".to_owned(),
@@ -541,6 +547,8 @@ fn trial_output_from_result(
             elapsed_ms,
             collie_actions: None,
             delivery_timing: Some(DeliveryTiming::from_milestones(None, None, elapsed_ms, 0)),
+            handler_calls: None,
+            handled_mode: None,
         },
     }
 }
@@ -590,6 +598,24 @@ fn execute_foxhound_inner(
         None
     };
     let shipped_bin = spec_shipped_bin(spec, &label)?;
+    if spec.scenario == "handled" {
+        let mut out = run_foxhound_ts_handled_crawl(
+            shipped_bin.as_deref(),
+            home.path(),
+            browsers_path.as_deref(),
+            &spec.seed_url,
+            &cfg.settings_json,
+            spec.expected_pages,
+            started,
+            &label,
+        )?;
+        let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        out.elapsed_ms = close_completed_ms;
+        if let Some(timing) = out.delivery_timing.as_mut() {
+            timing.close_completed_ms = close_completed_ms;
+        }
+        return Ok(out);
+    }
     let crawl_result = match (shipped_bin.as_deref(), cfg.transport) {
         (Some(bin), _) => run_foxhound_attached_crawl(
             Some(bin),
@@ -666,6 +692,8 @@ fn build_foxhound_trial_output(
             elapsed_ms: close_completed_ms,
             collie_actions: None,
             delivery_timing,
+            handler_calls: None,
+            handled_mode: None,
         };
     }
 
@@ -691,6 +719,8 @@ fn build_foxhound_trial_output(
             elapsed_ms: close_completed_ms,
             collie_actions: None,
             delivery_timing,
+            handler_calls: None,
+            handled_mode: None,
         };
     }
 
@@ -711,6 +741,8 @@ fn build_foxhound_trial_output(
         elapsed_ms: close_completed_ms,
         collie_actions: None,
         delivery_timing,
+        handler_calls: None,
+        handled_mode: None,
     }
 }
 
@@ -1077,6 +1109,184 @@ where
     })
 }
 
+const FOXHOUND_ENGINE_PATH_ENV: &str = "GOODFETCH_FOXHOUND_ENGINE_PATH";
+const BENCH_HANDLED_SCRIPT_ENV: &str = "GOODFETCH_BENCH_HANDLED_SCRIPT";
+
+fn resolve_foxhound_engine_bin(
+    explicit_bin: Option<&Path>,
+    label: &str,
+) -> Result<PathBuf, MicroError> {
+    let bin_name = if cfg!(windows) {
+        "goodfetch-foxhound.exe"
+    } else {
+        "goodfetch-foxhound"
+    };
+    if let Some(bin) = explicit_bin {
+        return Ok(bin.to_path_buf());
+    }
+    for key in ["GOODFETCH_FOXHOUND_BIN", FOXHOUND_ENGINE_PATH_ENV] {
+        if let Some(path) = std::env::var_os(key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+        {
+            return Ok(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1).take(3) {
+            let candidate = ancestor.join(bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(ws_root) = manifest_dir.parent() {
+        for profile in ["release", "debug"] {
+            let candidate = ws_root.join("target").join(profile).join(bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(MicroError::WorkerFailed {
+        brick: label.to_owned(),
+        detail: "Attached Foxhound binary `goodfetch-foxhound` not found (set GOODFETCH_FOXHOUND_BIN or GOODFETCH_FOXHOUND_ENGINE_PATH)".to_owned(),
+    })
+}
+
+fn resolve_handled_ts_script(label: &str) -> Result<PathBuf, MicroError> {
+    if let Some(explicit) = std::env::var_os(BENCH_HANDLED_SCRIPT_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        if explicit.is_file() {
+            return Ok(explicit);
+        }
+        return Err(MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail: format!(
+                "{BENCH_HANDLED_SCRIPT_ENV} does not exist: {}",
+                explicit.display()
+            ),
+        });
+    }
+    let default_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("competitors")
+        .join("foxhound")
+        .join("handled.ts");
+    if default_path.is_file() {
+        return Ok(default_path);
+    }
+    Err(MicroError::WorkerFailed {
+        brick: label.to_owned(),
+        detail: format!(
+            "TypeScript handled program missing at `{}`",
+            default_path.display()
+        ),
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "TypeScript handled crawl threads optional shipped bin, temp home, browsers path, seed, settings, expected pages, start clock, and label"
+)]
+fn run_foxhound_ts_handled_crawl(
+    explicit_bin: Option<&Path>,
+    home_dir: &Path,
+    browsers_path: Option<&Path>,
+    start_url: &str,
+    settings: &Value,
+    expected_pages: u64,
+    started: Instant,
+    label: &str,
+) -> Result<AdapterTrialOutput, MicroError> {
+    let foxhound_bin = resolve_foxhound_engine_bin(explicit_bin, label)?;
+    let script_path = resolve_handled_ts_script(label)?;
+    let node_bin = crate::competitor::resolve_executable_on_path("node")
+        .unwrap_or_else(|| PathBuf::from("node"));
+    let settings_text = serde_json::to_string(settings).map_err(|source| MicroError::Json {
+        context: "serializing Foxhound handled settings".to_owned(),
+        source,
+    })?;
+    let out_path = home_dir.join("handled-output.json");
+
+    let mut cmd = std::process::Command::new(&node_bin);
+    cmd.arg(&script_path)
+        .arg("--url")
+        .arg(start_url)
+        .arg("--settings")
+        .arg(&settings_text)
+        .arg("--run")
+        .arg("compare-handled")
+        .arg("--dataset")
+        .arg("pages")
+        .arg("--out")
+        .arg(&out_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let inherited_goodfetch: Vec<OsString> = std::env::vars_os()
+        .filter_map(|(k, _)| is_goodfetch_env_key(&k).then_some(k))
+        .collect();
+    for key in inherited_goodfetch {
+        cmd.env_remove(key);
+    }
+    cmd.env(HOME_VARIABLE, home_dir);
+    cmd.env(FOXHOUND_ENGINE_PATH_ENV, &foxhound_bin);
+    if let Some(browsers) = browsers_path {
+        cmd.env(BROWSERS_PATH_VARIABLE, browsers);
+    }
+
+    let output = cmd.output().map_err(|source| MicroError::Io {
+        context: format!(
+            "spawning TypeScript handled program `{} {}`",
+            node_bin.display(),
+            script_path.display()
+        ),
+        source,
+    })?;
+
+    if !output.status.success() {
+        let stderr_tail = String::from_utf8_lossy(&output.stderr);
+        let detail = format!(
+            "TypeScript handled program exited with {}: {}",
+            output.status,
+            stderr_tail.trim()
+        );
+        return Err(MicroError::WorkerFailed {
+            brick: label.to_owned(),
+            detail,
+        });
+    }
+
+    let raw_json = std::fs::read_to_string(&out_path).map_err(|source| MicroError::Io {
+        context: format!("reading handled output `{}`", out_path.display()),
+        source,
+    })?;
+    let mut parsed: AdapterTrialOutput =
+        serde_json::from_str(&raw_json).map_err(|source| MicroError::Json {
+            context: format!("decoding handled output `{}`", out_path.display()),
+            source,
+        })?;
+    let delivered = parsed.items.len() as u64;
+    let calls = parsed.handler_calls.unwrap_or(0);
+    if parsed.ok && (delivered != expected_pages || calls < expected_pages) {
+        parsed.ok = false;
+        parsed.error = Some(format!(
+            "Foxhound TypeScript handler delivered {delivered}/{expected_pages} records ({calls} handler calls)"
+        ));
+    }
+    let close_ms = started.elapsed().as_secs_f64() * 1000.0;
+    parsed.elapsed_ms = close_ms;
+    if let Some(timing) = parsed.delivery_timing.as_mut() {
+        timing.close_completed_ms = close_ms;
+    }
+    Ok(parsed)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "attached Foxhound crawl threads optional shipped bin, temp home, browsers path, fetch tier, seed, settings, extraction format, start clock, and label"
@@ -1093,27 +1303,7 @@ fn run_foxhound_attached_crawl(
     started: Instant,
     label: &str,
 ) -> Result<FoxhoundCrawlOutcome, MicroError> {
-    let bin_name = if cfg!(windows) {
-        "goodfetch-foxhound.exe"
-    } else {
-        "goodfetch-foxhound"
-    };
-    let foxhound_bin = match explicit_bin {
-        Some(bin) => bin.to_path_buf(),
-        None => std::env::var_os("GOODFETCH_FOXHOUND_BIN")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|dir| dir.join(bin_name)))
-                    .filter(|p| p.is_file())
-            })
-            .ok_or_else(|| MicroError::WorkerFailed {
-                brick: label.to_owned(),
-                detail: "Attached transport requested (`A1`) but `goodfetch-foxhound` binary was not found (set GOODFETCH_FOXHOUND_BIN)".to_owned(),
-            })?,
-    };
+    let foxhound_bin = resolve_foxhound_engine_bin(explicit_bin, label)?;
 
     let mut out = run_attached_engine(
         &foxhound_bin,
@@ -1378,6 +1568,8 @@ fn execute_collie_trial(spec: &AdapterTrialSpec) -> AdapterTrialOutput {
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             collie_actions: None,
             delivery_timing: None,
+            handler_calls: None,
+            handled_mode: None,
         },
     }
 }
@@ -1427,12 +1619,15 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
                     title: None,
                     main_text: None,
                     format: None,
+                    fields: None,
                     bytes: 0,
                 }],
                 browser_launched: true,
                 elapsed_ms,
                 collie_actions: None,
                 delivery_timing: None,
+                handler_calls: None,
+                handled_mode: None,
             });
         }
         let worker = run_collie_worker_with_site_ip(
@@ -1452,12 +1647,15 @@ fn execute_collie_inner(spec: &AdapterTrialSpec) -> Result<AdapterTrialOutput, M
                 title: None,
                 main_text: None,
                 format: None,
+                fields: None,
                 bytes: worker.bytes_transferred,
             }],
             browser_launched: true,
             elapsed_ms: worker.wall_ms,
             collie_actions: None,
             delivery_timing: None,
+            handler_calls: None,
+            handled_mode: None,
         });
     }
 
@@ -1586,6 +1784,8 @@ fn execute_collie_extraction(
         elapsed_ms: 0.0,
         collie_actions: None,
         delivery_timing: None,
+        handler_calls: None,
+        handled_mode: None,
     })
 }
 
@@ -1701,6 +1901,7 @@ where
         title,
         main_text,
         format: Some("text".to_owned()),
+        fields: None,
         bytes,
     }))
 }
@@ -2748,5 +2949,64 @@ mod tests {
         assert_eq!(outcome.delivery_error, None);
         assert!(outcome.first_result_ms.is_some());
         assert!(outcome.last_consumed_ms.is_some());
+    }
+
+    #[test]
+    fn foxhound_handled_settings_keep_default_auto_pace_and_matched_http_only() {
+        let hosts = vec!["article.localhost".to_owned()];
+
+        let matched = foxhound_settings_for_scenario(
+            "handled",
+            GuaranteeAxis::Matched,
+            "127.0.0.1",
+            &hosts,
+            8,
+            EngineTransportMode::Attached,
+        );
+        assert_eq!(matched.fetch_tier, "http");
+        assert_eq!(matched.durability, "off");
+        assert!(!matched.respect_robots_txt);
+        assert_eq!(matched.politeness_sharing, "run");
+        assert_eq!(matched.settings_json["fetch"]["tier"], "http");
+        assert_eq!(matched.settings_json["dataset"]["records"], true);
+        assert_eq!(matched.settings_json["consent"]["handling"], "off");
+        assert_eq!(matched.settings_json["politeness"]["domain"]["delay"], 0);
+        assert!(
+            matched.settings_json["politeness"]["domain"]["concurrency"].is_null(),
+            "Matched handled should uncap per-domain politeness concurrency"
+        );
+
+        let default_axis = foxhound_settings_for_scenario(
+            "handled",
+            GuaranteeAxis::Default,
+            "127.0.0.1",
+            &hosts,
+            8,
+            EngineTransportMode::Attached,
+        );
+        assert_eq!(default_axis.fetch_tier, "auto");
+        assert_eq!(default_axis.durability, "batch");
+        assert!(default_axis.respect_robots_txt);
+        assert_eq!(default_axis.politeness_sharing, "shared");
+        assert_eq!(default_axis.settings_json["fetch"]["tier"], "auto");
+        assert_eq!(default_axis.settings_json["dataset"]["records"], true);
+        assert_eq!(
+            default_axis.settings_json["politeness"]["domain"]["concurrency"],
+            8
+        );
+        assert!(
+            default_axis.settings_json.get("consent").is_none(),
+            "Default handled must preserve automatic consent default"
+        );
+
+        let raw_matched = foxhound_settings_for_scenario(
+            "raw",
+            GuaranteeAxis::Matched,
+            "127.0.0.1",
+            &["realistic.localhost".to_owned()],
+            8,
+            EngineTransportMode::Linked,
+        );
+        assert_eq!(raw_matched.settings_json["dataset"]["records"], false);
     }
 }

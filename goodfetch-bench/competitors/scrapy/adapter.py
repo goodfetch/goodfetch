@@ -205,6 +205,53 @@ def _ensure_asyncio_reactor() -> asyncio.AbstractEventLoop:
     return loop
 
 
+def _collapse_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+_HANDLED_FIELD_SELECTORS: tuple[tuple[str, str, str | None], ...] = (
+    ("title", "title", None),
+    ("name", "article.item > h1.name", None),
+    ("id", "article.item", "data-id"),
+    ("home", "nav > a", "href"),
+    ("home_label", "nav > a", None),
+    ("header", "header > p", None),
+    ("nav", "nav > p", None),
+    ("footer", "footer > p", None),
+    ("first_child", "ul.pages > li:nth-child(1) > a", "href"),
+    ("first_child_name", "ul.pages > li:nth-child(1) > a", None),
+    ("second_child", "ul.pages > li:nth-child(2) > a", "href"),
+    ("second_child_name", "ul.pages > li:nth-child(2) > a", None),
+    ("paragraph_1", "article.item > p:nth-of-type(1)", None),
+    ("paragraph_2", "article.item > p:nth-of-type(2)", None),
+    ("paragraph_3", "article.item > p:nth-of-type(3)", None),
+    ("paragraph_4", "article.item > p:nth-of-type(4)", None),
+    ("paragraph_5", "article.item > p:nth-of-type(5)", None),
+    ("paragraph_6", "article.item > p:nth-of-type(6)", None),
+    ("paragraph_7", "article.item > p:nth-of-type(7)", None),
+    ("paragraph_8", "article.item > p:nth-of-type(8)", None),
+)
+
+
+def extract_handled_fields_scrapy(
+    response: scrapy.http.Response,
+) -> dict[str, str | None]:
+    """Extract all 20 handled fields from an `article.localhost` Scrapy response."""
+    fields: dict[str, str | None] = {}
+    for name, selector, attr in _HANDLED_FIELD_SELECTORS:
+        matched = response.css(selector)
+        if not matched:
+            fields[name] = None
+            continue
+        first = matched[0]
+        if attr is not None:
+            raw = first.attrib.get(attr)
+            fields[name] = _collapse_ws(raw) if raw is not None else None
+        else:
+            fields[name] = _collapse_ws("".join(first.css("::text").getall()))
+    return fields
+
+
 async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
     """Execute one Scrapy crawl on the persistent `AsyncioSelectorReactor`."""
     from scrapy.crawler import CrawlerRunner
@@ -272,13 +319,26 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
                 if first_result_ms is None:
                     first_result_ms = now_ms
                 last_consumed_ms = now_ms
-                items.append(
-                    {
-                        "url": url,
-                        "status": int(response.status),
-                        "bytes": len(response.body),
-                    },
-                )
+                if scenario == "handled" and response.status == 200:
+                    fields = extract_handled_fields_scrapy(response)
+                    items.append(
+                        {
+                            "url": url,
+                            "status": int(response.status),
+                            "title": fields.get("title"),
+                            "format": "fields",
+                            "fields": fields,
+                            "bytes": len(response.body),
+                        },
+                    )
+                else:
+                    items.append(
+                        {
+                            "url": url,
+                            "status": int(response.status),
+                            "bytes": len(response.body),
+                        },
+                    )
             if len(items) >= target:
                 if self.crawler.engine is not None:
                     self.crawler.engine.close_spider(self, "target_reached")

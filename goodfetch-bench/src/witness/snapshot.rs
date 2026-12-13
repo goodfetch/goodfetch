@@ -250,12 +250,21 @@ pub struct SnapshotPageRequest {
     pub limit: u32,
 }
 
+/// Payload interpretation for a pinned `dataset.page` snapshot drain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotPayloadMode {
+    /// Code-free extraction records carrying a materialized text or markdown body (`#4775`).
+    Extraction(ExtractionFormat),
+    /// Handled crawl records carrying the 20 structured fields pushed by a handler (`#4777`).
+    HandledFields,
+}
+
 /// Pure, zero-lifetime state machine driving a pinned `dataset.page` snapshot
-/// drain (`#4775`).
+/// drain (`#4775`, `#4777`).
 #[derive(Debug)]
 pub struct SnapshotDrainState {
     limit: u32,
-    requested_format: ExtractionFormat,
+    payload_mode: SnapshotPayloadMode,
     started: Instant,
     after: Option<u64>,
     fixed_through: Option<u64>,
@@ -271,9 +280,23 @@ impl SnapshotDrainState {
     /// Starts a new pinned snapshot drain for `requested_format`.
     #[must_use]
     pub fn new(page_limit: u32, requested_format: ExtractionFormat, started: Instant) -> Self {
+        Self::with_mode(
+            page_limit,
+            SnapshotPayloadMode::Extraction(requested_format),
+            started,
+        )
+    }
+
+    /// Starts a new pinned snapshot drain for handled 20-field Dataset Records (`#4777`).
+    #[must_use]
+    pub fn new_handled(page_limit: u32, started: Instant) -> Self {
+        Self::with_mode(page_limit, SnapshotPayloadMode::HandledFields, started)
+    }
+
+    fn with_mode(page_limit: u32, payload_mode: SnapshotPayloadMode, started: Instant) -> Self {
         Self {
             limit: page_limit.clamp(1, DATASET_PAGE_MAX_LIMIT),
-            requested_format,
+            payload_mode,
             started,
             after: None,
             fixed_through: None,
@@ -327,7 +350,7 @@ impl SnapshotDrainState {
         resp: &Value,
     ) -> Result<Option<SnapshotDrainOutcome>, SnapshotDrainError> {
         self.pages_read = self.pages_read.saturating_add(1);
-        let page = parse_snapshot_page(resp, self.requested_format)?;
+        let page = parse_snapshot_page(resp, self.payload_mode)?;
         let pinned_through = if let Some(expected) = self.fixed_through {
             if page.through != expected {
                 return Err(SnapshotDrainError::UpperBoundDrifted {
@@ -437,7 +460,7 @@ impl SnapshotDrainState {
 /// inconsistent continuation, snapshot drift, out-of-bounds record, missing
 /// requested format, or transport failure.
 pub async fn drain_dataset_snapshot<F, Fut>(
-    mut fetch_page: F,
+    fetch_page: F,
     page_limit: u32,
     requested_format: ExtractionFormat,
     started: Instant,
@@ -446,7 +469,45 @@ where
     F: FnMut(Option<u64>, Option<u64>, u32) -> Fut,
     Fut: Future<Output = Result<Value, MicroError>>,
 {
-    let mut state = SnapshotDrainState::new(page_limit, requested_format, started);
+    drain_snapshot_with_state(
+        fetch_page,
+        SnapshotDrainState::new(page_limit, requested_format, started),
+    )
+    .await
+}
+
+/// Drains every committed handled Record from one pinned `dataset.page`
+/// snapshot (`#4775` + `#4777`), supporting multi-page spans past 1,000 items.
+///
+/// # Errors
+///
+/// Returns [`SnapshotDrainError`] on any missing, repeated, non-advancing, or
+/// inconsistent continuation, snapshot drift, out-of-bounds record, non-object
+/// record payload, or transport failure.
+pub async fn drain_handled_dataset_snapshot<F, Fut>(
+    fetch_page: F,
+    page_limit: u32,
+    started: Instant,
+) -> Result<SnapshotDrainOutcome, SnapshotDrainError>
+where
+    F: FnMut(Option<u64>, Option<u64>, u32) -> Fut,
+    Fut: Future<Output = Result<Value, MicroError>>,
+{
+    drain_snapshot_with_state(
+        fetch_page,
+        SnapshotDrainState::new_handled(page_limit, started),
+    )
+    .await
+}
+
+async fn drain_snapshot_with_state<F, Fut>(
+    mut fetch_page: F,
+    mut state: SnapshotDrainState,
+) -> Result<SnapshotDrainOutcome, SnapshotDrainError>
+where
+    F: FnMut(Option<u64>, Option<u64>, u32) -> Fut,
+    Fut: Future<Output = Result<Value, MicroError>>,
+{
     loop {
         let req = state.next_request()?;
         let resp = fetch_page(req.after, req.through, req.limit)
@@ -473,7 +534,7 @@ struct ParsedSnapshotPage {
 
 fn parse_snapshot_page(
     page_resp: &Value,
-    requested_format: ExtractionFormat,
+    payload_mode: SnapshotPayloadMode,
 ) -> Result<ParsedSnapshotPage, SnapshotDrainError> {
     let result = page_resp
         .get("result")
@@ -508,9 +569,9 @@ fn parse_snapshot_page(
                 .ok_or(SnapshotDrainError::MissingField {
                     field: "result.records[].number",
                 })?;
-        let url = rec["value"]["url"]
+        let url = rec["url"]
             .as_str()
-            .or_else(|| rec["url"].as_str())
+            .or_else(|| rec["value"]["url"].as_str())
             .unwrap_or("")
             .to_owned();
         if url.is_empty() {
@@ -518,33 +579,8 @@ fn parse_snapshot_page(
                 field: "result.records[].url",
             });
         }
-        let title = rec["value"]["metadata"]["title"]
-            .as_str()
-            .or_else(|| rec["value"]["title"].as_str())
-            .map(str::to_owned);
-        let content_field = match requested_format {
-            ExtractionFormat::Text => rec["value"]["text"].as_str(),
-            ExtractionFormat::Markdown => rec["value"]["markdown"].as_str(),
-        };
-        let Some(main_text) = content_field.filter(|s| !s.trim().is_empty()) else {
-            return Err(SnapshotDrainError::MissingRequestedFormat {
-                record_number: number,
-                url,
-                format: requested_format,
-            });
-        };
-        let bytes = main_text.len() as u64;
-        records.push(ParsedSnapshotRecord {
-            number,
-            item: AdapterItem {
-                url,
-                status: 200,
-                title,
-                main_text: Some(main_text.to_owned()),
-                format: Some(requested_format.label().to_owned()),
-                bytes,
-            },
-        });
+        let item = parse_snapshot_record_item(number, url, rec, payload_mode)?;
+        records.push(ParsedSnapshotRecord { number, item });
     }
 
     Ok(ParsedSnapshotPage {
@@ -552,6 +588,68 @@ fn parse_snapshot_page(
         next,
         records,
     })
+}
+
+fn parse_snapshot_record_item(
+    number: u64,
+    url: String,
+    rec: &Value,
+    payload_mode: SnapshotPayloadMode,
+) -> Result<AdapterItem, SnapshotDrainError> {
+    match payload_mode {
+        SnapshotPayloadMode::Extraction(requested_format) => {
+            let title = rec["value"]["metadata"]["title"]
+                .as_str()
+                .or_else(|| rec["value"]["title"].as_str())
+                .map(str::to_owned);
+            let content_field = match requested_format {
+                ExtractionFormat::Text => rec["value"]["text"].as_str(),
+                ExtractionFormat::Markdown => rec["value"]["markdown"].as_str(),
+            };
+            let Some(main_text) = content_field.filter(|s| !s.trim().is_empty()) else {
+                return Err(SnapshotDrainError::MissingRequestedFormat {
+                    record_number: number,
+                    url,
+                    format: requested_format,
+                });
+            };
+            let bytes = main_text.len() as u64;
+            Ok(AdapterItem {
+                url,
+                status: 200,
+                title,
+                main_text: Some(main_text.to_owned()),
+                format: Some(requested_format.label().to_owned()),
+                fields: None,
+                bytes,
+            })
+        }
+        SnapshotPayloadMode::HandledFields => {
+            let Some(value_obj) = rec.get("value").and_then(Value::as_object) else {
+                return Err(SnapshotDrainError::MissingField {
+                    field: "result.records[].value",
+                });
+            };
+            let title = value_obj
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let fields: BTreeMap<String, Value> = value_obj
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let bytes = serde_json::to_vec(&fields).map_or(0, |buf| buf.len() as u64);
+            Ok(AdapterItem {
+                url,
+                status: 200,
+                title,
+                main_text: None,
+                format: Some("fields".to_owned()),
+                fields: Some(fields),
+                bytes,
+            })
+        }
+    }
 }
 
 /// Independent consumer-side article delivery verdict (`#4775`).
@@ -1156,6 +1254,7 @@ mod tests {
                 title: Some(format!("Article {n}")),
                 main_text: Some(format!("Article {n} is piece number {n} of the catalogue.")),
                 format: Some("text".to_owned()),
+                fields: None,
                 bytes: 48,
             })
             .collect();
@@ -1176,6 +1275,7 @@ mod tests {
                 title: Some(format!("Article {n}")),
                 main_text: Some(format!("Article {n} is piece number {n} of the catalogue.")),
                 format: Some("text".to_owned()),
+                fields: None,
                 bytes: 48,
             })
             .collect();

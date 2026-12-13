@@ -147,9 +147,10 @@ validate = [
     "schema",
     "session",
     "types",
+    "witness",
 ]
 valgrind = ["schema", "types"]
 views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
-witness = ["adapter", "extraction", "schema", "types"]
+witness = ["adapter", "competitor", "extraction", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]

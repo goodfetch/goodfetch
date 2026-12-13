@@ -200,6 +200,69 @@ def _extract_links_lxml(body: bytes) -> list[str]:
     return [str(href) for href in doc.xpath("//a[@href]/@href")]
 
 
+def _collapse_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+_ARTICLE_ITEM_XPATH = (
+    "//article[contains(concat(' ', normalize-space(@class), ' '), ' item ')]"
+)
+_PAGES_LIST_XPATH = (
+    "//ul[contains(concat(' ', normalize-space(@class), ' '), ' pages ')]"
+)
+
+_NAME_HEADING_XPATH = (
+    f"{_ARTICLE_ITEM_XPATH}"
+    "/h1[contains(concat(' ', normalize-space(@class), ' '), ' name ')]"
+)
+
+_HANDLED_FIELD_XPATHS: tuple[tuple[str, str, str | None], ...] = (
+    ("title", "//title", None),
+    ("name", _NAME_HEADING_XPATH, None),
+    ("id", _ARTICLE_ITEM_XPATH, "data-id"),
+    ("home", "//nav/a", "href"),
+    ("home_label", "//nav/a", None),
+    ("header", "//header/p", None),
+    ("nav", "//nav/p", None),
+    ("footer", "//footer/p", None),
+    ("first_child", f"{_PAGES_LIST_XPATH}/li[1]/a", "href"),
+    ("first_child_name", f"{_PAGES_LIST_XPATH}/li[1]/a", None),
+    ("second_child", f"{_PAGES_LIST_XPATH}/li[2]/a", "href"),
+    ("second_child_name", f"{_PAGES_LIST_XPATH}/li[2]/a", None),
+    ("paragraph_1", f"{_ARTICLE_ITEM_XPATH}/p[1]", None),
+    ("paragraph_2", f"{_ARTICLE_ITEM_XPATH}/p[2]", None),
+    ("paragraph_3", f"{_ARTICLE_ITEM_XPATH}/p[3]", None),
+    ("paragraph_4", f"{_ARTICLE_ITEM_XPATH}/p[4]", None),
+    ("paragraph_5", f"{_ARTICLE_ITEM_XPATH}/p[5]", None),
+    ("paragraph_6", f"{_ARTICLE_ITEM_XPATH}/p[6]", None),
+    ("paragraph_7", f"{_ARTICLE_ITEM_XPATH}/p[7]", None),
+    ("paragraph_8", f"{_ARTICLE_ITEM_XPATH}/p[8]", None),
+)
+
+
+def extract_handled_fields_lxml(body: bytes) -> dict[str, str | None]:
+    """Extract all 20 handled fields from an `article.localhost` page via `lxml`."""
+    if not body or not body.strip():
+        return {name: None for name, _, _ in _HANDLED_FIELD_XPATHS}
+    try:
+        doc = lxml_html.fromstring(body)
+    except (etree.ParserError, etree.XMLSyntaxError, ValueError):
+        return {name: None for name, _, _ in _HANDLED_FIELD_XPATHS}
+    fields: dict[str, str | None] = {}
+    for name, expr, attr in _HANDLED_FIELD_XPATHS:
+        matches = doc.xpath(expr)
+        if not matches:
+            fields[name] = None
+            continue
+        el = matches[0]
+        if attr is not None:
+            raw = el.get(attr)
+            fields[name] = _collapse_ws(str(raw)) if raw is not None else None
+        else:
+            fields[name] = _collapse_ws(el.text_content())
+    return fields
+
+
 async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, Any]:
     """Run a browser-backed Crawlee trial with canonical `CHROME_BIN` parity."""
     chrome_info = resolve_canonical_chrome(spec)
@@ -394,7 +457,20 @@ async def run_trial(spec: dict[str, Any]) -> dict[str, Any]:
             if first_result_ms is None:
                 first_result_ms = now_ms
             last_consumed_ms = now_ms
-            items.append({"url": url, "status": status, "bytes": len(body)})
+            if scenario == "handled" and status == 200:
+                fields = extract_handled_fields_lxml(body)
+                items.append(
+                    {
+                        "url": url,
+                        "status": status,
+                        "title": fields.get("title"),
+                        "format": "fields",
+                        "fields": fields,
+                        "bytes": len(body),
+                    },
+                )
+            else:
+                items.append({"url": url, "status": status, "bytes": len(body)})
 
         if len(items) >= target:
             return

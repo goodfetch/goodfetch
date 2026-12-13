@@ -1553,6 +1553,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                     title: Some(title),
                     main_text: Some(main_text),
                     format: None,
+                    fields: None,
                     bytes,
                 });
             }
@@ -1567,6 +1568,8 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
             elapsed_ms: 10.0,
             collie_actions: None,
             delivery_timing: None,
+            handler_calls: None,
+            handled_mode: None,
         };
         std::fs::write(
             out_path,

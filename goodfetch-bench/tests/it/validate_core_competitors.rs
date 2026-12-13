@@ -352,6 +352,62 @@ def extract_article_body(body: str) -> str:
     return clean_text(TAG_RE.sub(" ", fragment))
 
 
+def extract_handled_fields(body: str) -> dict[str, str | None]:
+    fields: dict[str, str | None] = {
+        "title": extract_title(body) or None,
+        "name": None,
+        "id": None,
+        "home": None,
+        "home_label": None,
+        "header": None,
+        "nav": None,
+        "footer": None,
+        "first_child": None,
+        "first_child_name": None,
+        "second_child": None,
+        "second_child_name": None,
+    }
+    for k in range(1, 9):
+        fields[f"paragraph_{k}"] = None
+
+    m_id = re.search(r'<article[^>]*class="[^"]*\bitem\b[^"]*"[^>]*data-id="([^"]+)"', body)
+    if m_id:
+        fields["id"] = clean_text(m_id.group(1))
+    m_name = re.search(r'<h1[^>]*class="[^"]*\bname\b[^"]*"[^>]*>(.*?)</h1>', body, re.S)
+    if m_name:
+        fields["name"] = clean_text(TAG_RE.sub(" ", m_name.group(1)))
+    m_header = re.search(r"<header[^>]*>.*?<p[^>]*>(.*?)</p>.*?</header>", body, re.S)
+    if m_header:
+        fields["header"] = clean_text(TAG_RE.sub(" ", m_header.group(1)))
+    m_nav = re.search(r"<nav[^>]*>(.*?)</nav>", body, re.S)
+    if m_nav:
+        nav_html = m_nav.group(1)
+        m_nav_p = re.search(r"<p[^>]*>(.*?)</p>", nav_html, re.S)
+        if m_nav_p:
+            fields["nav"] = clean_text(TAG_RE.sub(" ", m_nav_p.group(1)))
+        m_home = re.search(r'<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>', nav_html, re.S)
+        if m_home:
+            fields["home"] = clean_text(m_home.group(1))
+            fields["home_label"] = clean_text(TAG_RE.sub(" ", m_home.group(2)))
+        m_ul = re.search(r'<ul[^>]*class="[^"]*\bpages\b[^"]*"[^>]*>(.*?)</ul>', nav_html, re.S)
+        if m_ul:
+            children = re.findall(r'<li[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>\s*</li>', m_ul.group(1), re.S)
+            for idx, prefix in ((0, "first_child"), (1, "second_child")):
+                if idx < len(children):
+                    fields[prefix] = clean_text(children[idx][0])
+                    fields[f"{prefix}_name"] = clean_text(TAG_RE.sub(" ", children[idx][1]))
+    m_footer = re.search(r"<footer[^>]*>.*?<p[^>]*>(.*?)</p>.*?</footer>", body, re.S)
+    if m_footer:
+        fields["footer"] = clean_text(TAG_RE.sub(" ", m_footer.group(1)))
+    m_art = ARTICLE_RE.search(body)
+    if m_art:
+        art_no_ad = re.sub(r'<div[^>]*class="[^"]*\bad-slot\b[^"]*"[^>]*>.*?</div>', "", m_art.group(1), flags=re.S)
+        paras = re.findall(r"<p[^>]*>(.*?)</p>", art_no_ad, re.S)
+        for idx, p_html in enumerate(paras[:8], start=1):
+            fields[f"paragraph_{idx}"] = clean_text(TAG_RE.sub(" ", p_html))
+    return fields
+
+
 def crawl_bfs(pg_addr: str, seed_url: str, target_pages: int, timeout_s: float, mode: str) -> list[dict]:
     queue: deque[str] = deque([seed_url])
     visited: set[str] = set()
@@ -373,6 +429,13 @@ def crawl_bfs(pg_addr: str, seed_url: str, target_pages: int, timeout_s: float, 
             elif mode == "extraction-full-body":
                 item["title"] = extract_title(body)
                 item["main_text"] = extract_article_body(body)
+            elif mode in ("handled-clean", "handled-with-404", "handled-false-success", "handled-browser-launch", "handled-altered-field"):
+                fields = extract_handled_fields(body)
+                if mode == "handled-altered-field" and len(items) == 0:
+                    fields["paragraph_2"] = "altered value"
+                item["title"] = fields.get("title")
+                item["format"] = "fields"
+                item["fields"] = fields
             items.append(item)
             for href in HREF_RE.findall(body):
                 nxt = urljoin(final_url, href)
@@ -670,6 +733,36 @@ fn validate_handled_rejects_errors_false_success_and_browser_launch() {
     .expect("py");
     assert!(!handled_browser.passed);
     assert!(!handled_browser.scenarios[0].guarantees_ok);
+
+    let handled_count_only =
+        run_synthetic_validate("handled", &["no-browser-on-http"], "handled-count-only", 5)
+            .expect("py");
+    assert!(!handled_count_only.passed);
+    assert!(
+        handled_count_only.scenarios[0]
+            .violations
+            .iter()
+            .any(|v| v.contains("count-only")),
+        "count-only handled adapter must fail: {:?}",
+        handled_count_only.scenarios[0].violations
+    );
+
+    let handled_altered = run_synthetic_validate(
+        "handled",
+        &["no-browser-on-http"],
+        "handled-altered-field",
+        5,
+    )
+    .expect("py");
+    assert!(!handled_altered.passed);
+    assert!(
+        handled_altered.scenarios[0]
+            .violations
+            .iter()
+            .any(|v| v.contains("paragraph_2")),
+        "altered field value at correct count must fail: {:?}",
+        handled_altered.scenarios[0].violations
+    );
 }
 
 #[test]
@@ -705,4 +798,114 @@ fn validate_auto_requires_browser_and_adaptive_sampling() {
         "expected auto repeat sampling violation, got {:?}",
         auto_single.scenarios[0].violations
     );
+}
+
+fn find_built_tool(ws: &Path, name: &str) -> Option<PathBuf> {
+    ["debug", "release"]
+        .into_iter()
+        .map(|profile| ws.join("target").join(profile).join(name))
+        .find(|p| p.is_file())
+}
+
+#[test]
+fn foxhound_typescript_handled_program_passes_twenty_field_witness_end_to_end() {
+    use goodfetch_bench::adapter::AdapterTrialOutput;
+    use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis};
+    use goodfetch_bench::first_party::{
+        EngineTransportMode, foxhound_settings_for_scenario, run_foxhound_competitor_cli,
+    };
+    use goodfetch_bench::proving_ground::ProvingGroundHandle;
+    use goodfetch_bench::validate::build_smoke_spec;
+    use goodfetch_bench::witness::handled::verify_handled_trial;
+
+    let ws = workspace_root();
+    let (Some(pg_bin), Some(foxhound_bin)) = (
+        find_built_tool(&ws, "goodfetch-proving-ground"),
+        find_built_tool(&ws, "goodfetch-foxhound"),
+    ) else {
+        return;
+    };
+    if resolve_executable_on_path("node").is_none() {
+        return;
+    }
+
+    let pg = ProvingGroundHandle::start(4777, Some(&pg_bin)).expect("start Proving ground");
+    let expected_pages = 5_u64;
+    let mut spec = build_smoke_spec(
+        "handled",
+        &pg,
+        expected_pages,
+        CompileAxis::Base,
+        GuaranteeAxis::Matched,
+        std::time::Duration::from_secs(60),
+    );
+    spec.concurrency = 2;
+    spec.extra.insert(
+        "shipped_bin".to_owned(),
+        serde_json::Value::String(foxhound_bin.display().to_string()),
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let spec_path = tmp.path().join("spec.json");
+    let out_path = tmp.path().join("out.json");
+    std::fs::write(&spec_path, serde_json::to_vec(&spec).expect("encode spec"))
+        .expect("write spec");
+
+    run_foxhound_competitor_cli(Some(&spec_path), Some(&out_path), false)
+        .expect("run real TypeScript handled program via Foxhound adapter");
+
+    let output: AdapterTrialOutput =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).expect("read out.json"))
+            .expect("decode AdapterTrialOutput");
+    assert!(output.ok, "real TS handled crawl must succeed: {output:?}");
+    assert_eq!(output.items.len() as u64, expected_pages);
+    assert_eq!(output.handler_calls, Some(expected_pages));
+    assert_eq!(output.handled_mode.as_deref(), Some("read"));
+    assert!(
+        !output.browser_launched,
+        "Matched handled crawl must stay HTTP-only without launching Chrome"
+    );
+    let timing = output
+        .delivery_timing
+        .expect("delivery timing must cover first, last, and close");
+    assert!(timing.first_result_ms.is_some());
+    assert!(timing.last_consumed_ms.is_some());
+    assert!(timing.close_completed_ms > 0.0);
+
+    let obs = pg.observations().expect("read observations");
+    let answers: goodfetch_test_support::ArticleAnswers = pg
+        .get_json(&format!(
+            "{}/{expected_pages}",
+            goodfetch_test_support::ROUTES.article_answers
+        ))
+        .expect("read /article-answers");
+
+    let verdict = verify_handled_trial(
+        &spec,
+        output.ok,
+        output.pages_fetched,
+        &output.items,
+        Some(&obs),
+        Some(&answers),
+        output.handler_calls,
+    );
+    assert!(
+        verdict.ok,
+        "real TS handled crawl must pass independent 20-field witness: {verdict:?}"
+    );
+    assert_eq!(verdict.verified_pages, expected_pages);
+    assert_eq!(verdict.false_success_count, 0);
+    assert_eq!(verdict.missed_visits, Vec::<String>::new());
+    assert_eq!(verdict.omitted_callbacks, Vec::<String>::new());
+
+    let default_cfg = foxhound_settings_for_scenario(
+        "handled",
+        GuaranteeAxis::Default,
+        "127.0.0.1",
+        &["article.localhost".to_owned()],
+        4,
+        EngineTransportMode::Attached,
+    );
+    assert_eq!(default_cfg.fetch_tier, "auto");
+    assert_eq!(default_cfg.politeness_sharing, "shared");
 }

@@ -1263,6 +1263,7 @@ impl RawOutcomesDrainState {
                 title: None,
                 main_text: None,
                 format: None,
+                fields: None,
                 bytes: 0,
             });
         }
@@ -1295,7 +1296,7 @@ fn push_sample(samples: &mut Vec<String>, msg: String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
@@ -1307,8 +1308,13 @@ mod tests {
             title: None,
             main_text: None,
             format: None,
+            fields: None,
             bytes: 0,
         }
+    }
+
+    pub(crate) fn test_obs_req(seq: u64, host: &str, target: &str, status: u16) -> Value {
+        obs_req(seq, host, target, status)
     }
 
     fn obs_req(seq: u64, host: &str, target: &str, status: u16) -> Value {

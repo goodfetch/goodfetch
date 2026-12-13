@@ -79,7 +79,7 @@ pub struct AdapterTrialSpec {
 pub use crate::types::DeliveryTiming;
 
 /// One fetched or extracted page reported by an adapter.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdapterItem {
     /// Fetched URL.
     pub url: String,
@@ -91,9 +91,12 @@ pub struct AdapterItem {
     /// Extracted main text content (optional except for extraction scenarios).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_text: Option<String>,
-    /// Materialized consumer format (`"text"`, `"markdown"`, etc.) when applicable.
+    /// Materialized consumer format (`"text"`, `"markdown"`, `"fields"`, etc.) when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Independently verified structured fields for the `handled` scenario (`#4777`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<BTreeMap<String, Value>>,
     /// Response body size in bytes.
     #[serde(default)]
     pub bytes: u64,
@@ -111,7 +114,7 @@ pub struct AdapterTrialOutput {
     /// Number of pages fetched by the adapter.
     #[serde(default)]
     pub pages_fetched: u64,
-    /// Detailed per-page records for `same_work` and extraction scoring.
+    /// Detailed per-page records for `same_work`, `handled`, and extraction scoring.
     #[serde(default)]
     pub items: Vec<AdapterItem>,
     /// Self-disclosed indicator of whether a browser process was launched.
@@ -123,9 +126,15 @@ pub struct AdapterTrialOutput {
     /// Optional Collie actionability and Guard-off Provenance telemetry (`#2440`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collie_actions: Option<CollieActionSummary>,
-    /// Optional delivery timing milestones through mandatory close (`#4775`, `#4776`).
+    /// Optional delivery timing milestones through mandatory close (`#4775`, `#4776`, `#4777`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_timing: Option<DeliveryTiming>,
+    /// Number of client handler callbacks invoked in the `handled` scenario (`#4777`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_calls: Option<u64>,
+    /// Handled reader mode (`"read"` for `#2857` `page.read`, `"getters"` reserved for `#2859`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handled_mode: Option<String>,
 }
 
 /// Host -> adapter NDJSON message for `warm` lifecycle sessions.

@@ -1,0 +1,448 @@
+// Foxhound's real TypeScript handled crawl (`#2857`, `#4777`) using
+// `@goodfetch/foxhound` directly under Node.js.
+//
+// Runs the declared TypeScript handler once per expected page on
+// `article.localhost`, reads all twenty fields in one `page.read` (`#2857`;
+// `#2859` preserves a separate field-by-field getter reading), pushes one
+// Record per page into the named Dataset, enqueues the page's links, drains
+// every committed Record through `#4775`'s fixed-snapshot `dataset.page`
+// (`through` pinned on page 1, `after` cursor advancing past 1,000 items),
+// closes the Attached engine cleanly before recording `close_completed_ms`,
+// and serializes the full `AdapterTrialOutput` JSON inside Node so Node,
+// serialization, the Attached engine, and any Chrome descendants are all
+// charged in the trial's process tree.
+import { writeFileSync } from "node:fs";
+import { performance } from "node:perf_hooks";
+import process from "node:process";
+import { parseArgs } from "node:util";
+
+import {
+  Crawl,
+  Foxhound,
+  seed,
+  type FoxhoundSettings,
+  type PageField,
+} from "../../../sdks/typescript/foxhound/src/index.ts";
+
+const DATASET_PAGE_MAX_LIMIT = 1_000;
+const HANDLED_MODE_READ = "read";
+const HANDLED_MODE_GETTERS = "getters";
+
+interface HandledArgs {
+  readonly url: string;
+  readonly settings: FoxhoundSettings;
+  readonly runId: string;
+  readonly datasetName: string;
+  readonly outPath: string;
+  readonly mode: typeof HANDLED_MODE_READ;
+}
+
+interface SnapshotPageRecord {
+  readonly number: number;
+  readonly url: string;
+  readonly value: Readonly<Record<string, unknown>>;
+}
+
+interface SnapshotPageReply {
+  readonly records: readonly SnapshotPageRecord[];
+  readonly through: number;
+  readonly next: number | null;
+}
+
+interface AdapterItem {
+  readonly url: string;
+  readonly status: number;
+  readonly title?: string;
+  readonly format: "fields";
+  readonly fields: Readonly<Record<string, unknown>>;
+  readonly bytes: number;
+}
+
+interface DeliveryTiming {
+  readonly first_result_ms: number | null;
+  readonly last_consumed_ms: number | null;
+  readonly close_completed_ms: number;
+  readonly steady_rate_per_sec: number | null;
+}
+
+interface HandledTrialOutput {
+  readonly ok: boolean;
+  readonly error: string | null;
+  readonly pages_fetched: number;
+  readonly items: readonly AdapterItem[];
+  readonly browser_launched: boolean;
+  readonly elapsed_ms: number;
+  readonly delivery_timing: DeliveryTiming;
+  readonly handler_calls: number;
+  readonly handled_mode: string;
+}
+
+function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The element `selector` matches, read as its text, or its `attribute`. */
+function css(selector: string, attribute?: string): PageField {
+  return {
+    locator: { kind: "css", selector },
+    ...(attribute === undefined ? {} : { attribute }),
+  };
+}
+
+const ITEM = "article.item";
+const childSelector = (index: number): string => `ul.pages > li:nth-child(${index}) > a`;
+
+/** All twenty independently verified fields of an `article.localhost` page (`#2317`, `#4777`). */
+export const HANDLED_FIELDS: Readonly<Record<string, PageField>> = {
+  title: css("title"),
+  name: css(`${ITEM} > h1.name`),
+  id: css(ITEM, "data-id"),
+  home: css("nav > a", "href"),
+  home_label: css("nav > a"),
+  header: css("header > p"),
+  nav: css("nav > p"),
+  footer: css("footer > p"),
+  first_child: css(childSelector(1), "href"),
+  first_child_name: css(childSelector(1)),
+  second_child: css(childSelector(2), "href"),
+  second_child_name: css(childSelector(2)),
+  paragraph_1: css(`${ITEM} > p:nth-of-type(1)`),
+  paragraph_2: css(`${ITEM} > p:nth-of-type(2)`),
+  paragraph_3: css(`${ITEM} > p:nth-of-type(3)`),
+  paragraph_4: css(`${ITEM} > p:nth-of-type(4)`),
+  paragraph_5: css(`${ITEM} > p:nth-of-type(5)`),
+  paragraph_6: css(`${ITEM} > p:nth-of-type(6)`),
+  paragraph_7: css(`${ITEM} > p:nth-of-type(7)`),
+  paragraph_8: css(`${ITEM} > p:nth-of-type(8)`),
+};
+
+function parseDatasetPageReply(raw: unknown): SnapshotPageReply {
+  if (!isRecord(raw)) {
+    throw new Error("dataset.page reply was not an object");
+  }
+  const through = raw["through"];
+  if (typeof through !== "number" || !Number.isInteger(through) || through < 0) {
+    throw new Error("dataset.page reply missing integer `through`");
+  }
+  const rawNext = raw["next"];
+  let next: number | null;
+  if (rawNext === undefined || rawNext === null) {
+    next = null;
+  } else if (typeof rawNext === "number" && Number.isInteger(rawNext) && rawNext >= 0) {
+    next = rawNext;
+  } else {
+    throw new Error("dataset.page reply had invalid `next` cursor");
+  }
+  const rawRecords = raw["records"];
+  if (!Array.isArray(rawRecords)) {
+    throw new Error("dataset.page reply missing `records` array");
+  }
+  const records: SnapshotPageRecord[] = [];
+  for (const entry of rawRecords) {
+    if (!isRecord(entry)) {
+      throw new Error("dataset.page record entry was not an object");
+    }
+    const number = entry["number"];
+    if (typeof number !== "number" || !Number.isInteger(number) || number < 1) {
+      throw new Error("dataset.page record missing positive integer `number`");
+    }
+    const value = entry["value"];
+    if (!isRecord(value)) {
+      throw new Error(`dataset.page record #${number} missing object \`value\``);
+    }
+    const urlValue =
+      typeof entry["url"] === "string" && entry["url"].length > 0
+        ? entry["url"]
+        : typeof value["url"] === "string" && value["url"].length > 0
+          ? value["url"]
+          : "";
+    if (urlValue.length === 0) {
+      throw new Error(`dataset.page record #${number} missing \`url\``);
+    }
+    records.push({ number, url: urlValue, value });
+  }
+  return { records, through, next };
+}
+
+export interface DrainedHandledSnapshot {
+  readonly items: readonly AdapterItem[];
+  readonly fixedThrough: number;
+  readonly pagesRead: number;
+  readonly firstResultMs: number | null;
+  readonly lastConsumedMs: number | null;
+}
+
+/**
+ * Drains every committed Record from one pinned `dataset.page` snapshot
+ * (`#4775` + `#4777`), pinning `through` on page 1 and rejecting drifted
+ * bounds, non-monotonic numbers, and missing/repeated/non-advancing cursors.
+ */
+export async function drainHandledSnapshot(
+  fetchPage: (params: {
+    readonly after?: number;
+    readonly through?: number;
+    readonly limit: number;
+  }) => Promise<unknown>,
+  startedMs: number,
+  pageLimit: number = DATASET_PAGE_MAX_LIMIT,
+): Promise<DrainedHandledSnapshot> {
+  const limit = Math.max(1, Math.min(DATASET_PAGE_MAX_LIMIT, pageLimit));
+  let after: number | undefined;
+  let fixedThrough: number | undefined;
+  let lastSeenNumber: number | undefined;
+  let pagesRead = 0;
+  let firstResultMs: number | null = null;
+  let lastConsumedMs: number | null = null;
+  const seenCursors = new Set<number>();
+  const items: AdapterItem[] = [];
+
+  for (;;) {
+    if (fixedThrough !== undefined) {
+      const maxPages = Math.floor(fixedThrough / limit) + 2;
+      if (pagesRead >= maxPages) {
+        throw new Error(
+          `dataset.page exceeded maximum page bound (${pagesRead} pages for through=${fixedThrough})`,
+        );
+      }
+    }
+    const rawReply = await fetchPage({
+      ...(after === undefined ? {} : { after }),
+      ...(fixedThrough === undefined ? {} : { through: fixedThrough }),
+      limit,
+    });
+    pagesRead += 1;
+    const page = parseDatasetPageReply(rawReply);
+
+    if (fixedThrough === undefined) {
+      fixedThrough = page.through;
+    } else if (page.through !== fixedThrough) {
+      throw new Error(
+        `dataset.page snapshot upper bound drifted from ${fixedThrough} to ${page.through}`,
+      );
+    }
+
+    let pageLastNumber: number | undefined;
+    for (const rec of page.records) {
+      if (rec.number > fixedThrough) {
+        throw new Error(
+          `dataset.page returned record #${rec.number} past pinned snapshot through=${fixedThrough}`,
+        );
+      }
+      if (lastSeenNumber !== undefined && rec.number <= lastSeenNumber) {
+        throw new Error(
+          `dataset.page record number ${rec.number} did not advance past ${lastSeenNumber}`,
+        );
+      }
+      if (firstResultMs === null) {
+        firstResultMs = performance.now() - startedMs;
+      }
+      lastSeenNumber = rec.number;
+      pageLastNumber = rec.number;
+      const serializedFields = JSON.stringify(rec.value);
+      const title = typeof rec.value["title"] === "string" ? rec.value["title"] : undefined;
+      items.push({
+        url: rec.url,
+        status: 200,
+        ...(title === undefined ? {} : { title }),
+        format: "fields",
+        fields: rec.value,
+        bytes: Buffer.byteLength(serializedFields, "utf8"),
+      });
+    }
+
+    if (pageLastNumber !== undefined) {
+      lastConsumedMs = performance.now() - startedMs;
+    }
+
+    if (page.next !== null) {
+      if (pageLastNumber === undefined) {
+        throw new Error(
+          `dataset.page returned an empty page with continuation cursor ${page.next}`,
+        );
+      }
+      if (seenCursors.has(page.next)) {
+        throw new Error(`dataset.page repeated continuation cursor ${page.next}`);
+      }
+      seenCursors.add(page.next);
+      if (after !== undefined && page.next <= after) {
+        throw new Error(
+          `dataset.page continuation cursor ${page.next} did not advance past ${after}`,
+        );
+      }
+      if (page.next > fixedThrough) {
+        throw new Error(
+          `dataset.page continuation cursor ${page.next} exceeded pinned snapshot through=${fixedThrough}`,
+        );
+      }
+      if (page.next !== pageLastNumber) {
+        throw new Error(
+          `dataset.page continuation cursor ${page.next} did not match page tail record #${pageLastNumber}`,
+        );
+      }
+      after = page.next;
+    } else {
+      const seen = lastSeenNumber ?? 0;
+      if (fixedThrough > 0 && seen < fixedThrough) {
+        throw new Error(
+          `dataset.page omitted continuation cursor at record #${seen} before pinned snapshot through=${fixedThrough}`,
+        );
+      }
+      return {
+        items,
+        fixedThrough,
+        pagesRead,
+        firstResultMs,
+        lastConsumedMs,
+      };
+    }
+  }
+}
+
+function computeSteadyRatePerSec(
+  deliveredCount: number,
+  firstResultMs: number | null,
+  lastConsumedMs: number | null,
+): number | null {
+  if (
+    deliveredCount < 2 ||
+    firstResultMs === null ||
+    lastConsumedMs === null ||
+    !Number.isFinite(firstResultMs) ||
+    !Number.isFinite(lastConsumedMs) ||
+    firstResultMs < 0 ||
+    lastConsumedMs <= firstResultMs
+  ) {
+    return null;
+  }
+  return (deliveredCount - 1) / ((lastConsumedMs - firstResultMs) / 1000);
+}
+
+function parseCliArgs(argv: readonly string[]): HandledArgs {
+  const { values } = parseArgs({
+    args: [...argv],
+    options: {
+      url: { type: "string" },
+      settings: { type: "string" },
+      run: { type: "string" },
+      dataset: { type: "string" },
+      out: { type: "string" },
+      mode: { type: "string", default: HANDLED_MODE_READ },
+    },
+    strict: true,
+  });
+  const { url, settings, run: runId, dataset: datasetName, out: outPath, mode } = values;
+  if (
+    url === undefined ||
+    settings === undefined ||
+    runId === undefined ||
+    datasetName === undefined ||
+    outPath === undefined
+  ) {
+    throw new Error(
+      "usage: node handled.ts --url <url> --settings <json> --run <run id> --dataset <name> --out <out.json> [--mode read]",
+    );
+  }
+  if (mode === HANDLED_MODE_GETTERS) {
+    throw new Error(
+      "handled `--mode getters` belongs to the separate getter reading tracked in #2859 (blocked on TypeScript getters #724/#1296)",
+    );
+  }
+  if (mode !== HANDLED_MODE_READ) {
+    throw new Error(`unsupported handled mode \`${mode}\` (expected \`${HANDLED_MODE_READ}\`)`);
+  }
+  const parsed: unknown = JSON.parse(settings);
+  if (!isRecord(parsed)) {
+    throw new Error("--settings takes a JSON object of the Run's settings");
+  }
+  return {
+    url,
+    settings: parsed,
+    runId,
+    datasetName,
+    outPath,
+    mode: HANDLED_MODE_READ,
+  };
+}
+
+async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
+  const startedMs = performance.now();
+  const crawl = new Crawl();
+  const page = crawl.label("page");
+  const pages = crawl.dataset<Readonly<Record<string, unknown>>>(args.datasetName);
+
+  let handlerCalls = 0;
+  crawl.handle(page, async (context) => {
+    const { values: read } = await context.page.read(HANDLED_FIELDS);
+    await context.push(pages, read);
+    await context.enqueueLinks(context.page.locator("ul.pages a, nav > a"), page);
+    handlerCalls += 1;
+  });
+
+  const foxhound = await Foxhound.connect();
+  let drained: DrainedHandledSnapshot | undefined;
+  let pagesSucceeded = 0;
+  let browserLaunched = false;
+  let failureMessage: string | null = null;
+
+  try {
+    const run = await foxhound.startCrawl(crawl, {
+      seeds: [seed(args.url, page)],
+      runId: args.runId,
+      settings: args.settings,
+    });
+    const report = await run.finish();
+    pagesSucceeded = report.requests.succeeded;
+    browserLaunched = report.usage.browserTime > 0;
+    if (report.lifecycle !== "finished" || report.completeness !== "complete") {
+      failureMessage = `Foxhound handled crawl did not finish complete: lifecycle=${report.lifecycle}, completeness=${report.completeness}`;
+    } else {
+      drained = await drainHandledSnapshot(
+        ({ after, through, limit }) =>
+          foxhound.call("dataset.page", {
+            run_id: args.runId,
+            dataset: args.datasetName,
+            limit,
+            ...(after === undefined ? {} : { after }),
+            ...(through === undefined ? {} : { through }),
+          }),
+        startedMs,
+      );
+    }
+  } finally {
+    await foxhound.close();
+  }
+
+  const closeCompletedMs = performance.now() - startedMs;
+  const items = drained?.items ?? [];
+  const firstResultMs = drained?.firstResultMs ?? null;
+  const lastConsumedMs = drained?.lastConsumedMs ?? null;
+  const steadyRatePerSec = computeSteadyRatePerSec(items.length, firstResultMs, lastConsumedMs);
+  const ok = failureMessage === null && items.length > 0 && handlerCalls >= items.length;
+
+  return {
+    ok,
+    error: failureMessage,
+    pages_fetched: pagesSucceeded,
+    items,
+    browser_launched: browserLaunched,
+    elapsed_ms: closeCompletedMs,
+    delivery_timing: {
+      first_result_ms: firstResultMs,
+      last_consumed_ms: lastConsumedMs,
+      close_completed_ms: closeCompletedMs,
+      steady_rate_per_sec: steadyRatePerSec,
+    },
+    handler_calls: handlerCalls,
+    handled_mode: args.mode,
+  };
+}
+
+const isEntrypoint =
+  process.argv[1] !== undefined &&
+  (process.argv[1].endsWith("/handled.ts") || process.argv[1].endsWith("\\handled.ts"));
+
+if (isEntrypoint) {
+  const args = parseCliArgs(process.argv.slice(2));
+  const result = await runHandledCrawl(args);
+  writeFileSync(args.outPath, `${JSON.stringify(result)}\n`, "utf8");
+}

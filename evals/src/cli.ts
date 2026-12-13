@@ -17,6 +17,7 @@ import {
   type EvaluationTask,
 } from "./evaluations.ts";
 import { evaluateLiveGate, isLiveJobId, loadCapsTable, type PlannedTrial } from "./live-gate.ts";
+import { checkM2ShamAA, checkM3SyntheticSpike, checkM4OrderSymmetry } from "./meta-checks.ts";
 import {
   createGatewayTransport,
   discoverRecordings,
@@ -31,6 +32,7 @@ const usage = [
   "  node evals/src/cli.ts provider-check [--junit <path>]",
   "  node evals/src/cli.ts eval-pr|eval-nightly|eval-weekly [--proving-ground <address>]",
   "  node evals/src/cli.ts skills [--proving-ground <address>]",
+  "  node evals/src/cli.ts meta-checks",
   "",
 ].join("\n");
 
@@ -228,6 +230,12 @@ export async function runCli(
       });
       writeStdout(`${JSON.stringify(outcome)}\n`);
       return outcome.exitCode;
+    }
+    if (command === "meta-checks") {
+      const checks = [checkM2ShamAA(), checkM3SyntheticSpike(), checkM4OrderSymmetry()];
+      const passed = checks.every((check) => check.passed);
+      writeStdout(`${JSON.stringify({ passed, checks })}\n`);
+      return passed ? 0 : 1;
     }
     writeStderr(usage);
     return 2;

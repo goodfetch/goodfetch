@@ -9,7 +9,13 @@ export type EvalErrorCode =
   /** A CLI flag or JSON input document does not match its expected contract. */
   | "invalid_document"
   /** A release Evaluation gate received fewer tasks than the required sample floor. */
-  | "insufficient_sample_floor";
+  | "insufficient_sample_floor"
+  /** Working-tree evaluation harness differs from the immutable git archive snapshot. */
+  | "harness_tampered"
+  /** A holdout answer leaked into a prompt, trajectory, or repository artifact. */
+  | "holdout_leak"
+  /** A salted holdout ledger failed schema or SHA-256 integrity verification. */
+  | "ledger_integrity_failed";
 
 /** Structured error thrown by the standalone `evals/` package. */
 export class EvalError extends Error {

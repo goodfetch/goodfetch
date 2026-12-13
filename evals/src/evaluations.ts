@@ -5,6 +5,7 @@
 // a Proving ground is attached, and reporting honest cost (`number | "unknown"`).
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { assertImmutableHarnessParity, type ImmutableHarnessOptions } from "./anti-tamper.ts";
 import { EvalError } from "./errors.ts";
 import {
   INCONCLUSIVE_EXIT_CODE,
@@ -24,6 +25,12 @@ import {
   type RegressionOutcome,
   type TaskTrials,
 } from "./statistics.ts";
+import {
+  assertNoHoldoutLeak,
+  persistTrajectories,
+  type TrajectoryTurn,
+  type TrialTrajectory,
+} from "./trajectories.ts";
 
 /** Every declared Evaluation campaign size (ADR 0065). */
 export type EvaluationSize = "eval-pr" | "eval-nightly" | "eval-weekly";
@@ -173,10 +180,12 @@ export interface TrialObservation {
   readonly cachedInputTokens: number;
   /** Count of system-plus-tool prompt-prefix SHA-256 mutations during the trial. */
   readonly prefixMutations: number;
+  /** Optional turn-by-turn trajectory recorded during this trial. */
+  readonly turns?: readonly TrajectoryTurn[] | undefined;
 }
 
 /** Recorded per-trial observation normalized with `tpotMs` and `gSlo` compliance. */
-export interface RecordedTrialObservation extends TrialObservation {
+export interface RecordedTrialObservation extends Omit<TrialObservation, "turns"> {
   readonly taskId: string;
   readonly model: string;
   readonly trialIndex: number;
@@ -306,6 +315,12 @@ export interface RunEvaluationOptions {
    */
   readonly minimumTasks?: number | undefined;
   readonly latencyTargets?: LatencyPerformanceTargets | undefined;
+  /** Anti-tamper `git archive` harness verification configuration for release runs. */
+  readonly antiTamper?: ImmutableHarnessOptions | undefined;
+  /** Directory where turn-by-turn trajectories (`trajectories.jsonl`) are persisted. */
+  readonly trajectoryDir?: string | undefined;
+  /** Holdout answer plaintexts that must never appear in prompts or trajectories. */
+  readonly holdoutSecrets?: readonly string[] | undefined;
   readonly homeRoot?: string | undefined;
   readonly provingGroundAddress?: string | undefined;
   readonly provingGroundClient?: ProvingGround | undefined;
@@ -450,6 +465,9 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
       `${options.size} requires at least ${minimumTasks} tasks (got ${options.tasks.length}); release Evaluation gates fail closed below N = ${RELEASE_MINIMUM_TASKS}`,
     );
   }
+  if (options.antiTamper !== undefined) {
+    assertImmutableHarnessParity(options.antiTamper);
+  }
 
   const models = options.models ?? spec.defaultModels;
   const caps = options.caps ?? loadCapsTable();
@@ -496,6 +514,8 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
       let totalCachedInputTokens = 0;
       let totalPrefixMutations = 0;
       const observations: RecordedTrialObservation[] = [];
+      const trajectories: TrialTrajectory[] = [];
+      const runId = `${options.size}-${options.provenance.commit}-${options.provenance.seed}`;
       const perModelTask = new Map<
         string,
         { readonly taskId: string; verified: number; trials: number }
@@ -533,14 +553,30 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
                 ? 1
                 : 0;
 
-            observations.push({
-              ...obs,
+            const { turns, ...obsMetrics } = obs;
+            const recordedObservation: RecordedTrialObservation = {
+              ...obsMetrics,
               tpotMs: normalizedTpotMs,
               taskId: task.id,
               model,
               trialIndex,
               gSlo: meetsSlo,
-            });
+            };
+            observations.push(recordedObservation);
+            if (options.trajectoryDir !== undefined || options.holdoutSecrets !== undefined) {
+              trajectories.push({
+                schemaVersion: 1,
+                runId,
+                size: options.size,
+                taskId: task.id,
+                model,
+                trialIndex,
+                seed: task.seed,
+                seedSplit: task.seedSplit,
+                turns: turns ?? [],
+                observation: recordedObservation,
+              });
+            }
 
             ctx.recordCall(obs.dollars);
             trials += 1;
@@ -587,6 +623,15 @@ export async function runEvaluation(options: RunEvaluationOptions): Promise<Eval
           }
           perModelTask.set(key, taskEntry);
         }
+      }
+
+      if (options.trajectoryDir !== undefined) {
+        persistTrajectories(options.trajectoryDir, trajectories, options.holdoutSecrets ?? []);
+      } else if (options.holdoutSecrets !== undefined && options.holdoutSecrets.length > 0) {
+        assertNoHoldoutLeak(
+          trajectories.map((item) => JSON.stringify(item)),
+          options.holdoutSecrets,
+        );
       }
 
       const rate = wilson(verified, trials);

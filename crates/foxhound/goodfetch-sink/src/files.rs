@@ -9,14 +9,15 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use goodfetch_dataset::{ExportOptions, PartColumns, PartRecord, WriteExportError};
+use bytes::Bytes;
+use goodfetch_dataset::{ExportOptions, PartColumns, PartEncoder, PartRecord, WriteExportError};
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
 use goodfetch_protocol::foxhound::sink::SinkFiles;
 use tokio::time::Instant;
 
 use crate::contract::{
-    Batch, Delivered, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, Written,
+    Batch, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, Written,
 };
 
 /// Default maximum Records per part (100,000; ADR 0026).
@@ -162,6 +163,31 @@ pub trait FileDestination: Send {
         run: &RunCopy,
     ) -> Result<PutOutcome, Self::Error>;
 
+    /// Atomically publishes one complete Export part at `key` from streamed,
+    /// non-contiguous compressed chunks so destinations that support chunked
+    /// or streaming writes never allocate a single contiguous part buffer.
+    ///
+    /// # Errors
+    ///
+    /// Destination-specific write error.
+    fn put_part_chunks(
+        &mut self,
+        key: &str,
+        chunks: Vec<Bytes>,
+        run: &RunCopy,
+    ) -> Result<PutOutcome, Self::Error> {
+        if chunks.len() == 1 {
+            let only = chunks.into_iter().next().expect("invariant: length is 1");
+            return self.put_part(key, only.to_vec(), run);
+        }
+        let total: usize = chunks.iter().map(Bytes::len).sum();
+        let mut bytes = Vec::with_capacity(total);
+        for chunk in chunks {
+            bytes.extend_from_slice(&chunk);
+        }
+        self.put_part(key, bytes, run)
+    }
+
     /// Translates a destination error into the driver's [`Failure`].
     fn map_failure(&self, error: Self::Error) -> Failure;
 }
@@ -175,8 +201,35 @@ pub enum FilesError<E> {
     Destination(E),
 }
 
+/// Chunk size at which streaming part encoders compress and drain output
+/// chunks so uncompressed batches are never buffered contiguously in RAM.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+struct BufferedTabularRow {
+    number: u64,
+    value_json: String,
+    committed_at: String,
+}
+
+enum PartState {
+    /// Non-table formats (`jsonl`, `json`, `xml`, `rss`, `atom`) encode and
+    /// compress every Record directly into bounded chunks on arrival.
+    Streaming {
+        encoder: Option<Box<PartEncoder>>,
+        chunks: Vec<Bytes>,
+    },
+    /// Table formats (`csv`, `parquet`, `arrow_ipc`, `avro`, `xlsx`, etc.)
+    /// require a column-union pass before encoding the part header, then
+    /// stream-encode into bounded chunks on flush.
+    Tabular(Vec<BufferedTabularRow>),
+}
+
 struct PartBuffer {
-    records: Vec<Delivered>,
+    state: PartState,
+    record_count: usize,
+    first_delivery_id: Option<DeliveryId>,
+    first_number: Option<u64>,
+    last_number: Option<u64>,
     opened_at: Option<Instant>,
     estimated_bytes: usize,
     next_part: u64,
@@ -185,13 +238,45 @@ struct PartBuffer {
 
 impl PartBuffer {
     fn new(config: &FilesConfig) -> Self {
+        let state = if config.format.is_table() {
+            PartState::Tabular(Vec::new())
+        } else {
+            PartState::Streaming {
+                encoder: None,
+                chunks: Vec::new(),
+            }
+        };
         Self {
-            records: Vec::new(),
+            state,
+            record_count: 0,
+            first_delivery_id: None,
+            first_number: None,
+            last_number: None,
             opened_at: None,
             estimated_bytes: 0,
             next_part: 1,
             columns: PartColumns::new(config.format, &config.export_options),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.record_count == 0
+    }
+
+    fn clear_open_part(&mut self) {
+        match &mut self.state {
+            PartState::Streaming { encoder, chunks } => {
+                *encoder = None;
+                chunks.clear();
+            }
+            PartState::Tabular(rows) => rows.clear(),
+        }
+        self.record_count = 0;
+        self.first_delivery_id = None;
+        self.first_number = None;
+        self.last_number = None;
+        self.opened_at = None;
+        self.estimated_bytes = 0;
     }
 
     fn is_expired(&self, now: Instant, max_age: Duration) -> bool {
@@ -261,40 +346,65 @@ impl<D: FileDestination> FilesSink<D> {
         let Some(buffer) = self.buffers.get_mut(dataset) else {
             return Ok(None);
         };
-        if buffer.records.is_empty() {
+        if buffer.is_empty() {
             return Ok(None);
         }
-        let serialized: Vec<String> = buffer
-            .records
-            .iter()
-            .map(|r| serde_json::to_string(&r.value).unwrap_or_else(|_| "null".to_owned()))
-            .collect();
-        let part_records: Vec<PartRecord<'_>> = buffer
-            .records
-            .iter()
-            .zip(serialized.iter())
-            .map(|(r, value)| PartRecord {
-                number: r.number,
-                value: value.as_str(),
-                committed_at: &r.committed_at,
-            })
-            .collect();
-        buffer.columns.see(&part_records);
-        let bytes = buffer
-            .columns
-            .encode(
-                dataset,
-                self.config.format,
-                &self.config.export_options,
-                self.config.compression,
-                &part_records,
-            )
-            .map_err(FilesError::Encode)?;
-        let first = &buffer.records[0];
-        let last = buffer
-            .records
-            .last()
-            .expect("invariant: buffer is non-empty");
+        let first_delivery_id = buffer
+            .first_delivery_id
+            .as_ref()
+            .expect("invariant: non-empty part has first_delivery_id")
+            .as_str()
+            .to_owned();
+        let first_number = buffer
+            .first_number
+            .expect("invariant: non-empty part has first_number");
+        let last_number = buffer
+            .last_number
+            .expect("invariant: non-empty part has last_number");
+        let chunks = match &mut buffer.state {
+            PartState::Streaming { encoder, chunks } => {
+                let mut out = std::mem::take(chunks);
+                if let Some(enc) = encoder.take() {
+                    let tail = enc.finish();
+                    if !tail.is_empty() {
+                        out.push(Bytes::from(tail));
+                    }
+                }
+                out
+            }
+            PartState::Tabular(rows) => {
+                let part_records: Vec<PartRecord<'_>> = rows
+                    .iter()
+                    .map(|r| PartRecord {
+                        number: r.number,
+                        value: r.value_json.as_str(),
+                        committed_at: r.committed_at.as_str(),
+                    })
+                    .collect();
+                buffer.columns.see(&part_records);
+                let mut enc = buffer
+                    .columns
+                    .begin_part(
+                        dataset,
+                        self.config.format,
+                        &self.config.export_options,
+                        self.config.compression,
+                    )
+                    .map_err(FilesError::Encode)?;
+                let mut out = Vec::new();
+                for record in &part_records {
+                    enc.write_record(record);
+                    if let Some(chunk) = enc.take_chunk(STREAM_CHUNK_BYTES) {
+                        out.push(Bytes::from(chunk));
+                    }
+                }
+                let tail = enc.finish();
+                if !tail.is_empty() {
+                    out.push(Bytes::from(tail));
+                }
+                out
+            }
+        };
         let key = format_part_key(
             &self.prefix,
             &run.run_id,
@@ -302,21 +412,19 @@ impl<D: FileDestination> FilesSink<D> {
             dataset,
             run.run_epoch,
             buffer.next_part,
-            first.delivery_id.as_str(),
-            first.number,
-            last.number,
+            &first_delivery_id,
+            first_number,
+            last_number,
             self.config.format,
             self.config.compression,
         );
         match self
             .destination
-            .put_part(&key, bytes, run)
+            .put_part_chunks(&key, chunks, run)
             .map_err(FilesError::Destination)?
         {
             PutOutcome::Written => {
-                buffer.records.clear();
-                buffer.opened_at = None;
-                buffer.estimated_bytes = 0;
+                buffer.clear_open_part();
                 buffer.next_part += 1;
                 if self.written_keys.len() >= MAX_RETAINED_WRITTEN_KEYS {
                     let drop_count = self.written_keys.len() - MAX_RETAINED_WRITTEN_KEYS + 1;
@@ -341,9 +449,7 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
         // Clear any unflushed in-memory buffers on re-probe so a retry after a
         // mid-batch failure never duplicates records that were not uploaded.
         for buffer in self.buffers.values_mut() {
-            buffer.records.clear();
-            buffer.opened_at = None;
-            buffer.estimated_bytes = 0;
+            buffer.clear_open_part();
         }
         for (dataset, next_part) in probed.next_parts {
             let buffer = self
@@ -378,8 +484,7 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
     fn unacknowledged_from(&self, dataset: &str) -> Option<u64> {
         self.buffers
             .get(dataset)
-            .and_then(|buffer| buffer.records.first())
-            .map(|record| record.number)
+            .and_then(|buffer| buffer.first_number)
     }
 
     fn write(&mut self, batch: &Batch) -> Result<Written, Self::Error> {
@@ -397,11 +502,19 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             });
         }
 
-        for record in &batch.records {
-            let approx = estimate_record_bytes(record);
+        for record in batch.records.iter() {
+            if self.buffers[&batch.dataset]
+                .last_number
+                .is_some_and(|last| record.number <= last)
+            {
+                continue;
+            }
+            let value_json =
+                serde_json::to_string(&record.value).unwrap_or_else(|_| "null".to_owned());
+            let approx = value_json.len() + 1;
             let would_exceed_bytes = {
                 let buf = &self.buffers[&batch.dataset];
-                !buf.records.is_empty() && buf.estimated_bytes + approx > self.config.max_bytes
+                !buf.is_empty() && buf.estimated_bytes + approx > self.config.max_bytes
             };
             if would_exceed_bytes
                 && let Some(superseded) = self.flush_dataset(&batch.dataset, &batch.run)?
@@ -416,19 +529,48 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
                     .buffers
                     .get_mut(&batch.dataset)
                     .expect("invariant: buffer inserted above");
-                if buf
-                    .records
-                    .last()
-                    .is_some_and(|last| record.number <= last.number)
-                {
-                    continue;
-                }
                 if buf.opened_at.is_none() {
                     buf.opened_at = Some(now);
+                    buf.first_delivery_id = Some(record.delivery_id.clone());
+                    buf.first_number = Some(record.number);
                 }
-                buf.records.push(record.clone());
+                match &mut buf.state {
+                    PartState::Streaming { encoder, chunks } => {
+                        let enc = if let Some(enc) = encoder {
+                            enc
+                        } else {
+                            let started = buf
+                                .columns
+                                .begin_part(
+                                    &batch.dataset,
+                                    self.config.format,
+                                    &self.config.export_options,
+                                    self.config.compression,
+                                )
+                                .map_err(FilesError::Encode)?;
+                            encoder.insert(Box::new(started))
+                        };
+                        enc.write_record(&PartRecord {
+                            number: record.number,
+                            value: value_json.as_str(),
+                            committed_at: record.committed_at.as_str(),
+                        });
+                        if let Some(chunk) = enc.take_chunk(STREAM_CHUNK_BYTES) {
+                            chunks.push(Bytes::from(chunk));
+                        }
+                    }
+                    PartState::Tabular(rows) => {
+                        rows.push(BufferedTabularRow {
+                            number: record.number,
+                            value_json,
+                            committed_at: record.committed_at.clone(),
+                        });
+                    }
+                }
+                buf.last_number = Some(record.number);
+                buf.record_count += 1;
                 buf.estimated_bytes += approx;
-                buf.records.len() >= self.config.max_records
+                buf.record_count >= self.config.max_records
                     || buf.estimated_bytes >= self.config.max_bytes
             };
             if should_roll
@@ -456,7 +598,7 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
         let expired: Vec<String> = self
             .buffers
             .iter()
-            .filter(|(_, buf)| !buf.records.is_empty() && buf.is_expired(now, self.config.max_age))
+            .filter(|(_, buf)| !buf.is_empty() && buf.is_expired(now, self.config.max_age))
             .map(|(ds, _)| ds.clone())
             .collect();
         for dataset in expired {
@@ -473,7 +615,7 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
         let now = self.clock.now();
         self.buffers
             .values()
-            .filter(|buf| !buf.records.is_empty())
+            .filter(|buf| !buf.is_empty())
             .filter_map(|buf| buf.opened_at)
             .map(|opened| {
                 self.config
@@ -501,12 +643,6 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             FilesError::Destination(err) => self.destination.map_failure(err),
         }
     }
-}
-
-/// Estimates the uncompressed byte contribution of one Record for `max_bytes`
-/// part rolling.
-fn estimate_record_bytes(record: &Delivered) -> usize {
-    serde_json::to_vec(&record.value).map_or(0, |v| v.len() + 1)
 }
 
 /// File extension for a `(format, compression)` Export part.

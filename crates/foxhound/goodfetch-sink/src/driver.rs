@@ -14,6 +14,7 @@
 //! dead-letter retries, and Run-end finish).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_dataset::{Declarations, Query};
@@ -237,6 +238,12 @@ fn key_of(fields: &[String], value: &Value) -> Result<Value, String> {
         .map(Value::Array)
 }
 
+/// One write-sized chunk read from a Dataset together with any missing-key
+/// dead letters skipped before it.
+pub(super) struct ReadChunk {
+    pub(super) chunk: Option<(Vec<Delivered>, u64)>,
+    pub(super) missing_key_dead_letters: Vec<DeadLetter>,
+}
 /// Side effects recorded by [`Driver`] during delivery passes: dead letters
 /// isolated from rejected batches and Sink Notifications to persist.
 #[derive(Clone, Debug, Default)]
@@ -649,18 +656,19 @@ impl<S: Primitives> Driver<S> {
     }
 
     /// Reads the next write-sized chunk of committed Records of `dataset`
-    /// past `delivered`, respecting `batch.max_records` and `batch.max_bytes`
-    /// and dead-lettering Records missing a required key field.
-    pub(super) fn next_chunk(
-        &mut self,
+    /// past `cursor`, respecting `batch.max_records` and `batch.max_bytes`
+    /// and returning any missing-key dead letters alongside the chunk so
+    /// callers can commit them in order.
+    pub(super) fn read_chunk(
+        &self,
         run_file: &Connection,
         dataset: &str,
         fields: Option<&[String]>,
-        delivered: &mut BTreeMap<String, u64>,
-    ) -> rusqlite::Result<Option<(Vec<Delivered>, u64)>> {
-        let run = self.run.clone();
+        cursor: &mut BTreeMap<String, u64>,
+    ) -> rusqlite::Result<ReadChunk> {
+        let mut missing_key_dead_letters = Vec::new();
         loop {
-            let after = delivered.get(dataset).copied().unwrap_or(0);
+            let after = cursor.get(dataset).copied().unwrap_or(0);
             let page = goodfetch_dataset::read(
                 run_file,
                 Query {
@@ -672,7 +680,10 @@ impl<S: Primitives> Driver<S> {
                 self.batch_policy.max_records,
             )?;
             if page.is_empty() {
-                return Ok(None);
+                return Ok(ReadChunk {
+                    chunk: None,
+                    missing_key_dead_letters,
+                });
             }
             let mut batch = Vec::with_capacity(page.len());
             let mut used_bytes = 0usize;
@@ -692,7 +703,10 @@ impl<S: Primitives> Driver<S> {
                         Ok(key) => item.key = Some(key),
                         Err(field) => {
                             if !batch.is_empty() {
-                                return Ok(Some((batch, last_in_batch)));
+                                return Ok(ReadChunk {
+                                    chunk: Some((batch, last_in_batch)),
+                                    missing_key_dead_letters,
+                                });
                             }
                             let reason = format!(
                                 "Record {} of the Dataset `{dataset}` has no key field `{field}`",
@@ -706,7 +720,8 @@ impl<S: Primitives> Driver<S> {
                                 "a Record lacks a field of its key: dead-lettered"
                             );
                             skipped_to = item.number;
-                            self.push_dead_letter(&run, dataset, item, &reason);
+                            missing_key_dead_letters
+                                .push(self.build_dead_letter(&self.run, dataset, item, &reason));
                             continue;
                         }
                     }
@@ -715,17 +730,47 @@ impl<S: Primitives> Driver<S> {
                 if !batch.is_empty()
                     && used_bytes.saturating_add(item_bytes) > self.batch_policy.max_bytes
                 {
-                    return Ok(Some((batch, last_in_batch)));
+                    return Ok(ReadChunk {
+                        chunk: Some((batch, last_in_batch)),
+                        missing_key_dead_letters,
+                    });
                 }
                 used_bytes = used_bytes.saturating_add(item_bytes);
                 last_in_batch = item.number;
                 batch.push(item);
             }
             if !batch.is_empty() {
-                return Ok(Some((batch, last_in_batch)));
+                return Ok(ReadChunk {
+                    chunk: Some((batch, last_in_batch)),
+                    missing_key_dead_letters,
+                });
             }
-            delivered.insert(dataset.to_owned(), skipped_to);
+            cursor.insert(dataset.to_owned(), skipped_to);
         }
+    }
+
+    /// Reads the next write-sized chunk of committed Records of `dataset`
+    /// past `delivered`, respecting `batch.max_records` and `batch.max_bytes`
+    /// and dead-lettering Records missing a required key field.
+    pub(super) fn next_chunk(
+        &mut self,
+        run_file: &Connection,
+        dataset: &str,
+        fields: Option<&[String]>,
+        delivered: &mut BTreeMap<String, u64>,
+    ) -> rusqlite::Result<Option<(Vec<Delivered>, u64)>> {
+        let read = self.read_chunk(run_file, dataset, fields, delivered)?;
+        self.dead_letters.extend(read.missing_key_dead_letters);
+        Ok(read.chunk)
+    }
+
+    /// Whether the token bucket (if configured) currently holds at least one
+    /// write token at `self.clock.wall()`.
+    pub(super) fn has_write_token(&mut self) -> bool {
+        let Some(bucket) = self.bucket.as_mut() else {
+            return true;
+        };
+        bucket.available(self.clock.wall()) >= 1
     }
 
     /// Acquires one write token from the Sink's token bucket, or returns a
@@ -792,7 +837,20 @@ impl<S: Primitives> Driver<S> {
         run: &RunCopy,
         dataset: &str,
         declared_schema: Option<&Value>,
-        mut records: Vec<Delivered>,
+        records: Vec<Delivered>,
+    ) -> Option<Status> {
+        if records.is_empty() {
+            return None;
+        }
+        self.write_arc_or_split(run, dataset, declared_schema, Arc::from(records))
+    }
+
+    fn write_arc_or_split(
+        &mut self,
+        run: &RunCopy,
+        dataset: &str,
+        declared_schema: Option<&Value>,
+        records: Arc<[Delivered]>,
     ) -> Option<Status> {
         if records.is_empty() {
             return None;
@@ -821,9 +879,8 @@ impl<S: Primitives> Driver<S> {
                 if failure.kind() != FailureKind::RejectedRecords {
                     return Some(self.handle_failure(failure));
                 }
-                records = batch.records;
-                if records.len() == 1 {
-                    let record = records.pop().expect("invariant: length checked as 1");
+                if batch.records.len() == 1 {
+                    let record = batch.records[0].clone();
                     let reason = failure.masked_reason(&self.masks);
                     tracing::warn!(
                         sink = %self.sink_name,
@@ -834,12 +891,13 @@ impl<S: Primitives> Driver<S> {
                     self.push_dead_letter(run, dataset, record, &reason);
                     return None;
                 }
-                let mid = records.len() / 2;
-                let right = records.split_off(mid);
-                if let Some(early) = self.write_or_split(run, dataset, declared_schema, records) {
+                let mid = batch.records.len() / 2;
+                let left: Arc<[Delivered]> = Arc::from(&batch.records[..mid]);
+                let right: Arc<[Delivered]> = Arc::from(&batch.records[mid..]);
+                if let Some(early) = self.write_arc_or_split(run, dataset, declared_schema, left) {
                     return Some(early);
                 }
-                self.write_or_split(run, dataset, declared_schema, right)
+                self.write_arc_or_split(run, dataset, declared_schema, right)
             }
         }
     }
@@ -864,17 +922,17 @@ impl<S: Primitives> Driver<S> {
         }
     }
 
-    /// Buffers one isolated Record as a masked [`DeadLetter`].
-    pub(super) fn push_dead_letter(
-        &mut self,
+    /// Constructs one masked [`DeadLetter`] without mutating `self`.
+    pub(super) fn build_dead_letter(
+        &self,
         run: &RunCopy,
         dataset: &str,
         mut record: Delivered,
         reason: &str,
-    ) {
+    ) -> DeadLetter {
         self.masks.apply_value(&mut record.value, Scope::Kept);
         let reason = self.masks.apply(reason, Scope::Kept).into_owned();
-        self.dead_letters.push(DeadLetter {
+        DeadLetter {
             sink: self.sink_name.clone(),
             delivery_id: record.delivery_id,
             run: run.clone(),
@@ -884,7 +942,19 @@ impl<S: Primitives> Driver<S> {
             value: record.value,
             reason,
             attempts: 1,
-        });
+        }
+    }
+
+    /// Buffers one isolated Record as a masked [`DeadLetter`].
+    pub(super) fn push_dead_letter(
+        &mut self,
+        run: &RunCopy,
+        dataset: &str,
+        record: Delivered,
+        reason: &str,
+    ) {
+        let entry = self.build_dead_letter(run, dataset, record, reason);
+        self.dead_letters.push(entry);
     }
 
     /// Ends the delivery of a Run that finished, once [`Self::deliver`]

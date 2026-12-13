@@ -208,7 +208,13 @@ impl SftpDestination {
         Ok(probe_from_keys(&self.prefix, run, &self.sink_name, files))
     }
 
-    async fn put_part_async(&mut self, key: &str, bytes: &[u8]) -> Result<PutOutcome, SftpError> {
+    async fn put_part_chunks_async(
+        &mut self,
+        key: &str,
+        chunks: &[bytes::Bytes],
+    ) -> Result<PutOutcome, SftpError> {
+        use tokio::io::AsyncWriteExt as _;
+
         let (_handle, session) = self.connect().await?;
         let final_path = self.remote_path(key);
         let (parent, filename) = split_parent_file(&final_path);
@@ -222,7 +228,21 @@ impl SftpDestination {
         } else {
             format!("{parent}/.tmp-{filename}-{nonce}")
         };
-        session.write(&tmp_path, bytes).await?;
+        let mut remote = session.create(&tmp_path).await?;
+        for chunk in chunks {
+            if !chunk.is_empty() {
+                remote.write_all(chunk).await.map_err(|err| {
+                    SftpError::Sftp(russh_sftp::client::error::Error::IO(err.to_string()))
+                })?;
+            }
+        }
+        remote.flush().await.map_err(|err| {
+            SftpError::Sftp(russh_sftp::client::error::Error::IO(err.to_string()))
+        })?;
+        remote.shutdown().await.map_err(|err| {
+            SftpError::Sftp(russh_sftp::client::error::Error::IO(err.to_string()))
+        })?;
+        drop(remote);
         let renamed = match session.posix_rename(&tmp_path, &final_path).await {
             Ok(true) => Ok(()),
             Ok(false) => session.rename(&tmp_path, &final_path).await,
@@ -315,10 +335,19 @@ impl FileDestination for SftpDestination {
         &mut self,
         key: &str,
         bytes: Vec<u8>,
+        run: &RunCopy,
+    ) -> Result<PutOutcome, Self::Error> {
+        self.put_part_chunks(key, vec![bytes::Bytes::from(bytes)], run)
+    }
+
+    fn put_part_chunks(
+        &mut self,
+        key: &str,
+        chunks: Vec<bytes::Bytes>,
         _run: &RunCopy,
     ) -> Result<PutOutcome, Self::Error> {
         let handle = tokio::runtime::Handle::try_current().map_err(|_| SftpError::NoRuntime)?;
-        handle.block_on(self.put_part_async(key, &bytes))
+        handle.block_on(self.put_part_chunks_async(key, &chunks))
     }
 
     fn map_failure(&self, error: Self::Error) -> Failure {

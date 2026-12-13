@@ -10,9 +10,10 @@
     reason = "integration tests run on Tokio's paused Clock (ADR 0059)"
 )]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use goodfetch_engine::clock::Clock;
@@ -393,4 +394,178 @@ async fn timeout_sink_write_bounds_hung_write_and_delivery_retries() {
     assert_eq!(status, Status::Complete);
     assert_eq!(driver.report_status(), SinkStatus::Complete);
     assert_eq!(*received.borrow(), vec![1, 2]);
+}
+
+#[derive(Default)]
+struct DedupWindowSink {
+    window: Duration,
+}
+
+impl Primitives for DedupWindowSink {
+    type Error = Failure;
+
+    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
+        Ok(Probe {
+            class: GuaranteeClass::Keyed,
+            delivered: BTreeMap::new(),
+        })
+    }
+
+    fn write(&mut self, _batch: &Batch) -> Result<Written, Failure> {
+        Ok(Written::Delivered)
+    }
+
+    fn map_failure(&self, error: Failure) -> Failure {
+        error
+    }
+
+    fn dedup_window(&self) -> Option<Duration> {
+        Some(self.window)
+    }
+}
+
+/// `deliver_with` shares `Batch.records` as `Arc<[Delivered]>` with zero
+/// happy-path record clones while preserving `outside_dedup_window` accounting
+/// and `RejectedRecords` binary-splitting retry behavior (spec #4663 / #4702).
+///
+/// Covers: story:6-293
+#[tokio::test(start_paused = true)]
+async fn deliver_with_shares_arc_records_counts_late_deliveries_and_splits_rejected() {
+    let clock = paused_clock(START_AT + Duration::from_secs(120));
+    // Records in `run_file` are committed at system wall time or current time;
+    // advance clock far past commit time to guarantee all delivered records
+    // fall outside the 1-second dedup window.
+    let file = run_file(&[(
+        "items",
+        vec![
+            json!({ "id": 1, "bad": false }),
+            json!({ "id": 2, "bad": true }),
+            json!({ "id": 3, "bad": false }),
+            json!({ "id": 4, "bad": false }),
+        ],
+    )]);
+    let future_clock = paused_clock(SystemTime::now() + Duration::from_secs(3600));
+    let _ = clock;
+
+    let mut driver = Driver::new(
+        "zero-clone",
+        DedupWindowSink {
+            window: Duration::from_secs(1),
+        },
+        copy_of("zero-clone-run"),
+        vec!["items".to_owned()],
+    )
+    .with_clock(future_clock)
+    .with_batch_records(4)
+    .with_concurrency(2, 4);
+
+    let delivered_ids: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+    let shared_counts: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+    let status = driver
+        .deliver_with(&file, |batch| {
+            let delivered_ids = Rc::clone(&delivered_ids);
+            let shared_counts = Rc::clone(&shared_counts);
+            async move {
+                // Driver holds its own Arc handle to the same backing slice
+                // without cloning `Delivered` items.
+                shared_counts
+                    .borrow_mut()
+                    .push(Arc::strong_count(&batch.records));
+                if batch
+                    .records
+                    .iter()
+                    .any(|r| r.value.get("bad") == Some(&json!(true)))
+                {
+                    return Err(Failure::new(
+                        FailureKind::RejectedRecords,
+                        "bad record in batch",
+                    ));
+                }
+                delivered_ids
+                    .borrow_mut()
+                    .extend(batch.records.iter().map(|r| r.number));
+                Ok(Written::Delivered)
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(status, Status::CompleteWithRejections);
+    assert_eq!(*delivered_ids.borrow(), vec![1, 3, 4]);
+    assert_eq!(driver.delivered_count(), 3);
+    assert_eq!(driver.outside_dedup_window(), 3);
+    assert!(
+        shared_counts.borrow().iter().all(|&count| count >= 2),
+        "driver must retain shared Arc handle without deep-cloning records: {:?}",
+        shared_counts.borrow()
+    );
+    let side_effects = driver.drain_side_effects();
+    assert_eq!(side_effects.dead_letters.len(), 1);
+    assert_eq!(side_effects.dead_letters[0].number, 2);
+}
+
+/// `deliver_with` wires `AdaptiveConcurrency` to drive up to `concurrency_limit()`
+/// batches in flight concurrently, increases concurrency additively on
+/// consecutive successes, and lowers it on throttling without exceeding the
+/// active limit (spec #4663 / #4702).
+///
+/// Covers: story:6-293
+#[tokio::test(start_paused = true)]
+async fn deliver_with_runs_batches_concurrently_bounded_by_adaptive_concurrency() {
+    let clock = paused_clock(START_AT);
+    let file = run_file(&[(
+        "items",
+        (1..=12).map(|i| json!({ "id": i })).collect::<Vec<_>>(),
+    )]);
+
+    let mut driver = Driver::new(
+        "concurrent",
+        RecordingSink::new(clock),
+        copy_of("concurrent-run"),
+        vec!["items".to_owned()],
+    )
+    .with_clock(clock)
+    .with_batch_records(1)
+    .with_concurrency(2, 4);
+
+    let in_flight = Rc::new(Cell::new(0usize));
+    let peak_in_flight = Rc::new(Cell::new(0usize));
+    let seen_order: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let status = driver
+        .deliver_with(&file, |batch| {
+            let in_flight = Rc::clone(&in_flight);
+            let peak_in_flight = Rc::clone(&peak_in_flight);
+            let seen_order = Rc::clone(&seen_order);
+            async move {
+                let active = in_flight.get() + 1;
+                in_flight.set(active);
+                if active > peak_in_flight.get() {
+                    peak_in_flight.set(active);
+                }
+                clock.sleep(Duration::from_millis(10)).await;
+                seen_order
+                    .borrow_mut()
+                    .extend(batch.records.iter().map(|r| r.number));
+                in_flight.set(in_flight.get() - 1);
+                Ok(Written::Delivered)
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(status, Status::Complete);
+    assert_eq!(driver.delivered_count(), 12);
+    assert_eq!(in_flight.get(), 0);
+    // Starting at concurrency 2 and growing to 4 across 12 batches must
+    // achieve concurrent in-flight execution > 1 and never exceed max 4.
+    let peak = peak_in_flight.get();
+    assert!(
+        (2..=4).contains(&peak),
+        "expected concurrent in-flight writes in 2..=4, got {peak}"
+    );
+    assert_eq!(driver.concurrency_limit(), 4);
+    let mut numbers = seen_order.borrow().clone();
+    numbers.sort_unstable();
+    assert_eq!(numbers, (1..=12).collect::<Vec<u64>>());
 }

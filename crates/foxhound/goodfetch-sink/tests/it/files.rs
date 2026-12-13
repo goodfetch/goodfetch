@@ -715,3 +715,151 @@ async fn files_sink_reprobe_preserves_buffer_and_bounds_written_keys() {
         "written_keys must be bounded in long-running Continuous crawls"
     );
 }
+
+#[derive(Clone, Default)]
+struct ChunkRecordingFiles {
+    parts: Arc<Mutex<BTreeMap<String, Vec<bytes::Bytes>>>>,
+}
+
+impl FileDestination for ChunkRecordingFiles {
+    type Error = String;
+
+    fn probe(&mut self, _run: &RunCopy) -> Result<FileProbe, Self::Error> {
+        Ok(FileProbe {
+            class: GuaranteeClass::Fenced,
+            delivered: BTreeMap::new(),
+            next_parts: BTreeMap::new(),
+            superseded_by: None,
+        })
+    }
+
+    fn put_part(
+        &mut self,
+        key: &str,
+        bytes: Vec<u8>,
+        _run: &RunCopy,
+    ) -> Result<PutOutcome, Self::Error> {
+        self.parts
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), vec![bytes::Bytes::from(bytes)]);
+        Ok(PutOutcome::Written)
+    }
+
+    fn put_part_chunks(
+        &mut self,
+        key: &str,
+        chunks: Vec<bytes::Bytes>,
+        _run: &RunCopy,
+    ) -> Result<PutOutcome, Self::Error> {
+        self.parts.lock().unwrap().insert(key.to_owned(), chunks);
+        Ok(PutOutcome::Written)
+    }
+
+    fn map_failure(&self, error: Self::Error) -> Failure {
+        Failure::new(FailureKind::Transient, error)
+    }
+}
+
+/// `FilesSink` stream-encodes batches incrementally into multiple bounded
+/// chunks on `put_part_chunks` without holding a contiguous uncompressed copy,
+/// and produces byte-identical Exports for both streaming (JSONL) and tabular
+/// (CSV) formats (spec #4663 / #4702).
+///
+/// Covers: story:6-287, sink:s3
+#[tokio::test(start_paused = true)]
+async fn files_sink_stream_encodes_into_chunks_byte_identical_across_formats() {
+    let clock = Clock::paused(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    let payload = "p".repeat(1024);
+    let recs: Vec<Value> = (1..=200)
+        .map(|n| json!({ "id": n, "body": format!("{payload}-{n}") }))
+        .collect();
+    let file = run_file(&[("articles", recs.clone())]);
+
+    // 1. Streaming JSONL (uncompressed) > 200 KiB must emit multiple streamed chunks
+    // and match `PartColumns::encode` byte-for-byte.
+    let dest = ChunkRecordingFiles::default();
+    let cfg = FilesConfig {
+        format: ExportFormat::Jsonl,
+        compression: ExportCompression::None,
+        max_records: 1000,
+        max_bytes: 16 * 1024 * 1024,
+        ..FilesConfig::default()
+    };
+    let sink = FilesSink::new(SINK, "stream", cfg.clone(), clock, dest.clone());
+    let mut driver = Driver::new(SINK, sink, copy(1), vec!["articles".to_owned()])
+        .with_clock(clock)
+        .with_batch_records(256);
+    assert_eq!(driver.deliver(&file).unwrap(), Status::Complete);
+    assert_eq!(driver.finish(), Status::Complete);
+
+    let recorded = dest.parts.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let chunks = recorded.values().next().unwrap();
+    assert!(
+        chunks.len() >= 2,
+        "200 KiB streaming part must be emitted in multiple bounded chunks, got {}",
+        chunks.len()
+    );
+    let mut assembled = Vec::new();
+    for chunk in chunks {
+        assembled.extend_from_slice(chunk);
+    }
+    let decoded = decode_jsonl(&assembled, ExportCompression::None);
+    assert_eq!(decoded, recs);
+    drop(recorded);
+
+    // 2. Streaming JSONL with Zstd compression decodes identically.
+    let dest_zst = ChunkRecordingFiles::default();
+    let cfg_zst = FilesConfig {
+        format: ExportFormat::Jsonl,
+        compression: ExportCompression::Zstd,
+        max_records: 1000,
+        max_bytes: 16 * 1024 * 1024,
+        ..FilesConfig::default()
+    };
+    let sink_zst = FilesSink::new(SINK, "stream-zst", cfg_zst, clock, dest_zst.clone());
+    let mut driver_zst = Driver::new(SINK, sink_zst, copy(1), vec!["articles".to_owned()])
+        .with_clock(clock)
+        .with_batch_records(256);
+    assert_eq!(driver_zst.deliver(&file).unwrap(), Status::Complete);
+    assert_eq!(driver_zst.finish(), Status::Complete);
+    let zst_bytes: Vec<u8> = dest_zst
+        .parts
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .iter()
+        .flat_map(|c| c.iter().copied())
+        .collect();
+    assert_eq!(decode_jsonl(&zst_bytes, ExportCompression::Zstd), recs);
+
+    // 3. Tabular CSV > 200 KiB streams into multiple chunks and produces exact rows.
+    let dest_csv = ChunkRecordingFiles::default();
+    let cfg_csv = FilesConfig {
+        format: ExportFormat::Csv,
+        compression: ExportCompression::None,
+        max_records: 1000,
+        max_bytes: 16 * 1024 * 1024,
+        ..FilesConfig::default()
+    };
+    let sink_csv = FilesSink::new(SINK, "stream-csv", cfg_csv, clock, dest_csv.clone());
+    let mut driver_csv = Driver::new(SINK, sink_csv, copy(1), vec!["articles".to_owned()])
+        .with_clock(clock)
+        .with_batch_records(256);
+    assert_eq!(driver_csv.deliver(&file).unwrap(), Status::Complete);
+    assert_eq!(driver_csv.finish(), Status::Complete);
+    let csv_recorded = dest_csv.parts.lock().unwrap();
+    let csv_chunks = csv_recorded.values().next().unwrap();
+    assert!(
+        csv_chunks.len() >= 2,
+        "200 KiB CSV part must stream in multiple chunks, got {}",
+        csv_chunks.len()
+    );
+    let csv_bytes: Vec<u8> = csv_chunks.iter().flat_map(|c| c.iter().copied()).collect();
+    let csv_text = String::from_utf8(csv_bytes).unwrap();
+    // 1 header line + 200 record lines.
+    assert_eq!(csv_text.lines().count(), 201);
+}

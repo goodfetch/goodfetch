@@ -613,7 +613,7 @@ impl SqliteSink {
             applied_declared = true;
         }
         let mut rows = Vec::with_capacity(batch.records.len());
-        for record in &batch.records {
+        for record in batch.records.iter() {
             let (outcome, record_changes, record_counters) =
                 working_schema.prepare_record(&record.value, contract, flatten);
             changes.extend(record_changes);

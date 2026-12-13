@@ -668,7 +668,10 @@ pub fn compare_campaign_arms(
     candidate_arms: &[&str],
     config: &PairedStatsConfig,
 ) -> Vec<StandingComparison> {
-    let mut active: Vec<&Layer3TrialRecord> = records.iter().filter(|r| r.is_active()).collect();
+    let mut active: Vec<&Layer3TrialRecord> = records
+        .iter()
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
     let mut cells: BTreeMap<CellScopeKey, Vec<&Layer3TrialRecord>> = BTreeMap::new();
@@ -773,8 +776,23 @@ pub fn compare_campaign_claims(
             detail: "pre-registered claims manifest must contain at least one claim".to_owned(),
         });
     }
+    if let Some(claim) = manifest
+        .claims
+        .iter()
+        .find(|c| crate::types::is_descriptive_site_ledger_family(&c.family))
+    {
+        return Err(PairingError::InvalidManifest {
+            detail: format!(
+                "descriptive site-ledger family `{}` confers no comparative Standing (#4883)",
+                claim.family
+            ),
+        });
+    }
 
-    let mut active: Vec<&Layer3TrialRecord> = records.iter().filter(|r| r.is_active()).collect();
+    let mut active: Vec<&Layer3TrialRecord> = records
+        .iter()
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
     let allowed_planned: Option<BTreeSet<&PlannedBlockJoinKey>> =
@@ -1792,6 +1810,10 @@ mod tests {
             extraction_f1: None,
             extraction_rouge_lsum: None,
             collie_actions: None,
+            delivery_timing: None,
+            witness_eligibility: crate::types::WitnessEligibility::Eligible,
+            rendered_lifetime: None,
+            action_witness: None,
         }
     }
 

@@ -1,0 +1,27 @@
+# Optional loopback Cap (`capd@4.0.23`) systemd unit (#4637) for local or
+# self-hosted parity when `[cap]` sets `mode = "loopback"`. Default production
+# deployment offloads Cap to Cloudflare Workers Free (`deploy/cap/`) so
+# Bun/DuckDB never consume Proving ground VPS RAM.
+[Unit]
+Description=Cap (capd) loopback challenge service for Goodfetch Proving ground
+After=network-online.target goodfetch-proving-ground.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/opt/goodfetch-proving-ground/capd
+Environment=SERVER_HOSTNAME=127.0.0.1
+Environment=SERVER_PORT=8924
+EnvironmentFile=/etc/goodfetch-proving-ground/cap.env
+DynamicUser=yes
+StateDirectory=goodfetch-cap
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

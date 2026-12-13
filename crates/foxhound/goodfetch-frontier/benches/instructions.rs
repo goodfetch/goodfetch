@@ -1,11 +1,9 @@
-//! The Frontier's instruction counts, under gungraun's Callgrind (ADR 0071):
-//! admission through the per-domain queues, and a request's identity: the
-//! URL key. A crawl's seed admission, which runs `admit` against the visited
-//! set, is counted through the crawl's Run state in `goodfetch-foxhound`'s
-//! `instructions.rs` (#2167).
-//! The scenarios allocate through the system allocator; mimalloc, the
-//! allocator the binary ships, joins the Frontier's scenarios once its
-//! other parts arrive.
+//! The Frontier's instruction counts, under gungraun's Callgrind with
+//! mimalloc as the global allocator, matching the production Foxhound
+//! executable (ADR 0071): admission through the per-domain queues, and a
+//! request's identity: the URL key. A crawl's seed admission, which runs
+//! `admit` against the visited set, is counted through the crawl's Run state
+//! in `goodfetch-foxhound`'s `instructions.rs` (#2167).
 
 mod scenarios;
 
@@ -13,6 +11,9 @@ use std::hint::black_box;
 
 use goodfetch_frontier::Url;
 use gungraun::prelude::*;
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[library_benchmark]
 #[bench::one_heavy_domain_and_a_thousand_small(scenarios::admission(64, 1_000))]

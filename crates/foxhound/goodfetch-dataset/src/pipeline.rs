@@ -221,6 +221,50 @@ pub struct PartColumns {
     columns: Columns,
 }
 
+/// Threshold at which [`PartEncoder::take_chunk`] flushes uncompressed input
+/// into the active compressor when encoding a streaming part.
+const PART_COMPRESS_THRESHOLD: usize = 64 * 1024;
+
+/// Streaming encoder for a single Files-mode Sink Export part (ADR 0026).
+///
+/// Encodes Records incrementally and drains bounded compressed chunks so
+/// callers never accumulate a full contiguous uncompressed copy in RAM.
+#[derive(Debug)]
+pub struct PartEncoder {
+    encoder: ExportEncoder,
+    compressor: Compressor,
+}
+
+impl PartEncoder {
+    /// Encodes one Record into the active part stream.
+    pub fn write_record(&mut self, record: &PartRecord<'_>) {
+        let exported = Exported {
+            number: record.number,
+            value: record.value,
+            wall: None,
+            committed_at: record.committed_at,
+        };
+        self.encoder.value(&exported, self.compressor.input());
+    }
+
+    /// Compresses buffered input and drains any ready output bytes once
+    /// buffered uncompressed input reaches `min_input_bytes`.
+    pub fn take_chunk(&mut self, min_input_bytes: usize) -> Option<Vec<u8>> {
+        if self.compressor.input().len() < min_input_bytes {
+            return None;
+        }
+        let chunk = self.compressor.take();
+        (!chunk.is_empty()).then_some(chunk)
+    }
+
+    /// Writes the format trailer and flushes the final compressed bytes.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<u8> {
+        self.encoder.end(self.compressor.input());
+        self.compressor.finish()
+    }
+}
+
 impl PartColumns {
     /// Creates an empty column union for `format` and `options`.
     #[must_use]
@@ -243,6 +287,31 @@ impl PartColumns {
         }
     }
 
+    /// Starts a streaming [`PartEncoder`] for one Export part in `format` with
+    /// `options` and `compression`, using the union of columns seen so far.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteExportError::Refused`] for an XLSX part exceeding Excel limits.
+    pub fn begin_part(
+        &self,
+        dataset: &str,
+        format: ExportFormat,
+        options: &ExportOptions,
+        compression: ExportCompression,
+    ) -> Result<PartEncoder, WriteExportError> {
+        if format == ExportFormat::Xlsx {
+            sheet_fits(&self.columns).map_err(|refused| sheet_refused(dataset, refused))?;
+        }
+        let mut encoder = ExportEncoder::new(format, options, self.columns.clone());
+        let mut compressor = Compressor::new(compression);
+        encoder.begin(compressor.input());
+        Ok(PartEncoder {
+            encoder,
+            compressor,
+        })
+    }
+
     /// Encodes `records` as one complete, valid Export part in `format` with
     /// `options` and `compression`, using the union of columns seen so far.
     ///
@@ -257,23 +326,14 @@ impl PartColumns {
         compression: ExportCompression,
         records: &[PartRecord<'_>],
     ) -> Result<Vec<u8>, WriteExportError> {
-        if format == ExportFormat::Xlsx {
-            sheet_fits(&self.columns).map_err(|refused| sheet_refused(dataset, refused))?;
-        }
-        let mut encoder = ExportEncoder::new(format, options, self.columns.clone());
-        let mut compressor = Compressor::new(compression);
-        encoder.begin(compressor.input());
+        let mut part = self.begin_part(dataset, format, options, compression)?;
         for record in records {
-            let exported = Exported {
-                number: record.number,
-                value: record.value,
-                wall: None,
-                committed_at: record.committed_at,
-            };
-            encoder.value(&exported, compressor.input());
+            part.write_record(record);
+            if part.compressor.input().len() >= PART_COMPRESS_THRESHOLD {
+                part.compressor.compress();
+            }
         }
-        encoder.end(compressor.input());
-        Ok(compressor.finish())
+        Ok(part.finish())
     }
 }
 

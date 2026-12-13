@@ -382,6 +382,112 @@ fn duckdb_sink_conformance_fenced_write_modes_and_unicode() {
     );
 }
 
+/// DuckDB Sink Appender writes multi-hundred-record batches in `Append`,
+/// `Upsert` (last-write-wins intra-batch deduplication + integer-to-float
+/// widening), and `History` (intra-batch version chaining) modes
+/// (spec #4663 / #4702).
+///
+/// Covers: sink:duckdb
+#[test]
+fn duckdb_sink_appender_handles_large_batches_dedup_and_intra_batch_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("appender.duckdb");
+    let dsn = format!("duckdb://{}", db_path.display());
+
+    let deliver_batch = |table: &str, mode: WriteMode, run_id: &str, key: Option<&str>, recs| {
+        let sink = DuckDbSink::open(&dsn, table, mode, SchemaContract::Evolve, false).unwrap();
+        let db = run_file(&[("items", recs)]);
+        let mut drv = Driver::new(
+            table,
+            sink,
+            RunCopy {
+                run_id: run_id.into(),
+                run_epoch: 1,
+            },
+            vec!["items".to_owned()],
+        )
+        .with_batch_records(256);
+        if let Some(k) = key {
+            drv = drv.keyed(Some(vec![k.to_owned()]));
+        }
+        assert_eq!(drv.deliver(&db).unwrap(), Status::Complete);
+    };
+
+    // 1. Append 250 records in one batch.
+    deliver_batch(
+        "append_items",
+        WriteMode::Append,
+        "run-append",
+        None,
+        (1..=250)
+            .map(|n| json!({ "seq": n, "label": format!("row-{n}"), "flag": n % 2 == 0 }))
+            .collect(),
+    );
+
+    // 2. Upsert with intra-batch duplicate keys + integer-to-float widening.
+    deliver_batch(
+        "upsert_items",
+        WriteMode::Upsert,
+        "run-upsert",
+        Some("sku"),
+        vec![
+            json!({ "sku": "K1", "price": 10 }),
+            json!({ "sku": "K2", "price": 20 }),
+            json!({ "sku": "K1", "price": 12.75 }),
+            json!({ "sku": "K2", "price": 25 }),
+            json!({ "sku": "K3", "price": 30 }),
+        ],
+    );
+
+    // 3. History with intra-batch duplicate keys chains `_goodfetch_valid_to`.
+    deliver_batch(
+        "hist_items",
+        WriteMode::History,
+        "run-hist-batch",
+        Some("sku"),
+        vec![
+            json!({ "sku": "H1", "ver": 1 }),
+            json!({ "sku": "H1", "ver": 2 }),
+            json!({ "sku": "H1", "ver": 3 }),
+        ],
+    );
+
+    let conn = duckdb::Connection::open(&db_path).unwrap();
+    let append_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM append_items", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(append_count, 250);
+
+    let mut u_stmt = conn
+        .prepare("SELECT sku, price FROM upsert_items ORDER BY sku")
+        .unwrap();
+    let u_rows: Vec<(String, f64)> = u_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(u_rows.len(), 3);
+    assert_eq!(u_rows[0].0, "K1");
+    assert!((u_rows[0].1 - 12.75).abs() < f64::EPSILON);
+    assert_eq!(u_rows[1].0, "K2");
+    assert!((u_rows[1].1 - 25.0).abs() < f64::EPSILON);
+    assert_eq!(u_rows[2].0, "K3");
+    assert!((u_rows[2].1 - 30.0).abs() < f64::EPSILON);
+
+    let mut h_stmt = conn
+        .prepare("SELECT ver, _goodfetch_valid_to FROM hist_items ORDER BY ver")
+        .unwrap();
+    let h_rows: Vec<(i64, Option<String>)> = h_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(h_rows.len(), 3);
+    assert!(h_rows[0].1.is_some(), "v1 must be closed");
+    assert!(h_rows[1].1.is_some(), "v2 must be closed");
+    assert!(h_rows[2].1.is_none(), "v3 must remain open");
+}
+
 /// Minimal loopback SMTP server capturing every received DATA message.
 async fn start_loopback_smtp() -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

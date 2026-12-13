@@ -1,5 +1,13 @@
 # Nothing leaves the machine unless configured
 
+## Configuration and disclosure (2026-12-12)
+
+Naming a destination determines where the engine may connect. Sending model input also requires authority for the actual source, recipient, task, fields and caller at dispatch (ADRs 0016 and 0101). A program's provider or a model server in another process receives a **Model disclosure** even on the same machine. Recheck this on retries and rerouting. A configured service can serve several tasks with different permissions, so neither its address nor the price of a call settles disclosure.
+
+The artifact setting below governs downloads. An operation that promises no network access must also exclude configured services and indirect callbacks for that operation. See [#4755](https://github.com/goodfetch/goodfetch/issues/4755) for supplied files and [#4758](https://github.com/goodfetch/goodfetch/issues/4758) for offline replay.
+
+## Decision
+
 Goodfetch sends nothing about its user, their runs or their machine anywhere except to destinations a run, Recipe, user or operator configured. There is no product telemetry, not even opt-in, and no setting can turn it on. The only connections nobody configured are downloads of artifacts pinned by digest, which carry nothing about the user, and an `offline` setting turns them off. The rule covers the binary, the SDKs, the CLI, the MCP server, the Console, Plugins and the browsers Goodfetch launches, and CI enforces it. Before this decision only the Console (ADR 0031) and version checks (ADR 0030) promised it (parity row SC-10). Decided in [Network defaults](https://github.com/goodfetch/goodfetch/issues/118).
 
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console. The engine behaviour this ADR describes stands and the Console's part does not; a Client reaches it.
@@ -24,7 +32,7 @@ Goodfetch's users send it the URLs, accounts and tasks they care most about, so 
 - The rule binds Goodfetch's own code. A third-party Plugin's manifest domains and network level are approved by a person when it is installed or updated (ADR 0033), which makes them configured. At the `direct` level the engine does not see the Plugin's connections, and approving `direct` is what grants that.
 - Any future call that is neither configured nor a pinned download needs a decision that changes this ADR.
 
-**Diagnostics.**
+### Diagnostics
 - Crash reports and panics are written to a local file and never sent.
 - `goodfetch doctor` builds a redacted bug-report file (versions, settings with secrets removed, recent errors) that the user chooses to attach to an issue.
 

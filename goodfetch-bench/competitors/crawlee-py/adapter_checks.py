@@ -188,6 +188,53 @@ class CrawleePyAdapterTests(unittest.TestCase):
             ):
                 adapter.resolve_canonical_chrome({}, env={"CHROME_BIN": missing})
 
+    def test_extract_handled_fields_lxml_reads_all_twenty_fields(self) -> None:
+        """Verify crawlee-py extracts all 20 handled fields from article HTML."""
+        html = b"""<!doctype html>
+<html>
+<head><title>  Oak Bench &amp; Co.  </title></head>
+<body>
+<header><p>Tidewater Supply masthead</p></header>
+<nav>
+<p>Catalogue index navigation</p>
+<a href="/sites/5/1">Home</a>
+<ul class="pages">
+<li><a href="/sites/5/2">Pine Table</a></li>
+<li><a href="/sites/5/3">Cedar Stool</a></li>
+</ul>
+</nav>
+<main>
+<article class="item" data-id="S-0000001">
+<h1 class="name">Oak Bench</h1>
+<p>First paragraph.</p>
+<div class="ad-slot"><p>Sponsored offer</p></div>
+<p>Second paragraph.</p>
+<p>Third paragraph.</p>
+</article>
+</main>
+<footer><p>Tidewater Supply imprint and terms</p></footer>
+</body>
+</html>"""
+        fields = adapter.extract_handled_fields_lxml(html)
+        self.assertEqual(len(fields), 20)
+        self.assertEqual(fields["title"], "Oak Bench & Co.")
+        self.assertEqual(fields["name"], "Oak Bench")
+        self.assertEqual(fields["id"], "S-0000001")
+        self.assertEqual(fields["home"], "/sites/5/1")
+        self.assertEqual(fields["home_label"], "Home")
+        self.assertEqual(fields["header"], "Tidewater Supply masthead")
+        self.assertEqual(fields["nav"], "Catalogue index navigation")
+        self.assertEqual(fields["footer"], "Tidewater Supply imprint and terms")
+        self.assertEqual(fields["first_child"], "/sites/5/2")
+        self.assertEqual(fields["first_child_name"], "Pine Table")
+        self.assertEqual(fields["second_child"], "/sites/5/3")
+        self.assertEqual(fields["second_child_name"], "Cedar Stool")
+        self.assertEqual(fields["paragraph_1"], "First paragraph.")
+        self.assertEqual(fields["paragraph_2"], "Second paragraph.")
+        self.assertEqual(fields["paragraph_3"], "Third paragraph.")
+        self.assertIsNone(fields["paragraph_4"])
+        self.assertIsNone(fields["paragraph_8"])
+
 
 if __name__ == "__main__":
     unittest.main()

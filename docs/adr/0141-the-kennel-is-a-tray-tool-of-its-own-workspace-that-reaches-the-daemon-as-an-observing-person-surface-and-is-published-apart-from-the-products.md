@@ -6,7 +6,7 @@ The Kennel is the tool that ADR 0137 left to a decision of its own. It is a menu
 
 On 2026-10-29 the owner asked for « a lightweight, best practice, performant tool to monitor all what's going on … when requested, it opens a tray icon that when clicking allows to control runs, monitor them with relevant data … it shall be in Rust obviously ». On 2026-11-02 they added that it lives in neither the engine nor Collie nor Foxhound and is downloaded apart (« ni foxhound, ni collie. mais telechargeable a part »), and that others download it as well (« D'autres aussi »).
 
-The research behind the choices is kept in `rnd/research/2026-11-01-kennel-toolkits.md`, `rnd/research/2026-11-01-kennel-competitors.md` and `rnd/research/2026-11-01-kennel-macos.md`.
+The research behind the choices is kept in `rnd/research/architecture-and-engines/kennel/2026-11-01-kennel-toolkits.md`, `rnd/research/competition/2026-11-01-kennel-competitors.md` and `rnd/research/architecture-and-engines/kennel/2026-11-01-kennel-macos.md`.
 
 ## Decision
 

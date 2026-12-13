@@ -76,10 +76,17 @@ def _refuse_constant(name: str) -> object:
 
 
 def object_members(value: object) -> dict[str, object] | None:
-    """`value`'s members when it is a JSON object, else `None`."""
+    """`value`'s members when it is a JSON object, else `None`.
+
+    Returns `value` directly without copying when every key is already a `str`
+    (the invariant `json.loads` guarantees); callers must treat the returned
+    dict as read-only or copy before mutating.
+    """
     if not isinstance(value, dict):
         return None
     members = cast("dict[object, object]", value)
+    if all(type(key) is str for key in members):
+        return cast("dict[str, object]", members)
     return {str(key): member for key, member in members.items()}
 
 
@@ -100,9 +107,10 @@ def parse_line(line: str) -> Message | None:
         value: object = json.loads(line, parse_constant=_refuse_constant)
     except ValueError:
         return None
-    members = object_members(value)
-    if members is None:
+    if not isinstance(value, dict):
         return None
+    # `json.loads` always produces `str`-keyed dicts; skip copying the envelope.
+    members = cast("dict[str, object]", value)
     if members.get("jsonrpc") != "2.0" or not members.keys() <= _MEMBERS:
         return None
     message_id = members.get("id")

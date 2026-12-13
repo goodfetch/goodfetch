@@ -10,10 +10,13 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::collie_actions::CollieActionSummary;
+use crate::collie_actions::{ActionTrialVerdict, CollieActionSummary};
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::open_loop::histogram::HdrHistogramSnapshot;
-use crate::types::{NetworkLatencyProfile, ProcessTreeUsage};
+use crate::types::{
+    DeliveryTiming, NetworkLatencyProfile, ProcessTreeUsage, RenderedLifetimeEvidence,
+    WitnessEligibility,
+};
 
 /// Schema version stamped on every Layer 3 NDJSON trial record.
 pub const LAYER3_TRIAL_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.trial.v1";
@@ -285,6 +288,22 @@ pub struct Layer3TrialRecord {
     /// Optional Collie actionability & Guard-off Provenance telemetry (`#2440`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collie_actions: Option<CollieActionSummary>,
+    /// Optional lifecycle delivery timing milestones (first result, last consumed,
+    /// mandatory close, and steady-state rate; `#4775`, `#4776`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_timing: Option<DeliveryTiming>,
+    /// Independent witness eligibility status (`#4776`).
+    #[serde(default)]
+    pub witness_eligibility: WitnessEligibility,
+    /// Auditable rendered browser lifetime, process start identity, opening cost,
+    /// and identity-configuration evidence (`#4778`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_lifetime: Option<RenderedLifetimeEvidence>,
+    /// Independent per-task action witness verdict separating tool replies,
+    /// refusals, verified effects, forced-dispatch guarantees, and invalid
+    /// observations (`#4779`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_witness: Option<ActionTrialVerdict>,
 }
 
 /// Named canonical sort key for [`Layer3TrialRecord`] ensuring deterministic
@@ -313,6 +332,14 @@ impl Layer3TrialRecord {
         !self.archived
     }
 
+    /// Returns `true` when the record belongs to a descriptive Proving ground
+    /// site-ledger observation pass (`#2439`, `#4883`) that confers no
+    /// comparative Standing, measured target, or reference timing.
+    #[must_use]
+    pub fn is_descriptive_site_ledger(&self) -> bool {
+        crate::types::is_descriptive_site_ledger_family(&self.family)
+    }
+
     /// Returns `true` when the trial failed, timed out, violated `same_work`,
     /// failed the independent oracle, or leaked surviving child processes.
     ///
@@ -323,6 +350,7 @@ impl Layer3TrialRecord {
         self.timed_out
             || !self.same_work_ok
             || !self.oracle_ok
+            || !self.witness_eligibility.is_eligible()
             || self.failed_reason.is_some()
             || self.surviving_children > 0
             || self.verified_results == 0

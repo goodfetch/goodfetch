@@ -21,6 +21,8 @@ Every Client reports a run on three separate axes instead of one status:
 - **Completeness** says whether those results cover the scope: `complete`, `incomplete` or `unverified` (ADR 0005). Like the Verdict, it is given once the run is no longer `running`.
   > Amended by [ADR 0102](0102-a-program-names-its-run-by-an-id-that-a-start-resumes-ends-it-with-a-run-report-and-reads-what-waits-and-why.md): a Collie Run its program finishes is `complete`, since the program defines its scope and says it reached its end.
 
+> Clarified on 2026-12-12 ([#4752](https://github.com/goodfetch/goodfetch/issues/4752)). Evaluate a declared minimum of useful documents at every actual ending, including a stop or failure. A failed Success check rejects the Run even if another check passed or an Effect remains uncertain. Retain all reasons. Missing proof is distinct from a measured zero and requires review unless a check already rejects. Disabling applicable Block classification prevents verification across resume. A stop at 80 of 90 required documents can therefore be `stopped`, `rejected` and `incomplete` together. Only a person may reconcile an uncertain Effect. No Verdict authorizes a resend.
+
 A single status would have to merge facts that vary independently:
 - A run stopped by its Limit can hold Records whose checks passed and still be `incomplete`.
   > Amended by [ADR 0107](0107-a-runs-model-allowance-refuses-its-model-calls-once-spent-while-the-run-goes-on.md): a Run that skipped a crawl request for its Model allowance is `incomplete` though its Lifecycle is `finished`, its reason naming the allowance and the count of requests it skipped.

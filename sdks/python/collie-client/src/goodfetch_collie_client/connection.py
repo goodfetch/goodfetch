@@ -55,25 +55,6 @@ from goodfetch_collie_client.generated.errors import (
     ProtocolVersionUnsupportedError,
     RecordingInvalidError,
 )
-from goodfetch_collie_client.generated.models import (
-    CatalogRunStartParams,
-    Form,
-    HelloParams,
-    Product,
-    ProductVersion,
-    ProtocolVersion,
-    RecipeStartParams,
-    Recording,
-    RecordingMode,
-    RunOrigin,
-    RunStartParams,
-    SetLogLevelParams,
-    SettingLimit,
-    SettingsLayer,
-    StartedAs,
-    Surface,
-    UsageSetParams,
-)
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -87,7 +68,7 @@ from goodfetch_collie_client.host_logging import (
     CLIENT_LOGGER,
     RUN_LOGGER,
     log_engine_event,
-    log_level,
+    log_level_wire,
 )
 from goodfetch_collie_client.limits import Limits, limit_list
 from goodfetch_collie_client.listeners import MAX_LISTENER_QUEUE, ResumedEvents
@@ -113,10 +94,14 @@ if TYPE_CHECKING:
     from goodfetch_collie_client._relink import Reconnect
     from goodfetch_collie_client._rpc import ServedRequest, TransportEnd
     from goodfetch_collie_client.generated.models import (
+        Product,
         ProjectSettings,
+        Recording,
         RunLimit,
         RunStarted,
+        SettingLimit,
         SettingsExplanation,
+        UsageSetParams,
     )
     from goodfetch_collie_client.generated.settings import RunSettings
     from goodfetch_collie_client.goodfetch_error import ErrorClass
@@ -271,7 +256,7 @@ class ClientConnection:
         bounds: ChannelBounds | None = None,
         project: ProjectFile | None = None,
         *,
-        needs: Product,
+        needs: Product | str,
         worker_target: WorkerTarget | None = None,
         resolve_secret: AsyncSecretResolver | None = None,
         cafile: str | None = None,
@@ -314,12 +299,12 @@ class ClientConnection:
         again, as TypeScript's `#closeInOrder` does (spec 606).
         """
         self._close_timeout = close_timeout
-        self._log_level = log_level()
+        self._log_level: str = log_level_wire()
         """The level of the engine's logs the engine was last told.
 
         By `hello` or `connection.set_log_level`.
         """
-        self._hello_params: HelloParams | None = None
+        self._hello_params: dict[str, object] | None = None
         """What `hello` sent, which reaching the engine again sends again."""
         self._engine_instance: str | None = None
         """The engine instance the last `hello` answered from."""
@@ -327,8 +312,8 @@ class ClientConnection:
         """Whether Runs without `recording` replay an empty one (`TestEngine`)."""
         self._cafile = cafile
         """Optional `SSL_CERT_FILE` PEM bundle preserved across redirects."""
-        self._connect_timeout_limit: tuple[int, SettingLimit] | None = None
-        """`timeout.connect` bound in ms and setting, shared by redirect handshakes."""
+        self._connect_timeout: ConnectTimeout = not_given
+        """`timeout.connect` value shared by redirect handshakes."""
         self._pending_stream_credits: dict[int, int] = {}
         """Credits granted to an active stream before its first notification."""
         self._redirecting_streams: dict[int, int] = {}
@@ -351,7 +336,7 @@ class ClientConnection:
         cls,
         transport: ByteStream,
         *,
-        needs: Product,
+        needs: Product | str,
         error_classes: Mapping[str, ErrorClass],
         engine: AttachedEngine | None = None,
         reached: Reached = ATTACHED_ELSEWHERE,
@@ -414,7 +399,7 @@ class ClientConnection:
             resolve_secret=resolve_secret,
             cafile=cafile,
         )
-        connection._connect_timeout_limit = connect_limit(connect_timeout)
+        connection._connect_timeout = connect_timeout
         if serve_handlers is not None:
             for method, served in serve_handlers.items():
                 connection.serve(method, served)
@@ -456,18 +441,19 @@ class ClientConnection:
         Connection's `limits` again (spec 606).
         """
         classes = reconnect.operation_classes
-        connect = connect_limit(connect_timeout)
+        connect_ms = _connect_timeout_ms(connect_timeout)
         url = self._reached.url
 
         async def greet(call: Callable[[str, object], Awaitable[object]]) -> None:
             if self._hello_params is None:
                 message = "invariant: an open Connection has finished its hello"
                 raise TypeError(message)
-            params = self._hello_params.model_copy(
-                update={"log_level": self._log_level}
-            )
+            params: dict[str, object] = {
+                **self._hello_params,
+                "log_level": self._log_level,
+            }
             try:
-                self._greeted(await call("hello", _wire(params)))
+                self._greeted(await call("hello", params))
                 for limit in limits:
                     await call("usage.set", _wire(_usage_set_params(limit)))
             except GoodfetchError:
@@ -495,7 +481,7 @@ class ClientConnection:
         self._channel.relink_with(
             ChannelRelinking(
                 resends=lambda method: classes.get(method) in RESENT,
-                within=None if connect is None else connect[0] / 1000,
+                within=None if connect_ms is None else connect_ms / 1000,
                 closing=lambda: self._runs_closed,
                 reopen=reconnect.reopen,
                 greet=greet,
@@ -581,8 +567,7 @@ class ClientConnection:
         address = parse_redirect_address(advertise_url)
         if address is None or self._hello_params is None:
             raise original
-        connect = self._connect_timeout_limit
-        bound_ms: int | None = None if connect is None else connect[0]
+        bound_ms: int | None = _connect_timeout_ms(self._connect_timeout)
         if deadline is not None and (bound_ms is None or deadline.value < bound_ms):
             bound_ms = deadline.value
         started_at = anyio.current_time()
@@ -591,7 +576,7 @@ class ClientConnection:
         )
         stream: ByteStream | None = None
         channel: Channel | None = None
-        hello = self._hello_params.model_copy(update={"log_level": self._log_level})
+        hello: dict[str, object] = {**self._hello_params, "log_level": self._log_level}
         with anyio.CancelScope(deadline=handshake_deadline) as handshake:
             stream = await open_remote_transport(
                 address.ws_url, cafile=self._cafile, address=address
@@ -600,7 +585,7 @@ class ClientConnection:
                 stream, _RedirectChannelOwner(self), self._error_classes, self._bounds
             )
             try:
-                answer = await channel.call("hello", _wire(hello))
+                answer = await channel.call("hello", hello)
                 _check_protocol_version(answer)
             except BaseException:
                 with anyio.CancelScope(shield=True):
@@ -614,16 +599,22 @@ class ClientConnection:
                     with contextlib.suppress(OSError):
                         await stream.send_eof()
                     await stream.aclose()
-            limit = (
-                SettingLimit(
+            connect = connect_limit(self._connect_timeout)
+            if connect is None:
+                from goodfetch_collie_client.generated.models import (
+                    RunOrigin,
+                    SettingLimit,
+                    SettingsLayer,
+                )
+
+                limit = SettingLimit(
                     key="timeout.connect" if deadline is None else deadline.key,
                     value=bound_ms or 0,
                     layer=SettingsLayer.run,
                     origin=RunOrigin.argument,
                 )
-                if connect is None
-                else connect[1]
-            )
+            else:
+                limit = connect[1]
             raise phase_exceeded(
                 f"timeout.connect ({bound_ms} ms) passed before the Group member at "
                 f"{advertise_url} completed the redirected handshake",
@@ -898,13 +889,14 @@ class ClientConnection:
             fields["accept_plugin_change"] = accepted
         await self._follow_log_level()
         self.ensure_open("run.start")
+        from goodfetch_collie_client.generated.models import RunStartParams
+
         started = await self._operations.run_start(
             RunStartParams.model_construct(None, **fields)
         )
         record_path = (
             prepared_recording.path
-            if prepared_recording is not None
-            and prepared_recording.mode == RecordingMode.record
+            if prepared_recording is not None and prepared_recording.mode == "record"
             else None
         )
         return self._held_run(started, detached=False, record_path=record_path)
@@ -962,13 +954,14 @@ class ClientConnection:
         )
         await self._follow_log_level()
         self.ensure_open("recipe.start")
+        from goodfetch_collie_client.generated.models import RecipeStartParams
+
         started = await self._operations.recipe_start(
             RecipeStartParams.model_construct(None, recipe=recipe, **fields)
         )
         record_path = (
             prepared_recording.path
-            if prepared_recording is not None
-            and prepared_recording.mode == RecordingMode.record
+            if prepared_recording is not None and prepared_recording.mode == "record"
             else None
         )
         return self._held_run(started, detached=detached, record_path=record_path)
@@ -1022,6 +1015,8 @@ class ClientConnection:
         )
         await self._follow_log_level()
         self.ensure_open("catalog_run.start")
+        from goodfetch_collie_client.generated.models import CatalogRunStartParams
+
         started = await self._operations.catalog_run_start(
             CatalogRunStartParams.model_construct(
                 None, target=target_on_wire(target), **fields
@@ -1029,8 +1024,7 @@ class ClientConnection:
         )
         record_path = (
             prepared_recording.path
-            if prepared_recording is not None
-            and prepared_recording.mode == RecordingMode.record
+            if prepared_recording is not None and prepared_recording.mode == "record"
             else None
         )
         return self._held_run(started, detached=detached, record_path=record_path)
@@ -1282,28 +1276,28 @@ class ClientConnection:
 
     async def _hello(
         self,
-        needs: Product,
+        needs: Product | str,
         daemon: DaemonHello | None,
         connect_timeout: ConnectTimeout,
         connect_started_at: float,
         settings: Mapping[str, object] | None,
         handlers: Mapping[str, Sequence[str]] | None = None,
     ) -> None:
-        params = HelloParams(
-            protocol_version=ProtocolVersion(PROTOCOL_VERSION),
-            surface=Surface.sdk_python,
-            needs=needs,
-            product_version=ProductVersion(PRODUCT_VERSION),
-            form=Form.python,
-            log_level=self._log_level,
-        )
+        params: dict[str, object] = {
+            "protocol_version": PROTOCOL_VERSION,
+            "surface": "sdk_python",
+            "needs": str(needs),
+            "product_version": PRODUCT_VERSION,
+            "form": "python",
+            "log_level": self._log_level,
+        }
         if daemon is not None:
             # Set only for a Daemon, so an Attached engine's hello holds no token.
-            params.token = daemon.token
+            params["token"] = daemon.token
         if settings is not None:
-            params.settings = settings_on_wire(settings)
+            params["settings"] = settings_on_wire(settings)
         if handlers:
-            params.handlers = {
+            params["handlers"] = {
                 kind: list(names) for kind, names in handlers.items() if names
             }
         self._hello_params = params
@@ -1367,7 +1361,7 @@ class ClientConnection:
 
     async def _hello_answer(
         self,
-        params: HelloParams,
+        params: Mapping[str, object],
         connect_timeout: ConnectTimeout,
         started_at: float,
     ) -> object:
@@ -1377,12 +1371,18 @@ class ClientConnection:
         `timeout.connect` and the layer that set it, and `waited_for`
         `hello` (ADR 0083).
         """
+        self.ensure_owner("hello")
+        wire = carry(params, current())
+        bound_ms = _connect_timeout_ms(connect_timeout)
+        if bound_ms is None:
+            return await self._call_with_redirect("hello", wire)
+        with anyio.CancelScope(deadline=started_at + bound_ms / 1000):
+            return await self._call_with_redirect("hello", wire)
         connect = connect_limit(connect_timeout)
         if connect is None:
-            return await self.call("hello", params)
+            message = "invariant: non-None connect_timeout yields a connect_limit"
+            raise TypeError(message)
         value, limit = connect
-        with anyio.CancelScope(deadline=started_at + value / 1000):
-            return await self.call("hello", params)
         raise phase_exceeded(
             f"timeout.connect ({value} ms) passed before the engine answered hello",
             fix=(
@@ -1405,14 +1405,19 @@ class ClientConnection:
         a cancelled call. A Connection that ended or is closing fails with
         its own error.
         """
-        level = log_level()
+        level = log_level_wire()
         before = self._log_level
         if level == before:
             return
         self._log_level = level
         try:
+            from goodfetch_collie_client.generated.models import (
+                LogLevel,
+                SetLogLevelParams,
+            )
+
             await self._operations.connection_set_log_level(
-                SetLogLevelParams(log_level=level)
+                SetLogLevelParams(log_level=LogLevel(level))
             )
         except BaseException as error:
             # Refused, failed or cancelled: the engine may keep the level it
@@ -1455,6 +1460,11 @@ class ClientConnection:
                 await self._engine.exited()
             await self._channel.abandon()
             limit = round(self._close_timeout * 1000)
+            from goodfetch_collie_client.generated.models import (
+                SettingLimit,
+                SettingsLayer,
+            )
+
             raise phase_exceeded(
                 f"the Connection did not close within timeout.close ({limit} ms), "
                 "so its engine was stopped",
@@ -1535,22 +1545,24 @@ def _log_start(started: RunStarted) -> None:
     # Engine answers are not validated (STYLE.md): `started_as` may be a bare string.
     fields = {"run_id": run_id, "started_as": str(started.started_as)}
     logger = logging.getLogger(RUN_LOGGER)
-    match started.started_as:
-        case StartedAs.new:
+    match str(started.started_as):
+        case "new":
             return
-        case StartedAs.resumed:
+        case "resumed":
             logger.info(
                 "The start resumed the Run `%s` from its committed state.",
                 run_id,
                 extra=fields,
             )
-        case StartedAs.ended:
+        case "ended":
             logger.warning(
                 "The start found the Run `%s` ended: it is returned as it ended "
                 "and takes no new work.",
                 run_id,
                 extra=fields,
             )
+        case _:
+            return
 
 
 def prepare_recording_sync(
@@ -1562,9 +1574,14 @@ def prepare_recording_sync(
     """
     if recording is None:
         if default_empty_replay:
+            from goodfetch_collie_client.generated.models import (
+                Recording,
+                RecordingMode,
+            )
+
             return Recording(mode=RecordingMode.replay, path=""), ""
         return None, None
-    if recording.mode != RecordingMode.replay:
+    if recording.mode != "replay":
         return recording, None
     try:
         raw = Path(recording.path).read_bytes()
@@ -1582,7 +1599,7 @@ async def _prepare_recording(
     recording: Recording | None, default_empty_replay: bool
 ) -> tuple[Recording | None, str | None]:
     """Reads a replay recording's bytes on the program's machine (ADR 0105)."""
-    if recording is None or recording.mode != RecordingMode.replay:
+    if recording is None or recording.mode != "replay":
         return prepare_recording_sync(recording, default_empty_replay)
     return await anyio.to_thread.run_sync(
         prepare_recording_sync, recording, default_empty_replay
@@ -1690,7 +1707,20 @@ def _wire(params: BaseModel) -> dict[str, object]:
 
 def _usage_set_params(limit: RunLimit) -> UsageSetParams:
     """The `usage.set` that sets `limit` on the Connection (ADR 0080)."""
+    from goodfetch_collie_client.generated.models import UsageSetParams
+
     return UsageSetParams(scope="connection", **limit.model_dump(exclude_unset=True))
+
+
+def _connect_timeout_ms(connect_timeout: ConnectTimeout) -> int | None:
+    """Milliseconds `timeout.connect` gives `hello`, without loading `models`."""
+    if connect_timeout is None:
+        return None
+    if isinstance(connect_timeout, NotGiven):
+        return CONNECT_TIMEOUT
+    if isinstance(connect_timeout, ProjectTimeout):
+        return connect_timeout.value
+    return connect_timeout
 
 
 def connect_limit(
@@ -1704,6 +1734,12 @@ def connect_limit(
     """
     if connect_timeout is None:
         return None
+    from goodfetch_collie_client.generated.models import (
+        RunOrigin,
+        SettingLimit,
+        SettingsLayer,
+    )
+
     if isinstance(connect_timeout, NotGiven):
         return CONNECT_TIMEOUT, SettingLimit(
             key="timeout.connect", value=CONNECT_TIMEOUT, layer=SettingsLayer.default
@@ -1741,12 +1777,7 @@ def closed_error(operation: str) -> ClosedError:
 
 
 def _product_of(value: object) -> Product | str:
-    if isinstance(value, str):
-        try:
-            return Product(value)
-        except ValueError:
-            return value
-    return ""
+    return value if isinstance(value, str) else ""
 
 
 def _unsupported(

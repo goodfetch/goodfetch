@@ -170,11 +170,19 @@ where
 }
 
 /// Convenience wrapper buffering an `AsyncRead` into [`serve`].
-pub(crate) async fn serve_stdio<R, W>(
-    input: R,
-    output: W,
-    backend: Arc<MongoBackend>,
-) -> io::Result<()>
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if reading `input` or writing `output` fails.
+///
+/// # Cancel safety
+///
+/// Dropping the returned future stops polling `input`, `output`, and any
+/// in-flight `sink.*` operations; buffered unread bytes inside the internal
+/// `BufReader` are discarded and any response partially written to `output`
+/// is not resumed. The server loop is intended to run to EOF or process
+/// termination rather than inside a repeated `select!` loop.
+pub async fn serve_stdio<R, W>(input: R, output: W, backend: Arc<MongoBackend>) -> io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: AsyncWrite + Unpin,

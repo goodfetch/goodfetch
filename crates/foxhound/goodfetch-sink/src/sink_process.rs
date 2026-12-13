@@ -47,6 +47,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 
+mod cleanup;
+
+use self::cleanup::CleanupDecision;
 use crate::contract::{Batch, Failure, Primitives, Probe, RunCopy, Written};
 use crate::plugin_sink::{PluginSink, PluginSinkError, SinkAccounts, map_plugin_failure};
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
@@ -1015,6 +1018,8 @@ fn write_atomic_file(
     bytes: &[u8],
     mode: u32,
 ) -> Result<(), SinkProcessError> {
+    #[cfg(not(unix))]
+    let _ = mode;
     if let Ok(meta) = fs::symlink_metadata(target)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
@@ -1197,7 +1202,11 @@ pub struct SinkProcessSink {
     work_dir: PathBuf,
     confinement: PluginConfinement,
     pid: watch::Receiver<Option<u32>>,
-    owner: TaskOwner,
+    /// Cancels `child_owner` on drop without cancelling the parent `TaskStarter`.
+    /// Ownership of `child_owner` stays with `supervise_generations` (spawned on
+    /// `parent`) so `parent.stop().await` waits for child teardown, `PluginInstance`
+    /// drain, and `work_dir` removal to finish before returning.
+    cancel_child: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl fmt::Debug for SinkProcessSink {
@@ -1214,7 +1223,9 @@ impl fmt::Debug for SinkProcessSink {
 
 impl Drop for SinkProcessSink {
     fn drop(&mut self) {
-        self.owner.cancel();
+        if let Some(cancel) = self.cancel_child.take() {
+            cancel();
+        }
     }
 }
 
@@ -1296,6 +1307,7 @@ impl SinkProcessSink {
             database: config.database,
             work_dir: work_dir.clone(),
             masks: config.masks,
+            clock: config.clock,
         };
 
         let command = build_sink_process_command(&restart_cfg, &verified_file);
@@ -1336,11 +1348,17 @@ impl SinkProcessSink {
             InstanceHooks::default(),
         );
 
-        let io_starter = (*child_owner).clone();
+        let child_token = child_owner.token().clone();
+        let cancel_child: Box<dyn FnOnce() + Send + Sync> = Box::new(move || child_token.cancel());
         let blocking_starter = parent.clone();
         let supervisor_instance = instance.clone();
-        child_owner.spawn(supervise_generations(
-            io_starter,
+        // Track `supervise_generations` on `parent` (not `child_owner`) while
+        // transferring ownership of `child_owner` into the supervisor: dropping
+        // `SinkProcessSink` cancels only `child_owner`, and `parent.stop().await`
+        // waits until the supervisor kills any active child group, stops
+        // `child_owner`, and finishes removing `work_dir`.
+        parent.spawn(supervise_generations(
+            child_owner,
             blocking_starter,
             supervisor_instance,
             restart_cfg,
@@ -1379,7 +1397,7 @@ impl SinkProcessSink {
             work_dir,
             confinement,
             pid: pid_rx,
-            owner: child_owner,
+            cancel_child: Some(cancel_child),
         })
     }
 
@@ -1429,6 +1447,7 @@ struct SinkProcessRestartConfig {
     database: Option<String>,
     work_dir: PathBuf,
     masks: Masks,
+    clock: Clock,
 }
 
 enum GenerationStop {
@@ -1519,7 +1538,7 @@ async fn finish_replacement_spawn(
 }
 
 async fn supervise_generations(
-    io_starter: TaskStarter,
+    child_owner: TaskOwner,
     blocking_starter: TaskStarter,
     instance: PluginInstance,
     config: SinkProcessRestartConfig,
@@ -1527,7 +1546,8 @@ async fn supervise_generations(
     mut peers_rx: mpsc::Receiver<InMemoryPeer>,
     pid_tx: watch::Sender<Option<u32>>,
 ) {
-    let shutdown = io_starter.child_token();
+    let io_starter = (*child_owner).clone();
+    let shutdown = child_owner.child_token();
     let mut pending_peer: Option<InMemoryPeer> = None;
 
     loop {
@@ -1549,14 +1569,15 @@ async fn supervise_generations(
         let (process, piped) = if let Some(first) = initial.take() {
             first
         } else {
-            // Re-verify SHA-256 via `O_NOFOLLOW` on `blocking_starter` before
-            // spawning every replacement generation so tampered binaries are
-            // refused immediately.
+            // Re-verify SHA-256 via `O_NOFOLLOW` on `child_owner`'s blocking
+            // pool before spawning every replacement generation so tampered
+            // binaries are refused immediately and `child_owner.stop().await`
+            // waits for any cancelled verify thread to release its file handle.
             let binary_for_verify = config.binary.clone();
             let verified = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
-                res = blocking_starter.blocking(move || binary_for_verify.verify_and_open()) => res,
+                res = child_owner.blocking(move || binary_for_verify.verify_and_open()) => res,
             };
             match finish_replacement_spawn(verified, &instance, &config, &pid_tx).await {
                 ReplacementSpawn::Started(pair) => *pair,
@@ -1598,17 +1619,64 @@ async fn supervise_generations(
     }
     let _ = pid_tx.send(None);
 
+    // Drop peer/instance handles before stopping `child_owner` so a blocked
+    // `peers_tx.send` inside `PluginInstance` unblocks immediately and every
+    // child task (`PluginInstance`, `PluginFetch`, or a cancelled verify read)
+    // finishes draining before `work_dir` is removed.
+    drop(pending_peer);
+    drop(peers_rx);
+    drop(instance);
+    child_owner.stop().await;
+
     // Clean up private `work_dir` only on final shutdown (preserved across restarts).
-    let work_dir = config.work_dir;
-    blocking_starter
-        .blocking(move || {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "removing private sink process work_dir runs on blocking threads"
-            )]
-            let _ = fs::remove_dir_all(&work_dir);
-        })
-        .await;
+    remove_work_dir(
+        &blocking_starter,
+        config.clock,
+        &config.name,
+        config.work_dir,
+    )
+    .await;
+}
+
+async fn remove_work_dir(
+    blocking_starter: &TaskStarter,
+    clock: Clock,
+    sink_name: &str,
+    work_dir: PathBuf,
+) {
+    let mut attempt = 0usize;
+    loop {
+        let dir = work_dir.clone();
+        let outcome = blocking_starter
+            .blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "removing private sink process work_dir runs on blocking threads"
+                )]
+                fs::remove_dir_all(&dir)
+            })
+            .await;
+
+        match outcome {
+            Ok(()) => return,
+            Err(err) => match cleanup::classify_remove_error(attempt, &err) {
+                CleanupDecision::Done => return,
+                CleanupDecision::RetryAfter(delay) => {
+                    attempt += 1;
+                    clock.sleep(delay).await;
+                }
+                CleanupDecision::GiveUp => {
+                    tracing::warn!(
+                        sink = %sink_name,
+                        work_dir = %work_dir.display(),
+                        %err,
+                        "failed to remove private sink process work_dir during shutdown"
+                    );
+                    return;
+                }
+            },
+        }
+    }
 }
 
 async fn drive_generation(
@@ -1901,6 +1969,8 @@ fn resolved_default_settings() -> Resolved {
     reason = "unit tests create temporary cache directories, symlinks, and tamper with cached bytes"
 )]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -1913,6 +1983,7 @@ mod tests {
         SINK_HANDLER_FAILED, SINK_UNAVAILABLE, SinkType, WriteMode,
     };
     use goodfetch_protocol::plugin::approvals::PLUGIN_NOT_ALLOWED;
+    #[cfg(target_os = "linux")]
     use goodfetch_protocol::run::PluginConfinement;
     use goodfetch_protocol::settings::SettingsLayer;
     use goodfetch_protocol::usage::LIMIT_REACHED;
@@ -1921,11 +1992,29 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        ENGINE_VERSION, Sha256Digest, SinkProcessCache, SinkProcessError, SinkProcessLaunch,
-        SinkProcessSink, first_party_sink_process, map_sink_process_failure,
+        CachedSinkProcess, ENGINE_VERSION, Sha256Digest, SinkProcessCache, SinkProcessError,
+        SinkProcessLaunch, SinkProcessSink, first_party_sink_process, map_sink_process_failure,
     };
     use crate::contract::FailureKind;
     use crate::plugin_sink::PluginSinkError;
+
+    fn test_launch(name: &str, binary: CachedSinkProcess) -> SinkProcessLaunch {
+        SinkProcessLaunch {
+            name: name.to_owned(),
+            binary,
+            destination: SecretString::from("mongodb://127.0.0.1:27017/db".to_owned()),
+            target: "records".to_owned(),
+            database: None,
+            mode: WriteMode::Append,
+            key: None,
+            clock: Clock::system(),
+            write_timeout: Duration::from_secs(5),
+            layer: SettingsLayer::Run,
+            masks: Masks::new(),
+            accounts: None,
+            lease: None,
+        }
+    }
 
     #[test]
     fn mongodb_is_registered_as_first_party_sink_process() {
@@ -2215,74 +2304,52 @@ mod tests {
             std::fs::write(cached.path(), b"tampered-before-start-async").unwrap();
 
             let owner = TaskOwner::root(BlockingPolicy::Threads);
-            let err = SinkProcessSink::start_async(
-                &owner,
-                SinkProcessLaunch {
-                    name: "mongo_async".to_owned(),
-                    binary: cached,
-                    destination: SecretString::from("mongodb://127.0.0.1:27017/db".to_owned()),
-                    target: "records".to_owned(),
-                    database: None,
-                    mode: WriteMode::Append,
-                    key: None,
-                    clock: Clock::system(),
-                    write_timeout: Duration::from_secs(5),
-                    layer: SettingsLayer::Run,
-                    masks: Masks::new(),
-                    accounts: None,
-                    lease: None,
-                },
-            )
-            .await
-            .unwrap_err();
+            let err = SinkProcessSink::start_async(&owner, test_launch("mongo_async", cached))
+                .await
+                .unwrap_err();
             assert!(matches!(err, SinkProcessError::DigestMismatch { .. }));
 
             // Launch a verified real ELF (`/bin/true` or `/usr/bin/true` if present)
             // to check `work_dir` permissions and `PluginConfinement::Unconfined`.
             #[cfg(target_os = "linux")]
-            if let Some(elf_path) = ["/usr/bin/true", "/bin/true"]
-                .into_iter()
-                .map(std::path::Path::new)
-                .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
-            {
-                let elf_digest = Sha256Digest::of_file(elf_path).unwrap();
-                let elf_cached = cache
-                    .install_from_path(spec, ENGINE_VERSION, Some(&elf_digest), elf_path)
+            let launched_work_dir =
+                if let Some(elf_path) = find_system_bin(&["/usr/bin/true", "/bin/true"]) {
+                    let elf_digest = Sha256Digest::of_file(&elf_path).unwrap();
+                    let elf_cached = cache
+                        .install_from_path(spec, ENGINE_VERSION, Some(&elf_digest), &elf_path)
+                        .unwrap();
+                    let sink = SinkProcessSink::start_async(
+                        &owner,
+                        test_launch("mongo_elf", elf_cached.clone()),
+                    )
+                    .await
                     .unwrap();
-                let sink = SinkProcessSink::start_async(
-                    &owner,
-                    SinkProcessLaunch {
-                        name: "mongo_elf".to_owned(),
-                        binary: elf_cached.clone(),
-                        destination: SecretString::from("mongodb://127.0.0.1:27017/db".to_owned()),
-                        target: "records".to_owned(),
-                        database: None,
-                        mode: WriteMode::Append,
-                        key: None,
-                        clock: Clock::system(),
-                        write_timeout: Duration::from_secs(5),
-                        layer: SettingsLayer::Run,
-                        masks: Masks::new(),
-                        accounts: None,
-                        lease: None,
-                    },
-                )
-                .await
-                .unwrap();
-                assert_eq!(sink.confinement(), PluginConfinement::Unconfined);
-                assert_ne!(
-                    sink.work_dir(),
-                    elf_cached.path().parent().unwrap(),
-                    "work_dir must not be the binary cache directory"
-                );
-                if let Ok(meta) = std::fs::symlink_metadata(sink.work_dir()) {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    assert_eq!(meta.permissions().mode() & 0o777, 0o700);
-                }
-                drop(sink);
-            }
+                    assert_eq!(sink.confinement(), PluginConfinement::Unconfined);
+                    let work_dir = sink.work_dir().to_path_buf();
+                    assert_ne!(
+                        work_dir.as_path(),
+                        elf_cached.path().parent().unwrap(),
+                        "work_dir must not be the binary cache directory"
+                    );
+                    if let Ok(meta) = std::fs::symlink_metadata(&work_dir) {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+                    }
+                    drop(sink);
+                    Some(work_dir)
+                } else {
+                    None
+                };
 
             owner.stop().await;
+            #[cfg(target_os = "linux")]
+            if let Some(work_dir) = launched_work_dir {
+                assert!(
+                    !work_dir.exists(),
+                    "work_dir `{}` must be removed before owner.stop() returns",
+                    work_dir.display()
+                );
+            }
         });
     }
 
@@ -2415,11 +2482,11 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn find_system_bin<'a>(candidates: &[&'a str]) -> Option<&'a std::path::Path> {
+    fn find_system_bin(candidates: &[&str]) -> Option<PathBuf> {
         candidates
             .iter()
             .copied()
-            .map(std::path::Path::new)
+            .filter_map(|p| std::fs::canonicalize(p).ok())
             .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
     }
 
@@ -2441,28 +2508,17 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let cache = SinkProcessCache::new(temp.path());
             let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
-            let elf_digest = Sha256Digest::of_file(elf_path).unwrap();
+            let elf_digest = Sha256Digest::of_file(&elf_path).unwrap();
             let cached = cache
-                .install_from_path(spec, ENGINE_VERSION, Some(&elf_digest), elf_path)
+                .install_from_path(spec, ENGINE_VERSION, Some(&elf_digest), &elf_path)
                 .unwrap();
 
             let owner = TaskOwner::root(BlockingPolicy::Threads);
             let sink = SinkProcessSink::start_async(
                 &owner,
                 SinkProcessLaunch {
-                    name: "mongo_tamper_restart".to_owned(),
-                    binary: cached.clone(),
-                    destination: SecretString::from("mongodb://127.0.0.1:27017/db".to_owned()),
-                    target: "records".to_owned(),
-                    database: None,
-                    mode: WriteMode::Append,
-                    key: None,
-                    clock: Clock::system(),
                     write_timeout: Duration::from_secs(10),
-                    layer: SettingsLayer::Run,
-                    masks: Masks::new(),
-                    accounts: None,
-                    lease: None,
+                    ..test_launch("mongo_tamper_restart", cached.clone())
                 },
             )
             .await
@@ -2485,7 +2541,7 @@ mod tests {
             std::fs::write(cached.path(), b"tampered-between-generations").unwrap();
 
             // Calling probe queues through backoff; gen 2 re-verifies SHA-256 on
-            // `parent.blocking`, detects tampering, and stops the instance with
+            // `child_owner.blocking`, detects tampering, and stops the instance with
             // `PLUGIN_NOT_ALLOWED` (Permanent).
             let err = sink
                 .inner
@@ -2516,6 +2572,136 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn install_cat_sink_process(dir: &Path) -> CachedSinkProcess {
+        let cat_path =
+            find_system_bin(&["/usr/bin/cat", "/bin/cat"]).expect("cat binary must exist on Linux");
+        let cache = SinkProcessCache::new(dir);
+        let spec = first_party_sink_process(SinkType::Mongodb).unwrap();
+        let cat_digest = Sha256Digest::of_file(&cat_path).unwrap();
+        cache
+            .install_from_path(spec, ENGINE_VERSION, Some(&cat_digest), &cat_path)
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_stop_waits_for_active_sink_process_teardown_after_handle_drop() {
+        let rt = goodfetch_runtime::multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let cached = install_cat_sink_process(temp.path());
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let sink =
+                SinkProcessSink::start_async(&owner, test_launch("mongo_drop_then_stop", cached))
+                    .await
+                    .unwrap();
+            let work_dir = sink.work_dir().to_path_buf();
+            let child_pid = sink.pid().expect("running child pid");
+            assert!(work_dir.exists(), "work_dir must exist while sink runs");
+
+            drop(sink);
+            assert!(
+                !owner.is_cancelled(),
+                "dropping SinkProcessSink must cancel only its child owner, not the parent"
+            );
+            owner.stop().await;
+
+            assert!(
+                !work_dir.exists(),
+                "work_dir `{}` must be removed before owner.stop() returns",
+                work_dir.display()
+            );
+            assert!(
+                !PathBuf::from(format!("/proc/{child_pid}")).exists(),
+                "child pid {child_pid} must be killed and reaped before owner.stop() returns"
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_stop_waits_for_active_sink_process_teardown_while_handle_held() {
+        let rt = goodfetch_runtime::multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let cached = install_cat_sink_process(temp.path());
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let sink =
+                SinkProcessSink::start_async(&owner, test_launch("mongo_stop_while_held", cached))
+                    .await
+                    .unwrap();
+            let work_dir = sink.work_dir().to_path_buf();
+            let child_pid = sink.pid().expect("running child pid");
+
+            owner.stop().await;
+
+            assert!(
+                !work_dir.exists(),
+                "work_dir `{}` must be removed before owner.stop() returns even while handle is held",
+                work_dir.display()
+            );
+            assert!(
+                !PathBuf::from(format!("/proc/{child_pid}")).exists(),
+                "child pid {child_pid} must be killed and reaped before owner.stop() returns"
+            );
+            drop(sink);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_stop_tolerates_already_removed_work_dir() {
+        let (subscriber, captured) = goodfetch_test_support::capturing(&[(
+            "goodfetch_sink::sink_process",
+            tracing::Level::WARN,
+        )]);
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let temp = tempfile::tempdir().unwrap();
+                let cached = install_cat_sink_process(temp.path());
+                let owner = TaskOwner::root(BlockingPolicy::Threads);
+                let sink = SinkProcessSink::start_async(
+                    &owner,
+                    test_launch("mongo_pre_removed_work_dir", cached),
+                )
+                .await
+                .unwrap();
+                let work_dir = sink.work_dir().to_path_buf();
+                let child_pid = sink.pid().expect("running child pid");
+
+                std::fs::remove_dir_all(&work_dir).unwrap();
+                assert!(!work_dir.exists());
+
+                drop(sink);
+                owner.stop().await;
+
+                assert!(!work_dir.exists());
+                assert!(
+                    !PathBuf::from(format!("/proc/{child_pid}")).exists(),
+                    "child pid {child_pid} must be killed and reaped before owner.stop() returns"
+                );
+            });
+        });
+        let warnings = String::from_utf8_lossy(&captured.written()).into_owned();
+        assert!(
+            warnings.is_empty(),
+            "already-removed work_dir must not log shutdown warnings, got: {warnings}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn generation_kills_hung_child_immediately_when_from_engine_hits_eof() {
         use goodfetch_engine::plugin_host::instance::InMemoryPeer;
@@ -2538,14 +2724,11 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let owner = TaskOwner::root(BlockingPolicy::Threads);
 
-            let mut cmd = Command::new(sleep_path);
+            let mut cmd = Command::new(&sleep_path);
             cmd.arg("60");
-            let (process, piped) = PluginProcess::start_command(
-                cmd,
-                temp.path().to_path_buf(),
-                sleep_path.to_path_buf(),
-            )
-            .unwrap();
+            let (process, piped) =
+                PluginProcess::start_command(cmd, temp.path().to_path_buf(), sleep_path.clone())
+                    .unwrap();
             let child_pid = process.pid().expect("running child pid");
             let proc_dir = PathBuf::from(format!("/proc/{child_pid}"));
             assert!(proc_dir.exists(), "sleep child must start alive");

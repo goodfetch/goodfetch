@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use goodfetch_kennel::client::{self, CONNECTION_LOST, Call, CallFailure, Report, Wanted};
 use goodfetch_kennel::home::Home;
+use goodfetch_kennel::measure::RedrawTraceWriter;
 use goodfetch_kennel::reports::Reports;
 use goodfetch_kennel::settings::{self, Edit, Settings, SettingsError};
 use goodfetch_kennel::state::details::{
@@ -115,8 +116,21 @@ enum ToModel {
 }
 
 /// Runs the details window, opened as `opening` says, until the person
-/// closes it.
-pub(crate) fn run(home: Home, opening: Opening, tasks: &Tasks) -> Result<(), DetailsError> {
+/// closes it. When `redraw_log` is `Some`, records redraw frame and Daemon
+/// IPC dispatch durations to that NDJSON trace file (zero-cost when `None`).
+pub(crate) fn run(
+    home: Home,
+    opening: Opening,
+    tasks: &Tasks,
+    redraw_log: Option<PathBuf>,
+) -> Result<(), DetailsError> {
+    let trace = redraw_log.and_then(|path| match RedrawTraceWriter::open(&path) {
+        Ok(writer) => Some(writer),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not open redraw/IPC trace log");
+            None
+        }
+    });
     let ctx = egui::Context::default();
     let (fonts_read, fonts) = watch::channel(false);
     tasks.spawn(read_fonts(tasks.clone(), ctx.clone(), fonts_read));
@@ -167,6 +181,7 @@ pub(crate) fn run(home: Home, opening: Opening, tasks: &Tasks) -> Result<(), Det
             ctx: ctx.clone(),
             tasks: tasks.clone(),
             settings_file,
+            trace: trace.clone(),
         },
         inputs,
     ));
@@ -198,6 +213,7 @@ pub(crate) fn run(home: Home, opening: Opening, tasks: &Tasks) -> Result<(), Det
         seeds_note: None,
         settings_filter: String::new(),
         closed: false,
+        trace,
     };
     eframe::run_native_ext(
         "Kennel",
@@ -236,6 +252,8 @@ struct Model {
     tasks: Tasks,
     /// The settings file, which the person's edits change.
     settings_file: PathBuf,
+    /// Optional redraw/IPC NDJSON trace sink (`None` in normal operation).
+    trace: Option<RedrawTraceWriter>,
 }
 
 /// The window's model: applies each input, makes the person's edits of
@@ -250,6 +268,7 @@ async fn model(model: Model, mut inputs: mpsc::Receiver<ToModel>) {
         ctx,
         tasks,
         settings_file,
+        trace,
     } = model;
     let stop: CancellationToken = tasks.stopping();
     let mut details = Details::new();
@@ -274,7 +293,13 @@ async fn model(model: Model, mut inputs: mpsc::Receiver<ToModel>) {
             input = inputs.recv() => match input {
                 None => return,
                 Some(ToModel::Person(input)) => details.apply(input),
-                Some(ToModel::Client(report)) => apply(&mut details, report),
+                Some(ToModel::Client(report)) => {
+                    let started = trace.as_ref().map(|_| now());
+                    apply(&mut details, report);
+                    if let (Some(writer), Some(started)) = (&trace, started) {
+                        writer.record_ipc_roundtrip(now().saturating_duration_since(started));
+                    }
+                }
                 Some(ToModel::Confirmed(confirmation)) => {
                     if let Some(call) = details.confirmed(confirmation)
                         && let Err(unsent) = calls.try_send(call)
@@ -389,6 +414,8 @@ struct Window {
     /// The Daemon settings view's filter on keys.
     settings_filter: String,
     closed: bool,
+    /// Optional redraw/IPC NDJSON trace sink (`None` in normal operation).
+    trace: Option<RedrawTraceWriter>,
 }
 
 impl Window {
@@ -836,8 +863,8 @@ fn lifecycle_choice(lifecycle: Option<Lifecycle>) -> &'static str {
     }
 }
 
-impl eframe::App for Window {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+impl Window {
+    fn render_frame(&mut self, ui: &mut egui::Ui) {
         if !self.closed && ui.ctx().input(|input| input.viewport().close_requested()) {
             // The process exits once the window closes; until then the
             // model reads nothing more. A full channel refuses it only
@@ -917,6 +944,16 @@ impl eframe::App for Window {
                     }
                 });
             }
+        }
+    }
+}
+
+impl eframe::App for Window {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let started = self.trace.as_ref().map(|_| now());
+        self.render_frame(ui);
+        if let (Some(writer), Some(started)) = (&self.trace, started) {
+            writer.record_redraw(now().saturating_duration_since(started), None);
         }
     }
 }

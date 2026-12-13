@@ -1,19 +1,48 @@
-# The tunnel from Cloudflare's edge to the copy (#168): the public host's
-# requests reach the copy on loopback with the host name it serves the
-# challenges on, Anubis's paths through Anubis first. Cloudflare's free
-# plan in front adds nothing the copy judges; its bot score needs Bot
-# Management, a paid plan, declined (ADR 0076). The tunnel's ID and
+# The tunnel from Cloudflare's edge to the copy (#168, #4630):
+# - `challenges.goodfetch.dev` reaches the copy on loopback with
+#   `Host: challenges.test`, routing Anubis's, GoAway's, xcaddy's, and
+#   BunkerWeb's paths through their respective loopback proxies first.
+# - `/iocaine/trap/*` and `/hellpot/trap/*` intentionally hit the copy
+#   (`127.0.0.1:8920`) so `goodfetch-proving-ground` proxies to loopback
+#   Iocaine (`127.0.0.1:8927`) / HellPot (`127.0.0.1:8928`) while counting
+#   real requests, streamed bytes, and dwell duration server-side (#4639).
+# - `cap.goodfetch.dev` reaches the loopback Cap service (`127.0.0.1:8924`),
+#   while staying compatible with Cloudflare Workers Free offload via a Workers
+#   Custom Domain when configured under #4591.
+# - DNS-Only (gray-cloud) edge hosts (`botid.goodfetch.dev` and future
+#   `aws.challenges.goodfetch.dev`) MUST stay outside this tunnel ingress so
+#   Cloudflare's proxy never intercepts Vercel's or AWS WAF's TLS or edge
+#   signals. Keep Cloudflare Free Bot Fight Mode strictly OFF on goodfetch.dev.
+# Cloudflare's free plan in front adds nothing the copy judges; its bot score
+# needs Bot Management, a paid plan, declined (ADR 0076). The tunnel's ID and
 # credentials come from the protected environment (deploy.sh and
 # goodfetch-cloudflared.service).
 no-autoupdate: true
 ingress:
   - hostname: challenges.goodfetch.dev
-    path: ^/(anubis|\.within\.website/)
+    path: ^/(anubis(_metarefresh|_preact)?|\.within\.website/)
     service: http://127.0.0.1:8923
+    originRequest:
+      httpHostHeader: challenges.test
+  - hostname: challenges.goodfetch.dev
+    path: ^/(goaway(/|$)|\.well-known/\.go-away(/|$))
+    service: http://127.0.0.1:8925
+    originRequest:
+      httpHostHeader: challenges.test
+  - hostname: challenges.goodfetch.dev
+    path: ^/(coraza|cerberus|caddy_defender|crowdsec)(/|$)
+    service: http://127.0.0.1:8926
+    originRequest:
+      httpHostHeader: challenges.test
+  - hostname: challenges.goodfetch.dev
+    path: ^/bunkerweb(/|$)
+    service: http://127.0.0.1:8930
     originRequest:
       httpHostHeader: challenges.test
   - hostname: challenges.goodfetch.dev
     service: http://127.0.0.1:8920
     originRequest:
       httpHostHeader: challenges.test
+  - hostname: cap.goodfetch.dev
+    service: http://127.0.0.1:8924
   - service: http_status:404

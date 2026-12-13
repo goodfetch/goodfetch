@@ -157,8 +157,9 @@ pub(crate) use self::carried::ConsentAcceptedItems;
 pub(crate) use self::children::{AttachedChild, ChildEvent, ChildEvents};
 pub(crate) use self::consent::{ConsentEvent, ConsentEvents};
 pub(crate) use self::dialogs::{DialogEvent, DialogEvents, OpenedDialog};
+pub(crate) use self::driver::SyncMode;
 pub(crate) use self::driver::identity::{Emulated, Geolocation, ScreenSize, UserAgentOverride};
-use self::driver::{PageDriver, mouse_event, pointer_click};
+use self::driver::{ClosedShadowDecision, PageDriver, mouse_event, pointer_click};
 pub(crate) use self::followed::{
     FollowedEvent, FollowedEvents, FrameNavigated, RequestSent, ResponseBody, SocketFrame,
 };

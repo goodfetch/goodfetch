@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
+# benches/scenarios.rs is a module of the bench targets, not a target.
+autobenches = false
 
 # Links goodfetch-confinement and never goodfetch-engine (ADR 0033, issue 879).
 [dependencies]
@@ -37,7 +39,18 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+gungraun.workspace = true
+mimalloc.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
+
+# ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
+[[bench]]
+name = "instructions"
+harness = false
+
+[[bench]]
+name = "heap"
+harness = false
 
 [lints]
 workspace = true

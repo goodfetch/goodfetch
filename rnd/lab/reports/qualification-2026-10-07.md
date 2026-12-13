@@ -77,7 +77,7 @@ Stagehand v4 uses its Page/Locator primitives without a model; its batch applies
 
 The native guarantees remain different. Playwright notably performs its actionability checks; the lab's common postconditions prove these fixtures, without making the SDKs universally equivalent. Stagehand v4 uses an extension close to the browser; Playwright already uses CDP for Chromium. The useful question is therefore about **placement, RPC round trips and guarantees**, not about the mere presence of the CDP acronym. [Playwright Chromium code](https://github.com/microsoft/playwright/blob/v1.63.0/packages/playwright-core/src/server/chromium/crBrowser.ts), [Stagehand v4 migration](https://docs.stagehand.dev/v4/migrations/playwright).
 
-The published Stagehand v4 result on Wikipedia with remote RTT is not a prediction for this local lab. Our series reproduces neither its corpus nor its topology. Injecting controlled RTTs and comparing a remote SDK, a co-located worker and an extension will be needed to qualify the benefit of batching. See the [sourced audit](../../research/2026-10-07-lab-engine-evidence.md).
+The published Stagehand v4 result on Wikipedia with remote RTT is not a prediction for this local lab. Our series reproduces neither its corpus nor its topology. Injecting controlled RTTs and comparing a remote SDK, a co-located worker and an extension will be needed to qualify the benefit of batching. See the [sourced audit](../../research/competition/archive/2026-10-07-lab-engine-evidence.md).
 
 ## Writing: contracts, batching and concurrency
 
@@ -104,7 +104,7 @@ Batching has a major effect in these configurations. **Four SQLite writers do no
 
 The storage smoke test also qualifies the synchronized JSON snapshot with rename and directory sync: **44 cells pass, 4 are unsupported** because several writers would replace the same document without coordination. The three formats do not provide the same services: sequential export, publication of a complete document, queryable transactional state.
 
-The crash probe keeps **2,048 records in 8/8 cells**, after a SIGKILL sent after the acknowledgements. The system and its caches remain active. This verifies a process crash, without proving durability after a power cut or recovery after an interruption in the middle of a transaction. The lab does not enable F_FULLFSYNC and does not establish physical equality of fsync/SQLite guarantees on macOS. [Storage research](../../research/2026-10-07-lab-storage-engineering.md).
+The crash probe keeps **2,048 records in 8/8 cells**, after a SIGKILL sent after the acknowledgements. The system and its caches remain active. This verifies a process crash, without proving durability after a power cut or recovery after an interruption in the middle of a transaction. The lab does not enable F_FULLFSYNC and does not establish physical equality of fsync/SQLite guarantees on macOS. [Storage research](../../research/architecture-and-engines/crawl-and-storage/archive/2026-10-07-lab-storage-engineering.md).
 
 ## Architecture proposal derived from these measurements
 
@@ -126,7 +126,7 @@ The next decisive deliverable is an **acquisition → extraction → validation 
 
 The [coverage matrix](../docs/coverage-matrix.md) details the future primitives: frames, files, captures, complete AX/snapshots, session reuse/isolation, degraded network, full sink, readers/checkpoints, CPU/I/O, C16/64 load and recovery. iframe/download fixtures already exist, without announced qualified adapters.
 
-Comparison priority: **Chromey/chromiumoxide and chromedp/rod** to isolate the drivers; **Crawlee Adaptive/Impit, Scrapy, Colly, Scrapling, Crawl4AI** for acquisition/pools; **agent-browser, Browser Use, Skyvern, Magnitude, AgentQL** for agents/perception. Firecrawl, Browserbase, Browserless, Steel, Spider Cloud, Zyte and the collection services require a separate topology/cost series. The [sourced shortlist](../../research/2026-10-07-lab-competitor-shortlist.md) gives the reasons and the sources; their presence in this list does not mean they are already installed.
+Comparison priority: **Chromey/chromiumoxide and chromedp/rod** to isolate the drivers; **Crawlee Adaptive/Impit, Scrapy, Colly, Scrapling, Crawl4AI** for acquisition/pools; **agent-browser, Browser Use, Skyvern, Magnitude, AgentQL** for agents/perception. Firecrawl, Browserbase, Browserless, Steel, Spider Cloud, Zyte and the collection services require a separate topology/cost series. The [sourced shortlist](../../research/competition/archive/2026-10-07-lab-competitor-shortlist.md) gives the reasons and the sources; their presence in this list does not mean they are already installed.
 
 ## Laboratory verification
 
@@ -134,4 +134,4 @@ Final checks: **14/14 unit tests, 1/1 real Stagehand integration**, `pnpm check`
 
 The automated tests exercise the contracts: missing/duplicate/wrong data, false success of a worker, protocol corruption/out-of-order messages, timeout and recalcitrant descendants, saturation and deadline, sink reopen and statistical denominators. A real Stagehand integration checks clicks with overlay and page dimensions. Performance has no fragile threshold in the unit tests.
 
-The references and method prescriptions are in the [test engineering best practices](../../research/2026-10-07-lab-testing-engineering.md) and the [storage research](../../research/2026-10-07-lab-storage-engineering.md). The scripts make it possible to repeat these experiments and to add an incorrect adapter as a negative control before considering its timings.
+The references and method prescriptions are in the [test engineering best practices](../../research/testing-and-ci/2026-10-07-lab-testing-engineering.md) and the [storage research](../../research/architecture-and-engines/crawl-and-storage/archive/2026-10-07-lab-storage-engineering.md). The scripts make it possible to repeat these experiments and to add an incorrect adapter as a negative control before considering its timings.

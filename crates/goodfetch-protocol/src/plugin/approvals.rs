@@ -76,9 +76,9 @@ pub enum Permission {
     /// third-party backend with its own TLS stack, outside the `effects` check;
     /// ADR 0033).
     TargetConnections,
-    /// Delegating fetch calls to a remote unblocker vendor under the
+    /// Delegating fetch calls to a remote fetch vendor under the
     /// operator's vendor account and key (ADR 0033).
-    Unblocker,
+    RemoteFetchVendor,
     /// Running a Bridge Sink container image (Airbyte destination or Singer
     /// target) named by digest on a rootless container runtime at `direct`
     /// network level (ADRs 0026 and 0033).
@@ -94,7 +94,7 @@ impl Permission {
     /// `page_script` and `session_credentials` for each of its domains, its
     /// Secret references, the value of each when it asks for
     /// `secret_value`, each browser's download per platform, `direct`,
-    /// `target_connections`, then `unblocker`.
+    /// `target_connections`, then `remote_fetch_vendor`.
     #[must_use]
     pub fn needed_by(manifest: &PluginManifest) -> Vec<Self> {
         let mut needed = Vec::new();
@@ -114,7 +114,7 @@ impl Permission {
         if manifest.kinds.contains(&FETCH)
             && (!manifest.spend.is_empty() || !asks_target_connections)
         {
-            needed.push(Self::Unblocker);
+            needed.push(Self::RemoteFetchVendor);
         }
         needed
     }
@@ -181,13 +181,13 @@ impl Permission {
             Self::Browser { .. } => "browsers",
             Self::Direct => "direct",
             Self::TargetConnections => "target_connections",
-            Self::Unblocker => "unblocker",
+            Self::RemoteFetchVendor => "remote_fetch_vendor",
             Self::BridgeSink { .. } => "bridge_sinks",
         }
     }
 
     /// What it names: its domain, Secret reference, image or digest; none for
-    /// boolean permissions (`direct`, `target_connections`, `unblocker`).
+    /// boolean permissions (`direct`, `target_connections`, `remote_fetch_vendor`).
     #[must_use]
     pub fn value(&self) -> Option<&str> {
         match self {
@@ -197,7 +197,7 @@ impl Permission {
             Self::Secret { reference } | Self::SecretValue { reference } => Some(reference),
             Self::Browser { digest, .. } => Some(digest),
             Self::BridgeSink { image } => Some(image),
-            Self::Direct | Self::TargetConnections | Self::Unblocker => None,
+            Self::Direct | Self::TargetConnections | Self::RemoteFetchVendor => None,
         }
     }
 }
@@ -283,8 +283,8 @@ fn describe_permission(permission: &Permission) -> (String, String) {
             "connect to the target of each fetch call itself (for its own TLS stack)".to_owned(),
             "what requests it sends on those streams: such a backend can send any request to its targets outside the `effects` check; a run that needs every write journaled uses the engine's own fetch".to_owned(),
         ),
-        Permission::Unblocker => (
-            "delegate fetch calls to a remote unblocker vendor under your vendor account and key".to_owned(),
+        Permission::RemoteFetchVendor => (
+            "delegate fetch calls to a remote fetch vendor under your vendor account and key".to_owned(),
             "what the vendor fetches on your behalf: the vendor can send any request to any public address under your vendor account and key".to_owned(),
         ),
         Permission::BridgeSink { image } => (
@@ -338,10 +338,10 @@ pub struct Approvals {
     #[serde(skip_serializing_if = "is_false")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub target_connections: bool,
-    /// Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.
+    /// Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.
     #[serde(skip_serializing_if = "is_false")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub unblocker: bool,
+    pub remote_fetch_vendor: bool,
 }
 
 #[expect(
@@ -371,7 +371,7 @@ impl Approvals {
         match permission {
             Permission::Direct => self.direct,
             Permission::TargetConnections => self.target_connections,
-            Permission::Unblocker => self.unblocker,
+            Permission::RemoteFetchVendor => self.remote_fetch_vendor,
             _ => false,
         }
     }
@@ -386,7 +386,7 @@ impl Approvals {
             Permission::SecretValue { .. } => &self.secret_values,
             Permission::Browser { .. } => &self.browsers,
             Permission::BridgeSink { .. } => &self.bridge_sinks,
-            Permission::Direct | Permission::TargetConnections | Permission::Unblocker => {
+            Permission::Direct | Permission::TargetConnections | Permission::RemoteFetchVendor => {
                 return None;
             }
         })
@@ -412,7 +412,7 @@ impl Approvals {
             Permission::SecretValue { .. } => &mut self.secret_values,
             Permission::Browser { .. } => &mut self.browsers,
             Permission::BridgeSink { .. } => &mut self.bridge_sinks,
-            Permission::Direct | Permission::TargetConnections | Permission::Unblocker => {
+            Permission::Direct | Permission::TargetConnections | Permission::RemoteFetchVendor => {
                 return None;
             }
         })
@@ -424,7 +424,7 @@ impl Approvals {
             match permission {
                 Permission::Direct => self.direct = true,
                 Permission::TargetConnections => self.target_connections = true,
-                Permission::Unblocker => self.unblocker = true,
+                Permission::RemoteFetchVendor => self.remote_fetch_vendor = true,
                 _ => {}
             }
             return;

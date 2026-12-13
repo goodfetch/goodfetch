@@ -1582,3 +1582,163 @@ fn a_full_disk_at_a_run_state_batch_stops_from_last_batch_and_resumed_report_say
         (vec![1, 2, 3, 4], "ok".to_owned())
     );
 }
+
+/// After a storage failure interrupts a write, when the small stop record
+/// commits on a healthy path, reopening in a fresh engine reports `stopped`
+/// and `incomplete`, and an independent healthy Checkpoint destination stays
+/// usable (#4884).
+///
+/// Covers: row:RT-03, operation:run.report, operation:run.checkpoint
+#[test]
+fn a_healthy_stop_record_after_storage_failure_reopens_stopped_incomplete_with_checkpoint_usable() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("stop-ok"), env.seed()).unwrap();
+    let faulted = vfs.clone();
+    let checkpoint_dir = env.folder().join("healthy-checkpoints");
+    std::fs::create_dir_all(&checkpoint_dir).unwrap();
+    let checkpoint_path = checkpoint_dir.join("stopped-copy.sqlite");
+    let checkpoint_arg = checkpoint_path.display().to_string();
+
+    let (failed_write, finished) = crashing(&env, &vfs, |mut client| async move {
+        opened(&mut client).await;
+        call(&mut client, 1, "run.start", json!({ "run_id": "stop-ok" })).await;
+        call(
+            &mut client,
+            2,
+            "test.note",
+            json!({ "run_id": "stop-ok", "value": 1 }),
+        )
+        .await;
+        faulted.fail_at(faulted.operations(), IoFault::Error);
+        let failed = call(
+            &mut client,
+            3,
+            "test.note",
+            json!({ "run_id": "stop-ok", "value": 2 }),
+        )
+        .await;
+        // Free space before stop so the small stop record succeeds cleanly.
+        faulted.free_space();
+        let finished = call(&mut client, 4, "run.finish", json!({ "run_id": "stop-ok" })).await;
+        (failed, finished)
+    });
+
+    // Reopen in a fresh engine: verify stopped + incomplete and independent Checkpoint works.
+    let (reopened_report, checkpoint_reply) = crashing(&env, &vfs, |mut client| async move {
+        opened(&mut client).await;
+        let report = call(&mut client, 1, "run.report", json!({ "run_id": "stop-ok" })).await;
+        let copied = call(
+            &mut client,
+            2,
+            "run.checkpoint",
+            json!({ "run_id": "stop-ok", "location": checkpoint_arg }),
+        )
+        .await;
+        (report, copied)
+    });
+
+    assert_eq!(failed_write["result"]["acknowledged"], json!(false));
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            &finished["result"]["completeness"],
+            &finished["result"]["stop_reason"]["kind"],
+            &finished["result"]["stop_reason"]["resource"],
+        ),
+        (
+            &json!("stopped"),
+            &json!("incomplete"),
+            &json!("resources"),
+            &json!("storage"),
+        ),
+        "{finished}"
+    );
+    assert_eq!(
+        (
+            &reopened_report["result"]["lifecycle"],
+            &reopened_report["result"]["completeness"],
+            checkpoint_reply.get("error"),
+            checkpoint_path.exists(),
+        ),
+        (&json!("stopped"), &json!("incomplete"), None, true),
+        "report={reopened_report}, checkpoint={checkpoint_reply}"
+    );
+    assert_eq!(
+        notes_and_integrity(&env, &vfs, "stop-ok"),
+        (vec![1], "ok".to_owned())
+    );
+}
+
+/// When the small stop record fails too after a storage failure, the waiting
+/// call receives `resources_exhausted` and reopening in a fresh engine reports
+/// `run_interrupted` (#4884).
+///
+/// Covers: row:RT-03, error:resources_exhausted, error:run_interrupted,
+/// operation:run.report
+#[test]
+fn a_failed_stop_record_gives_waiter_resources_exhausted_and_reopen_run_interrupted() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("stop-fail"), env.seed()).unwrap();
+    let faulted = vfs.clone();
+
+    let (failed_stop_write, waiter_reply) = crashing(&env, &vfs, |mut client| async move {
+        opened(&mut client).await;
+        call(
+            &mut client,
+            1,
+            "run.start",
+            json!({ "run_id": "stop-fail" }),
+        )
+        .await;
+        call(
+            &mut client,
+            2,
+            "test.note",
+            json!({ "run_id": "stop-fail", "value": 1 }),
+        )
+        .await;
+        faulted.fail_at(faulted.operations(), IoFault::Full);
+        let failed = call(
+            &mut client,
+            3,
+            "test.note",
+            json!({ "run_id": "stop-fail", "value": 2 }),
+        )
+        .await;
+        let waiter = call(
+            &mut client,
+            4,
+            "run.finish",
+            json!({ "run_id": "stop-fail" }),
+        )
+        .await;
+        (failed, waiter)
+    });
+    vfs.free_space();
+
+    let interrupted_report = crashing(&env, &vfs, |mut client| async move {
+        opened(&mut client).await;
+        call(
+            &mut client,
+            1,
+            "run.report",
+            json!({ "run_id": "stop-fail" }),
+        )
+        .await
+    });
+
+    assert_eq!(failed_stop_write["result"]["acknowledged"], json!(false));
+    assert_eq!(
+        (
+            &waiter_reply["error"]["data"]["code"],
+            &waiter_reply["error"]["data"]["resource"],
+            &interrupted_report["error"]["data"]["code"],
+        ),
+        (
+            &json!("resources_exhausted"),
+            &json!("storage"),
+            &json!("run_interrupted"),
+        ),
+        "waiter={waiter_reply}, report={interrupted_report}"
+    );
+}

@@ -41,6 +41,7 @@ pub mod types;
 pub mod valgrind;
 pub mod validate;
 pub mod views;
+pub mod witness;
 pub mod worker_freshness;
 pub mod workloads;
 
@@ -67,12 +68,12 @@ pub use gate::{
 pub use headroom::{
     DEFAULT_HEADROOM_CONCURRENCY, DEFAULT_HEADROOM_DURATION_SECS, DEFAULT_HEADROOM_HOST,
     DEFAULT_HEADROOM_PATH, DEFAULT_HEADROOM_SEED, DEFAULT_MAX_PG_CPU_PERCENT,
-    DEFAULT_MIN_HEADROOM_RATIO, DEFAULT_MIN_SUCCESS_RATE, HEADROOM_REPORT_SCHEMA_VERSION,
-    HeadroomBreach, HeadroomMeasurements, HeadroomReport, HeadroomRequest, HeadroomTelemetrySource,
-    HeadroomThresholds, HeadroomVerdict, NativeHeadroomTelemetry, OhaSummary,
-    build_oha_command_args, certify_headroom, certify_headroom_with_backend,
-    certify_headroom_with_backend_and_telemetry, evaluate_headroom, parse_oha_json,
-    resolve_oha_binary,
+    DEFAULT_MIN_HEADROOM_RATIO, DEFAULT_MIN_SUCCESS_RATE, HEADROOM_RATE_CAP_MARGIN_PERCENT,
+    HEADROOM_REPORT_SCHEMA_VERSION, HeadroomBreach, HeadroomMeasurements, HeadroomReport,
+    HeadroomRequest, HeadroomTelemetrySource, HeadroomThresholds, HeadroomVerdict,
+    NativeHeadroomTelemetry, OhaSummary, build_oha_command_args, certify_headroom,
+    certify_headroom_with_backend, certify_headroom_with_backend_and_telemetry,
+    compute_oha_rate_cap_qps, evaluate_headroom, parse_oha_json, resolve_oha_binary,
 };
 pub use identity::{
     BuildMetadata, HostIdentity, HostIdentityBuildParams, HostIdentityHard, HostIdentitySoft,

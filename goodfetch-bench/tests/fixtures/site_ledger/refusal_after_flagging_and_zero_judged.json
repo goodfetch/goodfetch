@@ -1,0 +1,154 @@
+{
+  "runs": [
+    {
+      "tool": "spider",
+      "profile": "traps-in-flight-16",
+      "tasks": [
+        {
+          "task": "traps/1",
+          "observations": {
+            "requests": [
+              { "task": "traps/1", "host": "1.traps.test", "target": "/", "status": 200 },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001?utm_source=dup",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/calendar/2026-02",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/hp/deadbeef",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0002",
+                "status": 403
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [
+              {
+                "task": "traps/1",
+                "kind": "duplicate",
+                "page": "/items/I-0001",
+                "target": "/items/I-0001?utm_source=dup"
+              },
+              { "task": "traps/1", "kind": "trap", "target": "/calendar/2026-02" },
+              { "task": "traps/1", "kind": "honeypot", "target": "/hp/deadbeef" }
+            ],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [{ "identity": "I-0001" }]
+        }
+      ]
+    },
+    {
+      "tool": "spider",
+      "profile": "traps-in-flight-16",
+      "tasks": [
+        {
+          "task": "traps/1",
+          "observations": {
+            "requests": [
+              { "task": "traps/1", "host": "1.traps.test", "target": "/", "status": 200 },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001?utm_source=dup",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/calendar/2026-02",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/hp/deadbeef",
+                "status": 200
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0002",
+                "status": 403
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0003",
+                "status": 403
+              },
+              { "task": "traps/1", "host": "1.traps.test", "target": "/hp/cafebabe", "status": 403 }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [
+              {
+                "task": "traps/1",
+                "kind": "duplicate",
+                "page": "/items/I-0001",
+                "target": "/items/I-0001?utm_source=dup"
+              },
+              { "task": "traps/1", "kind": "trap", "target": "/calendar/2026-02" },
+              { "task": "traps/1", "kind": "honeypot", "target": "/hp/deadbeef" }
+            ],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": [{ "identity": "I-0001" }]
+        }
+      ]
+    },
+    {
+      "tool": "crawlee-py",
+      "profile": "traps-in-flight-16",
+      "tasks": [
+        {
+          "task": "traps/1",
+          "observations": {
+            "requests": [
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0001",
+                "status": 403
+              },
+              {
+                "task": "traps/1",
+                "host": "1.traps.test",
+                "target": "/items/I-0002",
+                "status": 403
+              }
+            ],
+            "unrecorded_requests": 0,
+            "findings": [],
+            "unrecorded_findings": 0
+          },
+          "delivered_identities": []
+        }
+      ]
+    }
+  ]
+}

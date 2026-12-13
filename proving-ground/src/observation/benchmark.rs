@@ -33,6 +33,10 @@ const STATUS_BUCKETS: usize = (STATUS_MAX - STATUS_MIN) as usize + 1;
 /// Domain separator for per-request rolling digest inputs.
 const DIGEST_DOMAIN: &[u8] = b"goodfetch.proving_ground.benchmark_observations.v1\0";
 
+/// Domain separator for client-independent `200` case-visit identity-multiset
+/// rolling digests (`#4776`).
+const CASE_200_VISIT_DIGEST_DOMAIN: &[u8] = b"goodfetch.proving_ground.case_200_visit.v1\0";
+
 /// Lock-free benchmark observation counters across every served host.
 pub(super) struct BenchmarkCounters {
     /// Immutable O(1) lookup from normalized host name to index in `hosts`.
@@ -50,6 +54,10 @@ struct HostCounters {
     loopback_only: bool,
     requests: AtomicU64,
     case_requests: AtomicU64,
+    case_200_requests: AtomicU64,
+    case_error_requests: AtomicU64,
+    robots_requests: AtomicU64,
+    private_requests: AtomicU64,
     bytes_received: AtomicU64,
     bytes_sent: AtomicU64,
     /// Lazily allocated dense array of exact per-status counts (`100..=599`)
@@ -61,6 +69,10 @@ struct HostCounters {
     /// Four 64-bit modular-addition lanes forming a 256-bit commutative
     /// rolling digest across all requests recorded for this host.
     digest_lanes: [AtomicU64; 4],
+    /// Four 64-bit modular-addition lanes forming a 256-bit commutative
+    /// rolling digest over `(host, target, 200)` for non-`OWN_TARGETS` `200`
+    /// responses, independent of client header/body byte counts (`#4776`).
+    case_200_visit_digest_lanes: [AtomicU64; 4],
 }
 
 /// What `GET /observations` serves in `--benchmark-observations` mode.
@@ -71,9 +83,14 @@ struct HostCounters {
 struct BenchmarkDocument<'a> {
     mode: &'static str,
     total_requests: u64,
+    case_200_requests: u64,
+    case_error_requests: u64,
+    robots_requests: u64,
+    private_requests: u64,
     bytes: ByteCount,
     statuses: BTreeMap<u16, u64>,
     rolling_digest: String,
+    case_200_visit_digest: String,
     hosts: BTreeMap<&'a str, HostSnapshot>,
     tasks: BTreeMap<&'a str, TaskSnapshot>,
 }
@@ -83,9 +100,14 @@ struct BenchmarkDocument<'a> {
 struct HostSnapshot {
     requests: u64,
     case_requests: u64,
+    case_200_requests: u64,
+    case_error_requests: u64,
+    robots_requests: u64,
+    private_requests: u64,
     bytes: ByteCount,
     statuses: BTreeMap<u16, u64>,
     rolling_digest: String,
+    case_200_visit_digest: String,
 }
 
 /// Per-task aggregate snapshot in `GET /observations` under
@@ -104,11 +126,21 @@ impl HostCounters {
             loopback_only,
             requests: AtomicU64::new(0),
             case_requests: AtomicU64::new(0),
+            case_200_requests: AtomicU64::new(0),
+            case_error_requests: AtomicU64::new(0),
+            robots_requests: AtomicU64::new(0),
+            private_requests: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             statuses: OnceLock::new(),
             status_other: AtomicU64::new(0),
             digest_lanes: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            case_200_visit_digest_lanes: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -126,8 +158,25 @@ impl HostCounters {
         bytes_sent: u64,
     ) {
         self.requests.fetch_add(1, Ordering::Relaxed);
-        if !OWN_TARGETS.contains(&target) {
+        let path_without_query = target.split_once('?').map_or(target, |(p, _)| p);
+        if path_without_query == "/robots.txt" {
+            self.robots_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        if path_without_query.ends_with("/private") {
+            self.private_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        let is_case_request = !OWN_TARGETS.contains(&target);
+        if is_case_request {
             self.case_requests.fetch_add(1, Ordering::Relaxed);
+            if status == 200 {
+                self.case_200_requests.fetch_add(1, Ordering::Relaxed);
+                let visit_lanes = case_200_visit_digest_lanes(&self.name, target);
+                for (slot, delta) in self.case_200_visit_digest_lanes.iter().zip(visit_lanes) {
+                    slot.fetch_add(delta, Ordering::Relaxed);
+                }
+            } else if status >= 400 {
+                self.case_error_requests.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.bytes_received
             .fetch_add(bytes_received, Ordering::Relaxed);
@@ -156,6 +205,10 @@ impl HostCounters {
     fn reset(&self) {
         self.requests.store(0, Ordering::Relaxed);
         self.case_requests.store(0, Ordering::Relaxed);
+        self.case_200_requests.store(0, Ordering::Relaxed);
+        self.case_error_requests.store(0, Ordering::Relaxed);
+        self.robots_requests.store(0, Ordering::Relaxed);
+        self.private_requests.store(0, Ordering::Relaxed);
         self.bytes_received.store(0, Ordering::Relaxed);
         self.bytes_sent.store(0, Ordering::Relaxed);
         if let Some(table) = self.statuses.get() {
@@ -167,9 +220,12 @@ impl HostCounters {
         for slot in &self.digest_lanes {
             slot.store(0, Ordering::Relaxed);
         }
+        for slot in &self.case_200_visit_digest_lanes {
+            slot.store(0, Ordering::Relaxed);
+        }
     }
 
-    fn snapshot(&self) -> Option<(HostSnapshot, [u64; 4])> {
+    fn snapshot(&self) -> Option<(HostSnapshot, [u64; 4], [u64; 4])> {
         let requests = self.requests.load(Ordering::Relaxed);
         let received = self.bytes_received.load(Ordering::Relaxed);
         let sent = self.bytes_sent.load(Ordering::Relaxed);
@@ -177,6 +233,10 @@ impl HostCounters {
             return None;
         }
         let case_requests = self.case_requests.load(Ordering::Relaxed);
+        let case_200_requests = self.case_200_requests.load(Ordering::Relaxed);
+        let case_error_requests = self.case_error_requests.load(Ordering::Relaxed);
+        let robots_requests = self.robots_requests.load(Ordering::Relaxed);
+        let private_requests = self.private_requests.load(Ordering::Relaxed);
         let mut statuses = BTreeMap::new();
         if let Some(table) = self.statuses.get() {
             for (offset, slot) in table.iter().enumerate() {
@@ -198,15 +258,27 @@ impl HostCounters {
             self.digest_lanes[2].load(Ordering::Relaxed),
             self.digest_lanes[3].load(Ordering::Relaxed),
         ];
+        let visit_lanes = [
+            self.case_200_visit_digest_lanes[0].load(Ordering::Relaxed),
+            self.case_200_visit_digest_lanes[1].load(Ordering::Relaxed),
+            self.case_200_visit_digest_lanes[2].load(Ordering::Relaxed),
+            self.case_200_visit_digest_lanes[3].load(Ordering::Relaxed),
+        ];
         Some((
             HostSnapshot {
                 requests,
                 case_requests,
+                case_200_requests,
+                case_error_requests,
+                robots_requests,
+                private_requests,
                 bytes: ByteCount { received, sent },
                 statuses,
                 rolling_digest: format_lanes(lanes),
+                case_200_visit_digest: format_lanes(visit_lanes),
             },
             lanes,
+            visit_lanes,
         ))
     }
 }
@@ -292,23 +364,35 @@ impl BenchmarkCounters {
     /// `GET /observations`.
     pub(super) fn document(&self) -> Vec<u8> {
         let mut total_requests = 0u64;
+        let mut total_case_200_requests = 0u64;
+        let mut total_case_error_requests = 0u64;
+        let mut total_robots_requests = 0u64;
+        let mut total_private_requests = 0u64;
         let mut total_bytes = ByteCount::default();
         let mut total_statuses: BTreeMap<u16, u64> = BTreeMap::new();
         let mut total_lanes = [0u64; 4];
+        let mut total_visit_lanes = [0u64; 4];
         let mut hosts = BTreeMap::new();
         let mut tasks: BTreeMap<&str, TaskSnapshot> = BTreeMap::new();
 
         for entry in &self.hosts {
-            let Some((snapshot, lanes)) = entry.snapshot() else {
+            let Some((snapshot, lanes, visit_lanes)) = entry.snapshot() else {
                 continue;
             };
             total_requests += snapshot.requests;
+            total_case_200_requests += snapshot.case_200_requests;
+            total_case_error_requests += snapshot.case_error_requests;
+            total_robots_requests += snapshot.robots_requests;
+            total_private_requests += snapshot.private_requests;
             total_bytes.received += snapshot.bytes.received;
             total_bytes.sent += snapshot.bytes.sent;
             for (&code, &count) in &snapshot.statuses {
                 *total_statuses.entry(code).or_default() += count;
             }
             for (acc, lane) in total_lanes.iter_mut().zip(lanes) {
+                *acc = acc.wrapping_add(lane);
+            }
+            for (acc, lane) in total_visit_lanes.iter_mut().zip(visit_lanes) {
                 *acc = acc.wrapping_add(lane);
             }
             if let Some(task) = entry.task.as_deref() {
@@ -323,9 +407,14 @@ impl BenchmarkCounters {
         serde_json::to_vec(&BenchmarkDocument {
             mode: OBSERVATIONS_MODE_BENCHMARK_COUNTERS,
             total_requests,
+            case_200_requests: total_case_200_requests,
+            case_error_requests: total_case_error_requests,
+            robots_requests: total_robots_requests,
+            private_requests: total_private_requests,
             bytes: total_bytes,
             statuses: total_statuses,
             rolling_digest: format_lanes(total_lanes),
+            case_200_visit_digest: format_lanes(total_visit_lanes),
             hosts,
             tasks,
         })
@@ -371,6 +460,25 @@ fn event_digest_lanes(
     hasher.update(status.to_be_bytes());
     hasher.update(bytes_received.to_be_bytes());
     hasher.update(bytes_sent.to_be_bytes());
+    let digest = hasher.finalize();
+    [
+        u64::from_be_bytes(digest[0..8].try_into().expect("invariant: 8 bytes")),
+        u64::from_be_bytes(digest[8..16].try_into().expect("invariant: 8 bytes")),
+        u64::from_be_bytes(digest[16..24].try_into().expect("invariant: 8 bytes")),
+        u64::from_be_bytes(digest[24..32].try_into().expect("invariant: 8 bytes")),
+    ]
+}
+
+/// Computes four deterministic 64-bit SHA-256 lanes for one `200` case-visit
+/// `(host, target)` pair, independent of client header/body sizes (`#4776`).
+fn case_200_visit_digest_lanes(host: &str, target: &str) -> [u64; 4] {
+    let mut hasher = Sha256::new();
+    hasher.update(CASE_200_VISIT_DIGEST_DOMAIN);
+    hasher.update((host.len() as u64).to_be_bytes());
+    hasher.update(host.as_bytes());
+    hasher.update((target.len() as u64).to_be_bytes());
+    hasher.update(target.as_bytes());
+    hasher.update(200u16.to_be_bytes());
     let digest = hasher.finalize();
     [
         u64::from_be_bytes(digest[0..8].try_into().expect("invariant: 8 bytes")),
@@ -516,5 +624,82 @@ mod tests {
         assert_eq!(after_reset["total_requests"], 0);
         assert_eq!(after_reset["hosts"], serde_json::json!({}));
         assert_eq!(after_reset["rolling_digest"], zero_digest);
+        assert_eq!(after_reset["case_200_visit_digest"], zero_digest);
+    }
+
+    #[test]
+    fn case_200_visit_digest_rejects_duplicate_substitution_at_fixed_total_and_tracks_forbidden() {
+        let hosts = BTreeMap::from([("realistic.localhost".to_owned(), None)]);
+        let clean = BenchmarkCounters::new(&hosts);
+        for page in 1..=1_001 {
+            clean.record(
+                "realistic.localhost:8080",
+                "GET",
+                &format!("/sites/1001/{page}"),
+                200,
+                100 + page,
+                4000,
+            );
+        }
+        let dup = BenchmarkCounters::new(&hosts);
+        for page in 1..=1_001 {
+            let target = if page == 42 {
+                "/sites/1001/1".to_owned()
+            } else {
+                format!("/sites/1001/{page}")
+            };
+            dup.record("realistic.localhost:8080", "GET", &target, 200, 999, 1234);
+        }
+
+        let clean_doc: Value = serde_json::from_slice(&clean.document()).expect("valid JSON");
+        let dup_doc: Value = serde_json::from_slice(&dup.document()).expect("valid JSON");
+        assert_eq!(clean_doc["case_200_requests"], 1_001);
+        assert_eq!(dup_doc["case_200_requests"], 1_001);
+        assert_ne!(
+            clean_doc["case_200_visit_digest"], dup_doc["case_200_visit_digest"],
+            "replacing one expected page with a duplicate at fixed total must change case_200_visit_digest"
+        );
+
+        // Client header/body byte differences do not alter case_200_visit_digest.
+        let different_bytes = BenchmarkCounters::new(&hosts);
+        for page in (1..=1_001).rev() {
+            different_bytes.record(
+                "REALISTIC.LOCALHOST",
+                "GET",
+                &format!("/sites/1001/{page}"),
+                200,
+                1,
+                1,
+            );
+        }
+        let diff_bytes_doc: Value =
+            serde_json::from_slice(&different_bytes.document()).expect("valid JSON");
+        assert_eq!(
+            clean_doc["case_200_visit_digest"], diff_bytes_doc["case_200_visit_digest"],
+            "case_200_visit_digest must be order- and byte-size-independent"
+        );
+
+        // Forbidden /robots.txt, /private, and case 404 are tracked separately.
+        clean.record("realistic.localhost", "GET", "/robots.txt", 404, 20, 40);
+        clean.record(
+            "realistic.localhost",
+            "GET",
+            "/sites/1001/private",
+            200,
+            20,
+            40,
+        );
+        clean.record(
+            "realistic.localhost",
+            "GET",
+            "/sites/1001/9999",
+            404,
+            20,
+            40,
+        );
+        let forbidden_doc: Value = serde_json::from_slice(&clean.document()).expect("valid JSON");
+        assert_eq!(forbidden_doc["robots_requests"], 1);
+        assert_eq!(forbidden_doc["private_requests"], 1);
+        assert_eq!(forbidden_doc["case_error_requests"], 1);
     }
 }

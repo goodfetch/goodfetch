@@ -12,16 +12,6 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.connection import closed_error
-from goodfetch_collie_client.generated.models import (
-    IdentityDeleted,
-    IdentityDeleteParams,
-    IdentityExported,
-    IdentityExportParams,
-    IdentityImportParams,
-    IdentityList,
-    IdentityListParams,
-    SavedIdentityInfo,
-)
 from goodfetch_collie_client.markers import warn_experimental
 from goodfetch_collie_client.portal import LoopStopped
 
@@ -30,6 +20,13 @@ if TYPE_CHECKING:
 
     from pydantic import BaseModel
 
+    from goodfetch_collie_client.generated.models import (
+        IdentityDeleted,
+        IdentityExported,
+        IdentityExportParams,
+        IdentityImportParams,
+        SavedIdentityInfo,
+    )
     from goodfetch_collie_client.portal import PrivateLoop
 
 __all__ = [
@@ -200,6 +197,11 @@ class Identities:
 
 async def _list(host: IdentitiesHost) -> list[SavedIdentityInfo]:
     """Sends `identity.list`, unless the Connection is closed."""
+    from goodfetch_collie_client.generated.models import (
+        IdentityList,
+        IdentityListParams,
+    )
+
     host.ensure_open("identity.list")
     listed = await host.call(
         "identity.list",
@@ -213,6 +215,8 @@ async def _import(
     host: IdentitiesHost, params: IdentityImportParams
 ) -> SavedIdentityInfo:
     """Sends `identity.import`, unless the Connection is closed."""
+    from goodfetch_collie_client.generated.models import SavedIdentityInfo
+
     host.ensure_open("identity.import")
     return result_of(
         SavedIdentityInfo,
@@ -222,6 +226,11 @@ async def _import(
 
 async def _delete(host: IdentitiesHost, name: str) -> IdentityDeleted:
     """Sends `identity.delete`, unless the Connection is closed."""
+    from goodfetch_collie_client.generated.models import (
+        IdentityDeleted,
+        IdentityDeleteParams,
+    )
+
     host.ensure_open("identity.delete")
     params = IdentityDeleteParams.model_construct(name=name)
     return result_of(
@@ -234,6 +243,8 @@ async def _export(
     host: IdentitiesHost, params: IdentityExportParams
 ) -> IdentityExported:
     """Sends `identity.export`, unless the Connection is closed."""
+    from goodfetch_collie_client.generated.models import IdentityExported
+
     host.ensure_open("identity.export")
     return result_of(
         IdentityExported,

@@ -49,6 +49,10 @@ pub(crate) struct Arguments {
     /// Optional explicit quiet-share host lock path override.
     #[arg(long, hide = true)]
     lock_path: Option<PathBuf>,
+    /// Target triple being validated (`x86_64-unknown-linux-musl` or
+    /// `aarch64-unknown-linux-musl`; defaults to the host's shipped target).
+    #[arg(long)]
+    target: Option<String>,
 }
 
 /// Which build arm is executed in a paired block.
@@ -307,6 +311,11 @@ pub(crate) fn validate(arguments: &Arguments, environment: &Environment) -> Resu
     }
     if !arguments.max_regression_pct.is_finite() || arguments.max_regression_pct < 0.0 {
         bail!("--max-regression-pct must be a finite non-negative number");
+    }
+    let target = super::resolve_supported_target(arguments.target.as_deref())?;
+    let committed_manifest = super::committed(&environment.root, &target).join(super::MANIFEST);
+    if committed_manifest.is_file() {
+        super::refresh::verify_training_manifest(&committed_manifest, &target)?;
     }
     training::verify_workload_disjointness()?;
     let quiet_host = QuietHostOptions {

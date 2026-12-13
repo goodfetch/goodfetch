@@ -8,7 +8,7 @@ use hyper::StatusCode;
 use serde::Deserialize;
 
 use super::config::{RecaptchaMode, RecaptchaSection};
-use super::{ANSWER_LIMIT, Outcome, Vendor, Verdict, escape};
+use super::{Outcome, Vendor, Verdict, escape, read_bounded_body};
 
 /// reCAPTCHA's own threshold when the configuration sets none.
 const RECAPTCHA_MIN_SCORE: f64 = 0.5;
@@ -119,32 +119,17 @@ impl Recaptcha {
             .header("content-type", "application/json")
             .header("x-goog-api-key", &self.api_key)
             .body(body);
-        let Ok(mut response) = request.send().await else {
+        let Ok(response) = request.send().await else {
             return Verdict::new(Vendor::Recaptcha, Outcome::Inconclusive, "unreachable");
         };
         let status = response.status();
         if status == StatusCode::TOO_MANY_REQUESTS {
             return Verdict::new(Vendor::Recaptcha, Outcome::Inconclusive, "out_of_quota");
         }
-        let mut bytes = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= ANSWER_LIMIT => {
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Ok(Some(_)) => {
-                    return Verdict::new(
-                        Vendor::Recaptcha,
-                        Outcome::Inconclusive,
-                        "answer_too_large",
-                    );
-                }
-                Err(_) => {
-                    return Verdict::new(Vendor::Recaptcha, Outcome::Inconclusive, "unreachable");
-                }
-            }
-        }
+        let bytes = match read_bounded_body(response, Vendor::Recaptcha).await {
+            Ok(bytes) => bytes,
+            Err(verdict) => return verdict,
+        };
         if !status.is_success() {
             if serde_json::from_slice::<AssessmentResponse>(&bytes)
                 .ok()

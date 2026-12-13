@@ -296,7 +296,7 @@ impl Subject {
                     &mut Changed::default(),
                 )
             } else {
-                super::commit(
+                super::commit_counting(
                     connection,
                     &id,
                     lease_epoch,
@@ -314,6 +314,7 @@ impl Subject {
                     },
                     &mut Changed::default(),
                 )
+                .map(|bytes| bytes.is_some())
             }
         });
     }

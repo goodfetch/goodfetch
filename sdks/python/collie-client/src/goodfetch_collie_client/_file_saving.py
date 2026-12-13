@@ -14,9 +14,8 @@ credits, and this writes them. TypeScript's `file-saving.ts` is its twin.
 
 from __future__ import annotations
 
-import base64
+import binascii
 import errno
-import math
 import os
 import re
 import secrets
@@ -31,18 +30,24 @@ import anyio.to_thread
 
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.generated.errors import (
+    EngineOutputInvalidError,
     FileWriteFailedError,
     PathNotWritableError,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterable, Mapping
+    from collections.abc import AsyncIterable, Iterator, Mapping
 
     from goodfetch_collie_client.connection import ClientConnection
     from goodfetch_collie_client.goodfetch_error import GoodfetchError
 
 CHUNKS_AHEAD = 16
 """How many `$/chunk` notifications the engine may send ahead of those written."""
+
+BASE64_DECODE_SLICE_CHARS = 64 * 1024
+"""Maximum base64 characters decoded per incremental write slice (48 KiB raw)."""
+
+_NON_BASE64 = re.compile(r"[^A-Za-z0-9+/=]+")
 
 _PATH_REASONS = frozenset(
     {
@@ -426,6 +431,33 @@ class FileSaving:
         except OSError as error:
             _raise(_failure_of(error, "write the file"), self._given, self._call)
 
+    async def write_base64(self, encoded: str) -> None:
+        """Decodes `encoded` in bounded slices on a worker thread and writes them.
+
+        Avoids blocking the event loop and avoids allocating a single full-size
+        decoded buffer for multi-megabyte `$/chunk` payloads.
+
+        Raises:
+            FileWriteFailedError: The storage failed; the temporary file is removed.
+            PathNotWritableError: The file grew too large; the temporary file is
+                removed.
+        """
+        try:
+            await anyio.to_thread.run_sync(self._write_base64, encoded)
+        except BaseException:
+            await self.abort()
+            raise
+
+    def _write_base64(self, encoded: str) -> None:
+        try:
+            for decoded in iter_decoded_base64_chunks(encoded):
+                if decoded:
+                    self._file.write(decoded)
+            # Flushed per part, so a full storage fails this write, not the finish.
+            self._file.flush()
+        except OSError as error:
+            _raise(_failure_of(error, "write the file"), self._given, self._call)
+
     async def finish(self) -> None:
         """Syncs the file, then renames it over the path and syncs its folder.
 
@@ -515,13 +547,47 @@ def _sole(failures: BaseExceptionGroup[BaseException]) -> BaseException:
     return leaves[0] if len(leaves) == 1 else failures
 
 
-def _chunk_of(params: object) -> bytes | None:
-    """One `$/chunk` notification's bytes, or `None` when the params are no chunk."""
+def iter_decoded_base64_chunks(
+    data: str, *, slice_chars: int = BASE64_DECODE_SLICE_CHARS
+) -> Iterator[bytes]:
+    """Yields decoded binary slices of `data` without materializing the whole payload.
+
+    `slice_chars` is rounded down to a positive multiple of 4 so standard
+    base64 payloads decode in-place without carry copies; inputs with embedded
+    whitespace or non-base64 separators fall back to a bounded 0..3-char carry
+    buffer matching `base64.b64decode` semantics.
+    """
+    if not data:
+        return
+    step = max(4, (slice_chars // 4) * 4)
+    total = len(data)
+    carry = ""
+    offset = 0
+    while offset < total:
+        part = data[offset : offset + step]
+        offset += step
+        if not carry and len(part) % 4 == 0:
+            try:
+                decoded = binascii.a2b_base64(part, strict_mode=True)
+            except binascii.Error:
+                decoded = None
+            if decoded is not None:
+                yield decoded
+                continue
+        cleaned = carry + _NON_BASE64.sub("", part)
+        aligned = (len(cleaned) // 4) * 4
+        if aligned:
+            yield binascii.a2b_base64(cleaned[:aligned])
+        carry = cleaned[aligned:]
+    if carry:
+        yield binascii.a2b_base64(carry)
+
+
+def _chunk_data(params: object) -> str | None:
+    """One `$/chunk` notification's base64 payload, or `None` when absent."""
     members = object_members(params)
     data = None if members is None else members.get("data")
-    if not isinstance(data, str):
-        return None
-    return base64.b64decode(data)
+    return data if isinstance(data, str) else None
 
 
 async def save_file(
@@ -539,7 +605,8 @@ async def save_file(
     made absolute against the working directory, and the engine may write
     it; otherwise, or when the engine answers it did not, the engine streams
     the bytes in `$/chunk` notifications, `CHUNKS_AHEAD` credits ahead, and
-    this writes them. A failure or a cancellation leaves the path as it was.
+    this decodes and writes them through a bounded buffer. A failure or a
+    cancellation leaves the path as it was.
 
     Returns:
         The call's result, as the engine sent it, which carries `written`.
@@ -547,6 +614,7 @@ async def save_file(
     Raises:
         PathNotWritableError: From the engine's write or this one's.
         FileWriteFailedError: From the engine's write or this one's.
+        EngineOutputInvalidError: The engine sent more chunks than credited.
     """
     given = os.fspath(path)
     _assert_save_path(given, call)
@@ -554,16 +622,31 @@ async def save_file(
     sent_params: dict[str, object] = dict(params)
     if local:
         sent_params["path"] = str(await anyio.Path(given).absolute())
-    # Credits bound what the engine sends: CHUNKS_AHEAD past those written.
-    send, receive = anyio.create_memory_object_stream[bytes](max_buffer_size=math.inf)
+    # Bounded by CHUNKS_AHEAD credits: never buffer unbounded chunks in memory.
+    send, receive = anyio.create_memory_object_stream[str](max_buffer_size=CHUNKS_AHEAD)
     call_id: list[int] = []
     call_sent = anyio.Event()
     saving: FileSaving | None = None
+    overflow_error: EngineOutputInvalidError | None = None
 
     def notified(notification: str, chunk: object) -> None:
-        data = _chunk_of(chunk) if notification == "$/chunk" else None
-        if data is not None:
-            send.send_nowait(data)
+        nonlocal overflow_error
+        if notification != "$/chunk" or overflow_error is not None:
+            return
+        encoded = _chunk_data(chunk)
+        if encoded is None:
+            return
+        try:
+            send.send_nowait(encoded)
+        except anyio.WouldBlock:
+            overflow_error = EngineOutputInvalidError(
+                f"the engine sent more than {CHUNKS_AHEAD} uncredited `$/chunk` "
+                f"notifications during `{call}`",
+                fix="Update the engine so it honours `$/credit` flow control.",
+            )
+            send.close()
+        except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+            return
 
     def sent(message_id: int) -> None:
         call_id.append(message_id)
@@ -577,10 +660,14 @@ async def save_file(
         nonlocal saving
         await grant(CHUNKS_AHEAD)
         async with receive:
-            async for data in receive:
+            async for encoded in receive:
+                if overflow_error is not None:
+                    raise overflow_error
                 saving = saving or await FileSaving.create(path, call=call)
-                await saving.write(data)
+                await saving.write_base64(encoded)
                 await grant(1)
+        if overflow_error is not None:
+            raise overflow_error
 
     async def make_call() -> object:
         async with send:

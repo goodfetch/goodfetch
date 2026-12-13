@@ -17,8 +17,16 @@ import anyio.lowlevel
 import pytest
 from anyio.abc import ByteStream
 from goodfetch_collie_client._interruption import Interruption
-from goodfetch_collie_client._rpc import Channel, ServedRequest, TransportEnd
-from goodfetch_collie_client.generated.errors import CallCancelledError
+from goodfetch_collie_client._rpc import (
+    Channel,
+    ChannelBounds,
+    ServedRequest,
+    TransportEnd,
+)
+from goodfetch_collie_client.generated.errors import (
+    CallCancelledError,
+    ConnectionOverloadedError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -304,5 +312,104 @@ async def test_cancel_all_marks_claimed_owed_cancel_sent_against_concurrent_drai
         await channel.notify_cancelled(cancelled)
         assert cancelled == [1]
         assert engine.cancels == [0, 1]
+    finally:
+        await engine.aclose()
+
+
+class _BlockingWriteEngine(ByteStream):
+    """An engine whose `send` pauses on each write until released by the test."""
+
+    def __init__(self) -> None:
+        self.writes_started: list[bytes] = []
+        self._entered = anyio.Event()
+        self._release = anyio.Event()
+        self._replies, self._to_client = anyio.create_memory_object_stream[bytes](
+            math.inf
+        )
+
+    async def wait_write_started(self) -> None:
+        await self._entered.wait()
+
+    def release_write(self) -> None:
+        self._release.set()
+
+    def reset_gate(self) -> None:
+        self._entered = anyio.Event()
+        self._release = anyio.Event()
+
+    async def receive(self, max_bytes: int = 65536) -> bytes:
+        del max_bytes
+        try:
+            return await self._to_client.receive()
+        except anyio.ClosedResourceError:
+            raise anyio.EndOfStream from None
+
+    async def send(self, item: bytes) -> None:
+        self.writes_started.append(item)
+        self._entered.set()
+        await self._release.wait()
+
+    async def send_eof(self) -> None:
+        self._replies.close()
+
+    async def aclose(self) -> None:
+        self._release.set()
+        self._replies.close()
+        self._to_client.close()
+
+
+@pytest.mark.anyio
+async def test_single_message_larger_than_bound_allowed_when_write_queue_empty() -> (
+    None
+):
+    """Single-message-when-queue-empty contract prevents deadlock on a small bound."""
+    engine = _BlockingWriteEngine()
+    channel = Channel(
+        engine,
+        _Owner(),
+        {},
+        bounds=ChannelBounds(max_queued_write_bytes=10),
+    )
+
+    async def first_call() -> None:
+        try:
+            await channel.call("sample.echo", {"text": "x" * 64})
+        except CallCancelledError:
+            return
+
+    async def third_call() -> None:
+        try:
+            await channel.call("sample.echo", {"text": "y" * 64})
+        except CallCancelledError:
+            return
+
+    try:
+        async with anyio.create_task_group() as calls:
+            # First oversized message is accepted while unwritten_bytes == 0.
+            calls.start_soon(first_call)
+            await engine.wait_write_started()
+            assert len(engine.writes_started) == 1
+
+            # A second call while the first is still unwritten is refused.
+            with pytest.raises(ConnectionOverloadedError) as overloaded:
+                await channel.call("sample.echo", {})
+            assert overloaded.value.code == "connection_overloaded"
+            assert overloaded.value.details == {
+                "bound": "queued_write_bytes",
+                "value": 10,
+            }
+            assert len(engine.writes_started) == 1
+
+            # Once the first write completes and the queue is empty again, another
+            # oversized single message is accepted.
+            engine.release_write()
+            await anyio.wait_all_tasks_blocked()
+            engine.reset_gate()
+            calls.start_soon(third_call)
+            await engine.wait_write_started()
+            assert len(engine.writes_started) == 2
+
+            engine.release_write()
+            channel.cancel_all(CallCancelledError("done"))
     finally:
         await engine.aclose()

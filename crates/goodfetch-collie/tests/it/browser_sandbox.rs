@@ -561,6 +561,25 @@ fn browser_host_listen_refuses_to_start_when_operator_policy_is_invalid() {
     );
 }
 
+/// Waits up to 10s for a TCP listener to accept connections on `listen_addr`,
+/// failing the test explicitly if it never binds.
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test checks loopback listener readiness for `browser-host --connect`"
+)]
+fn wait_for_listener(listen_addr: std::net::SocketAddr) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if std::net::TcpStream::connect(listen_addr).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "engine did not start listening for `browser-host --connect` at {listen_addr} within 10s"
+    );
+}
+
 /// Under `browser-host --connect` (`mode = "personal"`), locking
 /// `security.browser_sandbox` on in Operator policy overrides the `NoSandbox`
 /// host default and refuses Session browser launches with
@@ -569,12 +588,10 @@ fn browser_host_listen_refuses_to_start_when_operator_policy_is_invalid() {
 #[test]
 #[expect(
     clippy::disallowed_types,
-    reason = "integration test reserves a loopback port and checks listener readiness for `browser-host --connect`"
+    reason = "integration test reserves a loopback port for `browser-host --connect`"
 )]
 fn browser_host_connect_refuses_launches_when_operator_policy_locks_sandbox_on_a_no_sandbox_platform()
  {
-    use std::net::{TcpListener, TcpStream};
-
     let host_env = TestEnv::new();
     let client_env = TestEnv::new();
     locking_the_sandbox_on(&host_env);
@@ -583,7 +600,7 @@ fn browser_host_connect_refuses_launches_when_operator_policy_locks_sandbox_on_a
     let token_path = host_env.folder().join("personal-sandbox.token");
     std::fs::write(&token_path, BROWSER_HOST_TEST_TOKEN).unwrap();
 
-    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let listen_addr = reserved.local_addr().unwrap();
     drop(reserved);
 
@@ -609,12 +626,7 @@ fn browser_host_connect_refuses_launches_when_operator_policy_locks_sandbox_on_a
         "params": { "run_id": "connect-no-sandbox-locked" },
     }));
 
-    for _ in 0..50 {
-        if TcpStream::connect(listen_addr).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_for_listener(listen_addr);
     let mut host_cmd = Command::new(COLLIE);
     host_cmd
         .env_clear()

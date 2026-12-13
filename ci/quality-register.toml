@@ -122,15 +122,6 @@ expires = "2027-01-30"
 removed_by = "#2289 names its ticket or the reason it stays; if it stays, as X1"
 
 [[exception]]
-id = "X12"
-rules = ["C4.provenance_entries"]
-path = "C4"
-reason = "a Consent prompt's outcome writes a Provenance entry of its own beside the built-in detector's (`consent.rs:604`). `C4.detection_reads` left X12 with #3239 at its Contract (`≤ 2`, Today `2`: the Consent prompt runner's start per document and `recovery`'s one composed read) and `C4.compilations` left X12 with #3240 at its Contract (`0`, Today `0`: Page check URL matchers compile once when their Session opens)"
-owner = "Jean-Baptiste Manillier"
-expires = "2027-01-30"
-removed_by = "no ticket: `C4.detection_reads` (#3239) and `C4.compilations` (#3240) reached their Contracts; a Consent prompt's outcome entry (ADR 0048) stays beside the built-in detector's until the owner chooses a changed Contract at #1932 or at the notice 21 days before the date, as for X1"
-
-[[exception]]
 id = "X20"
 rules = ["ADR 0071's +5 % comparison, ADR 0134's ceilings, and ADR 0140's `drift.reference`"]
 path = "all"
@@ -1347,10 +1338,9 @@ metric = "Provenance entries per navigation"
 tier = "telemetry"
 runs_at = "counts_fast"
 scaling = "marginal_slope"
-contract = { max = 1, text = "1" }
-today = { value = 1.167 }
+contract = { max = 1, text = "≤ 1 ordinary per navigation (+1 only when the Consent prompt runner actually acted; Filter-list retries separate; ADR 0140 Q4)" }
+today = { value = 1 }
 tolerance = 0
-exception = "X12"
 checked_by = "`just counts --fast`"
 
 [[row]]

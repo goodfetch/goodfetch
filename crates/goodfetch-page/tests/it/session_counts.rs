@@ -11,6 +11,7 @@
 #[path = "../../benches/session.rs"]
 pub(crate) mod session;
 
+mod navigation_provenance;
 mod payment_and_challenge;
 
 use std::collections::BTreeMap;

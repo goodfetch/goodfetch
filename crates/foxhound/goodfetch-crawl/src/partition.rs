@@ -270,13 +270,12 @@ pub fn distinct_handoff_visited_domains(connection: &Connection) -> rusqlite::Re
         .collect()
 }
 
-struct PendingWorkItemRow {
+struct PendingWorkItemFallback {
     id: String,
     url: String,
     method: String,
     body: Option<Vec<u8>>,
     label: String,
-    visited_identity: Option<String>,
 }
 
 #[derive(Default)]
@@ -333,77 +332,79 @@ fn find_seen_pending_ids(
     seen: &BTreeSet<&str>,
     keeps_fragment: Option<&dyn Fn(&str) -> bool>,
 ) -> rusqlite::Result<Vec<String>> {
-    let mut purged_ids = Vec::new();
+    let mut purged_ids = BTreeSet::new();
     if !has_work_items_fallback_columns(connection)? {
-        let rows: Vec<(String, Option<String>)> = connection
-            .prepare_cached(
-                "SELECT w.id,
-                        (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
-                 FROM work_items AS w
-                 WHERE w.domain_key = ?1 AND w.status = 'pending'",
-            )?
-            .query_map([domain_key], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, visited_identity) in rows {
-            if visited_identity
-                .as_deref()
-                .is_some_and(|identity| seen.contains(identity))
-            {
-                purged_ids.push(id);
+        let mut stmt = connection.prepare_cached(
+            "SELECT w.id, v.identity
+             FROM work_items AS w
+             INNER JOIN visited AS v ON v.crawl_request = w.id
+             WHERE w.domain_key = ?1 AND w.status = 'pending'",
+        )?;
+        let mut rows = stmt.query([domain_key])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let identity: String = row.get(1)?;
+            if seen.contains(identity.as_str()) {
+                purged_ids.insert(id);
             }
         }
-        return Ok(purged_ids);
+        return Ok(purged_ids.into_iter().collect());
     }
 
-    let pending_rows: Vec<PendingWorkItemRow> = connection
-        .prepare_cached(
-            "SELECT w.id, w.url, w.method, w.body, w.label,
-                    (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
+    let mut fallback_rows = Vec::new();
+    {
+        let mut stmt = connection.prepare_cached(
+            "SELECT w.id, w.url, w.method, w.body, w.label, v.identity
              FROM work_items AS w
+             LEFT JOIN visited AS v ON v.crawl_request = w.id
              WHERE w.domain_key = ?1 AND w.status = 'pending'",
-        )?
-        .query_map([domain_key], |row| {
-            Ok(PendingWorkItemRow {
-                id: row.get(0)?,
-                url: row.get(1)?,
-                method: row.get(2)?,
-                body: row.get(3)?,
-                label: row.get(4)?,
-                visited_identity: row.get(5)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut loaded_fragments: Option<OfflineFragments> = None;
-    for row in pending_rows {
-        let matched = if let Some(identity) = row.visited_identity {
-            seen.contains(identity.as_str())
-        } else if let Ok(parsed_url) = goodfetch_frontier::Url::parse(&row.url) {
-            let method = HttpMethod::parse(&row.method).unwrap_or_else(|_| HttpMethod::get());
-            let keep_frag = resolve_keeps_fragment(
-                connection,
-                keeps_fragment,
-                &mut loaded_fragments,
-                &row.label,
-            )?;
-            let computed = goodfetch_frontier::canonical_identity(
-                &parsed_url,
-                goodfetch_frontier::Declared {
-                    method: &method,
-                    body: row.body.as_deref(),
-                    key: None,
-                    keeps_fragment: keep_frag,
-                },
-            );
-            seen.contains(computed.as_str())
-        } else {
-            false
-        };
-        if matched {
-            purged_ids.push(row.id);
+        )?;
+        let mut rows = stmt.query([domain_key])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let visited_identity: Option<String> = row.get(5)?;
+            if let Some(identity) = visited_identity {
+                if seen.contains(identity.as_str()) {
+                    purged_ids.insert(id);
+                }
+            } else {
+                fallback_rows.push(PendingWorkItemFallback {
+                    id,
+                    url: row.get(1)?,
+                    method: row.get(2)?,
+                    body: row.get(3)?,
+                    label: row.get(4)?,
+                });
+            }
         }
     }
-    Ok(purged_ids)
+
+    let mut loaded_fragments: Option<OfflineFragments> = None;
+    for row in fallback_rows {
+        let Ok(parsed_url) = goodfetch_frontier::Url::parse(&row.url) else {
+            continue;
+        };
+        let method = HttpMethod::parse(&row.method).unwrap_or_else(|_| HttpMethod::get());
+        let keep_frag = resolve_keeps_fragment(
+            connection,
+            keeps_fragment,
+            &mut loaded_fragments,
+            &row.label,
+        )?;
+        let computed = goodfetch_frontier::canonical_identity(
+            &parsed_url,
+            goodfetch_frontier::Declared {
+                method: &method,
+                body: row.body.as_deref(),
+                key: None,
+                keeps_fragment: keep_frag,
+            },
+        );
+        if seen.contains(computed.as_str()) {
+            purged_ids.insert(row.id);
+        }
+    }
+    Ok(purged_ids.into_iter().collect())
 }
 
 /// Purges any pre-existing `pending` rows in `work_items` (along with their

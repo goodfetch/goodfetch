@@ -139,7 +139,10 @@ fn export_one_domain(
     let pending_rows: Vec<PendingHandoffRow> = connection
         .prepare_cached(
             "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
-                    (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
+                    (SELECT v.identity FROM visited AS v
+                     WHERE v.crawl_request = w.id
+                       AND v.identity >= 'key:' AND v.identity < 'key;'
+                     LIMIT 1)
              FROM work_items AS w
              WHERE w.domain_key = ?1 AND w.status = 'pending'
              ORDER BY w.position",

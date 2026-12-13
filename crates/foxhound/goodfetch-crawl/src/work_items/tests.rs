@@ -1389,3 +1389,230 @@ fn install_domain_handoff_purges_preexisting_pending_items_in_seen_fingerprints(
         ],
     );
 }
+
+fn add_redirect_retried_pending(
+    conn: &Connection,
+    positions: &mut super::Positions,
+    url: &str,
+    payload: Option<&std::sync::Arc<goodfetch_frontier::payload::Payload>>,
+    original_identity: &str,
+    redirect_identity: &str,
+) -> String {
+    let get = HttpMethod::get();
+    let id = add_pending_for_purge(
+        conn,
+        positions,
+        ("moving.test", url, &get),
+        None,
+        payload,
+        Some(original_identity),
+    );
+    conn.execute(
+        "INSERT INTO visited (identity, crawl_request) VALUES (?1, ?2)",
+        (redirect_identity, id.as_str()),
+    )
+    .unwrap();
+    id
+}
+
+/// Regression for #4512 (Disprove R4 #663): after redirect + retry, a pending
+/// `work_items` row has multiple `visited` rows (`crawl_request = w.id`) where
+/// the redirect target (`GET .../a-target`) sorts lexicographically before the
+/// original identity (`GET .../z-start` or `key:k1`). `install_domain_handoff`
+/// must check every `visited` row for `w.id` (deduplicating `purged_ids`),
+/// preserve 2nd-hop `handoff:<domain>` fingerprints, and avoid falling back to
+/// URL identity when explicit `visited` rows exist.
+#[test]
+fn install_domain_handoff_purges_redirect_retried_pending_items_with_multi_row_visited() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use goodfetch_frontier::payload::Payload;
+
+    let (conn, invariants) = open_handoff_purge_fixture();
+    let mut positions = super::Positions::of(&conn).unwrap();
+    let stale_payload = Arc::new(Payload::of(
+        serde_json::json!({ "kind": "stale" }),
+        &CountedWork::default(),
+    ));
+
+    let id_url_redirect = add_redirect_retried_pending(
+        &conn,
+        &mut positions,
+        "https://moving.test/z-start",
+        Some(&stale_payload),
+        "GET https://moving.test/z-start",
+        "GET https://moving.test/a-target",
+    );
+    let id_keyed_redirect = add_redirect_retried_pending(
+        &conn,
+        &mut positions,
+        "https://moving.test/custom-url",
+        Some(&stale_payload),
+        "key:k1",
+        "GET https://moving.test/a-keyed-target",
+    );
+    let id_both_seen = add_redirect_retried_pending(
+        &conn,
+        &mut positions,
+        "https://moving.test/z-both",
+        None,
+        "GET https://moving.test/z-both",
+        "GET https://moving.test/a-both-target",
+    );
+    let _id_unseen_keyed = add_redirect_retried_pending(
+        &conn,
+        &mut positions,
+        "https://moving.test/shared-url",
+        None,
+        "key:unseen-k2",
+        "GET https://moving.test/a-unseen-target",
+    );
+
+    let snapshot = crate::partition::DomainHandoffSnapshot {
+        domain_key: "moving.test".to_owned(),
+        seen_fingerprints: vec![
+            "GET https://moving.test/z-start".to_owned(),
+            "key:k1".to_owned(),
+            "GET https://moving.test/a-both-target".to_owned(),
+            "GET https://moving.test/z-both".to_owned(),
+            "GET https://moving.test/shared-url".to_owned(),
+        ],
+        pending: Vec::new(),
+        domain_state: BTreeMap::new(),
+    };
+    let keys = goodfetch_engine::admission::Keys::new(|_| "moving.test".to_owned());
+    let mut dst_positions = super::Positions::committing(&conn, Some(keys)).unwrap();
+    let installed =
+        super::install_domain_handoff(&conn, &mut dst_positions, &invariants, &snapshot).unwrap();
+    assert_eq!(installed.purged_ids.len(), 3, "{:?}", installed.purged_ids);
+    assert_eq!(
+        installed.purged_ids.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from([id_url_redirect, id_keyed_redirect, id_both_seen])
+    );
+
+    for ident in [
+        "GET https://moving.test/z-start",
+        "key:k1",
+        "GET https://moving.test/a-both-target",
+        "GET https://moving.test/z-both",
+    ] {
+        let req: String = conn
+            .query_row(
+                "SELECT crawl_request FROM visited WHERE identity = ?1",
+                [ident],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(req, "handoff:moving.test", "identity {ident} tag");
+    }
+
+    let exported = super::export_domains(&conn, &["moving.test".to_owned()]).unwrap();
+    let exported_seen: BTreeSet<String> = exported[0].seen_fingerprints.iter().cloned().collect();
+    assert!(exported_seen.contains("GET https://moving.test/z-start"));
+    assert!(exported_seen.contains("key:k1"));
+    assert_eq!(exported[0].pending.len(), 1);
+    assert_eq!(exported[0].pending[0].url, "https://moving.test/shared-url");
+    assert_eq!(exported[0].pending[0].key.as_deref(), Some("unseen-k2"));
+}
+
+/// Regression for #4512 (Disprove R4 #663): minimal offline schemas without
+/// `work_items` fallback columns must also check every `visited` row per
+/// `w.id` and deduplicate `purged_ids`.
+#[test]
+fn purge_seen_pending_work_items_minimal_schema_checks_all_visited_rows() {
+    use std::collections::BTreeSet;
+
+    let min_conn = Connection::open_in_memory().unwrap();
+    min_conn
+        .execute_batch(
+            "CREATE TABLE work_items (
+                 id TEXT NOT NULL PRIMARY KEY,
+                 domain_key TEXT NOT NULL,
+                 status TEXT NOT NULL
+             );
+             CREATE TABLE visited (
+                 identity TEXT NOT NULL PRIMARY KEY,
+                 crawl_request TEXT NOT NULL
+             ) STRICT, WITHOUT ROWID;
+             INSERT INTO work_items (id, domain_key, status) VALUES
+                 ('w1', 'moving.test', 'pending'),
+                 ('w2', 'moving.test', 'pending'),
+                 ('w3', 'moving.test', 'pending'),
+                 ('w4', 'moving.test', 'pending');
+             INSERT INTO visited (identity, crawl_request) VALUES
+                 ('GET https://moving.test/a-target', 'w1'),
+                 ('GET https://moving.test/z-start', 'w1'),
+                 ('GET https://moving.test/a-keyed', 'w2'),
+                 ('key:k1', 'w2'),
+                 ('GET https://moving.test/a-both', 'w3'),
+                 ('GET https://moving.test/z-both', 'w3'),
+                 ('GET https://moving.test/a-keep', 'w4'),
+                 ('GET https://moving.test/z-keep', 'w4');",
+        )
+        .unwrap();
+    let min_purged = crate::partition::purge_seen_pending_work_items(
+        &min_conn,
+        "moving.test",
+        &[
+            "GET https://moving.test/z-start".to_owned(),
+            "key:k1".to_owned(),
+            "GET https://moving.test/a-both".to_owned(),
+            "GET https://moving.test/z-both".to_owned(),
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(min_purged.len(), 3, "{min_purged:?}");
+    assert_eq!(
+        min_purged.into_iter().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["w1".to_owned(), "w2".to_owned(), "w3".to_owned()])
+    );
+}
+
+/// Regression for #4512 (Disprove R4 #663): `export_domains` preserves a
+/// pending item's declared `key:` even when a redirect+retry also wrote an
+/// earlier-sorting `visited` row (`GET .../a-target` < `key:k1`) for the same
+/// `crawl_request = w.id`.
+#[test]
+fn export_domains_preserves_declared_key_after_redirect_retry_multi_row_visited() {
+    let (conn, _invariants) = open_handoff_purge_fixture();
+    let mut positions = super::Positions::of(&conn).unwrap();
+    let get = HttpMethod::get();
+
+    let id_keyed = add_pending_for_purge(
+        &conn,
+        &mut positions,
+        ("moving.test", "https://moving.test/z-start", &get),
+        None,
+        None,
+        Some("key:k1"),
+    );
+    conn.execute(
+        "INSERT INTO visited (identity, crawl_request) VALUES (?1, ?2)",
+        ("GET https://moving.test/a-target", id_keyed.as_str()),
+    )
+    .unwrap();
+
+    let id_plain = add_pending_for_purge(
+        &conn,
+        &mut positions,
+        ("moving.test", "https://moving.test/z-plain", &get),
+        None,
+        None,
+        Some("GET https://moving.test/z-plain"),
+    );
+    conn.execute(
+        "INSERT INTO visited (identity, crawl_request) VALUES (?1, ?2)",
+        ("GET https://moving.test/a-plain-target", id_plain.as_str()),
+    )
+    .unwrap();
+
+    let exported = super::export_domains(&conn, &["moving.test".to_owned()]).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].pending.len(), 2);
+    assert_eq!(exported[0].pending[0].url, "https://moving.test/z-start");
+    assert_eq!(exported[0].pending[0].key.as_deref(), Some("k1"));
+    assert_eq!(exported[0].pending[1].url, "https://moving.test/z-plain");
+    assert_eq!(exported[0].pending[1].key, None);
+}

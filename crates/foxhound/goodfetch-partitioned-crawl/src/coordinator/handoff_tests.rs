@@ -50,8 +50,8 @@ use crate::handoff::{
     ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
     HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
     PEER_ACTIVATE_DOMAIN, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS,
-    PEER_PUBLISH_MAP, PublishMapRequest, RemoveMemberMapRequest, ResolveForwardOwnerRequest,
-    ResolveForwardOwnerResponse,
+    PEER_PUBLISH_MAP, PublishMapRequest, RemoveMemberMapRequest, ResolveForwardOwnerReason,
+    ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{ArchivedPartition, PartitionedCrawlRecord, STORE_STATEMENTS};
@@ -1719,7 +1719,10 @@ async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_una
     let resp_fail: ResolveForwardOwnerResponse = serde_json::from_value(raw_fail).unwrap();
     assert!(resp_fail.owner.is_none());
     assert!(resp_fail.map.is_none());
-    assert_eq!(resp_fail.reason.as_deref(), Some("handoff_unavailable"));
+    assert_eq!(
+        resp_fail.reason,
+        Some(ResolveForwardOwnerReason::HandoffUnavailable)
+    );
     assert_eq!(state.get_known(&crawl_id).unwrap().map.map_epoch, 1);
     assert!(events.lock().iter().all(|(m, _)| m != PEER_PUBLISH_MAP));
 
@@ -1906,181 +1909,180 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
 /// `pending_added_handoffs` remains non-empty, a subsequent peer withdrawal via
 /// `RemoveMemberMapHandler` or `on_member_removed` MUST respawn reconciliation
 /// and clear the withdrawn-target pending handoff instead of stalling forever.
+#[rstest::rstest]
+#[case::on_member_removed(false)]
+#[case::remove_member_map_handler(true)]
 #[tokio::test(start_paused = true)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "exercises both on_member_removed and RemoveMemberMapHandler respawn paths after RECONCILE_MAX_ATTEMPTS exhaustion"
-)]
-async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler() {
-    for use_remove_handler in [false, true] {
-        let env = TestEnv::new();
-        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-        let version = ProductVersion::parse("0.1.0").unwrap();
-        let clock = Clock::system();
-        let crawl_id = RunId::parse(if use_remove_handler {
-            "reconcile-respawn-handler"
-        } else {
-            "reconcile-respawn-hook"
-        })
-        .unwrap();
-        let p0 = RunId::parse(&format!("{crawl_id}-p0")).unwrap();
-        let p1 = RunId::parse(&format!("{crawl_id}-p1")).unwrap();
-        let map_e2 = PartitionMap::new(
-            2,
-            vec![
-                PartitionSlot {
-                    partition: 0,
-                    member: "lead".to_owned(),
-                    run_id: p0.clone(),
-                    peer_address: "lead:9671".to_owned(),
-                },
-                PartitionSlot {
-                    partition: 1,
-                    member: "worker-b".to_owned(),
-                    run_id: p1.clone(),
-                    peer_address: "worker-b:9672".to_owned(),
-                },
-            ],
-        );
-
-        let withdrawn_drain_seen = Arc::new(Mutex::new(false));
-        let withdrawn_drain_for_peer = Arc::clone(&withdrawn_drain_seen);
-        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
-            "lead",
-            move |method, payload| {
-                if method == PEER_DRAIN_DOMAINS {
-                    let req: DrainDomainsRequest = serde_json::from_value(payload.clone()).unwrap();
-                    if req.reconcile_withdrawn_target {
-                        *withdrawn_drain_for_peer.lock() = true;
-                        let domains: Vec<String> =
-                            req.moves.into_iter().map(|m| m.domain_key).collect();
-                        return Ok(serde_json::to_value(DrainDomainsResponse {
-                            handed_off: domains,
-                        })
-                        .unwrap());
-                    }
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        "transient drain failure",
-                    ));
-                }
-                Ok(json!({ "ok": true }))
+async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
+    #[case] use_remove_handler: bool,
+) {
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let version = ProductVersion::parse("0.1.0").unwrap();
+    let clock = Clock::system();
+    let crawl_id = RunId::parse(if use_remove_handler {
+        "reconcile-respawn-handler"
+    } else {
+        "reconcile-respawn-hook"
+    })
+    .unwrap();
+    let p0 = RunId::parse(&format!("{crawl_id}-p0")).unwrap();
+    let p1 = RunId::parse(&format!("{crawl_id}-p1")).unwrap();
+    let map_e2 = PartitionMap::new(
+        2,
+        vec![
+            PartitionSlot {
+                partition: 0,
+                member: "lead".to_owned(),
+                run_id: p0.clone(),
+                peer_address: "lead:9671".to_owned(),
             },
-            |method, params| {
-                if method == RUN_PROGRESS_READ.name {
-                    let run_id = params["run_id"].as_str().unwrap_or_default();
-                    return Ok(running_progress_json(run_id));
-                }
-                Ok(json!({ "ok": true }))
+            PartitionSlot {
+                partition: 1,
+                member: "worker-b".to_owned(),
+                run_id: p1.clone(),
+                peer_address: "worker-b:9672".to_owned(),
             },
-        ));
+        ],
+    );
 
-        let run_index = RunIndex::of(
-            env.home().join("0.1").join("run-index.sqlite"),
-            &version,
-            None,
-            Arc::clone(&owner),
-        );
-        let state = Arc::new(State::new(CrawlRuntime::default()));
-        let ctx = GroupMembershipContext {
-            peer: Arc::clone(&peer),
-            home: Home::new(env.home().to_path_buf()),
-            product_version: version.clone(),
-            task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
-            run_index: run_index.clone(),
-            clock,
-        };
-        state.remember_membership_context(&ctx);
-        state.cache_record(PartitionedCrawlRecord {
-            crawl_id: crawl_id.clone(),
-            map: map_e2,
-            created_at: 100,
-            start_token: None,
-            domain_keys: BTreeMap::new(),
-            start_params: None,
-            known_domains: BTreeSet::from(["alpha.test".to_owned()]),
-            departed: Vec::new(),
-            incomplete_forwards: Vec::new(),
-        });
-        let pending_item = PendingAddedHandoff {
-            map_epoch: 2,
-            source_peer_address: "lead:9671".to_owned(),
-            mv: DomainMove {
-                domain_key: "alpha.test".to_owned(),
-                from_partition: 0,
-                from_member: "lead".to_owned(),
-                from_run_id: p0.clone(),
-                to_partition: 1,
-                to_member: "worker-b".to_owned(),
-                to_run_id: p1.clone(),
-                to_peer_address: "worker-b:9672".to_owned(),
-                map_epoch: 2,
-            },
-        };
-        state.record_pending_added_handoffs(&crawl_id, vec![pending_item]);
-        super::handoff::ensure_added_handoff_reconciler(Arc::clone(&state), crawl_id.clone(), &ctx);
-
-        // Advance paused virtual time long enough for all 40 attempts to exhaust.
-        for _ in 0..80 {
-            tokio::time::advance(Duration::from_millis(300)).await;
-            tokio::task::yield_now().await;
-            if !state.reconcilers.lock().active.contains_key(&crawl_id) {
-                break;
-            }
-        }
-        assert!(
-            !state.reconcilers.lock().active.contains_key(&crawl_id),
-            "reconciler should have exited after exhausting RECONCILE_MAX_ATTEMPTS"
-        );
-        assert_eq!(
-            state.pending_added_handoffs(&crawl_id).len(),
-            1,
-            "exhausted pending handoff remains fenced until membership changes"
-        );
-
-        // Now withdraw `worker-b` via either `RemoveMemberMapHandler` or `on_member_removed`.
-        if use_remove_handler {
-            let handler = RemoveMemberMapHandler(Arc::clone(&state));
-            handler
-                .handle(
-                    "worker-b".to_owned(),
-                    LeadEpoch::new(1),
-                    serde_json::to_value(RemoveMemberMapRequest {
-                        crawl_id: crawl_id.clone(),
-                        member: "worker-b".to_owned(),
-                        moving_domains: vec!["alpha.test".to_owned()],
-                        hold_by_member: BTreeMap::new(),
-                        confirm_fenced: Vec::new(),
-                        from_removal_drain: true,
+    let withdrawn_drain_seen = Arc::new(Mutex::new(false));
+    let withdrawn_drain_for_peer = Arc::clone(&withdrawn_drain_seen);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            if method == PEER_DRAIN_DOMAINS {
+                let req: DrainDomainsRequest = serde_json::from_value(payload.clone()).unwrap();
+                if req.reconcile_withdrawn_target {
+                    *withdrawn_drain_for_peer.lock() = true;
+                    let domains: Vec<String> =
+                        req.moves.into_iter().map(|m| m.domain_key).collect();
+                    return Ok(serde_json::to_value(DrainDomainsResponse {
+                        handed_off: domains,
                     })
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
-        } else {
-            let hook = PartitionMembershipHook(Arc::clone(&state));
-            hook.on_member_removed("worker-b".to_owned(), ctx).await;
-        }
-
-        // Advance virtual time so the respawned reconciler runs.
-        for _ in 0..10 {
-            tokio::time::advance(Duration::from_millis(100)).await;
-            tokio::task::yield_now().await;
-            if state.pending_added_handoffs(&crawl_id).is_empty() {
-                break;
+                    .unwrap());
+                }
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "transient drain failure",
+                ));
             }
-        }
-        assert!(
-            *withdrawn_drain_seen.lock(),
-            "post-exhaustion withdrawal (use_remove_handler={use_remove_handler}) must trigger withdrawn-target drain"
-        );
-        assert!(
-            state.pending_added_handoffs(&crawl_id).is_empty(),
-            "post-exhaustion withdrawal (use_remove_handler={use_remove_handler}) must clear pending_added_handoffs"
-        );
+            Ok(json!({ "ok": true }))
+        },
+        |method, params| {
+            if method == RUN_PROGRESS_READ.name {
+                let run_id = params["run_id"].as_str().unwrap_or_default();
+                return Ok(running_progress_json(run_id));
+            }
+            Ok(json!({ "ok": true }))
+        },
+    ));
 
-        owner.stop().await;
+    let run_index = RunIndex::of(
+        env.home().join("0.1").join("run-index.sqlite"),
+        &version,
+        None,
+        Arc::clone(&owner),
+    );
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let ctx = GroupMembershipContext {
+        peer: Arc::clone(&peer),
+        home: Home::new(env.home().to_path_buf()),
+        product_version: version.clone(),
+        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+        run_index: run_index.clone(),
+        clock,
+    };
+    state.remember_membership_context(&ctx);
+    state.cache_record(PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map: map_e2,
+        created_at: 100,
+        start_token: None,
+        domain_keys: BTreeMap::new(),
+        start_params: None,
+        known_domains: BTreeSet::from(["alpha.test".to_owned()]),
+        departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
+    });
+    let pending_item = PendingAddedHandoff {
+        map_epoch: 2,
+        source_peer_address: "lead:9671".to_owned(),
+        mv: DomainMove {
+            domain_key: "alpha.test".to_owned(),
+            from_partition: 0,
+            from_member: "lead".to_owned(),
+            from_run_id: p0.clone(),
+            to_partition: 1,
+            to_member: "worker-b".to_owned(),
+            to_run_id: p1.clone(),
+            to_peer_address: "worker-b:9672".to_owned(),
+            map_epoch: 2,
+        },
+    };
+    state.record_pending_added_handoffs(&crawl_id, vec![pending_item]);
+    super::handoff::ensure_added_handoff_reconciler(Arc::clone(&state), crawl_id.clone(), &ctx);
+
+    // Advance paused virtual time long enough for all 40 attempts to exhaust.
+    for _ in 0..80 {
+        tokio::time::advance(Duration::from_millis(300)).await;
+        tokio::task::yield_now().await;
+        if !state.reconcilers.lock().active.contains_key(&crawl_id) {
+            break;
+        }
     }
+    assert!(
+        !state.reconcilers.lock().active.contains_key(&crawl_id),
+        "reconciler should have exited after exhausting RECONCILE_MAX_ATTEMPTS"
+    );
+    assert_eq!(
+        state.pending_added_handoffs(&crawl_id).len(),
+        1,
+        "exhausted pending handoff remains fenced until membership changes"
+    );
+
+    // Now withdraw `worker-b` via either `RemoveMemberMapHandler` or `on_member_removed`.
+    if use_remove_handler {
+        let handler = RemoveMemberMapHandler(Arc::clone(&state));
+        handler
+            .handle(
+                "worker-b".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(RemoveMemberMapRequest {
+                    crawl_id: crawl_id.clone(),
+                    member: "worker-b".to_owned(),
+                    moving_domains: vec!["alpha.test".to_owned()],
+                    hold_by_member: BTreeMap::new(),
+                    confirm_fenced: Vec::new(),
+                    from_removal_drain: true,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    } else {
+        let hook = PartitionMembershipHook(Arc::clone(&state));
+        hook.on_member_removed("worker-b".to_owned(), ctx).await;
+    }
+
+    // Advance virtual time so the respawned reconciler runs.
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        if state.pending_added_handoffs(&crawl_id).is_empty() {
+            break;
+        }
+    }
+    assert!(
+        *withdrawn_drain_seen.lock(),
+        "post-exhaustion withdrawal (use_remove_handler={use_remove_handler}) must trigger withdrawn-target drain"
+    );
+    assert!(
+        state.pending_added_handoffs(&crawl_id).is_empty(),
+        "post-exhaustion withdrawal (use_remove_handler={use_remove_handler}) must clear pending_added_handoffs"
+    );
+
+    owner.stop().await;
 }
 
 /// Regression for #4512 (Disprove #208 #4): `try_finish_reconciler` must refuse
@@ -2847,218 +2849,214 @@ async fn reconcile_withdrawn_target_unacked_preserves_newer_epoch_held_incoming(
 /// `run.abort` + `partition.unprepare_member` so `new_slot` is never orphaned
 /// running outside the committed `PartitionMap` (while never aborting a slot
 /// that was already committed for that same `(member, run_id)`).
+#[derive(Clone, Copy)]
+enum OrphanedSlotRaceKind {
+    EpochBumpDifferentMember,
+    CrawlRemoved,
+    AlreadyPresentSameSlot,
+}
+
+#[rstest::rstest]
+#[case::epoch_bump_different_member(OrphanedSlotRaceKind::EpochBumpDifferentMember)]
+#[case::crawl_removed(OrphanedSlotRaceKind::CrawlRemoved)]
+#[case::already_present_same_slot(OrphanedSlotRaceKind::AlreadyPresentSameSlot)]
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "covers concurrent epoch bump, concurrent crawl removal, and already-present slot cases on on_member_added"
-)]
-async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot() {
+async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
+    #[case] kind: OrphanedSlotRaceKind,
+) {
     use goodfetch_protocol::run::RUN_ABORT;
 
-    #[derive(Clone, Copy)]
-    enum RaceKind {
-        EpochBumpDifferentMember,
-        CrawlRemoved,
-        AlreadyPresentSameSlot,
-    }
-
-    for kind in [
-        RaceKind::EpochBumpDifferentMember,
-        RaceKind::CrawlRemoved,
-        RaceKind::AlreadyPresentSameSlot,
-    ] {
-        let env = TestEnv::new();
-        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-        let version = ProductVersion::parse("0.1.0").unwrap();
-        let clock = Clock::system();
-        let crawl_id = RunId::parse("orphan-rebal").unwrap();
-        let p0 = RunId::parse("orphan-rebal-p0").unwrap();
-        let p1 = RunId::parse("orphan-rebal-p1").unwrap();
-        let p2 = RunId::parse("orphan-rebal-p2").unwrap();
-        let map_e1 = PartitionMap::new(
-            1,
-            vec![
-                PartitionSlot {
-                    partition: 0,
-                    member: "lead".to_owned(),
-                    run_id: p0.clone(),
-                    peer_address: "lead:9671".to_owned(),
-                },
-                PartitionSlot {
-                    partition: 1,
-                    member: "worker-a".to_owned(),
-                    run_id: p1.clone(),
-                    peer_address: "worker-a:9671".to_owned(),
-                },
-            ],
-        );
-        let start_params: CrawlStartParams = serde_json::from_value(json!({
-            "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
-        }))
-        .unwrap();
-
-        let state = Arc::new(State::new(CrawlRuntime::default()));
-        state.cache_record(PartitionedCrawlRecord {
-            crawl_id: crawl_id.clone(),
-            map: map_e1.clone(),
-            created_at: 100,
-            start_token: None,
-            domain_keys: BTreeMap::new(),
-            start_params: Some(start_params),
-            known_domains: BTreeSet::from(["alpha.test".to_owned()]),
-            departed: Vec::new(),
-            incomplete_forwards: Vec::new(),
-        });
-
-        let aborted = Arc::new(Mutex::new(Vec::<String>::new()));
-        let unprepared = Arc::new(Mutex::new(Vec::<String>::new()));
-        let published = Arc::new(Mutex::new(Vec::<u64>::new()));
-
-        let state_for_race = Arc::clone(&state);
-        let crawl_for_race = crawl_id.clone();
-        let map_e1_for_race = map_e1.clone();
-        let p2_for_race = p2.clone();
-        let aborted_rpc = Arc::clone(&aborted);
-        let unprepared_ext = Arc::clone(&unprepared);
-        let published_ext = Arc::clone(&published);
-
-        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
-            "lead",
-            move |method, payload| {
-                if method == PEER_LIST_DOMAINS {
-                    return Ok(serde_json::to_value(ListDomainsResponse {
-                        domains: vec!["alpha.test".to_owned()],
-                    })
-                    .unwrap());
-                }
-                if method == super::PEER_PREPARE_MEMBER {
-                    return Ok(json!({ "ok": true, "prepared_marker": true }));
-                }
-                if method == super::PEER_UNPREPARE_MEMBER {
-                    unprepared_ext
-                        .lock()
-                        .push(payload["run_id"].as_str().unwrap_or_default().to_owned());
-                    return Ok(json!({ "ok": true, "removed": true }));
-                }
-                if method == PEER_PUBLISH_MAP {
-                    if let Some(epoch) = payload["map"]["map_epoch"].as_u64() {
-                        published_ext.lock().push(epoch);
-                    }
-                    return Ok(json!({ "ok": true }));
-                }
-                Ok(json!({ "ok": true }))
+    let env = TestEnv::new();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let version = ProductVersion::parse("0.1.0").unwrap();
+    let clock = Clock::system();
+    let crawl_id = RunId::parse("orphan-rebal").unwrap();
+    let p0 = RunId::parse("orphan-rebal-p0").unwrap();
+    let p1 = RunId::parse("orphan-rebal-p1").unwrap();
+    let p2 = RunId::parse("orphan-rebal-p2").unwrap();
+    let map_e1 = PartitionMap::new(
+        1,
+        vec![
+            PartitionSlot {
+                partition: 0,
+                member: "lead".to_owned(),
+                run_id: p0.clone(),
+                peer_address: "lead:9671".to_owned(),
             },
-            move |method, params| {
-                if method == RUN_PROGRESS_READ.name {
-                    let run_id = params["run_id"].as_str().unwrap_or_default();
-                    return Ok(running_progress_json(run_id));
-                }
-                if method == CRAWL_START.name {
-                    // Simulate a concurrent state change right as `new_slot`
-                    // finishes starting on `worker-b`, before Lead commits.
-                    match kind {
-                        RaceKind::EpochBumpDifferentMember => {
-                            let mut slots = map_e1_for_race.slots.clone();
-                            slots.push(PartitionSlot {
-                                partition: 2,
-                                member: "worker-c".to_owned(),
-                                run_id: p2_for_race.clone(),
-                                peer_address: "worker-c:9673".to_owned(),
-                            });
-                            let _ = state_for_race.mutate_known_record(&crawl_for_race, |cur| {
-                                cur.map = PartitionMap::new(2, slots);
-                            });
-                        }
-                        RaceKind::CrawlRemoved => {
-                            let _ = state_for_race.remove_crawl_metadata(&crawl_for_race, None);
-                        }
-                        RaceKind::AlreadyPresentSameSlot => {
-                            let mut slots = map_e1_for_race.slots.clone();
-                            slots.push(PartitionSlot {
-                                partition: 2,
-                                member: "worker-b".to_owned(),
-                                run_id: p2_for_race.clone(),
-                                peer_address: "worker-b:9672".to_owned(),
-                            });
-                            let _ = state_for_race.mutate_known_record(&crawl_for_race, |cur| {
-                                cur.map = PartitionMap::new(2, slots);
-                            });
-                        }
-                    }
-                    return Ok(json!({ "ok": true }));
-                }
-                if method == RUN_ABORT.name {
-                    aborted_rpc
-                        .lock()
-                        .push(params["run_id"].as_str().unwrap_or_default().to_owned());
-                    return Ok(json!({ "ok": true }));
-                }
-                Ok(json!({ "ok": true }))
+            PartitionSlot {
+                partition: 1,
+                member: "worker-a".to_owned(),
+                run_id: p1.clone(),
+                peer_address: "worker-a:9671".to_owned(),
             },
-        ));
+        ],
+    );
+    let start_params: CrawlStartParams = serde_json::from_value(json!({
+        "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
+    }))
+    .unwrap();
 
-        let run_index = RunIndex::of(
-            env.home().join("0.1").join("run-index.sqlite"),
-            &version,
-            None,
-            Arc::clone(&owner),
-        );
-        let ctx = GroupMembershipContext {
-            peer: Arc::clone(&peer),
-            home: Home::new(env.home().to_path_buf()),
-            product_version: version,
-            task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
-            run_index,
-            clock,
-        };
-        let hook = PartitionMembershipHook(Arc::clone(&state));
-        hook.on_member_added("worker-b".to_owned(), "worker-b:9672".to_owned(), ctx)
-            .await;
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.cache_record(PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map: map_e1.clone(),
+        created_at: 100,
+        start_token: None,
+        domain_keys: BTreeMap::new(),
+        start_params: Some(start_params),
+        known_domains: BTreeSet::from(["alpha.test".to_owned()]),
+        departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
+    });
 
-        assert!(
-            published.lock().is_empty(),
-            "stale rebalance must not publish map after conflict"
-        );
-        match kind {
-            RaceKind::EpochBumpDifferentMember => {
-                assert_eq!(
-                    aborted.lock().as_slice(),
-                    &[p2.as_str().to_owned()],
-                    "orphaned new_slot must be aborted on concurrent epoch bump"
-                );
-                assert_eq!(
-                    unprepared.lock().as_slice(),
-                    &[p2.as_str().to_owned()],
-                    "orphaned new_slot must be unprepared on concurrent epoch bump"
-                );
-                let rec = state.get_known(&crawl_id).unwrap();
-                assert_eq!(rec.map.map_epoch, 2);
-                assert_eq!(rec.map.slot(2).unwrap().member, "worker-c");
+    let aborted = Arc::new(Mutex::new(Vec::<String>::new()));
+    let unprepared = Arc::new(Mutex::new(Vec::<String>::new()));
+    let published = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+    let state_for_race = Arc::clone(&state);
+    let crawl_for_race = crawl_id.clone();
+    let map_e1_for_race = map_e1.clone();
+    let p2_for_race = p2.clone();
+    let aborted_rpc = Arc::clone(&aborted);
+    let unprepared_ext = Arc::clone(&unprepared);
+    let published_ext = Arc::clone(&published);
+
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            if method == PEER_LIST_DOMAINS {
+                return Ok(serde_json::to_value(ListDomainsResponse {
+                    domains: vec!["alpha.test".to_owned()],
+                })
+                .unwrap());
             }
-            RaceKind::CrawlRemoved => {
-                assert_eq!(
-                    aborted.lock().as_slice(),
-                    &[p2.as_str().to_owned()],
-                    "orphaned new_slot must be aborted on concurrent crawl removal"
-                );
-                assert_eq!(
-                    unprepared.lock().as_slice(),
-                    &[p2.as_str().to_owned()],
-                    "orphaned new_slot must be unprepared on concurrent crawl removal"
-                );
-                assert!(state.get_known(&crawl_id).is_none());
+            if method == super::PEER_PREPARE_MEMBER {
+                return Ok(json!({ "ok": true, "prepared_marker": true }));
             }
-            RaceKind::AlreadyPresentSameSlot => {
-                assert!(
-                    aborted.lock().is_empty(),
-                    "already-committed (member, run_id) slot must NOT be aborted"
-                );
-                assert!(
-                    unprepared.lock().is_empty(),
-                    "already-committed (member, run_id) slot must NOT be unprepared"
-                );
+            if method == super::PEER_UNPREPARE_MEMBER {
+                unprepared_ext
+                    .lock()
+                    .push(payload["run_id"].as_str().unwrap_or_default().to_owned());
+                return Ok(json!({ "ok": true, "removed": true }));
             }
+            if method == PEER_PUBLISH_MAP {
+                if let Some(epoch) = payload["map"]["map_epoch"].as_u64() {
+                    published_ext.lock().push(epoch);
+                }
+                return Ok(json!({ "ok": true }));
+            }
+            Ok(json!({ "ok": true }))
+        },
+        move |method, params| {
+            if method == RUN_PROGRESS_READ.name {
+                let run_id = params["run_id"].as_str().unwrap_or_default();
+                return Ok(running_progress_json(run_id));
+            }
+            if method == CRAWL_START.name {
+                // Simulate a concurrent state change right as `new_slot`
+                // finishes starting on `worker-b`, before Lead commits.
+                match kind {
+                    OrphanedSlotRaceKind::EpochBumpDifferentMember => {
+                        let mut slots = map_e1_for_race.slots.clone();
+                        slots.push(PartitionSlot {
+                            partition: 2,
+                            member: "worker-c".to_owned(),
+                            run_id: p2_for_race.clone(),
+                            peer_address: "worker-c:9673".to_owned(),
+                        });
+                        let _ = state_for_race.mutate_known_record(&crawl_for_race, |cur| {
+                            cur.map = PartitionMap::new(2, slots);
+                        });
+                    }
+                    OrphanedSlotRaceKind::CrawlRemoved => {
+                        let _ = state_for_race.remove_crawl_metadata(&crawl_for_race, None);
+                    }
+                    OrphanedSlotRaceKind::AlreadyPresentSameSlot => {
+                        let mut slots = map_e1_for_race.slots.clone();
+                        slots.push(PartitionSlot {
+                            partition: 2,
+                            member: "worker-b".to_owned(),
+                            run_id: p2_for_race.clone(),
+                            peer_address: "worker-b:9672".to_owned(),
+                        });
+                        let _ = state_for_race.mutate_known_record(&crawl_for_race, |cur| {
+                            cur.map = PartitionMap::new(2, slots);
+                        });
+                    }
+                }
+                return Ok(json!({ "ok": true }));
+            }
+            if method == RUN_ABORT.name {
+                aborted_rpc
+                    .lock()
+                    .push(params["run_id"].as_str().unwrap_or_default().to_owned());
+                return Ok(json!({ "ok": true }));
+            }
+            Ok(json!({ "ok": true }))
+        },
+    ));
+
+    let run_index = RunIndex::of(
+        env.home().join("0.1").join("run-index.sqlite"),
+        &version,
+        None,
+        Arc::clone(&owner),
+    );
+    let ctx = GroupMembershipContext {
+        peer: Arc::clone(&peer),
+        home: Home::new(env.home().to_path_buf()),
+        product_version: version,
+        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+        run_index,
+        clock,
+    };
+    let hook = PartitionMembershipHook(Arc::clone(&state));
+    hook.on_member_added("worker-b".to_owned(), "worker-b:9672".to_owned(), ctx)
+        .await;
+
+    assert!(
+        published.lock().is_empty(),
+        "stale rebalance must not publish map after conflict"
+    );
+    match kind {
+        OrphanedSlotRaceKind::EpochBumpDifferentMember => {
+            assert_eq!(
+                aborted.lock().as_slice(),
+                &[p2.as_str().to_owned()],
+                "orphaned new_slot must be aborted on concurrent epoch bump"
+            );
+            assert_eq!(
+                unprepared.lock().as_slice(),
+                &[p2.as_str().to_owned()],
+                "orphaned new_slot must be unprepared on concurrent epoch bump"
+            );
+            let rec = state.get_known(&crawl_id).unwrap();
+            assert_eq!(rec.map.map_epoch, 2);
+            assert_eq!(rec.map.slot(2).unwrap().member, "worker-c");
         }
-        owner.stop().await;
+        OrphanedSlotRaceKind::CrawlRemoved => {
+            assert_eq!(
+                aborted.lock().as_slice(),
+                &[p2.as_str().to_owned()],
+                "orphaned new_slot must be aborted on concurrent crawl removal"
+            );
+            assert_eq!(
+                unprepared.lock().as_slice(),
+                &[p2.as_str().to_owned()],
+                "orphaned new_slot must be unprepared on concurrent crawl removal"
+            );
+            assert!(state.get_known(&crawl_id).is_none());
+        }
+        OrphanedSlotRaceKind::AlreadyPresentSameSlot => {
+            assert!(
+                aborted.lock().is_empty(),
+                "already-committed (member, run_id) slot must NOT be aborted"
+            );
+            assert!(
+                unprepared.lock().is_empty(),
+                "already-committed (member, run_id) slot must NOT be unprepared"
+            );
+        }
     }
+    owner.stop().await;
 }

@@ -19,6 +19,7 @@ use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_engine::{CallContext, GroupPeer};
 use goodfetch_frontier::{DomainKeys, host_of};
+use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::run::durability::{
     DURABILITY_BATCH, DURABILITY_FAST, DURABILITY_OFF, DURABILITY_PERIODIC, MEMORY_BUDGET,
@@ -34,12 +35,12 @@ use crate::forwarding::{
     PEER_FORWARD_LINKS,
 };
 use crate::handoff::{
-    PARTITION_FORWARD_INCOMPLETE, PEER_REPORT_INCOMPLETE_FORWARD, PEER_RESOLVE_FORWARD_OWNER,
-    ReportIncompleteForwardRequest, ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
+    PEER_REPORT_INCOMPLETE_FORWARD, PEER_RESOLVE_FORWARD_OWNER, ReportIncompleteForwardRequest,
+    ResolveForwardOwnerReason, ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
     trace_finish_fetch, trace_start_fetch,
 };
 use crate::rendezvous::PartitionMap;
-use crate::store::ForwardingIncompleteRecord;
+use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord};
 use crate::sync::{Mutex, RwLock};
 
 /// Retry backoff when forwarding links to a peer fails transiently.
@@ -216,16 +217,6 @@ impl ForwarderHandle {
         )
     }
 
-    #[cfg(test)]
-    fn new() -> (Arc<Self>, watch::Receiver<ForwarderStop>) {
-        Self::for_target(
-            RunId::parse("test-forwarder-crawl").expect("invariant: valid test crawl id"),
-            0,
-            RunId::parse("test-forwarder-crawl-p0").expect("invariant: valid test run id"),
-            None,
-        )
-    }
-
     pub(super) fn crawl_id(&self) -> &RunId {
         &self.crawl_id
     }
@@ -274,33 +265,25 @@ impl ForwarderHandle {
 
     fn build_incomplete_record(
         &self,
-        reason: &str,
+        reason: ForwardingIncompleteReason,
         message: String,
         undelivered_count: usize,
         domains: BTreeSet<String>,
     ) -> ForwardingIncompleteRecord {
         ForwardingIncompleteRecord {
-            code: PARTITION_FORWARD_INCOMPLETE.to_owned(),
+            code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
             message,
             source_partition: self.source_partition,
             source_run_id: self.source_run_id.clone(),
             undelivered_count: u64::try_from(undelivered_count.max(1)).unwrap_or(u64::MAX),
             domains: domains.into_iter().collect(),
-            reason: reason.to_owned(),
+            reason,
         }
     }
 
     fn record_on_coordinator(&self, record: ForwardingIncompleteRecord) {
         if let Some(coord) = self.coordinator_state.as_ref().and_then(Weak::upgrade) {
             coord.record_incomplete_forward(&self.crawl_id, record);
-        }
-    }
-
-    #[cfg(test)]
-    fn note_enqueued(&self, count: usize) {
-        let mut guard = self.state.lock();
-        if !guard.closed {
-            guard.queued_items = guard.queued_items.saturating_add(count);
         }
     }
 
@@ -317,7 +300,7 @@ impl ForwarderHandle {
                 let domains: BTreeSet<String> =
                     items.iter().map(|i| i.domain_key.clone()).collect();
                 let record = self.build_incomplete_record(
-                    "forwarder_closed",
+                    ForwardingIncompleteReason::ForwarderClosed,
                     format!(
                         "forwarder task exited before {} link(s) could be queued",
                         items.len()
@@ -369,7 +352,7 @@ impl ForwarderHandle {
                     let domains: BTreeSet<String> =
                         items.iter().map(|i| i.domain_key.clone()).collect();
                     let record = self.build_incomplete_record(
-                        "forwarder_closed",
+                        ForwardingIncompleteReason::ForwarderClosed,
                         format!(
                             "forwarder task exited before {} link(s) could be buffered",
                             items.len()
@@ -393,7 +376,7 @@ impl ForwarderHandle {
                 domains.extend(items.iter().map(|i| i.domain_key.clone()));
                 let undelivered = guard.queued_items.max(items.len());
                 let record = self.build_incomplete_record(
-                    "overflow_inbox_full",
+                    ForwardingIncompleteReason::OverflowInboxFull,
                     format!(
                         "forwarder overflow inbox exceeded {MAX_OVERFLOW_INBOX_ITEMS}-item cap with {undelivered} undelivered link(s)"
                     ),
@@ -441,7 +424,7 @@ impl ForwarderHandle {
                 let domains: BTreeSet<String> =
                     items.iter().map(|i| i.domain_key.clone()).collect();
                 let record = self.build_incomplete_record(
-                    "forwarder_closed",
+                    ForwardingIncompleteReason::ForwarderClosed,
                     format!(
                         "forwarder task exited before {} link(s) could be sent",
                         items.len()
@@ -954,7 +937,7 @@ impl OutboxStore {
 /// links exceeding in-memory `CreditWindow` or memory-budget bounds (#4478).
 #[derive(Clone, Debug)]
 pub(super) struct SpillFailure {
-    pub(super) reason: &'static str,
+    pub(super) reason: ForwardingIncompleteReason,
     pub(super) detail: String,
     pub(super) dropped_count: usize,
     pub(super) dropped_domains: BTreeSet<String>,
@@ -1093,7 +1076,7 @@ impl ForwardOutbox {
                     self.unpersisted_loaded.remove(&seq);
                 }
                 Err(SpillFailure {
-                    reason: "outbox_spill_failed",
+                    reason: ForwardingIncompleteReason::OutboxSpillFailed,
                     detail: format!(
                         "failed spilling {persist_count} overflow forwarded link(s) to outbox: {error}"
                     ),
@@ -1199,7 +1182,7 @@ impl ForwardOutbox {
         }
         let Some(store) = self.store.as_ref() else {
             return Err(SpillFailure {
-                reason: "outbox_spill_failed",
+                reason: ForwardingIncompleteReason::OutboxSpillFailed,
                 detail: format!(
                     "outbox expected {} spilled link(s) with no spill store configured",
                     self.spilled_count
@@ -1217,7 +1200,7 @@ impl ForwardOutbox {
             .read_unloaded(self.loaded_seqs.clone(), limit)
             .await
             .map_err(|error| SpillFailure {
-                reason: "outbox_spill_failed",
+                reason: ForwardingIncompleteReason::OutboxSpillFailed,
                 detail: format!(
                     "failed reloading {} spilled forwarded link(s) from outbox: {error}",
                     self.spilled_count
@@ -1227,7 +1210,7 @@ impl ForwardOutbox {
             })?;
         if rows.is_empty() {
             return Err(SpillFailure {
-                reason: "outbox_spill_failed",
+                reason: ForwardingIncompleteReason::OutboxSpillFailed,
                 detail: format!(
                     "outbox expected {} spilled link(s) but SQLite returned no unloaded rows",
                     self.spilled_count
@@ -1479,7 +1462,7 @@ impl ForwardOutbox {
                 Ok(())
             }
             Err(error) => Err(SpillFailure {
-                reason: "outbox_spill_failed",
+                reason: ForwardingIncompleteReason::OutboxSpillFailed,
                 detail: format!(
                     "failed flushing {count} forwarded link(s) to outbox during forwarder replacement: {error}"
                 ),
@@ -1500,16 +1483,6 @@ impl ForwardOutbox {
 
     pub(super) fn has_spilled(&self) -> bool {
         self.spilled_count > 0
-    }
-
-    #[cfg(test)]
-    pub(super) fn spilled_count(&self) -> usize {
-        self.spilled_count
-    }
-
-    #[cfg(test)]
-    pub(super) fn in_memory_bytes(&self) -> usize {
-        self.in_memory_bytes
     }
 }
 
@@ -1546,7 +1519,7 @@ enum LocalHandled {
 }
 
 enum LocalFatal {
-    Incomplete(String, String),
+    Incomplete(ForwardingIncompleteReason, String),
     Spill(SpillFailure),
 }
 
@@ -1622,9 +1595,10 @@ async fn handle_local_items(
             tracing::debug!(%detail, "local Partition busy/fenced for reclassified links; retrying");
             Ok(LocalHandled::Retryable(detail))
         }
-        LocalAdmitOutcome::Failed(detail) => {
-            Err(LocalFatal::Incomplete("no_live_owner".to_owned(), detail))
-        }
+        LocalAdmitOutcome::Failed(detail) => Err(LocalFatal::Incomplete(
+            ForwardingIncompleteReason::NoLiveOwner,
+            detail,
+        )),
         LocalAdmitOutcome::LocalEnded(detail) => {
             match refresh_ownership_for_target(outbox, ctx.target.local_partition, map, ctx).await {
                 RefreshOutcome::Refreshed => {
@@ -1644,9 +1618,10 @@ async fn handle_local_items(
                         Ok(LocalHandled::Retryable(detail))
                     }
                 }
-                RefreshOutcome::TerminalNoLiveOwner(term) => {
-                    Err(LocalFatal::Incomplete("no_live_owner".to_owned(), term))
-                }
+                RefreshOutcome::TerminalNoLiveOwner(term) => Err(LocalFatal::Incomplete(
+                    ForwardingIncompleteReason::NoLiveOwner,
+                    term,
+                )),
                 RefreshOutcome::Retryable(retry) => {
                     tracing::debug!(%detail, %retry, "ended local Partition owner refresh retryable");
                     Ok(LocalHandled::Retryable(retry))
@@ -1663,7 +1638,7 @@ async fn report_local_fatal(
 ) {
     match fatal {
         LocalFatal::Incomplete(reason, detail) => {
-            report_incomplete_outcome(outbox, &reason, detail, ctx).await;
+            report_incomplete_outcome(outbox, reason, detail, ctx).await;
         }
         LocalFatal::Spill(err) => {
             report_spill_failure(outbox, err, ctx).await;
@@ -1689,7 +1664,7 @@ async fn report_spill_failure(
 
 async fn report_incomplete_outcome(
     outbox: &mut ForwardOutbox,
-    reason: &str,
+    reason: ForwardingIncompleteReason,
     detail: String,
     ctx: &ForwarderDrainContext<'_>,
 ) {
@@ -1698,7 +1673,7 @@ async fn report_incomplete_outcome(
 
 async fn report_incomplete_outcome_with_extra(
     outbox: &mut ForwardOutbox,
-    reason: &str,
+    reason: ForwardingIncompleteReason,
     detail: String,
     extra_undelivered: usize,
     extra_domains: BTreeSet<String>,
@@ -1714,13 +1689,13 @@ async fn report_incomplete_outcome_with_extra(
     let mut domains: BTreeSet<String> = outbox.all_unacked_domains().await.into_iter().collect();
     domains.extend(extra_domains);
     let record = ForwardingIncompleteRecord {
-        code: PARTITION_FORWARD_INCOMPLETE.to_owned(),
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
         message: detail,
         source_partition: ctx.target.local_partition,
         source_run_id: ctx.target.local_run_id.clone(),
         undelivered_count: undelivered,
         domains: domains.into_iter().collect(),
-        reason: reason.to_owned(),
+        reason,
     };
     tracing::warn!(
         crawl_id = %ctx.target.crawl_id,
@@ -1800,8 +1775,10 @@ async fn refresh_ownership_for_target(
             latest_map = updated_map;
         }
         if resp.owner.is_none() {
-            let reason = resp.reason.as_deref().unwrap_or("handoff_unavailable");
-            if reason == "no_live_owner" {
+            let reason = resp
+                .reason
+                .unwrap_or(ResolveForwardOwnerReason::HandoffUnavailable);
+            if reason == ResolveForwardOwnerReason::NoLiveOwner {
                 return RefreshOutcome::TerminalNoLiveOwner(format!(
                     "no live Partition remains to accept forwarded links for `{domain_key}` after Partition {target} ended"
                 ));
@@ -2009,7 +1986,7 @@ async fn handle_cancelled_drain(
         return DrainOutcome::TerminalIncomplete;
     }
     if outbox.has_unacked() {
-        report_incomplete_outcome(outbox, "cancelled", detail, ctx).await;
+        report_incomplete_outcome(outbox, ForwardingIncompleteReason::Cancelled, detail, ctx).await;
     }
     DrainOutcome::Cancelled
 }
@@ -2145,7 +2122,7 @@ pub(super) async fn drain_outbound_windows(
         if let Some(detail) = stalls.earliest_expired(ctx.clock.now()) {
             report_incomplete_outcome(
                 outbox,
-                "deadline_exceeded",
+                ForwardingIncompleteReason::DeadlineExceeded,
                 format!(
                     "forwarding delivery deadline exceeded with {} undelivered link(s): {detail}",
                     outbox.total_unacked_count()
@@ -2169,7 +2146,7 @@ pub(super) async fn drain_outbound_windows(
                     .unwrap_or_else(|| format!("target Partition {target} stalled"));
                 report_incomplete_outcome(
                     outbox,
-                    "deadline_exceeded",
+                    ForwardingIncompleteReason::DeadlineExceeded,
                     format!(
                         "forwarding delivery deadline exceeded with {} undelivered link(s): {detail}",
                         outbox.total_unacked_count()
@@ -2422,8 +2399,13 @@ pub(super) async fn drain_outbound_windows(
                                     }
                                 }
                                 RefreshOutcome::TerminalNoLiveOwner(detail) => {
-                                    report_incomplete_outcome(outbox, "no_live_owner", detail, ctx)
-                                        .await;
+                                    report_incomplete_outcome(
+                                        outbox,
+                                        ForwardingIncompleteReason::NoLiveOwner,
+                                        detail,
+                                        ctx,
+                                    )
+                                    .await;
                                     return DrainOutcome::TerminalIncomplete;
                                 }
                                 RefreshOutcome::Retryable(detail) => {
@@ -2469,7 +2451,7 @@ pub(super) async fn drain_outbound_windows(
         if let Some(detail) = stalls.earliest_expired(now) {
             report_incomplete_outcome(
                 outbox,
-                "deadline_exceeded",
+                ForwardingIncompleteReason::DeadlineExceeded,
                 format!(
                     "forwarding delivery deadline exceeded with {} undelivered link(s): {detail}",
                     outbox.total_unacked_count()
@@ -2510,7 +2492,7 @@ pub(super) async fn drain_outbound_windows(
             if now >= deadline {
                 report_incomplete_outcome(
                     outbox,
-                    "deadline_exceeded",
+                    ForwardingIncompleteReason::DeadlineExceeded,
                     format!(
                         "forwarding delivery deadline exceeded with {} undelivered link(s): no forwarder target could make progress",
                         outbox.total_unacked_count()
@@ -2897,6 +2879,15 @@ mod tests {
             .collect()
     }
 
+    fn test_handle() -> (Arc<ForwarderHandle>, watch::Receiver<ForwarderStop>) {
+        ForwarderHandle::for_target(
+            RunId::parse("test-forwarder-crawl").expect("invariant: valid test crawl id"),
+            0,
+            RunId::parse("test-forwarder-crawl-p0").expect("invariant: valid test run id"),
+            None,
+        )
+    }
+
     fn test_map(epoch: u64, slots: Vec<PartitionSlot>) -> PartitionMap {
         PartitionMap::new(epoch, slots)
     }
@@ -2937,7 +2928,7 @@ mod tests {
         )
         .await;
         if let Some(items) = enqueue_items {
-            handle.note_enqueued(items.len());
+            assert!(handle.try_begin_enqueue(&items));
             let local = outbox.enqueue(items, fixture.map, 0).await.unwrap();
             assert_eq!(local.len(), 0);
         } else {
@@ -3019,7 +3010,7 @@ mod tests {
             |_, _| Ok(json!({ "ok": true })),
         ));
 
-        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (handle, cancel_rx) = test_handle();
         let (outcome, _outbox) = run_drain_fixture(
             DrainFixture {
                 crawl_id: "fwd-lost-reply",
@@ -3116,7 +3107,7 @@ mod tests {
             |_, _| Ok(json!({ "ok": true })),
         ));
 
-        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (handle, cancel_rx) = test_handle();
         let (outcome, _outbox) = run_drain_fixture(
             DrainFixture {
                 crawl_id: "fwd-ended-owner",
@@ -3175,7 +3166,7 @@ mod tests {
                     return Ok(serde_json::to_value(ResolveForwardOwnerResponse {
                         map: Some(map_for_peer.clone()),
                         owner: None,
-                        reason: Some("no_live_owner".to_owned()),
+                        reason: Some(ResolveForwardOwnerReason::NoLiveOwner),
                     })
                     .unwrap());
                 }
@@ -3189,7 +3180,7 @@ mod tests {
             |_, _| Ok(json!({ "ok": true })),
         ));
 
-        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (handle, cancel_rx) = test_handle();
         let (outcome, _outbox) = run_drain_fixture(
             DrainFixture {
                 crawl_id: "fwd-no-live",
@@ -3206,8 +3197,8 @@ mod tests {
         .await;
         assert_eq!(outcome, DrainOutcome::TerminalIncomplete);
         let err = handle.terminal_error().expect("terminal structured error");
-        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
-        assert_eq!(err.reason, "no_live_owner");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
+        assert_eq!(err.reason, ForwardingIncompleteReason::NoLiveOwner);
         assert_eq!(err.undelivered_count, 65);
         assert_eq!(err.domains, vec!["beta.test".to_owned()]);
         let lead_rep = reported.lock().clone().expect("reported to Lead");
@@ -3230,7 +3221,7 @@ mod tests {
         );
         map.domain_overrides.insert("beta.test".to_owned(), 1);
 
-        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (handle, cancel_rx) = test_handle();
         let handle_for_peer = Arc::clone(&handle);
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
             "part-0",
@@ -3260,8 +3251,8 @@ mod tests {
         .await;
         assert_eq!(outcome, DrainOutcome::Cancelled);
         let err = handle.terminal_error().expect("terminal cancel error");
-        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
-        assert_eq!(err.reason, "cancelled");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
+        assert_eq!(err.reason, ForwardingIncompleteReason::Cancelled);
         assert_eq!(err.undelivered_count, 65);
         drop(outbox);
 
@@ -3316,11 +3307,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(
-                outbox.in_memory_bytes(),
-                0,
+                outbox.in_memory_bytes, 0,
                 "zero budget must spill all items to SQLite"
             );
-            assert_eq!(outbox.spilled_count(), 65);
+            assert_eq!(outbox.spilled_count, 65);
             assert_eq!(outbox.total_unacked_count(), 65);
         }
 
@@ -3352,7 +3342,7 @@ mod tests {
             |_, _| Ok(json!({ "ok": true })),
         ));
 
-        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (handle, cancel_rx) = test_handle();
         let (outcome, outbox) = run_drain_fixture(
             DrainFixture {
                 crawl_id: "fwd-spill",
@@ -3418,8 +3408,8 @@ mod tests {
                 .enqueue(forwarded_items(65, "beta.test", 2), &map, 0)
                 .await
                 .unwrap();
-            assert!(outbox_p.in_memory_bytes() <= 2048);
-            assert!(outbox_p.spilled_count() > 0);
+            assert!(outbox_p.in_memory_bytes <= 2048);
+            assert!(outbox_p.spilled_count > 0);
             assert_eq!(outbox_p.total_unacked_count(), 65);
         }
         // 2. Restart recovery under memory budget reloads all 65 into memory.
@@ -3434,7 +3424,7 @@ mod tests {
         )
         .await;
         assert_eq!(recovered_mem.total_unacked_count(), 65);
-        assert_eq!(recovered_mem.spilled_count(), 0);
+        assert_eq!(recovered_mem.spilled_count, 0);
 
         // 3. `durability: off` within memory budget does not write SQLite.
         let env_off = TestEnv::new();
@@ -3452,7 +3442,7 @@ mod tests {
             .enqueue(forwarded_items(10, "beta.test", 2), &map, 0)
             .await
             .unwrap();
-        assert_eq!(outbox_off.spilled_count(), 0);
+        assert_eq!(outbox_off.spilled_count, 0);
         assert!(!env_off.folder().join(FORWARD_OUTBOX_FILE).exists());
         owner.stop().await;
     }
@@ -3510,6 +3500,11 @@ mod tests {
         owner.stop().await;
     }
 
+    /// Covers: error:partition_forward_incomplete
+    #[expect(
+        clippy::doc_markdown,
+        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+    )]
     #[tokio::test]
     async fn overflow_inbox_cap_fails_closed_with_partition_forward_incomplete() {
         let mut map = test_map(
@@ -3522,7 +3517,7 @@ mod tests {
         map.domain_overrides.insert("beta.test".to_owned(), 1);
         // Channel of capacity 1 with unconsumed receiver so the 2nd send overflows.
         let (tx, _rx) = mpsc::channel(1);
-        let (handle, _cancel_rx) = ForwarderHandle::new();
+        let (handle, _cancel_rx) = test_handle();
         let router = LivePartitionRouter {
             local_partition: 0,
             member_name: "part-0".to_owned(),
@@ -3544,8 +3539,8 @@ mod tests {
         let err = handle
             .terminal_error()
             .expect("overflow past 4096 must fail closed with partition_forward_incomplete");
-        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
-        assert_eq!(err.reason, "overflow_inbox_full");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
+        assert_eq!(err.reason, ForwardingIncompleteReason::OverflowInboxFull);
         assert!(err.undelivered_count >= 4097);
         assert_eq!(err.domains, vec!["beta.test".to_owned()]);
         assert_eq!(
@@ -3567,7 +3562,7 @@ mod tests {
         );
         map.domain_overrides.insert("beta.test".to_owned(), 1);
         let (tx, rx) = mpsc::channel(2);
-        let (handle, _cancel_rx) = ForwarderHandle::new();
+        let (handle, _cancel_rx) = test_handle();
         let router = Arc::new(LivePartitionRouter {
             local_partition: 0,
             member_name: "part-0".to_owned(),
@@ -3593,7 +3588,7 @@ mod tests {
         let err = handle
             .terminal_error()
             .expect("post-exit send must surface terminal error");
-        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
 
         // 2. Non-Tokio thread path (`blocking_send -> SendError`).
         let router_bg = Arc::clone(&router);
@@ -3647,7 +3642,7 @@ mod tests {
         let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
         let starter: TaskStarter = (**owner).clone();
         let (tx, rx) = mpsc::channel(4);
-        let (handle, cancel_rx) = ForwarderHandle::new();
+        let (handle, cancel_rx) = test_handle();
         let peer = ack_all_peer();
         let task = ForwarderTask {
             target: ForwarderTarget {
@@ -3760,9 +3755,9 @@ mod tests {
         )
         .await;
         let (tx, mut rx) = mpsc::channel(4);
-        let (handle, mut cancel_rx) = ForwarderHandle::new();
+        let (handle, mut cancel_rx) = test_handle();
         let items = forwarded_items(4097, "beta.test", 1);
-        handle.note_enqueued(items.len());
+        assert!(handle.try_begin_enqueue(&items));
         tx.send(items).await.unwrap();
 
         let clock = Clock::system();
@@ -3782,9 +3777,9 @@ mod tests {
         owner.stop().await;
 
         assert_eq!(outcome, DrainOutcome::TerminalIncomplete);
-        assert_eq!(outbox.spilled_count(), 0);
+        assert_eq!(outbox.spilled_count, 0);
         let err = handle.terminal_error().expect("terminal incomplete error");
-        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
         assert_eq!(err.undelivered_count, 4097);
         assert_eq!(err.domains, vec!["beta.test".to_owned()]);
     }
@@ -3871,8 +3866,8 @@ mod tests {
         .await;
         let mut initial = forwarded_items(3000, "alpha.test", 1);
         initial.extend(forwarded_items(2000, "beta.test", 2));
-        let (handle, mut cancel_rx) = ForwarderHandle::new();
-        handle.note_enqueued(initial.len());
+        let (handle, mut cancel_rx) = test_handle();
+        assert!(handle.try_begin_enqueue(&initial));
         let local = outbox.enqueue(initial, &map_e1, 0).await.unwrap();
         assert_eq!(local.len(), 0);
         assert!(!env.folder().join(FORWARD_OUTBOX_FILE).exists());
@@ -3973,9 +3968,9 @@ mod tests {
         )
         .await;
         let (tx, mut rx) = mpsc::channel(4);
-        let (handle, mut cancel_rx) = ForwarderHandle::new();
+        let (handle, mut cancel_rx) = test_handle();
         let items = forwarded_items(4200, "local.test", 0);
-        handle.note_enqueued(items.len());
+        assert!(handle.try_begin_enqueue(&items));
         tx.send(items).await.unwrap();
 
         let clock = Clock::system();
@@ -4095,8 +4090,8 @@ mod tests {
         .await;
         let mut initial = forwarded_items(128, "alpha.test", 1);
         initial.extend(forwarded_items(5, "beta.test", 2));
-        let (handle, mut cancel_rx) = ForwarderHandle::new();
-        handle.note_enqueued(initial.len());
+        let (handle, mut cancel_rx) = test_handle();
+        assert!(handle.try_begin_enqueue(&initial));
         let local = outbox.enqueue(initial, &map, 0).await.unwrap();
         assert_eq!(local.len(), 0);
 
@@ -4107,8 +4102,7 @@ mod tests {
             for _ in 0..15_u32 {
                 feeder_clock.sleep(Duration::from_millis(100)).await;
                 let batch = forwarded_items(10, "alpha.test", 1);
-                feeder_handle.note_enqueued(batch.len());
-                if tx.send(batch).await.is_err() {
+                if !feeder_handle.try_begin_enqueue(&batch) || tx.send(batch).await.is_err() {
                     break;
                 }
             }
@@ -4130,8 +4124,8 @@ mod tests {
         assert!(elapsed < Duration::from_millis(700), "elapsed: {elapsed:?}");
         assert!(*alpha_acked.lock() >= 158);
         let err = handle.terminal_error().expect("deadline_exceeded error");
-        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
-        assert_eq!(err.reason, "deadline_exceeded");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
+        assert_eq!(err.reason, ForwardingIncompleteReason::DeadlineExceeded);
         assert!(err.domains.contains(&"beta.test".to_owned()));
     }
 
@@ -4187,9 +4181,9 @@ mod tests {
             owner.blocking_threads(),
         )
         .await;
-        let (handle, mut cancel_rx) = ForwarderHandle::new();
+        let (handle, mut cancel_rx) = test_handle();
         let items = forwarded_items(4, "beta.test", 1);
-        handle.note_enqueued(items.len());
+        assert!(handle.try_begin_enqueue(&items));
         let local = outbox.enqueue(items, &map_e1, 0).await.unwrap();
         assert_eq!(local.len(), 0);
         let (_tx, mut rx) = mpsc::channel(4);
@@ -4259,7 +4253,7 @@ mod tests {
                     let mut calls = resolve_calls.lock();
                     *calls += 1;
                     let (owner, reason) = if *calls == 1 {
-                        (None, Some("handoff_unavailable".to_owned()))
+                        (None, Some(ResolveForwardOwnerReason::HandoffUnavailable))
                     } else {
                         (Some(p2_slot.clone()), None)
                     };
@@ -4714,8 +4708,8 @@ mod tests {
             "expected ~10 backoff refreshes across 500ms / 50ms before deadline, got {calls}"
         );
         let err = handle.terminal_error().expect("deadline_exceeded error");
-        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
-        assert_eq!(err.reason, "deadline_exceeded");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE.name);
+        assert_eq!(err.reason, ForwardingIncompleteReason::DeadlineExceeded);
         assert!(err.domains.contains(&"local.test".to_owned()));
     }
 

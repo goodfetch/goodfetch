@@ -31,6 +31,7 @@ goodfetch-sink.workspace = true
 goodfetch-test-support.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true
+rstest.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tracing-subscriber.workspace = true
 goodfetch-dev-workspace-hack.workspace = true

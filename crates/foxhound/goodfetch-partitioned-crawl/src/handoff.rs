@@ -102,10 +102,6 @@ pub const PEER_REPORT_INCOMPLETE_FORWARD: &str = "partition.report_incomplete_fo
 /// for pending outbound count and any terminal incomplete error (#4478).
 pub const PEER_FORWARD_STATUS: &str = "partition.forward_status";
 
-/// Structured error code surfaced when forwarded links cannot be durably
-/// accepted or deduplicated by a live owner Partition (ADR 0054, Q22, #4478).
-pub const PARTITION_FORWARD_INCOMPLETE: &str = "partition_forward_incomplete";
-
 /// Serializable representation of a Wall allowance [`RefetchStopped`] entry
 /// moved with its domain key during Partition handoff or `runs adopt`
 /// (ADRs 0052 and 0054).
@@ -431,6 +427,35 @@ pub struct ResolveForwardOwnerRequest {
     pub known_map_epoch: u64,
 }
 
+/// Machine-readable reason returned by `partition.resolve_owner` when no live
+/// owner slot is immediately ready (ADR 0054, Q22, #4478).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveForwardOwnerReason {
+    /// No live Partition remains in the crawl to accept forwarded links.
+    NoLiveOwner,
+    /// A candidate live Partition exists, but draining state from the ended
+    /// Partition is transiently unavailable; retry under the delivery deadline.
+    HandoffUnavailable,
+}
+
+impl ResolveForwardOwnerReason {
+    /// Snake-case wire representation of this reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoLiveOwner => "no_live_owner",
+            Self::HandoffUnavailable => "handoff_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for ResolveForwardOwnerReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Response for `partition.resolve_owner` (ADR 0054, Q22, #4478).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResolveForwardOwnerResponse {
@@ -440,10 +465,9 @@ pub struct ResolveForwardOwnerResponse {
     /// Resolved live owner Partition slot for `domain_key`, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<PartitionSlot>,
-    /// Machine-readable reason when `owner` is `None` (`"no_live_owner"` or
-    /// `"handoff_unavailable"`).
+    /// Machine-readable reason when `owner` is `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
+    pub reason: Option<ResolveForwardOwnerReason>,
 }
 
 /// Payload for `partition.report_incomplete_forward` (ADR 0054, Q22, #4478).

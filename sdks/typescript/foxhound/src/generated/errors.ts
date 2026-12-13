@@ -277,6 +277,15 @@ export class LeaseLostError extends UnavailableError<"lease_lost"> {
 }
 
 /**
+ * Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete` and the undelivered link count and domains in the error details.
+ */
+export class PartitionForwardIncompleteError extends UnavailableError<"partition_forward_incomplete"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "PartitionForwardIncompleteError", code: "partition_forward_incomplete", group: "unavailable", retryable: false });
+  }
+}
+
+/**
  * The requested Partition count exceeds the number of eligible Group members that can run this crawl. Lower `partitions`, use `auto`, or add eligible Group members.
  */
 export class PartitionsExceedGroupMembersError extends RefusedError<"partitions_exceed_group_members"> {
@@ -578,6 +587,7 @@ export const foxhoundErrorClasses: Readonly<Record<string, ErrorClass>> = {
   label_unhandled: LabelUnhandledError,
   label_unknown: LabelUnknownError,
   lease_lost: LeaseLostError,
+  partition_forward_incomplete: PartitionForwardIncompleteError,
   partitions_exceed_group_members: PartitionsExceedGroupMembersError,
   partitions_need_group: PartitionsNeedGroupError,
   payload_invalid: PayloadInvalidError,
@@ -622,6 +632,7 @@ export type FoxhoundErrorCode =
   | "label_unhandled"
   | "label_unknown"
   | "lease_lost"
+  | "partition_forward_incomplete"
   | "partitions_exceed_group_members"
   | "partitions_need_group"
   | "payload_invalid"
@@ -668,6 +679,7 @@ export type FoxhoundError =
   | LabelUnhandledError
   | LabelUnknownError
   | LeaseLostError
+  | PartitionForwardIncompleteError
   | PartitionsExceedGroupMembersError
   | PartitionsNeedGroupError
   | PayloadInvalidError

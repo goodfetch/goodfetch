@@ -3950,7 +3950,7 @@ fn apply_incomplete_forwards_to_report(
             Value::from(first.undelivered_count),
         );
         details.insert("domains".to_owned(), Value::from(first.domains.clone()));
-        details.insert("reason".to_owned(), Value::from(first.reason.clone()));
+        details.insert("reason".to_owned(), Value::from(first.reason.as_str()));
         report.error = Some(EndingError {
             code: first.code.clone(),
             message: first.message.clone(),

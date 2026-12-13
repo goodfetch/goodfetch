@@ -3319,6 +3319,16 @@
       ]
     },
     {
+      "id": "error:partition_forward_incomplete",
+      "kind": "error",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:partitions_exceed_group_members",
       "kind": "error",
       "area": 3,

@@ -8172,6 +8172,8 @@ fn forward_to_ended_partition_refreshes_deduplicates_and_preserves_refetch_stop(
 /// crawl MUST NOT silently drop them or reopen an ended Partition; `run.report`
 /// must end explicitly `incomplete` with structured error
 /// `partition_forward_incomplete`.
+///
+/// Covers: error:partition_forward_incomplete
 #[test]
 #[expect(
     clippy::too_many_lines,

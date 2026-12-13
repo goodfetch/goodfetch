@@ -100,6 +100,47 @@ pub struct ArchivedPartition {
     pub records: BTreeMap<String, Vec<DatasetRecord>>,
 }
 
+/// Machine-readable terminal reason recorded in [`ForwardingIncompleteRecord`]
+/// when forwarded links cannot be durably accepted by a live owner Partition
+/// (ADR 0054, Q22, #4478).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardingIncompleteReason {
+    /// No live Partition remains in the crawl to accept forwarded links.
+    NoLiveOwner,
+    /// The forwarder's delivery deadline expired while a target remained stalled.
+    DeadlineExceeded,
+    /// The forwarder was cancelled while unacknowledged links remained.
+    Cancelled,
+    /// The forwarder task had already exited before links could be queued or sent.
+    ForwarderClosed,
+    /// The bounded overflow inbox exceeded its capacity while the channel was full.
+    OverflowInboxFull,
+    /// Persisting or recovering spilled links in `forward-outbox.sqlite` failed.
+    OutboxSpillFailed,
+}
+
+impl ForwardingIncompleteReason {
+    /// Snake-case wire/detail representation of this terminal reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoLiveOwner => "no_live_owner",
+            Self::DeadlineExceeded => "deadline_exceeded",
+            Self::Cancelled => "cancelled",
+            Self::ForwarderClosed => "forwarder_closed",
+            Self::OverflowInboxFull => "overflow_inbox_full",
+            Self::OutboxSpillFailed => "outbox_spill_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for ForwardingIncompleteReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Structured error recorded when a Partition's link forwarder could not
 /// confirm durable acceptance or deduplication by a live owner Partition
 /// before its deadline or cancellation (ADR 0054, Q22, #4478).
@@ -118,9 +159,8 @@ pub struct ForwardingIncompleteRecord {
     /// Distinct domain keys whose forwarded links could not be delivered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
-    /// Machine-readable terminal reason (`"no_live_owner"`, `"deadline_exceeded"`,
-    /// `"cancelled"`, `"handoff_unavailable"`).
-    pub reason: String,
+    /// Machine-readable terminal reason.
+    pub reason: ForwardingIncompleteReason,
 }
 
 /// Durable record of one Partitioned crawl on the Lead Daemon.

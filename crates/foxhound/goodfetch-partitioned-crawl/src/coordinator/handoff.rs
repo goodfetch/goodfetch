@@ -49,8 +49,8 @@ use crate::handoff::{
     PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN,
     PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PublishMapRequest,
     RemoveMemberMapRequest, RemoveMemberMapResponse, ReportIncompleteForwardRequest,
-    RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse, ResolveForwardOwnerRequest,
-    ResolveForwardOwnerResponse, TransferredRefetchStop, compute_moves,
+    RerouteAdoptedDomainRequest, RerouteAdoptedDomainResponse, ResolveForwardOwnerReason,
+    ResolveForwardOwnerRequest, ResolveForwardOwnerResponse, TransferredRefetchStop, compute_moves,
     delete_refetch_stops_atomic, insert_transferred_refetch_stops_atomic,
     install_ended_domain_snapshot, map_with_added_member, map_without_member,
     read_ended_domain_snapshots, read_partition_records_offline, remove_ended_domain_state,
@@ -995,7 +995,7 @@ async fn retry_pending_ended_owner_handoff(
     Ok(Some(ResolveForwardOwnerResponse {
         map: None,
         owner: None,
-        reason: Some("handoff_unavailable".to_owned()),
+        reason: Some(ResolveForwardOwnerReason::HandoffUnavailable),
     }))
 }
 
@@ -1054,7 +1054,7 @@ async fn drain_and_publish_ended_owner(
         return Ok(Some(ResolveForwardOwnerResponse {
             map: None,
             owner: None,
-            reason: Some("handoff_unavailable".to_owned()),
+            reason: Some(ResolveForwardOwnerReason::HandoffUnavailable),
         }));
     }
     state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
@@ -1102,7 +1102,7 @@ async fn resolve_forward_owner_inner(
             return Ok(ResolveForwardOwnerResponse {
                 map: Some(snapshot.map),
                 owner: None,
-                reason: Some("no_live_owner".to_owned()),
+                reason: Some(ResolveForwardOwnerReason::NoLiveOwner),
             });
         };
 

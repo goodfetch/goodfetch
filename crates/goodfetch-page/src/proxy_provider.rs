@@ -223,6 +223,9 @@ pub(crate) enum OpenError {
     /// `proxy.providers.<name>.zones` was set on a provider other than
     /// `bright_data`.
     ZonesNotSupported,
+    /// `proxy.providers.<name>.sticky_ip_lock` was enabled on a provider other
+    /// than `oxylabs`.
+    StickyIpLockNotSupported,
     /// A hosted adapter's account configuration is missing or invalid.
     Account(String),
 }
@@ -265,14 +268,18 @@ impl ProxyDriver {
     /// # Errors
     ///
     /// [`OpenError`] when `name` names no built-in provider, `zones` is set
-    /// beside a provider other than `bright_data`, or a hosted adapter's
-    /// account configuration is missing.
+    /// beside a provider other than `bright_data`, `sticky_ip_lock` is enabled
+    /// beside a provider other than `oxylabs`, or a hosted adapter's account
+    /// configuration is missing.
     pub(crate) fn open(
         name: &str,
         configuration: &ProxyProviderConfiguration,
     ) -> Result<Self, OpenError> {
         if name != bright_data::NAME && !configuration.zones.is_empty() {
             return Err(OpenError::ZonesNotSupported);
+        }
+        if name != oxylabs::NAME && configuration.sticky_ip_lock {
+            return Err(OpenError::StickyIpLockNotSupported);
         }
         Ok(match name {
             list::NAME => Self::new(name, list::List::new(configuration), None),

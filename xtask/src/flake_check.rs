@@ -331,6 +331,60 @@ fn default_base_seed() -> u64 {
     u64::try_from(now.as_millisecond()).unwrap_or(1)
 }
 
+/// Builds one isolated single-test runner [`Command`] (without JUnit replay
+/// verification files) for profiling or custom execution in a given `root`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-test replay command builder mirrors run_once_verified inputs"
+)]
+pub(crate) fn build_replay_command(
+    runner: Runner,
+    test: &TestId,
+    root: &Path,
+    cargo: &std::ffi::OsStr,
+    cargo_profile: Option<&str>,
+    order_seed: u64,
+    entropy_seed: u64,
+    iteration: u32,
+    test_tools: Option<&Path>,
+    phase_env: Option<&PhaseEnv>,
+    swarm_t3: bool,
+) -> Command {
+    let existing_rustflags = std::env::var("RUSTFLAGS").ok();
+    let existing_encoded_rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    let existing_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    let cargo_env = CargoEnv {
+        rustflags: existing_rustflags.as_deref(),
+        encoded_rustflags: existing_encoded_rustflags.as_deref(),
+        target_dir: existing_target_dir.as_deref(),
+    };
+    let mut command = build_command_with_junit(
+        runner,
+        test,
+        root,
+        cargo,
+        cargo_profile,
+        order_seed,
+        cargo_env,
+        swarm_t3,
+        None,
+    );
+    command
+        .current_dir(root)
+        .env("GOODFETCH_ORDER_SEED", order_seed.to_string())
+        .env("GOODFETCH_TEST_SEED", entropy_seed.to_string())
+        .env("GOODFETCH_FLAKE_CHECK_ITERATION", iteration.to_string())
+        .env("GOODFETCH_TEST_SUITE", "pre-merge");
+    if let Some(manifest) = test_tools {
+        command.env("GOODFETCH_TEST_TOOLS", manifest);
+    }
+    wrap_command_for_phase_env(
+        command,
+        phase_env,
+        probe_systemd_scope_for_phase_env(phase_env),
+    )
+}
+
 /// Runs one isolated replay iteration and requires fresh JUnit XML positive
 /// proof that the intended test case actually executed (`F-12`).
 #[expect(

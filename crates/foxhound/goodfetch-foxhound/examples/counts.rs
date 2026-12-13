@@ -2396,80 +2396,95 @@ fn main() {
         }
         return;
     }
-    let (counted, shared) = run_cells(planted, watched);
-    if planted.is_none() && !matches!(watched, Watched::Traced { .. }) {
-        f6_sink::verify_all_with_negative_self_checks();
-    }
+    let crawl_planted = planted.filter(|row| !f6_sink::is_row(row));
+    let (counted, shared) = run_cells(crawl_planted, watched);
+    let f6_measured = if matches!(watched, Watched::Traced { .. }) {
+        None
+    } else if planted.is_none() {
+        Some(f6_sink::verify_all_with_negative_self_checks())
+    } else {
+        Some(f6_sink::measure(planted))
+    };
     let default = &counted[0];
     for cell in &counted {
         assert_removes(cell, default);
-        let counts = counts_of(cell);
-        let off = cell.name == OFF_CELL;
-        let undelegated = takes_permits_in_file(cell.name);
-        let batched = matches!(cell.level, DURABILITY_BATCH | DURABILITY_OFF);
-        let full = cell.level == DURABILITY_FULL;
-        let leases = cell.attempts + cell.sitemaps;
-        let (stages, hook_calls) = hook_units(cell.name, cell.pages);
-        let units = json!({
-            // A handler's navigation beside its page is a page too: the
-            // document tier fetched and analysed it, though it keeps no
-            // Record.
-            "pages": cell.pages + cell.besides,
-            "added_pages": cell.added_pages,
-            "records": if cell.name == RECORDS_OFF_CELL { 0 } else { cell.pages },
-            "stages": stages,
-            "hook_calls": hook_calls,
-            "links_batches": if cell.handler { 0 } else { cell.pages },
-            "hops": cell.hops,
-            // Each of the site's redirects leads straight to a page: a
-            // chain of one hop.
-            "chains": cell.hops,
-            "sitemaps": cell.sitemaps,
-            "payloads": u64::from(cell.frontier),
-            "attempts": cell.attempts,
-            "attempts_ended": cell.attempts + cell.sitemaps,
-            "second_copies": cell.besides,
-            "runs": RUNS,
-            "engines": RUNS,
-            "effects": EFFECTS,
-            "entries": cell.entries,
-            "permits": cell.requests,
-            "requests": cell.requests,
-            "origins": origins(cell.name),
-            "off_attempts": if off { cell.attempts } else { 0 },
-            "private_attempts": if private(cell.name) { cell.attempts } else { 0 },
-            "undelegated_attempts": if undelegated { cell.attempts } else { 0 },
-            "shared_attempts": 0,
-            "delegations": cell.count(Row::PolitenessDelegations),
-            "learning_off_pages": if cell.name == LEARNING_OFF { cell.pages } else { 0 },
-            "batched_pages": if batched { cell.pages } else { 0 },
-            "batched_leases": if batched && !cell.spills() { leases } else { 0 },
-            "spilled_leases": if batched && cell.spills() { leases } else { 0 },
-            "held_links_batches": if batched && !cell.spills() && !cell.handler {
-                cell.pages
-            } else {
-                0
-            },
-            "revisits": if is_continuous(cell.name) { cell.pages / 2 } else { 0 },
-            "unchanged_outcomes": if is_continuous(cell.name) { cell.unchanged_outcomes } else { 0 },
-            "changed_outcomes": if is_continuous(cell.name) { cell.changed_outcomes } else { 0 },
-            "full_pages": if full { cell.pages } else { 0 },
-        });
-        let (baseline_units, baseline_counts) = baseline_json(cell.baseline.as_ref());
-        let printed = json!({
-            "cell": cell.name,
-            "units": units,
-            "counts": counts,
-            "baseline_units": baseline_units,
-            "baseline_counts": baseline_counts,
-            "vfs_files": cell.vfs_files,
-            "setup_syncs": cell.setup_syncs,
-        });
+        let printed = cell_json(cell);
         println!("{printed}");
-        if let Some(shared) = shared.as_ref().filter(|_| cell.name == default.name) {
-            println!("{}", shared_line(&printed, shared));
+        if cell.name == default.name {
+            if let Some(shared) = shared.as_ref() {
+                println!("{}", shared_line(&printed, shared));
+            }
+            if let Some(f6) = f6_measured.as_ref() {
+                println!("{}", f6_sink::cell_line(&printed, f6));
+            }
         }
     }
+}
+
+fn cell_json(cell: &Counted) -> Value {
+    let counts = counts_of(cell);
+    let off = cell.name == OFF_CELL;
+    let undelegated = takes_permits_in_file(cell.name);
+    let batched = matches!(cell.level, DURABILITY_BATCH | DURABILITY_OFF);
+    let full = cell.level == DURABILITY_FULL;
+    let leases = cell.attempts + cell.sitemaps;
+    let (stages, hook_calls) = hook_units(cell.name, cell.pages);
+    let units = json!({
+        // A handler's navigation beside its page is a page too: the
+        // document tier fetched and analysed it, though it keeps no
+        // Record.
+        "pages": cell.pages + cell.besides,
+        "added_pages": cell.added_pages,
+        "records": if cell.name == RECORDS_OFF_CELL { 0 } else { cell.pages },
+        "stages": stages,
+        "hook_calls": hook_calls,
+        "links_batches": if cell.handler { 0 } else { cell.pages },
+        "hops": cell.hops,
+        // Each of the site's redirects leads straight to a page: a
+        // chain of one hop.
+        "chains": cell.hops,
+        "sitemaps": cell.sitemaps,
+        "payloads": u64::from(cell.frontier),
+        "attempts": cell.attempts,
+        "attempts_ended": cell.attempts + cell.sitemaps,
+        "second_copies": cell.besides,
+        "runs": RUNS,
+        "engines": RUNS,
+        "effects": EFFECTS,
+        "entries": cell.entries,
+        "permits": cell.requests,
+        "requests": cell.requests,
+        "origins": origins(cell.name),
+        "off_attempts": if off { cell.attempts } else { 0 },
+        "private_attempts": if private(cell.name) { cell.attempts } else { 0 },
+        "undelegated_attempts": if undelegated { cell.attempts } else { 0 },
+        "shared_attempts": 0,
+        "delegations": cell.count(Row::PolitenessDelegations),
+        "learning_off_pages": if cell.name == LEARNING_OFF { cell.pages } else { 0 },
+        "batched_pages": if batched { cell.pages } else { 0 },
+        "batched_leases": if batched && !cell.spills() { leases } else { 0 },
+        "spilled_leases": if batched && cell.spills() { leases } else { 0 },
+        "held_links_batches": if batched && !cell.spills() && !cell.handler {
+            cell.pages
+        } else {
+            0
+        },
+        "revisits": if is_continuous(cell.name) { cell.pages / 2 } else { 0 },
+        "unchanged_outcomes": if is_continuous(cell.name) { cell.unchanged_outcomes } else { 0 },
+        "changed_outcomes": if is_continuous(cell.name) { cell.changed_outcomes } else { 0 },
+        "full_pages": if full { cell.pages } else { 0 },
+        "batches": 0,
+    });
+    let (baseline_units, baseline_counts) = baseline_json(cell.baseline.as_ref());
+    json!({
+        "cell": cell.name,
+        "units": units,
+        "counts": counts,
+        "baseline_units": baseline_units,
+        "baseline_counts": baseline_counts,
+        "vfs_files": cell.vfs_files,
+        "setup_syncs": cell.setup_syncs,
+    })
 }
 
 /// Measures a shorter-crawl baseline `(N1, C(N1))` for `cell`.
@@ -2689,6 +2704,7 @@ fn counts_of(cell: &Counted) -> Map<String, Value> {
     );
     let early = cell.count(Row::RunBatches);
     counts.insert(BATCHES.to_owned(), json!(early));
+    counts.insert(f6_sink::F6_POSTGRES_ROUND_TRIPS.to_owned(), json!(0));
     counts
 }
 
@@ -2724,10 +2740,17 @@ mod f6_sink {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
 
-    const F6_OPENS: &str = "F6.opens";
-    const F6_TRANSACTIONS: &str = "F6.transactions";
-    const F6_WRITER_READS: &str = "F6.writer_reads";
-    const F6_POSTGRES_ROUND_TRIPS: &str = "F6.postgres_round_trips_per_batch";
+    pub(super) const F6_OPENS: &str = "F6.opens";
+    pub(super) const F6_TRANSACTIONS: &str = "F6.transactions";
+    pub(super) const F6_WRITER_READS: &str = "F6.writer_reads";
+    pub(super) const F6_POSTGRES_ROUND_TRIPS: &str = "F6.postgres_round_trips_per_batch";
+
+    pub(super) fn is_row(row: &str) -> bool {
+        matches!(
+            row,
+            F6_OPENS | F6_TRANSACTIONS | F6_WRITER_READS | F6_POSTGRES_ROUND_TRIPS
+        )
+    }
 
     const BATCH_SIZE: usize = 8;
     const MEASURED_BATCHES: u64 = 5;
@@ -2744,12 +2767,12 @@ mod f6_sink {
         }
     }
 
-    struct F6Measured {
-        batches: u64,
-        opens: u64,
-        transactions: u64,
-        writer_reads: u64,
-        postgres_round_trips: u64,
+    pub(super) struct F6Measured {
+        pub(super) batches: u64,
+        pub(super) opens: u64,
+        pub(super) transactions: u64,
+        pub(super) writer_reads: u64,
+        pub(super) postgres_round_trips: u64,
     }
 
     fn setup_run_file(writer: &Connection) {
@@ -3493,7 +3516,7 @@ mod f6_sink {
         })
     }
 
-    fn measure(planted: Option<&str>) -> F6Measured {
+    pub(super) fn measure(planted: Option<&str>) -> F6Measured {
         let (opens, transactions, writer_reads) = measure_sqlite_delivery(planted);
         let postgres_round_trips = measure_postgres_round_trips(planted);
         F6Measured {
@@ -3552,8 +3575,8 @@ mod f6_sink {
 
     /// Runs the `F6` counted-work verification and negative self-checks for
     /// all four `F6` rows (panicking if any bound fails or if any planted
-    /// extra unit fails to trip its bound).
-    pub(super) fn verify_all_with_negative_self_checks() {
+    /// extra unit fails to trip its bound), returning the clean measurement.
+    pub(super) fn verify_all_with_negative_self_checks() -> F6Measured {
         let clean = measure(None);
         if let Err(err) = verify_bounds(&clean) {
             panic!("F6 counted-work verification failed: {err}");
@@ -3570,6 +3593,37 @@ mod f6_sink {
                 "F6 negative self-check failed: planting 1 extra unit of {row} did not fail verification"
             );
         }
+        clean
+    }
+
+    /// Formats `f6` as a B1 JSON cell matching every unit and count key of
+    /// `printed` (zeroed for non-F6 rows) so `xtask counts` evaluates all four
+    /// `F6.*` rows directly inside the B1 stream.
+    pub(super) fn cell_line(printed: &serde_json::Value, m: &F6Measured) -> serde_json::Value {
+        let zeroed = |field: &str| -> serde_json::Map<String, serde_json::Value> {
+            printed[field]
+                .as_object()
+                .expect("invariant: a cell prints its counts and units")
+                .keys()
+                .map(|key| (key.clone(), json!(0)))
+                .collect()
+        };
+        let (mut units, mut counts) = (zeroed("units"), zeroed("counts"));
+        units.insert("batches".to_owned(), json!(m.batches));
+        counts.insert(F6_OPENS.to_owned(), json!(m.opens));
+        counts.insert(F6_TRANSACTIONS.to_owned(), json!(m.transactions));
+        counts.insert(F6_WRITER_READS.to_owned(), json!(m.writer_reads));
+        counts.insert(
+            F6_POSTGRES_ROUND_TRIPS.to_owned(),
+            json!(m.postgres_round_trips),
+        );
+        json!({
+            "cell": "f6_sink",
+            "units": units,
+            "counts": counts,
+            "vfs_files": [],
+            "setup_syncs": 0,
+        })
     }
 
     /// Prints the `F6` cell in `xtask counts` JSON line format for `--f6`.

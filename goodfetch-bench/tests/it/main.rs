@@ -8,6 +8,7 @@
 mod ablation;
 mod browser_cdp;
 mod calibrate_baseline;
+mod common;
 mod compare_two_axis_pgo;
 mod core;
 mod extraction;

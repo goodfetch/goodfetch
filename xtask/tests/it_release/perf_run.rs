@@ -377,3 +377,142 @@ esac
         shadow.stderr
     );
 }
+
+fn setup_size_limit_workspace() -> (Workspace, std::path::PathBuf) {
+    let workspace = Workspace::from_fixture("empty");
+    let base = workspace.commit_all();
+    let cargo = measuring_cargo(&workspace);
+    let targets: Vec<&str> = MEASURED.iter().map(|(target, _)| *target).collect();
+    let plan = serde_json::json!({
+        "base": base,
+        "head_targets": targets,
+        "base_targets": targets,
+        "target_directory": workspace.path().join("target"),
+    });
+    workspace.write(
+        "target/perf/plan.json",
+        serde_json::to_vec(&plan).unwrap().as_slice(),
+    );
+    workspace.write("target/perf-base-tree/Cargo.toml", b"");
+    workspace.write(".size-limit.json", b"[]");
+    workspace.write("target/perf-base-tree/.size-limit.json", b"[]");
+
+    let expected_modules = std::fs::canonicalize(workspace.path())
+        .unwrap()
+        .join("node_modules");
+    let bin = workspace.path().join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("size-limit");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+set -e
+case ":$NODE_PATH:" in
+  *:{modules}:*) ;;
+  *) echo "missing head node_modules in NODE_PATH: $NODE_PATH" >&2; exit 1 ;;
+esac
+cwd=$(pwd)
+case "$cwd" in
+  */perf-base-tree) side=base ;;
+  *) side=head ;;
+esac
+if [ "${{TEST_SIZE_BREACH:-0}}" = "1" ] && [ "$side" = "head" ]; then
+  printf '[{{"name":"collie-client","passed":false,"size":90000,"sizeLimit":83968}}]\n'
+  exit 1
+fi
+if [ "${{TEST_BASE_BREACH:-0}}" = "1" ] && [ "$side" = "base" ]; then
+  printf '[{{"name":"collie-client","passed":false,"size":90000,"sizeLimit":83968}}]\n'
+  exit 1
+fi
+printf '[{{"name":"collie-client","passed":true,"size":42000,"sizeLimit":83968}}]\n'
+"#,
+            modules = expected_modules.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (workspace, cargo)
+}
+
+#[test]
+fn perf_run_uses_node_path_for_size_limit_and_fails_closed_on_ceiling_breach() {
+    let (workspace, cargo) = setup_size_limit_workspace();
+
+    // 1. Passing size-limit uses NODE_PATH and creates zero node_modules symlinks in base worktree.
+    let passing = workspace.xtask_with_env(
+        &["perf", "run"],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
+        ],
+    );
+    assert_eq!(passing.code, 0, "{}", passing.stderr);
+    assert!(
+        std::fs::symlink_metadata(workspace.path().join("target/perf-base-tree/node_modules"))
+            .is_err(),
+        "perf run must create zero node_modules symlinks in base worktree"
+    );
+
+    // 2. Pre-existing base size-limit ceiling breach must NOT poison a fix PR whose head passes.
+    let base_breaching = workspace.xtask_with_env(
+        &["perf", "run"],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
+            ("TEST_BASE_BREACH", std::ffi::OsStr::new("1")),
+        ],
+    );
+    assert_eq!(
+        base_breaching.code, 0,
+        "base ceiling breach must not abort a fix PR whose head is within ceiling:\n{}",
+        base_breaching.stderr
+    );
+    assert_eq!(base_breaching.findings(), vec![]);
+
+    // 3. Head size-limit ceiling breach still cleans up reference tree, writes
+    //    perf-figures.json and summary, and fails closed via compare() findings.
+    workspace.write("target/perf/reference/Cargo.toml", b"");
+    let summary_path = workspace.path().join("target/junit/perf-summary.md");
+    let breaching = workspace.xtask_with_env(
+        &["perf", "run", "--summary", summary_path.to_str().unwrap()],
+        &[
+            ("CARGO", cargo.as_os_str()),
+            ("GOODFETCH_PERF_JOBS", std::ffi::OsStr::new("16")),
+            ("TEST_SIZE_BREACH", std::ffi::OsStr::new("1")),
+        ],
+    );
+    assert_ne!(
+        breaching.code, 0,
+        "perf run must fail closed when head size-limit breaches its ceiling"
+    );
+    assert!(
+        breaching
+            .findings()
+            .iter()
+            .any(|f| f.kind == "size-limit-ceiling" && f.subject.contains("collie-client")),
+        "expected size-limit-ceiling finding from compare():\nfindings={:?}\nstderr={}",
+        breaching.findings(),
+        breaching.stderr
+    );
+    assert!(
+        !workspace.path().join("target/perf/reference").exists(),
+        "head ceiling breach must still remove target/perf/reference worktree"
+    );
+    assert!(
+        workspace
+            .path()
+            .join("target/junit/perf-figures.json")
+            .is_file(),
+        "head ceiling breach must still write target/junit/perf-figures.json"
+    );
+    assert!(
+        summary_path.is_file(),
+        "head ceiling breach must still write summary file"
+    );
+    assert!(
+        std::fs::symlink_metadata(workspace.path().join("target/perf-base-tree/node_modules"))
+            .is_err(),
+        "perf run must create zero node_modules symlinks even when size-limit fails"
+    );
+}

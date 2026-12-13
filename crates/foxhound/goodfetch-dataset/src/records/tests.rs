@@ -489,3 +489,139 @@ fn warm_search_index_commits_nothing_leaves_index_empty_and_skips_missing_or_pop
         .unwrap();
     assert_eq!(found, 1);
 }
+
+#[test]
+fn a_commit_masks_secrets_in_the_search_index_and_excludes_keys_and_booleans() {
+    use goodfetch_counted_work::{CountedWork, Row};
+    use goodfetch_engine::mask::{Masks, Reach, Redaction};
+    use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
+
+    let env = TestEnv::new();
+    let connection = run_file(&env.home().join("run"));
+    let datasets = crate::Datasets::declare(&[DatasetDeclaration {
+        name: "pages".to_owned(),
+        schema: None,
+        key: Vec::new(),
+    }])
+    .unwrap();
+    datasets.record(&connection).unwrap();
+    let masks = Masks::new();
+    let run_mask = masks.for_run(Redaction::On);
+    run_mask.join("api_token", &"supersecretcanaryvalue".into(), Reach::Value);
+    let work = CountedWork::default();
+    let checked = datasets
+        .check_pushed(
+            "pages",
+            vec![
+                RecordData::of(&serde_json::json!({
+                    "onlykeyname": "visibleword",
+                    "token_field": "prefix supersecretcanaryvalue suffix",
+                    "flag": true,
+                    "absent": null,
+                    "price": 19.5,
+                    "precise": 1.234_567_890_123_4
+                }))
+                .unwrap(),
+            ],
+            &work,
+        )
+        .unwrap();
+    let at = point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap();
+    let provenance = provenance();
+
+    super::commit(
+        &connection,
+        super::Committing {
+            request_id: "9",
+            url: "https://shop.test/",
+            at: &at,
+            provenance: &provenance,
+            masks: &masks,
+            work: &work,
+            index: true,
+        },
+        &checked,
+    )
+    .unwrap();
+
+    let count = |term: &str| -> i64 {
+        connection
+            .query_row(
+                "SELECT count(*) FROM record_search WHERE record_search MATCH ?1",
+                [term],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(count("supersecretcanaryvalue"), 0);
+    assert_eq!(count("onlykeyname"), 0);
+    assert_eq!(count("true"), 0);
+    assert_eq!(count("null"), 0);
+    assert_eq!(count("visibleword"), 1);
+    assert_eq!(count("api_token"), 1);
+    assert_eq!(count("19"), 1);
+    assert_eq!(count("2345678901234"), 1);
+    assert_eq!(count("2345678901234001"), 0);
+    assert_eq!(work.read(Row::RecordSerializations), 1);
+    assert_eq!(work.read(Row::RecordDeepCopies), 0);
+    assert_eq!(work.read(Row::RecordConstantLookups), 0);
+}
+
+#[test]
+fn a_commit_with_no_indexable_scalars_still_inserts_its_search_row() {
+    use goodfetch_counted_work::CountedWork;
+    use goodfetch_engine::mask::Masks;
+    use goodfetch_protocol::foxhound::dataset::{DatasetDeclaration, RecordData};
+
+    let env = TestEnv::new();
+    let connection = run_file(&env.home().join("run"));
+    let datasets = crate::Datasets::declare(&[DatasetDeclaration {
+        name: "pages".to_owned(),
+        schema: None,
+        key: Vec::new(),
+    }])
+    .unwrap();
+    datasets.record(&connection).unwrap();
+    let work = CountedWork::default();
+    let checked = datasets
+        .check_pushed(
+            "pages",
+            vec![
+                RecordData::of(&serde_json::json!({
+                    "flag": true,
+                    "other": false,
+                    "empty": null,
+                    "nested": []
+                }))
+                .unwrap(),
+            ],
+            &work,
+        )
+        .unwrap();
+    let at = point_in_time::from_rfc3339("2026-01-05T09:00:00Z").unwrap();
+    let provenance = provenance();
+
+    super::commit(
+        &connection,
+        super::Committing {
+            request_id: "9",
+            url: "https://shop.test/",
+            at: &at,
+            provenance: &provenance,
+            masks: &Masks::new(),
+            work: &work,
+            index: true,
+        },
+        &checked,
+    )
+    .unwrap();
+
+    let rows: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM record_search WHERE dataset = 'pages' AND number = 3",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+}

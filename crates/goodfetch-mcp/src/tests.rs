@@ -697,16 +697,330 @@ fn traceparent_and_tracestate_propagate_to_engine_meta_without_baggage() {
 
 #[test]
 fn screenshot_result_includes_image_content_block() {
+    let raw_b64 = "iVBORw0KGgo=";
     let result = crate::projection::success_tool_result(json!({
+        "mime_type": "image/png",
+        "data": raw_b64,
+        "resource_uri": "goodfetch://runs/r1/artifacts/shot.png",
+        "width": 1280,
+        "height": 720
+    }));
+    assert_eq!(result.content.len(), 2);
+    let text_block = result.content[0]
+        .as_text()
+        .expect("first content block must be compact JSON text");
+    assert!(
+        !text_block.text.contains(raw_b64),
+        "text block must contain zero raw base64 bytes, got: {}",
+        text_block.text
+    );
+    let parsed_text: Value =
+        serde_json::from_str(&text_block.text).expect("text block must be valid compact JSON");
+    let text_obj = parsed_text
+        .as_object()
+        .expect("text block JSON must be an object");
+    assert_eq!(text_obj.get("bytes"), Some(&json!(8)));
+    assert_eq!(text_obj.get("mime_type"), Some(&json!("image/png")));
+    assert_eq!(text_obj.get("omitted_base64"), Some(&json!(true)));
+    assert_eq!(
+        text_obj.get("resource_uri"),
+        Some(&json!("goodfetch://runs/r1/artifacts/shot.png"))
+    );
+    assert!(text_obj.get("data").is_none());
+    assert!(text_obj.get("base64").is_none());
+
+    let structured = result
+        .structured_content
+        .as_ref()
+        .expect("structuredContent must remain populated");
+    assert_eq!(structured, &parsed_text);
+    assert!(
+        !serde_json::to_string(structured)
+            .expect("structured serializes")
+            .contains(raw_b64),
+        "structuredContent must contain zero raw base64 bytes"
+    );
+
+    assert!(matches!(
+        &result.content[1],
+        ContentBlock::Image(img) if img.mime_type == "image/png" && img.data == raw_b64
+    ));
+}
+
+#[test]
+fn screenshot_nested_object_deduplicates_base64_and_omits_optional_uri_when_absent() {
+    let raw_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    let result = crate::projection::success_tool_result(json!({
+        "url": "https://example.test/checkout",
+        "screenshot": {
+            "content_type": "image/jpeg",
+            "base64": raw_b64
+        }
+    }));
+    assert_eq!(result.content.len(), 2);
+    let text_block = result.content[0].as_text().expect("text block present");
+    assert!(!text_block.text.contains(raw_b64));
+    let parsed: Value = serde_json::from_str(&text_block.text).expect("valid JSON");
+    let nested = parsed
+        .get("screenshot")
+        .and_then(Value::as_object)
+        .expect("nested screenshot object preserved");
+    assert_eq!(nested.get("bytes"), Some(&json!(24)));
+    assert_eq!(nested.get("mime_type"), Some(&json!("image/jpeg")));
+    assert_eq!(nested.get("omitted_base64"), Some(&json!(true)));
+    assert!(nested.get("resource_uri").is_none());
+    assert!(nested.get("base64").is_none());
+    assert!(nested.get("data").is_none());
+    assert_eq!(result.structured_content.as_ref(), Some(&parsed));
+    assert!(matches!(
+        &result.content[1],
+        ContentBlock::Image(img) if img.mime_type == "image/jpeg" && img.data == raw_b64
+    ));
+}
+
+#[test]
+fn failed_capture_never_projects_screenshot_image_or_omitted_summary() {
+    let failed_payload = json!({
+        "ok": false,
+        "error": "capture timed out",
+        "mime_type": "image/png",
+        "data": "iVBORw0KGgo="
+    });
+    let result = crate::projection::success_tool_result(failed_payload);
+    assert_eq!(
+        result.content.len(),
+        1,
+        "failed capture must not attach an image content block"
+    );
+    let parsed: Value =
+        serde_json::from_str(&result.content[0].as_text().unwrap().text).expect("valid JSON");
+    assert!(
+        parsed.get("omitted_base64").is_none(),
+        "failed capture must not synthesize omitted_base64 summary"
+    );
+    assert!(
+        parsed.get("data").is_none(),
+        "failed capture must not leak raw capture bytes in JSON projection"
+    );
+    assert_eq!(result.structured_content.as_ref(), Some(&parsed));
+}
+
+#[test]
+fn non_image_failed_result_preserves_data_and_base64_while_stripping_inline_images_and_nested_screenshots()
+ {
+    use crate::projection::{success_tool_result, verify_zero_inline_base64_in_json};
+
+    // 1. Non-image failed payload must keep its structured `data` and non-image `base64` fields.
+    let non_image = success_tool_result(json!({
+        "ok": false,
+        "error": "validation failed",
+        "data": { "rows": 3 },
+        "base64": "plain-non-image-label"
+    }));
+    assert_eq!(non_image.content.len(), 1);
+    let non_image_parsed: Value =
+        serde_json::from_str(&non_image.content[0].as_text().unwrap().text).expect("valid JSON");
+    assert_eq!(non_image_parsed.get("data"), Some(&json!({ "rows": 3 })));
+    assert_eq!(
+        non_image_parsed.get("base64"),
+        Some(&json!("plain-non-image-label"))
+    );
+    assert_eq!(
+        non_image.structured_content.as_ref(),
+        Some(&non_image_parsed)
+    );
+    verify_zero_inline_base64_in_json(&non_image)
+        .expect("non-image failed payload passes inline base64 guard");
+
+    // 2. Failed payload with an inline `data:image/...;base64,` URI strips that field even without mime_type.
+    let inline_uri = success_tool_result(json!({
+        "ok": false,
+        "error": "capture failed",
+        "data": "data:image/png;base64,iVBORw0KGgo="
+    }));
+    let inline_parsed: Value =
+        serde_json::from_str(&inline_uri.content[0].as_text().unwrap().text).expect("valid JSON");
+    assert!(inline_parsed.get("data").is_none());
+    assert_eq!(inline_parsed.get("error"), Some(&json!("capture failed")));
+    verify_zero_inline_base64_in_json(&inline_uri)
+        .expect("inline data:image URI stripped from failed payload");
+
+    // 3. Failed payload with both top-level non-image `data` and a nested `screenshot` preserves
+    // top-level `data` while still stripping raw fields from nested `screenshot`.
+    let mixed = success_tool_result(json!({
+        "ok": false,
+        "error": "step failed",
+        "data": { "rows": 3 },
+        "screenshot": {
+            "data": "iVBORw0KGgo=",
+            "base64": "iVBORw0KGgo="
+        }
+    }));
+    let mixed_parsed: Value =
+        serde_json::from_str(&mixed.content[0].as_text().unwrap().text).expect("valid JSON");
+    assert_eq!(mixed_parsed.get("data"), Some(&json!({ "rows": 3 })));
+    let nested = mixed_parsed
+        .get("screenshot")
+        .and_then(Value::as_object)
+        .expect("nested screenshot preserved");
+    assert!(nested.get("data").is_none());
+    assert!(nested.get("base64").is_none());
+    verify_zero_inline_base64_in_json(&mixed)
+        .expect("mixed failed payload strips nested screenshot raw fields");
+}
+
+#[test]
+fn screenshot_projection_computes_exact_decoded_byte_len_across_padding_and_whitespace() {
+    let cases = [
+        ("YQ==", 1_u64),
+        ("YWI=", 2_u64),
+        ("YWJj", 3_u64),
+        ("YQ", 1_u64),
+        ("YWI", 2_u64),
+        ("iVBORw0K\nGgo=\n", 8_u64),
+    ];
+    for (encoded, expected_bytes) in cases {
+        let result = crate::projection::success_tool_result(json!({
+            "mime_type": "image/png",
+            "data": encoded
+        }));
+        let parsed: Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).expect("valid JSON");
+        assert_eq!(
+            parsed.get("bytes"),
+            Some(&json!(expected_bytes)),
+            "decoded byte len mismatch for `{encoded}`"
+        );
+    }
+}
+
+#[test]
+fn zero_inline_base64_guard_passes_deduplicated_and_fails_closed_on_injected_base64() {
+    use crate::projection::{success_tool_result, verify_zero_inline_base64_in_json};
+
+    let clean = success_tool_result(json!({
+        "mime_type": "image/png",
+        "data": "iVBORw0KGgo=",
+        "resource_uri": "goodfetch://runs/r1/artifacts/shot.png"
+    }));
+    verify_zero_inline_base64_in_json(&clean)
+        .expect("deduplicated screenshot result must contain zero inline base64 in JSON");
+
+    // Negative control 1: injected inline base64 field in structuredContent.
+    let mut poisoned_structured = clean.clone();
+    poisoned_structured.structured_content = Some(json!({
         "mime_type": "image/png",
         "data": "iVBORw0KGgo="
     }));
-    assert_eq!(result.content.len(), 2);
-    assert!(result.content[0].as_text().is_some());
-    assert!(matches!(
-        &result.content[1],
-        ContentBlock::Image(img) if img.mime_type == "image/png" && img.data == "iVBORw0KGgo="
-    ));
+    assert!(
+        verify_zero_inline_base64_in_json(&poisoned_structured).is_err(),
+        "guard must fail closed when raw base64 is injected into structuredContent"
+    );
+
+    // Negative control 2: injected inline data:image base64 URI in ContentBlock::text.
+    let mut poisoned_text = clean;
+    poisoned_text.content[0] = ContentBlock::text(
+        r#"{"image":"data:image/png;base64,iVBORw0KGgo=","omitted_base64":false}"#,
+    );
+    assert!(
+        verify_zero_inline_base64_in_json(&poisoned_text).is_err(),
+        "guard must fail closed when a data:image base64 URI is injected into ContentBlock::text"
+    );
+}
+
+#[test]
+fn resolved_profile_list_tools_serves_cached_shared_slice() {
+    let profile = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
+    let first = profile.list_tools();
+    let second = profile.list_tools();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "ResolvedProfile::list_tools must return the same cached Arc<[Tool]> slice"
+    );
+    assert!(!first.is_empty());
+
+    let code_profile = profile.with_code_mode(Product::Collie, ProfileName::Browser);
+    let cm_first = code_profile.list_tools();
+    let cm_second = code_profile.list_tools();
+    assert!(
+        Arc::ptr_eq(&cm_first, &cm_second),
+        "with_code_mode profile must also serve a cached Arc<[Tool]> slice"
+    );
+    assert!(
+        cm_first
+            .iter()
+            .any(|t| t.name.as_ref() == crate::profiles::CODE_MODE_TOOL_NAME),
+        "cached slice must include code_mode_run after with_code_mode"
+    );
+}
+
+fn check_tools_list_caps(
+    tools: &[rmcp::model::Tool],
+    max_bytes: usize,
+    max_o200k_tokens: usize,
+) -> Result<(usize, usize), String> {
+    let wire_json = crate::projection::tools_list_wire_json(tools);
+    let wire_bytes = wire_json.len();
+    let bpe = tiktoken_rs::o200k_base_singleton();
+    let tokens = bpe.encode_ordinary(&wire_json).len();
+    if wire_bytes > max_bytes {
+        return Err(format!(
+            "tools/list wire bytes {wire_bytes} exceeded cap {max_bytes}"
+        ));
+    }
+    if tokens > max_o200k_tokens {
+        return Err(format!(
+            "tools/list o200k_base tokens {tokens} exceeded cap {max_o200k_tokens}"
+        ));
+    }
+    Ok((wire_bytes, tokens))
+}
+
+#[test]
+fn per_profile_tools_list_byte_and_o200k_token_caps_enforce_and_fail_closed() {
+    // Separate from image-content proofs: enforce deterministic wire-byte and
+    // pinned o200k_base token ceilings across browser, crawl, and full profiles.
+    // Ceilings keep ~5% headroom over current snapshots (measured at #4708).
+    let caps: [(Product, ProfileName, usize, usize); 3] = [
+        (Product::Collie, ProfileName::Browser, 143_000, 36_000),
+        (Product::Foxhound, ProfileName::Crawl, 172_000, 44_000),
+        (Product::Foxhound, ProfileName::Full, 253_000, 64_000),
+    ];
+
+    for (product, profile_name, max_bytes, max_tokens) in caps {
+        let resolved = ResolvedProfile::for_product(product, profile_name);
+        let tools = resolved.list_tools();
+        // Verify tools_list_wire_bytes matches rmcp's ListToolsResult serialization exactly.
+        let rmcp_bytes = serde_json::to_vec(&rmcp::model::ListToolsResult::with_all_items(
+            tools.to_vec(),
+        ))
+        .expect("rmcp ListToolsResult serializes")
+        .len();
+        assert_eq!(
+            crate::projection::tools_list_wire_bytes(&tools),
+            rmcp_bytes,
+            "tools_list_wire_bytes must match rmcp ListToolsResult wire bytes"
+        );
+
+        let (bytes, tokens) = check_tools_list_caps(&tools, max_bytes, max_tokens)
+            .unwrap_or_else(|err| panic!("{product:?}/{}: {err}", profile_name.as_str()));
+        assert!(bytes > 0 && tokens > 0);
+    }
+
+    // Negative control: injecting an oversized tool description must fail closed
+    // on both byte and pinned o200k_base token caps.
+    let browser = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
+    let mut poisoned = browser.list_tools().to_vec();
+    let filler = "oversized tool description filler token ".repeat(2_000);
+    poisoned[0].description = Some(std::borrow::Cow::Owned(filler));
+    assert!(
+        check_tools_list_caps(&poisoned, 143_000, 36_000).is_err(),
+        "oversized tool description must breach tools/list byte cap"
+    );
+    assert!(
+        check_tools_list_caps(&poisoned, usize::MAX, 36_000).is_err(),
+        "oversized tool description must breach tools/list o200k_base token cap"
+    );
 }
 
 #[test]
@@ -727,7 +1041,7 @@ fn first_profile_tools_list_is_a_snapshot() {
     let profile = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
     let summary: Vec<Value> = profile
         .list_tools()
-        .into_iter()
+        .iter()
         .map(|tool| {
             let projected = profile.get(tool.name.as_ref()).expect("listed tool exists");
             json!({
@@ -1004,7 +1318,7 @@ fn per_profile_tools_list_bytes_and_named_workload_results_are_snapshots() {
         let mut per_profile = Map::new();
         for &profile_name in ProfileName::for_product(product) {
             let resolved = ResolvedProfile::for_product(product, profile_name);
-            let tools: Vec<_> = resolved.list_tools();
+            let tools = resolved.list_tools();
             let bytes = tools_list_wire_bytes(&tools);
             per_profile.insert(
                 profile_name.as_str().to_owned(),
@@ -1208,6 +1522,23 @@ fn measure_named_mcp_workloads() -> serde_json::Map<String, Value> {
                                 )
                                 .await;
                             }
+                            "page.formats" => {
+                                write_line(
+                                    &mut writer,
+                                    &json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req.id,
+                                        "result": {
+                                            "mime_type": "image/png",
+                                            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+                                            "resource_uri": "goodfetch://runs/run-01j00000000000000000000001/artifacts/shot-1.png",
+                                            "width": 1280,
+                                            "height": 720
+                                        }
+                                    }),
+                                )
+                                .await;
+                            }
                             other => panic!("unexpected method `{other}`"),
                         }
                     }
@@ -1216,12 +1547,17 @@ fn measure_named_mcp_workloads() -> serde_json::Map<String, Value> {
         )
         .await;
 
-        let calls: [(&str, &str, Value); 6] = [
+        let calls: [(&str, &str, Value); 7] = [
             ("run_start", "run_start", json!({})),
             (
                 "page_goto",
                 "page_goto",
                 json!({ "page": "page-1", "url": "https://shop.test/products/1" }),
+            ),
+            (
+                "page_screenshot",
+                "page_formats",
+                json!({ "page": "page-1", "formats": ["screenshot"] }),
             ),
             (
                 "aria_snapshot_ai_first",
@@ -1280,8 +1616,8 @@ fn every_profile_projection_is_a_snapshot_and_identical_in_foxhound() {
         let collie = ResolvedProfile::for_product(Product::Collie, profile_name);
         let foxhound = ResolvedProfile::for_product(Product::Foxhound, profile_name);
 
-        let collie_tools: Vec<_> = collie.list_tools();
-        let foxhound_tools: Vec<_> = foxhound.list_tools();
+        let collie_tools = collie.list_tools();
+        let foxhound_tools = foxhound.list_tools();
 
         let collie_bytes = tools_list_wire_bytes(&collie_tools);
         let snapshot_value = json!({
@@ -1318,7 +1654,7 @@ fn every_profile_projection_is_a_snapshot_and_identical_in_foxhound() {
             }
             ProfileName::Full => {
                 // Foxhound's `full` contains every Collie `full` tool identically (ADR 0094).
-                for tool in &collie_tools {
+                for tool in collie_tools.iter() {
                     let found = foxhound_tools
                         .iter()
                         .find(|t| t.name == tool.name)
@@ -1375,7 +1711,7 @@ fn effect_open_and_close_never_appear_on_any_mcp_profile() {
     for product in [Product::Collie, Product::Foxhound] {
         for profile_name in ProfileName::ALL {
             let resolved = ResolvedProfile::for_product(product, profile_name);
-            for tool in resolved.list_tools() {
+            for tool in resolved.list_tools().iter() {
                 let projected = resolved
                     .get(tool.name.as_ref())
                     .expect("listed tool exists");
@@ -1450,7 +1786,7 @@ fn cookies_and_storage_never_appear_on_any_mcp_profile_or_code_mode() {
     for product in [Product::Collie, Product::Foxhound] {
         for profile_name in ProfileName::ALL {
             let resolved = ResolvedProfile::for_product(product, profile_name);
-            for tool in resolved.list_tools() {
+            for tool in resolved.list_tools().iter() {
                 let projected = resolved
                     .get(tool.name.as_ref())
                     .expect("listed tool exists");
@@ -1485,7 +1821,7 @@ fn no_kept_off_or_foxhound_operation_appears_and_classes_match_catalog() {
     for product in [Product::Collie, Product::Foxhound] {
         for profile_name in ProfileName::ALL {
             let resolved = ResolvedProfile::for_product(product, profile_name);
-            for tool in resolved.list_tools() {
+            for tool in resolved.list_tools().iter() {
                 let projected = resolved
                     .get(tool.name.as_ref())
                     .expect("listed tool exists");
@@ -3242,7 +3578,7 @@ fn foxhound_profiles_projection_snapshots_and_invariants() {
         let tools = resolved.list_tools();
         let names: BTreeSet<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
 
-        for tool in &tools {
+        for tool in tools.iter() {
             assert!(
                 is_valid_tool_name(tool.name.as_ref()),
                 "invalid MCP tool name `{}`",

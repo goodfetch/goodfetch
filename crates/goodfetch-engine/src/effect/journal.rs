@@ -157,6 +157,23 @@ impl Row {
             .expect("invariant: the journal's CHECK keeps a done entry's time")
     }
 
+    /// The persisted sent mark when this row is `sent`, or `None` otherwise.
+    pub(super) fn sent_mark(&self) -> rusqlite::Result<Option<(String, SystemTime)>> {
+        Ok(match self.effect_state()? {
+            EffectState::Sent | EffectState::SentRepeatable => Some((
+                self.first_command.clone().unwrap_or_default(),
+                self.since
+                    .expect("invariant: the journal's CHECK keeps a sent entry's `since`"),
+            )),
+            EffectState::Absent
+            | EffectState::Open
+            | EffectState::OpenRepeatable
+            | EffectState::Done
+            | EffectState::Uncertain
+            | EffectState::Reconciled => None,
+        })
+    }
+
     /// How it is closed, if it is: done, with its time, or uncertain, as
     /// a close answered again says; none while its body may still run, nor
     /// once a person reconciled it.
@@ -293,14 +310,25 @@ pub(super) fn entry_for_key(connection: &Connection, key: &str) -> rusqlite::Res
 }
 
 /// Judges each of `entries`, whose bodies the engine cut short at its Run's
-/// end, as [`Row::settle`] judges one no engine runs.
-pub(super) fn interrupted(connection: &Connection, entries: &[i64]) -> rusqlite::Result<()> {
+/// end, as [`Row::settle`] judges one no engine runs, returning each settled
+/// entry with whether SQLite held it as `sent` or `uncertain` before
+/// settlement.
+pub(super) fn interrupted(
+    connection: &Connection,
+    entries: &[i64],
+) -> rusqlite::Result<Vec<(i64, bool)>> {
+    let mut settled = Vec::with_capacity(entries.len());
     for &entry in entries {
         if let Some(found) = row(connection, entry)? {
+            let was_sent = matches!(
+                found.effect_state()?,
+                EffectState::Sent | EffectState::SentRepeatable | EffectState::Uncertain
+            );
             found.settle(connection)?;
+            settled.push((entry, was_sent));
         }
     }
-    Ok(())
+    Ok(settled)
 }
 
 /// Declares `key` for `request` (or the Run's own namespace when `None`):
@@ -360,23 +388,34 @@ pub(super) fn declare(
     }
 }
 
-/// Marks each of `entries` sent, before `first_command` at `since`.
+/// Marks each of `entries` sent, before `first_command` at `since`, returning
+/// the persisted `(entry, first_command, since)` for every entry whose row is
+/// `sent` (adopting any earlier committed mark if a previous write was
+/// cancelled after committing).
 pub(super) fn mark_sent(
     connection: &Connection,
     entries: &[i64],
     first_command: &str,
     since: SystemTime,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<(i64, String, SystemTime)>> {
     let mut statement = connection.prepare_cached(
         "UPDATE effect_journal SET state = 'sent', first_command = ?2, since = ?3 \
          WHERE entry = ?1 AND state = 'open'",
     )?;
-    let since = StoredTime(since);
-    let since = since.to_sql()?;
-    for entry in entries {
-        statement.execute((entry, first_command, &since))?;
+    let since_sql = StoredTime(since);
+    let since_sql = since_sql.to_sql()?;
+    let mut persisted = Vec::with_capacity(entries.len());
+    for &entry in entries {
+        let updated = statement.execute((entry, first_command, &since_sql))?;
+        if updated > 0 {
+            persisted.push((entry, first_command.to_owned(), since));
+        } else if let Some(found) = row(connection, entry)?
+            && let Some((command, persisted_since)) = found.sent_mark()?
+        {
+            persisted.push((entry, command, persisted_since));
+        }
     }
-    Ok(())
+    Ok(persisted)
 }
 
 /// Keeps `output` as what the body of `entry` returned, performed at

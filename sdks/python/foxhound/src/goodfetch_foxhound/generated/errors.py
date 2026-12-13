@@ -7,13 +7,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final, Unpack
+from typing import TYPE_CHECKING, Final, Unpack
 
 from goodfetch_collie_client.generated.errors import PageError, ProgramError, RefusedError, UnavailableError
 from goodfetch_collie_client.goodfetch_error import BaseGoodfetchError, ErrorClass, ErrorFields, retry_after_of
 from goodfetch_collie_client.caller import details_of
-from goodfetch_collie_client.generated.models import RunDetails
-from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
+
+if TYPE_CHECKING:
+    from goodfetch_collie_client.generated.models import RunDetails
+    from .models import AttemptEndedDetails, BrowserRequiredDetails, CrawlNotImportableDetails, DatasetDuplicateDetails, DatasetKeyInvalidDetails, DatasetUnknownDetails, FetchBackendUnavailableDetails, FetchHandlerFailedDetails, HandlerFailedDetails, HookIneffectiveDetails, HookUndeclaredDetails, HookUnknownDetails, LabelUnknownDetails, PayloadInvalidDetails, PayloadSchemaChangedDetails, QueryInvalidDetails, QueryMemoryExceededDetails, RecordInvalidDetails, ResponseNotDocumentDetails, ResponseUnavailableDetails, ResponsesNotKeptDetails, SheetCapacityExceededDetails, SinkGuaranteeUnmetDetails, StagingFullDetails
 
 
 class AttemptEndedError(BaseGoodfetchError):
@@ -28,6 +30,7 @@ class AttemptEndedError(BaseGoodfetchError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="attempt_ended", group="program", retryable=False, **fields)
+        from .models import AttemptEndedDetails
         self.typed_details = details_of(AttemptEndedDetails, self.details)
 
 
@@ -40,6 +43,7 @@ class BrowserRequiredError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="browser_required", group="program", retryable=False, **fields)
+        from .models import BrowserRequiredDetails
         self.typed_details = details_of(BrowserRequiredDetails, self.details)
 
 
@@ -60,6 +64,7 @@ class CrawlNotImportableError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="crawl_not_importable", group="program", retryable=False, **fields)
+        from .models import CrawlNotImportableDetails
         self.typed_details = details_of(CrawlNotImportableDetails, self.details)
 
 
@@ -72,6 +77,7 @@ class DatasetDuplicateError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="dataset_duplicate", group="program", retryable=False, **fields)
+        from .models import DatasetDuplicateDetails
         self.typed_details = details_of(DatasetDuplicateDetails, self.details)
 
 
@@ -84,6 +90,7 @@ class DatasetKeyInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="dataset_key_invalid", group="program", retryable=False, **fields)
+        from .models import DatasetKeyInvalidDetails
         self.typed_details = details_of(DatasetKeyInvalidDetails, self.details)
 
 
@@ -96,6 +103,7 @@ class DatasetUnknownError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="dataset_unknown", group="program", retryable=False, **fields)
+        from .models import DatasetUnknownDetails
         self.typed_details = details_of(DatasetUnknownDetails, self.details)
 
 
@@ -116,6 +124,7 @@ class FetchBackendUnavailableError(UnavailableError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="fetch_backend_unavailable", group="unavailable", retryable=True, **fields)
+        from .models import FetchBackendUnavailableDetails
         self.typed_details = details_of(FetchBackendUnavailableDetails, self.details)
 
 
@@ -128,6 +137,7 @@ class FetchHandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="fetch_handler_failed", group="program", retryable=False, **fields)
+        from .models import FetchHandlerFailedDetails
         self.typed_details = details_of(FetchHandlerFailedDetails, self.details)
 
 
@@ -140,6 +150,7 @@ class HandlerFailedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="handler_failed", group="program", retryable=True, **fields)
+        from .models import HandlerFailedDetails
         self.typed_details = details_of(HandlerFailedDetails, self.details)
 
 
@@ -160,6 +171,7 @@ class HookIneffectiveError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="hook_ineffective", group="program", retryable=False, **fields)
+        from .models import HookIneffectiveDetails
         self.typed_details = details_of(HookIneffectiveDetails, self.details)
 
 
@@ -172,6 +184,7 @@ class HookUndeclaredError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="hook_undeclared", group="program", retryable=False, **fields)
+        from .models import HookUndeclaredDetails
         self.typed_details = details_of(HookUndeclaredDetails, self.details)
 
 
@@ -184,6 +197,7 @@ class HookUnknownError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="hook_unknown", group="program", retryable=False, **fields)
+        from .models import HookUnknownDetails
         self.typed_details = details_of(HookUnknownDetails, self.details)
 
 
@@ -212,6 +226,7 @@ class LabelUnknownError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="label_unknown", group="program", retryable=False, **fields)
+        from .models import LabelUnknownDetails
         self.typed_details = details_of(LabelUnknownDetails, self.details)
 
 
@@ -248,6 +263,7 @@ class PayloadInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="payload_invalid", group="program", retryable=False, **fields)
+        from .models import PayloadInvalidDetails
         self.typed_details = details_of(PayloadInvalidDetails, self.details)
 
 
@@ -260,6 +276,7 @@ class PayloadSchemaChangedError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="payload_schema_changed", group="program", retryable=False, **fields)
+        from .models import PayloadSchemaChangedDetails
         self.typed_details = details_of(PayloadSchemaChangedDetails, self.details)
 
 
@@ -280,6 +297,7 @@ class QueryInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="query_invalid", group="program", retryable=False, **fields)
+        from .models import QueryInvalidDetails
         self.typed_details = details_of(QueryInvalidDetails, self.details)
 
 
@@ -292,6 +310,7 @@ class QueryMemoryExceededError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="query_memory_exceeded", group="program", retryable=False, **fields)
+        from .models import QueryMemoryExceededDetails
         self.typed_details = details_of(QueryMemoryExceededDetails, self.details)
 
 
@@ -304,6 +323,7 @@ class RecordInvalidError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="record_invalid", group="program", retryable=False, **fields)
+        from .models import RecordInvalidDetails
         self.typed_details = details_of(RecordInvalidDetails, self.details)
 
 
@@ -316,6 +336,7 @@ class ResponseNotDocumentError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="response_not_document", group="program", retryable=False, **fields)
+        from .models import ResponseNotDocumentDetails
         self.typed_details = details_of(ResponseNotDocumentDetails, self.details)
 
 
@@ -340,6 +361,7 @@ class ResponseUnavailableError(PageError):
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="response_unavailable", group="page", retryable=True, **fields)
         self.retry_after = retry_after_of(self.details)
+        from .models import ResponseUnavailableDetails
         self.typed_details = details_of(ResponseUnavailableDetails, self.details)
 
 
@@ -352,6 +374,7 @@ class ResponsesNotKeptError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="responses_not_kept", group="program", retryable=False, **fields)
+        from .models import ResponsesNotKeptDetails
         self.typed_details = details_of(ResponsesNotKeptDetails, self.details)
 
 
@@ -372,6 +395,7 @@ class RunNotContinuousError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="run_not_continuous", group="program", retryable=False, **fields)
+        from goodfetch_collie_client.generated.models import RunDetails
         self.typed_details = details_of(RunDetails, self.details)
 
 
@@ -392,6 +416,7 @@ class SheetCapacityExceededError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="sheet_capacity_exceeded", group="program", retryable=False, **fields)
+        from .models import SheetCapacityExceededDetails
         self.typed_details = details_of(SheetCapacityExceededDetails, self.details)
 
 
@@ -404,6 +429,7 @@ class SinkGuaranteeUnmetError(RefusedError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="sink_guarantee_unmet", group="refused", retryable=False, **fields)
+        from .models import SinkGuaranteeUnmetDetails
         self.typed_details = details_of(SinkGuaranteeUnmetDetails, self.details)
 
 
@@ -432,6 +458,7 @@ class StagingFullError(ProgramError):
     def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
         """Takes the message the engine rendered, and what it carries."""
         super().__init__(message, code="staging_full", group="program", retryable=False, **fields)
+        from .models import StagingFullDetails
         self.typed_details = details_of(StagingFullDetails, self.details)
 
 

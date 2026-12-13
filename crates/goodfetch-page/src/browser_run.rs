@@ -53,6 +53,8 @@ pub struct BrowserRun {
     /// Its compiled Wall detection rules and per-Run Wall allowance state
     /// (ADR 0052; ticket #757).
     pub walls: crate::wall_state::RunWalls,
+    /// Canonical per-navigation C4 Provenance ledger (ADR 0140 Q4; spec #4751).
+    pub navigation_provenance: crate::navigation_provenance::NavigationProvenance,
     /// The engine's context: its sandbox probe, its Audit log, its
     /// known-certificates store and where its listeners record refusals.
     pub engine: EngineContext,
@@ -78,6 +80,7 @@ impl BrowserRun {
             send_window: parts.send_window.clone(),
             plugins: Arc::clone(&parts.plugins),
             walls: crate::wall_state::RunWalls::default(),
+            navigation_provenance: crate::navigation_provenance::NavigationProvenance::new(),
             engine: engine.clone(),
         })
     }

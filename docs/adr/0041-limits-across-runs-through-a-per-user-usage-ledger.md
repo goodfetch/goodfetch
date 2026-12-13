@@ -32,6 +32,7 @@ Comparable services cap spend in different ways:
   - a named token;
   - a Client connection, such as an MCP session or an SDK's connection, for as long as the connection lasts.
 - **Periods.** Every scope except a run and a Client connection may count per day, week or month, in an explicit IANA time zone.
+  > Amendment (2026-12-13, [ADR 0139](0139-a-continuous-crawl-is-a-run-that-revisits-each-url-by-its-revisit-policy-reads-syndication-feeds-as-standing-sources-and-ends-only-when-told.md)): in a Continuous crawl, a Run's Limit (and its Model allowance) may carry a period (day, week, or month).
 - **What a Limit can cap.** A kind of Usage (model tokens and calls, browser time, proxy bytes by kind, paid solves under ADR 0035), or its price in a currency through ADR 0012's price table.
 - **Paid fetches.** The Usage kind `paid_fetch` counts Paid fetches and their amounts by currency, reserved like paid solves. Each Limit row records who set it (a person interactively, a managed policy, or a Client), and a Client that lowers a person's Limit adds its own row, because only a Limit a Client could not set allows paying; run and Schedule Limits never do (ADR 0045).
 - **How they combine.** A run counts against every scope that applies to it, and the tightest one holds. A scheduled run counts against the scopes of its Schedule's creator.

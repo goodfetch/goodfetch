@@ -232,28 +232,21 @@ fn excluded_generated_type_files_contain_zero_runtime_declarations() {
         assert_zero_runtime_ts(relative, &source).unwrap_or_else(|msg| panic!("{msg}"));
     }
 
-    // Verify `.size-limit.json` excludes both types-only generated files from `collie-client`.
+    // Verify `.size-limit.json` measures the compiled ESM bundle for `collie-client`
+    // (where types-only generated files emit zero runtime code).
     let size_limit: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join(".size-limit.json")).unwrap())
             .unwrap();
-    let collie_paths: Vec<&str> = size_limit
+    let collie_path = size_limit
         .as_array()
         .unwrap()
         .iter()
         .find(|entry| entry["name"] == "collie-client")
         .unwrap()["path"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    for expected in [
-        "!sdks/typescript/collie-client/src/generated/shared-types.ts",
-        "!sdks/typescript/collie-client/src/generated/settings-types.ts",
-    ] {
-        assert!(
-            collie_paths.contains(&expected),
-            "expected `{expected}` in collie-client size-limit paths: {collie_paths:?}"
-        );
-    }
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        collie_path, "sdks/typescript/collie-client/dist/index.js",
+        "expected compiled ESM dist entry in collie-client size-limit config"
+    );
 }

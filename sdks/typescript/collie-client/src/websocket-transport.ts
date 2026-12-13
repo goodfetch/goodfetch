@@ -6,7 +6,7 @@
 // own `WebSocket`, with no Node built-in, so a browser's runtime can carry
 // it too.
 import { WEBSOCKET_SUBPROTOCOL } from "./generated/connection.ts";
-import type { Transport } from "./rpc.ts";
+import { registerBufferedBytes, type Transport } from "./rpc.ts";
 
 /** What opening a WebSocket to a Daemon takes. */
 export interface WebSocketOpenOptions {
@@ -68,14 +68,36 @@ export async function openWebSocket(
   return transportOfWebSocket(socket);
 }
 
+const LINE_FEED = 0x0a;
+
+/**
+ * Frames one incoming WebSocket message into a single newline-terminated byte
+ * chunk so `LineDecoder` decodes complete messages directly without buffering
+ * partial chunks or allocating a joined copy.
+ */
+function frameIncomingMessage(encoder: TextEncoder, data: unknown): Uint8Array | undefined {
+  if (typeof data === "string") {
+    return encoder.encode(`${data}\n`);
+  }
+  if (data instanceof ArrayBuffer) {
+    const view = new Uint8Array(data);
+    const chunk = new Uint8Array(view.byteLength + 1);
+    chunk.set(view);
+    chunk[view.byteLength] = LINE_FEED;
+    return chunk;
+  }
+  return undefined;
+}
+
 /**
  * `socket`, open, as a Connection's transport: each message it receives is
  * one line to read, and each line written is one text message. Its close
- * ends the bytes to read; a write once it is closing fails.
+ * ends the bytes to read; a write once it is closing fails. Reports
+ * `socket.bufferedAmount` via `bufferedBytes` so `Channel`'s outbound
+ * `maxQueuedWriteBytes` bound holds against slow peers after `socket.send()`.
  */
 export function transportOfWebSocket(socket: WebSocket): Transport {
   const encoder = new TextEncoder();
-  const newline = encoder.encode("\n");
   let closed = false;
   const readable = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -83,16 +105,9 @@ export function transportOfWebSocket(socket: WebSocket): Transport {
         if (closed) {
           return;
         }
-        const data: unknown = event.data;
-        const bytes =
-          typeof data === "string"
-            ? encoder.encode(data)
-            : data instanceof ArrayBuffer
-              ? new Uint8Array(data)
-              : undefined;
-        if (bytes !== undefined) {
-          controller.enqueue(bytes);
-          controller.enqueue(newline);
+        const chunk = frameIncomingMessage(encoder, event.data);
+        if (chunk !== undefined) {
+          controller.enqueue(chunk);
         }
       });
       socket.addEventListener(
@@ -133,5 +148,9 @@ export function transportOfWebSocket(socket: WebSocket): Transport {
       socket.close();
     },
   });
-  return { readable, writable };
+  const transport: Transport = { readable, writable };
+  registerBufferedBytes(transport, () =>
+    socket.readyState === WebSocket.OPEN ? socket.bufferedAmount : 0,
+  );
+  return transport;
 }

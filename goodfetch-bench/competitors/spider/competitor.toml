@@ -36,15 +36,44 @@ row_class = "main"
 pgo = "none"
 symbol_ordering = false
 build_args = ["--features", "jemalloc"]
-notes = "Spider README recommended tikv-jemallocator promoted to Row::Main under Peak (spec #4144)."
+notes = "Spider 2.53.9 Peak build (identical across Default and Matched; allocator variants declared separately under [[build_variants]])."
 
 [profiles.peak_matched]
-allocator = "mimalloc"
+allocator = "jemalloc"
 row_class = "main"
 pgo = "none"
 symbol_ordering = false
+build_args = ["--features", "jemalloc"]
+notes = "Spider 2.53.9 Peak build under Matched guarantees (identical build to peak_default; system/jemalloc/mimalloc variants declared under [[build_variants]])."
+
+[[build_variants]]
+allocator = "system"
+compile_axis = "base"
+row_class = "main"
+notes = "Spider 2.53.9 default system allocator shown alongside jemalloc and mimalloc under identical guarantees (#4790)."
+
+[[build_variants]]
+allocator = "jemalloc"
+compile_axis = "peak"
+row_class = "main"
+build_args = ["--features", "jemalloc"]
+notes = "Spider README primary allocator for pure HTTP crawl workloads (raw, polite, realistic)."
+
+[[build_variants]]
+allocator = "mimalloc"
+compile_axis = "peak"
+row_class = "main"
 build_args = ["--features", "mimalloc"]
-notes = "Spider README recommended mimalloc allocator promoted to Row::Main under Peak (spec #4144)."
+notes = "Spider README primary allocator for HTTP crawl workloads that also parse/extract (handled, extraction, auto)."
+
+[primary_allocator_by_workload]
+raw = "jemalloc"
+polite = "jemalloc"
+realistic = "jemalloc"
+scale = "jemalloc"
+handled = "mimalloc"
+extraction = "mimalloc"
+auto = "mimalloc"
 
 [scenarios.raw]
 supported = true

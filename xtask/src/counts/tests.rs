@@ -23,9 +23,13 @@ use super::{
 /// the cell of two engines crawling one site,
 /// the evidence rows' sum over the cell with learning off, the page waits at
 /// `full`, which `F2.page_waits`' counter counts in the cells at that level,
-/// and the lease reads past the memory budget, which `F3.lease_reads`'
-/// counter counts in the cell at budget 0.
-const READ_ELSEWHERE: [&str; 23] = [
+/// the lease reads past the memory budget, which `F3.lease_reads`'
+/// counter counts in the cell at budget 0, B2's browser-observed CDP counters
+/// (`C2.closed_root_commands` and `C5.body_reads`), and B1's `f6_sink`
+/// loopback PostgreSQL wire round-trip counter (`F6.postgres_round_trips_per_batch`).
+const READ_ELSEWHERE: [&str; 26] = [
+    "C2.closed_root_commands",
+    "C5.body_reads",
     "E2.log_prepares",
     "E2.prepares",
     "E3.prepares",
@@ -49,6 +53,7 @@ const READ_ELSEWHERE: [&str; 23] = [
     "F3.prepares",
     "F3.prepares.hop",
     "F3.prepares.sitemap",
+    "F6.postgres_round_trips_per_batch",
 ];
 
 /// Every counter is a row of the command, counted or not run yet, and each

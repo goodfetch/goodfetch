@@ -56,7 +56,7 @@ publish = false
 # With its `css-validation` feature, as Brave builds it: a cosmetic rule
 # whose selector does not parse, or whose style holds `url(`, `image-set(`,
 # `\` or `/*`, is refused, so a list cannot make a page fetch a URL.
-adblock = { version = "0.13.6", default-features = false, features = ["css-validation", "embedded-domain-resolver", "full-regex-handling"] }
+adblock = { version = "0.13.7", default-features = false, features = ["css-validation", "embedded-domain-resolver", "full-regex-handling"] }
 aho-corasick = { version = "1.1.5", default-features = false, features = ["std", "perf-literal"] }
 # The encrypted local file, `secretfile:` (spec #564): an age file encrypted
 # to an X25519 identity, read binary or armored. The 0.11 line, which age
@@ -370,7 +370,7 @@ russh-sftp = { version = "4.0.0", default-features = false }
 suppaftp = { version = "13.0.0", default-features = false, features = ["rustls-ring"] }
 # The Proving ground's identity site verifies Web Bot Auth signatures with
 # Cloudflare's own verifier, as the lab's did with its npm package (#162).
-web-bot-auth = { version = "0.8.0", default-features = false }
+web-bot-auth = { version = "0.9.0", default-features = false, features = ["rust_crypto"] }
 # RFC 9651 Structured Field Values parser for Content-Usage, Content-Digest and
 # Signature-Agent headers; the version web-bot-auth already links.
 sfv = { version = "0.16.1", default-features = false, features = ["parsed-types"] }
@@ -476,6 +476,8 @@ tempfile = { version = "3.27.0", default-features = false }
 # `.goodfetchignore` files leave out in gitignore's syntax (issue 1663).
 ignore = { version = "0.4.35", default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+# Pinned o200k_base BPE tokenizer for deterministic MCP tools/list token caps (#4708).
+tiktoken-rs = { version = "0.12.1", default-features = false }
 # rcgen's dates; the Proving ground's leaf certificates are dated from its
 # clock, and a Daemon group's from the engine's.
 time = { version = "0.3.55", default-features = false, features = ["std"] }

@@ -379,3 +379,6 @@ fn a_browser_command_fails_a_bad_setting_by_its_row(#[case] command: &str) {
         "{output}"
     );
 }
+
+#[path = "browser_soak.rs"]
+mod soak;

@@ -18,6 +18,12 @@ pub const CALIBRATION_SCHEMA_VERSION: u32 = 1;
 /// Minimum paired block count `B` enforced for exploratory runs and config floor.
 pub const MIN_CALIBRATED_BLOCKS: u32 = 5;
 
+/// Minimum confirmatory paired block count `B` enforced for calibrated configs (`#4791`).
+pub const MIN_CONFIRMATORY_CALIBRATION_BLOCKS: u32 = 12;
+
+/// Minimum null A/A sign-flip replicates required for the strict `0/299` target (`#4455`, `#4791`).
+pub const AA_CALIBRATION_REPLICATES: usize = 299;
+
 /// Maximum paired block count `B` returned by calibration sizing.
 pub const MAX_CALIBRATED_BLOCKS: u32 = 100;
 
@@ -35,6 +41,133 @@ pub const ROPE_DELTA_CHROMIUM_CONTROL: f64 = 0.02;
 /// Fixed ADR 0025 (`D1`) practical equivalence margin (`±1%`) for deterministic
 /// `Counted work`.
 pub const ROPE_DELTA_COUNTED_WORK: f64 = 0.01;
+
+/// Floating-point boundary tolerance used for literal reference-relative comparisons
+/// so exact equality (`candidate == (1 ± m) * reference`) is insensitive to IEEE-754 ULP noise.
+pub const LITERAL_MARGIN_BOUNDARY_EPS: f64 = 1e-12;
+
+/// Margin convention distinguishing current literal reference-relative margins
+/// from historical symmetric log-ratio `±Δ` reports (Spec #4749, #4788).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarginConvention {
+    /// Literal reference-relative margins:
+    /// - Higher-is-better: `[ln(1 - m), ln(1 + m)]` (at ref 100 and 5%: `[95, 105]`).
+    /// - Lower-is-better: `[-ln(1 + m), -ln(1 - m)]` (at ref 100 and 5%: `[105, 95]`).
+    LiteralReferenceRelative,
+    /// Historical symmetric log-ratio `±Δ` (`[exp(-Δ), exp(+Δ)]`) used prior to #4788.
+    /// Preserved for reading and disclosing historical reports without rewriting them.
+    LegacySymmetricLogDelta,
+}
+
+impl MarginConvention {
+    /// Current active convention (`LiteralReferenceRelative`).
+    #[must_use]
+    pub const fn current() -> Self {
+        Self::LiteralReferenceRelative
+    }
+
+    /// Prior convention (`LegacySymmetricLogDelta`) used as `#[serde(default)]` when
+    /// deserializing historical report artifacts that predate `margin_convention`.
+    #[must_use]
+    pub const fn legacy() -> Self {
+        Self::LegacySymmetricLogDelta
+    }
+
+    /// Stable `snake_case` wire label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::LiteralReferenceRelative => "literal_reference_relative",
+            Self::LegacySymmetricLogDelta => "legacy_symmetric_log_delta",
+        }
+    }
+
+    /// Human-readable convention disclosure contrasting literal reference-relative
+    /// margins with historical symmetric log-ratio reports.
+    #[must_use]
+    pub const fn disclosure(self) -> &'static str {
+        match self {
+            Self::LiteralReferenceRelative => {
+                "literal reference-relative margins [1 - m, 1 + m] (reversed on lower-is-better metrics); historical reports predating this convention remain unmodified under `legacy_symmetric_log_delta` (±Δ on log-ratio scale)"
+            }
+            Self::LegacySymmetricLogDelta => {
+                "historical symmetric log-ratio ±Δ ([exp(-Δ), exp(+Δ)]); preserved unmodified from prior convention"
+            }
+        }
+    }
+}
+
+/// Literal reference-relative ROPE bounds projected onto the favorable log-ratio scale.
+///
+/// On the favorable log-ratio scale (`ln(C/R)` for higher-is-better, `ln(R/C)` for
+/// lower-is-better), positive values always favor the candidate and negative values
+/// always favor the reference/rival:
+/// - Higher-is-better: `favorable_log_low = ln(1 - m)`, `favorable_log_high = ln(1 + m)`.
+/// - Lower-is-better: `favorable_log_low = -ln(1 + m)`, `favorable_log_high = -ln(1 - m)`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiteralMarginBounds {
+    /// Declared relative margin `m` in `(0, 1)` (for example `0.05`, `0.02`, `0.01`).
+    pub margin: f64,
+    /// Whether higher numerical values are better (`true` for throughput, `false` for PSS/cost/latency).
+    pub higher_is_better: bool,
+    /// Adverse (lower) boundary on the favorable log-ratio scale.
+    pub favorable_log_low: f64,
+    /// Favorable (upper) boundary on the favorable log-ratio scale.
+    pub favorable_log_high: f64,
+}
+
+impl LiteralMarginBounds {
+    /// Constructs literal reference-relative bounds for relative margin `margin` in `(0, 1)`.
+    #[must_use]
+    pub fn from_relative_margin(margin: f64, higher_is_better: bool) -> Self {
+        let m = margin.abs().clamp(0.0, 1.0 - 1e-12);
+        let (favorable_log_low, favorable_log_high) = if higher_is_better {
+            ((1.0 - m).ln(), (1.0 + m).ln())
+        } else {
+            (-(1.0 + m).ln(), -(1.0 - m).ln())
+        };
+        Self {
+            margin: m,
+            higher_is_better,
+            favorable_log_low,
+            favorable_log_high,
+        }
+    }
+
+    /// Constructs literal reference-relative bounds for a product [`RopeMarginClass`].
+    #[must_use]
+    pub fn from_class(class: RopeMarginClass, higher_is_better: bool) -> Self {
+        Self::from_relative_margin(class.rope_delta(), higher_is_better)
+    }
+
+    /// Returns `true` when `[low, high]` lies entirely within the closed literal ROPE
+    /// (inclusive of exact reference-relative equality at `1 - m` and `1 + m`).
+    #[must_use]
+    pub fn is_within_rope(&self, low: f64, high: f64) -> bool {
+        low >= self.favorable_log_low - LITERAL_MARGIN_BOUNDARY_EPS
+            && high <= self.favorable_log_high + LITERAL_MARGIN_BOUNDARY_EPS
+    }
+
+    /// Returns `true` when the lower CI endpoint is strictly beyond the favorable margin (`Ahead`).
+    #[must_use]
+    pub fn exceeds_ahead_margin(&self, ci_low: f64) -> bool {
+        ci_low > self.favorable_log_high + LITERAL_MARGIN_BOUNDARY_EPS
+    }
+
+    /// Returns `true` when the upper CI endpoint is strictly beyond the adverse margin (`Behind`).
+    #[must_use]
+    pub fn exceeds_behind_margin(&self, ci_high: f64) -> bool {
+        ci_high < self.favorable_log_low - LITERAL_MARGIN_BOUNDARY_EPS
+    }
+
+    /// Returns `true` when the adverse (lower) 95% CI endpoint admits a loss strictly
+    /// beyond the declared margin (for example throughput `< 95` or cost `> 105` at ref 100, 5%).
+    #[must_use]
+    pub fn adverse_endpoint_exceeds_loss_margin(&self, ci_low: f64) -> bool {
+        ci_low < self.favorable_log_low - LITERAL_MARGIN_BOUNDARY_EPS
+    }
+}
 
 /// Embedded default `calibration.toml` compiled into `goodfetch-bench`.
 const BUILTIN_CALIBRATION_TOML: &str = include_str!("../calibration.toml");
@@ -55,7 +188,7 @@ pub enum RopeMarginClass {
 }
 
 impl RopeMarginClass {
-    /// Fixed log-ratio `ROPE` half-width `±Δ` for this product class (`D1`).
+    /// Fixed literal relative margin `m` (`0.05` / `0.02` / `0.01`) for this product class (`D1`).
     #[must_use]
     pub const fn rope_delta(self) -> f64 {
         match self {
@@ -63,6 +196,12 @@ impl RopeMarginClass {
             Self::ChromiumVsControl => ROPE_DELTA_CHROMIUM_CONTROL,
             Self::CountedWork => ROPE_DELTA_COUNTED_WORK,
         }
+    }
+
+    /// Literal reference-relative ROPE bounds projected onto the favorable log-ratio scale.
+    #[must_use]
+    pub fn literal_bounds(self, higher_is_better: bool) -> LiteralMarginBounds {
+        LiteralMarginBounds::from_class(self, higher_is_better)
     }
 }
 
@@ -146,6 +285,18 @@ pub struct CalibrationConfig {
     pub alpha: f64,
     /// Calibrated `adblock` median-of-3 Callgrind tolerance percentage.
     pub adblock_callgrind_tolerance_pct: f64,
+    /// Number of A/A sign-flip replicates evaluated during calibration (required `>= 299` for strict Baseline 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aa_replicates_tested: Option<usize>,
+    /// False positives observed across the A/A calibration replicates (required `== 0` for strict Baseline 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aa_false_positives: Option<usize>,
+    /// Whether strict `0/299` A/A calibration passed on the quiet host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aa_zero_false_positives_met: Option<bool>,
+    /// Variance-derived paired block floor recorded during calibration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variance_blocks: Option<u32>,
 }
 
 impl CalibrationConfig {
@@ -213,21 +364,47 @@ impl CalibrationConfig {
         Ok(())
     }
 
-    /// Validates every domain invariant and requires `self.calibrated == true`.
+    /// Validates every domain invariant and requires `self.calibrated == true`,
+    /// `self.blocks >= MIN_CONFIRMATORY_CALIBRATION_BLOCKS` (`12`), and strict
+    /// `0/299` A/A calibration evidence (`#4456`, `#4791`).
     ///
     /// Consumed by fail-closed publishable and release-gate flows so pre-Baseline-0
-    /// defaults or dry-run/dev-isolated configs are rejected automatically (`#4456`).
+    /// defaults or dry-run/dev-isolated/unverified configs are rejected automatically.
     ///
     /// # Errors
     ///
-    /// Returns [`CalibrationConfigError::Invalid`] if any parameter is out of range,
-    /// or [`CalibrationConfigError::Uncalibrated`] if `self.calibrated` is `false`.
+    /// Returns [`CalibrationConfigError::Invalid`] if any parameter is out of range
+    /// or lacks `B >= 12` / `0/299` A/A proof, or [`CalibrationConfigError::Uncalibrated`]
+    /// if `self.calibrated` is `false`.
     pub fn require_calibrated(&self) -> Result<(), CalibrationConfigError> {
         self.validate()?;
         if !self.calibrated {
             return Err(CalibrationConfigError::Uncalibrated {
                 provenance: self.source.clone(),
             });
+        }
+        if self.blocks < MIN_CONFIRMATORY_CALIBRATION_BLOCKS {
+            return Err(CalibrationConfigError::Invalid(format!(
+                "calibrated blocks ({}) must be >= {MIN_CONFIRMATORY_CALIBRATION_BLOCKS} confirmatory floor",
+                self.blocks
+            )));
+        }
+        let tested = self.aa_replicates_tested.unwrap_or(0);
+        if tested < AA_CALIBRATION_REPLICATES {
+            return Err(CalibrationConfigError::Invalid(format!(
+                "calibrated config recorded {tested} A/A replicate(s) (< {AA_CALIBRATION_REPLICATES} required for 0/{AA_CALIBRATION_REPLICATES} target)"
+            )));
+        }
+        let fp = self.aa_false_positives.unwrap_or(usize::MAX);
+        if fp > 0 {
+            return Err(CalibrationConfigError::Invalid(format!(
+                "calibrated config recorded {fp}/{tested} A/A false positive(s) (must be 0/{AA_CALIBRATION_REPLICATES})"
+            )));
+        }
+        if self.aa_zero_false_positives_met != Some(true) {
+            return Err(CalibrationConfigError::Invalid(
+                "calibrated config lacks strict 0/299 A/A pass flag (`aa_zero_false_positives_met = true`)".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -354,6 +531,9 @@ pub struct DerivedCalibrationParams {
     pub rope_delta: f64,
     /// Product margin class whose fixed `D1` `ROPE` was applied.
     pub margin_class: RopeMarginClass,
+    /// Margin convention applied (`literal_reference_relative` for current runs).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// Confirmatory paired-block floor `ceil(log2(2m / alpha))` enforced for `hypotheses`.
     pub confirmatory_block_floor: u32,
     /// Minimum detectable effect (MDE) on the log-ratio scale at 80% power,
@@ -411,12 +591,13 @@ pub fn derive_calibration_params(
         .min(MAX_CALIBRATED_BLOCKS as usize) as u32;
 
     // Two-sided paired power sizing at 80% power (`z_0.80 = 0.841621...`):
-    // B = ceil(((z_{1 - alpha/2} + z_0.80) * sigma_pair / rope_delta)^2).
-    // Paired difference std across blocks scales with sqrt(2) * sigma_total.
+    // B = ceil(((z_{1 - alpha/2} + z_0.80) * sigma_pair / ln(1 + rope_delta))^2).
+    // Uses the tighter literal reference-relative log bound `ln(1 + m)`; variance never widens `rope_delta`.
     let z_alpha = inverse_standard_normal(1.0 - clamped_alpha.clamp(1e-6, 0.999) / 2.0);
     let z_beta = 0.841_621_233_572_914_3;
     let sigma_pair = 2.0_f64.sqrt() * sigma_total.max(0.005);
-    let raw_b = (((z_alpha + z_beta) * sigma_pair) / rope_delta)
+    let tight_log_margin = (1.0 + rope_delta).ln();
+    let raw_b = (((z_alpha + z_beta) * sigma_pair) / tight_log_margin)
         .powi(2)
         .ceil();
     let blocks = if raw_b.is_finite() && raw_b >= f64::from(floor) {
@@ -432,6 +613,7 @@ pub fn derive_calibration_params(
         blocks,
         rope_delta,
         margin_class,
+        margin_convention: MarginConvention::current(),
         confirmatory_block_floor: floor,
         minimum_detectable_effect_log: mde_log,
         minimum_detectable_effect_pct: mde_pct,
@@ -552,6 +734,10 @@ mod tests {
         ));
 
         cfg.calibrated = true;
+        cfg.blocks = MIN_CONFIRMATORY_CALIBRATION_BLOCKS;
+        cfg.aa_replicates_tested = Some(AA_CALIBRATION_REPLICATES);
+        cfg.aa_false_positives = Some(0);
+        cfg.aa_zero_false_positives_met = Some(true);
         "ccx53-baseline-0".clone_into(&mut cfg.source);
         cfg.require_calibrated()
             .expect("calibrated config must pass require_calibrated");

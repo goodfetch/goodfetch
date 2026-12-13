@@ -52,11 +52,46 @@ impl Figure {
             Self::ResidentMemory => "resident-memory",
         }
     }
+
+    /// Parses a figure's kebab-case name back into its variant.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "instructions" => Some(Self::Instructions),
+            "total-allocations" => Some(Self::TotalAllocations),
+            "total-bytes" => Some(Self::TotalBytes),
+            "global-maximum-bytes" => Some(Self::GlobalMaximumBytes),
+            "brotli" => Some(Self::Brotli),
+            "wire-bytes" => Some(Self::WireBytes),
+            "resident-memory" => Some(Self::ResidentMemory),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Figure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.name())
+    }
+}
+
+/// What the head run produced for one figure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeadValue {
+    /// Head produced a concrete count.
+    Measured(u64),
+    /// Present on the base, disappeared from the head.
+    Removed,
+    /// Expected on the head, failed to produce measurements.
+    Missing,
+}
+
+impl HeadValue {
+    /// Returns the measured head count, or `None` when removed or missing.
+    pub(crate) const fn value(self) -> Option<u64> {
+        match self {
+            Self::Measured(value) => Some(value),
+            Self::Removed | Self::Missing => None,
+        }
     }
 }
 
@@ -69,13 +104,18 @@ pub(crate) struct Measured {
     pub(crate) subject: String,
     pub(crate) figure: Figure,
     pub(crate) base: Option<u64>,
-    pub(crate) head: u64,
+    pub(crate) head: HeadValue,
 }
 
 impl Measured {
     /// The identifier a finding and a "Performance change" line name.
     pub(crate) fn id(&self) -> String {
         id(&self.subject, self.figure)
+    }
+
+    /// Returns the concrete head measurement, if head produced one.
+    pub(crate) const fn head_value(&self) -> Option<u64> {
+        self.head.value()
     }
 }
 

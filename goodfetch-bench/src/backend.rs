@@ -84,6 +84,48 @@ pub trait HostBackend: Send + Sync {
         self.probe()
     }
 
+    /// Captures a mid-block or post-block [`HostProbe`] snapshot where
+    /// OS-supported cgroup-scoped telemetry (Linux CPU and I/O PSI) measures
+    /// external host cgroups outside the harness's own `goodfetch-{bench,warm}-*`
+    /// SUT scopes so SUT-induced pressure passes while external host contention
+    /// remains strictly enforced (#4743).
+    ///
+    /// Defaults to [`HostBackend::probe`] when `reserved_cores` is empty and
+    /// [`HostBackend::probe_reserved_cores`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError`] if critical host telemetry cannot be read.
+    fn probe_mid_block(&self, reserved_cores: &[u32]) -> Result<HostProbe, HostError> {
+        if reserved_cores.is_empty() {
+            self.probe()
+        } else {
+            self.probe_reserved_cores(reserved_cores)
+        }
+    }
+
+    /// Opportunistically advances the sliding mid-block external PSI baseline
+    /// during long blocks (e.g. between trials or during long warm trials)
+    /// without re-anchoring block start or blocking on a full `/proc/stat`
+    /// sample, latching any observed external PSI peak for the block (#4743).
+    ///
+    /// Default implementation is a no-op on OSes without cgroup v2 PSI tracking.
+    fn refresh_mid_block_baseline(&self) {}
+
+    /// Records final cumulative PSI `some total=<usec>` counters for a
+    /// completed or force-killed own SUT cgroup (such as a warm adapter scope
+    /// or own rootless container) before reaping so shared-ancestor `total_usec`
+    /// deltas stay accurate without false-triggering (#4743).
+    ///
+    /// Default implementation is a no-op on OSes without cgroup v2 PSI tracking.
+    fn record_completed_sut_cgroup(
+        &self,
+        _cgroup_dir: &Path,
+        _cpu_total_usec: u64,
+        _io_total_usec: u64,
+    ) {
+    }
+
     /// Builds a complete [`HostIdentity`] card from live OS metadata,
     /// capabilities, host probe, and caller run context.
     ///

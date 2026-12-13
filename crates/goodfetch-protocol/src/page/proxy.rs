@@ -90,6 +90,14 @@ impl ProxyServer {
     /// four, `socks4` among them, credentials in the URL, a path, or no
     /// host.
     pub fn parse(text: &str) -> Result<Self, String> {
+        // Refuse embedded userinfo before echoing `text` in any error so a
+        // secret on an unknown or omitted scheme never leaks into errors, logs,
+        // or handler failure details.
+        if text.contains('@') {
+            return Err(
+                "a proxy URL never carries credentials: give them as `proxy.username` and `proxy.password`, the password a Secret reference".to_owned(),
+            );
+        }
         let Some((scheme, rest)) = text.split_once("://") else {
             return Err(format!("{SCHEMES}, found `{text}`"));
         };
@@ -106,11 +114,6 @@ impl ProxyServer {
             _ => return Err(format!("{SCHEMES}, found `{text}`")),
         };
         let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if authority.contains('@') {
-            return Err(
-                "a proxy URL never carries credentials: give them as `proxy.username` and `proxy.password`, the password a Secret reference".to_owned(),
-            );
-        }
         if authority.contains(['/', '?', '#']) {
             return Err(format!(
                 "a proxy URL names only a host and a port, found `{text}`"
@@ -522,11 +525,21 @@ pub struct ProxyProviderConfiguration {
     /// The zone of each proxy kind, for `bright_data`, whose customers name
     /// their zones; a kind it leaves out is the zone of the kind's own name.
     pub zones: BTreeMap<ProxyKind, String>,
+    /// Whether the provider fails closed when a Session's sticky residential
+    /// exit goes offline instead of silently rotating to another IP (`oxylabs`
+    /// only, emitting `-sessid_oneip-`; `false` by default).
+    pub sticky_ip_lock: bool,
 }
 
 /// The fields an entry of `proxy.providers` takes.
-const PROVIDER_FIELDS: [&str; 6] = [
-    "username", "password", "endpoint", "servers", "price", "zones",
+const PROVIDER_FIELDS: [&str; 7] = [
+    "username",
+    "password",
+    "endpoint",
+    "servers",
+    "price",
+    "zones",
+    "sticky_ip_lock",
 ];
 
 /// The fields a `list` server takes.
@@ -571,13 +584,6 @@ impl ProxyProviderConfiguration {
             })
             .transpose()?;
         let endpoint = text("endpoint")?.map(ProxyServer::parse).transpose()?;
-        if let Some(endpoint) = endpoint.as_ref()
-            && endpoint.scheme == ProxyScheme::Https
-        {
-            return Err(format!(
-                "a Proxy provider's `endpoint` is `http://`, `socks5://` or `socks5h://`: the Session's loopback relay speaks no TLS to it, so its credentials would cross in clear, found `{endpoint}`"
-            ));
-        }
         let price = text("price")?
             .map(|price| {
                 PriceValue::parse(price).ok_or_else(|| {
@@ -607,6 +613,13 @@ impl ProxyProviderConfiguration {
                 .collect::<Result<_, _>>()?,
             Some(other) => return Err(format!("`servers` is a list, found `{other}`")),
         };
+        let sticky_ip_lock = match entry.get("sticky_ip_lock") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(lock)) => *lock,
+            Some(other) => {
+                return Err(format!("`sticky_ip_lock` is a boolean, found `{other}`"));
+            }
+        };
         Ok(Self {
             username: text("username")?.map(str::to_owned),
             password,
@@ -614,6 +627,7 @@ impl ProxyProviderConfiguration {
             servers,
             price,
             zones,
+            sticky_ip_lock,
         })
     }
 }
@@ -665,11 +679,6 @@ impl ListServer {
             Some(server) => ProxyServer::parse(server)?,
             None => return Err("a `list` server names its `server`, a proxy URL".to_owned()),
         };
-        if server.scheme == ProxyScheme::Https {
-            return Err(format!(
-                "a `list` server is `http://`, `socks5://` or `socks5h://`: its bytes are counted on the Session's loopback relay, which an `https://` proxy's TLS does not pass, found `{server}`"
-            ));
-        }
         let kind = match entry.get("kind").and_then(Value::as_str) {
             Some(kind) => ProxyKind::named(kind).ok_or_else(|| {
                 format!(
@@ -721,7 +730,7 @@ pub const PROXY_PROVIDER_SHAPE: ValueShape = ValueShape {
                         "additionalProperties": false,
                         "required": ["server", "kind"],
                         "properties": {
-                            "server": { "type": "string", "pattern": "^(?i:http|socks5h?)://[^@/?#]+/?$" },
+                            "server": { "type": "string", "pattern": "^(?i:https?|socks5h?)://[^@/?#]+/?$" },
                             "kind": { "enum": PROXY_KINDS },
                             "country": { "type": "string", "pattern": "^[A-Za-z]{2}$" },
                         },
@@ -738,6 +747,11 @@ pub const PROXY_PROVIDER_SHAPE: ValueShape = ValueShape {
                     "propertyNames": { "enum": PROXY_KINDS },
                     "additionalProperties": { "type": "string", "pattern": "^[A-Za-z0-9_]+$" },
                 },
+                "sticky_ip_lock": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Whether the provider fails closed when a sticky residential exit goes offline instead of rotating to another IP (`oxylabs` only, emitting `-sessid_oneip-`).",
+                },
             },
         })
     },
@@ -751,6 +765,7 @@ pub const PROXY_PROVIDER_SHAPE: ValueShape = ValueShape {
             ],
             "price": "5 USD",
             "zones": { "residential": "residential_proxy1" },
+            "sticky_ip_lock": false,
         })]
     },
 };
@@ -833,7 +848,7 @@ fn names_no_price(value: &Value) -> bool {
 /// `proxy.providers` (ADRs 0021, 0041 and 0101).
 pub const PROXY_PROVIDERS: Setting = Setting {
     name: "proxy.providers",
-    description: "What each Proxy provider takes, by name, such as `proxy.providers.list`: `username`, the account's; `password`, a Secret reference resolved when a Session opens; `endpoint`, the provider's proxy URL in place of its public one (`http://brd.superproxy.io:33335` for `bright_data`, `http://pr.oxylabs.io:7777` for `oxylabs`, `http://proxy.apify.com:8000` for `apify`), an `http://`, `socks5://` or `socks5h://` URL, never `https://`, which the Session's loopback relay speaks no TLS to; `servers`, for `list` only, the user's own proxies, each a table of `server` (an `http://`, `socks5://` or `socks5h://` URL), `kind` and an optional `country`; `zones`, for `bright_data` only, the name of each proxy kind's zone as its customer named it, such as `{ residential = \"residential_proxy1\" }`, a kind it leaves out being the zone of the kind's own name, and the entry's `password` every zone's; and `price`, the price of a GB (10^9 bytes) through the provider, such as `5 USD`, which a currency Limit on `proxy_bytes` charges: under such a Limit a Session of an unpriced provider, or one priced in another currency, is refused with `setting_invalid`. Empty by default. Set only in an Operator policy and user and project configuration: a Recipe's or a run's value is `setting_locked`, so no Client lowers a price, and so is a project configuration's entry that names a `price`, which only user configuration and an Operator policy set, since a currency Limit trusts it.",
+    description: "What each Proxy provider takes, by name, such as `proxy.providers.list`: `username`, the account's; `password`, a Secret reference resolved when a Session opens; `endpoint`, the provider's proxy URL in place of its public one (`http://brd.superproxy.io:33335` for `bright_data`, `http://pr.oxylabs.io:7777` for `oxylabs`, `http://proxy.apify.com:8000` for `apify`), an `http://`, `https://`, `socks5://` or `socks5h://` URL; `servers`, for `list` only, the user's own proxies, each a table of `server` (an `http://`, `https://`, `socks5://` or `socks5h://` URL), `kind` and an optional `country`; `zones`, for `bright_data` only, the name of each proxy kind's zone as its customer named it, such as `{ residential = \"residential_proxy1\" }`, a kind it leaves out being the zone of the kind's own name, and the entry's `password` every zone's; `sticky_ip_lock`, for `oxylabs` only, a boolean (`false` by default) that switches its sticky username from `-sessid-` to `-sessid_oneip-` so a Session fails closed (`proxy_provider_unavailable`, `sticky_session_expired`) when its residential exit goes offline instead of rotating IPs under active cookies; and `price`, the price of a GB (10^9 bytes) through the provider, such as `5 USD`, which a currency Limit on `proxy_bytes` charges: under such a Limit a Session of an unpriced provider, or one priced in another currency, is refused with `setting_invalid`. Empty by default. Set only in an Operator policy and user and project configuration: a Recipe's or a run's value is `setting_locked`, so no Client lowers a price, and so is a project configuration's entry that names a `price`, which only user configuration and an Operator policy set, since a currency Limit trusts it.",
     kind: ValueKind::Map(&ValueKind::Shape(&PROXY_PROVIDER_SHAPE)),
     default: no_providers,
     clearable: false,

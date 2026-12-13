@@ -30,8 +30,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 /// How many threads count on a slot of their own.
 const SLOTS: usize = 1024;
 
-/// What a thread that has no slot yet holds as its slot.
-const UNCLAIMED: usize = usize::MAX;
+/// Sentinel pointer stored in [`OWN`] for a thread past [`SLOTS`] that counts
+/// on [`SHARED`] instead. Address `1` cannot collide with null (`0`) or any
+/// aligned static [`Slot`] reference.
+const OVERFLOW: *const AtomicI64 = std::ptr::without_provenance(1);
 
 /// One thread's count: the bytes it allocated less the bytes it freed,
 /// below zero when it freed others' blocks. A cache line of its own, so a
@@ -51,10 +53,10 @@ static SHARED: AtomicI64 = AtomicI64::new(0);
 static COUNTING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    /// This thread's slot, an index of [`OWN_SLOTS`], or [`UNCLAIMED`]; one
-    /// past them counts on [`SHARED`]. A constant with no destructor, so
-    /// reading it never allocates.
-    static OWN: Cell<usize> = const { Cell::new(UNCLAIMED) };
+    /// This thread's counter pointer: null while unclaimed, [`OVERFLOW`] past
+    /// [`SLOTS`], or a pointer into [`OWN_SLOTS`] dedicated to this thread.
+    /// A constant with no destructor, so reading it never allocates.
+    static OWN: Cell<*const AtomicI64> = const { Cell::new(std::ptr::null()) };
 }
 
 /// A global allocator, `A`, that counts the bytes its blocks hold, for
@@ -70,32 +72,54 @@ impl<A> Counting<A> {
 }
 
 /// Counts `bytes` more, or fewer when below zero, on this thread's slot.
+#[inline]
 fn count(bytes: i64) {
-    let slot = OWN
-        .try_with(|own| {
-            if own.get() == UNCLAIMED {
-                COUNTING.store(true, Ordering::Relaxed);
-                own.set(CLAIMED.fetch_add(1, Ordering::Relaxed).min(SLOTS));
-            }
-            own.get()
-        })
-        .unwrap_or(SLOTS);
-    match OWN_SLOTS.get(slot) {
-        // Only this thread writes its slot, so a read and a write add
-        // without a lock; a reader of the count sees one or the other.
-        Some(Slot(held)) => held.store(
+    let slot = OWN.try_with(Cell::get).unwrap_or(OVERFLOW);
+    if slot.addr() > 1 {
+        // SAFETY: `OWN` only stores null, `OVERFLOW` (address `1`), or a
+        // pointer to an element of static `OWN_SLOTS` dedicated to this thread.
+        let held = unsafe { &*slot };
+        // Only this thread writes its slot, so a read and a write add without
+        // a lock; a reader of the count sees one or the other.
+        held.store(
             held.load(Ordering::Relaxed).wrapping_add(bytes),
             Ordering::Relaxed,
-        ),
-        None => {
-            SHARED.fetch_add(bytes, Ordering::Relaxed);
-        }
+        );
+        return;
     }
+    count_slow(slot, bytes);
 }
 
-/// The bytes of a block of `size`, as a count.
+/// Claims a dedicated slot on a thread's first allocation, or updates
+/// [`SHARED`] for threads past [`SLOTS`] or during thread teardown.
+#[cold]
+#[inline(never)]
+fn count_slow(slot: *const AtomicI64, bytes: i64) {
+    if slot.is_null() {
+        COUNTING.store(true, Ordering::Relaxed);
+        let claimed = CLAIMED.fetch_add(1, Ordering::Relaxed);
+        if let Some(Slot(held)) = OWN_SLOTS.get(claimed) {
+            let _ = OWN.try_with(|own| own.set(std::ptr::from_ref(held)));
+            held.store(
+                held.load(Ordering::Relaxed).wrapping_add(bytes),
+                Ordering::Relaxed,
+            );
+            return;
+        }
+        let _ = OWN.try_with(|own| own.set(OVERFLOW));
+    }
+    SHARED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// The bytes of a block of `size`, as a signed count.
+///
+/// Rust's `Layout` and `GlobalAlloc::realloc` invariants bound every valid
+/// block size to `isize::MAX`, so `cast_signed()` never wraps; `i64::try_from`
+/// on `isize` is infallible on 32-bit and 64-bit targets and compiles to a
+/// no-op without a runtime clamp.
+#[inline]
 fn bytes(size: usize) -> i64 {
-    i64::try_from(size).unwrap_or(i64::MAX)
+    i64::try_from(size.cast_signed()).unwrap_or(i64::MAX)
 }
 
 // SAFETY: every call is the wrapped allocator's, with the caller's own
@@ -121,9 +145,9 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Counting<A> {
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
-        // SAFETY: the caller meets `dealloc`'s contract.
+        // SAFETY: `block` and `layout` meet `dealloc`'s contract.
         unsafe { self.0.dealloc(block, layout) };
-        count(-bytes(layout.size()));
+        count(bytes(layout.size()).wrapping_neg());
     }
 
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {

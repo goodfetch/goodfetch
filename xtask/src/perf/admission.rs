@@ -78,6 +78,19 @@ fn percent(basis_points: u64) -> String {
     )
 }
 
+fn needs_admission(verdict: Verdict) -> bool {
+    match verdict {
+        Verdict::New => true,
+        Verdict::Within
+        | Verdict::Improved
+        | Verdict::Tripped
+        | Verdict::Accepted
+        | Verdict::OverCeiling
+        | Verdict::Removed
+        | Verdict::Missing => false,
+    }
+}
+
 /// Each new figure of `rows` across the runs in `folder`, one gungraun
 /// report (`*.jsonl`) per run.
 pub(crate) fn read(rows: &[Row], folder: &Path) -> Result<Vec<Admission>> {
@@ -97,7 +110,7 @@ pub(crate) fn read(rows: &[Row], folder: &Path) -> Result<Vec<Admission>> {
     }
     Ok(rows
         .iter()
-        .filter(|row| row.verdict == Verdict::New && row.measured.figure.is_benchmark())
+        .filter(|row| needs_admission(row.verdict) && row.measured.figure.is_benchmark())
         .map(|row| {
             let id = row.measured.id();
             let values = measured_runs
@@ -105,7 +118,7 @@ pub(crate) fn read(rows: &[Row], folder: &Path) -> Result<Vec<Admission>> {
                 .filter_map(|run| {
                     run.iter()
                         .find(|measured| measured.id() == id)
-                        .map(|measured| measured.head)
+                        .and_then(super::figure::Measured::head_value)
                 })
                 .collect();
             Admission { id, values }

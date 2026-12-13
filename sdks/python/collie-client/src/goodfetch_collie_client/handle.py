@@ -27,7 +27,6 @@ from typing import (
 )
 
 from .generated.errors import SettingInvalidError
-from .generated.models import RunOrigin, SettingLimit, SettingsLayer
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -219,6 +218,8 @@ def timeout_of(timeout: object, setting: str) -> int | None:
             if microseconds == 0
             else f"a timeout of {value} ms is negative"
         )
+    from .generated.models import RunOrigin, SettingLimit, SettingsLayer
+
     raise SettingInvalidError(
         f"The call's `timeout`, its `{setting}`: {reason}; {_TIMEOUT_FIX}.",
         fix=_TIMEOUT_FIX,

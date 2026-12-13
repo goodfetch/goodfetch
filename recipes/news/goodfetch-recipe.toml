@@ -5,6 +5,15 @@ product = "foxhound"
 [entry]
 crawl = "crawl.json"
 
+[settings.crawl]
+max_requests = 75
+max_depth = 2
+
 [settings.crawl.continuous]
 enabled = true
 preset = "news"
+
+[settings.timeout]
+navigation = 20000
+first_byte = 8000
+run = 600000

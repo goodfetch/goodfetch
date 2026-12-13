@@ -19,7 +19,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use goodfetch_counted_work::Row;
 use goodfetch_engine::client::{Client, ClientRequestError};
 use goodfetch_engine::events::Events;
 use goodfetch_engine::response_limits::Limits;
@@ -758,6 +757,11 @@ impl Pages {
         read_encoding: bool,
     ) -> Result<Navigated, RejudgeError> {
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
+        let resolved_loader = loader.as_deref().or_else(|| {
+            Some(crate::page_events::PageEvents::loader_of(
+                &response.request_id,
+            ))
+        });
         let consent = if crate::interception::ConsentHandling::of(&page.run.identity)
             == crate::interception::ConsentHandling::Off
         {
@@ -765,7 +769,7 @@ impl Pages {
         } else {
             let (_, wait_limit) = page.action_timeout;
             recovery::ConsentCheck::On {
-                loader: loader.as_deref(),
+                loader: resolved_loader,
                 wait_limit,
             }
         };
@@ -776,6 +780,7 @@ impl Pages {
                 markers: &[],
                 consent,
                 read_encoding,
+                loader: resolved_loader,
             },
         ))
         .await
@@ -805,17 +810,20 @@ async fn record_recovery_success(
     recoveries: u32,
     recovered_login_error: Option<&str>,
 ) {
-    let mut entry = json!({
-        "action": "login_recovered",
-        "page_id": page_id,
-        "session_id": page.session,
-        "step": step.as_str(),
-        "recoveries": recoveries,
-    });
-    if let Some(error) = recovered_login_error {
-        entry["login_error"] = json!(error);
-    }
-    trace::counted_provenance(&page.run, Row::NavigationProvenanceEntries, entry).await;
+    trace::provenance_with(&page.run.trace, || {
+        let mut entry = json!({
+            "action": "login_recovered",
+            "page_id": page_id,
+            "session_id": page.session,
+            "step": step.as_str(),
+            "recoveries": recoveries,
+        });
+        if let Some(error) = recovered_login_error {
+            entry["login_error"] = json!(error);
+        }
+        entry
+    })
+    .await;
 }
 
 /// Reads the live main-frame URL (including any `#fragment`) and `loaderId`

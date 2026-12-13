@@ -189,6 +189,8 @@ pub(super) struct Peering {
     control_state: AsyncMutex<ReplicatedState>,
     /// Wakes the Lead Daemon's control-state replicator on new writes or joins.
     control_wake: Arc<tokio::sync::Notify>,
+    /// Single-owner refresh channel to the Lead Daemon's control-state publisher.
+    control_refresh: Mutex<control_state::ControlRefreshSlot>,
     /// Last observed Lead Daemon reachability for metrics & events.
     lead_reachability: limits::LeadReachability,
     /// 10-minute bounded cache of named-token verifications.
@@ -390,6 +392,16 @@ pub(super) async fn start(
     };
     let local_redirect = limits::start_local_redirect(&peering).await;
     let group = engine.owner().part("daemon group");
+    if kept.is_lead() {
+        group.spawn(control_state::replicate_control_state(
+            Arc::clone(&peering),
+            group.part("control state replication"),
+        ));
+        group.spawn(erasure::retry_pending_erasures(
+            Arc::clone(&peering),
+            group.part("group erasure retries"),
+        ));
+    }
     group.spawn(Arc::clone(&peering).serve(listener, group.part("peer link")));
     if let Some(redirect) = local_redirect {
         group.spawn(limits::serve_local_redirect(
@@ -412,16 +424,7 @@ pub(super) async fn start(
             group.part("lead confirmation"),
         ));
     }
-    if kept.is_lead() {
-        group.spawn(control_state::replicate_control_state(
-            Arc::clone(&peering),
-            group.part("control state replication"),
-        ));
-        group.spawn(erasure::retry_pending_erasures(
-            Arc::clone(&peering),
-            group.part("group erasure retries"),
-        ));
-    } else {
+    if !kept.is_lead() {
         group.spawn(run_index::feed_run_index(
             Arc::clone(&peering),
             group.part("run index feed"),
@@ -907,6 +910,15 @@ impl Peering {
             leadership: Mutex::new(leadership),
             control_state: AsyncMutex::new(control_state),
             control_wake: Arc::new(tokio::sync::Notify::new()),
+            control_refresh: services.owner.as_ref().map_or_else(
+                || Mutex::new(control_state::ControlRefreshSlot::default()),
+                |owner| {
+                    Mutex::owned(
+                        control_state::ControlRefreshSlot::default(),
+                        owner.state_owner(),
+                    )
+                },
+            ),
             lead_reachability: limits::LeadReachability::default(),
             token_cache: limits::TokenCheckCache::default(),
             pending_erasures: erasure::PendingErasures::default(),
@@ -1021,6 +1033,7 @@ impl Peering {
         self.close_links_for_member(member);
         self.directory.remove(member);
         self.leadership.lock().on_member_removed(member);
+        self.notify_control_state();
         if self.services.group_membership_hooks.is_empty() {
             return;
         }

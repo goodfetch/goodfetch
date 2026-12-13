@@ -11,7 +11,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { ClientConnection } from "./client-connection.ts";
-import { FileSaving, saveFile, writeFileWhole } from "./file-saving.ts";
+import {
+  ChunkQueue,
+  decodeBase64Chunk,
+  FileSaving,
+  saveFile,
+  writeFileWhole,
+} from "./file-saving.ts";
 import {
   collieErrorClasses,
   FileWriteFailedError,
@@ -446,5 +452,65 @@ describe("saveFile", () => {
 
     expect(await readFile(join(folder, "out.json"), "utf8")).toBe("{}");
     expect(await readFile(join(folder, "dir", "nested.json"), "utf8")).toBe("[]");
+  });
+
+  test("decodes base64 chunks in a single copy and streams multi-megabyte files accurately", async () => {
+    const raw = Buffer.alloc(64 * 1024);
+    for (let i = 0; i < raw.length; i += 1) {
+      raw[i] = i & 0xff;
+    }
+    const decoded = decodeBase64Chunk(raw.toString("base64"));
+    expect(decoded).toBeInstanceOf(Uint8Array);
+    expect(decoded.byteLength).toBe(raw.byteLength);
+    expect(Buffer.compare(decoded, raw)).toBe(0);
+
+    const engine = playedEngine();
+    const connection = await connected(engine);
+    const path = join(folder, "multi-mb.bin");
+    const chunkCount = 32; // 32 * 64 KiB = 2 MiB
+    const encodedChunk = raw.toString("base64");
+
+    const saving = saveFile(connection, "download.save_as", { download_id: "d-big" }, path, saveAs);
+    const call = await engine.next();
+    for (let i = 0; i < chunkCount; i += 1) {
+      engine.send({
+        jsonrpc: "2.0",
+        method: "$/chunk",
+        params: { id: call.id, offset: i * raw.byteLength, data: encodedChunk },
+      });
+    }
+    engine.send({ jsonrpc: "2.0", id: call.id, result: { written: false } });
+
+    expect(await saving).toEqual({ written: false });
+    const written = await readFile(path);
+    expect(written.byteLength).toBe(chunkCount * raw.byteLength);
+    expect(Buffer.compare(written.subarray(0, raw.byteLength), raw)).toBe(0);
+    expect(Buffer.compare(written.subarray(written.byteLength - raw.byteLength), raw)).toBe(0);
+    await connection.close();
+  });
+
+  test("ChunkQueue stays O(CHUNKS_AHEAD) under sustained pipelined streaming and grows safely on bursts", () => {
+    const queue = new ChunkQueue(16);
+    for (let i = 0; i < 8; i += 1) {
+      queue.push(Uint8Array.of(i));
+    }
+    // Sustained pipelining where the queue never drains to empty.
+    for (let i = 8; i < 512; i += 1) {
+      const popped = queue.shift();
+      expect(popped?.[0]).toBe((i - 8) & 0xff);
+      queue.push(Uint8Array.of(i & 0xff));
+      expect(queue.capacity).toBe(16);
+      expect(queue.length).toBe(8);
+    }
+    // Burst past initial capacity preserves strict FIFO order across wrap-around.
+    for (let i = 512; i < 540; i += 1) {
+      queue.push(Uint8Array.of(i & 0xff));
+    }
+    expect(queue.capacity).toBeGreaterThanOrEqual(36);
+    for (let i = 504; i < 540; i += 1) {
+      expect(queue.shift()?.[0]).toBe(i & 0xff);
+    }
+    expect(queue.shift()).toBeUndefined();
+    expect(queue.length).toBe(0);
   });
 });

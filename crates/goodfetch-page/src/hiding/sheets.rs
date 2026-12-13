@@ -35,7 +35,7 @@ pub(crate) struct Sheets {
 /// One change of a page's sheets, and where its outcome goes once sent.
 struct Queued {
     change: Change,
-    sent: oneshot::Sender<Result<(), NotTaken>>,
+    sent: oneshot::Sender<Result<Option<String>, NotTaken>>,
 }
 
 /// What a change of a page's sheets does.
@@ -168,6 +168,31 @@ impl Sheets {
             order,
         })
         .await
+        .map(|_| ())
+    }
+
+    /// Sets [`Part::Consent`] of the sheet of `frame`'s document on `session`
+    /// to `text`, returning `Ok(Some(effective_consent_text))` ONLY when a real
+    /// CDP stylesheet write succeeded (carrying the post-lift consent text that
+    /// actually went to the browser) and `Ok(None)` when the update was a no-op
+    /// or suppressed while lifted.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set`].
+    pub(crate) async fn set_consent(
+        &self,
+        (session, frame): (&TargetSession, &FrameId),
+        text: String,
+        order: Option<u64>,
+    ) -> Result<Option<String>, NotTaken> {
+        self.queue(Change::Set {
+            key: (session.clone(), frame.clone()),
+            part: Part::Consent,
+            text,
+            order,
+        })
+        .await
     }
 
     /// Sets `part` of the sheet of `frame`'s document on the page's own target
@@ -218,6 +243,7 @@ impl Sheets {
             loader: loader.map(ToOwned::to_owned),
         })
         .await
+        .map(|_| ())
     }
 
     /// The selectors of the rules the Consent prompt runner hides prompts
@@ -246,6 +272,7 @@ impl Sheets {
             selectors,
         })
         .await
+        .map(|_| ())
     }
 
     /// Empties every other document's sheet while a click in `frame` of
@@ -265,7 +292,7 @@ impl Sheets {
     }
 
     /// Hands `change` to the page's sender and waits until it was sent.
-    async fn queue(&self, change: Change) -> Result<(), NotTaken> {
+    async fn queue(&self, change: Change) -> Result<Option<String>, NotTaken> {
         let (sent, outcome) = oneshot::channel();
         if self.changes.send(Queued { change, sent }).await.is_err() {
             return Err(NotTaken::gone());
@@ -286,8 +313,8 @@ fn locked(documents: &Mutex<Documents>) -> MutexGuard<'_, Documents> {
 
 impl Sender {
     /// Sends what `change` asks the browser for.
-    async fn apply(&mut self, change: Change) -> Result<(), NotTaken> {
-        let write = match change {
+    async fn apply(&mut self, change: Change) -> Result<Option<String>, NotTaken> {
+        let (write, effective_consent) = match change {
             Change::Set {
                 key,
                 part,
@@ -296,26 +323,31 @@ impl Sender {
             } => {
                 let mut documents = self.documents();
                 if order.is_some_and(|order| !documents.ordered(&key, part, order)) {
-                    return Ok(());
+                    return Ok(None);
                 }
-                documents.set(&key, part, text)
+                let write = documents.set(&key, part, text);
+                let effective_consent = (part == Part::Consent && write.is_some())
+                    .then(|| documents.effective_consent_text(&key));
+                (write, effective_consent)
             }
-            Change::Release { key, loader } => self.documents().release(&key, loader.as_deref()),
+            Change::Release { key, loader } => {
+                (self.documents().release(&key, loader.as_deref()), None)
+            }
             Change::LiftConsent { key, selectors } => {
-                self.documents().lift_consent(&key, &selectors)
+                (self.documents().lift_consent(&key, &selectors), None)
             }
             Change::Lift { key } => {
                 let writes = self.documents().lift(&key, &self.page);
-                return self.send_each(writes).await;
+                return self.send_each(writes).await.map(|()| None);
             }
             Change::Restore => {
                 let writes = self.documents().restore();
-                return self.send_each(writes).await;
+                return self.send_each(writes).await.map(|()| None);
             }
         };
         match write {
-            Some(write) => self.send(write).await,
-            None => Ok(()),
+            Some(write) => self.send(write).await.map(|()| effective_consent),
+            None => Ok(None),
         }
     }
 

@@ -572,6 +572,39 @@ impl RunTrace {
         self.0.logs_provenance
     }
 
+    /// Whether this Run trace will format and write a Provenance entry right
+    /// now (`provenance.log` is on and storage-critical stop has not halted
+    /// tracing).
+    #[must_use]
+    pub fn accepts_provenance(&self) -> bool {
+        self.0.logs_provenance && !self.is_stopped()
+    }
+
+    /// Lazily builds and appends one Provenance entry only when the Run trace
+    /// is active (`provenance.log` is on and not stopped), guaranteeing zero
+    /// entry formatting when tracing is disabled (`E5.formatting_off == 0`,
+    /// ADR 0140).
+    ///
+    /// # Errors
+    ///
+    /// When the writer cannot start, or the file cannot be opened or written;
+    /// the next entry opens it again.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future never stops a line being written once it was sent
+    /// to the writer.
+    pub async fn provenance_with(
+        &self,
+        build: impl FnOnce() -> serde_json::Value,
+    ) -> io::Result<()> {
+        if !self.accepts_provenance() {
+            return Ok(());
+        }
+        let mut entry = build();
+        self.written_masked(Log::Provenance, &mut entry).await
+    }
+
     /// Appends `entry`, one Provenance entry, as a line of the log, masked
     /// by the Run's `Mask`, and returns once it is written. With the Run's
     /// `provenance.log` off, the entry is neither masked, encoded nor written.
@@ -586,7 +619,7 @@ impl RunTrace {
     /// Dropping the future never stops a line being written once it was
     /// sent to the writer.
     pub async fn provenance(&self, mut entry: serde_json::Value) -> io::Result<()> {
-        if !self.0.logs_provenance {
+        if !self.accepts_provenance() {
             return Ok(());
         }
         self.written_masked(Log::Provenance, &mut entry).await

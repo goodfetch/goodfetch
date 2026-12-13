@@ -101,24 +101,32 @@ impl CancelTrace {
 
 impl Drop for CancelTrace {
     fn drop(&mut self) {
-        if self.finished {
+        if self.finished || !self.run.trace.logs_provenance() {
             return;
         }
-        let entry = serde_json::json!({
-            "action": crate::challenge_ladder::TRACE_ACTION,
-            "page_id": self.page_id,
-            "session_id": self.session_id,
-            "url": self.url,
-            "status": self.status,
-            "block_cause": self.block_cause,
-            "state": LadderState::Cancelled.as_str(),
-            "step": self.step.as_str(),
-            "outcome": ChallengeStepOutcome::Cancelled.as_str(),
-            "reason": "call_cancelled",
-        });
+        let page_id = self.page_id.clone();
+        let session_id = self.session_id.clone();
+        let url = self.url.clone();
+        let status = self.status;
+        let block_cause = self.block_cause.clone();
+        let step = self.step;
         let trace = self.run.trace.clone();
         self.run.identity.spawn(async move {
-            trace::provenance(&trace, entry).await;
+            trace::provenance_with(&trace, || {
+                serde_json::json!({
+                    "action": crate::challenge_ladder::TRACE_ACTION,
+                    "page_id": page_id,
+                    "session_id": session_id,
+                    "url": url,
+                    "status": status,
+                    "block_cause": block_cause,
+                    "state": LadderState::Cancelled.as_str(),
+                    "step": step.as_str(),
+                    "outcome": ChallengeStepOutcome::Cancelled.as_str(),
+                    "reason": "call_cancelled",
+                })
+            })
+            .await;
         });
     }
 }
@@ -189,16 +197,15 @@ impl Pages {
 
         // Step 1 (`detected`): ADR 0047 Filter-list retry when lists blocked a request.
         if initial.touched && page.owner.interception().lists_for(&initial_url) == Lists::On {
-            if let Some(cleared) = self
-                .run_filter_retry(
-                    page_id,
-                    page,
-                    (destination, wait_until),
-                    (&initial_url, &initial.block),
-                    events,
-                    (&mut ladder, &mut seen_loader, &mut cancel_trace),
-                )
-                .await?
+            if let Some(cleared) = Box::pin(self.run_filter_retry(
+                page_id,
+                page,
+                (destination, wait_until),
+                (&initial_url, &initial.block),
+                events,
+                (&mut ladder, &mut seen_loader, &mut cancel_trace),
+            ))
+            .await?
             {
                 cancel_trace.finish();
                 return Ok(cleared);
@@ -293,10 +300,9 @@ impl Pages {
                 );
                 let _ = ladder.apply(LadderEvent::LadderDeadline)?;
                 cancel_trace.finish();
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 page.owner.interception().discard_cached_navigation();
                 return Err(ladder.unsolved_error());
@@ -321,10 +327,9 @@ impl Pages {
                     "filter_retry_cleared",
                 );
                 let _ = ladder.apply(LadderEvent::FilterRetryCleared)?;
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 Ok(Some((
                     Navigated {
@@ -369,10 +374,9 @@ impl Pages {
                     reason,
                 );
                 let _ = ladder.apply(LadderEvent::FilterRetryEnded)?;
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 Ok(None)
             }
@@ -383,10 +387,9 @@ impl Pages {
                     "no_document",
                 );
                 let _ = ladder.apply(LadderEvent::FilterRetryEnded)?;
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 Ok(None)
             }
@@ -397,10 +400,9 @@ impl Pages {
                     error.code(),
                 );
                 let _ = ladder.apply(LadderEvent::FilterRetryEnded)?;
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 Ok(None)
             }
@@ -558,10 +560,9 @@ impl Pages {
                 "page_check_passed",
             );
             let _ = ladder.apply(LadderEvent::PageCheckPassed)?;
-            trace::provenance(
-                &page.run.trace,
-                ladder.trace_entry(page_id, &page.session, &record),
-            )
+            trace::provenance_with(&page.run.trace, || {
+                ladder.trace_entry(page_id, &page.session, &record)
+            })
             .await;
             return Ok(Some((
                 Navigated {
@@ -592,10 +593,9 @@ impl Pages {
             reason,
         );
         let _ = ladder.apply(event)?;
-        trace::provenance(
-            &page.run.trace,
-            ladder.trace_entry(page_id, &page.session, &record),
-        )
+        trace::provenance_with(&page.run.trace, || {
+            ladder.trace_entry(page_id, &page.session, &record)
+        })
         .await;
         Ok(())
     }
@@ -650,10 +650,9 @@ impl Pages {
                     "timeout.human_pause",
                 );
                 let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 Ok(None)
             }
@@ -664,10 +663,9 @@ impl Pages {
                     HUMAN_PAUSE_DECLINED.name,
                 );
                 let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 Ok(None)
             }
@@ -697,10 +695,9 @@ impl Pages {
         let record = ladder.record_step(step, ChallengeStepOutcome::Cancelled, error.code());
         let _ = ladder.apply(LadderEvent::CallCancelled);
         cancel_trace.finish();
-        trace::provenance(
-            &page.run.trace,
-            ladder.trace_entry(page_id, &page.session, &record),
-        )
+        trace::provenance_with(&page.run.trace, || {
+            ladder.trace_entry(page_id, &page.session, &record)
+        })
         .await;
         error
     }
@@ -781,10 +778,9 @@ impl Pages {
                             error.code(),
                         );
                         let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                        trace::provenance(
-                            &page.run.trace,
-                            ladder.trace_entry(page_id, &page.session, &record),
-                        )
+                        trace::provenance_with(&page.run.trace, || {
+                            ladder.trace_entry(page_id, &page.session, &record)
+                        })
                         .await;
                         return Ok(None);
                     }
@@ -803,10 +799,9 @@ impl Pages {
                         "no_document",
                     );
                     let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                    trace::provenance(
-                        &page.run.trace,
-                        ladder.trace_entry(page_id, &page.session, &record),
-                    )
+                    trace::provenance_with(&page.run.trace, || {
+                        ladder.trace_entry(page_id, &page.session, &record)
+                    })
                     .await;
                     return Ok(None);
                 };
@@ -855,10 +850,9 @@ impl Pages {
                     format!("still_{cause_name}"),
                 );
                 let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 return Ok(None);
             }
@@ -875,10 +869,9 @@ impl Pages {
                     "page_check_passed",
                 );
                 let _ = ladder.apply(LadderEvent::PageCheckPassed)?;
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 Ok(Some((
                     Navigated {
@@ -894,10 +887,9 @@ impl Pages {
                     format!("page_check_{}", error.code()),
                 );
                 let _ = ladder.apply(LadderEvent::HumanPauseEnded)?;
-                trace::provenance(
-                    &page.run.trace,
-                    ladder.trace_entry(page_id, &page.session, &record),
-                )
+                trace::provenance_with(&page.run.trace, || {
+                    ladder.trace_entry(page_id, &page.session, &record)
+                })
                 .await;
                 Ok(None)
             }

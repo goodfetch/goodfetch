@@ -154,6 +154,7 @@ impl Harness {
                     run_index: live.run.engine.run_index().clone(),
                     audit: live.run.engine.audit().clone(),
                     accepted_consent: Arc::clone(&accepted_consent),
+                    navigation_provenance: live.run.navigation_provenance.clone(),
                 },
                 &sheets,
                 &walls,
@@ -362,6 +363,7 @@ fn page_check_waits_for_consent_start_over_cdp_and_counts_two_reads() {
                         wait_limit: Duration::from_secs(30),
                     },
                     read_encoding: false,
+                    loader: Some("loader-1"),
                 },
             );
             tokio::pin!(detect_fut);
@@ -1046,6 +1048,401 @@ fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
             h.accepted_consent.lock().await.is_empty(),
             "expected consent-item diff to be skipped when post-accept snapshot times out"
         );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for the `runner.js` fire-and-forget vs `Message::Outcome` race:
+/// when `Message::Sheet` (final hide) is followed immediately in the same CDP
+/// batch by `Message::Outcome(Hidden)` without awaiting `ANSWER`, `consent.rs`
+/// drains the in-flight `Sheet` task before `recorded()` runs so
+/// `EffectiveFinalHide` is witnessed and `ConsentExtra` is granted rather than
+/// dropping `Hidden`.
+#[test]
+fn fire_and_forget_sheet_immediately_followed_by_outcome_waits_for_effective_final_hide() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        h.played
+            .send(&[frame_navigated("loader-race", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create, 71).await;
+
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-race",
+        );
+        // Pre-claim the Ordinary slot (e.g. late prompt after page_weakly_checked):
+        // if `Outcome(Hidden)` raced ahead of `Sheet`, `Hidden` would see
+        // `witnessed_intervention == false` and be dropped (`slot = None`).
+        assert!(h.live.run.navigation_provenance.claim_ordinary(&nav).is_some());
+
+        let clock = h.live.run.identity.clock();
+        h.walls.detected_for("loader-race");
+        {
+            let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+            tokio::pin!(verdict_fut);
+
+            // Send fire-and-forget Sheet + Outcome + Settled back-to-back with no
+            // wait for `ANSWER` in between.
+            h.played
+                .send(&[
+                    binding_called(
+                        71,
+                        &json!({
+                            "kind": "sheet",
+                            "id": 1,
+                            "text": "#notice { display: none !important; }",
+                        }),
+                    ),
+                    binding_called(
+                        71,
+                        &json!({
+                            "kind": "outcome",
+                            "url": WALL_URL,
+                            "action": "hidden",
+                            "rule": "cosmetic-rule",
+                        }),
+                    ),
+                    binding_called(71, &json!({ "kind": "settled" })),
+                ])
+                .await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    ended = &mut verdict_fut => {
+                        assert!(ended, "verdict must settle once Sheet and Outcome complete");
+                        break;
+                    }
+                    command = h.played.command() => {
+                        match command["method"].as_str() {
+                            Some("CSS.createStyleSheet") => {
+                                h.played
+                                    .send(&[replay::answer(&command, json!({ "styleSheetId": "s-race" }))])
+                                    .await;
+                            }
+                            Some("CSS.setStyleSheetText") => {
+                                h.played
+                                    .send(&[replay::answer(&command, json!({}))])
+                                    .await;
+                            }
+                            Some("Runtime.callFunctionOn") => {
+                                h.played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "boolean", "value": true } }),
+                                    )])
+                                    .await;
+                            }
+                            other => panic!("unexpected CDP command during fire-and-forget race test: {other:?} ({command})"),
+                        }
+                    }
+                    () = &mut h.engine => panic!("engine ended unexpectedly"),
+                    () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                }
+            }
+        }
+
+        let snap = h.live.run.navigation_provenance.snapshot();
+        let record = &snap[&nav];
+        assert!(
+            record.consent_acted(),
+            "in-flight Sheet must record EffectiveFinalHide before Outcome runs"
+        );
+        assert_eq!(record.ordinary_entries, 1);
+        assert_eq!(
+            record.consent_extra_entries, 1,
+            "Hidden must claim ConsentExtra instead of racing and getting dropped"
+        );
+        assert!(!record.proves_visitor_choice());
+        assert_eq!(record.outcomes.len(), 1);
+        assert_eq!(
+            record.outcomes[0].outcome,
+            crate::navigation_provenance::ConsentOutcomeKind::Hidden
+        );
+
+        h.finish().await;
+    });
+}
+
+/// Regression for the `runner.js` fire-and-forget `HTMLElement.prototype.click`
+/// (`void trusted(this)`) vs `Message::Outcome(Refused)` race: when
+/// `Message::Click` is followed immediately in the same CDP batch by
+/// `Message::Outcome(Refused)` without awaiting `ANSWER`, `consent.rs` drains
+/// the in-flight `Click` task before `recorded()` runs so `DeliveredInput` is
+/// witnessed (`proves_visitor_choice == true`) and `ConsentExtra` is granted.
+#[test]
+fn fire_and_forget_click_immediately_followed_by_outcome_waits_for_delivered_input() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.played
+            .send(&[frame_navigated("loader-click-race", WALL_URL)])
+            .await;
+        let create = h.next_command().await;
+        assert_eq!(create["method"], "Page.createIsolatedWorld");
+        h.answer_bind_and_start(&create, 72).await;
+
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-click-race",
+        );
+        assert!(h.live.run.navigation_provenance.claim_ordinary(&nav).is_some());
+
+        let clock = h.live.run.identity.clock();
+        h.walls.detected_for("loader-click-race");
+        {
+            let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+            tokio::pin!(verdict_fut);
+
+            h.played
+                .send(&[
+                    binding_called(72, &json!({ "kind": "click", "id": 1, "handle": 7 })),
+                    binding_called(
+                        72,
+                        &json!({
+                            "kind": "outcome",
+                            "url": WALL_URL,
+                            "action": "refused",
+                            "rule": "Onetrust",
+                            "verified": true,
+                        }),
+                    ),
+                    binding_called(72, &json!({ "kind": "settled" })),
+                ])
+                .await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    ended = &mut verdict_fut => {
+                        assert!(ended, "verdict must settle once Click and Outcome complete");
+                        break;
+                    }
+                    command = h.played.command() => {
+                        match command["method"].as_str() {
+                            Some("Runtime.evaluate") => {
+                                h.played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-handle-7" } }),
+                                    )])
+                                    .await;
+                            }
+                            Some("Runtime.callFunctionOn") => {
+                                let fn_decl = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                let value = if fn_decl.contains("function answer(") {
+                                    json!({ "result": { "type": "boolean", "value": true } })
+                                } else if fn_decl.contains("this.check(") {
+                                    json!({ "result": { "type": "object", "value": { "state": "armed", "x": 120.0, "y": 240.0 } } })
+                                } else if fn_decl.contains("this.disarm()") {
+                                    json!({ "result": { "type": "object", "value": { "state": "landed" } } })
+                                } else {
+                                    json!({ "result": { "type": "boolean", "value": true } })
+                                };
+                                h.played.send(&[replay::answer(&command, value)]).await;
+                            }
+                            Some("Input.dispatchMouseEvent") => {
+                                h.played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                            other => panic!("unexpected CDP command during click race test: {other:?} ({command})"),
+                        }
+                    }
+                    () = &mut h.engine => panic!("engine ended unexpectedly"),
+                    () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+                }
+            }
+        }
+
+        let snap = h.live.run.navigation_provenance.snapshot();
+        let record = &snap[&nav];
+        assert!(
+            record.consent_acted(),
+            "in-flight Click must record DeliveredInput before Outcome runs"
+        );
+        assert!(
+            record.proves_visitor_choice(),
+            "DeliveredInput + Refused must prove visitor choice"
+        );
+        assert_eq!(record.ordinary_entries, 1);
+        assert_eq!(
+            record.consent_extra_entries, 1,
+            "Refused must claim ConsentExtra instead of racing and getting dropped"
+        );
+
+        h.finish().await;
+    });
+}
+
+async fn start_loader_after_draining_answers(h: &mut Harness, loader: &str, context: i64) {
+    h.played.send(&[frame_navigated(loader, WALL_URL)]).await;
+    let create = loop {
+        let cmd = h.next_command().await;
+        if cmd["method"] == "Runtime.callFunctionOn" {
+            h.played
+                .send(&[replay::answer(
+                    &cmd,
+                    json!({ "result": { "type": "boolean", "value": true } }),
+                )])
+                .await;
+            continue;
+        }
+        break cmd;
+    };
+    assert_eq!(create["method"], "Page.createIsolatedWorld");
+    h.answer_bind_and_start(&create, context).await;
+}
+
+async fn drive_sheet_verdict(
+    h: &mut Harness,
+    loader: &str,
+    events: &[Value],
+    sheet_id: Option<&str>,
+) {
+    let clock = h.live.run.identity.clock();
+    h.walls.detected_for(loader);
+    let verdict_fut = h.walls.verdict(Duration::from_secs(10), clock);
+    tokio::pin!(verdict_fut);
+    h.played.send(events).await;
+    loop {
+        tokio::select! {
+            biased;
+            ended = &mut verdict_fut => {
+                assert!(ended, "verdict must settle on {loader}");
+                break;
+            }
+            command = h.played.command() => {
+                match command["method"].as_str() {
+                    Some("CSS.createStyleSheet") => {
+                        let id = sheet_id.expect("unexpected CSS.createStyleSheet on no-op lifted sheet");
+                        h.played
+                            .send(&[replay::answer(&command, json!({ "styleSheetId": id }))])
+                            .await;
+                    }
+                    Some("CSS.setStyleSheetText") => {
+                        assert!(sheet_id.is_some(), "unexpected CSS.setStyleSheetText on no-op lifted sheet");
+                        h.played.send(&[replay::answer(&command, json!({}))]).await;
+                    }
+                    Some("Runtime.callFunctionOn") => {
+                        h.played
+                            .send(&[replay::answer(
+                                &command,
+                                json!({ "result": { "type": "boolean", "value": true } }),
+                            )])
+                            .await;
+                    }
+                    other => panic!("unexpected CDP command on {loader}: {other:?} ({command})"),
+                }
+            }
+            () = &mut h.engine => panic!("engine ended unexpectedly"),
+            () = &mut h.connection => panic!("CDP connection ended unexpectedly"),
+        }
+    }
+}
+
+/// Regression for spoofable `EffectiveFinalHide`:
+/// 1. A `Message::Sheet` whose selector was lifted (`consent_lifted`) sends no
+///    CDP write and grants zero `EffectiveFinalHide` witness.
+/// 2. Non-hiding CSS (`sourcepoint-top-scroll-unlock` `overflow: auto`) written
+///    over CDP grants zero `EffectiveFinalHide` witness.
+/// 3. Clearing a final-hide sheet via `Message::Sheet { text: "" }` revokes
+///    the `EffectiveFinalHide` witness cleanly before `Outcome`.
+#[test]
+fn noop_lifted_sheet_scroll_unlock_and_empty_clear_grant_zero_final_hide_witness() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+
+        start_loader_after_draining_answers(&mut h, "loader-lifted", 81).await;
+        h.sheets
+            .lift_runner(vec!["#notice".to_owned()])
+            .await
+            .expect("lift_runner succeeds");
+        drive_sheet_verdict(
+            &mut h,
+            "loader-lifted",
+            &[
+                binding_called(
+                    81,
+                    &json!({ "kind": "sheet", "id": 1, "text": "#notice { display: none !important; }" }),
+                ),
+                binding_called(
+                    81,
+                    &json!({ "kind": "outcome", "url": WALL_URL, "action": "hidden", "rule": "lifted-rule" }),
+                ),
+                binding_called(81, &json!({ "kind": "settled" })),
+            ],
+            None,
+        )
+        .await;
+        let nav_lifted =
+            crate::navigation_provenance::NavigationKey::new(h.page_id.clone(), "loader-lifted");
+        let snap1 = h.live.run.navigation_provenance.snapshot();
+        assert!(!snap1[&nav_lifted].consent_acted());
+        assert_eq!(snap1[&nav_lifted].consent_extra_entries, 0);
+        assert_eq!(snap1[&nav_lifted].ordinary_entries, 1);
+
+        start_loader_after_draining_answers(&mut h, "loader-scroll", 82).await;
+        drive_sheet_verdict(
+            &mut h,
+            "loader-scroll",
+            &[
+                binding_called(
+                    82,
+                    &json!({
+                        "kind": "sheet",
+                        "id": 1,
+                        "text": "html.sp-message-open body { overflow: auto !important; position: static !important; }",
+                    }),
+                ),
+                binding_called(
+                    82,
+                    &json!({ "kind": "outcome", "url": WALL_URL, "action": "left", "rule": "sourcepoint-top" }),
+                ),
+                binding_called(82, &json!({ "kind": "settled" })),
+            ],
+            Some("s-scroll"),
+        )
+        .await;
+        let nav_scroll =
+            crate::navigation_provenance::NavigationKey::new(h.page_id.clone(), "loader-scroll");
+        let snap2 = h.live.run.navigation_provenance.snapshot();
+        assert!(!snap2[&nav_scroll].consent_acted());
+        assert_eq!(snap2[&nav_scroll].consent_extra_entries, 0);
+
+        start_loader_after_draining_answers(&mut h, "loader-cleared", 83).await;
+        drive_sheet_verdict(
+            &mut h,
+            "loader-cleared",
+            &[
+                binding_called(
+                    83,
+                    &json!({ "kind": "sheet", "id": 1, "text": "#notice { display: none !important; }" }),
+                ),
+                binding_called(83, &json!({ "kind": "sheet", "id": 2, "text": "" })),
+                binding_called(
+                    83,
+                    &json!({ "kind": "outcome", "url": WALL_URL, "action": "left", "rule": "cleared-rule" }),
+                ),
+                binding_called(83, &json!({ "kind": "settled" })),
+            ],
+            Some("s-clear"),
+        )
+        .await;
+        let nav_cleared =
+            crate::navigation_provenance::NavigationKey::new(h.page_id.clone(), "loader-cleared");
+        let snap3 = h.live.run.navigation_provenance.snapshot();
+        assert!(!snap3[&nav_cleared].consent_acted());
+        assert_eq!(snap3[&nav_cleared].consent_extra_entries, 0);
+        assert_eq!(snap3[&nav_cleared].ordinary_entries, 1);
 
         h.finish().await;
     });

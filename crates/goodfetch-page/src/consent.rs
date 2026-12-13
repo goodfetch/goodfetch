@@ -45,11 +45,17 @@
 //! provider (area 9's) is not here yet, nor `consent.on_wall: ask`, which
 //! needs the Human pause to take a person's answer (A05-38) and opens no
 //! page meanwhile. Firefox and `WebKit`'s route is A05-45's.
+//!
+//! Size: one concern — the Consent prompt runner's engine-side lifecycle on
+//! Chromium (start, frame/OOPIF binding dispatch, guard-backed trusted clicks,
+//! main-world snippets, sheet updates, wall verdicts, and C4 Provenance/Audit
+//! recording), kept whole because every binding action shares `Shared`.
 
 mod frames;
 pub(crate) mod gpc;
 mod messages;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,10 +83,14 @@ use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, NotTaken, TargetSession};
 use crate::consent_walls::{Approval, Wall, Walls};
 use crate::gesture_order::PointerAsks;
 use crate::guard::{self, Element, Readiness};
-use crate::hiding::{Part, Sheets};
+use crate::hiding::Sheets;
 use crate::interception::{ConsentHandling, domain_key};
+use crate::navigation_provenance::{
+    ConsentOutcomeKind, ConsentVerification, NavigationProvenance, ProvenanceActor,
+    RunnerInterventionWitness, is_final_hide_sheet, is_vendor_state_changing_snippet,
+};
 use crate::page_children::{Child, ChildKind, OnChild};
-use crate::trace::provenance;
+use crate::trace::provenance_with;
 
 /// How long the runner's click may wait for its target to be ready.
 const CLICK_WINDOW: Duration = Duration::from_secs(3);
@@ -122,6 +132,7 @@ pub(crate) struct RunPowers {
     pub(crate) run_index: RunIndex,
     pub(crate) audit: AuditLog,
     pub(crate) accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+    pub(crate) navigation_provenance: NavigationProvenance,
 }
 
 /// Captures the page's current cookies and main-frame `localStorage` so a
@@ -196,6 +207,8 @@ impl Consent {
             run_index: run.run_index,
             audit: run.audit,
             accepted_consent: run.accepted_consent,
+            navigation_provenance: run.navigation_provenance,
+            in_flight: Arc::new(crate::sync::Mutex::new(InFlightAnswers::default())),
             pending_accept_snapshot: Mutex::new(None),
             runner: Arc::clone(runner),
             frames: Mutex::owned(
@@ -261,6 +274,12 @@ struct Shared {
     /// Consent-set cookies and `localStorage` entries recorded per registrable
     /// domain in this Session (#2380).
     accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+    /// Canonical per-navigation C4 Provenance ledger (ADR 0140 Q4; spec #4751).
+    navigation_provenance: NavigationProvenance,
+    /// In-flight spawned `answer` tasks per `(session, frame_id)` so
+    /// `Message::Outcome` drains pending fire-and-forget `Sheet`/`Click`/`Eval`
+    /// witnesses before recording Provenance.
+    in_flight: Arc<crate::sync::Mutex<InFlightAnswers>>,
     /// Pre-acceptance cookies and `localStorage` snapshot captured right before
     /// answering `"accept"` to a consent wall, diffed once `Action::Accepted`
     /// arrives (#2380).
@@ -363,12 +382,13 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             shared
                 .sheets
                 .navigated(session, &navigated.frame, &navigated.loader);
-            let is_new_load =
-                shared
-                    .frames
-                    .lock()
-                    .await
-                    .navigated(session, &navigated.frame, &navigated.loader);
+            let current_page_id = shared.page_id.borrow().clone();
+            let is_new_load = shared.frames.lock().await.navigated(
+                session,
+                &navigated.frame,
+                &navigated.loader,
+                &current_page_id,
+            );
             if !is_new_load {
                 return;
             }
@@ -423,6 +443,74 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
     }
 }
 
+/// Tracks in-flight spawned `answer` tasks per `(TargetSession, FrameId)` so
+/// an inline `Message::Outcome` drains fire-and-forget `Sheet`, `Click`, or
+/// `Eval` witnesses before recording Provenance.
+#[derive(Default)]
+struct InFlightAnswers {
+    by_frame: BTreeMap<(TargetSession, String), (usize, watch::Sender<usize>)>,
+    next_sheet_order: u64,
+}
+
+struct InFlightGuard {
+    in_flight: Arc<crate::sync::Mutex<InFlightAnswers>>,
+    key: (TargetSession, String),
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(mut guard) = self.in_flight.lock_on_drop()
+            && let Some((count, tx)) = guard.by_frame.get_mut(&self.key)
+        {
+            *count = count.saturating_sub(1);
+            let next = *count;
+            let _ = tx.send(next);
+            if next == 0 {
+                guard.by_frame.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn begin_in_flight(shared: &Shared, frame: &Frame, is_sheet: bool) -> (InFlightGuard, Option<u64>) {
+    let key = (frame.session.clone(), frame.id.clone());
+    let mut guard = shared.in_flight.lock();
+    let sheet_order = is_sheet.then(|| {
+        guard.next_sheet_order = guard.next_sheet_order.saturating_add(1);
+        guard.next_sheet_order
+    });
+    if let Some((count, tx)) = guard.by_frame.get_mut(&key) {
+        *count += 1;
+        let _ = tx.send(*count);
+    } else {
+        let (tx, _) = watch::channel(1);
+        guard.by_frame.insert(key.clone(), (1, tx));
+    }
+    drop(guard);
+    (
+        InFlightGuard {
+            in_flight: Arc::clone(&shared.in_flight),
+            key,
+        },
+        sheet_order,
+    )
+}
+
+async fn drain_in_flight(shared: &Shared, frame: &Frame) {
+    let key = (frame.session.clone(), frame.id.clone());
+    let rx = {
+        let guard = shared.in_flight.lock();
+        guard
+            .by_frame
+            .get(&key)
+            .filter(|(count, _)| *count > 0)
+            .map(|(_, tx)| tx.subscribe())
+    };
+    if let Some(mut rx) = rx {
+        let _ = rx.wait_for(|&count| count == 0).await;
+    }
+}
+
 /// Takes the message `payload` the runner sent from the world whose
 /// context is `context` on `session`.
 async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, payload: &str) {
@@ -441,6 +529,10 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             first_pass(shared, &frame, &message).await;
         }
         Message::Outcome(outcome) => {
+            // Wait for any fire-and-forget `Sheet`/`Click`/`Eval` answer task
+            // already spawned for this frame so its witness is recorded before
+            // `recorded()` decides the C4 slot.
+            drain_in_flight(shared, &frame).await;
             if outcome.action == Action::Wall {
                 left_wall(shared, &frame, &outcome).await;
             }
@@ -448,13 +540,15 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             recorded(shared, &frame, &outcome).await;
         }
         message => {
+            let is_sheet = matches!(message, Message::Sheet { .. });
+            let (guard, sheet_order) = begin_in_flight(shared, &frame, is_sheet);
             let shared = Arc::clone(shared);
             let stopping = shared.identity.owner().child_token();
             shared.identity.clone().spawn(async move {
                 tokio::select! {
                     biased;
                     () = stopping.cancelled() => {}
-                    () = answer(&shared, &frame, message) => {}
+                    () = answer(&shared, &frame, message, sheet_order, guard) => {}
                 }
             });
         }
@@ -541,24 +635,77 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &s
 }
 
 /// Carries out `message` of the runner in `frame`, and answers it.
-async fn answer(shared: &Shared, frame: &Frame, message: Message) {
+async fn answer(
+    shared: &Shared,
+    frame: &Frame,
+    message: Message,
+    sheet_order: Option<u64>,
+    in_flight: InFlightGuard,
+) {
     let (id, value) = match message {
-        Message::Click { id, handle } => (id, json!(click(shared, frame, handle).await)),
+        Message::Click { id, handle } => {
+            let landed = shared.answering && click(shared, frame, handle).await;
+            if landed {
+                shared.navigation_provenance.record_witness(
+                    &frame.navigation,
+                    RunnerInterventionWitness::DeliveredInput {
+                        frame_id: frame.id.clone(),
+                    },
+                );
+            }
+            (id, json!(landed))
+        }
         Message::Eval { id, snippet, code } => {
-            let ran = bundle::world(&snippet) == Some(World::Main)
+            let ran = shared.answering
+                && bundle::world(&snippet) == Some(World::Main)
                 && main_world(shared, frame, &code).await.unwrap_or(false);
+            if ran && is_vendor_state_changing_snippet(&snippet) {
+                shared.navigation_provenance.record_witness(
+                    &frame.navigation,
+                    RunnerInterventionWitness::VendorStateChange {
+                        frame_id: frame.id.clone(),
+                        detail: snippet,
+                    },
+                );
+            }
             (id, json!(ran))
         }
         Message::Sheet { id, text } => {
             // A sheet for a document that went is never written into the
             // frame's next one.
-            if current(shared, frame).await
-                && let Err(failure) = shared
+            if current(shared, frame).await {
+                let requested_final_hide = is_final_hide_sheet(&text);
+                match shared
                     .sheets
-                    .set((&frame.session, &frame.id), Part::Consent, text, None)
+                    .set_consent((&frame.session, &frame.id), text, sheet_order)
                     .await
-            {
-                tracing::debug!(%failure, "the Consent prompt runner's hiding sheet was not set");
+                {
+                    Ok(Some(written_consent))
+                        if shared.answering && is_final_hide_sheet(&written_consent) =>
+                    {
+                        shared.navigation_provenance.record_witness(
+                            &frame.navigation,
+                            RunnerInterventionWitness::EffectiveFinalHide {
+                                frame_id: frame.id.clone(),
+                            },
+                        );
+                    }
+                    Ok(Some(_)) => {
+                        shared
+                            .navigation_provenance
+                            .revoke_final_hide(&frame.navigation, &frame.id);
+                    }
+                    Ok(None) => {
+                        if !requested_final_hide {
+                            shared
+                                .navigation_provenance
+                                .revoke_final_hide(&frame.navigation, &frame.id);
+                        }
+                    }
+                    Err(failure) => {
+                        tracing::debug!(%failure, "the Consent prompt runner's hiding sheet was not set");
+                    }
+                }
             }
             (id, json!(true))
         }
@@ -572,6 +719,10 @@ async fn answer(shared: &Shared, frame: &Frame, message: Message) {
         }
         Message::Outcome(_) | Message::Detected | Message::Settled => return,
     };
+    // Witness recording for this message is complete; release the barrier
+    // before sending the JS reply so a queued `Message::Outcome` proceeds
+    // immediately without waiting on the JS round-trip.
+    drop(in_flight);
     let _ = shared
         .driver
         .call_in(
@@ -614,69 +765,85 @@ async fn document_url(shared: &Shared, frame: &Frame) -> Option<String> {
     }
 }
 
+fn map_outcome_kind(action: Action) -> ConsentOutcomeKind {
+    match action {
+        Action::Refused => ConsentOutcomeKind::Refused,
+        Action::Hidden => ConsentOutcomeKind::Hidden,
+        Action::Left => ConsentOutcomeKind::Left,
+        Action::Failed => ConsentOutcomeKind::Failed,
+        Action::Accepted => ConsentOutcomeKind::Accepted,
+        Action::Wall => ConsentOutcomeKind::Wall,
+    }
+}
+
+/// Records the consent-wall acceptance diff (witnessing `VendorStateChange`
+/// when cookies/storage changed) and writes the mandatory Audit log entry
+/// (ADR 0048; #2380).
+async fn record_accepted_wall(
+    shared: &Shared,
+    frame: &Frame,
+    url: &str,
+) -> Option<(Option<String>, goodfetch_protocol::settings::SettingsLayer)> {
+    let approval = shared.approval.as_ref()?;
+    let domain = approval.covers(url).or_else(|| domain_key(url));
+    if let Some(domain_name) = &domain {
+        if record_accepted_consent_diff(shared, domain_name).await {
+            shared.navigation_provenance.record_witness(
+                &frame.navigation,
+                RunnerInterventionWitness::VendorStateChange {
+                    frame_id: frame.id.clone(),
+                    detail: format!("storage_diff:{domain_name}"),
+                },
+            );
+        }
+        let origin = Origin {
+            actor: Actor::Engine,
+            surface: None,
+            layer: Some(approval.layer),
+            run_id: Some(shared.identity.id().clone()),
+        };
+        let now =
+            Timestamp::try_from(shared.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
+        if let Err(error) = shared
+            .audit
+            .record(
+                &origin,
+                &CONSENT_WALL_ACCEPTED,
+                json!({
+                    "domain": domain_name,
+                    "key": CONSENT_DOMAINS.name,
+                    "layer": approval.layer,
+                    "url": url,
+                }),
+                now,
+            )
+            .await
+        {
+            tracing::warn!(%error, "could not record consent wall acceptance in Audit log");
+        }
+    }
+    Some((domain, approval.layer))
+}
+
 /// Records `outcome`, what the runner did with a prompt of `frame`'s
-/// document, in the Run trace's Provenance: an acceptance with its domain
-/// and the approval it came from. A wall left in the page's main frame's
-/// current document is kept for the page's next call.
+/// document, in the Run trace's Provenance through the canonical C4 owner
+/// (`navigation_provenance`), preserving Audit log and Run index obligations
+/// even when `provenance.log` is disabled or the navigation already used its
+/// conditional consent slot (ADR 0048, ADR 0140 Q4 & E5).
 async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
-    let mut entry = json!({
-        "action": "consent",
-        "page_id": shared.page_id.borrow().clone(),
-        "url": outcome.url,
-        "answer": outcome.action,
-        "rule": outcome.rule,
-    });
-    if let Some(verified) = outcome.verified {
-        entry["verified"] = json!(verified);
-    }
-    if let Some(reason) = outcome.reason {
-        entry["reason"] = json!(reason);
-    }
+    let mut accepted_meta: Option<(Option<String>, goodfetch_protocol::settings::SettingsLayer)> =
+        None;
+    let mut wall_rule: Option<&'static str> = None;
     match outcome.action {
         Action::Accepted => {
-            if let Some(approval) = &shared.approval {
-                let domain = approval
-                    .covers(&outcome.url)
-                    .or_else(|| domain_key(&outcome.url));
-                entry["domain"] = json!(domain);
-                entry["approval"] = json!({ "key": CONSENT_DOMAINS.name, "layer": approval.layer });
-                if let Some(domain_name) = domain {
-                    record_accepted_consent_diff(shared, &domain_name).await;
-                    let origin = Origin {
-                        actor: Actor::Engine,
-                        surface: None,
-                        layer: Some(approval.layer),
-                        run_id: Some(shared.identity.id().clone()),
-                    };
-                    let now = Timestamp::try_from(shared.identity.point_in_time())
-                        .unwrap_or(Timestamp::UNIX_EPOCH);
-                    if let Err(error) = shared
-                        .audit
-                        .record(
-                            &origin,
-                            &CONSENT_WALL_ACCEPTED,
-                            json!({
-                                "domain": domain_name,
-                                "key": CONSENT_DOMAINS.name,
-                                "layer": approval.layer,
-                                "url": outcome.url,
-                            }),
-                            now,
-                        )
-                        .await
-                    {
-                        tracing::warn!(%error, "could not record consent wall acceptance in Audit log");
-                    }
-                }
-            }
+            accepted_meta = record_accepted_wall(shared, frame, &outcome.url).await;
         }
         Action::Wall => {
             let rule = outcome
                 .reason
                 .unwrap_or(messages::WallReason::Covers)
                 .rule();
-            entry["cause"] = json!(goodfetch_protocol::block::BlockCause::ConsentRequired);
-            entry["block_rule"] = json!(rule);
+            wall_rule = Some(rule);
             // "Needs you" offers the domain for `consent.domains`.
             if main(shared, frame)
                 && let Some(domain) = domain_key(&outcome.url)
@@ -690,32 +857,86 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
         }
         Action::Refused | Action::Hidden | Action::Left | Action::Failed => {}
     }
+
+    let verification = ConsentVerification::from(outcome.verified);
+    let decision = shared.navigation_provenance.record_consent_outcome(
+        &frame.navigation,
+        frame.id.clone(),
+        outcome.url.clone(),
+        map_outcome_kind(outcome.action),
+        outcome.rule.clone(),
+        verification,
+    );
+    let Some(slot) = decision.slot else {
+        return;
+    };
     shared
         .identity
         .metrics()
         .counted_work()
         .count(Row::NavigationProvenanceEntries);
-    provenance(&shared.trace, entry).await;
+    provenance_with(&shared.trace, || {
+        let mut entry = json!({
+            "action": "consent",
+            "page_id": &frame.navigation.page_id,
+            "loader_id": &frame.navigation.loader_id,
+            "frame_id": &frame.id,
+            "url": outcome.url,
+            "answer": outcome.action,
+            "rule": outcome.rule,
+            "actor": ProvenanceActor::Runner,
+            "verification": verification,
+            "witnessed_intervention": decision.witnessed_intervention,
+            "proves_visitor_choice": decision.proves_visitor_choice,
+            "slot": slot,
+        });
+        if let Some(verified) = outcome.verified {
+            entry["verified"] = json!(verified);
+        }
+        if let Some(reason) = outcome.reason {
+            entry["reason"] = json!(reason);
+        }
+        if decision.ordered_outcomes.len() > 1 {
+            entry["outcomes"] = json!(&decision.ordered_outcomes);
+        }
+        if let Some((domain, layer)) = accepted_meta {
+            entry["domain"] = json!(domain);
+            entry["approval"] = json!({ "key": CONSENT_DOMAINS.name, "layer": layer });
+        }
+        if let Some(rule) = wall_rule {
+            entry["cause"] = json!(goodfetch_protocol::block::BlockCause::ConsentRequired);
+            entry["block_rule"] = json!(rule);
+        }
+        if let Some(prefs) = &decision.site_preferences {
+            entry["site_preferences"] = json!(prefs);
+        }
+        entry
+    })
+    .await;
 }
 
 /// Captures a bounded post-acceptance snapshot and records any consent-set
-/// cookies or `localStorage` entries for `domain`, skipping the diff on
-/// timeout so `consent::listen` never stalls `Message::Settled`.
-async fn record_accepted_consent_diff(shared: &Shared, domain: &str) {
+/// cookies or `localStorage` entries for `domain`, returning `true` when at
+/// least one consent item changed (a `VendorStateChange` witness). Skips the
+/// diff on timeout so `consent::listen` never stalls `Message::Settled`.
+async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
     let Some(before) = shared.pending_accept_snapshot.lock().await.take() else {
-        return;
+        return false;
     };
     match tokio::time::timeout(SNAPSHOT_TIMEOUT, snapshot_consent_state(&shared.driver)).await {
         Ok(Some(after)) => {
             let diff = crate::cdp::carried::Carried::diff_consent_items(&before, &after);
+            let changed = !diff.is_empty();
             shared.accepted_consent.lock().await.record(domain, diff);
+            changed
         }
-        Ok(None) => {}
+        Ok(None) => false,
         Err(_) => {
             tracing::debug!(
                 %domain,
                 "timed out capturing post-acceptance consent state snapshot"
             );
+            false
         }
     }
 }

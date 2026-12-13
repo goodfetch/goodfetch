@@ -604,6 +604,7 @@ impl Sessions {
                     run_index: open.run_index.clone(),
                     audit: run.engine.audit().clone(),
                     accepted_consent: Arc::clone(&open.accepted_consent),
+                    navigation_provenance: run.navigation_provenance.clone(),
                 },
                 &sheets,
                 &taken_in.walls,
@@ -866,6 +867,7 @@ impl Sessions {
             );
         }
         let _ = self.index.remove_page(page_id);
+        page.run.navigation_provenance.prune_page(page_id);
         self.close_page_owners(std::slice::from_ref(page_id));
         let sessions = self.clone();
         let span = page.run.identity.span().clone();

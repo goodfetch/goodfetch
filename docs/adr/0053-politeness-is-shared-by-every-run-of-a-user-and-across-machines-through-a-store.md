@@ -74,3 +74,9 @@ How comparable tools share their limits:
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console. The engine behaviour this ADR describes stands and the Console's part does not; a Client reaches it.
 
 > Amended by [ADR 0086](0086-a-crawl-obeys-robots-txt-and-sends-one-request-at-a-time-per-domain-by-default-and-pressing-harder-is-recorded.md): the key is `politeness.sharing`.
+
+## Who answered a hop (2026-12-12)
+
+Both Products must obtain the required proxy Permit for each applicable hop under the configured provider or endpoint and account username. A Session suffix cannot create a fresh account limit. If admission cannot be established, withhold the hop. The existing bounded degraded mode still applies. A store failure cannot authorize a direct route. Only a capacity refusal attributable to the proxy can lower its ceiling. A local relay error alone, failed authentication, an outage or a site's own response supplies no such evidence ([#4882](https://github.com/goodfetch/goodfetch/issues/4882)).
+
+For Foxhound, apply a site's 429 and requested wait to the domain key that answered, including after a redirect. Every sharing Run observes that hold. The configured sharing exceptions stand. A site 429 on a program-directed Collie navigation stays local to the call. ADR 0118 governs the optional recovery GET and the difference between the observing Run and other sharing Runs.

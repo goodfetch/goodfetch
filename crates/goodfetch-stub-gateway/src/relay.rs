@@ -16,51 +16,82 @@
 //! run's engine lacks is refused by that engine (ADRs 0095 and 0096). Only
 //! a gateway given no Foxhound executable refuses a Foxhound Client at
 //! `hello`, or a start that needs Foxhound, itself with `not_in_product`.
+//!
+//! Size: one concern, the gateway's Client relay (`Gateway`) together with its
+//! Cloud cookie-replay policy enforcement and kill-switch teardown, kept in one
+//! owner so policy locks, run-index routing, and engine teardowns stay cohesive.
+
+mod wire;
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use goodfetch_engine::CallError;
 use goodfetch_engine::endpoint::same_token;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::rpc::version_refusal;
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_protocol::audit::RefusalReason;
-use goodfetch_protocol::catalog::{ErrorCodeDefinition, PROTOCOL_VERSION, Product};
+use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
+use goodfetch_protocol::checkpoint::RUN_RESUME;
 use goodfetch_protocol::connection::{
-    CANCEL, EngineInstance, HELLO, HelloParams, HelloResult, NOT_IN_PRODUCT, NotInProductDetails,
-    PROTOCOL_VERSION_UNSUPPORTED,
+    CANCEL, EngineInstance, HELLO, HelloParams, HelloResult, PROTOCOL_VERSION_UNSUPPORTED,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::page::RUN_NEW_PAGE;
+use goodfetch_protocol::page::identity::{IDENTITY_DELETE, IDENTITY_IMPORT, IDENTITY_LIST};
+use goodfetch_protocol::page::session::{
+    RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE, SESSION_SAVE_IDENTITY,
+};
+use goodfetch_protocol::page::storage::{SESSION_ADD_COOKIES, SESSION_COOKIES};
 use goodfetch_protocol::routing::{RunStart, Starter, Target, product_for_run};
-use goodfetch_protocol::run::{RUN_LIST, RUN_START};
-use serde::Serialize;
+use goodfetch_protocol::run::{RUN_LIST, RUN_STOP};
+use goodfetch_protocol::settings::SETTING_LOCKED;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OnceCell, mpsc};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
+use self::wire::{
+    extract_cookie_domains, extract_saved_identity_domains, failure, named_run, no_foxhound,
+    no_foxhound_for_start, policy_refusal_value, refusal, replied, revoke_engine_call,
+    teardown_call,
+};
+
+use crate::cookie_replay::{
+    CookieReplayPolicy, PolicyRefusal, START_METHODS, StateFileDomains, TrackedRun,
+    extract_domains_from_state_file_text, state_file_paths_from_params,
+};
 use crate::engines::{Engine, Engines, Line, Relayed, version};
 use crate::index::RunIndex;
 use crate::sync::AsyncMutex as Mutex;
 
 /// The operations that start a run, each on an engine of the Product the
 /// routing rule picks — Foxhound for a Recipe that names Foxhound, else the
-/// Client's for a new run: `run.start`, and a crawl's start, which only
-/// Foxhound carries. The rule reads a start's target only for a starter the
+/// Client's for a new run: `run.start`, `crawl.start`, `recipe.start`, and
+/// `catalog_run.start`. The rule reads a start's target only for a starter the
 /// gateway never has, a Schedule or Goodfetch Cloud (ADR 0096), so the
 /// gateway names none.
-const STARTS: [&str; 2] = [RUN_START.name, "crawl.start"];
+const STARTS: [&str; 4] = START_METHODS;
 /// The gateway's WebSocket listener, as its log records name it: no
 /// listener of an engine's endpoint table (ADR 0067), which the Stub
 /// gateway is not in.
 const LISTENER: &str = "stub_gateway";
 /// How many messages wait for a Client's socket before senders wait.
 const OUTGOING: usize = 256;
+
+/// Outcome of `POST /admin/revoked-domains`.
+pub(crate) enum RevokeDomainOutcome {
+    /// Domain added to the kill switch and every active Session/Run tore down
+    /// cleanly (`200 OK`).
+    Complete(Value),
+    /// Domain added to the kill switch, but one or more active Sessions or Runs
+    /// failed to tear down cleanly (non-200 response with `teardown_errors`).
+    PartialTeardown(Value),
+}
 
 /// The gateway's engines and its own index.
 pub(crate) struct Gateway {
@@ -73,18 +104,130 @@ pub(crate) struct Gateway {
     token: String,
     /// The gateway process, as its `hello` names it.
     instance: EngineInstance,
+    /// Cloud Operator cookie-replay boundary and revoked-domain kill switch.
+    policy: Mutex<CookieReplayPolicy>,
+    /// Optional JSONL Cloud Audit log file path.
+    audit_log: Option<PathBuf>,
+    /// Task owner for blocking filesystem work (audit appends, `state_file` inspection).
+    owner: Arc<TaskOwner>,
 }
 
 impl Gateway {
     /// A gateway over `engines`, signing programs in with `token`, its
-    /// instance drawn from `entropy`.
-    pub(crate) fn new(engines: Engines, token: String, entropy: &mut Entropy) -> Self {
+    /// instance drawn from `entropy`, enforcing `policy`.
+    pub(crate) fn new(
+        engines: Engines,
+        token: String,
+        entropy: &mut Entropy,
+        policy: CookieReplayPolicy,
+        audit_log: Option<PathBuf>,
+        owner: Arc<TaskOwner>,
+    ) -> Self {
         Self {
             engines,
             index: Mutex::default(),
             defaults: Default::default(),
             token,
             instance: EngineInstance::new(format!("stub-gateway-{:016x}", entropy.next_u64())),
+            policy: Mutex::new(policy),
+            audit_log,
+            owner,
+        }
+    }
+
+    /// The gateway's configured sign-in token.
+    pub(crate) fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Adds `domain` to Goodfetch Cloud's revoked-domain kill switch,
+    /// immediately terminates active Cloud virtual-browser authenticated
+    /// Sessions and Runs targeting it, and records the revocation in the Cloud
+    /// Audit log (ADRs 0056 and 0150; ticket #4599).
+    ///
+    /// Inspects every `session.close` and `run.stop` result; any missing engine
+    /// owner, transport error, or JSON-RPC error is reported in
+    /// `teardown_errors` and yields [`RevokeDomainOutcome::PartialTeardown`].
+    ///
+    /// # Errors
+    ///
+    /// When `domain` is empty or invalid.
+    pub(crate) async fn revoke_domain(
+        &self,
+        domain: &str,
+        reason: &str,
+    ) -> Result<RevokeDomainOutcome, String> {
+        let impact = self.policy.lock().await.revoke_domain(domain, reason)?;
+        let mut closed_sessions = Vec::new();
+        let mut stopped_runs = Vec::new();
+        let mut teardown_errors = Vec::new();
+
+        for (session_id, run_id) in &impact.sessions {
+            let engine = self.index.lock().await.owner(run_id);
+            match revoke_engine_call(
+                engine.as_deref(),
+                SESSION_CLOSE.name,
+                json!({ "session_id": session_id }),
+            )
+            .await
+            {
+                Ok(()) => closed_sessions.push(session_id.clone()),
+                Err(error) => {
+                    tracing::error!(
+                        session_id,
+                        run_id,
+                        %error,
+                        "failed to close revoked Session"
+                    );
+                    teardown_errors.push(json!({
+                        "kind": "session",
+                        "session_id": session_id,
+                        "run_id": run_id,
+                        "error": error,
+                    }));
+                }
+            }
+        }
+        for run_id in &impact.runs {
+            let engine = self.index.lock().await.owner(run_id);
+            match revoke_engine_call(
+                engine.as_deref(),
+                RUN_STOP.name,
+                json!({ "run_id": run_id }),
+            )
+            .await
+            {
+                Ok(()) => stopped_runs.push(run_id.clone()),
+                Err(error) => {
+                    tracing::error!(run_id, %error, "failed to stop revoked Run");
+                    teardown_errors.push(json!({
+                        "kind": "run",
+                        "run_id": run_id,
+                        "error": error,
+                    }));
+                }
+            }
+        }
+        let audit_entry = json!({
+            "event": "cloud_domain_revoked",
+            "domain": impact.domain,
+            "reason": impact.reason,
+            "terminated_sessions": closed_sessions,
+            "terminated_runs": stopped_runs,
+            "teardown_errors": teardown_errors,
+        });
+        self.record_audit(&audit_entry).await;
+        let body = json!({
+            "domain": impact.domain,
+            "revoked": true,
+            "terminated_sessions": closed_sessions,
+            "terminated_runs": stopped_runs,
+            "teardown_errors": teardown_errors,
+        });
+        if teardown_errors.is_empty() {
+            Ok(RevokeDomainOutcome::Complete(body))
+        } else {
+            Ok(RevokeDomainOutcome::PartialTeardown(body))
         }
     }
 
@@ -116,7 +259,7 @@ impl Gateway {
         let Some(client) = self.opened(&mut stream, &outgoing).await else {
             return;
         };
-        let mut links: BTreeMap<u64, Line> = BTreeMap::new();
+        let links: Links = Arc::new(Mutex::new(BTreeMap::new()));
         while let Some(Ok(message)) = stream.next().await {
             let text = match message {
                 Message::Text(text) => text.to_string(),
@@ -146,13 +289,39 @@ impl Gateway {
                     });
                 }
                 (Some(CANCEL), _) => {
-                    for link in links.values() {
+                    let active_links: Vec<Arc<Line>> = links
+                        .lock()
+                        .await
+                        .values()
+                        .filter_map(|cell| cell.get().cloned())
+                        .collect();
+                    for link in active_links {
                         let _ = link.send(&text).await;
                     }
                 }
+                (Some(method), Some(id)) if is_cookie_replay_guarded(method) => {
+                    let (gateway, outgoing, links) =
+                        (Arc::clone(&self), outgoing.clone(), Arc::clone(&links));
+                    let method = method.to_owned();
+                    let params = request["params"].clone();
+                    owner.spawn(async move {
+                        if let Err(error) = gateway
+                            .guarded_call(&method, &params, &id, client, &links, &outgoing)
+                            .await
+                        {
+                            let _ = outgoing
+                                .send(failure(
+                                    &id,
+                                    ProtocolFailure::InternalError,
+                                    &error.to_string(),
+                                ))
+                                .await;
+                        }
+                    });
+                }
                 (_, id) => {
                     let forwarded = self
-                        .forward(&request, &text, client, &mut links, &outgoing)
+                        .forward(&request, &text, client, &links, &outgoing)
                         .await;
                     if let (Err(error), Some(id)) = (forwarded, id) {
                         let _ = outgoing
@@ -263,25 +432,612 @@ impl Gateway {
         request: &Value,
         text: &str,
         client: Client,
-        links: &mut BTreeMap<u64, Line>,
+        links: &Links,
         outgoing: &mpsc::Sender<String>,
     ) -> io::Result<()> {
-        let named = named_run(&request["params"]);
-        let owning = match named {
+        let engine = self.engine_for_params(&request["params"], client).await?;
+        let link = link_for(&engine, client, links, outgoing).await?;
+        link.send(text).await
+    }
+
+    /// Resolves the owning engine for `params` (by `run_id`, `run`, tracked
+    /// `session_id`, or tracked `page_id`), falling back to the default engine
+    /// for `client.needs`.
+    async fn engine_for_params(&self, params: &Value, client: Client) -> io::Result<Arc<Engine>> {
+        let named = if let Some(run_id) = named_run(params) {
+            Some(run_id.to_owned())
+        } else {
+            let policy = self.policy.lock().await;
+            params["session_id"]
+                .as_str()
+                .and_then(|session_id| policy.run_of_session(session_id))
+                .or_else(|| {
+                    params["page_id"]
+                        .as_str()
+                        .and_then(|page_id| policy.run_of_page(page_id))
+                })
+                .map(ToOwned::to_owned)
+        };
+        let owning = match named.as_deref() {
             Some(run_id) => self.index.lock().await.owner(run_id),
             None => None,
         };
-        let engine = match owning {
-            Some(engine) => engine,
-            None => self.default_engine(client.needs).await?,
-        };
-        let link = match links.entry(engine.number()) {
-            Entry::Occupied(link) => link.into_mut(),
-            Entry::Vacant(slot) => {
-                slot.insert(engine.link(client.relayed, outgoing.clone()).await?)
+        match owning {
+            Some(engine) => Ok(engine),
+            None => self.default_engine(client.needs).await,
+        }
+    }
+
+    /// Evaluates Goodfetch Cloud's cookie-replay policy before forwarding
+    /// session/identity/resume operations, re-checks under lock after engine
+    /// execution to close TOCTOU revocation windows (tearing down if revoked
+    /// mid-flight), updates active tracking upon commit, and returns the exact
+    /// engine reply or policy refusal to `outgoing`.
+    async fn guarded_call(
+        &self,
+        method: &str,
+        params: &Value,
+        id: &Value,
+        client: Client,
+        links: &Links,
+        outgoing: &mpsc::Sender<String>,
+    ) -> io::Result<()> {
+        if method == SESSION_SAVE_IDENTITY.name {
+            return self
+                .handle_save_identity(params, id, client, links, outgoing)
+                .await;
+        }
+        let state_file_domains = self.read_state_file_domains(method, params).await;
+        let (run_id_for_audit, outcome) = self
+            .precheck_guarded_call(method, params, &state_file_domains)
+            .await;
+        let action = match outcome {
+            Ok(action) => action,
+            Err(policy_refusal) => {
+                self.send_policy_refusal(
+                    method,
+                    run_id_for_audit.as_deref(),
+                    id,
+                    outgoing,
+                    &policy_refusal,
+                )
+                .await;
+                return Ok(());
             }
         };
-        link.send(text).await
+
+        let engine = self.engine_for_params(params, client).await?;
+        let link = link_for(&engine, client, links, outgoing).await?;
+        let answered = link
+            .call_with_id(id.clone(), method, params.clone())
+            .await?;
+        if answered.get("result").is_some()
+            && let Err(policy_refusal) = self.commit_guarded_call(&engine, action, &answered).await
+        {
+            self.send_policy_refusal(
+                method,
+                run_id_for_audit.as_deref(),
+                id,
+                outgoing,
+                &policy_refusal,
+            )
+            .await;
+            return Ok(());
+        }
+        let _ = outgoing.send(replied(Ok(answered), id)).await;
+        Ok(())
+    }
+
+    async fn precheck_guarded_call(
+        &self,
+        method: &str,
+        params: &Value,
+        state_file_domains: &StateFileDomains,
+    ) -> (Option<String>, Result<GuardAction, PolicyRefusal>) {
+        let policy = self.policy.lock().await;
+        let run_id = named_run(params).map(ToOwned::to_owned).or_else(|| {
+            params["session_id"]
+                .as_str()
+                .and_then(|session_id| policy.run_of_session(session_id))
+                .map(ToOwned::to_owned)
+        });
+        let result = match method {
+            m if m == RUN_NEW_SESSION.name => {
+                let run_id = params["run_id"].as_str().unwrap_or_default();
+                policy
+                    .check_new_session(run_id, params, state_file_domains)
+                    .map(|domains| GuardAction::OpenSession {
+                        run_id: run_id.to_owned(),
+                        domains,
+                        is_default: false,
+                    })
+            }
+            m if m == RUN_NEW_PAGE.name => {
+                let run_id = params["run_id"].as_str().unwrap_or_default();
+                policy
+                    .check_new_page(run_id)
+                    .map(|domains| GuardAction::OpenSession {
+                        run_id: run_id.to_owned(),
+                        domains,
+                        is_default: true,
+                    })
+            }
+            m if m == SESSION_NEW_PAGE.name => {
+                let session_id = params["session_id"].as_str().unwrap_or_default();
+                let owning_run = policy.run_of_session(session_id).map(ToOwned::to_owned);
+                policy
+                    .check_session_not_revoked(session_id, "session.source", "session_new_page")
+                    .map(|()| GuardAction::SessionPage { run_id: owning_run })
+            }
+            m if m == RUN_RESUME.name => {
+                let run_id = params["run_id"].as_str().unwrap_or_default();
+                policy
+                    .check_resume(run_id, params, state_file_domains)
+                    .map(|tracked| GuardAction::Resume {
+                        run_id: run_id.to_owned(),
+                        tracked,
+                    })
+            }
+            m if m == IDENTITY_IMPORT.name => policy
+                .check_identity_import(params, state_file_domains)
+                .map(|(name, domains)| GuardAction::IdentityImport { name, domains }),
+            m if m == SESSION_ADD_COOKIES.name => {
+                let session_id = params["session_id"].as_str().unwrap_or_default();
+                policy.check_add_cookies(session_id, params).map(|domains| {
+                    GuardAction::AddCookies {
+                        session_id: session_id.to_owned(),
+                        domains,
+                    }
+                })
+            }
+            m if m == SESSION_CLOSE.name => Ok(GuardAction::CloseSession {
+                session_id: params["session_id"].as_str().unwrap_or_default().to_owned(),
+            }),
+            _ => Ok(GuardAction::None),
+        };
+        (run_id, result)
+    }
+
+    /// Hardened `session.save_identity` guard: resolves `run_id_for_audit` via
+    /// `run_of_session`, inspects `session.cookies` pre-save to refuse
+    /// unverified/revoked cookies before writing, then inspects `identity.list`
+    /// post-save and rolls back via `identity.delete` if any stored domain
+    /// (including `localStorage` origins) is unverified, empty, or revoked
+    /// mid-flight.
+    async fn handle_save_identity(
+        &self,
+        params: &Value,
+        id: &Value,
+        client: Client,
+        links: &Links,
+        outgoing: &mpsc::Sender<String>,
+    ) -> io::Result<()> {
+        let session_id = params["session_id"].as_str().unwrap_or_default();
+        let requested_name = params["name"].as_str().unwrap_or_default();
+        let (run_id_for_audit, precheck) = {
+            let policy = self.policy.lock().await;
+            let run_id = policy.run_of_session(session_id).map(ToOwned::to_owned);
+            let result = policy.check_save_identity_precheck(session_id, None);
+            (run_id, result)
+        };
+        if let Err(policy_refusal) = precheck {
+            self.send_policy_refusal(
+                SESSION_SAVE_IDENTITY.name,
+                run_id_for_audit.as_deref(),
+                id,
+                outgoing,
+                &policy_refusal,
+            )
+            .await;
+            return Ok(());
+        }
+
+        let engine = self.engine_for_params(params, client).await?;
+        if let Err(policy_refusal) = self
+            .precheck_save_identity_cookies(&engine, session_id)
+            .await?
+        {
+            self.send_policy_refusal(
+                SESSION_SAVE_IDENTITY.name,
+                run_id_for_audit.as_deref(),
+                id,
+                outgoing,
+                &policy_refusal,
+            )
+            .await;
+            return Ok(());
+        }
+
+        let link = link_for(&engine, client, links, outgoing).await?;
+        let answered = link
+            .call_with_id(id.clone(), SESSION_SAVE_IDENTITY.name, params.clone())
+            .await?;
+        if answered.get("result").is_none() {
+            let _ = outgoing.send(replied(Ok(answered), id)).await;
+            return Ok(());
+        }
+
+        let saved_name = answered["result"]["name"]
+            .as_str()
+            .unwrap_or(requested_name)
+            .to_owned();
+        if let Err(policy_refusal) = self
+            .verify_saved_identity_post_save(&engine, session_id, &saved_name)
+            .await?
+        {
+            self.send_policy_refusal(
+                SESSION_SAVE_IDENTITY.name,
+                run_id_for_audit.as_deref(),
+                id,
+                outgoing,
+                &policy_refusal,
+            )
+            .await;
+            return Ok(());
+        }
+        let _ = outgoing.send(replied(Ok(answered), id)).await;
+        Ok(())
+    }
+
+    async fn precheck_save_identity_cookies(
+        &self,
+        engine: &Engine,
+        session_id: &str,
+    ) -> io::Result<Result<(), PolicyRefusal>> {
+        let cookies_reply = engine
+            .call(SESSION_COOKIES.name, json!({ "session_id": session_id }))
+            .await?;
+        if cookies_reply.get("result").is_none() {
+            return Ok(Ok(()));
+        }
+        let cookie_domains = extract_cookie_domains(&cookies_reply);
+        Ok(self
+            .policy
+            .lock()
+            .await
+            .check_save_identity_precheck(session_id, Some(&cookie_domains)))
+    }
+
+    async fn verify_saved_identity_post_save(
+        &self,
+        engine: &Engine,
+        session_id: &str,
+        saved_name: &str,
+    ) -> io::Result<Result<(), PolicyRefusal>> {
+        let list_reply = engine.call(IDENTITY_LIST.name, json!({})).await?;
+        let saved_domains = extract_saved_identity_domains(&list_reply, saved_name);
+        let commit = {
+            let mut policy = self.policy.lock().await;
+            match policy.check_saved_identity_commit(Some(session_id), &saved_domains) {
+                Ok(verified) => {
+                    policy.record_saved_identity(saved_name.to_owned(), verified);
+                    Ok(())
+                }
+                Err(policy_refusal) => {
+                    policy.remove_saved_identity(saved_name);
+                    Err(policy_refusal)
+                }
+            }
+        };
+        if commit.is_err() {
+            teardown_call(
+                engine,
+                IDENTITY_DELETE.name,
+                json!({ "name": saved_name }),
+                "Saved identity rollback",
+            )
+            .await;
+        }
+        Ok(commit)
+    }
+
+    async fn commit_guarded_call(
+        &self,
+        engine: &Engine,
+        action: GuardAction,
+        answered: &Value,
+    ) -> Result<(), PolicyRefusal> {
+        match action {
+            GuardAction::OpenSession {
+                run_id,
+                domains,
+                is_default,
+            } => {
+                self.commit_open_session(engine, run_id, domains, is_default, answered)
+                    .await
+            }
+            GuardAction::SessionPage { run_id } => {
+                if let (Some(page_id), Some(run_id)) =
+                    (answered["result"]["page_id"].as_str(), run_id)
+                {
+                    self.policy
+                        .lock()
+                        .await
+                        .record_page(page_id.to_owned(), run_id);
+                }
+                Ok(())
+            }
+            GuardAction::Resume { run_id, tracked } => {
+                self.commit_resume(engine, run_id, tracked, answered).await
+            }
+            GuardAction::IdentityImport { name, domains } => {
+                self.commit_identity_import(engine, name, domains, answered)
+                    .await
+            }
+            GuardAction::AddCookies {
+                session_id,
+                domains,
+            } => self.commit_add_cookies(engine, session_id, domains).await,
+            GuardAction::CloseSession { session_id } => {
+                self.policy.lock().await.mark_session_closed(&session_id);
+                Ok(())
+            }
+            GuardAction::None => Ok(()),
+        }
+    }
+
+    async fn commit_open_session(
+        &self,
+        engine: &Engine,
+        run_id: String,
+        domains: Vec<String>,
+        is_default: bool,
+        answered: &Value,
+    ) -> Result<(), PolicyRefusal> {
+        let Some(session_id) = answered["result"]["session_id"].as_str() else {
+            return Ok(());
+        };
+        let source_kind = if is_default {
+            "run_new_page"
+        } else {
+            "run_session_source"
+        };
+        let commit = {
+            let mut policy = self.policy.lock().await;
+            match policy.check_session_commit(&run_id, source_kind, &domains) {
+                Ok(()) => {
+                    if let Some(page_id) = answered["result"]["page_id"].as_str() {
+                        policy.record_page(page_id.to_owned(), run_id.clone());
+                    }
+                    if is_default {
+                        policy.record_default_session(session_id.to_owned(), run_id, domains);
+                    } else {
+                        policy.record_session(session_id.to_owned(), run_id, domains);
+                    }
+                    Ok(())
+                }
+                Err(policy_refusal) => {
+                    policy.record_revoked_session(
+                        session_id.to_owned(),
+                        run_id,
+                        domains,
+                        policy_refusal.domain.clone(),
+                    );
+                    Err(policy_refusal)
+                }
+            }
+        };
+        if commit.is_err() {
+            teardown_call(
+                engine,
+                SESSION_CLOSE.name,
+                json!({ "session_id": session_id }),
+                "TOCTOU Session teardown",
+            )
+            .await;
+        }
+        commit
+    }
+
+    async fn commit_resume(
+        &self,
+        engine: &Engine,
+        run_id: String,
+        tracked: TrackedRun,
+        answered: &Value,
+    ) -> Result<(), PolicyRefusal> {
+        let resumed_id = answered["result"]["run_id"]
+            .as_str()
+            .map_or(run_id, ToOwned::to_owned);
+        let commit = {
+            let mut policy = self.policy.lock().await;
+            match policy.check_run_commit(&resumed_id, "run_resume", &tracked) {
+                Ok(()) => {
+                    policy.record_resumed_run(resumed_id.clone(), tracked);
+                    Ok(())
+                }
+                Err(policy_refusal) => {
+                    policy.record_revoked_run(
+                        resumed_id.clone(),
+                        tracked,
+                        policy_refusal.domain.clone(),
+                    );
+                    Err(policy_refusal)
+                }
+            }
+        };
+        if commit.is_err() {
+            teardown_call(
+                engine,
+                RUN_STOP.name,
+                json!({ "run_id": resumed_id }),
+                "TOCTOU Run teardown",
+            )
+            .await;
+        }
+        commit
+    }
+
+    async fn commit_identity_import(
+        &self,
+        engine: &Engine,
+        name: String,
+        mut domains: Vec<String>,
+        answered: &Value,
+    ) -> Result<(), PolicyRefusal> {
+        let saved_name = answered["result"]["name"]
+            .as_str()
+            .map_or(name, ToOwned::to_owned);
+        if let Some(reported) = answered["result"]["domains"].as_array() {
+            for item in reported {
+                if let Some(domain) = item.as_str() {
+                    domains.push(domain.to_owned());
+                }
+            }
+        }
+        let commit = {
+            let mut policy = self.policy.lock().await;
+            match policy.check_saved_identity_commit(None, &domains) {
+                Ok(verified) => {
+                    policy.record_saved_identity(saved_name.clone(), verified);
+                    Ok(())
+                }
+                Err(policy_refusal) => {
+                    policy.remove_saved_identity(&saved_name);
+                    Err(policy_refusal)
+                }
+            }
+        };
+        if commit.is_err() {
+            teardown_call(
+                engine,
+                IDENTITY_DELETE.name,
+                json!({ "name": saved_name }),
+                "Saved identity rollback",
+            )
+            .await;
+        }
+        commit
+    }
+
+    async fn commit_add_cookies(
+        &self,
+        engine: &Engine,
+        session_id: String,
+        domains: Vec<String>,
+    ) -> Result<(), PolicyRefusal> {
+        let commit = {
+            let mut policy = self.policy.lock().await;
+            match policy.check_add_cookies_commit(&session_id, &domains) {
+                Ok(()) => {
+                    policy.record_session_domains(&session_id, domains);
+                    Ok(())
+                }
+                Err(policy_refusal) => {
+                    policy.mark_session_revoked(&session_id, policy_refusal.domain.clone());
+                    Err(policy_refusal)
+                }
+            }
+        };
+        if commit.is_err() {
+            teardown_call(
+                engine,
+                SESSION_CLOSE.name,
+                json!({ "session_id": session_id }),
+                "TOCTOU Session teardown",
+            )
+            .await;
+        }
+        commit
+    }
+
+    async fn send_policy_refusal(
+        &self,
+        method: &str,
+        run_id_for_audit: Option<&str>,
+        id: &Value,
+        outgoing: &mpsc::Sender<String>,
+        policy_refusal: &PolicyRefusal,
+    ) {
+        self.record_audit(&policy_refusal.audit_entry(method, run_id_for_audit))
+            .await;
+        let _ = outgoing
+            .send(refusal(
+                id,
+                &SETTING_LOCKED,
+                policy_refusal.message(),
+                &policy_refusal.details(),
+            ))
+            .await;
+    }
+
+    async fn read_state_file_domains(&self, method: &str, params: &Value) -> StateFileDomains {
+        let paths = state_file_paths_from_params(method, params);
+        if paths.is_empty() {
+            return StateFileDomains::new();
+        }
+        self.owner
+            .blocking(move || {
+                let mut map = StateFileDomains::new();
+                for path in paths {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "it runs on the tasks module's blocking policy"
+                    )]
+                    if let Ok(text) = std::fs::read_to_string(&path)
+                        && let Some(domains) = extract_domains_from_state_file_text(&text)
+                    {
+                        map.insert(path, domains);
+                    }
+                }
+                map
+            })
+            .await
+    }
+
+    async fn record_audit(&self, entry: &Value) {
+        tracing::warn!(audit = %entry, "cloud cookie-replay audit");
+        let Some(path) = self.audit_log.clone() else {
+            return;
+        };
+        let line = format!("{entry}\n");
+        self.owner
+            .blocking(move || {
+                use std::io::Write as _;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "it runs on the tasks module's blocking policy"
+                )]
+                if let Some(parent) = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    && let Err(error) = std::fs::create_dir_all(parent)
+                {
+                    tracing::error!(
+                        path = %parent.display(),
+                        %error,
+                        "failed to create Cloud Audit log directory"
+                    );
+                    return;
+                }
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "it runs on the tasks module's blocking policy"
+                )]
+                match std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                {
+                    Ok(mut file) => {
+                        if let Err(error) = file.write_all(line.as_bytes()) {
+                            tracing::error!(
+                                path = %path.display(),
+                                %error,
+                                "failed to write Cloud Audit log entry"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            path = %path.display(),
+                            %error,
+                            "failed to open Cloud Audit log file"
+                        );
+                    }
+                }
+            })
+            .await;
     }
 
     /// The engine of `product` that answers what names no run, started the
@@ -301,6 +1057,20 @@ impl Gateway {
     /// or else on a new engine of the Product the routing rule picks.
     async fn start(&self, method: &str, params: Value, client: Client) -> io::Result<Value> {
         let named = params["run_id"].as_str().map(ToOwned::to_owned);
+        let state_file_domains = self.read_state_file_domains(method, &params).await;
+        let tracked = match self
+            .policy
+            .lock()
+            .await
+            .check_start(&params, &state_file_domains)
+        {
+            Ok(tracked) => tracked,
+            Err(policy_refusal) => {
+                self.record_audit(&policy_refusal.audit_entry(method, named.as_deref()))
+                    .await;
+                return Ok(policy_refusal_value(&policy_refusal));
+            }
+        };
         let slot = match &named {
             Some(run_id) => Some(self.index.lock().await.reserve(run_id)),
             None => None,
@@ -339,6 +1109,7 @@ impl Gateway {
             .as_ref()
             .ok()
             .and_then(|(engine, answered)| Some((engine, answered["result"]["run_id"].as_str()?)));
+        let started_run = started.map(|(engine, run_id)| (Arc::clone(engine), run_id.to_owned()));
         match (started, &named, &slot) {
             (Some((engine, run_id)), _, _) => {
                 index.insert(run_id, engine);
@@ -348,6 +1119,37 @@ impl Gateway {
             (None, _, _) => {}
         }
         drop(index);
+        if let Some((engine, run_id)) = started_run {
+            let commit_err = {
+                let mut policy = self.policy.lock().await;
+                match policy.check_run_commit(&run_id, "run_start", &tracked) {
+                    Ok(()) => {
+                        policy.record_run(run_id.clone(), tracked);
+                        None
+                    }
+                    Err(policy_refusal) => {
+                        policy.record_revoked_run(
+                            run_id.clone(),
+                            tracked,
+                            policy_refusal.domain.clone(),
+                        );
+                        Some(policy_refusal)
+                    }
+                }
+            };
+            if let Some(policy_refusal) = commit_err {
+                teardown_call(
+                    &engine,
+                    RUN_STOP.name,
+                    json!({ "run_id": run_id }),
+                    "TOCTOU Run teardown",
+                )
+                .await;
+                self.record_audit(&policy_refusal.audit_entry(method, Some(&run_id)))
+                    .await;
+                return Ok(policy_refusal_value(&policy_refusal));
+            }
+        }
         answered.map(|(_, answered)| answered)
     }
 
@@ -375,111 +1177,85 @@ impl Gateway {
     }
 }
 
+/// Methods whose params are checked by Goodfetch Cloud's cookie-replay boundary
+/// before forwarding.
+fn is_cookie_replay_guarded(method: &str) -> bool {
+    method == RUN_NEW_SESSION.name
+        || method == RUN_NEW_PAGE.name
+        || method == SESSION_NEW_PAGE.name
+        || method == RUN_RESUME.name
+        || method == IDENTITY_IMPORT.name
+        || method == SESSION_ADD_COOKIES.name
+        || method == SESSION_SAVE_IDENTITY.name
+        || method == SESSION_CLOSE.name
+}
+
+enum GuardAction {
+    OpenSession {
+        run_id: String,
+        domains: Vec<String>,
+        is_default: bool,
+    },
+    SessionPage {
+        run_id: Option<String>,
+    },
+    Resume {
+        run_id: String,
+        tracked: TrackedRun,
+    },
+    IdentityImport {
+        name: String,
+        domains: Vec<String>,
+    },
+    AddCookies {
+        session_id: String,
+        domains: Vec<String>,
+    },
+    CloseSession {
+        session_id: String,
+    },
+    None,
+}
+
+type Links = Arc<Mutex<BTreeMap<u64, Arc<OnceCell<Arc<Line>>>>>>;
+
+async fn link_for(
+    engine: &Arc<Engine>,
+    client: Client,
+    links: &Links,
+    outgoing: &mpsc::Sender<String>,
+) -> io::Result<Arc<Line>> {
+    let cell = {
+        let mut links = links.lock().await;
+        Arc::clone(
+            links
+                .entry(engine.number())
+                .or_insert_with(|| Arc::new(OnceCell::new())),
+        )
+    };
+    let line = cell
+        .get_or_try_init(|| async {
+            engine
+                .link(client.relayed, outgoing.clone())
+                .await
+                .map(Arc::new)
+        })
+        .await?;
+    Ok(Arc::clone(line))
+}
+
 /// What the gateway keeps of a Client's `hello`.
 #[derive(Clone, Copy)]
 struct Client {
     needs: Product,
     relayed: Relayed,
 }
-
-/// `not_in_product` to a Foxhound Client's `hello` on a gateway that cannot
-/// run Foxhound's engine, as its own Product, Collie, refuses it.
-fn no_foxhound(id: &Value) -> String {
-    let details = NotInProductDetails {
-        product: Product::Collie,
-        product_version: version(),
-        needs: Product::Foxhound,
-        requested: None,
-        fix: "Connect needing Collie, or to a gateway that runs Foxhound's engine.".to_owned(),
-        install: None,
-        handover: false,
-        recipe: None,
-    };
-    refusal(
-        id,
-        &NOT_IN_PRODUCT,
-        "This gateway runs no Foxhound engine, and this Client needs Foxhound.".to_owned(),
-        &details,
-    )
-}
-
 /// The Product a start's Recipe manifest names, when `params` carries one.
 fn recipe_product(params: &Value) -> Option<Product> {
     let product = params.get("recipe")?.get("product")?.as_str()?;
     Product::ALL
         .into_iter()
         .find(|candidate| candidate.as_str() == product)
-}
-
-/// `not_in_product` to a start that routes to Foxhound on a gateway that
-/// cannot run Foxhound's engine, as its own Product, Collie, refuses it.
-fn no_foxhound_for_start(params: &Value) -> Value {
-    let requested = params
-        .get("recipe")
-        .and_then(|recipe| recipe.get("name"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let message = match &requested {
-        Some(name) => {
-            format!("This gateway runs no Foxhound engine, and the Recipe `{name}` needs Foxhound.")
-        }
-        None => "This gateway runs no Foxhound engine, and this start needs Foxhound.".to_owned(),
-    };
-    let details = NotInProductDetails {
-        product: Product::Collie,
-        product_version: version(),
-        needs: Product::Foxhound,
-        requested,
-        fix: "Connect to a gateway that runs Foxhound's engine.".to_owned(),
-        install: None,
-        handover: false,
-        recipe: None,
-    };
-    refusal_value(&Value::Null, &NOT_IN_PRODUCT, message, &details)
-}
-
-/// The gateway's own refusal of the request `id` with `code`, as JSON.
-fn refusal_value(
-    id: &Value,
-    code: &'static ErrorCodeDefinition,
-    message: String,
-    details: &impl Serialize,
-) -> Value {
-    let error = CallError::new(code, message, details).to_error_object();
-    json!({"jsonrpc": "2.0", "id": id, "error": error})
-}
-
-/// The gateway's own refusal of the request `id` with `code`.
-fn refusal(
-    id: &Value,
-    code: &'static ErrorCodeDefinition,
-    message: String,
-    details: &impl Serialize,
-) -> String {
-    refusal_value(id, code, message, details).to_string()
-}
-
-/// The Run ID a call's params name, as `run_id` or `run`.
-fn named_run(params: &Value) -> Option<&str> {
-    params["run_id"].as_str().or_else(|| params["run"].as_str())
-}
-
-/// `answer`, an engine's whole reply or the gateway's own, sent as the
-/// reply to the Client's request `id`.
-fn replied(answer: io::Result<Value>, id: &Value) -> String {
-    match answer {
-        Ok(mut answered) => {
-            answered["id"] = id.clone();
-            answered.to_string()
-        }
-        Err(error) => failure(id, ProtocolFailure::InternalError, &error.to_string()),
-    }
-}
-
-/// A JSON-RPC failure the gateway itself answers.
-fn failure(id: &Value, failure: ProtocolFailure, message: &str) -> String {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": failure.code(), "message": message}})
-        .to_string()
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # V1 scope counts capabilities, is tracked in one matrix, and goes to `/to-spec` in dependency order
 
-V1 is complete when it covers the core capabilities of Crawlee, Spider-rs and Stagehand v4, and each of the 24 ranked pains of `rnd/research/market/pains-ranking.md`, unless an item is excluded with a reason. Parity counts **capabilities**, not call signatures or who operates them. A row that a reference offers only through its vendor's paid cloud counts when the public framework delivers it self-hosted:
+V1 is complete when it covers the core capabilities of Crawlee, Spider-rs and Stagehand v4, and each of the 24 ranked pains of `rnd/research/market-and-cloud/demand-421-signals/pains-ranking.md`, unless an item is excluded with a reason. Parity counts **capabilities**, not call signatures or who operates them. A row that a reference offers only through its vendor's paid cloud counts when the public framework delivers it self-hosted:
 - a gateway or local model server by URL (ADR 0012);
 - committed Plans as the AI cache (ADR 0009);
 - the Challenge solver (ADR 0035);
@@ -91,3 +91,9 @@ The Proving ground comes second because it is the oracle every later area's conf
 - The parity list is the research of 2026-10-10 (Crawlee JS 3.18.2 and 4.0.0-rc.1, Crawlee Python 1.10.4, Spider 2.53.9, Stagehand 4.2.0), kept on the unmerged `research/parity-list` branch. The matrix carries its row IDs, so specs cite rows as `ADR 0037 / AI-12`.
 - Specs carry the notes the matrix attaches to rows, for example that clicks made to discover links are not Effects, and that the page API dismisses dialogs by default because accepting one can confirm an Effect.
 - The Engine runtime spec says how a reader tests a run's lock (ADR 0031) without making a writer that tries at the same moment think the owner is alive, either with a lock kind that can be tested without taking it or with writers that retry when the owner they forward to is gone; some lock kinds, such as `flock`, are usually tested by briefly taking them.
+
+## Recurring review and disclosure scope (2026-12-12)
+
+Webclaw joins the [Compared tools](0037-v1-scope-matrix.md#compared-tools) as the 23rd recurring reference. Include it in [migration guidance](https://github.com/goodfetch/goodfetch/issues/1529). Review the pinned source and hosted-only outcomes before each applicable Feature cut and when a comparison pin changes. Keep version, date and evidence with each review. Comparative scaffolding in [#4744](https://github.com/goodfetch/goodfetch/issues/4744) is separate. This addition promises no Webclaw wire compatibility.
+
+Reuse rows that cover the same outcome. Group genuinely new choices in one owner review ticket and link each open row. An exclusion requires the owner's explicit reason and a reference to that decision in the resolving pull request. A deferred extension remains revisable. AI-46 records the distinct decision on external model disclosure in ADRs 0016 and 0101. Neither AI-33's Effect confirmation nor SC-08's Secret protections grant that authority.

@@ -1082,6 +1082,139 @@ pub(crate) struct Options {
     pub(crate) hook_mode: HookMode,
 }
 
+/// Whether the scenario extraction includes the default `title` (`h1`) field.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum TitleField {
+    /// Includes `title` (`h1`), the default 13-page fixture behavior.
+    #[default]
+    Included,
+    /// Omits `title` so links-only diagnostics request zero fields (#4792).
+    Omitted,
+}
+
+/// Distinct diagnostic cells for isolating the 13-page whole-process allocation
+/// residual (#4792) separately from Markdown conversion (#4696).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResidualDiagnostic {
+    /// Unchanged 13-page default fixture (`in_memory_pages`): `follow: scope`,
+    /// `title: h1`, no formats (requests no Markdown), default learning and
+    /// block classification.
+    Default,
+    /// Same 13-page default graph and outputs without paragraph bodies,
+    /// isolating fixed setup, SQLite, frontier/link refs, and staged records
+    /// from body-size-proportional parsing and readability allocations.
+    SmallPages,
+    /// Same 13-page full-body graph requesting links only (no fields, no
+    /// formats) with `frontier.learning: false` and
+    /// `fetch.block_classification: false`, running on the streaming path with
+    /// zero DOM parses, tree copies, or analysis handoffs.
+    LinksOnlyStreaming,
+    /// Same 13-page full-body graph requesting links only (no fields, no
+    /// formats) with default learning and block classification enabled, proving
+    /// that default `page_signature_of` still demands a DOM tree and handoff.
+    LinksOnlyDefaultLearning,
+    /// Same 13-page full-body graph requesting `formats: { text: true }`.
+    TextFormat,
+    /// Same 13-page full-body graph requesting `formats: { markdown: true }`,
+    /// isolating Markdown-specific work separately from the default fixture.
+    MarkdownFormat,
+    /// Same 13-page full-body graph under throughput settings
+    /// (`run_state.durability: off`, `dataset.records: false`,
+    /// `provenance.log: false`, `frontier.learning: false`,
+    /// `fetch.block_classification: false`), keeping admission pacing explicit.
+    ThroughputSettings,
+}
+
+/// Runs one [`ResidualDiagnostic`] cell on `home` (#4792) while leaving
+/// [`Options`] and [`crawl`] untouched.
+pub(crate) fn crawl_diagnostic(
+    home: &Path,
+    start: SystemTime,
+    seed: u64,
+    kind: ResidualDiagnostic,
+    metrics: Metrics,
+) -> Crawled {
+    let (options, title_field) = match kind {
+        ResidualDiagnostic::Default => (
+            Options {
+                metrics,
+                ..Options::default()
+            },
+            TitleField::Included,
+        ),
+        ResidualDiagnostic::SmallPages => (
+            Options {
+                metrics,
+                small_pages: true,
+                ..Options::default()
+            },
+            TitleField::Included,
+        ),
+        ResidualDiagnostic::LinksOnlyStreaming => (
+            Options {
+                metrics,
+                settings: serde_json::Map::from_iter([
+                    ("frontier".to_owned(), json!({ "learning": false })),
+                    (
+                        "fetch".to_owned(),
+                        json!({ "tier": "http", "block_classification": false }),
+                    ),
+                ]),
+                ..Options::default()
+            },
+            TitleField::Omitted,
+        ),
+        ResidualDiagnostic::LinksOnlyDefaultLearning => (
+            Options {
+                metrics,
+                ..Options::default()
+            },
+            TitleField::Omitted,
+        ),
+        ResidualDiagnostic::TextFormat => (
+            Options {
+                metrics,
+                formats: serde_json::Map::from_iter([("text".to_owned(), json!(true))]),
+                ..Options::default()
+            },
+            TitleField::Included,
+        ),
+        ResidualDiagnostic::MarkdownFormat => (
+            Options {
+                metrics,
+                formats: serde_json::Map::from_iter([("markdown".to_owned(), json!(true))]),
+                ..Options::default()
+            },
+            TitleField::Included,
+        ),
+        ResidualDiagnostic::ThroughputSettings => (
+            Options {
+                metrics,
+                settings: serde_json::Map::from_iter([
+                    ("run_state".to_owned(), json!({ "durability": "off" })),
+                    ("provenance".to_owned(), json!({ "log": false })),
+                    ("dataset".to_owned(), json!({ "records": false })),
+                    ("frontier".to_owned(), json!({ "learning": false })),
+                    (
+                        "fetch".to_owned(),
+                        json!({ "tier": "http", "block_classification": false }),
+                    ),
+                ]),
+                ..Options::default()
+            },
+            TitleField::Omitted,
+        ),
+    };
+    crawl_configured(home, start, seed, options, title_field)
+}
+
+/// Fixed process setup diagnostic (#4792): constructs one Foxhound engine on
+/// `home`, exchanges `hello` over the in-memory transport, and shuts down
+/// without starting a crawl (0 pages, 0 SQLite run file, 0 parsing).
+pub(crate) fn fixed_setup(home: &Path, start: SystemTime, seed: u64) -> u64 {
+    engine_startup_configuration_reads(home, start, seed)
+}
+
 /// Whether the scenario crawl declares a Hook in code.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum HookMode {
@@ -1396,9 +1529,19 @@ fn write_replay_warc(
 
 /// [`crawl`], with `options`.
 pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Options) -> Crawled {
+    crawl_configured(home, start, seed, options, TitleField::Included)
+}
+
+fn crawl_configured(
+    home: &Path,
+    start: SystemTime,
+    seed: u64,
+    options: Options,
+    title_field: TitleField,
+) -> Crawled {
     let Options {
         metrics,
-        settings,
+        mut settings,
         plant,
         fields,
         formats,
@@ -1420,11 +1563,12 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         tier_mode,
         hook_mode,
     } = options;
-    let before_request_hook = hook_mode == HookMode::BeforeRequest;
-    let escalating_403 = escalation == Escalation::FirstPage403;
-    let recording_replay = recording == Recording::Replay;
-    let auto_tier = tier_mode == TierMode::Auto;
-    let mut settings = settings;
+    let (before_request_hook, escalating_403, recording_replay, auto_tier) = (
+        hook_mode == HookMode::BeforeRequest,
+        escalation == Escalation::FirstPage403,
+        recording == Recording::Replay,
+        tier_mode == TierMode::Auto,
+    );
     apply_after_start_settings(after_start, &mut settings);
     let linked = linked_pages.unwrap_or(PAGES.len());
     if let Some(amount) = limit {
@@ -1441,29 +1585,19 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         &mut settings,
         plant,
     );
-    let site = Arc::new(Site {
-        sent: Arc::new(AtomicU64::new(0)),
-        attempts: Arc::new(AtomicU64::new(0)),
-        plant: replay.site_plant,
-        frontier: frontier.map(|frontier| frontier.items_on(linked)),
-        second_hop: frontier.is_some_and(|frontier| frontier.second_hop),
-        small_pages,
-        hops: Arc::new(AtomicU64::new(0)),
-        sitemaps: Arc::new(AtomicU64::new(0)),
-        largest: largest_page,
-        robots_txt,
-        requests: Arc::new(AtomicU64::new(0)),
+    let site = build_site(
+        replay.site_plant,
+        frontier,
         linked,
-        besides: Arc::new(AtomicU64::new(0)),
-        escalating_403: escalating_403.then(|| Arc::new(AtomicBool::new(true))),
-    });
+        (small_pages, largest_page, robots_txt, escalating_403),
+    );
     let started = crawl_start_with_replay(
         settings,
         (fields, formats),
         handler,
         frontier,
         (linked, origins),
-        (auto_tier, before_request_hook),
+        (auto_tier, before_request_hook, title_field),
         replay.warc_path.as_deref(),
     );
     let driven = |seed: u64| Driven {
@@ -1496,6 +1630,30 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         (unchanged_outcomes, changed_outcomes),
         engine_configuration_reads,
     )
+}
+
+fn build_site(
+    plant: Option<Plant>,
+    frontier: Option<Frontier>,
+    linked: usize,
+    (small_pages, largest, robots_txt, escalating_403): (bool, Option<usize>, bool, bool),
+) -> Arc<Site> {
+    Arc::new(Site {
+        sent: Arc::new(AtomicU64::new(0)),
+        attempts: Arc::new(AtomicU64::new(0)),
+        plant,
+        frontier: frontier.map(|frontier| frontier.items_on(linked)),
+        second_hop: frontier.is_some_and(|frontier| frontier.second_hop),
+        small_pages,
+        hops: Arc::new(AtomicU64::new(0)),
+        sitemaps: Arc::new(AtomicU64::new(0)),
+        largest,
+        robots_txt,
+        requests: Arc::new(AtomicU64::new(0)),
+        linked,
+        besides: Arc::new(AtomicU64::new(0)),
+        escalating_403: escalating_403.then(|| Arc::new(AtomicBool::new(true))),
+    })
 }
 
 struct ReplaySetup {
@@ -1539,10 +1697,18 @@ fn crawl_start_with_replay(
     handler: Option<Handler>,
     frontier: Option<Frontier>,
     site: (usize, Origins),
-    (auto_tier, before_request_hook): (bool, bool),
+    (auto_tier, before_request_hook, title_field): (bool, bool, TitleField),
     warc_path: Option<&Path>,
 ) -> Value {
-    let mut started = crawl_start(settings, extraction, handler, frontier, site, auto_tier);
+    let mut started = crawl_start(
+        settings,
+        extraction,
+        handler,
+        frontier,
+        site,
+        auto_tier,
+        title_field,
+    );
     if let Some(warc_path) = warc_path {
         started["params"]["recording"] = json!({
             "mode": "replay",
@@ -2047,23 +2213,10 @@ fn records_of(run: &str) -> String {
 /// Enough credits for every Record of B1's site.
 const CREDITS: u64 = 1000;
 
-/// The code-free `crawl.start` from the site's index: every in-scope link
-/// followed, each page's `h1` its Record's `title`, no Politeness delay,
-/// and the site's host mapped to an address the egress policy lets
-/// through, which no connection reaches. A cell's own settings, `cell`,
-/// replace a key of these whole; its `fields` join `title`, and its
-/// extraction asks for its `formats`.
-fn crawl_start(
+fn default_crawl_settings(
     cell: serde_json::Map<String, Value>,
-    (mut fields, formats): (
-        serde_json::Map<String, Value>,
-        serde_json::Map<String, Value>,
-    ),
-    handler: Option<Handler>,
-    frontier: Option<Frontier>,
-    (linked, origins): (usize, Origins),
     auto_tier: bool,
-) -> Value {
+) -> serde_json::Map<String, Value> {
     let mut settings = serde_json::Map::from_iter([
         ("politeness".to_owned(), json!({ "domain": { "delay": 0 } })),
         (
@@ -2083,6 +2236,28 @@ fn crawl_start(
         settings.insert("fetch".to_owned(), json!({ "tier": "http" }));
     }
     settings.extend(cell);
+    settings
+}
+
+/// The code-free `crawl.start` from the site's index: every in-scope link
+/// followed, each page's `h1` its Record's `title`, no Politeness delay,
+/// and the site's host mapped to an address the egress policy lets
+/// through, which no connection reaches. A cell's own settings, `cell`,
+/// replace a key of these whole; its `fields` join `title`, and its
+/// extraction asks for its `formats`.
+fn crawl_start(
+    cell: serde_json::Map<String, Value>,
+    (mut fields, formats): (
+        serde_json::Map<String, Value>,
+        serde_json::Map<String, Value>,
+    ),
+    handler: Option<Handler>,
+    frontier: Option<Frontier>,
+    (linked, origins): (usize, Origins),
+    auto_tier: bool,
+    title_field: TitleField,
+) -> Value {
+    let mut settings = default_crawl_settings(cell, auto_tier);
     let mut seeds = Vec::new();
     let mut labels = json!({});
     if let Some(frontier) = frontier {
@@ -2140,10 +2315,12 @@ fn crawl_start(
             "params": params,
         });
     }
-    fields.insert(
-        "title".to_owned(),
-        json!({ "locator": { "kind": "css", "selector": "h1" } }),
-    );
+    if title_field == TitleField::Included {
+        fields.insert(
+            "title".to_owned(),
+            json!({ "locator": { "kind": "css", "selector": "h1" } }),
+        );
+    }
     let indexes = origins.hosts().iter();
     seeds.splice(
         0..0,
@@ -2577,5 +2754,128 @@ impl<F: Future> Future for Wire<'_, F> {
     #[inline(never)]
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
         self.0.as_mut().poll(context)
+    }
+}
+
+#[cfg(test)]
+mod residual_isolation_tests {
+    use super::*;
+
+    fn run_diagnostic(kind: ResidualDiagnostic) -> (Crawled, CountedWork) {
+        let home = tempfile::tempdir().expect("invariant: tempdir");
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let crawled = crawl_diagnostic(home.path(), std::time::UNIX_EPOCH, 0, kind, metrics);
+        (crawled, work)
+    }
+
+    #[test]
+    fn default_fixture_requests_no_markdown_and_preserves_13_page_denominator() {
+        let (crawled, work) = run_diagnostic(ResidualDiagnostic::Default);
+        let pages = u64::try_from(PAGES.len() + 1).expect("invariant: 13 pages");
+
+        assert_eq!(crawled.body_bytes, body_bytes());
+        assert_eq!(crawled.attempts, pages);
+        assert_eq!(crawled.records.len(), PAGES.len() + 1);
+        assert!(
+            crawled
+                .records
+                .iter()
+                .all(|record| record.get("markdown").is_none() && record.get("text").is_none()),
+            "default 13-page fixture must request neither Markdown nor text"
+        );
+        assert_eq!(work.read(Row::PageParses), pages);
+        assert_eq!(work.read(Row::PageReadabilityRuns), pages);
+        // Goodfetch's own counted tree copy is 0 when no formats are requested;
+        // the 30.35 MB (11.30x) Tree::clone measured under DHAT occurs inside
+        // dom_smoothie::Readability::grab_article via page_signature_of.
+        assert_eq!(work.read(Row::PageTreeCopies), 0);
+        assert_eq!(work.read(Row::PageAnalysisHandoffs), pages);
+    }
+
+    #[test]
+    fn links_text_and_markdown_are_distinct_diagnostics_with_explicit_tree_and_handoff_needs() {
+        let pages = u64::try_from(PAGES.len() + 1).expect("invariant: 13 pages");
+        let (links_streaming, links_streaming_work) =
+            run_diagnostic(ResidualDiagnostic::LinksOnlyStreaming);
+        let (links_learning, links_learning_work) =
+            run_diagnostic(ResidualDiagnostic::LinksOnlyDefaultLearning);
+        let (text, text_work) = run_diagnostic(ResidualDiagnostic::TextFormat);
+        let (markdown, markdown_work) = run_diagnostic(ResidualDiagnostic::MarkdownFormat);
+
+        // Links-only without learning/classification runs streaming with 0 parses,
+        // 0 readability runs, 0 tree copies, and 0 analysis handoffs while keeping
+        // the exact 13-page graph and body-byte denominator.
+        assert_eq!(links_streaming.body_bytes, body_bytes());
+        assert_eq!(links_streaming.attempts, pages);
+        assert_eq!(links_streaming_work.read(Row::PageParses), 0);
+        assert_eq!(links_streaming_work.read(Row::PageReadabilityRuns), 0);
+        assert_eq!(links_streaming_work.read(Row::PageTreeCopies), 0);
+        assert_eq!(links_streaming_work.read(Row::PageAnalysisHandoffs), 0);
+
+        // Links-only with default learning enabled still forces a full DOM parse,
+        // readability run, and analysis handoff per page for signatures (with 0
+        // Goodfetch-level tree copies; dom_smoothie clones internally).
+        assert_eq!(links_learning.body_bytes, body_bytes());
+        assert_eq!(links_learning.attempts, pages);
+        assert_eq!(links_learning_work.read(Row::PageParses), pages);
+        assert_eq!(links_learning_work.read(Row::PageReadabilityRuns), pages);
+        assert_eq!(links_learning_work.read(Row::PageTreeCopies), 0);
+        assert_eq!(links_learning_work.read(Row::PageAnalysisHandoffs), pages);
+
+        // Text and Markdown diagnostics preserve the 13-page graph and each produce
+        // their own nonempty format output separately from the default fixture.
+        assert_eq!(text.body_bytes, body_bytes());
+        assert_eq!(text.attempts, pages);
+        assert_eq!(text.records.len(), PAGES.len() + 1);
+        assert!(text.records.iter().all(|record| {
+            record["text"].as_str().is_some_and(|s| !s.is_empty())
+                && record.get("markdown").is_none()
+        }));
+        assert_eq!(text_work.read(Row::PageParses), pages);
+        assert_eq!(text_work.read(Row::PageAnalysisHandoffs), pages);
+
+        assert_eq!(markdown.body_bytes, body_bytes());
+        assert_eq!(markdown.attempts, pages);
+        assert_eq!(markdown.records.len(), PAGES.len() + 1);
+        assert!(markdown.records.iter().all(|record| {
+            record["markdown"].as_str().is_some_and(|s| !s.is_empty())
+                && record.get("text").is_none()
+        }));
+        assert_eq!(markdown_work.read(Row::PageParses), pages);
+        assert_eq!(markdown_work.read(Row::PageAnalysisHandoffs), pages);
+    }
+
+    #[test]
+    fn fixed_setup_small_pages_and_throughput_settings_stay_distinct_from_default() {
+        let pages = u64::try_from(PAGES.len() + 1).expect("invariant: 13 pages");
+        let home = tempfile::tempdir().expect("invariant: tempdir");
+        let startup_reads = fixed_setup(home.path(), std::time::UNIX_EPOCH, 0);
+        assert!(startup_reads >= 1, "engine startup reads machine settings");
+
+        let (small, small_work) = run_diagnostic(ResidualDiagnostic::SmallPages);
+        assert_eq!(small.attempts, pages);
+        assert_eq!(small.records.len(), PAGES.len() + 1);
+        assert!(
+            small.body_bytes < body_bytes() / 100,
+            "small-pages isolates fixed/per-page overhead from 2.68 MB paragraph bodies"
+        );
+        assert_eq!(small_work.read(Row::PageParses), pages);
+
+        let (throughput, throughput_work) = run_diagnostic(ResidualDiagnostic::ThroughputSettings);
+        assert_eq!(throughput.body_bytes, body_bytes());
+        assert_eq!(throughput.attempts, pages);
+        assert!(
+            throughput.records.is_empty(),
+            "throughput diagnostic disables record retention"
+        );
+        // Zero politeness delay still goes through Politeness admission per request.
+        assert!(
+            throughput.requests >= pages,
+            "zero delay still paces requests through admission"
+        );
+        assert_eq!(throughput_work.read(Row::PageParses), 0);
+        assert_eq!(throughput_work.read(Row::PageReadabilityRuns), 0);
+        assert_eq!(throughput_work.read(Row::PageAnalysisHandoffs), 0);
     }
 }

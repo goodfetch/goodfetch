@@ -605,8 +605,10 @@ impl Share {
         self.before.saturating_sub(self.after) as f64 / self.before as f64
     }
 
-    /// Whether the share taken is above [`FLAGGED_SHARE`].
+    /// Whether the share taken is strictly above [`FLAGGED_SHARE`] (20%),
+    /// checked in exact integer arithmetic (`5 * (before - after) > before`).
     pub fn flagged(&self) -> bool {
-        self.taken() > FLAGGED_SHARE
+        self.before > 0
+            && (self.before.saturating_sub(self.after) as u128) * 5 > (self.before as u128)
     }
 }

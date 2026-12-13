@@ -33,6 +33,7 @@
 //! are answered to nobody: they ride its attempt's outcome, whose one job
 //! runs the second part the first time.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
@@ -313,18 +314,16 @@ async fn enqueue_links_by_clicking_elements(
         work: &work,
     };
     let mut refused_payload = None;
-    let links: Vec<Link> = discovered
-        .urls
-        .into_iter()
-        .map(|url| {
-            reading.link(
+    let links = reading.read(
+        discovered.urls.into_iter().map(|url| {
+            (
                 Some(url),
                 Sight::Layout(trap_links::Seen::default()),
                 Chosen::Payload(every.clone()),
-                &mut refused_payload,
             )
-        })
-        .collect();
+        }),
+        &mut refused_payload,
+    );
     let batch = LinksBatch {
         request: LinksRequest::of_clicking(&params),
         invariants,
@@ -462,21 +461,25 @@ async fn prepared(
         work: &work,
     };
     let mut refused_payload = None;
-    let links: Vec<Link> = served
-        .elements
-        .into_iter()
-        .enumerate()
-        .map(|(at, element)| {
-            let payload = match &params.payloads {
-                Some(payloads) => match &payloads[at] {
-                    Value::Null => Chosen::Skipped,
-                    payload => Chosen::Payload(Some(Arc::new(Payload::of(payload.clone(), &work)))),
-                },
-                None => Chosen::Payload(every.clone()),
-            };
-            reading.link(element.href, element.sight, payload, &mut refused_payload)
-        })
-        .collect();
+    let links = reading.read(
+        served
+            .elements
+            .into_iter()
+            .enumerate()
+            .map(|(at, element)| {
+                let payload = match &params.payloads {
+                    Some(payloads) => match &payloads[at] {
+                        Value::Null => Chosen::Skipped,
+                        payload => {
+                            Chosen::Payload(Some(Arc::new(Payload::of(payload.clone(), &work))))
+                        }
+                    },
+                    None => Chosen::Payload(every.clone()),
+                };
+                (element.href, element.sight, payload)
+            }),
+        &mut refused_payload,
+    );
     let batch = LinksBatch {
         request: LinksRequest::of(params),
         invariants,
@@ -505,60 +508,88 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
-    /// Reads one matched element, its `href`, how a person sees it and the
-    /// Payload `chosen` for it: the part of its admission that takes no run
-    /// file (#2244). The refusal of the first Payload that does not fit the
-    /// Label's schema or the cap is kept in `refused`, each link that has
-    /// one being checked.
-    fn link(
-        &self,
-        href: Option<String>,
-        sight: Sight,
-        chosen: Chosen,
-        refused: &mut Option<CallError>,
-    ) -> Link {
-        let Some(href) = href else {
-            return Link::NoHref;
-        };
-        if let Chosen::Payload(payload) = &chosen
-            && refused.is_none()
-        {
-            *refused = self
-                .invariants
-                .payloads()
-                .check(self.label, payload.as_deref(), self.work)
-                .err();
-        }
-        let trap = if self.avoids_trap_links {
-            match Judged::of(sight) {
-                Some(Judged::Trap(trap)) => return Link::Trap { href, trap },
-                Some(Judged::Suspected(trap)) => Some(Suspected::Hidden(trap)),
-                Some(Judged::Revealable) => Some(Suspected::Revealable),
-                None => None,
+    /// Reads every matched element of `items` in order for one batch: the part
+    /// of admission that takes no run file (#2244). The refusal of the first
+    /// Payload that does not fit the Label's schema or the cap is kept in
+    /// `refused`, each link that has one being checked. Caches [`key_link`] by
+    /// raw `href` for this batch alone (every other input to [`key_link`] is
+    /// constant across a `Reading` batch) while still running Payload
+    /// validation, trap-link judgement (`Sight`), and element order per
+    /// occurrence (#4793).
+    fn read<I>(&self, items: I, refused: &mut Option<CallError>) -> Vec<Link>
+    where
+        I: IntoIterator<Item = (Option<String>, Sight, Chosen)>,
+        I::IntoIter: ExactSizeIterator,
+    {
+        let iter = items.into_iter();
+        let total = iter.len();
+        let mut links = Vec::with_capacity(total);
+        // Maps raw `href` to the index in `links` of the first `Link::Keyed`
+        // entry keyed for it in this batch so unique links move their `Keyed`
+        // without cloning and repeated `href`s reuse it without calling
+        // `key_link` again.
+        let mut keyed_at: HashMap<String, usize> = HashMap::new();
+        for (index, (href, sight, chosen)) in iter.enumerate() {
+            let Some(href) = href else {
+                links.push(Link::NoHref);
+                continue;
+            };
+            if let Chosen::Payload(payload) = &chosen
+                && refused.is_none()
+            {
+                *refused = self
+                    .invariants
+                    .payloads()
+                    .check(self.label, payload.as_deref(), self.work)
+                    .err();
             }
-        } else {
-            None
-        };
-        let Chosen::Payload(payload) = chosen else {
-            return Link::Skipped { href };
-        };
-        let keyed = key_link(
-            self.invariants.frontier(),
-            self.egress,
-            goodfetch_frontier::Link {
-                href: &href,
-                base: self.base,
-                encoding: self.encoding,
-                keeps_fragment: self.keeps_fragment,
-                narrowing: self.narrowing,
-            },
-        );
-        Link::Keyed {
-            href,
-            keyed,
-            payload,
-            trap,
+            let trap = if self.avoids_trap_links {
+                match Judged::of(sight) {
+                    Some(Judged::Trap(trap)) => {
+                        links.push(Link::Trap { href, trap });
+                        continue;
+                    }
+                    Some(Judged::Suspected(trap)) => Some(Suspected::Hidden(trap)),
+                    Some(Judged::Revealable) => Some(Suspected::Revealable),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let Chosen::Payload(payload) = chosen else {
+                links.push(Link::Skipped { href });
+                continue;
+            };
+            let keyed = if let Some(&prior) = keyed_at.get(&href) {
+                let Link::Keyed { keyed, .. } = &links[prior] else {
+                    unreachable!("invariant: keyed_at indexes only Link::Keyed entries");
+                };
+                keyed.clone()
+            } else {
+                let keyed = key_link(
+                    self.invariants.frontier(),
+                    self.egress,
+                    goodfetch_frontier::Link {
+                        href: &href,
+                        base: self.base,
+                        encoding: self.encoding,
+                        keeps_fragment: self.keeps_fragment,
+                        narrowing: self.narrowing,
+                    },
+                );
+                if index + 1 < total {
+                    keyed_at.insert(href.clone(), links.len());
+                }
+                keyed
+            };
+            links.push(Link::Keyed {
+                href,
+                keyed,
+                payload,
+                trap,
+            });
         }
+        links
     }
 }
 
@@ -632,6 +663,9 @@ impl Judged {
 /// (`revealable`, followed on every tier) (ADR 0035), once that attempt
 /// committed: a discarded attempt marks nothing.
 pub(crate) async fn mark_suspected(trace: &RunTrace, from: &str, suspected: &[Marked]) {
+    if !trace.logs_provenance() {
+        return;
+    }
     for Marked { id, url, mark } in suspected {
         let entry = serde_json::json!({
             "action": trap_links::SUSPECTED_ACTION,

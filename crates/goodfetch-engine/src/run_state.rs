@@ -574,11 +574,19 @@ pub enum Syncing {
         /// The bytes of the rows it writes, towards `run_state.batch.bytes`.
         bytes: u64,
     },
-    /// An Effect's sent mark (ADR 0106): synced before it is answered at
-    /// every level but `off`, `fast`'s and `periodic`'s included, so no
-    /// outside action follows a mark a power cut may take (ADR 0138's note
-    /// of #1550). At `fast`, its group commits on the writer's connection
-    /// switched to `synchronous=FULL`, then switched back.
+    /// An Effect's sent mark (ADR 0106): differs from ordinary Run writes,
+    /// which follow the chosen `run_state.durability` / `run_state.batch.sync`
+    /// policy (`each`, `interval`, `never`, `off`). A sent mark always commits
+    /// as a barrier before answering (even at `off`) and always synchronizes
+    /// before answering at every level except `off`, `fast` (effective sync
+    /// `never`) and `periodic` (effective sync `interval`) included, so no
+    /// covered command goes out after a mark a power cut may lose (ADR 0138's
+    /// note of #1550). At effective sync `never`, its group commits on the
+    /// writer's connection switched temporarily to `synchronous=FULL` and then
+    /// switched back to `synchronous=NORMAL`, leaving ordinary writes on their
+    /// chosen policy. If the transition into `synchronous=FULL`, the commit,
+    /// or the required sync fails, the whole group fails without acknowledging
+    /// the mark so the caller withholds the covered command.
     Sent,
 }
 
@@ -1112,7 +1120,12 @@ impl RunState {
 
     /// Runs `work` as [`RunState::write`] does, its commit synced as
     /// `syncing` says: a deferred write is answered once its commit is in
-    /// the file, before a sync, at `full` too.
+    /// the file, before a sync, at `full` too; an Effect's sent mark
+    /// ([`Syncing::Sent`]) always commits before answering (including at
+    /// `off`) and syncs before answering at every policy except `off`,
+    /// failing the group if the transition into `synchronous=FULL`, the
+    /// commit, or the required sync fails, while leaving ordinary writes on
+    /// their chosen durability policy.
     ///
     /// # Errors
     ///
@@ -1399,6 +1412,29 @@ impl WriterConnection {
     }
 }
 
+/// How a group's Effect sent mark (`Syncing::Sent`) affects syncing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SentSync {
+    /// No synced sent mark in the group (or at `off`, where sync is omitted).
+    None,
+    /// Group holds a sent mark that syncs without switching pragmas (`each` or
+    /// `interval`).
+    Required,
+    /// Group holds a sent mark at effective sync `never`, and the writer's
+    /// connection has already been switched to `synchronous=FULL`.
+    SwitchedToFull,
+}
+
+impl SentSync {
+    pub(super) const fn needs_sync(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(super) const fn already_full(self) -> bool {
+        matches!(self, Self::SwitchedToFull)
+    }
+}
+
 /// The writer's actor: its connections, what it knows of its syncs and
 /// charges, and, at a level that batches attempts, its open batch.
 struct Writer {
@@ -1436,12 +1472,27 @@ impl Writer {
             .iter()
             .any(|queued| matches!(queued.job, Job::Warm(_)))
         {
-            self.commit_open_batch();
+            let _ = self.commit_open_batch();
             self.connection.warm(&mut group, &self.path);
         }
         let seals = without_seals(&mut group);
-        let sent = self.syncs_sent(&group, last);
-        let switched = sent && self.switch_to_full();
+        let sent = match self.prepare_sent_sync(&group) {
+            Ok(sent) => sent,
+            Err(error) => {
+                self.fail_group(group, last, &error);
+                for seal in seals {
+                    seal(None).0(Err(error.clone()));
+                }
+                for queued in refused {
+                    (queued.write)(None).0(Err(RunStateError::Closed));
+                }
+                return if last {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                };
+            }
+        };
         if self.batching.is_some() {
             self.batch(group, ticked, last, sent);
             self.seal(seals);
@@ -1452,7 +1503,7 @@ impl Writer {
                 seal(None).0(Ok(()));
             }
         }
-        if switched {
+        if sent.already_full() && !last {
             self.switch_back();
         }
         for queued in refused {
@@ -1465,21 +1516,40 @@ impl Writer {
         }
     }
 
+    /// Fails every unrun write of `group` with `error`, recording rolled-back
+    /// attempts and signaling storage failures when `error` is a storage fault.
+    pub(super) fn fail_group(&self, group: Vec<Queued>, last: bool, error: &RunStateError) {
+        if !last && matches!(error, RunStateError::Storage { .. }) {
+            let attempts = u64::try_from(group.len()).unwrap_or(u64::MAX);
+            self.signals.record_rolled_back(attempts, 0);
+        }
+        self.signals.failed(&self.path, error);
+        for queued in group {
+            (queued.write)(None).0(Err(error.clone()));
+        }
+    }
+
     /// Commits `group` in a transaction of its own, each attempt a batch of
     /// its own (`run_state.batch.per_attempt`).
-    fn commit_each(&mut self, group: Vec<Queued>, ticked: bool, last: bool, sent: bool) {
+    fn commit_each(&mut self, group: Vec<Queued>, ticked: bool, last: bool, sent: SentSync) {
         let mut planned = match &self.interval {
             Some(interval) => interval.plan(ticked, last),
             None => self.deferral.plan(&group),
         };
-        planned.synced |= sent;
+        planned.synced |= sent.needs_sync();
         // A tick with nothing committed unsynced commits nothing.
         let idle =
             group.is_empty() && !self.interval.as_ref().is_some_and(|interval| interval.owed);
         if idle {
             return;
         }
-        let synced_stop = self.synced_stop(last);
+        let synced_stop = match self.synced_stop(last, sent.already_full()) {
+            Ok(synced) => synced,
+            Err(error) => {
+                self.fail_group(group, last, &error);
+                return;
+            }
+        };
         let clean = self.marked && synced_stop;
         let group: Vec<QueuedWrite> = group.into_iter().map(|queued| queued.write).collect();
         let on = self.connection.for_group(planned.synced);
@@ -1500,30 +1570,29 @@ impl Writer {
         }
     }
 
-    /// Whether `group` holds an Effect's sent mark that syncs: at every
-    /// level but `off`. The writer's `last` write syncs at every level
-    /// already.
-    fn syncs_sent(&self, group: &[Queued], last: bool) -> bool {
-        !last
-            && self.durability.sync != BatchSync::Off
-            && group.iter().any(|queued| queued.syncing == Syncing::Sent)
-    }
-
-    /// Switches the writer's connection to `synchronous=FULL` for a group
-    /// that holds a sent mark at `fast`, whose connection syncs nothing:
-    /// whether it switched. A connection switches outside a transaction
-    /// only, so a batch open on it commits first.
-    fn switch_to_full(&mut self) -> bool {
+    /// Determines whether `group` holds an Effect's sent mark that must sync
+    /// before answering (every level except `off`), and at effective sync
+    /// `never` switches the writer's connection to `synchronous=FULL` first
+    /// (committing any open batch before changing the pragma). Returns `Err`
+    /// when committing the open batch or changing the pragma fails so the
+    /// caller fails `group` without committing unsynced.
+    fn prepare_sent_sync(&mut self, group: &[Queued]) -> Result<SentSync, RunStateError> {
+        let has_sent = self.durability.sync != BatchSync::Off
+            && group.iter().any(|queued| queued.syncing == Syncing::Sent);
+        if !has_sent {
+            return Ok(SentSync::None);
+        }
         if self.durability.sync != BatchSync::Never {
-            return false;
+            return Ok(SentSync::Required);
         }
         if self.batching.is_some() {
-            self.commit_open_batch();
+            self.commit_open_batch()?;
         }
         self.connection
             .connection
             .pragma_update(None, "synchronous", "FULL")
-            .is_ok()
+            .map(|()| SentSync::SwitchedToFull)
+            .map_err(|error| commit_error(&self.path, &error))
     }
 
     /// Switches the writer's connection back to `fast`'s
@@ -1538,19 +1607,29 @@ impl Writer {
         }
     }
 
-    /// Whether the writer's `last` write syncs at a level that syncs
-    /// nothing else, having switched its connection to `synchronous=FULL`:
-    /// a clean stop commits synced at every level, `fast`'s and `off`'s
-    /// included, and `off`'s clears the mark: its sync covers the WAL,
-    /// which no checkpoint copies then (#2117). No transaction may be open
-    /// on the connection.
-    fn synced_stop(&self, last: bool) -> bool {
-        last && matches!(self.durability.sync, BatchSync::Never | BatchSync::Off)
-            && self
-                .connection
-                .connection
-                .pragma_update(None, "synchronous", "FULL")
-                .is_ok()
+    /// Switches the writer's connection to `synchronous=FULL` for its `last`
+    /// write at a level that syncs nothing else (`never` or `off`), unless
+    /// `already_full` is set by an earlier [`Self::prepare_sent_sync`]: a clean
+    /// stop commits synced at every level, and `off`'s clears the unclean
+    /// mark. No transaction may be open on the connection. Returns `Err` when
+    /// the transition fails so the stop does not silently commit unsynced or
+    /// clear the unclean mark.
+    pub(super) fn synced_stop(
+        &self,
+        last: bool,
+        already_full: bool,
+    ) -> Result<bool, RunStateError> {
+        if !last || !matches!(self.durability.sync, BatchSync::Never | BatchSync::Off) {
+            return Ok(false);
+        }
+        if already_full {
+            return Ok(true);
+        }
+        self.connection
+            .connection
+            .pragma_update(None, "synchronous", "FULL")
+            .map(|()| true)
+            .map_err(|error| commit_error(&self.path, &error))
     }
 
     /// Notes a commit, `synced` or not, the writer's `last` or not.
@@ -2283,14 +2362,57 @@ fn finish(connection: &Connection, path: &Path, marks: Marks) -> Result<bool, Ru
         }
     });
     // A commit that fails leaves the transaction open: it is rolled back,
-    // as SQLite advises (ADR 0122).
+    // as SQLite advises (ADR 0122). When `COMMIT` failed specifically on
+    // `SQLITE_IOERR_FSYNC`, SQLite already wrote the commit frame to `-wal`
+    // before `xSync` failed; overwrite that orphaned tail frame without
+    // changing logical data so reopening under `NO_CKPT_ON_CLOSE` cannot
+    // resurrect the unacknowledged commit.
     match written.and_then(|()| run_cached(connection, "COMMIT")) {
         Ok(()) => Ok(declared),
         Err(error) => {
             roll_back(connection);
+            if is_fsync_error(&error) {
+                discard_unsynced_wal_tail(connection);
+            }
             Err(commit_error(path, &error))
         }
     }
+}
+
+/// Whether `error` is SQLite's `SQLITE_IOERR_FSYNC`: WAL frames (including the
+/// commit frame) were appended to `-wal` before `xSync` failed.
+fn is_fsync_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC
+    )
+}
+
+/// Best-effort overwrite of the first orphaned WAL frame left past
+/// `hdr.mxFrame` by a failed `xSync`, rewriting page 1 with its unchanged
+/// `user_version` at `synchronous=OFF` to break the orphaned cumulative WAL
+/// checksum chain without changing logical data or calling `xSync`, then
+/// restoring `synchronous=FULL`.
+fn discard_unsynced_wal_tail(connection: &Connection) {
+    let Ok(version) =
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+    else {
+        return;
+    };
+    if connection
+        .pragma_update(None, "synchronous", "OFF")
+        .is_err()
+    {
+        return;
+    }
+    let _ = run_cached(connection, "BEGIN IMMEDIATE")
+        .and_then(|()| connection.pragma_update(None, "user_version", version))
+        .and_then(|()| run_cached(connection, "COMMIT"));
+    if !connection.is_autocommit() {
+        roll_back(connection);
+    }
+    let _ = connection.pragma_update(None, "synchronous", "FULL");
 }
 
 /// Rolls back the transaction open on `connection`. SQLite may have rolled

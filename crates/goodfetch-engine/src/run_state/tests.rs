@@ -1653,3 +1653,344 @@ fn what_a_run_file_acknowledged_survives_a_power_cut_after_its_folded_syncs(
         (survived, false)
     );
 }
+
+/// Denies `PRAGMA synchronous = FULL` through SQLite's own authorizer so a
+/// test can fail the sync-mode transition cleanly without a production hook.
+fn deny_synchronous_full(connection: &Connection) -> rusqlite::Result<()> {
+    connection.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+        if matches!(
+            ctx.action,
+            rusqlite::hooks::AuthAction::Pragma {
+                pragma_name: "synchronous",
+                pragma_value: Some("FULL"),
+            }
+        ) {
+            rusqlite::hooks::Authorization::Deny
+        } else {
+            rusqlite::hooks::Authorization::Allow
+        }
+    }))?;
+    Ok(())
+}
+
+/// Failing the transition into `synchronous=FULL` before an Effect's sent mark
+/// at `fast` (effective sync `never`) or batched `never` fails the whole group
+/// without committing the mark, leaving ordinary writes on their chosen
+/// unsynced policy.
+///
+/// Covers: story:3-34, setting:run_state.durability, setting:run_state.batch.sync
+#[rstest::rstest]
+#[case::fast(Durability::FAST)]
+#[case::batched_never(Durability { sync: crate::run_state::BatchSync::Never, ..Durability::BATCH })]
+fn a_sent_mark_fails_without_committing_when_transition_to_full_synchronous_fails(
+    #[case] durability: Durability,
+) {
+    let env = TestEnv::new();
+    let vfs = goodfetch_test_support::CountingVfs::register();
+    let options = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        durability,
+        ..RunStateOptions::default()
+    };
+    let path = env.folder().join("run.sqlite");
+    let (sent_err, live_rows, ordinary_syncs, ordinary_synchronous) =
+        with_writer_options(&env, &options, async |state| {
+            state.write(run_row).await.unwrap();
+            state.warm_writers(deny_synchronous_full).await.unwrap();
+            let sent_err = state.write_with(Syncing::Sent, insert(1)).await;
+            let live_rows = items(&open_reader(&path, Some(vfs.name())).unwrap()).unwrap();
+            let before = vfs.syncs();
+            let ordinary_synchronous = state.write(pragma("synchronous")).await.unwrap();
+            let ordinary_syncs = vfs.syncs() - before;
+            (sent_err, live_rows, ordinary_syncs, ordinary_synchronous)
+        });
+
+    assert!(
+        sent_err.is_err(),
+        "sent mark must fail when transition to FULL fails, got {sent_err:?}"
+    );
+    assert_eq!(live_rows, Vec::<i64>::new());
+    assert_eq!(ordinary_syncs, 0);
+    assert_eq!(ordinary_synchronous, "1");
+}
+
+/// Failing the transition into `synchronous=FULL` on a clean stop (`write_last`)
+/// fails the stop rather than committing unsynced or clearing the unclean mark.
+///
+/// Covers: story:3-27, setting:run_state.durability
+#[rstest::rstest]
+#[case::fast(Durability::FAST, false)]
+#[case::off(Durability::OFF, true)]
+fn a_clean_stop_fails_without_clearing_unclean_mark_when_transition_to_full_fails(
+    #[case] durability: Durability,
+    #[case] stays_unclean: bool,
+) {
+    let env = TestEnv::new();
+    let options = RunStateOptions {
+        durability,
+        ..RunStateOptions::default()
+    };
+    let path = env.folder().join("run.sqlite");
+
+    let stop_err = with_writer_options(&env, &options, async |state| {
+        state.write(run_row).await.unwrap();
+        state.warm_writers(deny_synchronous_full).await.unwrap();
+        state.write_last(insert(1)).await
+    });
+
+    assert!(
+        stop_err.is_err(),
+        "clean stop must fail when transition to FULL fails, got {stop_err:?}"
+    );
+    assert_eq!(unclean(&path, None, durability).unwrap(), stays_unclean);
+}
+
+/// At batched modes with an unsynced open batch (`never` or `interval`), if
+/// committing the open batch fails before a `Syncing::Sent` group runs, the
+/// sent-mark group also fails instead of executing against rolled-back state.
+///
+/// Covers: story:3-34, setting:run_state.batch.sync
+#[rstest::rstest]
+#[case::batched_never(Durability { sync: crate::run_state::BatchSync::Never, ..Durability::BATCH })]
+#[case::batched_interval(Durability { sync: crate::run_state::BatchSync::Interval(Duration::from_secs(3_600)), ..Durability::BATCH })]
+fn a_sent_mark_fails_when_committing_prior_unsynced_batch_fails(#[case] durability: Durability) {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("sent-prior-batch-fail"), env.seed()).unwrap();
+    let options = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        durability,
+        ..RunStateOptions::default()
+    };
+    let path = env.folder().join("run.sqlite");
+    let ran = std::sync::Arc::new(crate::sync::AtomicBool::new(false));
+    let ran_in_sent = std::sync::Arc::clone(&ran);
+
+    let sent_err = with_writer_options(&env, &options, async |state| {
+        state.write(run_row).await.unwrap();
+        // Open an unsynced batch with a riding deferred write.
+        state
+            .write_with(Syncing::Deferred { charged: 0 }, insert(10))
+            .await
+            .unwrap();
+        vfs.fail_at(vfs.operations(), IoFault::Full);
+        state
+            .write_with(Syncing::Sent, move |connection| {
+                ran_in_sent.store(true, crate::sync::Ordering::SeqCst);
+                insert(20)(connection)
+            })
+            .await
+    });
+    vfs.free_space();
+
+    assert!(
+        matches!(sent_err, Err(RunStateError::Storage { .. })),
+        "expected Storage error, got {sent_err:?}"
+    );
+    assert!(
+        !ran.load(crate::sync::Ordering::SeqCst),
+        "sent-mark closure must not execute after prior open batch failed to commit"
+    );
+    assert_eq!(
+        items(&open_reader(&path, Some(vfs.name())).unwrap()).unwrap(),
+        Vec::<i64>::new()
+    );
+}
+
+/// Finds the exact `CrashVfs` operation offset of the first `xSync` performed
+/// by a `Syncing::Sent` write on a freshly opened Run at `durability`.
+fn find_sent_sync_offset(durability: Durability) -> u64 {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("probe-sent-sync"), env.seed()).unwrap();
+    let options = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        durability,
+        ..RunStateOptions::default()
+    };
+    let (before_ops, after_ops, syncs_added) = with_writer_options(&env, &options, async |state| {
+        state.write(run_row).await.unwrap();
+        let before_ops = vfs.operations();
+        let before_syncs = vfs.syncs();
+        state.write_with(Syncing::Sent, insert(1)).await.unwrap();
+        (before_ops, vfs.operations(), vfs.syncs() - before_syncs)
+    });
+    assert_eq!(
+        syncs_added, 1,
+        "expected exactly one sync for Syncing::Sent"
+    );
+
+    // Probe each operation in `[before_ops, after_ops)` to find the exact xSync
+    // (the operation whose `IoFault::Error` reports `disk I/O error` /
+    // `SQLITE_IOERR_FSYNC` after WAL writes ran).
+    for offset in 0..(after_ops - before_ops) {
+        let probe_env = TestEnv::new();
+        let probe_vfs = CrashVfs::register(
+            &probe_env.unique_name(&format!("probe-op-{offset}")),
+            probe_env.seed(),
+        )
+        .unwrap();
+        let probe_options = RunStateOptions {
+            vfs: Some(probe_vfs.name().to_owned()),
+            durability,
+            ..RunStateOptions::default()
+        };
+        let (err, syncs_before, syncs_after) =
+            with_writer_options(&probe_env, &probe_options, async |state| {
+                state.write(run_row).await.unwrap();
+                let syncs_before = probe_vfs.syncs();
+                probe_vfs.fail_at(probe_vfs.operations() + offset, IoFault::Error);
+                let err = state.write_with(Syncing::Sent, insert(1)).await;
+                (err, syncs_before, probe_vfs.syncs())
+            });
+        // An xSync fault leaves syncs unchanged and produces SQLITE_IOERR_FSYNC
+        // on the very last operation before sync (or check extended code).
+        if matches!(err, Err(RunStateError::Storage { .. })) && syncs_after == syncs_before {
+            // The last failing op before syncs increase is xSync itself; keep
+            // checking until we see an op where the fault occurs after xSync.
+            let next_offset = offset + 1;
+            if next_offset == after_ops - before_ops {
+                return offset;
+            }
+            // Check whether failing the next op lets syncs increase by 1.
+            let check_env = TestEnv::new();
+            let check_vfs = CrashVfs::register(
+                &check_env.unique_name(&format!("probe-next-{next_offset}")),
+                check_env.seed(),
+            )
+            .unwrap();
+            let check_options = RunStateOptions {
+                vfs: Some(check_vfs.name().to_owned()),
+                durability,
+                ..RunStateOptions::default()
+            };
+            let next_syncs = with_writer_options(&check_env, &check_options, async |state| {
+                state.write(run_row).await.unwrap();
+                let before = check_vfs.syncs();
+                check_vfs.fail_at(check_vfs.operations() + next_offset, IoFault::Error);
+                let _ = state.write_with(Syncing::Sent, insert(1)).await;
+                check_vfs.syncs() - before
+            });
+            if next_syncs == 1 {
+                return offset;
+            }
+        }
+    }
+    panic!("could not locate xSync operation for {durability:?}");
+}
+
+/// Separating commit-write failure (`SQLITE_FULL` before `xSync`) from required
+/// sync failure (`SQLITE_IOERR_FSYNC` at `xSync`) for `Syncing::Sent` at `fast`
+/// and `periodic`, plus verifying `off` commits without syncing and still fails
+/// when its commit fails.
+///
+/// Covers: story:3-34, setting:run_state.durability
+#[rstest::rstest]
+#[case::fast(Durability::FAST)]
+#[case::periodic(Durability::periodic(Duration::from_secs(3_600)))]
+fn a_sent_mark_fails_separately_on_commit_write_and_on_required_sync(
+    #[case] durability: Durability,
+) {
+    let sync_offset = find_sent_sync_offset(durability);
+
+    // 1) Commit write failure (IoFault::Full fails WAL write before xSync).
+    let env_write = TestEnv::new();
+    let vfs_write =
+        CrashVfs::register(&env_write.unique_name("sent-write-fail"), env_write.seed()).unwrap();
+    let options_write = RunStateOptions {
+        vfs: Some(vfs_write.name().to_owned()),
+        durability,
+        ..RunStateOptions::default()
+    };
+    let path_write = env_write.folder().join("run.sqlite");
+    let (write_err, write_syncs, live_after_write_fail) =
+        with_writer_options(&env_write, &options_write, async |state| {
+            state.write(run_row).await.unwrap();
+            let before = vfs_write.syncs();
+            vfs_write.fail_at(vfs_write.operations(), IoFault::Full);
+            let err = state.write_with(Syncing::Sent, insert(1)).await;
+            let live = items(&open_reader(&path_write, Some(vfs_write.name())).unwrap()).unwrap();
+            (err, vfs_write.syncs() - before, live)
+        });
+    vfs_write.free_space();
+    let reopened_after_write_fail =
+        items(&open_reader(&path_write, Some(vfs_write.name())).unwrap()).unwrap();
+    assert!(
+        matches!(write_err, Err(RunStateError::Storage { .. })),
+        "expected Storage error on commit write failure, got {write_err:?}"
+    );
+    assert_eq!(write_syncs, 0);
+    assert_eq!(live_after_write_fail, Vec::<i64>::new());
+    assert_eq!(reopened_after_write_fail, Vec::<i64>::new());
+
+    // 2) Required sync failure (IoFault::Error on the exact xSync op).
+    let env_sync = TestEnv::new();
+    let vfs_sync =
+        CrashVfs::register(&env_sync.unique_name("sent-sync-fail"), env_sync.seed()).unwrap();
+    let options_sync = RunStateOptions {
+        vfs: Some(vfs_sync.name().to_owned()),
+        durability,
+        ..RunStateOptions::default()
+    };
+    let path_sync = env_sync.folder().join("run.sqlite");
+    let (sync_err, sync_syncs, live_after_sync_fail) =
+        with_writer_options(&env_sync, &options_sync, async |state| {
+            state.write(run_row).await.unwrap();
+            let before = vfs_sync.syncs();
+            vfs_sync.fail_at(vfs_sync.operations() + sync_offset, IoFault::Error);
+            let err = state.write_with(Syncing::Sent, insert(1)).await;
+            let live = items(&open_reader(&path_sync, Some(vfs_sync.name())).unwrap()).unwrap();
+            (err, vfs_sync.syncs() - before, live)
+        });
+    let reopened_after_sync_fail =
+        items(&open_reader(&path_sync, Some(vfs_sync.name())).unwrap()).unwrap();
+    assert!(
+        matches!(sync_err, Err(RunStateError::Storage { .. })),
+        "expected Storage error on required sync failure, got {sync_err:?}"
+    );
+    assert_eq!(sync_syncs, 0);
+    assert_eq!(live_after_sync_fail, Vec::<i64>::new());
+    assert_eq!(
+        reopened_after_sync_fail,
+        Vec::<i64>::new(),
+        "reopen after failed xSync must not replay the unacknowledged sent mark"
+    );
+}
+
+/// At `off`, `Syncing::Sent` omits synchronization (0 syncs) yet still commits
+/// its barrier so an independent reader observes it immediately, and fails when
+/// the commit itself fails.
+///
+/// Covers: story:3-34, setting:run_state.durability
+#[test]
+fn at_off_a_sent_mark_commits_without_syncing_and_fails_on_commit_error() {
+    let env = TestEnv::new();
+    let vfs = CrashVfs::register(&env.unique_name("sent-off-commit"), env.seed()).unwrap();
+    let options = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        durability: Durability::OFF,
+        ..RunStateOptions::default()
+    };
+    let path = env.folder().join("run.sqlite");
+
+    let (syncs_added, committed_rows, fail_err, after_fail_rows) =
+        with_writer_options(&env, &options, async |state| {
+            state.write(run_row).await.unwrap();
+            let before = vfs.syncs();
+            state.write_with(Syncing::Sent, insert(1)).await.unwrap();
+            let syncs_added = vfs.syncs() - before;
+            let committed_rows = items(&open_reader(&path, Some(vfs.name())).unwrap()).unwrap();
+
+            vfs.fail_at(vfs.operations(), IoFault::Full);
+            let fail_err = state.write_with(Syncing::Sent, insert(2)).await;
+            let after_fail_rows = items(&open_reader(&path, Some(vfs.name())).unwrap()).unwrap();
+            (syncs_added, committed_rows, fail_err, after_fail_rows)
+        });
+    vfs.free_space();
+
+    assert_eq!(syncs_added, 0);
+    assert_eq!(committed_rows, vec![1]);
+    assert!(
+        matches!(fail_err, Err(RunStateError::Storage { .. })),
+        "expected Storage error when commit fails at off, got {fail_err:?}"
+    );
+    assert_eq!(after_fail_rows, vec![1]);
+}

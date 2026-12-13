@@ -17,6 +17,7 @@ use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_protocol::daemon::DaemonEndpoint;
+use goodfetch_protocol::home::{OPERATOR_POLICY_FILE, USER_CONFIGURATION_FILE};
 use goodfetch_protocol::page::browser_host::{BrowserHostAddress, BrowserHostReady};
 use tokio_util::sync::CancellationToken;
 
@@ -78,6 +79,11 @@ pub(super) fn run(
         }
     };
 
+    let settings = match machine.settings() {
+        Ok(settings) => settings,
+        Err(failure) => return failure.report(),
+    };
+
     // Under `--listen` (operator-hosted), run in an ephemeral home that is wiped
     // on exit (ADR 0022). Under `--connect` (person's own machine), serve their
     // Profile directory or running browser in place with nothing copied back and
@@ -98,7 +104,7 @@ pub(super) fn run(
         Mode::Connect(_) => None,
     };
 
-    let threads = runtime::Threads::of(machine.settings.as_ref().ok());
+    let threads = runtime::Threads::of(Some(settings));
     let runtime = runtime::multi_thread(threads);
     let exit = runtime.block_on(run_async(mode, engine, token, dependencies));
     runtime.shutdown_background();
@@ -268,33 +274,50 @@ fn create_ephemeral_home(machine: &Machine<'_>) -> Result<(tempfile::TempDir, Ho
     let ephemeral_home =
         Home::new(ephemeral.path().to_path_buf()).with_browsers_path(Some(browsers_path));
 
-    // Copy per-major machine configuration files (if present) so settings like
+    // Copy per-major machine configuration and Operator policy files (if
+    // present) so settings and locks such as `security.browser_sandbox` and
     // `egress.private_ranges` apply inside the ephemeral home without touching
-    // the real Run index.
+    // the real Run index (ADR 0022, ADR 0049).
     let src_major = machine.home.per_major(&machine.identity.product_version);
     let dst_major = ephemeral_home.per_major(&machine.identity.product_version);
     copy_if_exists(
-        &src_major.join("configuration.toml"),
-        &dst_major.join("configuration.toml"),
-    );
+        &src_major.join(USER_CONFIGURATION_FILE),
+        &dst_major.join(USER_CONFIGURATION_FILE),
+    )?;
     copy_if_exists(
-        &src_major.join("policy.toml"),
-        &dst_major.join("policy.toml"),
-    );
+        &src_major.join(OPERATOR_POLICY_FILE),
+        &dst_major.join(OPERATOR_POLICY_FILE),
+    )?;
 
     Ok((ephemeral, ephemeral_home))
 }
 
-fn copy_if_exists(src: &Path, dst: &Path) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "copying optional machine configuration into the Browser host ephemeral folder once at startup"
-    )]
-    if src.is_file() {
-        if let Some(parent) = dst.parent() {
-            let _ = std::fs::create_dir_all(parent);
+#[expect(
+    clippy::disallowed_methods,
+    reason = "copying optional machine configuration and Operator policy into the Browser host ephemeral folder once at startup (ADR 0059)"
+)]
+fn copy_if_exists(src: &Path, dst: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(src) {
+        Ok(_) => {
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "could not prepare Browser host configuration folder `{}`: {error}",
+                        parent.display()
+                    )
+                })?;
+            }
+            std::fs::copy(src, dst).map_err(|error| {
+                format!(
+                    "could not copy `{}` into Browser host ephemeral home `{}`: {error}",
+                    src.display(),
+                    dst.display()
+                )
+            })?;
+            Ok(())
         }
-        let _ = std::fs::copy(src, dst);
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("could not inspect `{}`: {error}", src.display())),
     }
 }
 
@@ -321,3 +344,6 @@ async fn wait_for_shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+#[cfg(test)]
+mod tests;

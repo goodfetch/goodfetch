@@ -2,12 +2,21 @@
   "name": "goodfetch",
   "private": true,
   "type": "module",
+  "scripts": {
+    "build:ts": "pnpm -r --filter '!@goodfetch/website' run build",
+    "build:website": "pnpm --filter @goodfetch/website run build",
+    "size-limit:prepare": "pnpm run build:ts && node website/scripts/prepare-size-limit.mts",
+    "size-limit": "pnpm run size-limit:prepare && size-limit",
+    "size-limit:json": "pnpm run size-limit:prepare && size-limit --json",
+    "size-limit:check": "pnpm run size-limit:prepare && node website/scripts/check-size-limit.mts"
+  },
   "devDependencies": {
     "@arethetypeswrong/cli": "0.18.5",
     "@goodfetch/test-support": "workspace:*",
     "@microsoft/api-extractor": "7.60.1",
     "@playwright/test": "catalog:",
-    "@size-limit/file": "14.2.0",
+    "@size-limit/esbuild": "14.3.0",
+    "@size-limit/file": "14.3.0",
     "@stryker-mutator/core": "10.1.1",
     "@stryker-mutator/vitest-runner": "10.1.1",
     "@types/node": "catalog:",
@@ -21,7 +30,7 @@
     "oxlint-tsgolint": "catalog:",
     "playwright": "catalog:",
     "publint": "0.3.25",
-    "size-limit": "14.2.0",
+    "size-limit": "14.3.0",
     "typescript": "catalog:",
     "vitest": "catalog:"
   },

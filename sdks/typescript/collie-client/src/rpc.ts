@@ -28,8 +28,9 @@ import {
   DeadlineExceededError,
   GoodfetchError,
   SettingInvalidError,
-} from "./generated/index.ts";
-import { TIMEOUT_CONNECT } from "./project-file.ts";
+} from "./generated/errors.ts";
+/** The key that sets how long reaching the engine waits (`project-file.ts`'s `TIMEOUT_CONNECT`). */
+const TIMEOUT_CONNECT = "timeout.connect";
 import { reconnectDelay } from "./reconnect.ts";
 
 /** The notification that cancels a call in flight (ADR 0038), `goodfetch-protocol`'s `connection::CANCEL`. */

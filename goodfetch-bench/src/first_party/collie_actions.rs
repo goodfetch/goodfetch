@@ -304,6 +304,10 @@ pub(super) fn execute_collie_actions_trial(
             status: 200,
             title: None,
             main_text: None,
+            format: None,
+            fields: None,
+            script_marker: None,
+            rendered_page: None,
             bytes: 0,
         })
         .collect();
@@ -327,6 +331,10 @@ pub(super) fn execute_collie_actions_trial(
             provenance_forced_missing_unguarded: prov_audit.forced_missing_unguarded_mark,
             cdp_commands,
         }),
+        delivery_timing: None,
+        handler_calls: None,
+        handled_mode: None,
+        rendered_lifetime: None,
     })
 }
 
@@ -510,6 +518,7 @@ where
     let mut actions_attempted = 0_u64;
     let mut actions_succeeded = 0_u64;
     let mut tool_succeeded = true;
+    let mut tool_error_code: Option<String> = None;
 
     for step in &task_plan.steps {
         actions_attempted = actions_attempted.saturating_add(1);
@@ -518,6 +527,10 @@ where
         *next_id += 1;
         if reply.get("error").is_some() {
             tool_succeeded = false;
+            tool_error_code = reply
+                .pointer("/error/data/code")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             break;
         }
         actions_succeeded = actions_succeeded.saturating_add(1);
@@ -552,15 +565,62 @@ where
         records: Vec::new(),
         files: Vec::new(),
     };
-    let (_, oracle_reply) = pg
+    let (oracle_status, oracle_reply) = pg
         .post_json_async::<OracleSubmission, Value>(ROUTES.oracle, &submission)
         .await?;
-    let oracle_outcome = oracle_reply
-        .get("outcome")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
-    let verified = oracle_outcome == "verified";
+    build_actionability_page_result(
+        &task_plan.task,
+        tool_succeeded,
+        tool_error_code,
+        actions_attempted,
+        actions_succeeded,
+        is_clicks,
+        effects_wait_diag.as_deref(),
+        oracle_status,
+        &oracle_reply,
+        label,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles structured ActionabilityPageResult from tool reply and Proving ground /oracle response"
+)]
+fn build_actionability_page_result(
+    task: &str,
+    tool_succeeded: bool,
+    tool_error_code: Option<String>,
+    actions_attempted: u64,
+    actions_succeeded: u64,
+    is_clicks: bool,
+    effects_wait_diag: Option<&str>,
+    oracle_status: u16,
+    oracle_reply: &Value,
+    label: &str,
+) -> Result<ActionabilityPageResult, MicroError> {
+    let raw_outcome = oracle_reply.get("outcome").and_then(Value::as_str);
+    let known_outcome = matches!(
+        raw_outcome,
+        Some("verified" | "failed" | "false_success" | "incomplete")
+    );
+    let oracle_observation_valid = (200..300).contains(&oracle_status) && known_outcome;
+    let oracle_observation_error = (!oracle_observation_valid).then(|| {
+        format!("Proving ground /oracle returned HTTP {oracle_status} with outcome {raw_outcome:?}")
+    });
+    let oracle_outcome = raw_outcome.unwrap_or("unknown").to_owned();
+    let verified = oracle_observation_valid && oracle_outcome == "verified";
+    let oracle_missing_effects = oracle_reply
+        .get("missing_effects")
+        .and_then(Value::as_array)
+        .map_or(0, |a| a.len() as u64);
+    let oracle_extra_effects = oracle_reply
+        .get("extra_effects")
+        .and_then(Value::as_array)
+        .map_or(0, |a| a.len() as u64);
+    let oracle_findings = oracle_reply
+        .get("findings")
+        .and_then(Value::as_array)
+        .map_or(0, |a| a.len() as u64);
 
     if is_clicks
         && !verified
@@ -568,20 +628,29 @@ where
     {
         return Err(incomplete_clicks_verification_error(
             label,
-            &task_plan.task,
+            task,
             &oracle_outcome,
-            &wait_diag,
-            &oracle_reply,
+            wait_diag,
+            oracle_reply,
         ));
     }
 
     Ok(ActionabilityPageResult {
-        task: task_plan.task.clone(),
+        task: task.to_owned(),
         tool_succeeded,
         oracle_outcome,
         verified,
         actions_attempted,
         actions_succeeded,
+        tool_error_code,
+        oracle_observation_valid,
+        oracle_observation_error,
+        oracle_missing_effects,
+        oracle_extra_effects,
+        oracle_findings,
+        initiated_navigation: None,
+        navigation_committed: None,
+        unique_target_enforced: None,
     })
 }
 

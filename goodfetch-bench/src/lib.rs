@@ -41,6 +41,7 @@ pub mod types;
 pub mod valgrind;
 pub mod validate;
 pub mod views;
+pub mod witness;
 pub mod worker_freshness;
 pub mod workloads;
 

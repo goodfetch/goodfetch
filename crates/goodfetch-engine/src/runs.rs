@@ -2903,7 +2903,15 @@ impl Runs {
             ))
             .await
             .map_err(|_| StartError::Stopped)?;
-        let started = answered.await.map_err(|_| StartError::Stopped)??;
+        let started = match answered.await.map_err(|_| StartError::Stopped)? {
+            Ok(started) => started,
+            Err(error) => {
+                if matches!(error, StartError::Unavailable { .. }) {
+                    self.engine.invalidate_run_state_writability();
+                }
+                return Err(error);
+            }
+        };
         if let (Started::New(run), Some(client)) = (&started, &self.caller) {
             run.keys
                 .secrets()
@@ -3063,7 +3071,11 @@ impl Runs {
             .send(Command::Checkpoint(run_id, location, answer))
             .await
             .map_err(|_| RunError::Stopped)?;
-        answered.await.map_err(|_| RunError::Stopped)?
+        let result = answered.await.map_err(|_| RunError::Stopped)?;
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
+        }
+        result
     }
 
     /// Stops the live Run `run_id` at its next safe point for `reason`, a
@@ -3316,6 +3328,9 @@ impl Runs {
         let result = self.resume_staged(resume, secrets).await;
         if let Some(staged) = staged_checkpoint {
             staged.remove(&self.engine.blocking_threads()).await;
+        }
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
         }
         result
     }
@@ -3922,7 +3937,11 @@ impl Runs {
             .send(Command::Discard(run_id, answer))
             .await
             .map_err(|_| RunError::Stopped)?;
-        answered.await.map_err(|_| RunError::Stopped)?
+        let result = answered.await.map_err(|_| RunError::Stopped)?;
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
+        }
+        result
     }
 
     /// Runs `work`, a person's change, in one transaction of the state of
@@ -3953,8 +3972,20 @@ impl Runs {
             .send(Command::Edit(run_id, answer))
             .await
             .map_err(|_| RunError::Stopped)?;
-        let editing = answered.await.map_err(|_| RunError::Stopped)??;
-        editing.edit(work).await
+        let editing = match answered.await.map_err(|_| RunError::Stopped)? {
+            Ok(editing) => editing,
+            Err(error) => {
+                if matches!(error, RunError::Unavailable { .. }) {
+                    self.engine.invalidate_run_state_writability();
+                }
+                return Err(error);
+            }
+        };
+        let result = editing.edit(work).await;
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
+        }
+        result
     }
 
     /// Runs `work` on the state of the Run `run_id`, `checkpoint_work` on its

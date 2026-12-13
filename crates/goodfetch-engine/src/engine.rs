@@ -1602,11 +1602,12 @@ fn serve_attached_ops(
     let Some(ops) = ops else {
         return;
     };
-    let health = Health {
-        runs: runs.clone(),
-        browsers: None,
-        blocking: Arc::new(owner.part("ops checks")),
-    };
+    let health = Health::new(
+        runs.clone(),
+        None,
+        Arc::new(owner.part("ops checks")),
+        context.clone(),
+    );
     owner.spawn(ops::serve(
         ops,
         health,

@@ -192,6 +192,9 @@ pub(crate) enum Carriage {
     /// The Daemon's HTTP JSON-RPC listener (`POST /v1/rpc`, ADR 0027): one
     /// JSON-RPC request per HTTP request, carrying `hello`'s fields in headers.
     HttpRpc,
+    /// A local Daemon over its OS Unix domain socket (or loopback TCP on
+    /// Windows, ADR 0024): one JSON-RPC message a line over a real socket.
+    UnixSocket,
 }
 
 /// Whether the Connection asks for log events, the feature on this path that
@@ -578,7 +581,7 @@ fn request_lines(traffic: Traffic, logs: Logs, carriage: Carriage) -> Vec<u8> {
         "protocol_version": "0.1", "surface": "rust", "needs": "collie",
         "product_version": "0.0.0", "log_level": log_level,
     } });
-    if carriage == Carriage::WebSocket {
+    if matches!(carriage, Carriage::WebSocket | Carriage::UnixSocket) {
         hello["params"]["token"] = json!(TOKEN);
     }
     let mut lines = format!(
@@ -795,7 +798,21 @@ async fn connect(dialer: &InMemoryDialer, carriage: Carriage) -> (Sending, Recei
             (Sending::Messages(sink), Receiving::Messages(stream))
         }
         Carriage::HttpRpc => unreachable!("HTTP RPC uses `http_client` directly"),
+        Carriage::UnixSocket => unreachable!("Unix socket uses `connect_unix` directly"),
     }
+}
+
+/// Connects the Client over a real local Daemon endpoint (Unix domain socket
+/// on Unix, loopback TCP on Windows).
+async fn connect_unix(endpoint: &DaemonEndpoint) -> (Sending, Receiving) {
+    let (reader, writer) = transport::connect_daemon(endpoint)
+        .await
+        .expect("invariant: the local Daemon socket listens")
+        .split();
+    (
+        Sending::Lines(writer),
+        Receiving::Lines(BufReader::new(reader).lines()),
+    )
 }
 
 /// Sends `run.start`, `traffic.small` + `traffic.large` `POST /v1/rpc` calls
@@ -995,7 +1012,16 @@ async fn client(
     traffic: Traffic,
     lines: &[u8],
 ) -> Sent {
-    let (mut sending, mut receiving) = connect(&dialer, carriage).await;
+    let (sending, receiving) = connect(&dialer, carriage).await;
+    drive_client(sending, receiving, traffic, lines).await
+}
+
+async fn drive_client(
+    mut sending: Sending,
+    mut receiving: Receiving,
+    traffic: Traffic,
+    lines: &[u8],
+) -> Sent {
     let (replies, mut to_send) = mpsc::unbounded_channel::<Vec<u8>>();
     let writing = async {
         sending.send(lines).await;
@@ -1087,7 +1113,7 @@ pub(crate) fn run(
     let identity = Identity {
         product: match carriage {
             Carriage::HttpRpc => Product::Foxhound,
-            Carriage::Stdio | Carriage::WebSocket => Product::Collie,
+            Carriage::Stdio | Carriage::WebSocket | Carriage::UnixSocket => Product::Collie,
         },
         product_version: ProductVersion::parse("0.0.0").expect("invariant: a literal version"),
         channel: Channel::CratesIo,
@@ -1101,7 +1127,6 @@ pub(crate) fn run(
     let lines = request_lines(traffic, logs, carriage);
     tracing::subscriber::with_default(subscriber, || {
         goodfetch_test_support::runtime().block_on(async {
-            let (network, dialer) = transport::in_memory();
             let dependencies = Dependencies {
                 environment: std::collections::BTreeMap::new(),
                 keychain: goodfetch_engine::secrets::Keychain::absent(),
@@ -1113,23 +1138,46 @@ pub(crate) fn run(
                 run_state: RunStateOptions::default(),
                 politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
             };
-            if carriage == Carriage::HttpRpc {
-                let (http_network, http_dialer) = transport::in_memory();
-                tokio::join!(
-                    serve_http(&engine, network, http_network, dependencies),
-                    async move {
-                        let sent = http_client(http_dialer, traffic).await;
-                        drop(dialer);
-                        sent
-                    }
-                )
-                .1
-            } else {
-                tokio::join!(
-                    serve(&engine, carriage, network, dependencies),
-                    client(dialer, carriage, traffic, &lines)
-                )
-                .1
+            match carriage {
+                Carriage::HttpRpc => {
+                    let (network, dialer) = transport::in_memory();
+                    let (http_network, http_dialer) = transport::in_memory();
+                    tokio::join!(
+                        serve_http(&engine, network, http_network, dependencies),
+                        async move {
+                            let sent = http_client(http_dialer, traffic).await;
+                            drop(dialer);
+                            sent
+                        }
+                    )
+                    .1
+                }
+                Carriage::UnixSocket => {
+                    let socket_dir = transport::socket_folder("b3-", "b3.sock")
+                        .expect("invariant: OS gives a short temporary socket folder");
+                    let socket_path = socket_dir.path().join("b3.sock");
+                    let (listener, endpoint) = Network::Os
+                        .listen(&socket_path)
+                        .expect("invariant: a temporary folder takes a Unix socket");
+                    let sent = tokio::join!(
+                        serve_unix(&engine, listener, endpoint.clone(), dependencies),
+                        async {
+                            let (sending, receiving) = connect_unix(&endpoint).await;
+                            drive_client(sending, receiving, traffic, &lines).await
+                        }
+                    )
+                    .1;
+                    drop(socket_dir);
+                    sent
+                }
+                Carriage::Stdio | Carriage::WebSocket => {
+                    let (network, dialer) = transport::in_memory();
+                    tokio::join!(
+                        serve(&engine, carriage, network, dependencies),
+                        client(dialer, carriage, traffic, &lines)
+                    )
+                    .1
+                }
             }
         })
     })
@@ -1194,7 +1242,42 @@ async fn serve(
             );
         }
         Carriage::HttpRpc => unreachable!("HTTP RPC uses `serve_http` directly"),
+        Carriage::UnixSocket => unreachable!("Unix socket uses `serve_unix` directly"),
     }
+}
+
+/// Serves a local Daemon over its OS Unix domain socket (or loopback TCP on
+/// Windows), stopping idle once the Client disconnects.
+async fn serve_unix(
+    engine: &Engine,
+    listener: transport::DaemonListener,
+    endpoint: DaemonEndpoint,
+    dependencies: Dependencies,
+) {
+    let options = DaemonOptions {
+        token: TOKEN.to_owned(),
+        endpoint,
+        pid: 1,
+        idle_timeout: Duration::from_secs(1),
+        keep_alive: false,
+        holds: Holds::new(),
+        succession: Arc::new(Pick),
+        drain: Drain {
+            asked: None,
+            grace: Duration::from_secs(1),
+        },
+        install: None,
+        ops: Ops::default(),
+        websocket: None,
+        accounts: None,
+        live_view: None,
+        http_listener: None,
+    };
+    let end = engine.run_daemon(listener, dependencies, options).await;
+    assert!(
+        matches!(end, DaemonEnd::Idle),
+        "the Daemon stopped idle, not {end:?}"
+    );
 }
 
 /// Serves a Daemon with `http_listener` enabled on `http_network`, stopping

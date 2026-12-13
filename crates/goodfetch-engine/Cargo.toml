@@ -219,6 +219,17 @@ loom.workspace = true
 name = "counts-engine"
 path = "examples/counts.rs"
 
+# On-demand wall-time SQLite WAL checkpoint-tail and Response Cache eviction
+# benchmarks (Spec #4662 / ticket #4700): kept as examples so `xtask perf`
+# never runs disk-backed stress loops under Valgrind and PR merge gates stay fast.
+[[example]]
+name = "wal-checkpoint-tail"
+path = "examples/wal_checkpoint_tail.rs"
+
+[[example]]
+name = "response-cache-eviction"
+path = "examples/response_cache_eviction.rs"
+
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
 [[bench]]
 name = "instructions"

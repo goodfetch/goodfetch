@@ -143,6 +143,108 @@ fn a_daemon_that_cannot_take_a_run_is_live_and_not_ready_and_says_why(
     );
 }
 
+/// Readiness caches data-directory writability for a short TTL so repeated
+/// scrapes do not create a temporary file on every probe, while still
+/// detecting a newly unwritable or unmounted directory once the TTL elapses.
+///
+/// Covers: story:3-102, operation:daemon.health
+#[test]
+fn readiness_caches_writability_within_ttl_and_detects_unwritable_directory_after_ttl() {
+    let env = TestEnv::new();
+    let runs = run_folder(&env, "any").parent().unwrap().to_owned();
+
+    let (_, (initial, within_ttl, after_ttl)) = daemon(
+        &engine(Product::Collie),
+        &env,
+        with_browsers(true, the_pick()),
+        |dialer| {
+            let runs = runs.clone();
+            async move {
+                let mut client = opened(&dialer, cli_hello()).await;
+                let initial = call(&mut client, 1, "daemon.health", json!({})).await;
+                // Simulate the data directory becoming unmounted / replaced by
+                // an unwritable path after the initial ready probe succeeded.
+                std::fs::remove_dir_all(&runs).unwrap();
+                std::fs::write(&runs, "not a folder").unwrap();
+                // Within the short cache TTL, the probe uses the cached result
+                // instead of creating a temporary file on every scrape.
+                let within_ttl = call(&mut client, 2, "daemon.health", json!({})).await;
+                // Once the short TTL expires, the next probe re-checks the
+                // directory and detects the failure promptly.
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                let after_ttl = call(&mut client, 3, "daemon.health", json!({})).await;
+                client.close().await;
+                (
+                    initial["result"].clone(),
+                    within_ttl["result"].clone(),
+                    after_ttl["result"].clone(),
+                )
+            }
+        },
+    );
+
+    assert_eq!(
+        (initial, within_ttl, after_ttl),
+        (
+            json!({ "live": true, "ready": true, "unready": [] }),
+            json!({ "live": true, "ready": true, "unready": [] }),
+            json!({ "live": true, "ready": false, "unready": ["run_state_not_writable"] }),
+        )
+    );
+}
+
+/// A run-state write or I/O error immediately invalidates the cached
+/// writability result so the very next readiness check re-probes without
+/// waiting for the TTL to expire.
+///
+/// Covers: story:3-102, operation:daemon.health
+#[test]
+fn readiness_reprobes_writability_immediately_after_a_write_or_io_error() {
+    let env = TestEnv::new();
+    let runs = run_folder(&env, "any").parent().unwrap().to_owned();
+
+    let (_, (initial, start_reply, after_error)) = daemon(
+        &engine(Product::Collie),
+        &env,
+        with_browsers(true, the_pick()),
+        |dialer| {
+            let runs = runs.clone();
+            async move {
+                let mut client = opened(&dialer, cli_hello()).await;
+                let initial = call(&mut client, 1, "daemon.health", json!({})).await;
+                // Make the run-state directory unwritable immediately after the
+                // cache is populated.
+                std::fs::remove_dir_all(&runs).unwrap();
+                std::fs::write(&runs, "not a folder").unwrap();
+                // Attempting to start a Run triggers a write/I/O error.
+                let start_reply =
+                    call(&mut client, 2, "run.start", json!({ "run_id": "ro-fail" })).await;
+                // Zero elapsed time (still inside TTL): readiness must re-probe
+                // immediately because of the write error.
+                let after_error = call(&mut client, 3, "daemon.health", json!({})).await;
+                client.close().await;
+                (
+                    initial["result"].clone(),
+                    start_reply,
+                    after_error["result"].clone(),
+                )
+            }
+        },
+    );
+
+    assert!(
+        start_reply["error"].is_object(),
+        "run.start must fail when run state directory is unwritable: {start_reply}"
+    );
+    assert_eq!(
+        (initial, after_error),
+        (
+            json!({ "live": true, "ready": true, "unready": [] }),
+            json!({ "live": true, "ready": false, "unready": ["run_state_not_writable"] }),
+        )
+    );
+}
+
 const MB: u64 = 1_000_000;
 
 /// Where a Daemon's storage readiness tests put the filesystems: the

@@ -628,6 +628,33 @@ fn pull_request_writes_nothing_for_a_patch_that_changes_a_format() {
     assert_eq!(github.writes(), [] as [Request; 0]);
 }
 
+#[rstest]
+#[case::candidate("1.4.0-rc.2")]
+#[case::stable("1.4.0")]
+fn pull_request_writes_nothing_for_a_candidate_or_minor_that_changes_a_format(
+    #[case] version: &str,
+) {
+    let workspace = on_release_1_4(|workspace| {
+        workspace.write(
+            "compat/protocol/head/format.json",
+            FORMAT.replace("0.1", "0.2").as_bytes(),
+        );
+    });
+    let _origin = remote(&workspace);
+    let github = GitHub::serving(&[("POST /repos/goodfetch/goodfetch/pulls", PULL_CREATED)]);
+
+    let outcome = pull_request(&workspace, &github, version);
+
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert_eq!(outcome.findings(), [finding("format-changed", "protocol")]);
+    assert_eq!(workspace.git(&["branch", "--list", "release-pr/*"]), "");
+    assert_eq!(
+        remote_ref(&workspace, &format!("refs/heads/release-pr/{version}")),
+        ""
+    );
+    assert_eq!(github.writes(), [] as [Request; 0]);
+}
+
 /// What a refused cut leaves: no branch, no tag, no pull request.
 fn assert_nothing_cut(workspace: &Workspace, github: &GitHub) {
     assert_eq!(remote_ref(workspace, "refs/tags/1.5-branch"), "");
@@ -965,6 +992,130 @@ fn prepare_writes_nothing_for_a_patch_that_changes_a_format() {
     );
 }
 
+/// `release/1.4`'s tip, after `edit` is committed on top of `1.4-branch`,
+/// with `v1.4.0-rc.1` tagged at `1.4-branch`.
+fn on_release_1_4(edit: impl FnOnce(&Workspace)) -> Workspace {
+    let Line { workspace, .. } = line();
+    workspace.git(&["switch", "--quiet", "release/1.4"]);
+    workspace.git(&["tag", "v1.4.0-rc.1"]);
+    edit(&workspace);
+    workspace.git(&["add", "--all", "--", ".", ":!features.json"]);
+    workspace.git(&[
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "--allow-empty",
+        "--message",
+        "fix: on the release branch",
+    ]);
+    workspace
+}
+
+#[test]
+fn check_passes_a_candidate_that_changes_no_format_since_the_cut() {
+    let workspace = on_release_1_4(|_| {});
+    let github = serving(&[]);
+
+    let outcome = check(&workspace, &github, "1.4.0-rc.2", MONDAY);
+
+    assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert_eq!(github.requests(), [] as [Request; 0]);
+}
+
+#[rstest]
+#[case::version(
+    r#"{"name": "protocol", "schema": {"type": "object"}, "storage": "jsonl", "version": "0.2"}"#
+)]
+#[case::schema(
+    r#"{"name": "protocol", "schema": {"type": "array"}, "storage": "jsonl", "version": "0.1"}"#
+)]
+fn check_fails_a_candidate_that_changes_a_formats_version_or_schema(#[case] format: &str) {
+    let workspace = on_release_1_4(|workspace| {
+        workspace.write("compat/protocol/head/format.json", format.as_bytes());
+    });
+    let github = serving(&[]);
+
+    let outcome = check(&workspace, &github, "1.4.0-rc.2", MONDAY);
+
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert_eq!(outcome.findings(), [finding("format-changed", "protocol")]);
+}
+
+#[rstest]
+#[case::version(
+    r#"{"name": "protocol", "schema": {"type": "object"}, "storage": "jsonl", "version": "0.2"}"#
+)]
+#[case::schema(
+    r#"{"name": "protocol", "schema": {"type": "array"}, "storage": "jsonl", "version": "0.1"}"#
+)]
+fn check_fails_a_stable_minor_whose_branch_changed_a_format_since_the_cut(#[case] format: &str) {
+    let Line { workspace, .. } = line();
+    workspace.git(&["switch", "--quiet", "release/1.4"]);
+    let prepared = workspace.xtask(&["release", "prepare", "--version", "1.4.0"]);
+    assert_eq!(prepared.code, 0, "{}", prepared.stderr);
+    workspace.git(&["add", "--all", "--", ".", ":!features.json"]);
+    workspace.git(&[
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "--message",
+        "chore(release): 1.4.0",
+    ]);
+    let version_commit = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    workspace.git(&["reset", "--quiet", "--hard", "1.4-branch"]);
+
+    workspace.write("compat/protocol/head/format.json", format.as_bytes());
+    workspace.git(&["add", "--all", "--", ".", ":!features.json"]);
+    workspace.git(&[
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "--message",
+        "fix: change format on release branch",
+    ]);
+    workspace.git(&["tag", "v1.4.0-rc.1"]);
+    workspace.git(&["cherry-pick", &version_commit]);
+    workspace.write("features.json", READY.as_bytes());
+    let github = serving(&no_issues());
+
+    let outcome = check(&workspace, &github, "1.4.0", MONDAY);
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert_eq!(outcome.findings(), [finding("format-changed", "protocol")]);
+}
+
+#[rstest]
+#[case::candidate("1.4.0-rc.2")]
+#[case::stable("1.4.0")]
+fn prepare_writes_nothing_for_a_candidate_or_minor_that_changes_a_format(#[case] version: &str) {
+    let workspace = on_release_1_4(|workspace| {
+        workspace.write(
+            "compat/protocol/head/format.json",
+            FORMAT.replace("0.1", "0.2").as_bytes(),
+        );
+    });
+
+    let outcome = workspace.xtask(&["release", "prepare", "--version", version]);
+
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert_eq!(outcome.findings(), [finding("format-changed", "protocol")]);
+    assert_eq!(
+        workspace.git(&["status", "--porcelain", "--untracked-files=no"]),
+        ""
+    );
+}
+
+#[test]
+fn check_refuses_a_candidate_whose_minor_cut_tag_is_missing() {
+    let Line { workspace, .. } = line();
+    let github = serving(&[]);
+
+    let outcome = check(&workspace, &github, "1.5.0-rc.1", MONDAY);
+
+    assert_eq!(outcome.code, 2, "{}", outcome.stdout);
+    assert!(outcome.stderr.contains("1.5-branch"), "{}", outcome.stderr);
+}
+
 #[test]
 fn check_fails_a_patch_that_adds_a_format() {
     let workspace = patch(|workspace| {
@@ -1018,6 +1169,7 @@ fn check_refuses_0_1_0_when_known_failures_manifest_is_non_empty() {
     );
     workspace.write("ci/known-failures.toml", KNOWN_FAILURE.as_bytes());
     workspace.commit_all();
+    workspace.git(&["tag", "0.1-branch"]);
     let github = serving(&[]);
 
     let red = check(&workspace, &github, "0.1.0-rc.1", MONDAY);

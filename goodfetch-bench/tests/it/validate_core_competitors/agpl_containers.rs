@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use goodfetch_bench::competitor::{
@@ -29,6 +30,11 @@ use goodfetch_bench::publish::{
 };
 use goodfetch_bench::validate::{ValidateRequest, validate_competitor};
 use rstest::rstest;
+
+fn cached_container_runtime() -> Option<ContainerRuntime> {
+    static RUNTIME: OnceLock<Option<ContainerRuntime>> = OnceLock::new();
+    *RUNTIME.get_or_init(detect_container_runtime)
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -198,6 +204,8 @@ fn spawn_burn_pod(pod_name: &str, run_label: &str, image: &str, names: &[&str]) 
             pod_name,
             "--network=host",
             "--label",
+            "goodfetch.test=1",
+            "--label",
             &format!("{BENCH_POD_RUN_LABEL}={run_label}"),
         ])
         .output()
@@ -214,10 +222,15 @@ fn spawn_burn_pod(pod_name: &str, run_label: &str, image: &str, names: &[&str]) 
             .args([
                 "run",
                 "-d",
+                "--rm",
+                "--stop-timeout",
+                "1",
                 "--pod",
                 pod_name,
                 "--name",
                 cname,
+                "--label",
+                "goodfetch.test=1",
                 "--label",
                 &format!("{BENCH_POD_RUN_LABEL}={run_label}"),
                 image,
@@ -237,7 +250,7 @@ fn spawn_burn_pod(pod_name: &str, run_label: &str, image: &str, names: &[&str]) 
 
 #[test]
 fn multi_container_pod_telemetry_sums_primary_and_sidecar_and_rejects_omitted_child() {
-    let Some(runtime) = detect_container_runtime() else {
+    let Some(runtime) = cached_container_runtime() else {
         crate::skip_or_fail_missing_tool(
             "multi-container pod telemetry integration test",
             "podman/docker not found on PATH",
@@ -356,7 +369,7 @@ fn multi_container_pod_telemetry_sums_primary_and_sidecar_and_rejects_omitted_ch
 fn agpl_4672_container_scaffold_passes_live_validate_against_proving_ground(
     #[case] competitor: &str,
 ) {
-    let Some(runtime) = detect_container_runtime() else {
+    let Some(runtime) = cached_container_runtime() else {
         crate::skip_or_fail_missing_tool(
             &format!("container scaffold `{competitor}` validation"),
             "podman/docker not found on PATH",
@@ -668,7 +681,7 @@ fn agpl_4744_webclaw_and_firecrawl_scaffolds_discover_distinct_manifests_and_rev
 fn agpl_4744_container_scaffold_passes_live_validate_against_proving_ground(
     #[case] competitor: &str,
 ) {
-    let Some(runtime) = detect_container_runtime() else {
+    let Some(runtime) = cached_container_runtime() else {
         crate::skip_or_fail_missing_tool(
             &format!("container scaffold `{competitor}` validation"),
             "podman/docker not found on PATH",
@@ -750,4 +763,144 @@ fn agpl_4744_container_scaffold_passes_live_validate_against_proving_ground(
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn python_container_pod_teardown_removes_volumes_and_handles_docker() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = workspace_root();
+    let helper = root.join("goodfetch-bench/scaffolds/http/container_pod.py");
+    assert!(helper.is_file(), "container_pod.py must exist");
+
+    let tmp = tempfile::tempdir().expect("tempdir for container_pod.py test");
+    let log_path = tmp.path().join("podman.log");
+    let fake_podman = tmp.path().join("podman");
+    let fake_podman_script = format!(
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "import pathlib, sys\n",
+            "log = pathlib.Path({})\n",
+            "args = sys.argv[1:]\n",
+            "with log.open('a', encoding='utf-8') as f:\n",
+            "    f.write(' '.join(args) + '\\n')\n",
+            "if args[:2] == ['ps', '-a']:\n",
+            "    if any('rm -f --volumes' in line for line in log.read_text(encoding='utf-8').splitlines()):\n",
+            "        sys.exit(0)\n",
+            "    print('cid-primary\\ncid-postgres')\n",
+            "    sys.exit(0)\n",
+            "if args[:2] == ['pod', 'exists']:\n",
+            "    sys.exit(1)\n",
+            "sys.exit(0)\n",
+        ),
+        serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
+    );
+    std::fs::write(&fake_podman, fake_podman_script).expect("write fake podman");
+    std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake podman");
+
+    let py_code = format!(
+        "import importlib.util, sys\n\
+         spec = importlib.util.spec_from_file_location('cpod', {})\n\
+         mod = importlib.util.module_from_spec(spec)\n\
+         spec.loader.exec_module(mod)\n\
+         survivors = mod.teardown_pod({}, 'gf-test-pod')\n\
+         assert survivors == 0, f'expected 0 survivors, got {{survivors}}'\n",
+        serde_json::to_string(&helper.to_string_lossy().as_ref()).expect("encode helper"),
+        serde_json::to_string(&fake_podman.to_string_lossy().as_ref()).expect("encode podman"),
+    );
+    let out = Command::new("python3")
+        .args(["-c", &py_code])
+        .output()
+        .expect("run python3 teardown_pod test");
+    assert!(
+        out.status.success(),
+        "python teardown_pod failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls: Vec<String> = std::fs::read_to_string(&log_path)
+        .expect("read podman call log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let rm_idx = calls
+        .iter()
+        .position(|line| {
+            line.starts_with("rm -f --volumes -t 0 ")
+                && line.contains("cid-primary")
+                && line.contains("cid-postgres")
+        })
+        .unwrap_or_else(|| {
+            panic!("teardown_pod must run `rm -f --volumes -t 0 <cids>` before `pod rm`; calls={calls:?}")
+        });
+    let pod_rm_idx = calls
+        .iter()
+        .position(|line| line == "pod rm -f -t 0 gf-test-pod")
+        .unwrap_or_else(|| {
+            panic!("teardown_pod must run `pod rm -f -t 0 gf-test-pod`; calls={calls:?}")
+        });
+    assert!(
+        rm_idx < pod_rm_idx,
+        "container `rm -f --volumes -t 0` must execute before `pod rm -f -t 0`; calls={calls:?}"
+    );
+
+    let docker_log = tmp.path().join("docker.log");
+    let fake_docker = tmp.path().join("docker");
+    let fake_docker_script = format!(
+        concat!(
+            "#!/usr/bin/env python3\n",
+            "import pathlib, sys\n",
+            "log = pathlib.Path({})\n",
+            "args = sys.argv[1:]\n",
+            "with log.open('a', encoding='utf-8') as f:\n",
+            "    f.write(' '.join(args) + '\\n')\n",
+            "if args[:2] == ['ps', '-a']:\n",
+            "    removed = any(line.startswith('rm -f --volumes ') for line in log.read_text(encoding='utf-8').splitlines())\n",
+            "    if not removed and 'label=' in ' '.join(args):\n",
+            "        print('docker-cid-1')\n",
+            "    sys.exit(0)\n",
+            "sys.exit(0)\n",
+        ),
+        serde_json::to_string(&docker_log.to_string_lossy().as_ref()).expect("encode docker log")
+    );
+    std::fs::write(&fake_docker, fake_docker_script).expect("write fake docker");
+    std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake docker");
+    let py_docker = format!(
+        "import importlib.util\n\
+         spec = importlib.util.spec_from_file_location('cpod', {})\n\
+         mod = importlib.util.module_from_spec(spec)\n\
+         spec.loader.exec_module(mod)\n\
+         survivors = mod.teardown_pod({}, 'gf-docker-pod')\n\
+         assert survivors == 0, f'expected 0 docker survivors, got {{survivors}}'\n",
+        serde_json::to_string(&helper.to_string_lossy().as_ref()).expect("encode helper"),
+        serde_json::to_string(&fake_docker.to_string_lossy().as_ref()).expect("encode docker"),
+    );
+    let docker_out = Command::new("python3")
+        .args(["-c", &py_docker])
+        .output()
+        .expect("run python3 docker teardown_pod test");
+    assert!(
+        docker_out.status.success(),
+        "python docker teardown_pod failed: {}",
+        String::from_utf8_lossy(&docker_out.stderr)
+    );
+    let docker_calls: Vec<String> = std::fs::read_to_string(&docker_log)
+        .expect("read docker call log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        docker_calls
+            .iter()
+            .any(|line| line == "rm -f --volumes docker-cid-1"),
+        "docker teardown_pod must remove labeled containers with --volumes; calls={docker_calls:?}"
+    );
+    assert!(
+        docker_calls
+            .iter()
+            .any(|line| line == "network rm gf-docker-pod"),
+        "docker teardown_pod must remove pod network; calls={docker_calls:?}"
+    );
 }

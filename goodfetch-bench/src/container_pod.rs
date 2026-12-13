@@ -34,6 +34,10 @@ use crate::types::{CpuUsage, MemorySample, Metric, ProcessTreeUsage};
 /// independently verify zero surviving containers after teardown.
 pub const BENCH_POD_RUN_LABEL: &str = "goodfetch.bench.run";
 
+/// Label key tagging containers with their logical benchmark pod name so both
+/// Podman and Docker teardown can locate and remove all pod containers.
+pub const BENCH_POD_NAME_LABEL: &str = "goodfetch.bench.pod";
+
 /// Environment variable passed to container-scaffold adapters carrying the
 /// unique per-validation run label value.
 pub const BENCH_POD_RUN_ENV: &str = "GOODFETCH_BENCH_RUN_LABEL";
@@ -654,27 +658,94 @@ pub fn count_surviving_containers_by_label(
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
-/// Force-removes a podman pod and returns any surviving containers still matching `pod_name`.
+/// Force-removes a pod (and its containers plus anonymous volumes) and returns
+/// any surviving containers or pods still matching `pod_name`.
 ///
 /// # Errors
 ///
 /// Returns [`ContainerPodError`] if the container runtime cannot be invoked.
 pub fn teardown_pod(runtime: ContainerRuntime, pod_name: &str) -> Result<u32, ContainerPodError> {
-    if runtime == ContainerRuntime::Podman {
-        let _ = Command::new(runtime.binary())
-            .args(["pod", "rm", "-f", "-t", "0", pod_name])
-            .output();
-        let exists = Command::new(runtime.binary())
-            .args(["pod", "exists", pod_name])
-            .status()
+    teardown_pod_with_binary(runtime, std::ffi::OsStr::new(runtime.binary()), pod_name)
+}
+
+fn list_container_ids_by_filters(
+    runtime: ContainerRuntime,
+    binary: &std::ffi::OsStr,
+    filters: &[String],
+) -> Result<Vec<String>, ContainerPodError> {
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for filter in filters {
+        let out = Command::new(binary)
+            .args(["ps", "-a", "--filter", filter, "--format", "{{.ID}}"])
+            .output()
             .map_err(|err| ContainerPodError::CommandFailed {
                 runtime: runtime.binary().to_owned(),
-                action: format!("pod exists {pod_name}"),
+                action: format!("ps --filter {filter}"),
                 detail: err.to_string(),
             })?;
-        return Ok(u32::from(exists.success()));
+        if !out.status.success() {
+            continue;
+        }
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let cid = line.trim();
+            if !cid.is_empty() && seen.insert(cid.to_owned()) {
+                ids.push(cid.to_owned());
+            }
+        }
     }
-    Ok(0)
+    Ok(ids)
+}
+
+fn teardown_pod_with_binary(
+    runtime: ContainerRuntime,
+    binary: &std::ffi::OsStr,
+    pod_name: &str,
+) -> Result<u32, ContainerPodError> {
+    match runtime {
+        ContainerRuntime::Podman => {
+            let pod_filter = [format!("pod={pod_name}")];
+            let cids = list_container_ids_by_filters(runtime, binary, &pod_filter)?;
+            if !cids.is_empty() {
+                let _ = Command::new(binary)
+                    .args(["rm", "-f", "--volumes", "-t", "0"])
+                    .args(&cids)
+                    .output();
+            }
+            let _ = Command::new(binary)
+                .args(["pod", "rm", "-f", "-t", "0", pod_name])
+                .output();
+            let exists = Command::new(binary)
+                .args(["pod", "exists", pod_name])
+                .status()
+                .map_err(|err| ContainerPodError::CommandFailed {
+                    runtime: runtime.binary().to_owned(),
+                    action: format!("pod exists {pod_name}"),
+                    detail: err.to_string(),
+                })?;
+            let remaining = list_container_ids_by_filters(runtime, binary, &pod_filter)?;
+            let remaining_count = u32::try_from(remaining.len()).unwrap_or(u32::MAX);
+            Ok(u32::from(exists.success()).max(remaining_count))
+        }
+        ContainerRuntime::Docker => {
+            let filters = [
+                format!("label={BENCH_POD_NAME_LABEL}={pod_name}"),
+                format!("network={pod_name}"),
+            ];
+            let cids = list_container_ids_by_filters(runtime, binary, &filters)?;
+            if !cids.is_empty() {
+                let _ = Command::new(binary)
+                    .args(["rm", "-f", "--volumes"])
+                    .args(&cids)
+                    .output();
+            }
+            let _ = Command::new(binary)
+                .args(["network", "rm", pod_name])
+                .output();
+            let remaining = list_container_ids_by_filters(runtime, binary, &filters)?;
+            Ok(u32::try_from(remaining.len()).unwrap_or(u32::MAX))
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1500,5 +1571,112 @@ Private_Dirty:      1024 kB
         assert!((cpu.user_seconds - 0.8).abs() < 1e-9);
         assert!((cpu.system_seconds - 0.2).abs() < 1e-9);
         assert_eq!(merged.processes_observed, 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_pod_podman_removes_containers_with_volumes_before_pod_rm() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("podman.log");
+        let fake_podman = tmp.path().join("podman");
+        let script = format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import pathlib, sys\n",
+                "log = pathlib.Path({})\n",
+                "args = sys.argv[1:]\n",
+                "with log.open('a', encoding='utf-8') as f:\n",
+                "    f.write(' '.join(args) + '\\n')\n",
+                "if args[:2] == ['ps', '-a']:\n",
+                "    if any('rm -f --volumes' in line for line in log.read_text(encoding='utf-8').splitlines()):\n",
+                "        sys.exit(0)\n",
+                "    print('cid-a\\ncid-b')\n",
+                "    sys.exit(0)\n",
+                "if args[:2] == ['pod', 'exists']:\n",
+                "    sys.exit(1)\n",
+                "sys.exit(0)\n",
+            ),
+            serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
+        );
+        std::fs::write(&fake_podman, script).expect("write fake podman");
+        std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake podman");
+
+        let survivors =
+            teardown_pod_with_binary(ContainerRuntime::Podman, fake_podman.as_os_str(), "pod-x")
+                .expect("podman teardown succeeds");
+        assert_eq!(survivors, 0);
+
+        let calls: Vec<String> = std::fs::read_to_string(&log_path)
+            .expect("read log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let rm_idx = calls
+            .iter()
+            .position(|line| line == "rm -f --volumes -t 0 cid-a cid-b")
+            .unwrap_or_else(|| panic!("expected container rm with --volumes; calls={calls:?}"));
+        let pod_rm_idx = calls
+            .iter()
+            .position(|line| line == "pod rm -f -t 0 pod-x")
+            .unwrap_or_else(|| panic!("expected pod rm; calls={calls:?}"));
+        assert!(rm_idx < pod_rm_idx, "calls={calls:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_pod_docker_removes_labeled_and_network_containers_and_reports_survivors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("docker.log");
+        let fake_docker = tmp.path().join("docker");
+        let script = format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import pathlib, sys\n",
+                "log = pathlib.Path({})\n",
+                "args = sys.argv[1:]\n",
+                "with log.open('a', encoding='utf-8') as f:\n",
+                "    f.write(' '.join(args) + '\\n')\n",
+                "if args[:2] == ['ps', '-a']:\n",
+                "    removed = any(line.startswith('rm -f --volumes ') for line in log.read_text(encoding='utf-8').splitlines())\n",
+                "    if 'label=' in ' '.join(args):\n",
+                "        print('cid-stuck' if removed else 'cid-1\\ncid-stuck')\n",
+                "    elif not removed:\n",
+                "        print('cid-2')\n",
+                "    sys.exit(0)\n",
+                "sys.exit(0)\n",
+            ),
+            serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
+        );
+        std::fs::write(&fake_docker, script).expect("write fake docker");
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake docker");
+
+        let survivors =
+            teardown_pod_with_binary(ContainerRuntime::Docker, fake_docker.as_os_str(), "pod-d")
+                .expect("docker teardown returns real survivor count");
+        assert_eq!(
+            survivors, 1,
+            "docker teardown must report surviving container instead of silent Ok(0)"
+        );
+        let calls: Vec<String> = std::fs::read_to_string(&log_path)
+            .expect("read log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            calls
+                .iter()
+                .any(|line| line == "rm -f --volumes cid-1 cid-stuck cid-2"),
+            "docker teardown must remove label+network containers with --volumes; calls={calls:?}"
+        );
+        assert!(
+            calls.iter().any(|line| line == "network rm pod-d"),
+            "docker teardown must clean up pod network; calls={calls:?}"
+        );
     }
 }

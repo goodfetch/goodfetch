@@ -24,6 +24,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 BENCH_POD_RUN_LABEL = "goodfetch.bench.run"
+BENCH_POD_NAME_LABEL = "goodfetch.bench.pod"
 BENCH_POD_RUN_ENV = "GOODFETCH_BENCH_RUN_LABEL"
 
 
@@ -324,8 +325,21 @@ def start_container(
     command: list[str] | None = None,
     extra_args: list[str] | None = None,
 ) -> str:
-    """Start one detached container inside `pod_name` with the benchmark run label."""
-    cmd = [runtime, "run", "-d", "--pod", pod_name, "--name", name]
+    """Start one detached container inside `pod_name` with benchmark labels."""
+    cmd = [
+        runtime,
+        "run",
+        "-d",
+        "--rm",
+        "--stop-timeout",
+        "1",
+        "--pod",
+        pod_name,
+        "--name",
+        name,
+        "--label",
+        f"{BENCH_POD_NAME_LABEL}={pod_name}",
+    ]
     run_label = os.environ.get(BENCH_POD_RUN_ENV)
     if run_label:
         cmd.extend(["--label", f"{BENCH_POD_RUN_LABEL}={run_label}"])
@@ -343,21 +357,68 @@ def start_container(
     return proc.stdout.strip()
 
 
+def _list_containers_by_filters(runtime: str, filters: list[str]) -> list[str]:
+    seen: set[str] = set()
+    ids: list[str] = []
+    for filt in filters:
+        proc = subprocess.run(
+            [runtime, "ps", "-a", "--filter", filt, "--format", "{{.ID}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            continue
+        for line in (proc.stdout or "").splitlines():
+            cid = line.strip()
+            if cid and cid not in seen:
+                seen.add(cid)
+                ids.append(cid)
+    return ids
+
+
 def teardown_pod(runtime: str, pod_name: str) -> int:
-    """Force-remove a pod and its containers, returning surviving count."""
+    """Force-remove a pod, its containers, and anonymous volumes; return survivors."""
+    if "podman" in os.path.basename(runtime):
+        cids = _list_containers_by_filters(runtime, [f"pod={pod_name}"])
+        if cids:
+            subprocess.run(
+                [runtime, "rm", "-f", "--volumes", "-t", "0", *cids],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        subprocess.run(
+            [runtime, "pod", "rm", "-f", "-t", "0", pod_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        exists = subprocess.run(
+            [runtime, "pod", "exists", pod_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        remaining = len(_list_containers_by_filters(runtime, [f"pod={pod_name}"]))
+        return max(1 if exists.returncode == 0 else 0, remaining)
+
+    docker_filters = [f"label={BENCH_POD_NAME_LABEL}={pod_name}", f"network={pod_name}"]
+    cids = _list_containers_by_filters(runtime, docker_filters)
+    if cids:
+        subprocess.run(
+            [runtime, "rm", "-f", "--volumes", *cids],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     subprocess.run(
-        [runtime, "pod", "rm", "-f", "-t", "0", pod_name],
+        [runtime, "network", "rm", pod_name],
         capture_output=True,
         text=True,
         check=False,
     )
-    exists = subprocess.run(
-        [runtime, "pod", "exists", pod_name],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return 1 if exists.returncode == 0 else 0
+    return len(_list_containers_by_filters(runtime, docker_filters))
 
 
 class PodTelemetryTracker:

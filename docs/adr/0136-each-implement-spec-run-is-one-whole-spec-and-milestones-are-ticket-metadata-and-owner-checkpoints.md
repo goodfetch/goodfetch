@@ -42,6 +42,8 @@ ADR 0058 made each owner test a start gate: "no ticket of the next milestone sta
   > Note (owner's decision, 2026-11-28/29): the dynamic slot cap is lowered from 3 to 10 to 3 to 9 (`AGENTS.md`, `docs/testing/checks-by-role.md`, `docs/agents/issue-tracker.md`).
   >
   > Note (owner's decision, 2026-12-07): the dynamic slot cap is raised from 3 to 9 to 3 to 15 (`AGENTS.md`, `docs/testing/checks-by-role.md`, `docs/agents/issue-tracker.md`).
+  >
+  > Amendment (2026-12-13): four clauses in the notes above have been updated by later owner decisions (`docs/agents/issue-tracker.md`, `docs/agents/rollout-order.md`, `docs/testing/checks-by-role.md`, `docs/testing/merging.md`): (1) milestones expanded from four to seven (`M1`–`M7` plus `Platform / Kept Ready`, 2026-11-29); (2) owner-directed milestone-aware sequencing is permitted alongside ticket-graph ordering (2026-11-30); (3) large specs (`15+` tickets) also run mid-spec `code-review` + fresh `disprove` every ~8–10 tickets on the same `spec/<n>` branch (2026-11-30); and (4) `gate=full` pull requests merge on strict blocking `T2` (`just pre-merge t2`, Spec `#4187`, 2026-11-30/12-01) rather than a single quick gate.
 - **An owner test is a checkpoint, not a start gate.** It is ready on ADR 0058's terms, as amended by ADRs 0063, 0072, 0094 and 0108, and the owner runs it then. While it is open, tickets of every milestone start.
 - **A `flaky-test` or `live-check` issue goes to the spec that owns its test.** It is a sub-issue of the spec that owns the test or the Live check, in the milestone of that spec's ticket that added it, so that spec's next run picks it up. A spec's tickets can carry several milestones, so the ticket that added the test decides which one.
 

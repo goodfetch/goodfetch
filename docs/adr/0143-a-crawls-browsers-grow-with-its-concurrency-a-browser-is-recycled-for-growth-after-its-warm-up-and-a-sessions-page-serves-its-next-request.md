@@ -10,6 +10,8 @@ On 2026-11-06, in `just compare`'s headless browser scenario (1,000 pages, 16 at
 
 scrapy-playwright and Spider run one browser and one context for the whole crawl and never recycle. The owner's answer to these findings (2026-11-06, verbatim): « mesurer quoi? on va changer. ». The design changes, and Foxhound's browser crawl must match those two tools or beat them, with every feature a setting that has a free off state.
 
+> Amendment (2026-12-13, [ADR 0025](0025-benchmark-per-verified-result-on-the-proving-ground.md) 2026-11-30): `just compare` cited in the historical context above has been retired and replaced by `just bench compare` in `goodfetch-bench/`.
+
 ## Decision
 
 **A Session pool grows on demand.** `session.pool.growth` takes `on_demand`, the default, or `eager`, which is ADR 0006's #920 rule and Crawlee's.

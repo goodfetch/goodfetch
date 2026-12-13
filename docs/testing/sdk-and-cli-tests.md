@@ -9,7 +9,7 @@ Decided in [ADR 0069](../adr/0069-sdks-and-the-cli-are-tested-against-a-scripted
 | TypeScript | `sdks/typescript/*/src/*.test.ts` (colocated) | `sdks/typescript/*/tests/` (and `sdks/typescript/smoke/tests/`) |
 | Python | `sdks/python/*/tests/unit/` | `sdks/python/*/tests/{integration,types}/` (plus `journeys/`, `programs/`, `libraries/`) |
 
-- **Unit tests run against the Scripted engine in-process**, through an in-memory transport; integration tests and Journeys run the Product's executable built from the same commit. `sdk-rust` Journeys run with a Daemon only; `linked` is never a Journey mode.
+- **Unit tests run against the Scripted engine in-process**, through an in-memory transport; integration tests and Journeys run the Product's executable built from the same commit. `sdk-rust` Journeys run with a Daemon only, except a step whose goal explicitly proves `engine = "auto"` with no local Daemon (such as `J-044`'s local step; [Journeys](journeys.md#data-and-isolation)).
   _Why:_ the binary can't fabricate a refused `hello` or a crash mid-call, and a fake alone passes where the engine fails.
 - **Scripts live only in `test-support/fixtures/engine-scripts/`**, never inline in a test. Every message step in them must validate against the committed JSON Schema bundle; only raw-byte steps, deliberately not JSON-RPC, are skipped.
   _Why:_ one validated corpus keeps the stand-in true to the engine for every SDK at once.

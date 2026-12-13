@@ -69,6 +69,8 @@ The open-source framework schedules runs itself. A Schedule starts runs of one t
 - On start or wake, the latest missed occurrence runs once if it falls within the catch-up window: by default until the occurrence after it is due, so a weekday 9:00 Schedule missed on Friday can still catch up until Monday 9:00; settable, 0 meaning never. Every other one is recorded as *missed*. This is systemd's `Persistent=`, and n8n 2.36's opt-in run-once policy with a grace period.
 - **Changes ADR 0024:** a Daemon holding an enabled Schedule of the active major (see Product majors) never stops idle. Creating the first Schedule on a Daemon not installed as a service offers `goodfetch daemon install`; until then, the Console and CLI warn that Schedules fire only while the Daemon runs.
   > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console, so what this says of the Console ends; the rest stands.
+  >
+  > Amendment (2026-12-13, [ADR 0139](0139-a-continuous-crawl-is-a-run-that-revisits-each-url-by-its-revisit-policy-reads-syndication-feeds-as-standing-sources-and-ends-only-when-told.md)): a Schedule refuses a Continuous crawl as its target with `continuous_not_schedulable`, and a Daemon holding a live Continuous crawl never stops idle.
 
 **Limits across runs.**
 - Each run keeps its own Limits. A Schedule may also carry period Limits: caps on the total Usage of its runs per day, week or month, counted in its time zone.

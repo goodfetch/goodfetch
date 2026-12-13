@@ -23,7 +23,7 @@ use crate::lock::HostLockManager;
 use crate::profiler::{VpmuSession, capture_profile};
 use crate::schema::{
     BenchmarkLayer, BrickTrialRecord, CountedMetrics, MeasurementMode, MicroError,
-    TRIAL_SCHEMA_VERSION, TrialArtifact, TrialMode, WorkerOutput,
+    TRIAL_SCHEMA_VERSION, TrialArtifact, TrialMode, WorkerFileOutput, WorkerOutput,
 };
 use crate::telemetry::build_wall_metrics;
 use crate::types::{
@@ -863,7 +863,7 @@ fn run_measured_brick(
 
 /// Executes a single `<family>/<case>` brick worker invocation, stamps
 /// `worker_allocator` (`"mimalloc"` or `"system"`), and writes the serialized
-/// [`WorkerOutput`] JSON payload to `out_path` (shared by `goodfetch-bench`
+/// [`WorkerFileOutput`] JSON payload to `out_path` (shared by `goodfetch-bench`
 /// and `goodfetch-bench-dhat-worker`, #4717).
 ///
 /// # Errors
@@ -895,12 +895,17 @@ pub fn execute_worker_to_file(
         browsers_path,
         goodfetch_home,
     };
+    let started = Instant::now();
     let mut output = run_measured_brick(bricks[0], &options)?;
+    let wall_ns = u64::try_from(started.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .max(1);
     output.extra.insert(
         "worker_allocator".to_owned(),
         serde_json::Value::String(worker_allocator.to_owned()),
     );
-    let json = serde_json::to_string(&output).map_err(|source| MicroError::Json {
+    let payload = WorkerFileOutput { output, wall_ns };
+    let json = serde_json::to_string(&payload).map_err(|source| MicroError::Json {
         context: "serializing worker output".to_owned(),
         source,
     })?;
@@ -1058,5 +1063,35 @@ mod tests {
         })
         .expect("dirty worktree must trigger rebuild under AutoRebuild");
         assert_eq!(rebuilds, 3);
+    }
+
+    #[test]
+    fn execute_worker_to_file_populates_positive_wall_ns() {
+        let dir = TempDir::new().expect("temp dir");
+        let out_path = dir.path().join("worker-out.json");
+        execute_worker_to_file(
+            "synthetic/cpu-bound",
+            TrialMode::Wall,
+            Some(1000),
+            &out_path,
+            "mimalloc",
+        )
+        .expect("execute_worker_to_file succeeds");
+        let raw = std::fs::read_to_string(&out_path).expect("read worker output");
+        let payload: crate::schema::WorkerFileOutput =
+            serde_json::from_str(&raw).expect("parse WorkerFileOutput");
+        assert!(
+            payload.wall_ns > 0,
+            "execute_worker_to_file must stamp positive wall_ns, got {}",
+            payload.wall_ns
+        );
+        assert_eq!(
+            payload
+                .output
+                .extra
+                .get("worker_allocator")
+                .and_then(serde_json::Value::as_str),
+            Some("mimalloc")
+        );
     }
 }

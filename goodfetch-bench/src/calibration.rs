@@ -18,6 +18,12 @@ pub const CALIBRATION_SCHEMA_VERSION: u32 = 1;
 /// Minimum paired block count `B` enforced for exploratory runs and config floor.
 pub const MIN_CALIBRATED_BLOCKS: u32 = 5;
 
+/// Minimum confirmatory paired block count `B` enforced for calibrated configs (`#4791`).
+pub const MIN_CONFIRMATORY_CALIBRATION_BLOCKS: u32 = 12;
+
+/// Minimum null A/A sign-flip replicates required for the strict `0/299` target (`#4455`, `#4791`).
+pub const AA_CALIBRATION_REPLICATES: usize = 299;
+
 /// Maximum paired block count `B` returned by calibration sizing.
 pub const MAX_CALIBRATED_BLOCKS: u32 = 100;
 
@@ -358,21 +364,47 @@ impl CalibrationConfig {
         Ok(())
     }
 
-    /// Validates every domain invariant and requires `self.calibrated == true`.
+    /// Validates every domain invariant and requires `self.calibrated == true`,
+    /// `self.blocks >= MIN_CONFIRMATORY_CALIBRATION_BLOCKS` (`12`), and strict
+    /// `0/299` A/A calibration evidence (`#4456`, `#4791`).
     ///
     /// Consumed by fail-closed publishable and release-gate flows so pre-Baseline-0
-    /// defaults or dry-run/dev-isolated configs are rejected automatically (`#4456`).
+    /// defaults or dry-run/dev-isolated/unverified configs are rejected automatically.
     ///
     /// # Errors
     ///
-    /// Returns [`CalibrationConfigError::Invalid`] if any parameter is out of range,
-    /// or [`CalibrationConfigError::Uncalibrated`] if `self.calibrated` is `false`.
+    /// Returns [`CalibrationConfigError::Invalid`] if any parameter is out of range
+    /// or lacks `B >= 12` / `0/299` A/A proof, or [`CalibrationConfigError::Uncalibrated`]
+    /// if `self.calibrated` is `false`.
     pub fn require_calibrated(&self) -> Result<(), CalibrationConfigError> {
         self.validate()?;
         if !self.calibrated {
             return Err(CalibrationConfigError::Uncalibrated {
                 provenance: self.source.clone(),
             });
+        }
+        if self.blocks < MIN_CONFIRMATORY_CALIBRATION_BLOCKS {
+            return Err(CalibrationConfigError::Invalid(format!(
+                "calibrated blocks ({}) must be >= {MIN_CONFIRMATORY_CALIBRATION_BLOCKS} confirmatory floor",
+                self.blocks
+            )));
+        }
+        let tested = self.aa_replicates_tested.unwrap_or(0);
+        if tested < AA_CALIBRATION_REPLICATES {
+            return Err(CalibrationConfigError::Invalid(format!(
+                "calibrated config recorded {tested} A/A replicate(s) (< {AA_CALIBRATION_REPLICATES} required for 0/{AA_CALIBRATION_REPLICATES} target)"
+            )));
+        }
+        let fp = self.aa_false_positives.unwrap_or(usize::MAX);
+        if fp > 0 {
+            return Err(CalibrationConfigError::Invalid(format!(
+                "calibrated config recorded {fp}/{tested} A/A false positive(s) (must be 0/{AA_CALIBRATION_REPLICATES})"
+            )));
+        }
+        if self.aa_zero_false_positives_met != Some(true) {
+            return Err(CalibrationConfigError::Invalid(
+                "calibrated config lacks strict 0/299 A/A pass flag (`aa_zero_false_positives_met = true`)".to_owned(),
+            ));
         }
         Ok(())
     }
@@ -702,6 +734,10 @@ mod tests {
         ));
 
         cfg.calibrated = true;
+        cfg.blocks = MIN_CONFIRMATORY_CALIBRATION_BLOCKS;
+        cfg.aa_replicates_tested = Some(AA_CALIBRATION_REPLICATES);
+        cfg.aa_false_positives = Some(0);
+        cfg.aa_zero_false_positives_met = Some(true);
         "ccx53-baseline-0".clone_into(&mut cfg.source);
         cfg.require_calibrated()
             .expect("calibrated config must pass require_calibrated");

@@ -447,9 +447,7 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
     );
 
     // 3. Empty candidate_trials -> InsufficientData.
-    let mut calibrated_fixture = load_builtin_calibration();
-    calibrated_fixture.calibrated = true;
-    "synthetic-calibrated-test".clone_into(&mut calibrated_fixture.source);
+    let calibrated_fixture = crate::common::calibrated_config(12);
     let empty_input = ReleaseGateInput {
         candidate_version: "0.1.0-rc.1".to_owned(),
         required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
@@ -479,9 +477,9 @@ fn release_gate_fails_closed_on_missing_empty_partial_or_invalidated_inputs_and_
         ReleaseGateDecisionKind::InsufficientData
     );
 
-    // 4. Complete valid input for BOTH collie and foxhound (6 blocks each) -> Pass (exit 0).
+    // 4. Complete valid input for BOTH collie and foxhound (12 blocks each) -> Pass (exit 0).
     let mut valid_trials = Vec::new();
-    for block in 0..6_u32 {
+    for block in 0..12_u32 {
         valid_trials.push(make_trial(
             "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
         ));
@@ -618,7 +616,7 @@ fn summary_release_gate_fails_closed_when_required_product_or_claims_missing() {
 #[test]
 fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
     let mut valid_trials = Vec::new();
-    for block in 0..6_u32 {
+    for block in 0..12_u32 {
         valid_trials.push(make_trial(
             "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
         ));
@@ -701,9 +699,7 @@ fn release_gate_rejects_uncalibrated_builtin_config_fail_closed() {
             .any(|r| r.kind == "uncalibrated_config")
     );
 
-    let mut calibrated = uncalibrated;
-    calibrated.calibrated = true;
-    "ccx53-calibrated".clone_into(&mut calibrated.source);
+    let calibrated = crate::common::calibrated_config(12);
     let cal_path = tmp.path().join("cal.toml");
     save_calibration_to_path(&cal_path, &calibrated).expect("write cal.toml");
     input.calibration_path = Some(cal_path);
@@ -773,7 +769,10 @@ fn summary_gate_payload(with_calibration: bool) -> serde_json::Value {
             "chromium_control_rope_delta": 0.02,
             "counted_work_rope_delta": 0.01,
             "alpha": 0.05,
-            "adblock_callgrind_tolerance_pct": 1.0
+            "adblock_callgrind_tolerance_pct": 1.0,
+            "aa_replicates_tested": 299,
+            "aa_false_positives": 0,
+            "aa_zero_false_positives_met": true
         });
     }
     obj
@@ -816,16 +815,13 @@ fn summary_release_gate_fails_closed_when_calibration_omitted_and_passes_when_ca
 }
 
 fn calibrated_test_config() -> CalibrationConfig {
-    let mut cfg = load_builtin_calibration();
-    cfg.calibrated = true;
-    "ccx53-test-calibrated".clone_into(&mut cfg.source);
-    cfg
+    crate::common::calibrated_config(12)
 }
 
 fn cross_campaign_regression_gate_input() -> ReleaseGateInput {
     let mut cand_trials = Vec::new();
     let mut prev_trials = Vec::new();
-    for block in 0..8_u32 {
+    for block in 0..12_u32 {
         let mut c_collie = make_trial(
             "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
         );
@@ -1022,7 +1018,7 @@ fn release_gate_previous_pairing_supports_interleaved_blocks_and_dated_owner_wai
 
     // 3. Interleaved same-campaign @previous trials with equal performance pass.
     let mut interleaved_trials = Vec::new();
-    for block in 0..8_u32 {
+    for block in 0..12_u32 {
         interleaved_trials.push(make_trial(
             "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
         ));
@@ -1119,7 +1115,7 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
 
     // 2. Behind-competitor rows must NEVER copy StandingComparison::reason into measured_cause.
     let mut trials = Vec::new();
-    for block in 0..8_u32 {
+    for block in 0..12_u32 {
         trials.push(make_trial(
             "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
         ));
@@ -1127,7 +1123,15 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
             "raw", "foxhound", "foxhound", 4, block, "t1", 1000.0, 1000.0, 100,
         ));
         trials.push(make_trial(
-            "raw", "spider", "spider", 4, block, "t1", 400.0, 400.0, 100,
+            "raw",
+            "crawlee-js",
+            "crawlee-js",
+            4,
+            block,
+            "t1",
+            400.0,
+            400.0,
+            100,
         ));
     }
     let input = ReleaseGateInput {
@@ -1144,9 +1148,9 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
         claims: vec!["collie:browser".to_owned(), "foxhound:raw".to_owned()],
         claims_manifest: Some(ClaimsManifest {
             claims: vec![PreRegisteredClaim {
-                id: Some("foxhound-vs-spider-raw".to_owned()),
+                id: Some("foxhound-vs-crawlee-raw".to_owned()),
                 candidate_arm: "foxhound".to_owned(),
-                rival_arm: "spider".to_owned(),
+                rival_arm: "crawlee-js".to_owned(),
                 family: "raw".to_owned(),
                 compile_axis: CompileAxis::Peak,
                 guarantee_axis: GuaranteeAxis::Matched,
@@ -1175,7 +1179,12 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
         evaluated_on: None,
     };
     let decision = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
-    assert_eq!(decision.decision, ReleaseGateDecisionKind::Pass);
+    assert_eq!(
+        decision.decision,
+        ReleaseGateDecisionKind::Pass,
+        "unexpected blockers: {:?}",
+        decision.blocking_reasons
+    );
     assert_eq!(decision.behind_competitors.len(), 1);
     let row = &decision.behind_competitors[0];
     assert!(
@@ -1186,8 +1195,8 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
     let standing = decision
         .standings
         .iter()
-        .find(|s| s.rival_arm == "spider")
-        .expect("spider standing");
+        .find(|s| s.rival_arm == "crawlee-js")
+        .expect("crawlee-js standing");
     assert_ne!(row.measured_cause, standing.reason);
     assert_eq!(
         row.statistical_reason.as_deref(),
@@ -1202,7 +1211,7 @@ fn release_gate_fails_closed_on_unapproved_summary_regression_and_separates_meas
 )]
 fn compare_campaign_arms_and_release_gate_never_cross_pair_foreign_previous_arms() {
     let mut trials = Vec::new();
-    for block in 0..8_u32 {
+    for block in 0..12_u32 {
         // Both required products share the same (campaign, family, host, lifecycle, workload, axes, concurrency) cell.
         // Neither regresses vs its own @previous, but foxhound is 5x faster than collie.
         trials.push(make_trial(
@@ -1343,7 +1352,7 @@ fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without
  {
     let mut cand_trials = Vec::new();
     let mut prev_trials = Vec::new();
-    for block in 0..8_u32 {
+    for block in 0..12_u32 {
         // Required collie:browser cell (fully paired).
         let mut c_collie = make_trial(
             "browser", "collie", "collie", 1, block, "t1", 500.0, 500.0, 10,
@@ -1377,9 +1386,19 @@ fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without
         cand_trials.push(c_fox_b);
 
         // Competitor arm in `raw` with NO @previous — must NEVER be flagged.
-        let mut c_spider = make_trial("raw", "spider", "spider", 1, block, "t1", 500.0, 500.0, 100);
-        "rc-0.2.0".clone_into(&mut c_spider.key.campaign);
-        cand_trials.push(c_spider);
+        let mut c_rival = make_trial(
+            "raw",
+            "crawlee-js",
+            "crawlee-js",
+            1,
+            block,
+            "t1",
+            500.0,
+            500.0,
+            100,
+        );
+        "rc-0.2.0".clone_into(&mut c_rival.key.campaign);
+        cand_trials.push(c_rival);
     }
 
     let mut input = ReleaseGateInput {
@@ -1435,9 +1454,9 @@ fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without
                     rival_build: None,
                 },
                 PreRegisteredClaim {
-                    id: Some("foxhound-vs-spider-raw-c1".to_owned()),
+                    id: Some("foxhound-vs-crawlee-raw-c1".to_owned()),
                     candidate_arm: "foxhound".to_owned(),
-                    rival_arm: "spider".to_owned(),
+                    rival_arm: "crawlee-js".to_owned(),
                     family: "raw".to_owned(),
                     compile_axis: CompileAxis::Peak,
                     guarantee_axis: GuaranteeAxis::Matched,
@@ -1505,13 +1524,13 @@ fn release_gate_fails_closed_when_any_required_cell_lacks_previous_pairs_without
         missing_res
             .blocking_reasons
             .iter()
-            .all(|r| r.product != "spider"),
+            .all(|r| r.product != "crawlee-js"),
         "competitor arms without @previous must never be flagged: {:?}",
         missing_res.blocking_reasons
     );
 
-    // Once Cell B's @previous blocks are supplied (competitor spider still has none), gate passes.
-    for block in 0..8_u32 {
+    // Once Cell B's @previous blocks are supplied (competitor crawlee-js still has none), gate passes.
+    for block in 0..12_u32 {
         let mut p_fox_b = make_trial(
             "raw", "foxhound", "foxhound", 4, block, "t1", 500.0, 500.0, 100,
         );
@@ -5449,31 +5468,72 @@ mod report_and_release_gate_reconciliation {
         );
     }
 
-    fn foxhound_vs_spider_gate_input(trials: Vec<Layer3TrialRecord>) -> ReleaseGateInput {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "test helper expands Spider #4790 3-allocator set and claims manifest for release-gate fixture"
+    )]
+    fn foxhound_vs_spider_gate_input(mut trials: Vec<Layer3TrialRecord>) -> ReleaseGateInput {
+        let mut extra = Vec::new();
+        for rec in &mut trials {
+            if rec.key.arm == "foxhound" {
+                rec.key.allocator = Some("mimalloc".to_owned());
+                let mut fox_base = rec.clone();
+                fox_base.key.compile_axis = CompileAxis::Base;
+                fox_base.key.allocator = Some("system".to_owned());
+                fox_base.key.attempt_id = format!("{}-base", fox_base.key.attempt_id);
+                if let Some(p) = fox_base.provenance.as_mut() {
+                    p.binary_sha256 = Some("sha256:foxhound-base".to_owned());
+                    p.binary_path = Some("/opt/goodfetch/bin/foxhound-base".to_owned());
+                }
+                extra.push(fox_base);
+            } else if rec.key.arm == "spider" {
+                rec.key.allocator = Some("jemalloc".to_owned());
+                if let Some(p) = rec.provenance.as_mut() {
+                    p.binary_sha256 = Some("sha256:spider-peak-jemalloc".to_owned());
+                }
+                let mut sp_sys = rec.clone();
+                sp_sys.key.compile_axis = CompileAxis::Base;
+                sp_sys.key.allocator = Some("system".to_owned());
+                sp_sys.key.attempt_id = format!("{}-sys", sp_sys.key.attempt_id);
+                if let Some(p) = sp_sys.provenance.as_mut() {
+                    p.binary_sha256 = Some("sha256:spider-base-system".to_owned());
+                }
+                let mut sp_mi = rec.clone();
+                sp_mi.key.allocator = Some("mimalloc".to_owned());
+                sp_mi.key.attempt_id = format!("{}-mi", sp_mi.key.attempt_id);
+                if let Some(p) = sp_mi.provenance.as_mut() {
+                    p.binary_sha256 = Some("sha256:spider-peak-mimalloc".to_owned());
+                }
+                extra.push(sp_sys);
+                extra.push(sp_mi);
+            }
+        }
+        trials.extend(extra);
         let planned_blocks: Vec<_> = trials
             .iter()
             .filter(|t| t.key.arm == "foxhound")
             .map(Layer3TrialRecord::planned_block_join_key)
             .collect();
-        let claim = PreRegisteredClaim {
-            id: Some("foxhound-vs-spider-raw".to_owned()),
-            candidate_arm: "foxhound".to_owned(),
-            rival_arm: "spider".to_owned(),
-            family: "raw".to_owned(),
-            compile_axis: CompileAxis::Peak,
-            guarantee_axis: GuaranteeAxis::Matched,
-            concurrency: 16,
-            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
-            workload_size: None,
-            workload_digest: Some("workload-raw-c16".to_owned()),
-            lifecycle: Some(LifecycleKind::Warm),
-            host_hard_hash: Some("ccx53-quiet".to_owned()),
-            settings_profile: None,
-            candidate_allocator: None,
-            rival_allocator: None,
-            candidate_build: None,
-            rival_build: None,
-        };
+        let mk_claim =
+            |id: &str, axis: CompileAxis, c_alloc: &str, r_alloc: &str| PreRegisteredClaim {
+                id: Some(id.to_owned()),
+                candidate_arm: "foxhound".to_owned(),
+                rival_arm: "spider".to_owned(),
+                family: "raw".to_owned(),
+                compile_axis: axis,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 16,
+                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                workload_size: None,
+                workload_digest: Some("workload-raw-c16".to_owned()),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some("ccx53-quiet".to_owned()),
+                settings_profile: None,
+                candidate_allocator: Some(c_alloc.to_owned()),
+                rival_allocator: Some(r_alloc.to_owned()),
+                candidate_build: None,
+                rival_build: None,
+            };
         ReleaseGateInput {
             candidate_version: "0.2.0".to_owned(),
             required_products: vec!["foxhound".to_owned()],
@@ -5484,7 +5544,26 @@ mod report_and_release_gate_reconciliation {
             previous_release_trials_path: None,
             claims: vec!["foxhound-vs-spider-raw".to_owned()],
             claims_manifest: Some(ClaimsManifest {
-                claims: vec![claim],
+                claims: vec![
+                    mk_claim(
+                        "foxhound-vs-spider-raw-base",
+                        CompileAxis::Base,
+                        "system",
+                        "system",
+                    ),
+                    mk_claim(
+                        "foxhound-vs-spider-raw-peak-je",
+                        CompileAxis::Peak,
+                        "mimalloc",
+                        "jemalloc",
+                    ),
+                    mk_claim(
+                        "foxhound-vs-spider-raw-peak-mi",
+                        CompileAxis::Peak,
+                        "mimalloc",
+                        "mimalloc",
+                    ),
+                ],
                 planned_blocks,
             }),
             claims_manifest_path: None,
@@ -5660,8 +5739,12 @@ mod report_and_release_gate_reconciliation {
             ReleaseGateMode::Release,
         );
         assert_eq!(res.decision, ReleaseGateDecisionKind::Pass);
-        assert_eq!(res.behind_competitors.len(), 1);
-        assert_eq!(res.behind_competitors[0].competitor, "spider");
+        assert_eq!(res.behind_competitors.len(), 3);
+        assert!(
+            res.behind_competitors
+                .iter()
+                .all(|b| b.competitor == "spider")
+        );
     }
 
     #[test]
@@ -5740,6 +5823,10 @@ mod report_and_release_gate_reconciliation {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "offline fixture builder constructs finite-delivery, fixed-pace, and #4790 3-allocator scale trials"
+    )]
     fn push_offline_http_and_scale_block(
         b: u32,
         trials: &mut Vec<Layer3TrialRecord>,
@@ -5800,7 +5887,39 @@ mod report_and_release_gate_reconciliation {
         planned_blocks.push(pace_fox.planned_block_join_key());
         trials.extend([pace_fox, pace_spi]);
 
-        let sc_fox = fixture_trial(
+        let mut sc_fox_base = fixture_trial(
+            "scale",
+            "foxhound",
+            "0.2.0",
+            b,
+            210.0 + jitter,
+            1.0,
+            50_000_000 + u64::from(b) * 100_000,
+        );
+        sc_fox_base.key.compile_axis = CompileAxis::Base;
+        sc_fox_base.key.allocator = Some("system".to_owned());
+        sc_fox_base.key.attempt_id = format!("{}-base", sc_fox_base.key.attempt_id);
+        sc_fox_base.provenance = Some(valid_trial_provenance("foxhound", CompileAxis::Base));
+        let mut sc_spi_sys = fixture_trial(
+            "scale",
+            "spider",
+            "2.53.9",
+            b,
+            210.0 + jitter,
+            1.2,
+            98_000_000 + u64::from(b) * 100_000,
+        );
+        sc_spi_sys.key.compile_axis = CompileAxis::Base;
+        sc_spi_sys.key.allocator = Some("system".to_owned());
+        sc_spi_sys.key.attempt_id = format!("{}-sys", sc_spi_sys.key.attempt_id);
+        sc_spi_sys.provenance = Some(valid_trial_provenance("spider", CompileAxis::Base));
+        if let Some(p) = sc_spi_sys.provenance.as_mut() {
+            p.binary_sha256 = Some("sha256:spider-scale-base-system".to_owned());
+        }
+        planned_blocks.push(sc_fox_base.planned_block_join_key());
+        trials.extend([sc_fox_base, sc_spi_sys]);
+
+        let mut sc_fox = fixture_trial(
             "scale",
             "foxhound",
             "0.2.0",
@@ -5809,7 +5928,8 @@ mod report_and_release_gate_reconciliation {
             1.0,
             48_000_000 + u64::from(b) * 100_000,
         );
-        let sc_spi = fixture_trial(
+        sc_fox.key.allocator = Some("mimalloc".to_owned());
+        let mut sc_spi_je = fixture_trial(
             "scale",
             "spider",
             "2.53.9",
@@ -5818,8 +5938,27 @@ mod report_and_release_gate_reconciliation {
             1.2,
             96_000_000 + u64::from(b) * 100_000,
         );
+        sc_spi_je.key.allocator = Some("jemalloc".to_owned());
+        sc_spi_je.key.attempt_id = format!("{}-je", sc_spi_je.key.attempt_id);
+        if let Some(p) = sc_spi_je.provenance.as_mut() {
+            p.binary_sha256 = Some("sha256:spider-scale-peak-jemalloc".to_owned());
+        }
+        let mut sc_spi_mi = fixture_trial(
+            "scale",
+            "spider",
+            "2.53.9",
+            b,
+            200.0 + jitter,
+            1.2,
+            94_000_000 + u64::from(b) * 100_000,
+        );
+        sc_spi_mi.key.allocator = Some("mimalloc".to_owned());
+        sc_spi_mi.key.attempt_id = format!("{}-mi", sc_spi_mi.key.attempt_id);
+        if let Some(p) = sc_spi_mi.provenance.as_mut() {
+            p.binary_sha256 = Some("sha256:spider-scale-peak-mimalloc".to_owned());
+        }
         planned_blocks.push(sc_fox.planned_block_join_key());
-        trials.extend([sc_fox, sc_spi]);
+        trials.extend([sc_fox, sc_spi_je, sc_spi_mi]);
     }
 
     fn push_offline_rendered_and_recovery_block(
@@ -5909,13 +6048,43 @@ mod report_and_release_gate_reconciliation {
                     "fixed-pace",
                     PrimaryMetric::ComputeDensityUsdPer1k,
                 ),
-                offline_claim(
-                    "sc",
-                    "foxhound",
-                    "spider",
-                    "scale",
-                    PrimaryMetric::PeakMemoryBytes,
-                ),
+                {
+                    let mut c = offline_claim(
+                        "sc-base-sys",
+                        "foxhound",
+                        "spider",
+                        "scale",
+                        PrimaryMetric::PeakMemoryBytes,
+                    );
+                    c.compile_axis = CompileAxis::Base;
+                    c.candidate_allocator = Some("system".to_owned());
+                    c.rival_allocator = Some("system".to_owned());
+                    c
+                },
+                {
+                    let mut c = offline_claim(
+                        "sc-peak-je",
+                        "foxhound",
+                        "spider",
+                        "scale",
+                        PrimaryMetric::PeakMemoryBytes,
+                    );
+                    c.candidate_allocator = Some("mimalloc".to_owned());
+                    c.rival_allocator = Some("jemalloc".to_owned());
+                    c
+                },
+                {
+                    let mut c = offline_claim(
+                        "sc-peak-mi",
+                        "foxhound",
+                        "spider",
+                        "scale",
+                        PrimaryMetric::PeakMemoryBytes,
+                    );
+                    c.candidate_allocator = Some("mimalloc".to_owned());
+                    c.rival_allocator = Some("mimalloc".to_owned());
+                    c
+                },
                 offline_claim(
                     "rn",
                     "collie",
@@ -6117,15 +6286,20 @@ mod report_and_release_gate_reconciliation {
         );
         let pub_out = publish_run_with_git(&publish_req(&run_dir, &repo_root), &fx.git)
             .expect("clean 5-workload offline fixture must publish");
-        assert_eq!(pub_out.summary.holm_family_size, 5);
-        assert_eq!(gate.standings.len(), 5);
-        assert_eq!(pub_out.summary.standings.len(), 5);
+        assert_eq!(pub_out.summary.holm_family_size, 7);
+        assert_eq!(gate.standings.len(), 7);
+        assert_eq!(pub_out.summary.standings.len(), 7);
         for g_st in &gate.standings {
             let p_st = pub_out
                 .summary
                 .standings
                 .iter()
-                .find(|s| s.family == g_st.family && s.rival_arm == g_st.rival_arm)
+                .find(|s| {
+                    s.family == g_st.family
+                        && s.rival_arm == g_st.rival_arm
+                        && s.compile_axis == g_st.compile_axis
+                        && s.rival_allocator == g_st.rival_allocator
+                })
                 .and_then(|s| s.standing.as_ref())
                 .expect("matching published standing");
             assert_eq!(g_st.verdict, p_st.verdict);
@@ -6222,11 +6396,20 @@ mod report_and_release_gate_reconciliation {
             .summary
             .best_rival_conclusions
             .iter()
-            .find(|c| c.family == "scale")
-            .expect("scale best-rival");
+            .find(|c| c.family == "scale" && c.compile_axis == CompileAxis::Peak)
+            .expect("scale peak best-rival");
         assert_eq!(scale_best.status, DependentConclusionStatus::Published);
         assert!(scale_best.best_rival_arm.is_none());
-        assert!(scale_best.ineligible_rivals.contains(&"spider".to_owned()));
+        assert!(
+            scale_best
+                .ineligible_rivals
+                .contains(&"spider[jemalloc]".to_owned())
+        );
+        assert!(
+            scale_best
+                .ineligible_rivals
+                .contains(&"spider[mimalloc]".to_owned())
+        );
     }
 
     #[test]
@@ -6465,5 +6648,1661 @@ mod report_and_release_gate_reconciliation {
             publish_run_with_git(&publish_req(&run_dir, &repo_root), &fx.git),
             Err(PublishError::FailedSameWork { .. })
         ));
+    }
+}
+
+mod adversarial_disproval_regressions {
+    use std::collections::BTreeMap;
+
+    use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
+    use goodfetch_bench::release_gate::{
+        ReleaseGateDecisionKind, ReleaseGateInput, ReleaseGateMode, evaluate_release_gate_input,
+    };
+    use goodfetch_bench::stats::{
+        ClaimsManifest, PreRegisteredClaim, PrimaryMetric, StandingVerdict,
+    };
+    use goodfetch_bench::trial_schema::InvalidationState;
+    use goodfetch_bench::views::ComputeRateCard;
+
+    use crate::common::{TrialBuilder, calibrated_config};
+
+    fn paired_previous_release_input(
+        blocks: u32,
+        candidate_scale: f64,
+        cal_blocks: u32,
+    ) -> ReleaseGateInput {
+        let mut candidate_trials = Vec::new();
+        let mut previous_release_trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for block in 0..blocks {
+            let prev = TrialBuilder::new("raw", "foxhound", "foxhound", block)
+                .window_and_wall_ms(1_000.0, 1_000.0)
+                .verified(100)
+                .cpu_seconds(10.0)
+                .ram_gb_seconds(1.0)
+                .build();
+            let mut cand = prev.clone();
+            cand.window_ms = 1_000.0 / candidate_scale;
+            cand.wall_ms = cand.window_ms;
+            planned_blocks.push(cand.planned_block_join_key());
+            candidate_trials.push(cand);
+            previous_release_trials.push(prev);
+        }
+        let claim = PreRegisteredClaim {
+            id: Some("foxhound-vs-previous-raw".to_owned()),
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "foxhound@previous".to_owned(),
+            family: "raw".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 16,
+            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+            workload_size: None,
+            workload_digest: Some("workload-raw-c16".to_owned()),
+            lifecycle: Some(LifecycleKind::Warm),
+            host_hard_hash: Some("ccx53-quiet".to_owned()),
+            settings_profile: None,
+            candidate_allocator: None,
+            rival_allocator: None,
+            candidate_build: None,
+            rival_build: None,
+        };
+        ReleaseGateInput {
+            candidate_version: "0.2.0".to_owned(),
+            required_products: vec!["foxhound".to_owned()],
+            required_families: BTreeMap::from([("foxhound".to_owned(), vec!["raw".to_owned()])]),
+            candidate_trials,
+            candidate_trials_path: None,
+            previous_release_trials,
+            previous_release_trials_path: None,
+            claims: vec!["foxhound-vs-previous-raw".to_owned()],
+            claims_manifest: Some(ClaimsManifest {
+                claims: vec![claim],
+                planned_blocks,
+            }),
+            claims_manifest_path: None,
+            rate_card: ComputeRateCard::default_public(),
+            rope_delta: 0.05,
+            declared_views_valid: Some(true),
+            calibration: Some(calibrated_config(cal_blocks)),
+            calibration_path: None,
+            regression_waivers: Vec::new(),
+            inconclusive_promotion_decisions: Vec::new(),
+            evaluated_on: Some("2026-12-13".to_owned()),
+        }
+    }
+
+    #[test]
+    fn d1_release_gate_fails_closed_on_invalidated_and_unprovenanced_previous_trials() {
+        // 1. InvalidatedHost on previous_release_trials must fail closed even on -30% regression.
+        let mut inv_host = paired_previous_release_input(12, 0.70, 12);
+        inv_host.previous_release_trials[0].invalidation = InvalidationState::InvalidatedHost {
+            reason: "thermal throttling on @previous host".to_owned(),
+        };
+        inv_host.declared_views_valid = None;
+        let res_host = evaluate_release_gate_input(&inv_host, ReleaseGateMode::Release);
+        assert_ne!(
+            res_host.decision,
+            ReleaseGateDecisionKind::Pass,
+            "invalidated @previous trial must not fail open: {:?}",
+            res_host.blocking_reasons
+        );
+
+        // 2. Missing provenance on previous_release_trials must fail closed.
+        let mut no_prov = paired_previous_release_input(12, 0.70, 12);
+        no_prov.previous_release_trials[0].provenance = None;
+        let res_prov = evaluate_release_gate_input(&no_prov, ReleaseGateMode::Release);
+        assert_eq!(res_prov.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            res_prov
+                .blocking_reasons
+                .iter()
+                .any(|b| b.kind.starts_with("provenance_")),
+            "missing provenance on @previous must emit provenance blocker: {:?}",
+            res_prov.blocking_reasons
+        );
+
+        // 3. Linked fallback / non-musl target on previous_release_trials must fail closed.
+        let mut linked_prev = paired_previous_release_input(12, 1.0, 12);
+        let prov = linked_prev.previous_release_trials[0]
+            .provenance
+            .as_mut()
+            .expect("provenance");
+        prov.used_linked_fallback = true;
+        prov.binary_target_triple = Some("x86_64-unknown-linux-gnu".to_owned());
+        let res_linked = evaluate_release_gate_input(&linked_prev, ReleaseGateMode::Release);
+        assert_eq!(res_linked.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            res_linked
+                .blocking_reasons
+                .iter()
+                .any(|b| b.kind == "provenance_linked_fallback_disallowed")
+        );
+        assert!(
+            res_linked
+                .blocking_reasons
+                .iter()
+                .any(|b| b.kind == "provenance_wrong_binary_target")
+        );
+    }
+
+    #[test]
+    fn d1_release_gate_fails_closed_on_unreliable_previous_standing_and_surviving_children() {
+        // 1. Candidate times out on 3/12 blocks (25% > 20%) -> Unreliable standing must fail closed.
+        let mut unreliable = paired_previous_release_input(12, 0.70, 12);
+        for rec in unreliable.candidate_trials.iter_mut().take(3) {
+            rec.timed_out = true;
+            rec.verified_results = 0;
+        }
+        let res_unrel = evaluate_release_gate_input(&unreliable, ReleaseGateMode::Release);
+        assert_eq!(res_unrel.standings[0].verdict, StandingVerdict::Unreliable);
+        assert_eq!(
+            res_unrel.decision,
+            ReleaseGateDecisionKind::Failed,
+            "Unreliable @previous standing must fail closed, got {:?}",
+            res_unrel.blocking_reasons
+        );
+
+        // 2. Leaked child processes (surviving_children > 0) must be a hard correctness failure.
+        let mut leaked = paired_previous_release_input(12, 1.0, 12);
+        leaked.candidate_trials[0].surviving_children = 1;
+        let res_leaked = evaluate_release_gate_input(&leaked, ReleaseGateMode::Release);
+        assert_eq!(res_leaked.decision, ReleaseGateDecisionKind::Failed);
+        assert!(
+            res_leaked
+                .blocking_reasons
+                .iter()
+                .any(|b| b.kind == "product_correctness_failure"),
+            "surviving_children > 0 must emit product_correctness_failure: {:?}",
+            res_leaked.blocking_reasons
+        );
+    }
+
+    #[test]
+    fn d1_release_gate_fails_closed_on_underpowered_previous_regression_below_confirmatory_floor() {
+        // B=5 with a -50% regression clamps Standing to Inconclusive (publishable=false) because
+        // 5 < confirmatory_block_floor (6 for m=1, alpha=0.05); release-gate must NOT pass.
+        let input = paired_previous_release_input(5, 0.50, 12);
+        let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        assert_eq!(res.standings[0].verdict, StandingVerdict::Inconclusive);
+        assert!(!res.standings[0].publishable);
+        assert_ne!(
+            res.decision,
+            ReleaseGateDecisionKind::Pass,
+            "under-powered B=5 regression must not pass release-gate: {:?}",
+            res.blocking_reasons
+        );
+        assert!(
+            res.blocking_reasons
+                .iter()
+                .any(|b| b.kind == "insufficient_blocks"),
+            "expected insufficient_blocks blocker, got {:?}",
+            res.blocking_reasons
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "D2 regression test covers allocator=None and cross-scope mixing across provenance and claims audits"
+    )]
+    fn d2_spider_http_allocator_audits_reject_none_and_cross_scope_mixing() {
+        use goodfetch_bench::stats::audit_spider_http_claims_primary;
+        use goodfetch_bench::types::{ExecutionClass, ProvenanceViolationKind};
+        use goodfetch_bench::views::audit_trials_provenance;
+
+        // 1. Spider HTTP trial with allocator: None must trigger IncompleteSpiderAllocatorSet.
+        let spider_none = TrialBuilder::new("raw", "spider", "spider", 0)
+            .compile_axis(CompileAxis::Peak)
+            .guarantee_axis(GuaranteeAxis::Matched)
+            .build();
+        assert_eq!(spider_none.key.allocator, None);
+        let audit_none = audit_trials_provenance(&[spider_none], ExecutionClass::StrictExclusive);
+        assert!(
+            audit_none
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::IncompleteSpiderAllocatorSet),
+            "allocator: None on Spider HTTP must raise IncompleteSpiderAllocatorSet: {:?}",
+            audit_none.violations
+        );
+
+        // 2. Mixing {system, jemalloc, mimalloc} across different workload_size / settings_profile / host_id
+        // must still trigger IncompleteSpiderAllocatorSet.
+        let mk_spider = |alloc: &str, axis: CompileAxis, sz: u64, profile: &str, host: &str| {
+            let mut rec = TrialBuilder::new("raw", "spider", "spider", 0)
+                .compile_axis(axis)
+                .guarantee_axis(GuaranteeAxis::Matched)
+                .workload_size(sz)
+                .workload_digest("shared-digest")
+                .settings_profile(profile)
+                .host_id(host)
+                .allocator(alloc)
+                .build();
+            if let Some(p) = rec.provenance.as_mut() {
+                p.binary_sha256 = Some(format!("sha256:spider-{alloc}-{sz}-{profile}-{host}"));
+            }
+            rec
+        };
+        let cross_size = audit_trials_provenance(
+            &[
+                mk_spider("system", CompileAxis::Base, 100, "p1", "host-a"),
+                mk_spider("jemalloc", CompileAxis::Peak, 100, "p1", "host-a"),
+                mk_spider("mimalloc", CompileAxis::Peak, 10_000, "p1", "host-a"),
+            ],
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(
+            cross_size
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::IncompleteSpiderAllocatorSet),
+            "splitting Spider allocators across workload_size must raise IncompleteSpiderAllocatorSet: {:?}",
+            cross_size.violations
+        );
+        let cross_profile = audit_trials_provenance(
+            &[
+                mk_spider("system", CompileAxis::Base, 100, "p1", "host-a"),
+                mk_spider("jemalloc", CompileAxis::Peak, 100, "p1", "host-a"),
+                mk_spider("mimalloc", CompileAxis::Peak, 100, "p2", "host-a"),
+            ],
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(
+            cross_profile
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::IncompleteSpiderAllocatorSet),
+            "splitting Spider allocators across settings_profile must raise IncompleteSpiderAllocatorSet"
+        );
+        let cross_host = audit_trials_provenance(
+            &[
+                mk_spider("system", CompileAxis::Base, 100, "p1", "host-a"),
+                mk_spider("jemalloc", CompileAxis::Peak, 100, "p1", "host-a"),
+                mk_spider("mimalloc", CompileAxis::Peak, 100, "p1", "host-b"),
+            ],
+            ExecutionClass::StrictExclusive,
+        );
+        assert!(
+            cross_host
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::IncompleteSpiderAllocatorSet),
+            "splitting Spider allocators across host_hard_hash must raise IncompleteSpiderAllocatorSet"
+        );
+
+        // 3. audit_spider_http_claims_primary must reject rival_allocator: None on Peak Spider HTTP.
+        let mk_claim = |axis: CompileAxis,
+                        alloc: Option<&str>,
+                        sz: Option<u64>,
+                        profile: Option<&str>,
+                        host: Option<&str>| PreRegisteredClaim {
+            id: None,
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "spider".to_owned(),
+            family: "raw".to_owned(),
+            compile_axis: axis,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 16,
+            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+            workload_size: sz,
+            workload_digest: Some("d1".to_owned()),
+            lifecycle: Some(LifecycleKind::Warm),
+            host_hard_hash: host.map(str::to_owned),
+            settings_profile: profile.map(str::to_owned),
+            candidate_allocator: Some("mimalloc".to_owned()),
+            rival_allocator: alloc.map(str::to_owned),
+            candidate_build: None,
+            rival_build: None,
+        };
+        let none_claim_manifest = ClaimsManifest {
+            claims: vec![mk_claim(
+                CompileAxis::Peak,
+                None,
+                Some(100),
+                Some("p1"),
+                Some("host-a"),
+            )],
+            planned_blocks: Vec::new(),
+        };
+        assert!(
+            audit_spider_http_claims_primary(&none_claim_manifest)
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::WrongSpiderPrimaryAllocator),
+            "rival_allocator: None on Peak Spider HTTP claim must raise WrongSpiderPrimaryAllocator"
+        );
+
+        // 4. Mixing allocators across sizes or placing jemalloc only on Base must not silence WrongSpiderPrimaryAllocator.
+        let cross_size_manifest = ClaimsManifest {
+            claims: vec![
+                mk_claim(
+                    CompileAxis::Base,
+                    Some("system"),
+                    Some(100),
+                    Some("p1"),
+                    Some("host-a"),
+                ),
+                mk_claim(
+                    CompileAxis::Peak,
+                    Some("jemalloc"),
+                    Some(100),
+                    Some("p1"),
+                    Some("host-a"),
+                ),
+                mk_claim(
+                    CompileAxis::Peak,
+                    Some("mimalloc"),
+                    Some(10_000),
+                    Some("p1"),
+                    Some("host-a"),
+                ),
+            ],
+            planned_blocks: Vec::new(),
+        };
+        assert!(
+            audit_spider_http_claims_primary(&cross_size_manifest)
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::WrongSpiderPrimaryAllocator),
+            "cross-size Spider claims must not satisfy all_three_disclosed"
+        );
+
+        let wrong_axis_manifest = ClaimsManifest {
+            claims: vec![
+                mk_claim(
+                    CompileAxis::Base,
+                    Some("system"),
+                    Some(100),
+                    Some("p1"),
+                    Some("host-a"),
+                ),
+                mk_claim(
+                    CompileAxis::Base,
+                    Some("jemalloc"),
+                    Some(100),
+                    Some("p1"),
+                    Some("host-a"),
+                ),
+                mk_claim(
+                    CompileAxis::Peak,
+                    Some("mimalloc"),
+                    Some(100),
+                    Some("p1"),
+                    Some("host-a"),
+                ),
+            ],
+            planned_blocks: Vec::new(),
+        };
+        assert!(
+            audit_spider_http_claims_primary(&wrong_axis_manifest)
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::WrongSpiderPrimaryAllocator),
+            "jemalloc on Base must not excuse mimalloc-only Peak primary on raw"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "D10 regression test covers Matched guarantee parity, shared binary reuse, and fixed-rate pacing edge cases"
+    )]
+    fn d10_provenance_parity_shared_binary_and_fixed_rate_pacing_edge_cases() {
+        use goodfetch_bench::types::{ExecutionClass, ProvenanceViolationKind};
+        use goodfetch_bench::views::{
+            OriginDispatchTimestamp, OriginPacingPolicy, audit_trials_provenance,
+            evaluate_fixed_rate_work,
+        };
+
+        // 1. Matched pair where one arm declares guarantees and peer declares [] must fail.
+        let mut fox = TrialBuilder::new("polite", "foxhound", "foxhound", 0)
+            .guarantee_axis(GuaranteeAxis::Matched)
+            .build();
+        fox.provenance.as_mut().expect("prov").declared_guarantees =
+            vec!["robots".to_owned(), "tls".to_owned()];
+        let mut rival = TrialBuilder::new("polite", "crawlee-js", "crawlee-js", 0)
+            .guarantee_axis(GuaranteeAxis::Matched)
+            .build();
+        rival.provenance.as_mut().expect("prov").declared_guarantees = Vec::new();
+        let guar_audit = audit_trials_provenance(&[fox, rival], ExecutionClass::StrictExclusive);
+        assert!(
+            guar_audit
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::MissingDeclaredGuarantees),
+            "empty declared_guarantees paired against non-empty under Matched must fail: {:?}",
+            guar_audit.violations
+        );
+
+        // 2. One-sided declared_shared_binary must still raise UndeclaredBinaryReuse.
+        let mut base = TrialBuilder::new("raw", "foxhound", "foxhound", 0)
+            .compile_axis(CompileAxis::Base)
+            .build();
+        let base_prov = base.provenance.as_mut().expect("prov");
+        base_prov.binary_sha256 = Some("sha256:shared-bin".to_owned());
+        base_prov.declared_shared_binary = false;
+        let mut peak = TrialBuilder::new("raw", "foxhound", "foxhound", 0)
+            .compile_axis(CompileAxis::Peak)
+            .build();
+        let peak_prov = peak.provenance.as_mut().expect("prov");
+        peak_prov.binary_sha256 = Some("sha256:shared-bin".to_owned());
+        peak_prov.declared_shared_binary = true;
+        let bin_audit = audit_trials_provenance(&[base, peak], ExecutionClass::StrictExclusive);
+        assert!(
+            bin_audit
+                .violations
+                .iter()
+                .any(|v| v.kind == ProvenanceViolationKind::UndeclaredBinaryReuse),
+            "one-sided declared_shared_binary must raise UndeclaredBinaryReuse: {:?}",
+            bin_audit.violations
+        );
+
+        // 3. Non-finite (NaN) and inverted completion timestamps must not clamp to zero duration.
+        let policy = vec![OriginPacingPolicy {
+            origin: "https://origin-a.test".to_owned(),
+            min_interval_ms: 10.0,
+            max_in_flight: 1,
+        }];
+        let nan_dispatches = vec![
+            OriginDispatchTimestamp {
+                origin: "https://origin-a.test".to_owned(),
+                dispatched_at_ms: 0.0,
+                completed_at_ms: f64::NAN,
+                verified: false,
+                is_retry: false,
+            },
+            OriginDispatchTimestamp {
+                origin: "https://origin-a.test".to_owned(),
+                dispatched_at_ms: 50.0,
+                completed_at_ms: 100.0,
+                verified: true,
+                is_retry: false,
+            },
+        ];
+        let nan_summary = evaluate_fixed_rate_work(
+            &policy,
+            &nan_dispatches,
+            &[],
+            &ComputeRateCard::default_public(),
+        );
+        assert!(
+            !nan_summary.all_origin_policies_respected,
+            "NaN completion overlapping next dispatch must violate max_in_flight=1"
+        );
+        assert!(
+            nan_summary.per_origin["https://origin-a.test"].observed_max_in_flight >= 2,
+            "NaN completion must remain in-flight across subsequent dispatch"
+        );
+
+        let inv_dispatches = vec![
+            OriginDispatchTimestamp {
+                origin: "https://origin-a.test".to_owned(),
+                dispatched_at_ms: 100.0,
+                completed_at_ms: 50.0,
+                verified: false,
+                is_retry: false,
+            },
+            OriginDispatchTimestamp {
+                origin: "https://origin-a.test".to_owned(),
+                dispatched_at_ms: 120.0,
+                completed_at_ms: 150.0,
+                verified: true,
+                is_retry: false,
+            },
+        ];
+        let inv_summary = evaluate_fixed_rate_work(
+            &policy,
+            &inv_dispatches,
+            &[],
+            &ComputeRateCard::default_public(),
+        );
+        assert!(
+            !inv_summary.all_origin_policies_respected,
+            "inverted completion timestamp must violate pacing"
+        );
+        assert!(inv_summary.per_origin["https://origin-a.test"].pacing_violations >= 1);
+
+        // 4. evaluate_fixed_rate_work must ignore archived/ledger trials when falling back to dispatch_verified/total_attempts.
+        let mut ledger_trial = TrialBuilder::new("traps1", "foxhound", "foxhound", 0)
+            .verified(999)
+            .build();
+        ledger_trial.archived = true;
+        let ok_dispatches = vec![OriginDispatchTimestamp {
+            origin: "https://origin-a.test".to_owned(),
+            dispatched_at_ms: 0.0,
+            completed_at_ms: 20.0,
+            verified: true,
+            is_retry: false,
+        }];
+        let filtered_summary = evaluate_fixed_rate_work(
+            &policy,
+            &ok_dispatches,
+            &[ledger_trial.clone(), ledger_trial],
+            &ComputeRateCard::default_public(),
+        );
+        assert_eq!(filtered_summary.verified_results, 1);
+        assert_eq!(filtered_summary.total_attempts, 1);
+    }
+
+    #[test]
+    fn d10_previous_cell_key_separates_workload_size_and_settings_profile() {
+        let mut input = paired_previous_release_input(12, 1.0, 12);
+        for rec in &mut input.candidate_trials {
+            rec.key.workload_size = Some(100);
+            rec.key.settings_profile = Some("profile-a".to_owned());
+        }
+        for rec in &mut input.previous_release_trials {
+            rec.key.workload_size = Some(10_000);
+            rec.key.settings_profile = Some("profile-b".to_owned());
+        }
+        if let Some(manifest) = input.claims_manifest.as_mut() {
+            manifest.planned_blocks = input
+                .candidate_trials
+                .iter()
+                .map(goodfetch_bench::trial_schema::Layer3TrialRecord::planned_block_join_key)
+                .collect();
+        }
+        let res = evaluate_release_gate_input(&input, ReleaseGateMode::Release);
+        assert_ne!(
+            res.decision,
+            ReleaseGateDecisionKind::Pass,
+            "mismatched workload_size/settings_profile on @previous must not match candidate cell: {:?}",
+            res.blocking_reasons
+        );
+        assert!(
+            res.blocking_reasons
+                .iter()
+                .any(|b| b.kind == "missing_previous_pair"),
+            "expected missing_previous_pair when @previous differs in workload_size/settings_profile, got {:?}",
+            res.blocking_reasons
+        );
+    }
+
+    fn write_publish_bundle(
+        run_dir: &std::path::Path,
+        repo_root: &std::path::Path,
+        git: &crate::common::FakeGitInspector,
+        rivals: &[&str],
+        trials: &[goodfetch_bench::trial_schema::Layer3TrialRecord],
+        manifest: &ClaimsManifest,
+    ) {
+        use goodfetch_bench::calibration::save_calibration_to_path;
+        use goodfetch_bench::compare::{
+            COMPETITIVE_REPORT_SCHEMA_VERSION, CompetitiveReport, TargetsSummary,
+        };
+        use goodfetch_bench::trial_schema::serialize_ndjson;
+        use goodfetch_bench::types::ExecutionClass;
+        use goodfetch_bench::views::build_views;
+
+        std::fs::create_dir_all(run_dir).expect("mkdir run");
+        std::fs::create_dir_all(repo_root).expect("mkdir repo");
+        crate::common::write_review_windows(
+            repo_root,
+            git,
+            crate::common::VERSION_COMMIT,
+            rivals,
+            "2026-11-01",
+        );
+        let rate_card = ComputeRateCard::default_public();
+        let host = crate::common::sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+        let report = CompetitiveReport {
+            schema_version: COMPETITIVE_REPORT_SCHEMA_VERSION.to_owned(),
+            campaign: "d3-d7-test".to_owned(),
+            commit: crate::common::VERSION_COMMIT.to_owned(),
+            execution_class: ExecutionClass::StrictExclusive,
+            publishable: true,
+            host,
+            axes: vec![(CompileAxis::Peak, GuaranteeAxis::Matched)],
+            rate_card: rate_card.clone(),
+            views: build_views(trials, &rate_card).expect("views"),
+            standings: Vec::new(),
+            claims_manifest: Some(manifest.clone()),
+            unsupported_rivals: Vec::new(),
+            defaults_settlement: None,
+            marginal_callgrind: Vec::new(),
+            targets_summary: TargetsSummary::default(),
+            collie_scenario: None,
+            site_ledger: None,
+            total_trial_records: trials.len(),
+            warmup_iterations_configured: 0,
+            warmup_iterations_discarded: 0,
+        };
+        std::fs::write(
+            run_dir.join("report.json"),
+            serde_json::to_string_pretty(&report).expect("report json"),
+        )
+        .expect("write report.json");
+        std::fs::write(
+            run_dir.join("trials.ndjson"),
+            serialize_ndjson(trials).expect("ndjson"),
+        )
+        .expect("write trials.ndjson");
+        std::fs::write(
+            run_dir.join("claims-manifest.json"),
+            serde_json::to_string_pretty(manifest).expect("manifest json"),
+        )
+        .expect("write claims-manifest.json");
+        save_calibration_to_path(&run_dir.join("calibration.toml"), &calibrated_config(12))
+            .expect("write cal");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "D3 regression test verifies recovery exclusion and action/oracle failure eligibility across release-gate and publish"
+    )]
+    fn d3_excluded_recovery_and_action_failed_rivals_never_leak_into_standings_or_rankings() {
+        use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run_with_git};
+        use goodfetch_bench::types::{ExecutionClass, RecoveryCapability};
+        use tempfile::TempDir;
+
+        let host = crate::common::sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for block in 0..20_u32 {
+            // Part A: rival lacking recovery runs 2x faster than foxhound on `recovery`.
+            let mut fox = TrialBuilder::new("recovery", "foxhound", "foxhound", block)
+                .campaign("d3-d7-test")
+                .commit(crate::common::VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .window_and_wall_ms(200.0, 200.0)
+                .verified(100)
+                .sum_pss_bytes(64 * 1024 * 1024)
+                .build();
+            fox.provenance.as_mut().expect("prov").recovery_capability =
+                Some(RecoveryCapability::Supported {
+                    mode: "checkpoint-resume".to_owned(),
+                });
+            let mut crw = TrialBuilder::new("recovery", "crawlee-js", "crawlee-js", block)
+                .campaign("d3-d7-test")
+                .commit(crate::common::VERSION_COMMIT)
+                .product_version("3.18.2")
+                .host_id(&host.host_hard_hash)
+                .window_and_wall_ms(80.0, 80.0)
+                .verified(100)
+                .sum_pss_bytes(48 * 1024 * 1024)
+                .build();
+            crw.provenance.as_mut().expect("prov").recovery_capability =
+                Some(RecoveryCapability::Lacking {
+                    required: "checkpoint-resume".to_owned(),
+                    reason: "skips clean-stop checkpointing".to_owned(),
+                });
+            planned_blocks.push(fox.planned_block_join_key());
+            trials.extend([fox, crw]);
+
+            // Part B: rival fails oracle_ok on 1 of 20 blocks (19/20 = 95% MeetsFloor, false_success_count = 0).
+            let col = TrialBuilder::new("rendered", "collie", "collie", block)
+                .campaign("d3-d7-test")
+                .commit(crate::common::VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .window_and_wall_ms(200.0, 200.0)
+                .verified(100)
+                .sum_pss_bytes(120 * 1024 * 1024)
+                .build();
+            let mut pw = TrialBuilder::new("rendered", "playwright", "playwright", block)
+                .campaign("d3-d7-test")
+                .commit(crate::common::VERSION_COMMIT)
+                .product_version("1.64.1")
+                .host_id(&host.host_hard_hash)
+                .window_and_wall_ms(120.0, 120.0)
+                .verified(100)
+                .sum_pss_bytes(100 * 1024 * 1024)
+                .build();
+            if block == 0 {
+                pw.oracle_ok = false;
+                pw.same_work_ok = false;
+            }
+            planned_blocks.push(col.planned_block_join_key());
+            trials.extend([col, pw]);
+        }
+
+        let manifest = ClaimsManifest {
+            claims: vec![
+                PreRegisteredClaim {
+                    id: Some("fox-vs-crawlee-recovery".to_owned()),
+                    candidate_arm: "foxhound".to_owned(),
+                    rival_arm: "crawlee-js".to_owned(),
+                    family: "recovery".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 16,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-recovery-c16".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some(host.host_hard_hash.clone()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+                PreRegisteredClaim {
+                    id: Some("col-vs-pw-rendered".to_owned()),
+                    candidate_arm: "collie".to_owned(),
+                    rival_arm: "playwright".to_owned(),
+                    family: "rendered".to_owned(),
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Matched,
+                    concurrency: 16,
+                    primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                    workload_size: None,
+                    workload_digest: Some("workload-rendered-c16".to_owned()),
+                    lifecycle: Some(LifecycleKind::Warm),
+                    host_hard_hash: Some(host.host_hard_hash.clone()),
+                    settings_profile: None,
+                    candidate_allocator: None,
+                    rival_allocator: None,
+                    candidate_build: None,
+                    rival_build: None,
+                },
+            ],
+            planned_blocks,
+        };
+
+        // Release-gate: excluded recovery rival must NOT leak into behind_competitors.
+        let gate_input = ReleaseGateInput {
+            candidate_version: "0.2.0".to_owned(),
+            required_products: vec!["foxhound".to_owned(), "collie".to_owned()],
+            required_families: BTreeMap::from([
+                ("foxhound".to_owned(), vec!["recovery".to_owned()]),
+                ("collie".to_owned(), vec!["rendered".to_owned()]),
+            ]),
+            candidate_trials: trials.clone(),
+            candidate_trials_path: None,
+            previous_release_trials: Vec::new(),
+            previous_release_trials_path: None,
+            claims: vec!["d3-test".to_owned()],
+            claims_manifest: Some(manifest.clone()),
+            claims_manifest_path: None,
+            rate_card: ComputeRateCard::default_public(),
+            rope_delta: 0.05,
+            declared_views_valid: Some(true),
+            calibration: Some(calibrated_config(12)),
+            calibration_path: None,
+            regression_waivers: Vec::new(),
+            inconclusive_promotion_decisions: Vec::new(),
+            evaluated_on: Some("2026-12-13".to_owned()),
+        };
+        let gate = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
+        assert_eq!(gate.decision, ReleaseGateDecisionKind::Pass);
+        assert!(
+            gate.behind_competitors
+                .iter()
+                .all(|b| !(b.competitor == "crawlee-js" && b.family == "recovery")),
+            "excluded recovery rival must not leak into behind_competitors: {:?}",
+            gate.behind_competitors
+        );
+
+        // Publish: excluded recovery rival must not emit Behind in standings/claims, and
+        // oracle-failed playwright (19/20 MeetsFloor) must be ineligible in BestRival and Pareto.
+        let git = crate::common::FakeGitInspector::standard()
+            .with_competitor(
+                crate::common::VERSION_COMMIT,
+                "crawlee-js",
+                &crate::common::crawlee_manifest("3.18.2"),
+                "pnpm-lock.yaml",
+                "'crawlee@3.18.2':\n  version: 3.18.2\n",
+            )
+            .with_competitor(
+                crate::common::VERSION_COMMIT,
+                "playwright",
+                &crate::common::playwright_manifest("1.64.1"),
+                "pnpm-lock.yaml",
+                "'playwright@1.64.1':\n  version: 1.64.1\n",
+            );
+        let tmp = TempDir::new().expect("tempdir");
+        let run_dir = tmp.path().join("run");
+        let repo_root = tmp.path().join("repo");
+        write_publish_bundle(
+            &run_dir,
+            &repo_root,
+            &git,
+            &["crawlee-js", "playwright"],
+            &trials,
+            &manifest,
+        );
+        let mut req = PublishRequest::new(run_dir, repo_root);
+        req.version = Some("0.2.0".to_owned());
+        req.publish_date = Some(IsoDate::parse("2026-12-13").expect("date"));
+        let out = publish_run_with_git(&req, &git).expect("publish d3");
+
+        assert!(
+            out.summary
+                .standings
+                .iter()
+                .all(|s| !(s.rival_arm == "crawlee-js" && s.family == "recovery")),
+            "excluded recovery rival must not appear in published standings: {:?}",
+            out.summary.standings
+        );
+        assert!(
+            out.summary.claims.iter().all(|c| c.family != "recovery"),
+            "excluded recovery rival must not appear in published claims"
+        );
+
+        let rendered_best = out
+            .summary
+            .best_rival_conclusions
+            .iter()
+            .find(|c| c.family == "rendered")
+            .expect("rendered best-rival");
+        assert!(
+            rendered_best.best_rival_arm.is_none(),
+            "oracle-failed playwright must not win best_rival_arm: {rendered_best:?}"
+        );
+        assert!(
+            rendered_best
+                .ineligible_rivals
+                .contains(&"playwright".to_owned()),
+            "oracle-failed playwright must be in ineligible_rivals: {rendered_best:?}"
+        );
+        let rendered_pareto = out
+            .summary
+            .pareto_frontier_conclusions
+            .iter()
+            .find(|c| c.family == "rendered")
+            .expect("rendered pareto");
+        assert!(
+            !rendered_pareto
+                .frontier_arms
+                .contains(&"playwright".to_owned()),
+            "oracle-failed playwright must not enter Pareto frontier: {rendered_pareto:?}"
+        );
+        assert!(
+            rendered_pareto
+                .infeasible_arms
+                .contains(&"playwright".to_owned()),
+            "oracle-failed playwright must be in infeasible_arms: {rendered_pareto:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "D4 regression test verifies PeakMetricTracker partial preservation and BestRival/Pareto exclusion"
+    )]
+    fn d4_partial_sum_pss_never_upgrades_or_ranks_in_best_rival_and_pareto() {
+        use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run_with_git};
+        use goodfetch_bench::types::{ExecutionClass, Metric, MissingReason};
+        use goodfetch_bench::views::build_views;
+        use tempfile::TempDir;
+
+        let host = crate::common::sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+
+        // Part A: Metric::Partial in trials must not upgrade to Metric::Measured in PeakMetricTracker.
+        let mut partial_trial = TrialBuilder::new("scale", "foxhound", "foxhound", 0)
+            .host_id(&host.host_hard_hash)
+            .build();
+        partial_trial.usage.memory_sample.sum_pss_bytes = Metric::Partial {
+            value: 32 * 1024 * 1024,
+            reason: "child process exited before smaps read".to_owned(),
+        };
+        let partial_views =
+            build_views(&[partial_trial], &ComputeRateCard::default_public()).expect("views");
+        assert!(
+            matches!(
+                partial_views[0].view2_per_verified.peak_sum_pss_bytes,
+                Metric::Partial { .. }
+            ),
+            "Metric::Partial trial sum(PSS) must stay Partial, got {:?}",
+            partial_views[0].view2_per_verified.peak_sum_pss_bytes
+        );
+
+        // Part B: Rival with 1/12 measured sum(PSS) and 11/12 Missing must not rank in BestRival or Pareto.
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for block in 0..12_u32 {
+            let fox = TrialBuilder::new("scale", "foxhound", "foxhound", block)
+                .campaign("d3-d7-test")
+                .commit(crate::common::VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .window_and_wall_ms(200.0, 200.0)
+                .verified(100)
+                .sum_pss_bytes(64 * 1024 * 1024)
+                .build();
+            let mut crw = TrialBuilder::new("scale", "crawlee-js", "crawlee-js", block)
+                .campaign("d3-d7-test")
+                .commit(crate::common::VERSION_COMMIT)
+                .product_version("3.18.2")
+                .host_id(&host.host_hard_hash)
+                .window_and_wall_ms(100.0, 100.0)
+                .verified(100)
+                .build();
+            if block == 0 {
+                crw.usage.memory_sample.sum_pss_bytes = Metric::Measured(10 * 1024 * 1024);
+            } else {
+                crw.usage.memory_sample.sum_pss_bytes =
+                    Metric::Missing(MissingReason::NoSamplesCollected);
+            }
+            planned_blocks.push(fox.planned_block_join_key());
+            trials.extend([fox, crw]);
+        }
+        let manifest = ClaimsManifest {
+            claims: vec![PreRegisteredClaim {
+                id: Some("fox-vs-crawlee-scale-pss".to_owned()),
+                candidate_arm: "foxhound".to_owned(),
+                rival_arm: "crawlee-js".to_owned(),
+                family: "scale".to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 16,
+                primary_metric: PrimaryMetric::PeakMemoryBytes,
+                workload_size: None,
+                workload_digest: Some("workload-scale-c16".to_owned()),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some(host.host_hard_hash.clone()),
+                settings_profile: None,
+                candidate_allocator: None,
+                rival_allocator: None,
+                candidate_build: None,
+                rival_build: None,
+            }],
+            planned_blocks,
+        };
+        let git = crate::common::FakeGitInspector::standard().with_competitor(
+            crate::common::VERSION_COMMIT,
+            "crawlee-js",
+            &crate::common::crawlee_manifest("3.18.2"),
+            "pnpm-lock.yaml",
+            "'crawlee@3.18.2':\n  version: 3.18.2\n",
+        );
+        let tmp = TempDir::new().expect("tempdir");
+        let run_dir = tmp.path().join("run");
+        let repo_root = tmp.path().join("repo");
+        write_publish_bundle(
+            &run_dir,
+            &repo_root,
+            &git,
+            &["crawlee-js"],
+            &trials,
+            &manifest,
+        );
+        let mut req = PublishRequest::new(run_dir, repo_root);
+        req.version = Some("0.2.0".to_owned());
+        req.publish_date = Some(IsoDate::parse("2026-12-13").expect("date"));
+        let out = publish_run_with_git(&req, &git).expect("publish d4");
+
+        let best = &out.summary.best_rival_conclusions[0];
+        assert!(
+            best.best_rival_arm.is_none(),
+            "partial sum(PSS) rival must not rank as best_rival_arm: {best:?}"
+        );
+        assert!(best.ineligible_rivals.contains(&"crawlee-js".to_owned()));
+
+        let pareto = &out.summary.pareto_frontier_conclusions[0];
+        assert!(
+            !pareto.frontier_arms.contains(&"crawlee-js".to_owned()),
+            "partial sum(PSS) rival must not enter Pareto frontier: {pareto:?}"
+        );
+        assert!(pareto.infeasible_arms.contains(&"crawlee-js".to_owned()));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "D5/D7 regression test verifies multi-allocator Spider conclusions, report.md scope columns, and same-commit correction_link"
+    )]
+    fn d5_and_d7_multi_allocator_spider_conclusions_report_md_and_same_commit_correction_link() {
+        use goodfetch_bench::publish::{IsoDate, PublishRequest, publish_run_with_git};
+        use goodfetch_bench::types::ExecutionClass;
+        use tempfile::TempDir;
+
+        let host = crate::common::sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        let mk_spider = |axis: CompileAxis, alloc: &str, block: u32, ms: f64| {
+            let mut rec = TrialBuilder::new("raw", "spider", "spider", block)
+                .campaign("d3-d7-test")
+                .commit(crate::common::VERSION_COMMIT)
+                .product_version("2.53.9")
+                .host_id(&host.host_hard_hash)
+                .compile_axis(axis)
+                .guarantee_axis(GuaranteeAxis::Matched)
+                .allocator(alloc)
+                .window_and_wall_ms(ms, ms)
+                .verified(100)
+                .sum_pss_bytes(50 * 1024 * 1024)
+                .build();
+            if let Some(p) = rec.provenance.as_mut() {
+                p.binary_sha256 = Some(format!("sha256:spider-{}-{alloc}", axis.label()));
+            }
+            rec
+        };
+        for block in 0..12_u32 {
+            let fox_base = TrialBuilder::new("raw", "foxhound", "foxhound", block)
+                .campaign("d3-d7-test")
+                .commit(crate::common::VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .compile_axis(CompileAxis::Base)
+                .guarantee_axis(GuaranteeAxis::Matched)
+                .allocator("system")
+                .window_and_wall_ms(120.0, 120.0)
+                .verified(100)
+                .sum_pss_bytes(45 * 1024 * 1024)
+                .build();
+            let sp_sys = mk_spider(CompileAxis::Base, "system", block, 150.0);
+            planned_blocks.push(fox_base.planned_block_join_key());
+            trials.extend([fox_base, sp_sys]);
+
+            let fox_peak = TrialBuilder::new("raw", "foxhound", "foxhound", block)
+                .campaign("d3-d7-test")
+                .commit(crate::common::VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .compile_axis(CompileAxis::Peak)
+                .guarantee_axis(GuaranteeAxis::Matched)
+                .allocator("mimalloc")
+                .window_and_wall_ms(100.0, 100.0)
+                .verified(100)
+                .sum_pss_bytes(42 * 1024 * 1024)
+                .build();
+            let sp_je = mk_spider(CompileAxis::Peak, "jemalloc", block, 110.0);
+            let mut sp_mi = mk_spider(CompileAxis::Peak, "mimalloc", block, 90.0);
+            if block < 2 {
+                // Make spider[mimalloc] infeasible (10/12 < 95%) while spider[jemalloc] stays 12/12 feasible.
+                sp_mi.timed_out = true;
+                sp_mi.verified_results = 0;
+            }
+            planned_blocks.push(fox_peak.planned_block_join_key());
+            trials.extend([fox_peak, sp_je, sp_mi]);
+        }
+
+        let mk_claim =
+            |id: &str, axis: CompileAxis, cand_alloc: &str, rival_alloc: &str| PreRegisteredClaim {
+                id: Some(id.to_owned()),
+                candidate_arm: "foxhound".to_owned(),
+                rival_arm: "spider".to_owned(),
+                family: "raw".to_owned(),
+                compile_axis: axis,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 16,
+                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                workload_size: None,
+                workload_digest: Some("workload-raw-c16".to_owned()),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some(host.host_hard_hash.clone()),
+                settings_profile: None,
+                candidate_allocator: Some(cand_alloc.to_owned()),
+                rival_allocator: Some(rival_alloc.to_owned()),
+                candidate_build: None,
+                rival_build: None,
+            };
+        let manifest = ClaimsManifest {
+            claims: vec![
+                mk_claim("raw-base-sys", CompileAxis::Base, "system", "system"),
+                mk_claim("raw-peak-je", CompileAxis::Peak, "mimalloc", "jemalloc"),
+                mk_claim("raw-peak-mi", CompileAxis::Peak, "mimalloc", "mimalloc"),
+            ],
+            planned_blocks,
+        };
+        let git = crate::common::FakeGitInspector::standard().with_competitor(
+            crate::common::VERSION_COMMIT,
+            "spider",
+            &crate::common::spider_manifest("2.53.9"),
+            "Cargo.lock",
+            "[[package]]\nname = \"spider\"\nversion = \"2.53.9\"\n",
+        );
+        let tmp = TempDir::new().expect("tempdir");
+        let run_dir = tmp.path().join("run");
+        let repo_root = tmp.path().join("repo");
+        write_publish_bundle(&run_dir, &repo_root, &git, &["spider"], &trials, &manifest);
+
+        // Edition 1
+        let mut req1 = PublishRequest::new(run_dir.clone(), repo_root.clone());
+        req1.version = Some("0.2.0".to_owned());
+        req1.publish_date = Some(IsoDate::parse("2026-12-13").expect("date"));
+        let out1 = publish_run_with_git(&req1, &git).expect("publish edition 1");
+
+        let peak_best = out1
+            .summary
+            .best_rival_conclusions
+            .iter()
+            .find(|c| c.compile_axis == CompileAxis::Peak)
+            .expect("peak best rival");
+        assert_eq!(
+            peak_best.best_rival_arm.as_deref(),
+            Some("spider[jemalloc]")
+        );
+        assert_eq!(
+            peak_best.eligible_rivals,
+            vec!["spider[jemalloc]".to_owned()]
+        );
+        assert_eq!(
+            peak_best.ineligible_rivals,
+            vec!["spider[mimalloc]".to_owned()]
+        );
+
+        let peak_pareto = out1
+            .summary
+            .pareto_frontier_conclusions
+            .iter()
+            .find(|c| c.compile_axis == CompileAxis::Peak)
+            .expect("peak pareto");
+        assert!(
+            peak_pareto
+                .frontier_arms
+                .iter()
+                .all(|a| !peak_pareto.infeasible_arms.contains(a)),
+            "frontier_arms and infeasible_arms must never overlap: {peak_pareto:?}"
+        );
+        assert!(
+            peak_pareto
+                .infeasible_arms
+                .contains(&"spider[mimalloc]".to_owned())
+        );
+
+        let report_md =
+            std::fs::read_to_string(out1.compare_dir.join("report.md")).expect("report.md");
+        assert!(
+            report_md.contains(&host.host_hard_hash),
+            "report.md must include host_hard_hash"
+        );
+        assert!(
+            report_md.contains("workload-raw-c16"),
+            "report.md must include workload_digest"
+        );
+
+        // Edition 2 (D7): same-commit correction_link must persist into summary, report.json, and report.md.
+        let mut req2 = PublishRequest::new(run_dir, repo_root);
+        req2.version = Some("0.2.0".to_owned());
+        req2.publish_date = Some(IsoDate::parse("2026-12-14").expect("date"));
+        req2.correction_link = Some("https://github.com/goodfetch/goodfetch/pull/9999".to_owned());
+        let out2 = publish_run_with_git(&req2, &git).expect("publish edition 2");
+        let corr = out2
+            .summary
+            .harness_correction
+            .as_ref()
+            .expect("same-commit correction_link must populate harness_correction");
+        assert_eq!(
+            corr.link,
+            "https://github.com/goodfetch/goodfetch/pull/9999"
+        );
+        assert_eq!(corr.prior_edition_folder.as_deref(), Some("0.2.0"));
+        let report_md2 =
+            std::fs::read_to_string(out2.compare_dir.join("report.md")).expect("report2.md");
+        assert!(report_md2.contains("## Harness correction"));
+        assert!(report_md2.contains("https://github.com/goodfetch/goodfetch/pull/9999"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "D8 regression test verifies calibration self-check consistency and require_calibrated strict floor"
+    )]
+    fn d8_calibration_self_check_consistency_and_require_calibrated_enforces_strict_floor() {
+        use goodfetch_bench::calibrate::{
+            AA_CALIBRATION_REPLICATES, IntraBinaryAaResult, PlatformPreCheckRecord,
+            VarianceDecomposition, run_calibration_self_checks,
+        };
+        use goodfetch_bench::calibration::{
+            MarginConvention, RopeMarginClass, derive_calibration_params,
+        };
+        use goodfetch_bench::types::{
+            ExecutionClass, Metric, OptionalCapabilityState, TransparentHugePagesState,
+        };
+
+        // 1. run_calibration_self_checks must never return passed=true when false_positive_rate_ok=false.
+        let mut host = crate::common::sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+        host.capabilities.core_isolation = goodfetch_bench::types::CoreIsolationMode::Unsupported;
+        let unavail = OptionalCapabilityState::Unavailable {
+            reason: "test".to_owned(),
+        };
+        let precheck = PlatformPreCheckRecord {
+            cgroup_v2: unavail.clone(),
+            allowed_cpus: None,
+            psi_cpu_some_avg10: Some(0.0),
+            psi_memory_some_avg10: Some(0.0),
+            psi_io_some_avg10: Some(0.0),
+            tc_netem: unavail.clone(),
+            thp_state: TransparentHugePagesState::Madvise,
+            valgrind: unavail.clone(),
+            samply: unavail.clone(),
+            perf_event_paranoid: unavail,
+            server_cpu_headroom_percent: Some(95.0),
+            host_identity: host,
+        };
+        let aa = IntraBinaryAaResult {
+            blocks: 12,
+            alpha: 0.05,
+            rope_delta: 0.05,
+            margin_convention: MarginConvention::current(),
+            pair_log_ratios: vec![0.0; 12],
+            observed_standing: StandingVerdict::Inconclusive,
+            replicates_tested: AA_CALIBRATION_REPLICATES,
+            false_positives: 0,
+            equivalent_replicates: 0,
+            inconclusive_replicates: AA_CALIBRATION_REPLICATES,
+            empirical_false_positive_rate: 0.0,
+            false_positive_rate_within_alpha: false,
+            zero_false_positives_target_met: false,
+            sigma_exec: 0.002,
+            invalidated_host_blocks: 0,
+        };
+        let variance = VarianceDecomposition {
+            sigma_exec: 0.002,
+            sigma_build: Metric::Measured(0.001),
+            sigma_env: 0.001,
+            sigma_total: 0.0025,
+            envp_padding_bytes: vec![0, 1024, 8192],
+            builds_compared: 2,
+        };
+        let derived_params = derive_calibration_params(
+            variance.sigma_exec,
+            Some(0.001),
+            variance.sigma_env,
+            0.05,
+            100,
+            RopeMarginClass::ThroughputMemoryCost,
+        );
+        let derived_cfg = calibrated_config(derived_params.blocks.max(12));
+        let check = run_calibration_self_checks(
+            &precheck,
+            &aa,
+            &variance,
+            &derived_params,
+            &derived_cfg,
+            ExecutionClass::DevIsolated,
+        );
+        assert!(!check.false_positive_rate_ok);
+        assert!(
+            !check.passed,
+            "self-check must not return passed=true when false_positive_rate_ok=false: {check:?}"
+        );
+        assert!(
+            !check.failures.is_empty(),
+            "self-check failures must be non-empty when false_positive_rate_ok=false"
+        );
+
+        // 2. CalibrationConfig::require_calibrated must enforce blocks >= 12 and strict 0/299 A/A evidence.
+        let mut low_blocks = calibrated_config(5);
+        low_blocks.blocks = 5;
+        assert!(
+            low_blocks.require_calibrated().is_err(),
+            "calibrated config with blocks=5 (< 12) must fail require_calibrated()"
+        );
+
+        let mut missing_aa = calibrated_config(12);
+        missing_aa.aa_replicates_tested = None;
+        assert!(
+            missing_aa.require_calibrated().is_err(),
+            "calibrated config without aa_replicates_tested >= 299 must fail require_calibrated()"
+        );
+
+        let mut nonzero_fp = calibrated_config(12);
+        nonzero_fp.aa_false_positives = Some(1);
+        assert!(
+            nonzero_fp.require_calibrated().is_err(),
+            "calibrated config with aa_false_positives > 0 must fail require_calibrated()"
+        );
+
+        let mut unmet_flag = calibrated_config(12);
+        unmet_flag.aa_zero_false_positives_met = Some(false);
+        assert!(
+            unmet_flag.require_calibrated().is_err(),
+            "calibrated config with aa_zero_false_positives_met != Some(true) must fail require_calibrated()"
+        );
+
+        assert!(calibrated_config(12).require_calibrated().is_ok());
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "D9 regression test verifies multi-host manifests, Equivalent completion parity, unbalanced blocks, and resolved_id uniqueness"
+    )]
+    fn d9_stats_multi_host_equivalent_completion_unbalanced_blocks_and_resolved_id() {
+        use goodfetch_bench::stats::{
+            PairedStatsConfig, compare_campaign_claims, compare_paired_blocks,
+        };
+
+        // 1. Multi-host ClaimsManifest (Claim 1 on host-a, Claim 2 on host-b) must succeed.
+        let mut multi_host_trials = Vec::new();
+        let mut multi_host_planned = Vec::new();
+        for host in ["host-a", "host-b"] {
+            for block in 0..12_u32 {
+                let fox = TrialBuilder::new("polite", "foxhound", "foxhound", block)
+                    .host_id(host)
+                    .window_and_wall_ms(100.0, 100.0)
+                    .verified(100)
+                    .build();
+                let crw = TrialBuilder::new("polite", "crawlee-js", "crawlee-js", block)
+                    .host_id(host)
+                    .window_and_wall_ms(160.0, 160.0)
+                    .verified(100)
+                    .build();
+                multi_host_planned.push(fox.planned_block_join_key());
+                multi_host_trials.extend([fox, crw]);
+            }
+        }
+        let mk_host_claim = |host: &str| PreRegisteredClaim {
+            id: None,
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "crawlee-js".to_owned(),
+            family: "polite".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 16,
+            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+            workload_size: None,
+            workload_digest: Some("workload-polite-c16".to_owned()),
+            lifecycle: Some(LifecycleKind::Warm),
+            host_hard_hash: Some(host.to_owned()),
+            settings_profile: None,
+            candidate_allocator: None,
+            rival_allocator: None,
+            candidate_build: None,
+            rival_build: None,
+        };
+        let multi_host_manifest = ClaimsManifest {
+            claims: vec![mk_host_claim("host-a"), mk_host_claim("host-b")],
+            planned_blocks: multi_host_planned,
+        };
+        let cfg = PairedStatsConfig::confirmatory("foxhound");
+        let standings = compare_campaign_claims(&multi_host_trials, &multi_host_manifest, &cfg)
+            .expect("multi-host manifest must evaluate cleanly");
+        assert_eq!(standings.len(), 2);
+        assert_ne!(standings[0].claim_id, standings[1].claim_id);
+
+        // 2. Equivalent must NEVER be declared when rival fails 6/12 blocks (50% failure rate).
+        let mut half_fail_trials = Vec::new();
+        for block in 0..12_u32 {
+            let fox = TrialBuilder::new("polite", "foxhound", "foxhound", block)
+                .window_and_wall_ms(100.0, 100.0)
+                .verified(100)
+                .build();
+            let mut crw = TrialBuilder::new("polite", "crawlee-js", "crawlee-js", block)
+                .window_and_wall_ms(100.0, 100.0)
+                .verified(100)
+                .build();
+            if block >= 6 {
+                crw.timed_out = true;
+                crw.verified_results = 0;
+            }
+            half_fail_trials.extend([fox, crw]);
+        }
+        let half_fail_res = compare_paired_blocks(&half_fail_trials, &cfg);
+        assert_eq!(half_fail_res.len(), 1);
+        assert_ne!(
+            half_fail_res[0].verdict,
+            StandingVerdict::Equivalent,
+            "12/12 candidate vs 6/12 rival must never be declared Equivalent: {:?}",
+            half_fail_res[0]
+        );
+
+        // 3. Unbalanced blocks (rival drops blocks 6..12) must NOT silently intersect to B=6.
+        let mut unbalanced_trials = Vec::new();
+        for block in 0..12_u32 {
+            unbalanced_trials.push(
+                TrialBuilder::new("polite", "foxhound", "foxhound", block)
+                    .window_and_wall_ms(100.0, 100.0)
+                    .verified(100)
+                    .build(),
+            );
+            if block < 6 {
+                unbalanced_trials.push(
+                    TrialBuilder::new("polite", "crawlee-js", "crawlee-js", block)
+                        .window_and_wall_ms(100.0, 100.0)
+                        .verified(100)
+                        .build(),
+                );
+            }
+        }
+        let unbal_res = compare_paired_blocks(&unbalanced_trials, &cfg);
+        assert_eq!(unbal_res.len(), 1);
+        assert_eq!(
+            unbal_res[0].blocks_total, 12,
+            "unbalanced dropped rival blocks must not silently shrink blocks_total: {:?}",
+            unbal_res[0]
+        );
+        assert_eq!(unbal_res[0].rival_blocks_ok, 6);
+        assert_ne!(unbal_res[0].verdict, StandingVerdict::Equivalent);
+
+        // 4. resolved_id() must distinguish workload_digest, host_hard_hash, allocators, builds, and primary_metric.
+        let base_claim = mk_host_claim("host-a");
+        let mut diff_digest = base_claim.clone();
+        diff_digest.workload_digest = Some("workload-other".to_owned());
+        let mut diff_host = base_claim.clone();
+        diff_host.host_hard_hash = Some("host-b".to_owned());
+        let mut diff_calloc = base_claim.clone();
+        diff_calloc.candidate_allocator = Some("mimalloc".to_owned());
+        let mut diff_cand_build = base_claim.clone();
+        diff_cand_build.candidate_build = Some("v0.2.0".to_owned());
+        let mut diff_rival_build = base_claim.clone();
+        diff_rival_build.rival_build = Some("3.18.2".to_owned());
+        let mut diff_metric = base_claim.clone();
+        diff_metric.primary_metric = PrimaryMetric::PeakMemoryBytes;
+
+        let ids: std::collections::BTreeSet<String> = [
+            base_claim.resolved_id(),
+            diff_digest.resolved_id(),
+            diff_host.resolved_id(),
+            diff_calloc.resolved_id(),
+            diff_cand_build.resolved_id(),
+            diff_rival_build.resolved_id(),
+            diff_metric.resolved_id(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            ids.len(),
+            7,
+            "resolved_id() collided across distinct claim dimensions: {ids:?}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "D6 regression test verifies Spider build_variants resolution and baseline-0 merged claims_manifest pass-through"
+    )]
+    fn d6_compare_resolves_spider_build_variants_and_baseline_0_preserves_claims_manifest() {
+        use goodfetch_bench::baseline::{
+            build_baseline_0_release_gate_input, merge_baseline_0_claims_manifests,
+        };
+        use goodfetch_bench::compare::{resolve_cell_profiles_for_competitor, selected_axis_pairs};
+        use goodfetch_bench::competitor::{
+            default_registry_dir, default_workspace_root, load_competitor_dir,
+        };
+        use goodfetch_bench::stats::audit_spider_http_claims_primary;
+        use goodfetch_bench::types::ExecutionClass;
+        use goodfetch_bench::views::audit_trials_provenance;
+
+        // 1. Live Spider manifest expanded through compare::resolve_cell_profiles_for_competitor
+        // across the default 3-cell matrix satisfies BOTH provenance and primary-allocator audits
+        // for pure crawl (`raw`) AND parse/extract (`handled`).
+        let ws = default_workspace_root();
+        let spider =
+            load_competitor_dir(&default_registry_dir(&ws).join("spider"), &ws).expect("spider");
+        let axes = selected_axis_pairs(false);
+        assert_eq!(axes.len(), 3);
+
+        let mut trials = Vec::new();
+        let mut claims_by_profile = Vec::new();
+        for (profile_idx, scenario) in ["raw", "handled"].into_iter().enumerate() {
+            let mut profile_claims = Vec::new();
+            let mut profile_planned = Vec::new();
+            for &(compile, guarantee) in &axes {
+                let has_base = axes.contains(&(CompileAxis::Base, guarantee));
+                let spider_profiles = resolve_cell_profiles_for_competitor(
+                    &spider.manifest,
+                    compile,
+                    guarantee,
+                    has_base,
+                );
+                if compile == CompileAxis::Base && guarantee == GuaranteeAxis::Matched {
+                    assert_eq!(
+                        spider_profiles
+                            .iter()
+                            .map(|p| p.allocator.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["system"]
+                    );
+                } else if compile == CompileAxis::Peak && guarantee == GuaranteeAxis::Matched {
+                    assert_eq!(
+                        spider_profiles
+                            .iter()
+                            .map(|p| p.allocator.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["jemalloc", "mimalloc"]
+                    );
+                } else if compile == CompileAxis::Peak && guarantee == GuaranteeAxis::Default {
+                    assert_eq!(
+                        spider_profiles
+                            .iter()
+                            .map(|p| p.allocator.as_str())
+                            .collect::<Vec<_>>(),
+                        vec!["system", "jemalloc", "mimalloc"]
+                    );
+                }
+                let digest = format!("workload-{scenario}-{}", guarantee.label());
+                let cand_alloc = if compile == CompileAxis::Base {
+                    "system"
+                } else {
+                    "mimalloc"
+                };
+                for sp in &spider_profiles {
+                    profile_claims.push(PreRegisteredClaim {
+                        id: None,
+                        candidate_arm: "foxhound".to_owned(),
+                        rival_arm: "spider".to_owned(),
+                        family: scenario.to_owned(),
+                        compile_axis: compile,
+                        guarantee_axis: guarantee,
+                        concurrency: 4,
+                        primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                        workload_size: Some(10),
+                        workload_digest: Some(digest.clone()),
+                        lifecycle: Some(LifecycleKind::Warm),
+                        host_hard_hash: Some("ccx53-quiet".to_owned()),
+                        settings_profile: Some(guarantee.label().to_owned()),
+                        candidate_allocator: Some(cand_alloc.to_owned()),
+                        rival_allocator: Some(sp.allocator.clone()),
+                        candidate_build: None,
+                        rival_build: None,
+                    });
+                }
+                for block in 0..12_u32 {
+                    let fox = TrialBuilder::new(scenario, "foxhound", "foxhound", block)
+                        .campaign(&format!("baseline-0-p{profile_idx}"))
+                        .concurrency(4)
+                        .compile_axis(compile)
+                        .guarantee_axis(guarantee)
+                        .workload_size(10)
+                        .workload_digest(&digest)
+                        .settings_profile(guarantee.label())
+                        .allocator(cand_alloc)
+                        .window_and_wall_ms(100.0, 100.0)
+                        .verified(100)
+                        .build();
+                    profile_planned.push(fox.planned_block_join_key());
+                    trials.push(fox);
+                    for sp in &spider_profiles {
+                        let mut spi = TrialBuilder::new(scenario, "spider", "spider", block)
+                            .campaign(&format!("baseline-0-p{profile_idx}"))
+                            .concurrency(4)
+                            .compile_axis(compile)
+                            .guarantee_axis(guarantee)
+                            .workload_size(10)
+                            .workload_digest(&digest)
+                            .settings_profile(guarantee.label())
+                            .allocator(&sp.allocator)
+                            .window_and_wall_ms(140.0, 140.0)
+                            .verified(100)
+                            .build();
+                        if let Some(p) = spi.provenance.as_mut() {
+                            p.binary_sha256 = Some(format!(
+                                "sha256:spider-{}-{}",
+                                compile.label(),
+                                sp.allocator
+                            ));
+                        }
+                        trials.push(spi);
+                    }
+                }
+            }
+            claims_by_profile.push(ClaimsManifest {
+                claims: profile_claims,
+                planned_blocks: profile_planned,
+            });
+        }
+        // Add required collie browser trials so baseline-0 release-gate has full product coverage.
+        for block in 0..12_u32 {
+            trials.push(
+                TrialBuilder::new("browser", "collie", "collie", block)
+                    .campaign("baseline-0-p0")
+                    .concurrency(4)
+                    .compile_axis(CompileAxis::Peak)
+                    .guarantee_axis(GuaranteeAxis::Matched)
+                    .workload_size(10)
+                    .workload_digest("workload-browser-matched")
+                    .settings_profile("matched")
+                    .allocator("mimalloc")
+                    .window_and_wall_ms(200.0, 200.0)
+                    .verified(100)
+                    .build(),
+            );
+        }
+
+        let merged_manifest =
+            merge_baseline_0_claims_manifests(claims_by_profile).expect("merged manifest");
+        let prov_audit = audit_trials_provenance(&trials, ExecutionClass::StrictExclusive);
+        assert!(
+            prov_audit.claim_eligible,
+            "Spider build_variants trials must satisfy provenance audit: {:?}",
+            prov_audit.violations
+        );
+        assert_eq!(
+            audit_spider_http_claims_primary(&merged_manifest),
+            Vec::new(),
+            "Spider build_variants claims must satisfy primary-allocator audit"
+        );
+
+        let req_fams = BTreeMap::from([
+            ("collie".to_owned(), vec!["browser".to_owned()]),
+            ("foxhound".to_owned(), vec!["raw".to_owned()]),
+        ]);
+        // Without claims_manifest (old live baseline-0 bug), release-gate fails with missing_claims_manifest.
+        let gate_without = evaluate_release_gate_input(
+            &build_baseline_0_release_gate_input(
+                "0.1.0",
+                req_fams.clone(),
+                trials.clone(),
+                None,
+                ComputeRateCard::default_public(),
+                calibrated_config(12),
+            ),
+            ReleaseGateMode::Release,
+        );
+        assert_eq!(
+            gate_without.decision,
+            ReleaseGateDecisionKind::InsufficientData
+        );
+        assert!(
+            gate_without
+                .blocking_reasons
+                .iter()
+                .any(|b| b.kind == "missing_claims_manifest")
+        );
+
+        // With merged claims_manifest preserved by baseline-0, release-gate passes cleanly.
+        let gate_with = evaluate_release_gate_input(
+            &build_baseline_0_release_gate_input(
+                "0.1.0",
+                req_fams,
+                trials,
+                Some(merged_manifest),
+                ComputeRateCard::default_public(),
+                calibrated_config(12),
+            ),
+            ReleaseGateMode::Release,
+        );
+        assert_eq!(
+            gate_with.decision,
+            ReleaseGateDecisionKind::Pass,
+            "live baseline-0 with merged claims_manifest must pass release-gate, got {:?}",
+            gate_with.blocking_reasons
+        );
     }
 }

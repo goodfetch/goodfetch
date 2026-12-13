@@ -62,10 +62,10 @@ pub const DEFAULT_AA_BLOCKS: u32 = 15;
 
 /// Number of sign-flip A/A replicates evaluated through the production
 /// `Standing` evaluator (`0/299` calibration target, `#4455`).
-pub const AA_CALIBRATION_REPLICATES: usize = 299;
+pub use crate::calibration::AA_CALIBRATION_REPLICATES;
 
 /// Minimum confirmatory paired-block floor enforced for `#4178` / `#4179` plans (`B >= 12`).
-pub const MIN_CONFIRMATORY_CALIBRATION_BLOCKS: u32 = 12;
+pub use crate::calibration::MIN_CONFIRMATORY_CALIBRATION_BLOCKS;
 
 /// Fail-closed plan verification errors for `#4178` strict A/A calibration (`#4791`).
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -946,6 +946,10 @@ fn aa_trial_record(campaign: &str, block: u32, arm: &str, window_ms: f64) -> Lay
 
 /// Evaluates automated calibration artifact self-checks.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "calibration self-check keeps A/A false-positive, host invalidation, block floor, variance, and core-isolation checks cohesive"
+)]
 pub fn run_calibration_self_checks(
     precheck: &PlatformPreCheckRecord,
     aa: &IntraBinaryAaResult,
@@ -965,6 +969,7 @@ pub fn run_calibration_self_checks(
         && aa.false_positive_rate_within_alpha
         && aa.zero_false_positives_target_met;
     if !false_positive_rate_ok {
+        let before_len = failures.len();
         if aa.replicates_tested < AA_CALIBRATION_REPLICATES {
             failures.push(format!(
                 "Standing A/A calibration evaluated {} replicate(s) (< {} minimum for 0/299 target)",
@@ -989,6 +994,21 @@ pub fn run_calibration_self_checks(
                 aa.alpha,
                 aa.replicates_tested
             ));
+        }
+        if !aa.false_positive_rate_within_alpha {
+            failures.push(format!(
+                "Standing A/A false-positive rate check did not pass within alpha {:.4} (observed rate {:.4}, blocks={})",
+                aa.alpha, aa.empirical_false_positive_rate, aa.blocks
+            ));
+        }
+        if !aa.zero_false_positives_target_met {
+            failures.push(format!(
+                "Standing A/A calibration did not satisfy strict 0/{AA_CALIBRATION_REPLICATES} target (tested={}, fp={}, blocks={})",
+                aa.replicates_tested, aa.false_positives, aa.blocks
+            ));
+        }
+        if failures.len() == before_len {
+            failures.push("Standing A/A false-positive calibration check failed".to_owned());
         }
     }
 
@@ -1045,7 +1065,11 @@ pub fn run_calibration_self_checks(
     }
 
     CalibrationSelfCheck {
-        passed: failures.is_empty(),
+        passed: failures.is_empty()
+            && false_positive_rate_ok
+            && zero_strict_invalidated_host
+            && derived_blocks_ge_floor
+            && variance_components_finite,
         false_positive_rate_ok,
         zero_strict_invalidated_host,
         derived_blocks_ge_floor,

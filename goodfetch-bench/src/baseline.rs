@@ -52,6 +52,7 @@ use crate::session::{
     HostSessionParams, format_utc_now, native_backend, open_host_session, resolve_git_head_sha,
     write_pretty_json,
 };
+use crate::stats::ClaimsManifest;
 use crate::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey, parse_ndjson,
     serialize_ndjson,
@@ -167,6 +168,7 @@ struct LiveLayerOutputs {
     layer2_extraction: Option<ExtractionReport>,
     layer2_open_loop: Option<OpenLoopReport>,
     layer3_trials: Vec<Layer3TrialRecord>,
+    layer3_claims_manifest: Option<ClaimsManifest>,
 }
 
 impl LiveLayerOutputs {
@@ -498,11 +500,19 @@ pub fn verify_baseline_0_campaign_plan(
     planned_claims: usize,
     variance_blocks: u32,
 ) -> Result<u32, Baseline0PlanError> {
-    calibration.require_calibrated().map_err(|err| {
-        Baseline0PlanError::UncalibratedOrInvalidConfig {
+    calibration
+        .validate()
+        .map_err(|err| Baseline0PlanError::UncalibratedOrInvalidConfig {
             detail: err.to_string(),
-        }
-    })?;
+        })?;
+    if !calibration.calibrated {
+        return Err(Baseline0PlanError::UncalibratedOrInvalidConfig {
+            detail: format!(
+                "calibration config `{}` is uncalibrated (`calibrated = false`)",
+                calibration.source
+            ),
+        });
+    }
     if let Some(aa_result) = aa {
         verify_aa_zero_of_299(aa_result)?;
     } else {
@@ -638,6 +648,12 @@ pub fn run_baseline_0_with_backend(
         .unwrap_or_else(|| resolve_git_head_sha(&workspace_root));
 
     let outputs = if req.dry_run {
+        let mut dry_plan = plan.clone();
+        if req.calibration_config.is_none() {
+            dry_plan.layer3_blocks = dry_plan
+                .layer3_blocks
+                .max(MIN_CONFIRMATORY_CALIBRATION_BLOCKS);
+        }
         LiveLayerOutputs {
             layer1_micro: Vec::new(),
             layer2_ablation: Vec::new(),
@@ -646,8 +662,9 @@ pub fn run_baseline_0_with_backend(
             layer3_trials: synthesize_baseline_0_layer3_trials(
                 &commit,
                 &session.host_identity,
-                &plan,
+                &dry_plan,
             ),
+            layer3_claims_manifest: None,
         }
     } else {
         execute_live_baseline_0_layers(req, backend, &plan)?
@@ -660,31 +677,26 @@ pub fn run_baseline_0_with_backend(
     let gate_calibration = if req.dry_run && req.calibration_config.is_none() {
         let mut dry_cal = calibration.clone();
         dry_cal.calibrated = true;
+        dry_cal.blocks = dry_cal
+            .blocks
+            .max(MIN_CONFIRMATORY_CALIBRATION_BLOCKS)
+            .min(plan.layer3_blocks.max(MIN_CONFIRMATORY_CALIBRATION_BLOCKS));
+        dry_cal.aa_replicates_tested = Some(AA_CALIBRATION_REPLICATES);
+        dry_cal.aa_false_positives = Some(0);
+        dry_cal.aa_zero_false_positives_met = Some(true);
         "baseline-0-dry-run-fixture".clone_into(&mut dry_cal.source);
         dry_cal
     } else {
         calibration.clone()
     };
-    let gate_input = ReleaseGateInput {
-        candidate_version: req.candidate_version.clone(),
-        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+    let gate_input = build_baseline_0_release_gate_input(
+        &req.candidate_version,
         required_families,
-        candidate_trials: outputs.layer3_trials.clone(),
-        candidate_trials_path: None,
-        previous_release_trials: Vec::new(),
-        previous_release_trials_path: None,
-        claims: vec!["baseline-0-initial-reference".to_owned()],
-        claims_manifest: None,
-        claims_manifest_path: None,
+        outputs.layer3_trials.clone(),
+        outputs.layer3_claims_manifest.clone(),
         rate_card,
-        rope_delta: calibration.rope_delta,
-        declared_views_valid: Some(true),
-        calibration: Some(gate_calibration),
-        calibration_path: None,
-        regression_waivers: Vec::new(),
-        inconclusive_promotion_decisions: Vec::new(),
-        evaluated_on: None,
-    };
+        gate_calibration,
+    );
     let release_gate = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
     let self_check =
         run_baseline_0_self_checks(&outputs.layer3_trials, &release_gate, execution_class);
@@ -1312,7 +1324,7 @@ fn execute_live_baseline_0_layers(
     )?);
 
     // Layer 3: --tier core across 0 / 20 / 100 / 300 ms profiles.
-    let layer3_trials = execute_live_layer3_profiles(req, backend, plan)?;
+    let (layer3_trials, layer3_claims_manifest) = execute_live_layer3_profiles(req, backend, plan)?;
 
     Ok(LiveLayerOutputs {
         layer1_micro,
@@ -1320,6 +1332,7 @@ fn execute_live_baseline_0_layers(
         layer2_extraction,
         layer2_open_loop,
         layer3_trials,
+        layer3_claims_manifest,
     })
 }
 
@@ -1374,6 +1387,69 @@ pub fn build_baseline_0_layer3_compare_request(
     }
 }
 
+/// Merges per-network-profile Layer 3 [`ClaimsManifest`]s produced by live
+/// `baseline-0` into one unified manifest preserving every predeclared claim
+/// and planned-block join key without duplicates (`#4749`).
+#[must_use]
+pub fn merge_baseline_0_claims_manifests(
+    manifests: impl IntoIterator<Item = ClaimsManifest>,
+) -> Option<ClaimsManifest> {
+    let mut claims = Vec::new();
+    let mut seen_claims = std::collections::BTreeSet::new();
+    let mut planned_blocks = Vec::new();
+    let mut seen_blocks = std::collections::BTreeSet::new();
+    for manifest in manifests {
+        for claim in manifest.claims {
+            if seen_claims.insert(claim.clone()) {
+                claims.push(claim);
+            }
+        }
+        for block in manifest.planned_blocks {
+            if seen_blocks.insert(block.clone()) {
+                planned_blocks.push(block);
+            }
+        }
+    }
+    (!claims.is_empty()).then_some(ClaimsManifest {
+        claims,
+        planned_blocks,
+    })
+}
+
+/// Builds the [`ReleaseGateInput`] evaluated by `just bench baseline-0`,
+/// forwarding the merged Layer 3 [`ClaimsManifest`] when comparative rival arms
+/// were executed so live runs never fail closed on `missing_claims_manifest`.
+#[must_use]
+pub fn build_baseline_0_release_gate_input(
+    candidate_version: &str,
+    required_families: BTreeMap<String, Vec<String>>,
+    candidate_trials: Vec<Layer3TrialRecord>,
+    claims_manifest: Option<ClaimsManifest>,
+    rate_card: ComputeRateCard,
+    calibration: CalibrationConfig,
+) -> ReleaseGateInput {
+    ReleaseGateInput {
+        candidate_version: candidate_version.to_owned(),
+        required_products: vec!["collie".to_owned(), "foxhound".to_owned()],
+        required_families,
+        candidate_trials,
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: vec!["baseline-0-initial-reference".to_owned()],
+        claims_manifest,
+        claims_manifest_path: None,
+        rate_card,
+        rope_delta: calibration.rope_delta,
+        declared_views_valid: Some(true),
+        calibration: Some(calibration),
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        inconclusive_promotion_decisions: Vec::new(),
+        evaluated_on: None,
+    }
+}
+
 #[expect(
     clippy::disallowed_methods,
     reason = "reads per-profile Layer 3 NDJSON ledger from a dedicated TempDir synchronously"
@@ -1382,19 +1458,23 @@ fn execute_live_layer3_profiles(
     req: &Baseline0Request,
     backend: &dyn HostBackend,
     plan: &Baseline0CampaignPlan,
-) -> Result<Vec<Layer3TrialRecord>, MicroError> {
+) -> Result<(Vec<Layer3TrialRecord>, Option<ClaimsManifest>), MicroError> {
     let temp_dir = tempfile::tempdir().map_err(|source| MicroError::Io {
         context: "creating temporary directory for Baseline 0 Layer 3 NDJSON ledgers".to_owned(),
         source,
     })?;
     let mut all_trials = Vec::new();
+    let mut profile_manifests = Vec::new();
     for &profile in &plan.layer3_network_profiles {
         let tmp_ndjson = temp_dir
             .path()
             .join(format!("layer3-{}.ndjson", profile.proving_ground_arg()));
         let cmp_req =
             build_baseline_0_layer3_compare_request(req, plan, profile, tmp_ndjson.clone());
-        let _ = run_competitive_campaign_with_backend_locked(&cmp_req, backend, true)?;
+        let report = run_competitive_campaign_with_backend_locked(&cmp_req, backend, true)?;
+        if let Some(manifest) = report.claims_manifest {
+            profile_manifests.push(manifest);
+        }
         let raw = std::fs::read_to_string(&tmp_ndjson).map_err(|source| MicroError::Io {
             context: format!(
                 "reading Layer 3 NDJSON ledger `{}` for profile `{}`",
@@ -1412,7 +1492,10 @@ fn execute_live_layer3_profiles(
         all_trials.append(&mut parsed);
     }
 
-    Ok(all_trials)
+    Ok((
+        all_trials,
+        merge_baseline_0_claims_manifests(profile_manifests),
+    ))
 }
 
 #[expect(

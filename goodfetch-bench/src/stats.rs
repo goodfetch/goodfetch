@@ -205,16 +205,46 @@ impl PreRegisteredClaim {
         if let Some(size) = self.workload_size {
             let _ = write!(out, "-sz{size}");
         }
+        if let Some(wd) = self
+            .workload_digest
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, "-wd-{wd}");
+        }
         if let Some(lc) = self.lifecycle {
             let _ = write!(out, "-{}", lc.label());
+        }
+        if let Some(host) = self
+            .host_hard_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, "-host-{host}");
         }
         if let Some(sp) = &self.settings_profile {
             let _ = write!(out, "-{sp}");
         }
+        if let Some(calloc) = &self.candidate_allocator {
+            let _ = write!(out, "-calloc-{calloc}");
+        }
         if let Some(alloc) = &self.rival_allocator {
             let _ = write!(out, "-alloc-{alloc}");
         }
-        let _ = write!(out, "-c{}", self.concurrency);
+        if let Some(cbuild) = &self.candidate_build {
+            let _ = write!(out, "-cbuild-{cbuild}");
+        }
+        if let Some(rbuild) = &self.rival_build {
+            let _ = write!(out, "-rbuild-{rbuild}");
+        }
+        let _ = write!(
+            out,
+            "-c{}-{}",
+            self.concurrency,
+            self.primary_metric.label()
+        );
         out
     }
 
@@ -274,34 +304,73 @@ pub struct ClaimsManifest {
     pub planned_blocks: Vec<PlannedBlockJoinKey>,
 }
 
-/// Validates that any pre-registered `Peak` Spider HTTP primary claim declaring
-/// `rival_allocator` uses Spider's workload-preselected documented primary
-/// allocator (`jemalloc` for pure crawls; `mimalloc` for parsing/extraction
-/// crawls; `#4790`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SpiderClaimScope<'a> {
+    candidate_arm: &'a str,
+    family: &'a str,
+    guarantee_axis: GuaranteeAxis,
+    workload_size: Option<u64>,
+    workload_digest: Option<&'a str>,
+    lifecycle: Option<LifecycleKind>,
+    host_hard_hash: Option<&'a str>,
+    settings_profile: Option<&'a str>,
+    concurrency: u32,
+    primary_metric: PrimaryMetric,
+}
+
+impl<'a> SpiderClaimScope<'a> {
+    fn from_claim(claim: &'a PreRegisteredClaim) -> Self {
+        Self {
+            candidate_arm: claim.candidate_arm.as_str(),
+            family: claim.family.as_str(),
+            guarantee_axis: claim.guarantee_axis,
+            workload_size: claim.workload_size,
+            workload_digest: claim.workload_digest.as_deref(),
+            lifecycle: claim.lifecycle,
+            host_hard_hash: claim.host_hard_hash.as_deref(),
+            settings_profile: claim.settings_profile.as_deref(),
+            concurrency: claim.concurrency,
+            primary_metric: claim.primary_metric,
+        }
+    }
+}
+
+/// Validates that every pre-registered `Peak` Spider HTTP claim specifies
+/// Spider's workload-preselected documented primary allocator (`jemalloc` for
+/// pure crawls; `mimalloc` for parsing/extraction crawls; `#4790`).
 ///
 /// When a manifest explicitly declares all three sibling allocators (`system`,
-/// `jemalloc`, `mimalloc`) for the same `(family, guarantee_axis, concurrency)`
-/// scope, sibling disclosure rows are allowed alongside the preselected primary.
+/// `jemalloc`, `mimalloc`) within the exact same scope (same candidate arm,
+/// family, guarantee axis, workload size/digest, lifecycle, host, settings
+/// profile, concurrency, and primary metric) AND includes the workload's
+/// preselected primary allocator under `CompileAxis::Peak`, sibling disclosure
+/// rows are allowed alongside the preselected primary.
 #[must_use]
 pub fn audit_spider_http_claims_primary(
     manifest: &ClaimsManifest,
 ) -> Vec<crate::types::ProvenanceViolation> {
     let mut violations = Vec::new();
-    let mut allocs_by_scope: BTreeMap<(&str, GuaranteeAxis, u32), BTreeSet<String>> =
+    let mut allocs_by_scope: BTreeMap<SpiderClaimScope<'_>, BTreeSet<String>> = BTreeMap::new();
+    let mut peak_allocs_by_scope: BTreeMap<SpiderClaimScope<'_>, BTreeSet<String>> =
         BTreeMap::new();
     for claim in &manifest.claims {
         if claim.rival_arm.eq_ignore_ascii_case("spider")
             && crate::views::is_spider_http_workload(&claim.family)
-            && let Some(alloc) = claim.rival_allocator.as_deref()
+            && let Some(alloc) = claim
+                .rival_allocator
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         {
+            let scope = SpiderClaimScope::from_claim(claim);
+            let norm = alloc.to_ascii_lowercase();
             allocs_by_scope
-                .entry((
-                    claim.family.as_str(),
-                    claim.guarantee_axis,
-                    claim.concurrency,
-                ))
+                .entry(scope)
                 .or_default()
-                .insert(alloc.trim().to_ascii_lowercase());
+                .insert(norm.clone());
+            if claim.compile_axis == CompileAxis::Peak {
+                peak_allocs_by_scope.entry(scope).or_default().insert(norm);
+            }
         }
     }
 
@@ -312,26 +381,37 @@ pub fn audit_spider_http_claims_primary(
         {
             continue;
         }
+        let expected_primary = crate::views::spider_documented_primary_allocator(&claim.family);
         let Some(alloc) = claim
             .rival_allocator
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
+            violations.push(crate::types::ProvenanceViolation {
+                kind: crate::types::ProvenanceViolationKind::WrongSpiderPrimaryAllocator,
+                arm: claim.rival_arm.clone(),
+                family: claim.family.clone(),
+                message: format!(
+                    "Spider HTTP Peak claim `{}` on `{}` omitted `rival_allocator` instead of selecting workload-preselected documented primary `{expected_primary}`",
+                    claim.resolved_id(),
+                    claim.family
+                ),
+            });
             continue;
         };
-        let scope_allocs = allocs_by_scope.get(&(
-            claim.family.as_str(),
-            claim.guarantee_axis,
-            claim.concurrency,
-        ));
-        let all_three_disclosed = scope_allocs.is_some_and(|set| {
+        let scope = SpiderClaimScope::from_claim(claim);
+        let all_three_disclosed = allocs_by_scope.get(&scope).is_some_and(|set| {
             crate::views::SPIDER_REQUIRED_HTTP_ALLOCATORS
                 .iter()
                 .all(|req| set.contains(*req))
         });
-        let expected_primary = crate::views::spider_documented_primary_allocator(&claim.family);
-        if !all_three_disclosed && !alloc.eq_ignore_ascii_case(expected_primary) {
+        let peak_has_primary = peak_allocs_by_scope
+            .get(&scope)
+            .is_some_and(|set| set.contains(expected_primary));
+        let primary_ok = alloc.eq_ignore_ascii_case(expected_primary)
+            || (all_three_disclosed && peak_has_primary);
+        if !primary_ok {
             violations.push(crate::types::ProvenanceViolation {
                 kind: crate::types::ProvenanceViolationKind::WrongSpiderPrimaryAllocator,
                 arm: claim.rival_arm.clone(),
@@ -555,8 +635,10 @@ impl PairedStatsConfig {
     ) -> StandingComparison {
         let paired_block_ids: Vec<u32> = cand_blocks
             .keys()
-            .filter(|b| rival_blocks.contains_key(*b))
+            .chain(rival_blocks.keys())
             .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect();
         let blocks_total = paired_block_ids.len();
         let floor = confirmatory_block_floor(family_hypotheses, self.alpha);
@@ -573,14 +655,38 @@ impl PairedStatsConfig {
 
         let mut any_metric_unavailable = false;
         for block_id in &paired_block_ids {
-            let c_recs = &cand_blocks[block_id];
-            let r_recs = &rival_blocks[block_id];
-            if let Err(detail) = verify_block_task_pairing(*block_id, c_recs, r_recs) {
-                invalidation =
-                    invalidation.combine(&InvalidationState::InvalidatedOracle { reason: detail });
-            }
-            let c_metric = summarize_block_arm(c_recs, metric, &self.rate_card);
-            let r_metric = summarize_block_arm(r_recs, metric, &self.rate_card);
+            let (c_metric, r_metric) = match (cand_blocks.get(block_id), rival_blocks.get(block_id))
+            {
+                (Some(c_recs), Some(r_recs)) => {
+                    if let Err(detail) = verify_block_task_pairing(*block_id, c_recs, r_recs) {
+                        invalidation = invalidation
+                            .combine(&InvalidationState::InvalidatedOracle { reason: detail });
+                    }
+                    (
+                        summarize_block_arm(c_recs, metric, &self.rate_card),
+                        summarize_block_arm(r_recs, metric, &self.rate_card),
+                    )
+                }
+                (Some(c_recs), None) => (
+                    summarize_block_arm(c_recs, metric, &self.rate_card),
+                    BlockArmMetric {
+                        block_value: None,
+                        failed: true,
+                        metric_unavailable: false,
+                        invalidation: InvalidationState::Valid,
+                    },
+                ),
+                (None, Some(r_recs)) => (
+                    BlockArmMetric {
+                        block_value: None,
+                        failed: true,
+                        metric_unavailable: false,
+                        invalidation: InvalidationState::Valid,
+                    },
+                    summarize_block_arm(r_recs, metric, &self.rate_card),
+                ),
+                (None, None) => continue,
+            };
             invalidation = invalidation
                 .combine(&c_metric.invalidation)
                 .combine(&r_metric.invalidation);
@@ -1236,10 +1342,11 @@ pub fn compare_campaign_claims(
     let mut covered_planned_blocks: BTreeSet<&PlannedBlockJoinKey> = BTreeSet::new();
     let mut results = Vec::with_capacity(ordered_claims.len());
 
-    for claim in ordered_claims {
+    for claim in &ordered_claims {
         let (scope, cand_blocks, rival_blocks) = collect_claim_paired_blocks(
             &active,
             claim,
+            &manifest.claims,
             allowed_planned,
             &mut matched_record_indices,
             &mut covered_planned_blocks,
@@ -1314,11 +1421,28 @@ fn planned_block_matches_claim(key: &PlannedBlockJoinKey, claim: &PreRegisteredC
 fn record_matches_claim_arm(
     rec: &Layer3TrialRecord,
     claim: &PreRegisteredClaim,
+    all_claims: &[PreRegisteredClaim],
     expected_arm: &str,
     expected_allocator: Option<&str>,
     expected_build: Option<&str>,
 ) -> bool {
-    rec.key.arm == expected_arm
+    let host_matches = match claim.host_hard_hash.as_deref() {
+        Some(expected_host) if rec.key.host_id != expected_host => {
+            // In multi-host manifests, skip records belonging to another claim's
+            // declared host; keep undeclared rogue hosts so `index_arm_records_by_join_key`
+            // still reports `PairingError::MismatchedJoinKey`.
+            !all_claims.iter().any(|other| {
+                other.host_hard_hash.as_deref() == Some(rec.key.host_id.as_str())
+                    && other.family == rec.family
+                    && other.compile_axis == rec.key.compile_axis
+                    && other.guarantee_axis == rec.key.guarantee_axis
+                    && other.concurrency == rec.key.concurrency
+            })
+        }
+        _ => true,
+    };
+    host_matches
+        && rec.key.arm == expected_arm
         && rec.family == claim.family
         && rec.key.compile_axis == claim.compile_axis
         && rec.key.guarantee_axis == claim.guarantee_axis
@@ -1453,6 +1577,7 @@ fn verify_planned_block_coverage<'m>(
 fn collect_claim_paired_blocks<'a, 'm>(
     active: &[&'a Layer3TrialRecord],
     claim: &PreRegisteredClaim,
+    all_claims: &[PreRegisteredClaim],
     allowed_planned: Option<&BTreeSet<&'m PlannedBlockJoinKey>>,
     matched_record_indices: &mut BTreeSet<usize>,
     covered_planned_blocks: &mut BTreeSet<&'m PlannedBlockJoinKey>,
@@ -1463,6 +1588,7 @@ fn collect_claim_paired_blocks<'a, 'm>(
         if record_matches_claim_arm(
             rec,
             claim,
+            all_claims,
             &claim.candidate_arm,
             claim.candidate_allocator.as_deref(),
             claim.candidate_build.as_deref(),
@@ -1472,6 +1598,7 @@ fn collect_claim_paired_blocks<'a, 'm>(
         } else if record_matches_claim_arm(
             rec,
             claim,
+            all_claims,
             &claim.rival_arm,
             claim.rival_allocator.as_deref(),
             claim.rival_build.as_deref(),
@@ -2317,8 +2444,8 @@ fn assign_final_verdict(
     let adj_p = comp.adjusted_p_value.unwrap_or(1.0);
 
     // TOST equivalence: 90% CI lies completely inside literal reference-relative ROPE
-    // `[favorable_log_low, favorable_log_high]` without unilateral candidate failure deficit.
-    if bounds.is_within_rope(tost_lo, tost_hi) && comp.candidate_blocks_ok >= comp.rival_blocks_ok {
+    // `[favorable_log_low, favorable_log_high]` AND both arms have matching completion counts.
+    if bounds.is_within_rope(tost_lo, tost_hi) && comp.candidate_blocks_ok == comp.rival_blocks_ok {
         comp.verdict = StandingVerdict::Equivalent;
         comp.reason = format!(
             "90% TOST CI [{tost_lo:.4}, {tost_hi:.4}] lies within literal {:.1}% ROPE [{:.4}, {:.4}]",

@@ -17,7 +17,7 @@
 
 pub mod collie;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -962,24 +962,39 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         None
     };
 
+    let mut built_variants: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new();
     for comp in &selected {
         for &(compile, guarantee) in &axes {
-            if let Some(profile) = comp.manifest.profiles.get(compile, guarantee) {
-                disclose_profile_pgo(compile, profile).map_err(|errs| {
+            let has_base_for_guarantee = axes.contains(&(CompileAxis::Base, guarantee));
+            for profile in resolve_cell_profiles_for_competitor(
+                &comp.manifest,
+                compile,
+                guarantee,
+                has_base_for_guarantee,
+            ) {
+                disclose_profile_pgo(compile, &profile).map_err(|errs| {
                     MicroError::InvalidArgument(format!(
-                        "PGO fairness check failed for `{}` ({}-{}): {}",
+                        "PGO fairness check failed for `{}` ({}-{}-{}): {}",
                         comp.manifest.name,
                         compile.label(),
                         guarantee.label(),
+                        profile.allocator,
                         errs.join("; ")
                     ))
                 })?;
-                build_competitor(comp, profile, Duration::from_secs(180)).map_err(|err| {
-                    MicroError::WorkerFailed {
-                        brick: comp.manifest.name.clone(),
-                        detail: err.to_string(),
-                    }
-                })?;
+                let build_key = (
+                    comp.manifest.name.clone(),
+                    profile.allocator.clone(),
+                    profile.build_args.clone(),
+                );
+                if built_variants.insert(build_key) {
+                    build_competitor(comp, &profile, Duration::from_secs(180)).map_err(|err| {
+                        MicroError::WorkerFailed {
+                            brick: comp.manifest.name.clone(),
+                            detail: err.to_string(),
+                        }
+                    })?;
+                }
             }
         }
     }
@@ -1113,9 +1128,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         && comp.manifest.name == "foxhound"
                         && guarantee == GuaranteeAxis::Default)
             };
-            // Maintain one persistent warm session per eligible competitor across
-            // all blocks of this (axis, scenario) cell so warm trials reuse the
-            // process instead of restarting on every trial (F5).
+            let has_base_for_guarantee = axes.contains(&(CompileAxis::Base, guarantee));
+            // Maintain one persistent warm session per eligible (competitor, allocator)
+            // variant across all blocks of this (axis, scenario) cell so warm trials reuse
+            // the process instead of restarting on every trial (F5, #4790).
             let mut warm_sessions: BTreeMap<String, WarmAdapterSession> = BTreeMap::new();
             let mut warm_start_errors: BTreeMap<String, String> = BTreeMap::new();
             if req.lifecycle == LifecycleKind::Warm {
@@ -1123,29 +1139,34 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     if !comp.manifest.lifecycles.contains(&LifecycleKind::Warm) {
                         continue;
                     }
-                    let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
-                        continue;
-                    };
-                    let mut effective_profile = profile.clone();
-                    if scenario_uses_chrome(comp)
-                        && let Some(chrome) = &canonical_chrome
-                    {
-                        inject_canonical_chrome_env(&mut effective_profile.env, chrome);
-                    }
-                    match WarmAdapterSession::start_with_class(
-                        backend,
-                        comp,
-                        &effective_profile,
-                        &session_tool_cores,
-                        PageCacheMode::Unchanged,
-                        Duration::from_secs(30),
-                        execution_class,
+                    for profile in resolve_cell_profiles_for_competitor(
+                        &comp.manifest,
+                        compile,
+                        guarantee,
+                        has_base_for_guarantee,
                     ) {
-                        Ok(warm) => {
-                            warm_sessions.insert(comp.manifest.name.clone(), warm);
+                        let session_key = warm_session_key(&comp.manifest.name, &profile.allocator);
+                        let mut effective_profile = profile;
+                        if scenario_uses_chrome(comp)
+                            && let Some(chrome) = &canonical_chrome
+                        {
+                            inject_canonical_chrome_env(&mut effective_profile.env, chrome);
                         }
-                        Err(err) => {
-                            warm_start_errors.insert(comp.manifest.name.clone(), err.to_string());
+                        match WarmAdapterSession::start_with_class(
+                            backend,
+                            comp,
+                            &effective_profile,
+                            &session_tool_cores,
+                            PageCacheMode::Unchanged,
+                            Duration::from_secs(30),
+                            execution_class,
+                        ) {
+                            Ok(warm) => {
+                                warm_sessions.insert(session_key, warm);
+                            }
+                            Err(err) => {
+                                warm_start_errors.insert(session_key, err.to_string());
+                            }
                         }
                     }
                 }
@@ -1166,14 +1187,25 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 &LoadedCompetitor,
                 String,
                 Option<collie::CollieGuardMode>,
+                crate::competitor::ProfileMapping,
             )> = Vec::new();
             for comp in &eligible {
-                if scenario == collie::COLLIE_SCENARIO_NAME {
-                    for (arm, mode) in collie::expand_collie_competitor_rows(&comp.manifest.name) {
-                        scheduled_rows.push((comp, arm, Some(mode)));
+                let profiles = resolve_cell_profiles_for_competitor(
+                    &comp.manifest,
+                    compile,
+                    guarantee,
+                    has_base_for_guarantee,
+                );
+                for profile in profiles {
+                    if scenario == collie::COLLIE_SCENARIO_NAME {
+                        for (arm, mode) in
+                            collie::expand_collie_competitor_rows(&comp.manifest.name)
+                        {
+                            scheduled_rows.push((comp, arm, Some(mode), profile.clone()));
+                        }
+                    } else {
+                        scheduled_rows.push((comp, comp.manifest.name.clone(), None, profile));
                     }
-                } else {
-                    scheduled_rows.push((comp, comp.manifest.name.clone(), None));
                 }
             }
 
@@ -1187,30 +1219,21 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     effective_concurrency,
                     req.network_profile,
                     req.lifecycle,
-                    compile,
                     guarantee,
                 );
                 let cand_rows: Vec<_> = scheduled_rows
                     .iter()
-                    .filter(|(_, arm, _)| crate::types::is_first_party_arm_name(arm))
+                    .filter(|(_, arm, _, _)| crate::types::is_first_party_arm_name(arm))
                     .collect();
                 let rival_rows: Vec<_> = scheduled_rows
                     .iter()
-                    .filter(|(_, arm, _)| !crate::types::is_first_party_arm_name(arm))
+                    .filter(|(_, arm, _, _)| !crate::types::is_first_party_arm_name(arm))
                     .collect();
                 if !cand_rows.is_empty() && !rival_rows.is_empty() {
-                    for (cand_comp, cand_arm, _) in &cand_rows {
-                        let cand_alloc = cand_comp
-                            .manifest
-                            .profiles
-                            .get(compile, guarantee)
-                            .map(|p| p.allocator.clone());
-                        for (rival_comp, rival_arm, _) in &rival_rows {
-                            let rival_alloc = rival_comp
-                                .manifest
-                                .profiles
-                                .get(compile, guarantee)
-                                .map(|p| p.allocator.clone());
+                    for (_, cand_arm, _, cand_profile) in &cand_rows {
+                        let cand_alloc = Some(cand_profile.allocator.clone());
+                        for (rival_comp, rival_arm, _, rival_profile) in &rival_rows {
+                            let rival_alloc = Some(rival_profile.allocator.clone());
                             planned_claims.push(PreRegisteredClaim {
                                 id: None,
                                 candidate_arm: (*cand_arm).clone(),
@@ -1254,13 +1277,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             let cell_records_start = new_records.len();
             if req.lifecycle == LifecycleKind::Warm && req.warmup_iterations > 0 {
                 for warmup_idx in 0..req.warmup_iterations {
-                    for (comp, arm_name, guard_mode) in &scheduled_rows {
+                    for (comp, arm_name, guard_mode, profile) in &scheduled_rows {
                         if !comp.manifest.lifecycles.contains(&LifecycleKind::Warm) {
                             continue;
                         }
-                        let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
-                            continue;
-                        };
                         if let Err(err) = pg.reset_observations() {
                             close_warm_sessions(warm_sessions);
                             return Err(err);
@@ -1278,11 +1298,20 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             *guard_mode,
                             scenario_uses_chrome(comp),
                         );
-                        let warmup_attempt_id = format!(
-                            "{arm_name}-{scenario}-{}-{}-warmup{warmup_idx}",
-                            compile.label(),
-                            guarantee.label()
-                        );
+                        let warmup_attempt_id = if comp.manifest.build_variants.len() > 1 {
+                            format!(
+                                "{arm_name}-{}-{scenario}-{}-{}-warmup{warmup_idx}",
+                                effective_profile.allocator,
+                                compile.label(),
+                                guarantee.label()
+                            )
+                        } else {
+                            format!(
+                                "{arm_name}-{scenario}-{}-{}-warmup{warmup_idx}",
+                                compile.label(),
+                                guarantee.label()
+                            )
+                        };
                         let _discarded = execute_trial_symmetric(
                             backend,
                             comp,
@@ -1342,10 +1371,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 shuffle_indices(&mut order, &mut rng);
                 let mid_checkpoint = (order.len() > 1).then_some(order.len() / 2);
                 for (pos, idx) in order.iter().copied().enumerate() {
-                    let (comp, ref arm_name, guard_mode) = scheduled_rows[idx];
-                    let Some(profile) = comp.manifest.profiles.get(compile, guarantee) else {
-                        continue;
-                    };
+                    let (comp, ref arm_name, guard_mode, ref profile) = scheduled_rows[idx];
                     if let Err(err) = pg.reset_observations() {
                         close_warm_sessions(warm_sessions);
                         return Err(err);
@@ -1363,11 +1389,20 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         guard_mode,
                         scenario_uses_chrome(comp),
                     );
-                    let attempt_id = format!(
-                        "{arm_name}-{scenario}-{}-{}-b{block}",
-                        compile.label(),
-                        guarantee.label()
-                    );
+                    let attempt_id = if comp.manifest.build_variants.len() > 1 {
+                        format!(
+                            "{arm_name}-{}-{scenario}-{}-{}-b{block}",
+                            effective_profile.allocator,
+                            compile.label(),
+                            guarantee.label()
+                        )
+                    } else {
+                        format!(
+                            "{arm_name}-{scenario}-{}-{}-b{block}",
+                            compile.label(),
+                            guarantee.label()
+                        )
+                    };
                     let exec = execute_trial_symmetric(
                         backend,
                         comp,
@@ -1380,7 +1415,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &spec,
                     );
                     let obs = pg.observations().ok();
-                    let record = build_trial_record(
+                    let record = build_trial_record_with_allocator(
                         req,
                         &commit_sha,
                         &host_identity,
@@ -1396,6 +1431,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         obs.as_ref(),
                         extraction_answers.as_ref(),
                         &block_invalidation,
+                        Some(&effective_profile.allocator),
                     );
                     new_records.push(record);
 
@@ -1717,6 +1753,57 @@ fn filter_competitors(
         .collect()
 }
 
+/// Resolves all build/allocator profiles scheduled for `manifest` on
+/// `(compile, guarantee)` (`#4790`).
+///
+/// Competitors without explicit `[[build_variants]]` resolve their single
+/// 2-axis profile mapping. Competitors declaring `[[build_variants]]` (such as
+/// Spider's `{system (Base), jemalloc (Peak), mimalloc (Peak)}`) expand every
+/// variant for `compile` and, when `(CompileAxis::Base, guarantee)` is not in
+/// the active matrix (such as `Peak x Default` with `include_base_default == false`),
+/// include the `Base` allocator variants alongside `Peak` so the full
+/// `{system, jemalloc, mimalloc}` set is collected under identical guarantees.
+#[must_use]
+pub fn resolve_cell_profiles_for_competitor(
+    manifest: &crate::competitor::CompetitorManifest,
+    compile: CompileAxis,
+    guarantee: GuaranteeAxis,
+    has_base_axis_for_guarantee: bool,
+) -> Vec<crate::competitor::ProfileMapping> {
+    let Some(base_profile) = manifest.profiles.get(compile, guarantee) else {
+        return Vec::new();
+    };
+    if manifest.build_variants.is_empty() {
+        return vec![base_profile.clone()];
+    }
+    let mut resolved = Vec::new();
+    for variant in &manifest.build_variants {
+        let include = variant.compile_axis == compile
+            || (compile == CompileAxis::Peak
+                && !has_base_axis_for_guarantee
+                && variant.compile_axis == CompileAxis::Base);
+        if !include {
+            continue;
+        }
+        let mut prof = base_profile.clone();
+        prof.allocator.clone_from(&variant.allocator);
+        prof.row_class = variant.row_class;
+        prof.build_args.clone_from(&variant.build_args);
+        if let Some(notes) = &variant.notes {
+            prof.notes = Some(notes.clone());
+        }
+        resolved.push(prof);
+    }
+    if resolved.is_empty() {
+        resolved.push(base_profile.clone());
+    }
+    resolved
+}
+
+fn warm_session_key(comp_name: &str, allocator: &str) -> String {
+    format!("{comp_name}:{allocator}")
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "symmetric trial execution threads backend, competitor, profile, warm session pool, and spec"
@@ -1752,13 +1839,14 @@ fn execute_trial_symmetric(
         )
         .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string())),
         LifecycleKind::Warm => {
-            if let Some(session) = warm_sessions.get_mut(&comp.manifest.name) {
+            let key = warm_session_key(&comp.manifest.name, &profile.allocator);
+            if let Some(session) = warm_sessions.get_mut(&key) {
                 session
                     .run_trial(attempt_id, spec)
                     .unwrap_or_else(|err| failed_exec(lifecycle, err.to_string()))
             } else {
                 let err = warm_start_errors
-                    .get(&comp.manifest.name)
+                    .get(&key)
                     .cloned()
                     .unwrap_or_else(|| "warm session unavailable".to_owned());
                 failed_exec(lifecycle, err)
@@ -2099,6 +2187,7 @@ fn evaluate_scenario_witnesses(
     }
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "trial record assembly captures the complete Layer 3 pairing key and observation state"
@@ -2119,6 +2208,48 @@ pub(crate) fn build_trial_record(
     observations: Option<&serde_json::Value>,
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
     invalidation: &InvalidationState,
+) -> Layer3TrialRecord {
+    build_trial_record_with_allocator(
+        req,
+        commit,
+        host,
+        comp,
+        arm_name,
+        scenario,
+        compile,
+        guarantee,
+        block,
+        attempt_id,
+        spec,
+        exec,
+        observations,
+        extraction_answers,
+        invalidation,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "trial record assembly captures the complete Layer 3 pairing key, allocator variant, and observation state"
+)]
+fn build_trial_record_with_allocator(
+    req: &CompareRequest,
+    commit: &str,
+    host: &HostIdentity,
+    comp: &LoadedCompetitor,
+    arm_name: &str,
+    scenario: &str,
+    compile: CompileAxis,
+    guarantee: GuaranteeAxis,
+    block: u32,
+    attempt_id: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    observations: Option<&serde_json::Value>,
+    extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
+    invalidation: &InvalidationState,
+    allocator_override: Option<&str>,
 ) -> Layer3TrialRecord {
     let w = evaluate_scenario_witnesses(
         arm_name,
@@ -2147,6 +2278,7 @@ pub(crate) fn build_trial_record(
         attempt_id,
         spec,
         exec.lifecycle,
+        allocator_override,
     );
 
     Layer3TrialRecord {
@@ -2187,7 +2319,15 @@ pub(crate) fn build_trial_record(
             .and_then(|o| o.rendered_lifetime.clone()),
         action_witness: w.action_witness,
         provenance: Some(build_trial_provenance(
-            req, host, comp, arm_name, scenario, compile, guarantee, exec,
+            req,
+            host,
+            comp,
+            arm_name,
+            scenario,
+            compile,
+            guarantee,
+            exec,
+            allocator_override,
         )),
     }
 }
@@ -2205,6 +2345,7 @@ fn build_trial_provenance(
     compile: CompileAxis,
     guarantee: GuaranteeAxis,
     exec: &AdapterTrialExecution,
+    allocator_override: Option<&str>,
 ) -> crate::types::TrialProvenance {
     let base_arm = arm_name.strip_suffix("@previous").unwrap_or(arm_name);
     let first_party = crate::types::is_first_party_arm_name(base_arm);
@@ -2226,7 +2367,10 @@ fn build_trial_provenance(
         } else if first_party {
             (None, None, None, true)
         } else {
-            (None, None, None, false)
+            let variant_path = allocator_override
+                .filter(|_| comp.manifest.build_variants.len() > 1)
+                .map(|alloc| format!("{}-{}-{alloc}", comp.manifest.name, compile.label()));
+            (None, variant_path, None, false)
         };
 
     let rendered_lt = exec
@@ -2318,6 +2462,7 @@ fn build_trial_pairing_key(
     attempt_id: &str,
     spec: &AdapterTrialSpec,
     lifecycle: LifecycleKind,
+    allocator_override: Option<&str>,
 ) -> PairingKey {
     let workload_digest = compute_workload_digest(
         scenario,
@@ -2325,14 +2470,14 @@ fn build_trial_pairing_key(
         spec.concurrency,
         req.network_profile,
         lifecycle,
-        compile,
         guarantee,
     );
-    let allocator = comp
-        .manifest
-        .profiles
-        .get(compile, guarantee)
-        .map(|p| p.allocator.clone());
+    let allocator = allocator_override.map(str::to_owned).or_else(|| {
+        comp.manifest
+            .profiles
+            .get(compile, guarantee)
+            .map(|p| p.allocator.clone())
+    });
     PairingKey {
         campaign: req.campaign.clone(),
         product_version: comp.manifest.version.clone(),
@@ -2403,7 +2548,6 @@ fn compute_workload_digest(
     concurrency: u32,
     network_profile: NetworkLatencyProfile,
     lifecycle: LifecycleKind,
-    compile: CompileAxis,
     guarantee: GuaranteeAxis,
 ) -> String {
     let mut hasher = Sha256::new();
@@ -2416,8 +2560,6 @@ fn compute_workload_digest(
     hasher.update(network_profile.proving_ground_arg().as_bytes());
     hasher.update(b"|");
     hasher.update(lifecycle.label().as_bytes());
-    hasher.update(b"|");
-    hasher.update(compile.label().as_bytes());
     hasher.update(b"|");
     hasher.update(guarantee.label().as_bytes());
     let digest = hasher.finalize();

@@ -1456,13 +1456,20 @@ pub struct BestRivalConclusion {
     pub settings_profile: Option<String>,
     /// Active concurrency.
     pub concurrency: u32,
+    /// Network latency profile for this scope.
+    #[serde(default)]
+    pub network_profile: crate::types::NetworkLatencyProfile,
     /// Primary metric ranked across eligible rivals.
     pub primary_metric: PrimaryMetric,
     /// Published vs deferred status.
     pub status: DependentConclusionStatus,
     /// Winning eligible rival arm identifier (`None` when deferred or no eligible rival exists).
+    /// Includes `[allocator]` suffix when an allocator is declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_rival_arm: Option<String>,
+    /// Winning eligible rival allocator (`None` when deferred, no eligible rival, or no allocator declared).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_rival_allocator: Option<String>,
     /// Winning rival absolute primary metric value (`None` when deferred or unavailable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub best_rival_value: Option<f64>,
@@ -1476,6 +1483,9 @@ pub struct BestRivalConclusion {
 
 /// Non-dominated Pareto frontier conclusion over feasible (`>= 95%` verified completion)
 /// arms for one full cell scope (`#4791`, ADR 0025).
+// ADR 0025 (#4791): flat JSON schema fields mirror `BestRivalConclusion` directly so
+// downstream summary/report consumers keep stable top-level scope keys without `flatten`.
+// jscpd:ignore-start
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParetoFrontierConclusion {
     /// Family / scenario name.
@@ -1500,6 +1510,9 @@ pub struct ParetoFrontierConclusion {
     pub settings_profile: Option<String>,
     /// Active concurrency.
     pub concurrency: u32,
+    /// Network latency profile for this scope.
+    #[serde(default)]
+    pub network_profile: crate::types::NetworkLatencyProfile,
     /// Published vs deferred status.
     pub status: DependentConclusionStatus,
     /// Non-dominated feasible arms on the Pareto frontier (`empty` when deferred).
@@ -1509,6 +1522,7 @@ pub struct ParetoFrontierConclusion {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub infeasible_arms: Vec<String>,
 }
+// jscpd:ignore-end
 
 /// Declared favorable direction of a performance claim (`story:2-22`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1728,6 +1742,9 @@ pub struct PublishedConfigurations {
 pub struct PublishedCellRow {
     /// Campaign identifier.
     pub campaign: String,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default)]
+    pub host_hard_hash: String,
     /// Family / scenario name.
     pub family: String,
     /// Named Product (`Goodfetch Collie` / `Goodfetch Foxhound`) or competitor arm label (ADR 0094).
@@ -2150,7 +2167,14 @@ pub fn publish_run_with_git(
                 None
             };
             let mut correction = if run_commit.matches(&version_commit) {
-                None
+                req.correction_link.clone().map(|link| HarnessCorrection {
+                    version_commit,
+                    run_commit: run_commit.as_str().to_owned(),
+                    date: publish_date,
+                    link,
+                    changed_files: Vec::new(),
+                    prior_edition_folder: None,
+                })
             } else {
                 let changed =
                     git.diff_files(&req.repo_root, &version_commit, run_commit.as_str())?;
@@ -2309,18 +2333,29 @@ pub fn publish_run_with_git(
     // 8. Build whole-run cells, standings, claims, and dependent multi-arm conclusions
     //    (applying hold-back to held competitors while preserving full Holm family `m`).
     let holm_family_size = claims_manifest.claims.len();
-    let cells = build_published_cells(&recomputed_views, &arm_holds);
-    let standings = build_published_standings(&recomputed_standings, &arm_holds);
-    let claims = build_published_claims(&req.run_dir, &recomputed_standings, &arm_holds)?;
     let excluded_recovery_tools = provenance_audit.excluded_tools;
+    let publishable_standings: Vec<StandingComparison> = recomputed_standings
+        .iter()
+        .filter(|st| !is_recovery_excluded(&excluded_recovery_tools, &st.rival_arm, &st.family))
+        .cloned()
+        .collect();
+    let ineligible_rival_cells = collect_ineligible_rival_cells(&trials);
+    let cells = build_published_cells(&recomputed_views, &arm_holds);
+    let standings = build_published_standings(&publishable_standings, &arm_holds);
+    let claims = build_published_claims(&req.run_dir, &publishable_standings, &arm_holds)?;
     let best_rival_conclusions = build_best_rival_conclusions(
         &recomputed_views,
         &recomputed_standings,
         &arm_holds,
         &excluded_recovery_tools,
+        &ineligible_rival_cells,
     );
-    let pareto_frontier_conclusions =
-        build_pareto_frontier_conclusions(&recomputed_views, &arm_holds, &excluded_recovery_tools);
+    let pareto_frontier_conclusions = build_pareto_frontier_conclusions(
+        &recomputed_views,
+        &arm_holds,
+        &excluded_recovery_tools,
+        &ineligible_rival_cells,
+    );
 
     // 9. Stage redacted release assets (raw trials with held competitors withheld, traces, Callgrind)
     //    and compute SHA-256 digests.
@@ -2557,8 +2592,10 @@ type RedoBlockScope<'a> = (
     &'a str,
     LifecycleKind,
     &'a str,
+    Option<u64>,
     CompileAxis,
     GuaranteeAxis,
+    Option<&'a str>,
     u32,
     u32,
 );
@@ -2570,8 +2607,10 @@ fn redo_scope(rec: &Layer3TrialRecord) -> RedoBlockScope<'_> {
         rec.key.host_id.as_str(),
         rec.lifecycle,
         rec.key.workload_digest.as_str(),
+        rec.key.workload_size,
         rec.key.compile_axis,
         rec.key.guarantee_axis,
+        rec.key.settings_profile.as_deref(),
         rec.key.concurrency,
         rec.key.block,
     )
@@ -2653,7 +2692,10 @@ fn validate_report_and_trials(
 
     validate_named_machine(&report.host)?;
 
-    let active_trials: Vec<&Layer3TrialRecord> = trials.iter().filter(|t| t.is_active()).collect();
+    let active_trials: Vec<&Layer3TrialRecord> = trials
+        .iter()
+        .filter(|t| t.is_active() && !t.is_descriptive_site_ledger())
+        .collect();
     if active_trials.is_empty() {
         return Err(PublishError::InsufficientTrials {
             cell: "all".to_owned(),
@@ -3387,6 +3429,7 @@ fn build_published_cells(
                 .map_or_else(|| cell.product.clone(), str::to_owned);
             PublishedCellRow {
                 campaign: cell.campaign.clone(),
+                host_hard_hash: cell.host_hard_hash.clone(),
                 family: cell.family.clone(),
                 product,
                 lifecycle: cell.lifecycle,
@@ -3672,6 +3715,92 @@ impl ConclusionScopeKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CellEligibilityKey {
+    family: String,
+    host_hard_hash: String,
+    lifecycle: LifecycleKind,
+    workload_digest: String,
+    workload_size: Option<u64>,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    settings_profile: Option<String>,
+    concurrency: u32,
+    network_profile: crate::types::NetworkLatencyProfile,
+    arm: String,
+    allocator: Option<String>,
+}
+
+impl CellEligibilityKey {
+    fn from_trial(trial: &Layer3TrialRecord) -> Self {
+        Self {
+            family: trial.family.clone(),
+            host_hard_hash: trial.key.host_id.clone(),
+            lifecycle: trial.lifecycle,
+            workload_digest: trial.key.workload_digest.clone(),
+            workload_size: trial.key.workload_size,
+            compile_axis: trial.key.compile_axis,
+            guarantee_axis: trial.key.guarantee_axis,
+            settings_profile: trial.key.settings_profile.clone(),
+            concurrency: trial.key.concurrency,
+            network_profile: trial.network_profile,
+            arm: trial.key.arm.clone(),
+            allocator: trial.key.allocator.clone(),
+        }
+    }
+
+    fn from_cell(cell: &CellThreePlusOneViews) -> Self {
+        Self {
+            family: cell.family.clone(),
+            host_hard_hash: cell.host_hard_hash.clone(),
+            lifecycle: cell.lifecycle,
+            workload_digest: cell.workload_digest.clone(),
+            workload_size: cell.workload_size,
+            compile_axis: cell.compile_axis,
+            guarantee_axis: cell.guarantee_axis,
+            settings_profile: cell.settings_profile.clone(),
+            concurrency: cell.concurrency,
+            network_profile: cell.network_profile,
+            arm: cell.arm.clone(),
+            allocator: cell.allocator.clone(),
+        }
+    }
+}
+
+fn collect_ineligible_rival_cells(trials: &[Layer3TrialRecord]) -> BTreeSet<CellEligibilityKey> {
+    let mut ineligible = BTreeSet::new();
+    for trial in trials {
+        if !trial.is_active()
+            || trial.is_descriptive_site_ledger()
+            || is_first_party_arm(&trial.key.arm)
+            || trial.key.arm.ends_with("@previous")
+        {
+            continue;
+        }
+        let action_failed = trial.action_witness.as_ref().is_some_and(|v| {
+            !v.forced_dispatch_contract_ok
+                || v.totals.reported_success_contradicted_by_site > 0
+                || v.totals.tool_failed > 0
+        });
+        let correctness_failed = !trial.oracle_ok
+            || trial.false_success_count > 0
+            || !trial.witness_eligibility.is_eligible()
+            || trial.surviving_children > 0
+            || action_failed;
+        if correctness_failed {
+            ineligible.insert(CellEligibilityKey::from_trial(trial));
+        }
+    }
+    ineligible
+}
+
+fn arm_variant_label(arm: &str, allocator: Option<&str>) -> String {
+    match allocator.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(alloc) => format!("{arm}[{alloc}]"),
+        None => arm.to_owned(),
+    }
+}
+
 fn is_recovery_excluded(excluded_tools: &[ExcludedRecoveryTool], arm: &str, family: &str) -> bool {
     excluded_tools
         .iter()
@@ -3691,11 +3820,10 @@ fn cell_metric_value(cell: &CellThreePlusOneViews, metric: PrimaryMetric) -> Opt
                 clippy::cast_precision_loss,
                 reason = "byte counts fit well within f64 for ranking comparison"
             )]
-            let pss = cell
-                .view2_per_verified
-                .peak_sum_pss_bytes
-                .copied_value()
-                .map(|b| b as f64);
+            let pss = match cell.view2_per_verified.peak_sum_pss_bytes {
+                Metric::Measured(b) => Some(b as f64),
+                _ => None,
+            };
             pss
         }
     };
@@ -3707,6 +3835,7 @@ fn build_best_rival_conclusions(
     standings: &[StandingComparison],
     arm_holds: &BTreeMap<String, HoldStatus>,
     excluded_tools: &[ExcludedRecoveryTool],
+    ineligible_rival_cells: &BTreeSet<CellEligibilityKey>,
 ) -> Vec<BestRivalConclusion> {
     let mut metrics_by_scope: BTreeMap<ConclusionScopeKey, BTreeSet<PrimaryMetric>> =
         BTreeMap::new();
@@ -3721,36 +3850,47 @@ fn build_best_rival_conclusions(
             .insert(st.primary_metric);
     }
 
-    let mut rival_cells_by_scope: BTreeMap<ConclusionScopeKey, Vec<&CellThreePlusOneViews>> =
-        BTreeMap::new();
+    let mut rival_cells_by_scope: BTreeMap<
+        ConclusionScopeKey,
+        BTreeMap<crate::types::NetworkLatencyProfile, Vec<&CellThreePlusOneViews>>,
+    > = BTreeMap::new();
     for cell in views {
         if is_first_party_arm(&cell.arm) || cell.arm.ends_with("@previous") {
             continue;
         }
         let scope = ConclusionScopeKey::from_cell(cell);
-        rival_cells_by_scope.entry(scope).or_default().push(cell);
+        rival_cells_by_scope
+            .entry(scope)
+            .or_default()
+            .entry(cell.network_profile)
+            .or_default()
+            .push(cell);
     }
 
     let mut out = Vec::new();
     for (scope, metrics) in metrics_by_scope {
-        let Some(rival_cells) = rival_cells_by_scope.get(&scope) else {
+        let Some(by_network) = rival_cells_by_scope.get(&scope) else {
             continue;
         };
-        let held_arms: Vec<String> = rival_cells
-            .iter()
-            .filter(|cell| arm_holds.get(&cell.arm).is_some_and(|h| h.is_held()))
-            .map(|cell| cell.arm.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        for primary_metric in metrics {
-            out.push(evaluate_best_rival_for_scope(
-                &scope,
-                primary_metric,
-                rival_cells,
-                &held_arms,
-                excluded_tools,
-            ));
+        for (&network_profile, rival_cells) in by_network {
+            let held_arms: Vec<String> = rival_cells
+                .iter()
+                .filter(|cell| arm_holds.get(&cell.arm).is_some_and(|h| h.is_held()))
+                .map(|cell| cell.arm.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for &primary_metric in &metrics {
+                out.push(evaluate_best_rival_for_scope(
+                    &scope,
+                    network_profile,
+                    primary_metric,
+                    rival_cells,
+                    &held_arms,
+                    excluded_tools,
+                    ineligible_rival_cells,
+                ));
+            }
         }
     }
     out
@@ -3758,10 +3898,12 @@ fn build_best_rival_conclusions(
 
 fn evaluate_best_rival_for_scope(
     scope: &ConclusionScopeKey,
+    network_profile: crate::types::NetworkLatencyProfile,
     primary_metric: PrimaryMetric,
     rival_cells: &[&CellThreePlusOneViews],
     held_arms: &[String],
     excluded_tools: &[ExcludedRecoveryTool],
+    ineligible_rival_cells: &BTreeSet<CellEligibilityKey>,
 ) -> BestRivalConclusion {
     if !held_arms.is_empty() {
         let reason = format!(
@@ -3780,49 +3922,54 @@ fn evaluate_best_rival_for_scope(
             guarantee_axis: scope.guarantee_axis,
             settings_profile: scope.settings_profile.clone(),
             concurrency: scope.concurrency,
+            network_profile,
             primary_metric,
             status: DependentConclusionStatus::Deferred {
                 held_arms: held_arms.to_vec(),
                 reason,
             },
             best_rival_arm: None,
+            best_rival_allocator: None,
             best_rival_value: None,
             eligible_rivals: Vec::new(),
             ineligible_rivals: Vec::new(),
         };
     }
 
-    let mut eligible: Vec<(&str, f64)> = Vec::new();
+    let mut eligible: Vec<(String, Option<String>, f64)> = Vec::new();
     let mut ineligible: BTreeSet<String> = BTreeSet::new();
     for &cell in rival_cells {
+        let label = arm_variant_label(&cell.arm, cell.allocator.as_deref());
         let is_feasible = cell.invalidation.is_valid()
             && cell.feasibility == FeasibilityStatus::MeetsFloor
             && cell.view1_raw.verified_results > 0
             && cell.view1_raw.false_success_count == 0
-            && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family);
+            && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family)
+            && !ineligible_rival_cells.contains(&CellEligibilityKey::from_cell(cell));
         if !is_feasible {
-            ineligible.insert(cell.arm.clone());
+            ineligible.insert(label);
             continue;
         }
         if let Some(val) = cell_metric_value(cell, primary_metric) {
-            eligible.push((cell.arm.as_str(), val));
+            eligible.push((label, cell.allocator.clone(), val));
         } else {
-            ineligible.insert(cell.arm.clone());
+            ineligible.insert(label);
         }
     }
 
     let higher = primary_metric.higher_is_better();
     eligible.sort_by(|a, b| {
         let ord = if higher {
-            b.1.total_cmp(&a.1)
+            b.2.total_cmp(&a.2)
         } else {
-            a.1.total_cmp(&b.1)
+            a.2.total_cmp(&b.2)
         };
-        ord.then_with(|| a.0.cmp(b.0))
+        ord.then_with(|| a.0.cmp(&b.0))
     });
-    let (best_rival_arm, best_rival_value) =
-        eligible.first().map_or((None, None), |&(arm, val)| {
-            (Some(arm.to_owned()), Some(val))
+    let (best_rival_arm, best_rival_allocator, best_rival_value) = eligible
+        .first()
+        .map_or((None, None, None), |(label, alloc, val)| {
+            (Some(label.clone()), alloc.clone(), Some(*val))
         });
     BestRivalConclusion {
         family: scope.family.clone(),
@@ -3834,14 +3981,13 @@ fn evaluate_best_rival_for_scope(
         guarantee_axis: scope.guarantee_axis,
         settings_profile: scope.settings_profile.clone(),
         concurrency: scope.concurrency,
+        network_profile,
         primary_metric,
         status: DependentConclusionStatus::Published,
         best_rival_arm,
+        best_rival_allocator,
         best_rival_value,
-        eligible_rivals: eligible
-            .into_iter()
-            .map(|(arm, _)| arm.to_owned())
-            .collect(),
+        eligible_rivals: eligible.into_iter().map(|(label, _, _)| label).collect(),
         ineligible_rivals: ineligible.into_iter().collect(),
     }
 }
@@ -3862,8 +4008,14 @@ fn pareto_dominates(a: &CellThreePlusOneViews, b: &CellThreePlusOneViews) -> boo
         .usd_per_1k_verified
         .as_usd()
         .filter(|v| v.is_finite());
-    let pss_a = a.view2_per_verified.peak_sum_pss_bytes.copied_value();
-    let pss_b = b.view2_per_verified.peak_sum_pss_bytes.copied_value();
+    let pss_a = match a.view2_per_verified.peak_sum_pss_bytes {
+        Metric::Measured(v) => Some(v),
+        _ => None,
+    };
+    let pss_b = match b.view2_per_verified.peak_sum_pss_bytes {
+        Metric::Measured(v) => Some(v),
+        _ => None,
+    };
 
     let mut strictly_better = false;
 
@@ -3903,23 +4055,33 @@ fn pareto_dominates(a: &CellThreePlusOneViews, b: &CellThreePlusOneViews) -> boo
     strictly_better
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Pareto frontier builder keeps hold deferral, sum(PSS) eligibility, and non-dominated filtering cohesive"
+)]
 fn build_pareto_frontier_conclusions(
     views: &[CellThreePlusOneViews],
     arm_holds: &BTreeMap<String, HoldStatus>,
     excluded_tools: &[ExcludedRecoveryTool],
+    ineligible_rival_cells: &BTreeSet<CellEligibilityKey>,
 ) -> Vec<ParetoFrontierConclusion> {
-    let mut cells_by_scope: BTreeMap<ConclusionScopeKey, Vec<&CellThreePlusOneViews>> =
-        BTreeMap::new();
+    let mut cells_by_scope: BTreeMap<
+        (ConclusionScopeKey, crate::types::NetworkLatencyProfile),
+        Vec<&CellThreePlusOneViews>,
+    > = BTreeMap::new();
     for cell in views {
         if cell.arm.ends_with("@previous") {
             continue;
         }
         let scope = ConclusionScopeKey::from_cell(cell);
-        cells_by_scope.entry(scope).or_default().push(cell);
+        cells_by_scope
+            .entry((scope, cell.network_profile))
+            .or_default()
+            .push(cell);
     }
 
     let mut out = Vec::new();
-    for (scope, cells) in cells_by_scope {
+    for ((scope, network_profile), cells) in cells_by_scope {
         let mut held_arms: BTreeSet<String> = BTreeSet::new();
         for cell in &cells {
             if arm_holds.get(&cell.arm).is_some_and(|h| h.is_held()) {
@@ -3943,6 +4105,7 @@ fn build_pareto_frontier_conclusions(
                 guarantee_axis: scope.guarantee_axis,
                 settings_profile: scope.settings_profile,
                 concurrency: scope.concurrency,
+                network_profile,
                 status: DependentConclusionStatus::Deferred {
                     held_arms: held_vec,
                     reason,
@@ -3953,18 +4116,32 @@ fn build_pareto_frontier_conclusions(
             continue;
         }
 
+        let scope_measures_pss = cells.iter().any(|c| {
+            matches!(
+                c.view2_per_verified.peak_sum_pss_bytes,
+                Metric::Measured(_) | Metric::Partial { .. }
+            )
+        });
         let mut feasible: Vec<&CellThreePlusOneViews> = Vec::new();
         let mut infeasible: BTreeSet<String> = BTreeSet::new();
         for &cell in &cells {
-            if cell.invalidation.is_valid()
+            let label = arm_variant_label(&cell.arm, cell.allocator.as_deref());
+            let pss_ok = match cell.view2_per_verified.peak_sum_pss_bytes {
+                Metric::Measured(_) => true,
+                Metric::Partial { .. } => false,
+                _ => !scope_measures_pss,
+            };
+            let is_feasible = cell.invalidation.is_valid()
                 && cell.feasibility == FeasibilityStatus::MeetsFloor
                 && cell.view1_raw.verified_results > 0
                 && cell.view1_raw.false_success_count == 0
+                && pss_ok
                 && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family)
-            {
+                && !ineligible_rival_cells.contains(&CellEligibilityKey::from_cell(cell));
+            if is_feasible {
                 feasible.push(cell);
             } else {
-                infeasible.insert(cell.arm.clone());
+                infeasible.insert(label);
             }
         }
 
@@ -3975,7 +4152,10 @@ fn build_pareto_frontier_conclusions(
                 .enumerate()
                 .any(|(other_idx, &other)| other_idx != idx && pareto_dominates(other, candidate));
             if !dominated {
-                frontier.insert(candidate.arm.clone());
+                frontier.insert(arm_variant_label(
+                    &candidate.arm,
+                    candidate.allocator.as_deref(),
+                ));
             }
         }
 
@@ -3989,6 +4169,7 @@ fn build_pareto_frontier_conclusions(
             guarantee_axis: scope.guarantee_axis,
             settings_profile: scope.settings_profile,
             concurrency: scope.concurrency,
+            network_profile,
             status: DependentConclusionStatus::Published,
             frontier_arms: frontier.into_iter().collect(),
             infeasible_arms: infeasible.into_iter().collect(),
@@ -4296,11 +4477,11 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
     let _ = writeln!(md, "## Results (whole run — ADR 0025 3+1 views)\n");
     let _ = writeln!(
         md,
-        "| Family | Size | Lifecycle | Product / Arm | Axes | Settings | Allocator | Concurrency | Completion (Wilson 95% CI) | Feasibility | Raw verified/s | Verified | False successes | Wall ms/verified | Peak sum(PSS) | Cgroup peak | Dedicated $/1k | Compute $/1k | External $/1k | Status |"
+        "| Family | Host | Workload digest | Size | Lifecycle | Product / Arm | Axes | Settings | Allocator | Concurrency | Completion (Wilson 95% CI) | Feasibility | Raw verified/s | Verified | False successes | Wall ms/verified | Peak sum(PSS) | Cgroup peak | Dedicated $/1k | Compute $/1k | External $/1k | Status |"
     );
     let _ = writeln!(
         md,
-        "|---|---:|---|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+        "|---|---|---|---:|---|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
     );
     for cell in cells {
         let size_col = format_size_label(cell.workload_size);
@@ -4350,8 +4531,10 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
             };
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 cell.family,
+                cell.host_hard_hash,
+                cell.workload_digest,
                 size_col,
                 lifecycle_col,
                 label,
@@ -4375,8 +4558,10 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
         } else {
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | — | — | — | — | — | — | — | — | — | — | — | {} |",
+                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | — | — | — | — | — | — | — | — | — | — | — | {} |",
                 cell.family,
+                cell.host_hard_hash,
+                cell.workload_digest,
                 size_col,
                 lifecycle_col,
                 label,
@@ -4394,9 +4579,12 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
     let _ = writeln!(md, "\n## Standings and verdicts\n");
     let _ = writeln!(
         md,
-        "| Product | Family | Size | Lifecycle | Rival | Axes | Settings | Concurrency | Builds / Allocators | Metric | Completion (Wilson 95% CI) | Verdict / Review Status |"
+        "| Product | Family | Host | Workload digest | Size | Lifecycle | Rival | Axes | Settings | Concurrency | Builds / Allocators | Metric | Completion (Wilson 95% CI) | Verdict / Review Status |"
     );
-    let _ = writeln!(md, "|---|---|---:|---|---|---|---|---:|---|---|---|---|");
+    let _ = writeln!(
+        md,
+        "|---|---|---|---|---:|---|---|---|---|---:|---|---|---|---|"
+    );
     for st in standings {
         let size_col = format_size_label(st.workload_size);
         let lifecycle_col = st.lifecycle.label();
@@ -4439,9 +4627,11 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
             };
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | `{}` | {} | {} | {} | {} | `{}` | {} | {} |",
+                "| {} | {} | `{}` | `{}` | {} | {} | `{}` | {} | {} | {} | {} | `{}` | {} | {} |",
                 st.product,
                 st.family,
+                st.host_hard_hash,
+                st.workload_digest,
                 size_col,
                 lifecycle_col,
                 st.rival_arm,
@@ -4456,9 +4646,11 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
         } else {
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | `{}` | {} | {} | {} | {} | — | — | {} |",
+                "| {} | {} | `{}` | `{}` | {} | {} | `{}` | {} | {} | {} | {} | — | — | {} |",
                 st.product,
                 st.family,
+                st.host_hard_hash,
+                st.workload_digest,
                 size_col,
                 lifecycle_col,
                 st.rival_arm,
@@ -4499,9 +4691,9 @@ fn render_best_rival_conclusions_table(md: &mut String, items: &[BestRivalConclu
     let _ = writeln!(md, "### Best-rival conclusions\n");
     let _ = writeln!(
         md,
-        "| Family | Size | Lifecycle | Axes | Settings | Concurrency | Metric | Best rival | Status |"
+        "| Family | Host | Workload digest | Size | Lifecycle | Axes | Settings | Concurrency | Metric | Best rival | Status |"
     );
-    let _ = writeln!(md, "|---|---:|---|---|---|---:|---|---|---|");
+    let _ = writeln!(md, "|---|---|---|---:|---|---|---|---:|---|---|---|");
     for item in items {
         let size_col = format_size_label(item.workload_size);
         let axes = format!(
@@ -4524,8 +4716,10 @@ fn render_best_rival_conclusions_table(md: &mut String, items: &[BestRivalConclu
         };
         let _ = writeln!(
             md,
-            "| {} | {} | {} | {} | {} | {} | `{}` | {} | {} |",
+            "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | `{}` | {} | {} |",
             item.family,
+            item.host_hard_hash,
+            item.workload_digest,
             size_col,
             item.lifecycle.label(),
             axes,
@@ -4543,9 +4737,9 @@ fn render_pareto_frontier_table(md: &mut String, items: &[ParetoFrontierConclusi
     let _ = writeln!(md, "### Feasible Pareto frontiers (>= 95% completion)\n");
     let _ = writeln!(
         md,
-        "| Family | Size | Lifecycle | Axes | Settings | Concurrency | Frontier arms | Status |"
+        "| Family | Host | Workload digest | Size | Lifecycle | Axes | Settings | Concurrency | Frontier arms | Status |"
     );
-    let _ = writeln!(md, "|---|---:|---|---|---|---:|---|---|");
+    let _ = writeln!(md, "|---|---|---|---:|---|---|---|---:|---|---|");
     for item in items {
         let size_col = format_size_label(item.workload_size);
         let axes = format!(
@@ -4570,8 +4764,10 @@ fn render_pareto_frontier_table(md: &mut String, items: &[ParetoFrontierConclusi
         };
         let _ = writeln!(
             md,
-            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} |",
             item.family,
+            item.host_hard_hash,
+            item.workload_digest,
             size_col,
             item.lifecycle.label(),
             axes,

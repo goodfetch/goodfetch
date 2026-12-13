@@ -751,7 +751,11 @@ struct PeakMetricTracker {
 impl PeakMetricTracker {
     fn record(&mut self, sample: &Metric<u64>) {
         match sample {
-            Metric::Measured(v) | Metric::Partial { value: v, .. } => {
+            Metric::Measured(v) => {
+                self.peak = Some(self.peak.map_or(*v, |p| p.max(*v)));
+            }
+            Metric::Partial { value: v, .. } => {
+                self.saw_missing_among = true;
                 self.peak = Some(self.peak.map_or(*v, |p| p.max(*v)));
             }
             absent => {
@@ -860,19 +864,25 @@ fn compute_in_flight_peak_and_violations(
     const END_INSTANT: u8 = 2;
 
     let mut sweep: Vec<(f64, u8)> = Vec::with_capacity(events.len() * 2);
+    let mut timestamp_violations: u64 = 0;
     for ev in events {
         if !ev.dispatched_at_ms.is_finite() {
+            timestamp_violations = timestamp_violations.saturating_add(1);
             continue;
         }
         let start = ev.dispatched_at_ms;
-        let end = if ev.completed_at_ms.is_finite() && ev.completed_at_ms >= start {
-            ev.completed_at_ms
-        } else {
-            start
-        };
         sweep.push((start, START));
-        if end > start {
-            sweep.push((end, END_NONZERO));
+        if !ev.completed_at_ms.is_finite() {
+            // Unterminated / timed-out request remains in-flight for subsequent dispatches.
+            continue;
+        }
+        if ev.completed_at_ms < start {
+            // Inverted completion timestamp is a pacing violation and remains in-flight.
+            timestamp_violations = timestamp_violations.saturating_add(1);
+            continue;
+        }
+        if ev.completed_at_ms > start {
+            sweep.push((ev.completed_at_ms, END_NONZERO));
         } else {
             sweep.push((start, END_INSTANT));
         }
@@ -881,7 +891,7 @@ fn compute_in_flight_peak_and_violations(
 
     let mut active: u32 = 0;
     let mut peak: u32 = 0;
-    let mut violations: u64 = 0;
+    let mut violations: u64 = timestamp_violations;
     for (_, kind) in sweep {
         match kind {
             START => {
@@ -984,6 +994,20 @@ fn evaluate_origin_pacing(
     (report, respected)
 }
 
+type FixedRateBlockKey<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    LifecycleKind,
+    &'a str,
+    Option<u64>,
+    CompileAxis,
+    GuaranteeAxis,
+    Option<&'a str>,
+    u32,
+    u32,
+);
+
 /// Evaluates per-origin pacing timestamps and fixed-rate resource/cost accounting
 /// across one or more origins with independent policies (`#4789`).
 ///
@@ -994,6 +1018,10 @@ fn evaluate_origin_pacing(
 #[expect(
     clippy::cast_precision_loss,
     reason = "verified result counts fit cleanly within f64 exact integer precision"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixed-rate evaluator keeps per-origin pacing checks and full-scope block resource accounting cohesive"
 )]
 pub fn evaluate_fixed_rate_work(
     policies: &[OriginPacingPolicy],
@@ -1035,16 +1063,30 @@ pub fn evaluate_fixed_rate_work(
         per_origin.insert(origin.to_owned(), report);
     }
 
-    let mut by_block: BTreeMap<u32, f64> = BTreeMap::new();
+    let active_trials: Vec<&Layer3TrialRecord> = trials
+        .iter()
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .collect();
+    let mut by_block: BTreeMap<FixedRateBlockKey<'_>, f64> = BTreeMap::new();
     let mut resources = TrialResourceAccumulator::default();
     let mut trial_verified = 0_u64;
 
-    for rec in trials
-        .iter()
-        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
-    {
+    for &rec in &active_trials {
         if rec.window_ms.is_finite() && rec.window_ms > 0.0 {
-            let entry = by_block.entry(rec.key.block).or_insert(0.0);
+            let block_key: FixedRateBlockKey<'_> = (
+                rec.key.campaign.as_str(),
+                rec.family.as_str(),
+                rec.key.host_id.as_str(),
+                rec.lifecycle,
+                rec.key.workload_digest.as_str(),
+                rec.key.workload_size,
+                rec.key.compile_axis,
+                rec.key.guarantee_axis,
+                rec.key.settings_profile.as_deref(),
+                rec.key.concurrency,
+                rec.key.block,
+            );
+            let entry = by_block.entry(block_key).or_insert(0.0);
             *entry = (*entry).max(rec.window_ms);
         }
         if rec.is_verified_delivery() {
@@ -1053,7 +1095,7 @@ pub fn evaluate_fixed_rate_work(
         resources.record_trial(rec);
     }
 
-    let verified_results = if trials.is_empty() {
+    let verified_results = if active_trials.is_empty() {
         dispatch_verified
     } else {
         trial_verified
@@ -1102,7 +1144,7 @@ pub fn evaluate_fixed_rate_work(
             .external_service_view(verified_results)
             .usd_per_1k_verified,
         rate_card_version: rate_card.version.clone(),
-        total_attempts: total_attempts.max(trials.len() as u64),
+        total_attempts: total_attempts.max(active_trials.len() as u64),
         verified_results,
         includes_client_processes: resources.includes_client_processes,
         all_origin_policies_respected,

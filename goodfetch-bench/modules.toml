@@ -30,6 +30,7 @@ baseline = [
     "runner",
     "schema",
     "session",
+    "stats",
     "trial_schema",
     "types",
     "valgrind",

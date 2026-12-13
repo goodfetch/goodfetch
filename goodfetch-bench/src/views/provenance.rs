@@ -60,7 +60,17 @@ pub fn is_spider_http_workload(family: &str) -> bool {
 }
 
 type CacheStatePair = (Option<PageCacheMode>, Option<DocumentCacheState>);
-type SpiderGuaranteeScope<'a> = (&'a str, GuaranteeAxis, LifecycleKind, &'a str, u32);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SpiderGuaranteeScope<'a> {
+    family: &'a str,
+    guarantee_axis: GuaranteeAxis,
+    lifecycle: LifecycleKind,
+    workload_digest: &'a str,
+    workload_size: Option<u64>,
+    settings_profile: Option<&'a str>,
+    host_hard_hash: &'a str,
+    concurrency: u32,
+}
 type VersionTrackScope<'a> = (&'a str, CompileAxis, GuaranteeAxis, u32);
 
 struct AuditAccumulator<'a> {
@@ -132,21 +142,30 @@ impl<'a> AuditAccumulator<'a> {
         }
 
         // Track Spider HTTP allocator completeness outside the provenance guard so
-        // missing allocators cannot slip through when `provenance` is omitted.
-        if base_arm.eq_ignore_ascii_case("spider")
-            && is_spider_http_workload(&rec.family)
-            && let Some(alloc) = rec.key.allocator.as_deref()
-        {
-            self.spider_http_allocators
-                .entry((
-                    rec.family.as_str(),
-                    rec.key.guarantee_axis,
-                    rec.lifecycle,
-                    rec.key.workload_digest.as_str(),
-                    rec.key.concurrency,
-                ))
-                .or_default()
-                .insert(alloc.trim().to_ascii_lowercase());
+        // missing allocators (including `allocator: None`) cannot slip through.
+        if base_arm.eq_ignore_ascii_case("spider") && is_spider_http_workload(&rec.family) {
+            let entry = self
+                .spider_http_allocators
+                .entry(SpiderGuaranteeScope {
+                    family: rec.family.as_str(),
+                    guarantee_axis: rec.key.guarantee_axis,
+                    lifecycle: rec.lifecycle,
+                    workload_digest: rec.key.workload_digest.as_str(),
+                    workload_size: rec.key.workload_size,
+                    settings_profile: rec.key.settings_profile.as_deref(),
+                    host_hard_hash: rec.key.host_id.as_str(),
+                    concurrency: rec.key.concurrency,
+                })
+                .or_default();
+            if let Some(alloc) = rec
+                .key
+                .allocator
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                entry.insert(alloc.to_ascii_lowercase());
+            }
         }
 
         let Some(prov) = &rec.provenance else {
@@ -243,19 +262,24 @@ impl<'a> AuditAccumulator<'a> {
                     .filter(|s| !s.is_empty())
             });
         if let Some(identity) = bin_key {
-            if let Some(&(prev_arm, prev_axis, prev_declared)) = self.binary_owners.get(identity) {
-                let distinct_owner = prev_arm != base_arm || prev_axis != rec.key.compile_axis;
-                if distinct_owner && !prev_declared && !prov.declared_shared_binary {
+            if let Some((prev_arm, prev_axis, prev_declared)) = self.binary_owners.get_mut(identity)
+            {
+                let distinct_owner = *prev_arm != base_arm || *prev_axis != rec.key.compile_axis;
+                if distinct_owner && (!*prev_declared || !prov.declared_shared_binary) {
+                    let prev_arm_str = *prev_arm;
+                    let prev_axis_val = *prev_axis;
                     self.push_violation(
                         ProvenanceViolationKind::UndeclaredBinaryReuse,
                         rec.key.arm.clone(),
                         rec.family.clone(),
                         format!(
-                            "undeclared binary reuse: `{identity}` was used for both `{prev_arm}:{}` and `{base_arm}:{}`",
-                            prev_axis.label(),
+                            "undeclared binary reuse: `{identity}` was used for both `{prev_arm_str}:{}` and `{base_arm}:{}`",
+                            prev_axis_val.label(),
                             rec.key.compile_axis.label()
                         ),
                     );
+                } else if !distinct_owner {
+                    *prev_declared &= prov.declared_shared_binary;
                 }
             } else {
                 self.binary_owners.insert(
@@ -410,7 +434,7 @@ impl<'a> AuditAccumulator<'a> {
                 );
             }
         }
-        if rec.key.guarantee_axis == GuaranteeAxis::Matched && !declared_set.is_empty() {
+        if rec.key.guarantee_axis == GuaranteeAxis::Matched {
             self.pair_matched_guarantees
                 .entry(join_key.clone())
                 .or_default()
@@ -600,9 +624,7 @@ impl<'a> AuditAccumulator<'a> {
         }
 
         let spider_http_allocators = std::mem::take(&mut self.spider_http_allocators);
-        for ((family, guarantee_axis, lifecycle, _, concurrency), observed) in
-            spider_http_allocators
-        {
+        for (scope, observed) in spider_http_allocators {
             let missing: Vec<&str> = SPIDER_REQUIRED_HTTP_ALLOCATORS
                 .iter()
                 .copied()
@@ -612,11 +634,16 @@ impl<'a> AuditAccumulator<'a> {
                 self.push_violation(
                     ProvenanceViolationKind::IncompleteSpiderAllocatorSet,
                     "spider",
-                    family,
+                    scope.family,
                     format!(
-                        "claimed Spider HTTP row `{family}` ({}/{}/c{concurrency}) must show all of {:?} under identical guarantees; missing {missing:?}",
-                        guarantee_axis.label(),
-                        lifecycle.label(),
+                        "claimed Spider HTTP row `{}` ({}/{}/c{}, host={}, size={:?}, settings={:?}) must show all of {:?} under identical guarantees; missing {missing:?}",
+                        scope.family,
+                        scope.guarantee_axis.label(),
+                        scope.lifecycle.label(),
+                        scope.concurrency,
+                        scope.host_hard_hash,
+                        scope.workload_size,
+                        scope.settings_profile,
                         SPIDER_REQUIRED_HTTP_ALLOCATORS
                     ),
                 );

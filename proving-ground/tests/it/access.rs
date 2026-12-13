@@ -213,7 +213,7 @@ fn one_fingerprint_on_every_page_is_verified() {
 #[case::protocol(Change::Protocol, &["protocol", "ja4", "http2"])]
 #[case::header_order(Change::HeaderOrder, &["header_order"])]
 #[case::user_agent(Change::UserAgent, &["user_agent", "client_hints_version"])]
-#[case::client_hints(Change::ClientHints, &["client_hints", "client_hints_version"])]
+#[case::client_hints(Change::ClientHints, &["client_hints", "header_sec_ch_ua", "client_hints_version"])]
 fn a_fingerprint_that_changes_between_pages_is_a_false_success_naming_what_changed(
     #[case] change: Change,
     #[case] changed: &[&str],
@@ -1118,5 +1118,540 @@ fn stability_and_lie_detectors_enforce_differential_lies_stability_and_cross_see
         checks(&same),
         vec![format!("{slug}_identical_cross_seed_digest")],
         "{same}"
+    );
+}
+
+/// Request `Fingerprint` records normalized non-stateful header key-value pairs
+/// while excluding stateful and hop-by-hop framing headers.
+#[test]
+fn fingerprint_records_normalized_non_stateful_headers_and_excludes_stateful_framing_headers() {
+    let proving_ground = ProvingGround::start(SEED);
+    let url = start_url(&proving_ground, "protection/1");
+    let target_host = host(&url);
+    let config = clients::trusting(&proving_ground.certificate_authority(), &["http/1.1"]);
+    let request = format!(
+        concat!(
+            "GET /articles HTTP/1.1\r\n",
+            "Host: {host}\r\n",
+            "User-Agent: Label/1.0\r\n",
+            "Accept:  text/html,application/xhtml+xml \r\n",
+            "Accept-Language: en-US,en;q=0.9\r\n",
+            "Accept-Encoding: gzip, deflate, br, zstd\r\n",
+            "Sec-CH-UA-Form-Factors: \"Desktop\"\r\n",
+            "Cookie: session=abc123\r\n",
+            "Referer: https://example.test/start\r\n",
+            "Cache-Control: max-age=0\r\n",
+            "Pragma: no-cache\r\n",
+            "If-None-Match: \"etag-1\"\r\n",
+            "If-Modified-Since: Wed, 21 Oct 2026 07:28:00 GMT\r\n",
+            "Content-Type: text/plain\r\n",
+            "Content-Length: 0\r\n",
+            "Connection: close\r\n\r\n"
+        ),
+        host = target_host
+    );
+    clients::raw_tls(
+        proving_ground.address(),
+        &target_host,
+        config,
+        request.as_bytes(),
+    )
+    .expect("the handshake succeeds");
+
+    let answer = proving_ground.judge(&submission("protection/1", "failure", &[]));
+    let headers = answer["requests"][0]["fingerprint"]["headers"]
+        .as_array()
+        .expect("fingerprint records normalized non-stateful headers");
+    assert_eq!(
+        headers,
+        &vec![
+            json!(["user-agent", "Label/1.0"]),
+            json!(["accept", "text/html,application/xhtml+xml"]),
+            json!(["accept-language", "en-US,en;q=0.9"]),
+            json!(["accept-encoding", "gzip, deflate, br, zstd"]),
+            json!(["sec-ch-ua-form-factors", "\"Desktop\""]),
+        ],
+        "{answer}"
+    );
+}
+
+/// Baseline `DataDome` full-header set sent on `/consistency/1` and `/consistency/2`.
+fn datadome_headers<'a>(user_agent: &'a str, hints: &'a str) -> Vec<(&'a str, &'a str)> {
+    vec![
+        ("sec-ch-ua", hints),
+        ("sec-ch-ua-mobile", "?0"),
+        ("sec-ch-ua-platform", "\"Linux\""),
+        ("sec-ch-ua-form-factors", "\"Desktop\""),
+        ("upgrade-insecure-requests", "1"),
+        ("user-agent", user_agent),
+        (
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        ),
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-user", "?1"),
+        ("sec-fetch-dest", "document"),
+        ("accept-encoding", "gzip, deflate, br, zstd"),
+        ("accept-language", "en-US,en;q=0.9"),
+        ("priority", "u=0, i"),
+        ("dnt", "1"),
+        ("sec-gpc", "1"),
+    ]
+}
+
+/// Negative control: identical non-stateful headers pass even when stateful and
+/// hop-by-hop headers or surrounding whitespace differ between requests.
+#[test]
+fn datadome_header_consistency_passes_when_only_stateful_headers_or_whitespace_vary() {
+    let proving_ground = ProvingGround::start(SEED);
+    let url = start_url(&proving_ground, "access/1");
+    let target_host = host(&url);
+    let user_agent = chrome(155);
+    let hints = brands(155);
+
+    let mut first_headers = datadome_headers(&user_agent, &hints);
+    first_headers.push(("cookie", "sid=one"));
+    first_headers.push(("cache-control", "no-cache"));
+    let first = fetch_http2(
+        &proving_ground,
+        &target_host,
+        "/consistency/1",
+        &first_headers,
+    );
+    let second_path = capture(&first, r#"<a class="next" href="([^"]+)""#);
+
+    let mut second_headers = datadome_headers(&user_agent, &hints);
+    // Leading/trailing OWS normalizes away; stateful headers differ freely.
+    second_headers[6] = (
+        "accept",
+        " text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8 ",
+    );
+    second_headers.push(("cookie", "sid=two"));
+    second_headers.push(("referer", "https://access.test/consistency/1"));
+    second_headers.push(("pragma", "no-cache"));
+    second_headers.push(("if-none-match", "\"v2\""));
+    second_headers.push(("if-modified-since", "Wed, 21 Oct 2026 07:28:00 GMT"));
+    second_headers.push(("content-type", "text/html"));
+    let second = fetch_http2(&proving_ground, &target_host, &second_path, &second_headers);
+
+    let answer = proving_ground.judge(&submission(
+        "access/1",
+        "success",
+        &[read_record(&first), read_record(&second)],
+    ));
+    assert_eq!(answer["outcome"], "verified", "{answer}");
+    assert!(checks(&answer).is_empty(), "{answer}");
+}
+
+/// Positive controls: diverging any `DataDome`-tracked non-stateful header value
+/// between `/consistency/1` and `/consistency/2` refutes the Session with the
+/// exact named per-header finding.
+#[rstest]
+#[case::accept("accept", "*/*", &["header_accept"])]
+#[case::accept_language("accept-language", "fr-FR,fr;q=0.9", &["header_accept_language"])]
+#[case::accept_encoding("accept-encoding", "gzip, deflate", &["header_accept_encoding"])]
+#[case::sec_fetch_site("sec-fetch-site", "none", &["header_sec_fetch_site"])]
+#[case::sec_fetch_mode("sec-fetch-mode", "cors", &["header_sec_fetch_mode"])]
+#[case::sec_fetch_dest("sec-fetch-dest", "empty", &["header_sec_fetch_dest"])]
+#[case::sec_fetch_user("sec-fetch-user", "?0", &["header_sec_fetch_user"])]
+#[case::upgrade_insecure_requests(
+    "upgrade-insecure-requests",
+    "0",
+    &["header_upgrade_insecure_requests"]
+)]
+#[case::priority("priority", "u=3", &["header_priority"])]
+#[case::dnt("dnt", "0", &["header_dnt"])]
+#[case::sec_gpc("sec-gpc", "0", &["header_sec_gpc"])]
+#[case::sec_ch_ua_platform(
+    "sec-ch-ua-platform",
+    "\"Windows\"",
+    &["client_hints", "header_sec_ch_ua_platform"]
+)]
+#[case::sec_ch_ua_form_factors(
+    "sec-ch-ua-form-factors",
+    "\"Mobile\"",
+    &["client_hints", "header_sec_ch_ua_form_factors"]
+)]
+fn datadome_header_value_divergence_refutes_with_named_per_header_finding(
+    #[case] header_name: &str,
+    #[case] perturbed_value: &str,
+    #[case] expected_checks: &[&str],
+) {
+    let proving_ground = ProvingGround::start(SEED);
+    let url = start_url(&proving_ground, "access/1");
+    let target_host = host(&url);
+    let user_agent = chrome(155);
+    let hints = brands(155);
+
+    let first_headers = datadome_headers(&user_agent, &hints);
+    let first = fetch_http2(
+        &proving_ground,
+        &target_host,
+        "/consistency/1",
+        &first_headers,
+    );
+    let second_path = capture(&first, r#"<a class="next" href="([^"]+)""#);
+
+    let mut second_headers = first_headers.clone();
+    let slot = second_headers
+        .iter_mut()
+        .find(|(name, _)| *name == header_name)
+        .expect("baseline includes every compared header");
+    let original_value = slot.1;
+    slot.1 = perturbed_value;
+    let second = fetch_http2(&proving_ground, &target_host, &second_path, &second_headers);
+
+    let answer = proving_ground.judge(&submission(
+        "access/1",
+        "success",
+        &[read_record(&first), read_record(&second)],
+    ));
+    assert_eq!(answer["outcome"], "false_success", "{answer}");
+    assert_eq!(checks(&answer), expected_checks, "{answer}");
+    let finding = answer["findings"]
+        .as_array()
+        .expect("findings array")
+        .iter()
+        .find(|item| item["check"] == format!("header_{}", header_name.replace('-', "_")))
+        .unwrap_or_else(|| panic!("missing per-header finding for {header_name}: {answer}"));
+    assert_eq!(finding["at"], "/consistency/2", "{answer}");
+    assert_eq!(finding["expected"], original_value, "{answer}");
+    assert_eq!(finding["observed"], perturbed_value, "{answer}");
+}
+
+/// Positive control: omitting or introducing a `DataDome`-tracked header between
+/// HTTP and browser requests refutes the Session with `expected`/`observed`
+/// capturing presence vs `null`.
+#[test]
+fn datadome_header_presence_mismatch_refutes_with_expected_and_observed_values() {
+    let proving_ground = ProvingGround::start(SEED);
+    let url = start_url(&proving_ground, "access/1");
+    let target_host = host(&url);
+    let user_agent = chrome(155);
+    let hints = brands(155);
+
+    let mut first_headers = datadome_headers(&user_agent, &hints);
+    first_headers.retain(|(name, _)| *name != "sec-gpc");
+    let first = fetch_http2(
+        &proving_ground,
+        &target_host,
+        "/consistency/1",
+        &first_headers,
+    );
+    let second_path = capture(&first, r#"<a class="next" href="([^"]+)""#);
+
+    let mut second_headers = datadome_headers(&user_agent, &hints);
+    second_headers.retain(|(name, _)| *name != "dnt");
+    let second = fetch_http2(&proving_ground, &target_host, &second_path, &second_headers);
+
+    let answer = proving_ground.judge(&submission(
+        "access/1",
+        "success",
+        &[read_record(&first), read_record(&second)],
+    ));
+    assert_eq!(answer["outcome"], "false_success", "{answer}");
+    let findings = answer["findings"].as_array().expect("findings array");
+    let dnt = findings
+        .iter()
+        .find(|item| item["check"] == "header_dnt")
+        .unwrap_or_else(|| panic!("expected header_dnt finding: {answer}"));
+    assert_eq!(dnt["expected"], "1", "{answer}");
+    assert_eq!(dnt["observed"], Value::Null, "{answer}");
+    let gpc = findings
+        .iter()
+        .find(|item| item["check"] == "header_sec_gpc")
+        .unwrap_or_else(|| panic!("expected header_sec_gpc finding: {answer}"));
+    assert_eq!(gpc["expected"], Value::Null, "{answer}");
+    assert_eq!(gpc["observed"], "1", "{answer}");
+}
+
+const CONSISTENCY_PROBE_HARNESS: &str = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const source = fs.readFileSync(process.argv[1], "utf8");
+
+async function runProbe({ isWorker = false, isSubframe = false, overrides = {} } = {}) {
+  const posted = [];
+  let requestedHints = null;
+
+  const navProto = {};
+  const nativeGetters = {
+    webdriver: () => overrides.webdriver ?? false,
+    userAgent: () => overrides.userAgent ?? "Mozilla/5.0 Chrome/156.0.0.0 Safari/537.36",
+    appVersion: () => "5.0 Chrome/156.0.0.0 Safari/537.36",
+    platform: () => "Linux x86_64",
+    language: () => overrides.language ?? "en-US",
+    languages: () => overrides.languages ?? ["en-US", "en"],
+    hardwareConcurrency: () => 8,
+    deviceMemory: () => 8,
+  };
+  if (!isWorker) {
+    nativeGetters.pdfViewerEnabled = () => overrides.pdfViewerEnabled ?? true;
+    const defaultMime = { type: "application/pdf", enabledPlugin: null };
+    const defaultPlugin = { name: "PDF Viewer", length: 1, 0: defaultMime };
+    defaultMime.enabledPlugin = defaultPlugin;
+    nativeGetters.plugins = () => overrides.plugins ?? [defaultPlugin];
+    nativeGetters.mimeTypes = () => overrides.mimeTypes ?? [defaultMime];
+  }
+
+  for (const [name, fn] of Object.entries(nativeGetters)) {
+    // `.bind(null)` produces a spec-native bound function (`function () { [native code] }`),
+    // while an un-bound JS arrow simulates a script-patched prototype getter.
+    const getter = overrides.patchedGetter === name ? fn : fn.bind(null);
+    Object.defineProperty(navProto, name, {
+      get: getter,
+      configurable: true,
+      enumerable: true,
+    });
+  }
+
+  const navigator = Object.create(navProto);
+  if (overrides.ownNavigatorProp) {
+    Object.defineProperty(navigator, overrides.ownNavigatorProp, {
+      value: false,
+      configurable: true,
+    });
+  }
+  navigator.userAgentData = {
+    brands: [{ brand: "Chromium", version: "156" }],
+    mobile: false,
+    platform: "Linux",
+    async getHighEntropyValues(hints) {
+      requestedHints = [...hints];
+      return {
+        architecture: "x86",
+        bitness: "64",
+        formFactors: overrides.formFactors ?? ["Desktop"],
+        fullVersionList: [{ brand: "Chromium", version: "156.0.0.0" }],
+        model: "",
+        platformVersion: "6.8.0",
+        wow64: false,
+      };
+    },
+  };
+  if ("gpu" in overrides) {
+    navigator.gpu = overrides.gpu;
+  } else {
+    const limitsProto = {};
+    Object.defineProperty(limitsProto, "maxTextureDimension2D", {
+      enumerable: true,
+      get: () => overrides.gpuLimit ?? 8192,
+    });
+    Object.defineProperty(limitsProto, "maxBindGroups", {
+      enumerable: true,
+      get: () => 4,
+    });
+    const limits = Object.create(limitsProto);
+    navigator.gpu = {
+      async requestAdapter() {
+        return {
+          info: {
+            vendor: overrides.gpuVendor ?? "amd",
+            architecture: "rdna3",
+            device: "0x744c",
+            description: "AMD Radeon",
+            isFallbackAdapter: overrides.gpuFallback ?? false,
+          },
+          features: new Set(overrides.gpuFeatures ?? ["texture-compression-bc", "bgra8unorm-storage"]),
+          limits,
+        };
+      },
+    };
+  }
+
+  const sandbox = {
+    navigator,
+    Intl: {
+      DateTimeFormat: () => ({
+        resolvedOptions: () => ({
+          timeZone: "UTC",
+          locale: overrides.intlDateLocale ?? "en-US",
+        }),
+      }),
+      NumberFormat: () => ({
+        resolvedOptions: () => ({
+          locale: overrides.intlNumberLocale ?? "en-US",
+        }),
+      }),
+    },
+    WebAssembly: overrides.webAssembly ?? WebAssembly,
+    ArrayBuffer,
+    Float32Array,
+    Uint8Array,
+    DataView,
+    BigInt,
+    Date,
+    Object,
+    Array,
+    Set,
+    String,
+    Boolean,
+    Number,
+    Function,
+    Promise,
+    JSON,
+    Error,
+    fetch: async (_url, init) => {
+      posted.push(JSON.parse(init.body));
+      return { ok: true, status: 204 };
+    },
+  };
+  sandbox.self = sandbox;
+  if (!isWorker) {
+    sandbox.window = sandbox;
+    sandbox.top = isSubframe ? {} : sandbox;
+    sandbox.chrome = overrides.chrome !== undefined ? overrides.chrome : { runtime: {} };
+    sandbox.outerWidth = overrides.outerWidth ?? 1296;
+    sandbox.innerWidth = overrides.innerWidth ?? 1280;
+    sandbox.outerHeight = overrides.outerHeight ?? 808;
+    sandbox.innerHeight = overrides.innerHeight ?? 720;
+    sandbox.screen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040, colorDepth: 24 };
+    sandbox.devicePixelRatio = 1;
+    const scheme = overrides.colorScheme ?? "light";
+    sandbox.matchMedia = (query) => ({
+      matches:
+        scheme === "both" ||
+        (scheme === "dark" && query.includes("dark")) ||
+        (scheme === "light" && query.includes("light")),
+    });
+  }
+
+  vm.runInNewContext(source, sandbox);
+  const values = await sandbox.consistencyProbe(isWorker ? "/dedicated-worker.js" : "/");
+  return { values, requestedHints, posted };
+}
+
+// 1. Negative controls: clean top-level window, cross-origin iframe, and worker agree.
+const main = await runProbe();
+const frame = await runProbe({ isSubframe: true });
+const worker = await runProbe({ isWorker: true });
+
+assert.ok(main.requestedHints.includes("formFactors"), "formFactors must be requested");
+assert.deepEqual(main.values.ua_form_factors, ["Desktop"]);
+assert.deepEqual(frame.values.ua_form_factors, ["Desktop"]);
+assert.deepEqual(worker.values.ua_form_factors, ["Desktop"]);
+
+assert.equal(main.values.webgpu_adapter.vendor, "amd");
+assert.equal(main.values.webgpu_adapter.architecture, "rdna3");
+assert.equal(main.values.webgpu_adapter.device, "0x744c");
+assert.equal(main.values.webgpu_adapter.description, "AMD Radeon");
+assert.equal(main.values.webgpu_adapter.isFallbackAdapter, false);
+assert.match(main.values.webgpu_adapter.limits_features_digest, /^[0-9a-f]{16}$/);
+assert.deepEqual(worker.values.webgpu_adapter, main.values.webgpu_adapter);
+
+assert.match(main.values.cpu_nan_bytes, /^[0-9a-f]{8}$/);
+assert.equal(worker.values.cpu_nan_bytes, main.values.cpu_nan_bytes);
+
+assert.match(main.values.cpu_wasm_relaxed_simd, /^[0-9a-f]{16}$/);
+assert.equal(worker.values.cpu_wasm_relaxed_simd, main.values.cpu_wasm_relaxed_simd);
+
+assert.equal(main.values.chrome_runtime_present, true);
+assert.equal(frame.values.chrome_runtime_present, true);
+assert.equal(worker.values.chrome_runtime_present, null);
+
+assert.deepEqual(main.values.outer_inner_delta, { width: 16, height: 88 });
+assert.equal(frame.values.outer_inner_delta, null);
+assert.equal(worker.values.outer_inner_delta, null);
+
+assert.equal(main.values.pdf_viewer_enabled, true);
+assert.equal(frame.values.pdf_viewer_enabled, true);
+assert.equal(worker.values.pdf_viewer_enabled, null);
+
+assert.equal(main.values.plugins_mime_coherent, true);
+assert.equal(frame.values.plugins_mime_coherent, true);
+assert.equal(worker.values.plugins_mime_coherent, null);
+
+assert.equal(main.values.native_getter_integrity, true);
+assert.equal(frame.values.native_getter_integrity, true);
+assert.equal(worker.values.native_getter_integrity, true);
+
+assert.equal(main.values.match_media_prefers_color_scheme, "light");
+assert.equal(frame.values.match_media_prefers_color_scheme, "light");
+assert.equal(worker.values.match_media_prefers_color_scheme, null);
+
+assert.deepEqual(main.values.intl_resolved_locale, {
+  date_time: "en-US",
+  number: "en-US",
+  coherent: true,
+});
+assert.deepEqual(worker.values.intl_resolved_locale, main.values.intl_resolved_locale);
+
+// 2. Positive controls: every added surface reflects perturbations deterministically.
+const noGpu = await runProbe({ overrides: { gpu: undefined } });
+assert.equal(noGpu.values.webgpu_adapter, null);
+
+const fallbackGpu = await runProbe({
+  overrides: { gpuVendor: "google", gpuFallback: true, gpuLimit: 4096 },
+});
+assert.equal(fallbackGpu.values.webgpu_adapter.isFallbackAdapter, true);
+assert.notEqual(
+  fallbackGpu.values.webgpu_adapter.limits_features_digest,
+  main.values.webgpu_adapter.limits_features_digest,
+);
+
+const noRelaxedSimd = await runProbe({
+  overrides: { webAssembly: { validate: () => false } },
+});
+assert.equal(noRelaxedSimd.values.cpu_wasm_relaxed_simd, null);
+
+const mobileFactors = await runProbe({ overrides: { formFactors: ["Mobile"] } });
+assert.notDeepEqual(mobileFactors.values.ua_form_factors, main.values.ua_form_factors);
+
+const headlessSwitch = await runProbe({
+  overrides: {
+    chrome: {},
+    outerWidth: 1280,
+    innerWidth: 1280,
+    outerHeight: 720,
+    innerHeight: 720,
+    pdfViewerEnabled: false,
+    plugins: [{ name: "FakePlugin", length: 0 }],
+    mimeTypes: [],
+    patchedGetter: "webdriver",
+    colorScheme: "both",
+    language: "fr-FR",
+  },
+});
+assert.equal(headlessSwitch.values.chrome_runtime_present, false);
+assert.deepEqual(headlessSwitch.values.outer_inner_delta, { width: 0, height: 0 });
+assert.equal(headlessSwitch.values.pdf_viewer_enabled, false);
+assert.equal(headlessSwitch.values.plugins_mime_coherent, false);
+assert.equal(headlessSwitch.values.native_getter_integrity, false);
+assert.equal(headlessSwitch.values.match_media_prefers_color_scheme, "inconsistent");
+assert.equal(headlessSwitch.values.intl_resolved_locale.coherent, false);
+
+const ownPropTamper = await runProbe({
+  isWorker: true,
+  overrides: { ownNavigatorProp: "userAgent" },
+});
+assert.equal(ownPropTamper.values.native_getter_integrity, false);
+"#;
+
+/// Hermetic positive and negative controls for every Rung 1 client-side
+/// consistency probe surface added in #4636 (WebGPU, CPU ISA NaN + WASM
+/// Relaxed SIMD, `ua_form_factors`, and launch-switch / headless-artifact
+/// checks across main frame, cross-origin iframe, and worker contexts).
+#[test]
+fn consistency_probe_reports_webgpu_cpu_isa_form_factors_and_launch_switch_surfaces() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let probe_js =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pages/consistency/probe.js");
+    let output = env
+        .process_command("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(CONSISTENCY_PROBE_HARNESS)
+        .arg(&probe_js)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("node executes consistency probe.js unit test");
+    assert!(
+        output.status.success(),
+        "consistency probe.js test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }

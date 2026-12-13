@@ -2,7 +2,7 @@
 
 Committed results leave the engine through sinks (PostgreSQL, S3-compatible stores, GCS, Azure Blob, signed webhooks) and exports (JSON, JSONL, CSV, XLSX, XML, Parquet). Every delivery carries a stable delivery ID and the run epoch and is retried with backoff. Where the destination can compare and set (PostgreSQL through a fencing table, object stores that support conditional writes) the write is exactly-once and a stale epoch is rejected, as ADR 0003 requires. Webhooks are at-least-once: the receiver deduplicates on the delivery ID and rejects a run epoch lower than the highest it has seen, which the documentation and the webhook signature make explicit. Object stores without conditional writes put the delivery ID and run epoch in each object key, so a retry rewrites the same object and a stale copy writes beside, never over, the current one. Decided in [Adopt collection decisions](https://github.com/goodfetch/goodfetch/issues/71).
 
-Competitor evidence: [storage and sinks research](https://github.com/goodfetch/goodfetch/blob/research/storage-sinks-competitors/rnd/research/2026-10-10-storage-sinks-competitors.md).
+Competitor evidence: [storage and sinks research](https://github.com/goodfetch/goodfetch/blob/bd89db8cb866114fa4481627511ead02723f1441/rnd/research/2026-10-10-storage-sinks-competitors.md).
 
 ## Considered Options
 

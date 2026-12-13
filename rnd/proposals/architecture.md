@@ -94,7 +94,7 @@ An autonomous workflow without crawling also has durable activations: start, ste
 - Crawl completion computed on active requests + leases + delays + known discovery producers. An "empty queue" message does not prove that a producer will not discover anything more.
 - Bounded quotas and queues; stop or suspend discovery when storage or output saturates.
 
-The reuse of an existing queue and its resume mode are explicit: the default does not purge the state of a resumed run. The Crawlee/Spider lessons, including the gap between a visits disk and a durable frontier, are sourced in the [collection matrix](../research/2026-10-07-crawl-capability-matrix.md).
+The reuse of an existing queue and its resume mode are explicit: the default does not purge the state of a resumed run. The Crawlee/Spider lessons, including the gap between a visits disk and a durable frontier, are sourced in the [collection matrix](../research/competition/archive/2026-10-07-crawl-capability-matrix.md).
 
 ### 3.2 Claim protocol
 
@@ -196,13 +196,13 @@ On a **read-only** sample or a fixture without external effects, compare HTTP an
 
 A recipe without completeness oracles can only learn technical compatibility or heuristic confidence, explicitly displayed. Learned information has a scope, a duration and invalidation events. Mutating tasks are not executed in duplicate to compare backends.
 
-Prior art sources and gaps: [AdaptivePlaywrightCrawler](https://github.com/apify/crawlee/blob/v3.18.2/packages/playwright-crawler/src/internals/adaptive-playwright-crawler.ts), [Crawlee/Spider matrix](../research/2026-10-07-crawl-capability-matrix.md).
+Prior art sources and gaps: [AdaptivePlaywrightCrawler](https://github.com/apify/crawlee/blob/v3.18.2/packages/playwright-crawler/src/internals/adaptive-playwright-crawler.ts), [Crawlee/Spider matrix](../research/competition/archive/2026-10-07-crawl-capability-matrix.md).
 
 ### 5.4 Placement, batching and page helper
 
 The worker sends grouped operations when dependencies, expected state and time limit are known. A decision based on a new observation remains a batch boundary. Journal the operations and validate their result; a batch is not a transaction on the site.
 
-A small JavaScript helper in the browser's isolated context, or an optional extension, can perform snapshots and local operations. It is neither the source of truth of the frontier nor a second durable executor. A main runtime in an extension, à la Stagehand v4, is a topology alternative: separate qualification of distribution, multi-context, lifecycle, protocol, batching and cost. The evaluation compares workers placed at equal distances from the browser, not simply Rust versus TypeScript. [Stagehand architecture](https://github.com/browserbase/stagehand/blob/main/CONTRIBUTING.md), [protocol](https://github.com/browserbase/stagehand/blob/main/packages/protocol/README.md), [published latency experiment and limits](../research/2026-10-07-stagehand-cdp-latency.md).
+A small JavaScript helper in the browser's isolated context, or an optional extension, can perform snapshots and local operations. It is neither the source of truth of the frontier nor a second durable executor. A main runtime in an extension, à la Stagehand v4, is a topology alternative: separate qualification of distribution, multi-context, lifecycle, protocol, batching and cost. The evaluation compares workers placed at equal distances from the browser, not simply Rust versus TypeScript. [Stagehand architecture](https://github.com/browserbase/stagehand/blob/main/CONTRIBUTING.md), [protocol](https://github.com/browserbase/stagehand/blob/main/packages/protocol/README.md), [published latency experiment and limits](../research/performance-and-benchmarks/archive/2026-10-07-stagehand-cdp-latency.md).
 
 ## 6. Plans, user code and agents
 
@@ -264,7 +264,7 @@ The critical validator is defined before the repair. An AI proposal cannot remov
 | Plan | Qualified parameterized plan and alternatives | Workflow version, expected structure, backend/capabilities, identity contract and tests; drift/regression invalidates |
 | Data | Extracted result, possibly HTTP response | Request + identity scope + schema/pipeline; explicit freshness/TTL, bypass and revalidation |
 
-Secrets are not visible cache keys. Sensitive scopes use internal identifiers and access separation; no implicit pooling between tenants/accounts. Caches are local/self-hostable, exportable when permitted, inspectable and invalidatable. Their availability does not require Browserbase or Goodfetch cloud. Comparison of competing caches: [agent matrix](../research/2026-10-07-agent-capability-matrix.md).
+Secrets are not visible cache keys. Sensitive scopes use internal identifiers and access separation; no implicit pooling between tenants/accounts. Caches are local/self-hostable, exportable when permitted, inspectable and invalidatable. Their availability does not require Browserbase or Goodfetch cloud. Comparison of competing caches: [agent matrix](../research/competition/archive/2026-10-07-agent-capability-matrix.md).
 
 ### 7.3 Self-repair cycle
 
@@ -299,7 +299,7 @@ A repair in progress can unblock an attempt of the run with an event and a pinne
 - **Public API**: HTTPS REST for durable resources/actions, SSE for events and progress resumable by cursor; artifacts via authorized upload/download. A launched run remains inspectable if the connection disappears.
 - **MCP**: adapter of the public contract, stdio and Streamable HTTP conforming to the negotiated version. The MCP protocol and the Goodfetch private RPC are not assumed to have identical semantics.
 
-The current MCP protocol consulted is 2026-07-28; its per-request version/capabilities rules and the absence of server-initiated JSON-RPC requests are not replaced by the private bidirectional handshake. Older revisions require their own adaptation. [MCP transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports), [platform options](../research/2026-10-07-product-platform-options.md).
+The current MCP protocol consulted is 2026-07-28; its per-request version/capabilities rules and the absence of server-initiated JSON-RPC requests are not replaced by the private bidirectional handshake. Older revisions require their own adaptation. [MCP transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports), [platform options](../research/market-and-cloud/archive/2026-10-07-product-platform-options.md).
 
 Clients request a projection, pagination and a cursor rather than receiving all pages and screenshots on each poll. Typed and compatible errors, unknown fields supported according to version, mandatory capability validated before dispatch. Backpressure/cancellation and connection loss have cross-SDK contract tests.
 
@@ -307,7 +307,7 @@ The local daemon's HTTP API listens on loopback, uses a per-user local credentia
 
 ### 8.2 Web and macOS
 
-**Proposed React/shadcn console with Vite**: operational SPA, served by the local daemon or by a CDN in the cloud, consuming API/SSE. This surface does not require SSR to inspect runs. Next.js remains an option for the public site/docs or a concrete SSR/BFF need; its static export is also possible. No scheduler/secret provider/driver is reimplemented in the frontend. [Sourced options](../research/2026-10-07-product-platform-options.md).
+**Proposed React/shadcn console with Vite**: operational SPA, served by the local daemon or by a CDN in the cloud, consuming API/SSE. This surface does not require SSR to inspect runs. Next.js remains an option for the public site/docs or a concrete SSR/BFF need; its static export is also possible. No scheduler/secret provider/driver is reimplemented in the frontend. [Sourced options](../research/market-and-cloud/archive/2026-10-07-product-platform-options.md).
 
 **Native macOS app**: SwiftUI for navigation/views, AppKit for the necessary system integrations, engine as a common sidecar/daemon. Start/stop control, Keychain for local references/credentials, file selection, native notifications and keyboard commands. Work can survive the closing of a window depending on an explicit mode. Signed/notarized packaging and update lifecycle qualified; permanent background launch enabled explicitly according to the macOS mechanism. No mandatory FFI binding as long as a measurement does not demonstrate its usefulness.
 

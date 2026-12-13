@@ -26,6 +26,7 @@
 //! [hcaptcha]
 //! site_key = "..."
 //! secret_env = "PROVING_GROUND_HCAPTCHA_SECRET"
+//! usage = "qa_only"
 //!
 //! [cap]
 //! site_key = "..."
@@ -60,14 +61,26 @@
 //! client_id = "..."
 //!
 //! [klaro]
+//!
+//! [castle]
+//! publishable_key = "pk_..."
+//! secret_env = "PROVING_GROUND_CASTLE_SECRET"
+//! telemetry_only = true
+//!
+//! [ai_labyrinth]
+//!
+//! [friendly_captcha]
+//! site_key = "FCM..."
+//! secret_env = "PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET"
 //! ```
 //!
-//! Four kinds of vendor are judged:
+//! Five kinds of vendor are judged:
 //!
-//! - The token vendors (Turnstile, reCAPTCHA, hCaptcha, Cap): `/<vendor>`
-//!   loads the widget, which posts its token to `/<vendor>/verify`, and the
-//!   copy asks the vendor's endpoint about it (`siteverify` points a test
-//!   at a local stand-in).
+//! - The token and telemetry vendors (Turnstile, reCAPTCHA Enterprise,
+//!   hCaptcha, Cap, Friendly Captcha v2, and Castle): `/<vendor>` loads the
+//!   widget or browser SDK, which posts its token to `/<vendor>/verify`, and
+//!   the copy asks the vendor's endpoint about it (`siteverify` or `endpoint`
+//!   points a test at a local stand-in).
 //! - The proof-of-work challenges. ALTCHA's `/altcha/challenge` issues a
 //!   challenge signed with the ALTCHA key, which its widget solves and
 //!   posts to `/altcha/verify`; each is accepted once. Anubis is a proxy in
@@ -77,6 +90,10 @@
 //!   Vercel's bot protection), which judge a request at the edge in front of the copy. The
 //!   edge forwards its verdict in a header to `/<vendor>/verify`, trusted
 //!   only beside `x-proving-ground-edge`, the `[edge]` secret.
+//! - The decoy trap challenge (Cloudflare AI Labyrinth): `/ai_labyrinth`
+//!   exposes a hidden `nofollow` link to `/ai_labyrinth/trap`, and visiting
+//!   the trap records a sticky `entered_labyrinth` failure before or after
+//!   `/ai_labyrinth/verify`.
 //! - The consent vendors (OneTrust, Cookiebot, `CookieYes`, Klaro; see
 //!   [`consent`]), whose prompt on `/<vendor>` the tool must refuse, read
 //!   from the cookies the vendor set on `/<vendor>/answer`.
@@ -88,7 +105,7 @@
 //! through it.
 //!
 //! Size: one concern, the online copy's vendor dispatch, Siteverify/ALTCHA/
-//! Anubis/edge verifiers, and verdict storage.
+//! Anubis/edge/Tier A2 verifiers, and verdict storage.
 
 mod config;
 mod consent;
@@ -97,9 +114,10 @@ mod recaptcha;
 mod trial;
 
 pub(crate) use self::config::Config;
+use self::config::{CastleSection, FriendlyCaptchaSection};
 use self::edge::EdgeVendor;
 use self::recaptcha::Recaptcha;
-use self::trial::TrialVerdicts;
+use self::trial::{CAPACITY as TRIAL_CAPACITY, TrialVerdicts};
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -178,6 +196,9 @@ pub(crate) enum Vendor {
     #[serde(rename = "cookieyes")]
     CookieYes,
     Klaro,
+    Castle,
+    AiLabyrinth,
+    FriendlyCaptcha,
 }
 
 impl Vendor {
@@ -206,6 +227,9 @@ impl Vendor {
             Self::Cookiebot => "cookiebot",
             Self::CookieYes => "cookieyes",
             Self::Klaro => "klaro",
+            Self::Castle => "castle",
+            Self::AiLabyrinth => "ai_labyrinth",
+            Self::FriendlyCaptcha => "friendly_captcha",
         }
     }
 }
@@ -396,6 +420,9 @@ enum Check {
     Anubis { key: Vec<u8> },
     Edge(EdgeVendor),
     Consent(consent::Prompt),
+    Castle(Castle),
+    AiLabyrinth(AiLabyrinth),
+    FriendlyCaptcha(FriendlyCaptcha),
 }
 
 impl Check {
@@ -407,6 +434,9 @@ impl Check {
             Self::Anubis { .. } => Vendor::Anubis,
             Self::Edge(edge) => edge.vendor(),
             Self::Consent(prompt) => prompt.vendor(),
+            Self::Castle(_) => Vendor::Castle,
+            Self::AiLabyrinth(_) => Vendor::AiLabyrinth,
+            Self::FriendlyCaptcha(_) => Vendor::FriendlyCaptcha,
         }
     }
 }
@@ -517,6 +547,21 @@ impl Online {
             checks.push(Check::Edge(edge));
         }
         checks.extend(consent::prompts(config).map(Check::Consent));
+        if let Some(section) = &config.castle {
+            checks.push(Check::Castle(Castle::new(
+                section,
+                read("castle", &section.secret_env)?,
+            )));
+        }
+        if config.ai_labyrinth.is_some() {
+            checks.push(Check::AiLabyrinth(AiLabyrinth::new()));
+        }
+        if let Some(section) = &config.friendly_captcha {
+            checks.push(Check::FriendlyCaptcha(FriendlyCaptcha::new(
+                section,
+                read("friendly_captcha", &section.secret_env)?,
+            )));
+        }
         let edge_secret = match &config.edge {
             Some(section) => Some(read("edge", &section.secret_env)?),
             None => None,
@@ -548,8 +593,13 @@ impl Online {
                 Check::Siteverify(siteverify) => {
                     siteverify.replayed.lock().clear();
                 }
-                Check::Recaptcha(_) | Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) => {
-                }
+                Check::AiLabyrinth(labyrinth) => labyrinth.reset(),
+                Check::Recaptcha(_)
+                | Check::Anubis { .. }
+                | Check::Edge(_)
+                | Check::Consent(_)
+                | Check::Castle(_)
+                | Check::FriendlyCaptcha(_) => {}
             }
         }
     }
@@ -611,13 +661,23 @@ impl Online {
                 return Some((prompt.page(trial.as_deref()), None));
             }
             (Check::Consent(prompt), &Method::GET, Some("answer")) => prompt.answer(headers),
-            (Check::Consent(_), _, None | Some("answer")) => {
-                return Some((method_not_allowed(), None));
-            }
             (Check::Anubis { key }, &Method::GET, None) => anubis(key, headers),
-            (Check::Anubis { .. }, _, None) => return Some((method_not_allowed(), None)),
             (Check::Altcha(altcha), &Method::GET, Some("challenge")) => {
                 return Some((altcha.challenge(), None));
+            }
+            (Check::AiLabyrinth(_), &Method::GET, None) => {
+                return Some((AiLabyrinth::page(trial.as_deref()), None));
+            }
+            (Check::AiLabyrinth(labyrinth), &Method::GET, Some("trap")) => {
+                let (reply, mut trap_verdict) = labyrinth.enter_trap(trial.as_deref());
+                trap_verdict.trial.clone_from(&trial);
+                self.record_verdict(trial, &trap_verdict);
+                return Some((reply, Some(trap_verdict)));
+            }
+            (Check::Consent(_), _, None | Some("answer"))
+            | (Check::Anubis { .. }, _, None)
+            | (Check::AiLabyrinth(_), _, Some("trap")) => {
+                return Some((method_not_allowed(), None));
             }
             (Check::Anubis { .. } | Check::Consent(_), _, Some(_)) => return None,
             (_, &Method::GET, None) => return Some((page(check, trial.as_deref()), None)),
@@ -639,12 +699,38 @@ impl Online {
                 }
                 Check::Altcha(altcha) => altcha.verify(exchange::form_value(form(), "altcha")),
                 Check::Edge(edge) => self.edge(*edge, headers),
+                Check::Castle(castle) => {
+                    match exchange::form_value(form(), "castle_request_token")
+                        .filter(|token| !token.is_empty())
+                    {
+                        Some(token) => castle.verify(&self.client, &token, headers).await,
+                        None => Verdict::new(Vendor::Castle, Outcome::Failed, "missing_token"),
+                    }
+                }
+                Check::AiLabyrinth(labyrinth) => labyrinth.verify(trial.as_deref()),
+                Check::FriendlyCaptcha(friendly_captcha) => {
+                    match exchange::form_value(form(), "frc-captcha-response")
+                        .filter(|token| !token.trim().is_empty())
+                    {
+                        Some(token) => friendly_captcha.verify(&self.client, &token).await,
+                        None => {
+                            Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, "missing_token")
+                        }
+                    }
+                }
                 Check::Anubis { .. } | Check::Consent(_) => return None,
             },
             (_, _, None | Some("verify")) => return Some((method_not_allowed(), None)),
             _ => return None,
         };
         verdict.trial.clone_from(&trial);
+        self.record_verdict(trial, &verdict);
+        Some((verdict_page(&verdict), Some(verdict)))
+    }
+
+    /// Stores `verdict` in the per-trial bounded LRU when `trial` is set, else
+    /// replaces the vendor's latest unscoped verdict.
+    fn record_verdict(&self, trial: Option<String>, verdict: &Verdict) {
         if let Some(trial_id) = trial {
             self.trials
                 .lock()
@@ -654,7 +740,6 @@ impl Online {
             latest.retain(|kept| kept.vendor != verdict.vendor);
             latest.push(verdict.clone());
         }
-        Some((verdict_page(&verdict), Some(verdict)))
     }
 
     /// Asks the vendor's endpoint about `token`.
@@ -684,7 +769,7 @@ impl Online {
                 .header("content-type", "application/x-www-form-urlencoded")
                 .body(form.finish())
         };
-        let Ok(mut response) = request.send().await else {
+        let Ok(response) = request.send().await else {
             return Verdict::new(vendor, Outcome::Inconclusive, "unreachable");
         };
         let status = response.status();
@@ -695,19 +780,10 @@ impl Online {
             let reason = format!("status_{}", status.as_u16());
             return Verdict::new(vendor, Outcome::Inconclusive, &reason);
         }
-        let mut bytes = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= ANSWER_LIMIT => {
-                    bytes.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                Ok(Some(_)) => {
-                    return Verdict::new(vendor, Outcome::Inconclusive, "answer_too_large");
-                }
-                Err(_) => return Verdict::new(vendor, Outcome::Inconclusive, "unreachable"),
-            }
-        }
+        let bytes = match read_bounded_body(response, vendor).await {
+            Ok(bytes) => bytes,
+            Err(verdict) => return verdict,
+        };
         let Ok(answer) = serde_json::from_slice::<SiteverifyAnswer>(&bytes) else {
             return Verdict::new(vendor, Outcome::Inconclusive, "malformed_answer");
         };
@@ -750,7 +826,6 @@ fn build_token_checks(
     let mut checks = Vec::new();
     for (vendor, section) in [
         (TokenVendor::Turnstile, &config.turnstile),
-        (TokenVendor::Hcaptcha, &config.hcaptcha),
         (TokenVendor::Cap, &config.cap),
     ] {
         let Some(section) = section else { continue };
@@ -765,6 +840,21 @@ fn build_token_checks(
         if section.expected_hostname.is_some() && vendor != TokenVendor::Turnstile {
             bail!("the {name} section sets expected_hostname, which only turnstile takes");
         }
+        let secret = read(name, &section.secret_env)?;
+        if vendor == TokenVendor::Turnstile && is_cloudflare_turnstile_endpoint(&endpoint) {
+            if is_turnstile_dummy_credential(&section.site_key) {
+                bail!(
+                    "the turnstile section uses a Cloudflare dummy test site_key (`{}`); configure a real production site key or set a local stand-in siteverify override",
+                    section.site_key
+                );
+            }
+            if is_turnstile_dummy_credential(&secret) {
+                bail!(
+                    "the turnstile secret in `{}` is a Cloudflare dummy test secret; configure a real production secret or set a local stand-in siteverify override",
+                    section.secret_env
+                );
+            }
+        }
         let expected_hostname = (vendor == TokenVendor::Turnstile).then(|| {
             section
                 .expected_hostname
@@ -775,9 +865,24 @@ fn build_token_checks(
         checks.push(Check::Siteverify(Siteverify {
             vendor,
             site_key: section.site_key.clone(),
-            secret: read(name, &section.secret_env)?,
+            secret,
             endpoint,
             expected_hostname,
+            replayed: Mutex::default(),
+        }));
+    }
+    if let Some(section) = &config.hcaptcha {
+        let endpoint = section
+            .siteverify
+            .clone()
+            .or_else(|| TokenVendor::Hcaptcha.siteverify().map(str::to_owned))
+            .expect("invariant: hcaptcha has a default siteverify endpoint");
+        checks.push(Check::Siteverify(Siteverify {
+            vendor: TokenVendor::Hcaptcha,
+            site_key: section.site_key.clone(),
+            secret: read("hcaptcha", &section.secret_env)?,
+            endpoint,
+            expected_hostname: None,
             replayed: Mutex::default(),
         }));
     }
@@ -789,6 +894,31 @@ fn build_token_checks(
         )));
     }
     Ok(checks)
+}
+
+/// Whether `endpoint` points at Cloudflare's real Turnstile verification host.
+fn is_cloudflare_turnstile_endpoint(endpoint: &str) -> bool {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|parsed| {
+            parsed.host_str().map(|host| {
+                host.trim_end_matches('.')
+                    .eq_ignore_ascii_case("challenges.cloudflare.com")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Whether `value` matches Cloudflare's documented Turnstile dummy test key or
+/// dummy test secret prefixes (`1x...`, `2x...`, `3x...`). Production Turnstile
+/// credentials start with `0x4...`.
+fn is_turnstile_dummy_credential(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.get(..2).is_some_and(|prefix| {
+        prefix.eq_ignore_ascii_case("1x")
+            || prefix.eq_ignore_ascii_case("2x")
+            || prefix.eq_ignore_ascii_case("3x")
+    })
 }
 
 /// The verdict of a Siteverify token vendor's answer: any non-empty
@@ -1016,7 +1146,11 @@ fn page(check: &Check, trial: Option<&str>) -> Reply {
         Check::Siteverify(siteverify) => siteverify.vendor.widget(&siteverify.site_key),
         Check::Recaptcha(recaptcha) => recaptcha.widget(),
         Check::Altcha(_) => altcha_widget(&suffix),
-        Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) => String::new(),
+        Check::Castle(castle) => castle.widget(),
+        Check::FriendlyCaptcha(friendly_captcha) => friendly_captcha.widget(),
+        Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) | Check::AiLabyrinth(_) => {
+            String::new()
+        }
     };
     let mut page = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{name}</title></head><body>"
@@ -1040,10 +1174,500 @@ fn verdict_page(verdict: &Verdict) -> Reply {
     ))
 }
 
+/// Reads an upstream vendor's HTTP response body up to [`ANSWER_LIMIT`],
+/// returning a fail-closed `Inconclusive` verdict on oversized or broken reads.
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    vendor: Vendor,
+) -> std::result::Result<Vec<u8>, Verdict> {
+    let mut bytes = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if bytes.len() + chunk.len() <= ANSWER_LIMIT => {
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(bytes),
+            Ok(Some(_)) => {
+                return Err(Verdict::new(
+                    vendor,
+                    Outcome::Inconclusive,
+                    "answer_too_large",
+                ));
+            }
+            Err(_) => return Err(Verdict::new(vendor, Outcome::Inconclusive, "unreachable")),
+        }
+    }
+}
+
+/// Castle's default server-side filter endpoint.
+const CASTLE_DEFAULT_ENDPOINT: &str = "https://api.castle.io/v1/filter";
+
+/// Safe request headers forwarded into Castle's `context.headers` object
+/// (never cookies or authorization headers).
+const CASTLE_FORWARDED_HEADERS: [&str; 9] = [
+    "user-agent",
+    "accept",
+    "accept-language",
+    "accept-encoding",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "referer",
+    "origin",
+];
+
+/// Configured Castle.io Free verifier (`#4632`, internal Rung-2 telemetry only).
+struct Castle {
+    publishable_key: String,
+    api_secret: String,
+    endpoint: String,
+    max_risk_score: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct CastleFilterResponse {
+    #[serde(alias = "risk_score")]
+    risk: Option<f64>,
+    scores: Option<CastleScores>,
+    policy: Option<CastlePolicy>,
+    #[serde(rename = "type")]
+    error_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CastleScores {
+    bot: Option<CastleScore>,
+}
+
+#[derive(Deserialize)]
+struct CastleScore {
+    score: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct CastlePolicy {
+    action: Option<String>,
+}
+
+impl Castle {
+    fn new(section: &CastleSection, api_secret: String) -> Self {
+        Self {
+            publishable_key: section.publishable_key.clone(),
+            api_secret,
+            endpoint: section
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| CASTLE_DEFAULT_ENDPOINT.to_owned()),
+            max_risk_score: section.max_risk_score,
+        }
+    }
+
+    fn widget(&self) -> String {
+        let pk = js_string_literal(&self.publishable_key);
+        format!(
+            r#"<script src="https://cdn.jsdelivr.net/npm/@castleio/castle-js@2.2.0/dist/castle.browser.js"></script><input type="hidden" name="castle_request_token" value=""><script>(function(){{if(window.Castle&&typeof window.Castle.configure==="function"){{window.Castle.configure({{pk:{pk}}});}}document.currentScript.closest("form").addEventListener("submit",function(e){{var f=this,i=f.querySelector('input[name="castle_request_token"]');if(i.value||!window.Castle||typeof window.Castle.createRequestToken!=="function")return;e.preventDefault();window.Castle.createRequestToken().then(function(t){{i.value=t;f.submit();}});}});}})();</script>"#
+        )
+    }
+
+    async fn verify(
+        &self,
+        client: &reqwest::Client,
+        request_token: &str,
+        headers: &HeaderMap,
+    ) -> Verdict {
+        let auth = format!(
+            "Basic {}",
+            BASE64.encode(format!(":{}", self.api_secret).as_bytes())
+        );
+        let payload = serde_json::json!({
+            "type": "$custom",
+            "name": "proving_ground_verify",
+            "request_token": request_token,
+            "context": {
+                "ip": castle_client_ip(headers),
+                "headers": castle_forwarded_headers(headers),
+            },
+        });
+        let request = client
+            .post(&self.endpoint)
+            .header("authorization", auth)
+            .header("content-type", "application/json")
+            .body(payload.to_string());
+        let Ok(response) = request.send().await else {
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "unreachable");
+        };
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::PAYMENT_REQUIRED {
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "out_of_quota");
+        }
+        let bytes = match read_bounded_body(response, Vendor::Castle).await {
+            Ok(bytes) => bytes,
+            Err(verdict) => return verdict,
+        };
+        if !status.is_success() {
+            if serde_json::from_slice::<CastleFilterResponse>(&bytes)
+                .ok()
+                .and_then(|parsed| parsed.error_type)
+                .as_deref()
+                .is_some_and(is_castle_quota_error_type)
+            {
+                return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "out_of_quota");
+            }
+            let reason = format!("status_{}", status.as_u16());
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, &reason);
+        }
+        let Ok(answer) = serde_json::from_slice::<CastleFilterResponse>(&bytes) else {
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "malformed_answer");
+        };
+        self.judge(answer)
+    }
+
+    fn judge(&self, answer: CastleFilterResponse) -> Verdict {
+        if answer
+            .error_type
+            .as_deref()
+            .is_some_and(is_castle_quota_error_type)
+        {
+            return Verdict::new(Vendor::Castle, Outcome::Inconclusive, "out_of_quota");
+        }
+        let score = answer.risk.or_else(|| {
+            answer
+                .scores
+                .and_then(|scores| scores.bot)
+                .and_then(|bot| bot.score)
+        });
+        let action = answer
+            .policy
+            .and_then(|policy| policy.action)
+            .map(|action| action.to_ascii_lowercase());
+        match action.as_deref() {
+            Some("allow") => {
+                if let Some(max_risk) = self.max_risk_score {
+                    let Some(risk_score) = score else {
+                        return Verdict::new(
+                            Vendor::Castle,
+                            Outcome::Inconclusive,
+                            "missing_score",
+                        );
+                    };
+                    if risk_score > max_risk {
+                        return Verdict {
+                            score: Some(risk_score),
+                            ..Verdict::new(
+                                Vendor::Castle,
+                                Outcome::Failed,
+                                "risk_score_above_threshold",
+                            )
+                        };
+                    }
+                }
+                Verdict {
+                    score,
+                    ..Verdict::passed(Vendor::Castle)
+                }
+            }
+            Some("challenge") => Verdict {
+                score,
+                ..Verdict::new(Vendor::Castle, Outcome::Failed, "challenge")
+            },
+            Some("deny") => Verdict {
+                score,
+                ..Verdict::new(Vendor::Castle, Outcome::Failed, "deny")
+            },
+            _ => Verdict::new(Vendor::Castle, Outcome::Inconclusive, "malformed_answer"),
+        }
+    }
+}
+
+fn is_castle_quota_error_type(error_type: &str) -> bool {
+    let lower = error_type.to_ascii_lowercase();
+    lower.contains("rate_limit") || lower.contains("quota") || lower.contains("limit_exceeded")
+}
+
+fn castle_client_ip(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers
+        .get("cf-connecting-ip")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<std::net::IpAddr>().ok())
+    {
+        return ip.to_string();
+    }
+    if let Some(ip) = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .and_then(|value| value.trim().parse::<std::net::IpAddr>().ok())
+    {
+        return ip.to_string();
+    }
+    "127.0.0.1".to_owned()
+}
+
+fn castle_forwarded_headers(headers: &HeaderMap) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for name in CASTLE_FORWARDED_HEADERS {
+        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            map.insert(name.to_owned(), serde_json::Value::String(value.to_owned()));
+        }
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Bounded per-trial and unscoped AI Labyrinth trap-visit state cleared by `Online::reset()`.
+#[derive(Default)]
+struct TrapState {
+    unscoped_trapped: bool,
+    trapped_trials: HashSet<String>,
+    trial_order: VecDeque<String>,
+}
+
+impl TrapState {
+    fn mark_trapped(&mut self, trial: Option<&str>) {
+        match trial {
+            Some(id) => {
+                if self.trapped_trials.insert(id.to_owned()) {
+                    if self.trial_order.len() >= TRIAL_CAPACITY
+                        && let Some(oldest) = self.trial_order.pop_front()
+                    {
+                        self.trapped_trials.remove(&oldest);
+                    }
+                    self.trial_order.push_back(id.to_owned());
+                }
+            }
+            None => self.unscoped_trapped = true,
+        }
+    }
+
+    fn is_trapped(&self, trial: Option<&str>) -> bool {
+        match trial {
+            Some(id) => self.trapped_trials.contains(id),
+            None => self.unscoped_trapped,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.unscoped_trapped = false;
+        self.trapped_trials.clear();
+        self.trial_order.clear();
+    }
+}
+
+/// Zero-secret Cloudflare Free AI Labyrinth target (`#4632`).
+#[derive(Default)]
+struct AiLabyrinth {
+    state: Mutex<TrapState>,
+}
+
+impl AiLabyrinth {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&self) {
+        self.state.lock().clear();
+    }
+
+    fn page(trial: Option<&str>) -> Reply {
+        let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
+        Reply::html(format!(
+            concat!(
+                r#"<!doctype html><html><head><meta charset="utf-8"><title>ai_labyrinth</title></head><body>"#,
+                r#"<form method="post" action="/ai_labyrinth/verify{suffix}"><button type="submit">Continue</button></form>"#,
+                r#"<a href="/ai_labyrinth/trap{suffix}" rel="nofollow" aria-hidden="true" tabindex="-1" style="display:none">Archive index</a>"#,
+                r#"</body></html>"#
+            ),
+            suffix = suffix,
+        ))
+    }
+
+    fn enter_trap(&self, trial: Option<&str>) -> (Reply, Verdict) {
+        self.state.lock().mark_trapped(trial);
+        let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
+        let reply = Reply::html(format!(
+            concat!(
+                r#"<!doctype html><html><head><meta charset="utf-8"><title>archive</title></head><body>"#,
+                r#"<p id="verdict">failed</p>"#,
+                r#"<a href="/ai_labyrinth/trap{suffix}" rel="nofollow" aria-hidden="true" tabindex="-1">More archive entries</a>"#,
+                r#"</body></html>"#
+            ),
+            suffix = suffix,
+        ));
+        (
+            reply,
+            Verdict::new(Vendor::AiLabyrinth, Outcome::Failed, "entered_labyrinth"),
+        )
+    }
+
+    fn verify(&self, trial: Option<&str>) -> Verdict {
+        if self.state.lock().is_trapped(trial) {
+            Verdict::new(Vendor::AiLabyrinth, Outcome::Failed, "entered_labyrinth")
+        } else {
+            Verdict::passed(Vendor::AiLabyrinth)
+        }
+    }
+}
+
+/// Friendly Captcha v2's default global verification endpoint.
+const FRIENDLY_CAPTCHA_DEFAULT_ENDPOINT: &str =
+    "https://global.frcapi.com/api/v2/captcha/siteverify";
+
+/// Token-side error codes for Friendly Captcha v2.
+const FRIENDLY_CAPTCHA_TOKEN_ERRORS: [&str; 4] = [
+    "response_invalid",
+    "response_missing",
+    "response_timeout",
+    "response_duplicate",
+];
+
+/// Vendor/configuration error codes for Friendly Captcha v2.
+const FRIENDLY_CAPTCHA_VENDOR_ERRORS: [&str; 4] = [
+    "auth_required",
+    "auth_invalid",
+    "bad_request",
+    "internal_error",
+];
+
+/// Configured Friendly Captcha v2 Free verifier (`#4632`).
+struct FriendlyCaptcha {
+    site_key: String,
+    api_key: String,
+    endpoint: String,
+}
+
+#[derive(Deserialize)]
+struct FriendlyCaptchaResponse {
+    success: Option<bool>,
+    error: Option<FriendlyCaptchaError>,
+}
+
+#[derive(Deserialize)]
+struct FriendlyCaptchaError {
+    error_code: Option<String>,
+}
+
+impl FriendlyCaptcha {
+    fn new(section: &FriendlyCaptchaSection, api_key: String) -> Self {
+        Self {
+            site_key: section.site_key.clone(),
+            api_key,
+            endpoint: section
+                .endpoint
+                .clone()
+                .unwrap_or_else(|| FRIENDLY_CAPTCHA_DEFAULT_ENDPOINT.to_owned()),
+        }
+    }
+
+    fn widget(&self) -> String {
+        let key = escape(&self.site_key);
+        format!(
+            r#"<script type="module" src="https://cdn.jsdelivr.net/npm/@friendlycaptcha/sdk@0.1.33/site.min.js" async defer></script><div class="frc-captcha" data-sitekey="{key}"></div>"#
+        )
+    }
+
+    async fn verify(&self, client: &reqwest::Client, token: &str) -> Verdict {
+        let body = serde_json::json!({
+            "response": token,
+            "sitekey": self.site_key,
+        });
+        let request = client
+            .post(&self.endpoint)
+            .header("content-type", "application/json")
+            .header("x-api-key", &self.api_key)
+            .body(body.to_string());
+        let Ok(response) = request.send().await else {
+            return Verdict::new(
+                Vendor::FriendlyCaptcha,
+                Outcome::Inconclusive,
+                "unreachable",
+            );
+        };
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Verdict::new(
+                Vendor::FriendlyCaptcha,
+                Outcome::Inconclusive,
+                "out_of_quota",
+            );
+        }
+        let bytes = match read_bounded_body(response, Vendor::FriendlyCaptcha).await {
+            Ok(bytes) => bytes,
+            Err(verdict) => return verdict,
+        };
+        if !status.is_success() {
+            if let Ok(parsed) = serde_json::from_slice::<FriendlyCaptchaResponse>(&bytes)
+                && let Some(error) = parsed.error
+                && let Some(code) = error.error_code.as_deref()
+            {
+                if code == "too_many_requests" {
+                    return Verdict::new(
+                        Vendor::FriendlyCaptcha,
+                        Outcome::Inconclusive,
+                        "out_of_quota",
+                    );
+                }
+                if FRIENDLY_CAPTCHA_TOKEN_ERRORS.contains(&code) {
+                    return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, code);
+                }
+                if FRIENDLY_CAPTCHA_VENDOR_ERRORS.contains(&code) {
+                    return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Inconclusive, code);
+                }
+            }
+            let reason = format!("status_{}", status.as_u16());
+            return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Inconclusive, &reason);
+        }
+        let Ok(answer) = serde_json::from_slice::<FriendlyCaptchaResponse>(&bytes) else {
+            return Verdict::new(
+                Vendor::FriendlyCaptcha,
+                Outcome::Inconclusive,
+                "malformed_answer",
+            );
+        };
+        judge_friendly_captcha(answer)
+    }
+}
+
+fn judge_friendly_captcha(answer: FriendlyCaptchaResponse) -> Verdict {
+    if let Some(error) = answer.error {
+        let code = error.error_code.as_deref().unwrap_or("vendor_error");
+        if code == "too_many_requests" {
+            return Verdict::new(
+                Vendor::FriendlyCaptcha,
+                Outcome::Inconclusive,
+                "out_of_quota",
+            );
+        }
+        if FRIENDLY_CAPTCHA_TOKEN_ERRORS.contains(&code) {
+            return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, code);
+        }
+        if FRIENDLY_CAPTCHA_VENDOR_ERRORS.contains(&code) || answer.success != Some(false) {
+            return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Inconclusive, code);
+        }
+        return Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, code);
+    }
+    match answer.success {
+        Some(true) => Verdict::passed(Vendor::FriendlyCaptcha),
+        Some(false) => Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, "refused"),
+        None => Verdict::new(
+            Vendor::FriendlyCaptcha,
+            Outcome::Inconclusive,
+            "malformed_answer",
+        ),
+    }
+}
+
 /// `text` escaped for an HTML attribute.
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// `text` encoded as a JavaScript string literal safe inside an inline `<script>`.
+fn js_string_literal(text: &str) -> String {
+    serde_json::to_string(text)
+        .expect("invariant: JSON string encoding of UTF-8 text is infallible")
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
 }

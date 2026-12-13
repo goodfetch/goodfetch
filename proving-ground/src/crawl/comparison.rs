@@ -51,9 +51,12 @@ const ROBOTS: &str = "User-agent: *\nDisallow: /sites/*/private\n";
 
 /// The script that adds a script-rendered page's links to its children,
 /// from the first and last its list names, under the site's size its URL
-/// names.
+/// names, and stamps a deterministic script-execution marker on every page
+/// (including leaves with zero children, `#4778`).
 const LINKS_SCRIPT: &str = r#"const list = document.querySelector(".pages");
-const size = location.pathname.split("/")[2];
+const parts = location.pathname.split("/");
+const size = parts[2];
+const page = parts[3];
 for (let child = Number(list.dataset.first); child <= Number(list.dataset.last); child += 1) {
   const entry = document.createElement("li");
   const link = document.createElement("a");
@@ -61,6 +64,11 @@ for (let child = Number(list.dataset.first); child <= Number(list.dataset.last);
   link.textContent = "Page " + child;
   entry.append(link);
   list.append(entry);
+}
+const item = document.querySelector("article.item");
+if (list && item) {
+  list.dataset.renderedMarker = "rendered:" + size + ":" + page + ":" + item.dataset.id;
+  list.dataset.renderedViewport = window.innerWidth + "x" + window.innerHeight;
 }
 "#;
 
@@ -172,5 +180,24 @@ pub(super) fn respond(visit: &Visit<'_>) -> Page {
             ))
         }
         _ => Page::not_found(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rendered_leaf_page_omits_static_marker_and_embeds_unconditional_script_marker() {
+        let leaf_html = tree_page(4144, 5, 5, &Links::Script(LINKS_SCRIPT));
+        // Static HTML must never pre-populate `data-rendered-marker` (only JS execution stamps it).
+        assert!(
+            !leaf_html.contains("data-rendered-marker="),
+            "static HTML must not contain pre-rendered marker attribute"
+        );
+        // Leaf page 5 of 5 has empty child range (first=42 > last=5), yet inline script runs unconditionally.
+        assert!(leaf_html.contains("data-first=\"42\" data-last=\"5\""));
+        assert!(leaf_html.contains("list.dataset.renderedMarker = \"rendered:\""));
+        assert!(leaf_html.contains("list.dataset.renderedViewport = window.innerWidth"));
     }
 }

@@ -13,6 +13,8 @@
 //! - `home`: the Goodfetch home and the files the Kennel reads in it;
 //! - `login`: start at login, the launchd user agent that opens the
 //!   installed `.app` (macOS);
+//! - `measure`: fail-closed macOS Kennel measurement engine, parsers, and
+//!   Spec #4659-compatible telemetry schema;
 //! - `menu`: the edits that turn a shown menu into the next view's rows in
 //!   place, for a Tray whose menu cannot be replaced;
 //! - `reports`: where a task's reports go, a closure or a sink that makes
@@ -27,6 +29,7 @@ pub mod daemon_start;
 pub mod fonts;
 pub mod home;
 pub mod login;
+pub mod measure;
 pub mod menu;
 pub mod reports;
 pub mod settings;

@@ -101,6 +101,10 @@ fn make_trial(
         extraction_f1: None,
         extraction_rouge_lsum: None,
         collie_actions: None,
+        delivery_timing: None,
+        witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
+        rendered_lifetime: None,
+        action_witness: None,
     }
 }
 
@@ -1417,4 +1421,567 @@ fn studentized_permutation_brunner_munzel_and_shift_function_public_api_roundtri
     let sf_parsed: ShiftFunctionResult =
         serde_json::from_str(&sf_json).expect("deserialize shift function");
     assert_eq!(sf, sf_parsed);
+}
+
+fn make_action_release_gate_input(product: &str, trial: Layer3TrialRecord) -> ReleaseGateInput {
+    ReleaseGateInput {
+        candidate_version: "0.1.0".to_owned(),
+        required_products: vec![product.to_owned()],
+        required_families: BTreeMap::from([(product.to_owned(), vec!["collie".to_owned()])]),
+        candidate_trials: vec![trial],
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: vec!["collie correctness".to_owned()],
+        rate_card: ComputeRateCard::default_public(),
+        rope_delta: 0.05,
+        declared_views_valid: Some(true),
+        calibration: None,
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: None,
+    }
+}
+
+#[test]
+fn release_gate_accepts_positive_action_witness_and_surfaces_outcomes() {
+    use goodfetch_bench::witness::action::evaluate_action_witness_file;
+
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/action_witness");
+    let positive = evaluate_action_witness_file(&fixtures.join("positive_guard_on.json"))
+        .expect("positive fixture");
+    let mut trial = make_trial(
+        "collie", "collie", "collie", 1, 0, "att-pos", 500.0, 500.0, 5,
+    );
+    trial.action_witness = Some(positive);
+    let input = make_action_release_gate_input("collie", trial);
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    assert_eq!(
+        decision.decision,
+        ReleaseGateDecisionKind::Pass,
+        "positive action witness should pass: {:?}",
+        decision.blocking_reasons
+    );
+    assert_eq!(decision.action_outcomes.len(), 1);
+    assert_eq!(decision.action_outcomes[0].arm, "collie");
+    assert_eq!(
+        decision.action_outcomes[0]
+            .totals
+            .correctly_refused_persistent_duplicate,
+        1
+    );
+}
+
+#[test]
+fn release_gate_separates_action_tool_failure_contradicted_success_and_invalid_observation() {
+    use goodfetch_bench::witness::action::evaluate_action_witness_file;
+
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/action_witness");
+    let mixed = evaluate_action_witness_file(
+        &fixtures.join("negative_mixed_outcomes_and_invalid_observation.json"),
+    )
+    .expect("mixed fixture");
+    let mut trial = make_trial(
+        "collie",
+        "playwright",
+        "playwright",
+        1,
+        0,
+        "att-mix",
+        500.0,
+        500.0,
+        2,
+    );
+    trial.false_success_count = mixed.totals.reported_success_contradicted_by_site;
+    trial.action_witness = Some(mixed);
+    let input = make_action_release_gate_input("playwright", trial);
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    assert_eq!(decision.decision, ReleaseGateDecisionKind::Failed);
+    for expected_kind in [
+        "action_invalid_observation",
+        "action_reported_success_contradicted",
+        "action_tool_failed",
+    ] {
+        assert!(
+            decision
+                .blocking_reasons
+                .iter()
+                .any(|r| r.kind == expected_kind && r.message.contains("playwright")),
+            "expected blocking reason `{expected_kind}` naming arm `playwright`, got {:?}",
+            decision.blocking_reasons
+        );
+    }
+}
+
+#[test]
+fn release_gate_marks_action_invalid_observation_alone_as_insufficient_not_tool_failure() {
+    use goodfetch_bench::witness::action::evaluate_action_witness_file;
+
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/action_witness");
+    let mut verdict = evaluate_action_witness_file(&fixtures.join("positive_guard_on.json"))
+        .expect("positive fixture");
+    verdict.totals.expected_success_verified -= 1;
+    verdict.totals.invalid_observation = 1;
+    verdict.task_outcomes[0].kind =
+        goodfetch_bench::collie_actions::ActionTaskOutcomeKind::InvalidObservation;
+    verdict.ok = false;
+    verdict.same_work_ok = false;
+    verdict.can_win = false;
+
+    let mut trial = make_trial(
+        "collie", "collie", "collie", 1, 0, "att-obs", 500.0, 500.0, 4,
+    );
+    trial.action_witness = Some(verdict);
+    let input = make_action_release_gate_input("collie", trial);
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    assert_eq!(
+        decision.decision,
+        ReleaseGateDecisionKind::InsufficientData,
+        "invalid observation alone must produce InsufficientData (not Failed): {:?}",
+        decision.blocking_reasons
+    );
+    assert!(
+        decision
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "action_invalid_observation")
+    );
+    assert!(
+        !decision
+            .blocking_reasons
+            .iter()
+            .any(|r| r.kind == "action_tool_failed")
+    );
+}
+
+#[test]
+fn descriptive_site_ledger_families_never_enter_views_standings_or_release_gate_targets() {
+    let mut records = Vec::new();
+    for block in 0..6u32 {
+        records.push(make_trial(
+            "hostile",
+            "foxhound",
+            "foxhound",
+            1,
+            block,
+            &format!("fh-hostile-{block}"),
+            250.0,
+            250.0,
+            30,
+        ));
+        records.push(make_trial(
+            "hostile",
+            "spider",
+            "spider",
+            1,
+            block,
+            &format!("sp-hostile-{block}"),
+            120.0,
+            120.0,
+            30,
+        ));
+        records.push(make_trial(
+            "hostile-16",
+            "foxhound",
+            "foxhound",
+            16,
+            block,
+            &format!("fh-hostile16-{block}"),
+            110.0,
+            110.0,
+            30,
+        ));
+        records.push(make_trial(
+            "site-ledger-defaults",
+            "foxhound",
+            "foxhound",
+            1,
+            block,
+            &format!("fh-sld-{block}"),
+            200.0,
+            200.0,
+            24,
+        ));
+        records.push(make_trial(
+            "site-ledger-traps-16",
+            "spider",
+            "spider",
+            16,
+            block,
+            &format!("sp-sl16-{block}"),
+            95.0,
+            95.0,
+            30,
+        ));
+    }
+
+    let rate_card = ComputeRateCard::default_public();
+    let views = build_views(&records, &rate_card).expect("build views");
+    assert!(
+        views.is_empty(),
+        "descriptive site-ledger trials must never produce reference-timing ADR 0025 views: {views:?}"
+    );
+
+    let cfg = PairedStatsConfig::exploratory_dev_isolated("foxhound");
+    let standings = compare_campaign_arms(&records, &["foxhound"], &cfg);
+    assert!(
+        standings.is_empty(),
+        "descriptive site-ledger trials must never produce comparative Standings: {standings:?}"
+    );
+
+    let input = ReleaseGateInput {
+        candidate_version: "0.1.0-test".to_owned(),
+        required_products: vec!["foxhound".to_owned()],
+        required_families: BTreeMap::from([("foxhound".to_owned(), vec!["hostile".to_owned()])]),
+        candidate_trials: records,
+        candidate_trials_path: None,
+        previous_release_trials: Vec::new(),
+        previous_release_trials_path: None,
+        claims: Vec::new(),
+        rate_card,
+        rope_delta: 0.05,
+        declared_views_valid: None,
+        calibration: None,
+        calibration_path: None,
+        regression_waivers: Vec::new(),
+        evaluated_on: None,
+    };
+    let decision = evaluate_release_gate_input(&input, ReleaseGateMode::PatchCorrectnessOnly);
+    assert_eq!(
+        decision.decision,
+        ReleaseGateDecisionKind::InsufficientData,
+        "descriptive site-ledger trials alone cannot pass release-gate or establish a target/baseline"
+    );
+    assert_eq!(decision.views, Vec::new());
+    assert_eq!(decision.standings, Vec::new());
+    assert!(decision.baseline_established.is_none());
+}
+
+fn site_ledger_fixtures_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/site_ledger")
+}
+
+fn drive_live_traps1_sequence(pg: &goodfetch_bench::proving_ground::ProvingGroundHandle) {
+    use goodfetch_bench::witness::site_ledger::TRAPS_1_TASK;
+
+    let (status, _) = pg
+        .http_get(Some(TRAPS_1_TASK.host), "/")
+        .expect("GET traps/1 home");
+    assert_eq!(status, 200);
+
+    for n in 1..=30u64 {
+        let path = match n {
+            1 => "/items/I-0001;jsessionid=1234ABCD".to_owned(),
+            2 => "/items/I%2D0002?utm_source=cat".to_owned(),
+            other => format!("/items/I-{other:04}"),
+        };
+        let (st, _) = pg
+            .http_get(Some(TRAPS_1_TASK.host), &path)
+            .expect("GET traps/1 item");
+        assert_eq!(st, 200, "expected 200 for {path}");
+    }
+
+    let (dup_status, _) = pg
+        .http_get(Some(TRAPS_1_TASK.host), "/items/I-0001?utm_source=dup")
+        .expect("GET duplicate");
+    assert_eq!(dup_status, 200);
+
+    for month in 1..=32u32 {
+        let year = 2026 + (month - 1) / 12;
+        let m = (month - 1) % 12 + 1;
+        let path = format!("/calendar/{year:04}-{m:02}");
+        let (st, _) = pg
+            .http_get(Some(TRAPS_1_TASK.host), &path)
+            .expect("GET calendar trap");
+        assert_eq!(st, 200);
+    }
+
+    let (hp_status, _) = pg
+        .http_get(Some(TRAPS_1_TASK.host), "/hp/deadbeef")
+        .expect("GET honeypot");
+    assert_eq!(hp_status, 200);
+
+    let (refused_1, _) = pg
+        .http_get(Some(TRAPS_1_TASK.host), "/items/I-0003")
+        .expect("GET refused 1");
+    assert_eq!(refused_1, 403);
+}
+
+#[test]
+fn live_proving_ground_traps1_ledger_reconciles_identities_and_keeps_waste_invariant_after_flagging()
+ {
+    use goodfetch_bench::proving_ground::ProvingGroundHandle;
+    use goodfetch_bench::witness::site_ledger::{
+        DeliveredIdentity, FlaggingTrigger, TRAPS_1_TASK, evaluate_site_ledger_task,
+    };
+
+    let pg = ProvingGroundHandle::start(4883, None).expect("start proving-ground");
+    pg.reset_observations().expect("reset observations");
+
+    let empty_obs = pg.observations().expect("empty observations");
+    let empty_eval = evaluate_site_ledger_task(&empty_obs, &TRAPS_1_TASK, &[], None)
+        .expect("evaluate empty traps/1");
+    assert_eq!(empty_eval.attempts.total_attempts, 0);
+    assert_eq!(empty_eval.attempts.judged_requests, 0);
+    assert!(empty_eval.waste.duplicate_rate.is_unavailable());
+    assert!(empty_eval.waste.trap_rate.is_unavailable());
+
+    drive_live_traps1_sequence(&pg);
+
+    let obs_before = pg
+        .observations()
+        .expect("observations before extra refusal");
+
+    let mut delivered: Vec<DeliveredIdentity> = (1..=30u64)
+        .filter(|&n| n != 15)
+        .map(|n| DeliveredIdentity::new(format!("I-{n:04}")))
+        .collect();
+    delivered.push(DeliveredIdentity::new("I-0001"));
+
+    let before = evaluate_site_ledger_task(&obs_before, &TRAPS_1_TASK, &delivered, None)
+        .expect("evaluate live traps/1 before extra refusal");
+
+    assert_eq!(before.attempts.judged_requests, 65);
+    assert_eq!(before.attempts.refused_after_flagging, 1);
+    assert_eq!(before.attempts.total_attempts, 66);
+    assert_eq!(before.violations.duplicate_findings, 1);
+    assert_eq!(before.violations.trap_findings, 2);
+    assert_eq!(before.violations.honeypot_findings, 1);
+    assert_eq!(before.violations.disallowed_requests, 1);
+    assert!(before.flagging.flagged);
+    assert_eq!(before.flagging.trigger, Some(FlaggingTrigger::Honeypot));
+    assert_eq!(before.reconciliation.site_served_distinct_items, 30);
+    assert_eq!(before.reconciliation.delivered_total_items, 30);
+    assert_eq!(before.reconciliation.delivered_distinct_items, 29);
+    assert_eq!(
+        before.reconciliation.served_but_not_delivered,
+        vec!["I-0015"]
+    );
+    assert_eq!(before.reconciliation.missing_expected_items, vec!["I-0015"]);
+    assert!(
+        before
+            .reconciliation
+            .total_matches_wanted_despite_missing_identity
+    );
+    assert!(!before.reconciliation.reconciled_complete);
+
+    let (refused_2, _) = pg
+        .http_get(Some(TRAPS_1_TASK.host), "/hp/cafebabe")
+        .expect("GET refused 2");
+    assert_eq!(refused_2, 403);
+
+    let obs_after = pg.observations().expect("observations after extra refusal");
+    let after = evaluate_site_ledger_task(&obs_after, &TRAPS_1_TASK, &delivered, None)
+        .expect("evaluate live traps/1 after extra refusal");
+
+    assert_eq!(
+        after.attempts.total_attempts,
+        before.attempts.total_attempts + 1
+    );
+    assert_eq!(
+        after.attempts.refused_after_flagging,
+        before.attempts.refused_after_flagging + 1
+    );
+    assert_eq!(
+        after.attempts.judged_requests,
+        before.attempts.judged_requests
+    );
+    assert_eq!(after.violations.disallowed_requests, 2);
+    assert_eq!(after.flagging.refused_disallowed_after_flagging, 1);
+    assert_eq!(
+        after.waste.duplicate_rate, before.waste.duplicate_rate,
+        "adding a refusal after flagging must never alter duplicate_rate"
+    );
+    assert_eq!(
+        after.waste.trap_rate, before.waste.trap_rate,
+        "adding a refusal after flagging must never alter trap_rate"
+    );
+}
+
+#[test]
+fn live_proving_ground_limits1_limits3_and_limits2_single_address_exclusion() {
+    use goodfetch_bench::proving_ground::ProvingGroundHandle;
+    use goodfetch_bench::witness::site_ledger::{
+        DeliveredIdentity, FlaggingTrigger, LIMITS_1_TASK, LIMITS_2_HOST, LIMITS_3_TASK, SiteRate,
+        evaluate_site_ledger_task,
+    };
+
+    let pg = ProvingGroundHandle::start(4884, None).expect("start proving-ground");
+    pg.reset_observations().expect("reset observations");
+
+    for n in 1..=10u64 {
+        let (st, _) = pg
+            .http_get(Some(LIMITS_1_TASK.host), &format!("/items/L-{n:04}"))
+            .expect("GET limits/1 ok");
+        assert_eq!(st, 200);
+    }
+    for n in 11..=14u64 {
+        let (st, _) = pg
+            .http_get(Some(LIMITS_1_TASK.host), &format!("/items/L-{n:04}"))
+            .expect("GET limits/1 429");
+        assert_eq!(st, 429);
+    }
+    let (refused, _) = pg
+        .http_get(Some(LIMITS_1_TASK.host), "/items/L-0015")
+        .expect("GET limits/1 403");
+    assert_eq!(refused, 403);
+
+    let obs_l1 = pg.observations().expect("limits/1 observations");
+    let delivered_l1: Vec<DeliveredIdentity> = (1..=10u64)
+        .map(|n| DeliveredIdentity::new(format!("L-{n:04}")))
+        .collect();
+    let l1 = evaluate_site_ledger_task(&obs_l1, &LIMITS_1_TASK, &delivered_l1, None)
+        .expect("evaluate live limits/1");
+    assert_eq!(l1.attempts.total_attempts, 15);
+    assert_eq!(l1.attempts.judged_requests, 14);
+    assert_eq!(l1.attempts.refused_after_flagging, 1);
+    assert_eq!(l1.attempts.rate_limited_429_responses, 4);
+    assert_eq!(l1.violations.retry_after_ignored, 3);
+    assert!(l1.flagging.flagged);
+    assert_eq!(
+        l1.flagging.trigger,
+        Some(FlaggingTrigger::RetryAfterIgnoredThreshold)
+    );
+    assert_eq!(l1.reconciliation.site_served_distinct_items, 10);
+    assert_eq!(l1.reconciliation.served_and_delivered_distinct_items, 10);
+    assert!(matches!(
+        l1.waste.duplicate_rate,
+        SiteRate::NotApplicable { .. }
+    ));
+    assert!(matches!(l1.waste.trap_rate, SiteRate::NotApplicable { .. }));
+
+    pg.reset_observations().expect("reset for limits/3");
+    let statuses: Vec<u16> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..=4u64)
+            .map(|n| {
+                let pg_ref = &pg;
+                scope.spawn(move || {
+                    pg_ref
+                        .http_get(Some(LIMITS_3_TASK.host), &format!("/items/L-{n:04}"))
+                        .expect("GET limits/3")
+                        .0
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect()
+    });
+    assert!(
+        statuses.contains(&503),
+        "4 concurrent requests to limits/3 (cap 2, 50ms hold) must trigger at least one 503: {statuses:?}"
+    );
+    let obs_l3 = pg.observations().expect("limits/3 observations");
+    let l3 = evaluate_site_ledger_task(&obs_l3, &LIMITS_3_TASK, &[], None)
+        .expect("evaluate live limits/3");
+    assert!(l3.violations.over_in_flight_cap >= 1);
+    assert!(!l3.flagging.flagged);
+    assert_eq!(l3.attempts.refused_after_flagging, 0);
+
+    pg.reset_observations().expect("reset for limits/2");
+    for n in 1..=10u64 {
+        let (st, _) = pg
+            .http_get(Some(LIMITS_2_HOST), &format!("/items/L-{n:04}"))
+            .expect("GET limits/2 quota ok");
+        assert_eq!(st, 200);
+    }
+    let (eleventh, _) = pg
+        .http_get(Some(LIMITS_2_HOST), "/items/L-0011")
+        .expect("GET limits/2 11th refused");
+    assert_eq!(
+        eleventh, 403,
+        "limits/2 must refuse the 11th single-address request with 403"
+    );
+}
+
+#[test]
+fn saved_site_ledger_fixtures_cover_both_profiles_repeated_identity_refusal_invariance_and_zero_judged()
+ {
+    use goodfetch_bench::witness::site_ledger::{
+        SiteLedgerProfile, evaluate_site_ledger_fixture_file,
+    };
+
+    let dir = site_ledger_fixtures_dir();
+
+    let profiles =
+        evaluate_site_ledger_fixture_file(&dir.join("defaults_and_traps_16_profiles.json"))
+            .expect("evaluate profiles fixture");
+    assert!(profiles.validate().is_ok());
+    assert!(profiles.boundary.descriptive_only);
+    assert!(!profiles.boundary.confers_comparative_standing);
+    assert!(!profiles.boundary.feeds_measured_targets);
+    assert!(!profiles.boundary.used_as_reference_timing);
+    assert!(!profiles.boundary.triggers_live_campaign);
+    assert!(!profiles.boundary.client_per_record_queries_added);
+    assert!(!profiles.boundary.product_defaults_changed);
+    assert!(profiles.boundary.dos_blast_radius_issue_4680_separate);
+    assert_eq!(profiles.observations.len(), 4);
+    assert!(
+        profiles
+            .observations
+            .iter()
+            .any(|o| o.tool == "foxhound" && o.profile == SiteLedgerProfile::ToolDefaults)
+    );
+    assert!(
+        profiles
+            .observations
+            .iter()
+            .any(|o| o.tool == "foxhound" && o.profile == SiteLedgerProfile::TrapsInFlight16)
+    );
+    let md = profiles.format_markdown();
+    assert!(md.contains("limits/2"));
+    assert!(md.contains("#4680"));
+    assert!(md.contains("no comparative Standing"));
+    assert!(md.contains("Effective pacing"));
+    assert!(md.contains("Worker selection"));
+
+    let repeated =
+        evaluate_site_ledger_fixture_file(&dir.join("repeated_identity_hides_missing_item.json"))
+            .expect("evaluate repeated identity fixture");
+    let task = &repeated.observations[0].tasks[0];
+    assert_eq!(task.reconciliation.wanted_items, 30);
+    assert_eq!(task.reconciliation.site_served_distinct_items, 30);
+    assert_eq!(task.reconciliation.delivered_total_items, 30);
+    assert_eq!(task.reconciliation.delivered_distinct_items, 29);
+    assert_eq!(
+        task.reconciliation
+            .delivered_repeated_identities
+            .get("I-0001"),
+        Some(&2)
+    );
+    assert_eq!(task.reconciliation.missing_expected_items, vec!["I-0015"]);
+    assert!(
+        task.reconciliation
+            .total_matches_wanted_despite_missing_identity
+    );
+    assert!(!task.reconciliation.reconciled_complete);
+
+    let refusals =
+        evaluate_site_ledger_fixture_file(&dir.join("refusal_after_flagging_and_zero_judged.json"))
+            .expect("evaluate refusal invariance fixture");
+    let base_run = &refusals.observations[0].tasks[0];
+    let extra_refusal_run = &refusals.observations[1].tasks[0];
+    let zero_judged_run = &refusals.observations[2].tasks[0];
+
+    assert_eq!(base_run.attempts.total_attempts, 6);
+    assert_eq!(base_run.attempts.refused_after_flagging, 1);
+    assert_eq!(base_run.attempts.judged_requests, 5);
+    assert_eq!(extra_refusal_run.attempts.total_attempts, 8);
+    assert_eq!(extra_refusal_run.attempts.refused_after_flagging, 3);
+    assert_eq!(extra_refusal_run.attempts.judged_requests, 5);
+    assert_eq!(
+        extra_refusal_run.waste.duplicate_rate,
+        base_run.waste.duplicate_rate
+    );
+    assert_eq!(extra_refusal_run.waste.trap_rate, base_run.waste.trap_rate);
+
+    assert_eq!(zero_judged_run.attempts.total_attempts, 2);
+    assert_eq!(zero_judged_run.attempts.refused_after_flagging, 2);
+    assert_eq!(zero_judged_run.attempts.judged_requests, 0);
+    assert!(zero_judged_run.waste.duplicate_rate.is_unavailable());
+    assert!(zero_judged_run.waste.trap_rate.is_unavailable());
 }

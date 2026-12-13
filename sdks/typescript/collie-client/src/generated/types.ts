@@ -2316,7 +2316,7 @@ export type Permission =
       permission: "target_connections";
     }
   | {
-      permission: "unblocker";
+      permission: "remote_fetch_vendor";
     }
   | {
       /**
@@ -3136,6 +3136,10 @@ export interface Approvals {
    */
   pageScript?: string[];
   /**
+   * Whether a Fetch backend may delegate fetch calls to a remote fetch vendor.
+   */
+  remoteFetchVendor?: boolean;
+  /**
    * The Secret references whose value it may receive.
    */
   secretValues?: string[];
@@ -3151,10 +3155,6 @@ export interface Approvals {
    * Whether a third-party Fetch backend may connect to its call's target itself.
    */
   targetConnections?: boolean;
-  /**
-   * Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.
-   */
-  unblocker?: boolean;
 }
 /**
  * What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered

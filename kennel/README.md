@@ -211,7 +211,7 @@ Later features each add a switch here.
 |---|---|
 | `crates/goodfetch-kennel` | The modules that need no graphical toolkit: the Client, the State (the pure model, the details window's and the desktop notices' included), the settings and their edits, the login agent, the Daemon start, the window's process, the menu's edits |
 | `crates/goodfetch-kennel-app` | The executable, `goodfetch-kennel`: the Tray, with `tray-icon` and `muda` on `winit` (on Linux, on a GTK thread of its own, `src/tray/linux.rs`), the details window, with `eframe` on glow, the hidden-icon check, and the desktop notices' adapters, `UNUserNotificationCenter` on macOS and `notify-rust` elsewhere |
-| `scripts/` | `install.sh` (`just kennel`), `check.sh` (`just kennel-check`), `release.sh` (`just kennel-release`), `bundle.sh` (assembles `Kennel.app`), `install-kennel.sh` (the install script a release publishes), `measure.sh` |
+| `scripts/` | `install.sh` (`just kennel`), `check.sh` (`just kennel-check`), `release.sh` (`just kennel-release`), `bundle.sh` (assembles `Kennel.app`), `install-kennel.sh` (the install script a release publishes) |
 | `Info.plist` | The `.app`'s property list, which `bundle.sh` stamps with the Kennel's version |
 
 - **A workspace of its own.** It has its own `Cargo.lock` and toolchain pin. Its only path dependency is `goodfetch-protocol`.
@@ -225,7 +225,7 @@ Later features each add a switch here.
 
 ## Performance targets
 
-These targets come from ADR 0141. They are measured on the owner's Mac, and no gate runs them. `scripts/measure.sh [seconds]` measures a running Kennel's memory (`phys_footprint`) and CPU, as #1915's throwaway build did.
+These targets come from ADR 0141. They are measured on the owner's Mac, and no gate runs them. The fail-closed Rust CLI `goodfetch-kennel-measure` (`cargo run --manifest-path kennel/Cargo.toml --bin goodfetch-kennel-measure`) measures a running Kennel's `phys_footprint` (`proc_pid_rusage`), CPU, `idlew`, `macmon` power/thermal annotations, `os_signpost` launch-to-tray intervals, and `120 Hz` ProMotion `HTR` redraw/IPC frame pacing, emitting Spec #4659-compatible `Metric<T>` and `HostIdentityHard`/`HostIdentitySoft` JSON.
 
 The first figures are [#1915](https://github.com/goodfetch/goodfetch/issues/1915#issuecomment-6580328695)'s. They were measured on 2026-11-02, on the owner's Mac15,11 under macOS 27.2 (build 26B123), with the throwaway build.
 
@@ -235,7 +235,7 @@ The first figures are [#1915](https://github.com/goodfetch/goodfetch/issues/1915
 | Idle CPU below 0.1% over 60 s | 0.00% | 2026-11-02, Mac15,11, macOS 27.2 |
 | CPU below 0.5% with a live Run | not measured yet: measured on the first build that reaches a Daemon with a live Run | |
 | Window at most 100 MB once settled (no frame for 5 s), none when closed | 52 MB settled; 258 MB start-up peak: #1915's throwaway window, with egui's own fonts | 2026-11-02, Mac15,11, macOS 27.2 |
-| Window, as above | not measured yet: the first build with the details window, measured on the owner's Mac with `scripts/measure.sh` while the window shows a Run, then once nothing changed for 5 s | |
+| Window, as above | not measured yet: the first build with the details window, measured on the owner's Mac with `goodfetch-kennel-measure` while the window shows a Run, then once nothing changed for 5 s | |
 | One executable at most 6 MB, stripped, with LTO | 4.77 MB (4,773,024 bytes), glow only | 2026-11-02, Mac15,11, macOS 27.2 |
 | One executable, as above | 1.79 MB (1,789,744 bytes): this workspace's first build, the Tray alone, before the window | 2026-11-03, Mac15,11, macOS 27.2 |
 | At most one redraw a second, none while hidden | about one a second | 2026-11-02, Mac15,11, macOS 27.2 |

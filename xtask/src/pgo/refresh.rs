@@ -10,20 +10,21 @@
     )
 )]
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
 use super::guided;
 use super::training::{self, Executables, WorkloadDescriptor};
-use super::{MANIFEST, ORDER, PROFILE, committed, order, sha256};
+use super::{MANIFEST, ORDER, PROFILE, committed, order, resolve_supported_target, sha256};
 use crate::environment::Environment;
 use crate::output;
-use crate::test_tools::{self, Tool, ToolManifest};
+use crate::test_tools::{Tool, ToolManifest};
 
 #[derive(Args)]
 pub(crate) struct Arguments {
@@ -31,6 +32,10 @@ pub(crate) struct Arguments {
     /// manifests.
     #[arg(long, default_value = "target/pgo")]
     work: PathBuf,
+    /// Target triple to refresh (`x86_64-unknown-linux-musl` or
+    /// `aarch64-unknown-linux-musl`; defaults to the host's shipped target).
+    #[arg(long)]
+    target: Option<String>,
     /// Only maps the pages the training crawls touch and writes the order
     /// file, on the guided build an earlier refresh left in the work
     /// folder: refused unless that build was made from the merged profile
@@ -107,6 +112,122 @@ pub(crate) fn write_training_manifest(
     Ok(path)
 }
 
+/// Owned deserialization mirror of [`TrainingManifest`] for fail-closed
+/// validation of committed `ci/pgo/<target>/manifest.json` files across both
+/// `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommittedManifest {
+    schema_version: u32,
+    target: String,
+    profdata_file: String,
+    profdata_sha256: String,
+    training_workloads: Vec<CommittedWorkload>,
+    held_out_workloads: Vec<CommittedWorkload>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommittedWorkload {
+    id: String,
+    #[expect(dead_code, reason = "validated as present in manifest JSON schema")]
+    product: String,
+    host: String,
+    path_prefix: String,
+    seed: u64,
+    #[expect(dead_code, reason = "validated as present in manifest JSON schema")]
+    units: u64,
+}
+
+/// Validates a committed `ci/pgo/<target>/manifest.json` against the expected
+/// target and Spec #4659 disjoint training/held-out corpus invariants.
+pub(crate) fn verify_training_manifest(path: &Path, expected_target: &str) -> Result<()> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading PGO manifest {}", path.display()))?;
+    let manifest: CommittedManifest = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing PGO manifest {}", path.display()))?;
+    if manifest.schema_version != MANIFEST_SCHEMA_VERSION {
+        bail!(
+            "unsupported PGO manifest schema_version {} (expected {MANIFEST_SCHEMA_VERSION})",
+            manifest.schema_version
+        );
+    }
+    if manifest.target != expected_target {
+        bail!(
+            "PGO manifest target `{}` does not match expected `{expected_target}`",
+            manifest.target
+        );
+    }
+    if manifest.profdata_file.trim().is_empty() || manifest.profdata_sha256.len() != 64 {
+        bail!("PGO manifest must carry non-empty profdata_file and 64-hex profdata_sha256");
+    }
+    if manifest.training_workloads.is_empty() {
+        bail!("PGO manifest training_workloads must not be empty");
+    }
+
+    let mut train_ids = HashSet::new();
+    let mut train_seeds = HashSet::new();
+    for w in &manifest.training_workloads {
+        if !train_ids.insert(w.id.as_str()) {
+            bail!("duplicate training workload id `{}`", w.id);
+        }
+        train_seeds.insert(w.seed);
+        if !w.host.is_empty() {
+            if !w.host.ends_with(training::PGO_TRAINING_HOST_SUFFIX) {
+                bail!(
+                    "training workload `{}` host `{}` must end with `{}`",
+                    w.id,
+                    w.host,
+                    training::PGO_TRAINING_HOST_SUFFIX
+                );
+            }
+            if !w
+                .path_prefix
+                .starts_with(training::PGO_TRAINING_PATH_PREFIX)
+            {
+                bail!(
+                    "training workload `{}` path_prefix `{}` must start with `{}`",
+                    w.id,
+                    w.path_prefix,
+                    training::PGO_TRAINING_PATH_PREFIX
+                );
+            }
+            for reserved in training::LAYER3_RESERVED_HOSTS {
+                if w.host == reserved || w.host.contains(reserved) {
+                    bail!(
+                        "training workload `{}` leaks Layer 3 reserved host `{reserved}`",
+                        w.id
+                    );
+                }
+            }
+            for reserved_path in training::LAYER3_RESERVED_PATHS {
+                if w.path_prefix.starts_with(reserved_path) {
+                    bail!(
+                        "training workload `{}` leaks Layer 3 reserved path `{reserved_path}`",
+                        w.id
+                    );
+                }
+            }
+        }
+    }
+    for w in &manifest.held_out_workloads {
+        if train_ids.contains(w.id.as_str()) {
+            bail!(
+                "held-out workload `{}` overlaps training_workloads (train-on-test leakage)",
+                w.id
+            );
+        }
+        if train_seeds.contains(&w.seed) {
+            bail!(
+                "held-out workload `{}` reuses training seed {}",
+                w.id,
+                w.seed
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The Products' executables, which the profile is trained on.
 const PRODUCTS: [&str; 4] = ["--tool", "collie", "--tool", "foxhound"];
 
@@ -126,9 +247,7 @@ pub(crate) fn refresh(_arguments: &Arguments, _environment: &Environment) -> Res
 #[cfg(target_os = "linux")]
 pub(crate) fn refresh(arguments: &Arguments, environment: &Environment) -> Result<ExitCode> {
     training::verify_workload_disjointness()?;
-    let Some(target) = test_tools::shipped_target() else {
-        bail!("this host ships no musl build to guide");
-    };
+    let target = resolve_supported_target(arguments.target.as_deref())?;
     let work = std::path::absolute(environment.path(&arguments.work))
         .context("finding the work folder's absolute path")?;
     let proving_ground = work.join("proving-ground.json");
@@ -137,7 +256,7 @@ pub(crate) fn refresh(arguments: &Arguments, environment: &Environment) -> Resul
         let tools = ToolManifest::read(&guided_tools)?;
         guided::recorded_hot(&work, tools.path(Tool::Foxhound)?)?
     } else {
-        build_guided(environment, &work, &proving_ground, &guided_tools)?
+        build_guided(environment, &target, &work, &proving_ground, &guided_tools)?
     };
     let profile = work.join("guided").join(PROFILE);
     let guided_tools = ToolManifest::read(&guided_tools)?;
@@ -192,6 +311,7 @@ pub(crate) fn refresh(arguments: &Arguments, environment: &Environment) -> Resul
 #[cfg(target_os = "linux")]
 fn build_guided(
     environment: &Environment,
+    target: &str,
     work: &Path,
     proving_ground: &Path,
     guided_tools: &Path,
@@ -205,7 +325,7 @@ fn build_guided(
         std::fs::create_dir_all(folder)
             .with_context(|| format!("creating {}", folder.display()))?;
     }
-    let hot = profile(environment, work, proving_ground)?;
+    let hot = profile(environment, target, work, proving_ground)?;
     // The instrumented build is the largest; the next refresh builds it
     // again from sccache.
     let instrumented_target = work.join(INSTRUMENTED_TARGET);
@@ -215,6 +335,7 @@ fn build_guided(
     output::line("pgo: building the Products guided by the profile");
     build(
         environment,
+        target,
         guided_tools,
         &PRODUCTS,
         &[
@@ -237,7 +358,12 @@ fn build_guided(
 /// order file lists; the Proving ground's manifest written to
 /// `proving_ground`.
 #[cfg(target_os = "linux")]
-fn profile(environment: &Environment, work: &Path, proving_ground: &Path) -> Result<Vec<String>> {
+fn profile(
+    environment: &Environment,
+    target: &str,
+    work: &Path,
+    proving_ground: &Path,
+) -> Result<Vec<String>> {
     let (raw, guided) = (work.join("raw"), work.join("guided"));
     let instrumented_target = work.join(INSTRUMENTED_TARGET);
 
@@ -245,6 +371,7 @@ fn profile(environment: &Environment, work: &Path, proving_ground: &Path) -> Res
     let instrumented = work.join("instrumented.json");
     build(
         environment,
+        target,
         &instrumented,
         &PRODUCTS,
         &[
@@ -258,6 +385,7 @@ fn profile(environment: &Environment, work: &Path, proving_ground: &Path) -> Res
     // As `just targets` and `just compare` build it.
     build(
         environment,
+        target,
         proving_ground,
         &["--tool", "proving_ground"],
         &[],
@@ -330,11 +458,12 @@ pub(crate) fn train(arguments: &TrainArguments, environment: &Environment) -> Re
     Ok(ExitCode::SUCCESS)
 }
 
-/// Builds `tools` for the shipped target with the release profile, the
+/// Builds `tools` for `target` with the release profile, the
 /// manifest written to `out`, Cargo's environment changed by `variables`.
 #[cfg(target_os = "linux")]
 fn build(
     environment: &Environment,
+    target: &str,
     out: &Path,
     tools: &[&str],
     variables: &[(&str, &std::ffi::OsStr)],
@@ -343,7 +472,7 @@ fn build(
         Command::new(std::env::current_exe().context("finding xtask's own executable")?);
     command
         .args(["test-tools", "build", "--cargo-profile", "release"])
-        .args(["--shipped-target", "--out"])
+        .args(["--target", target, "--out"])
         .arg(out)
         .args(tools)
         .current_dir(&environment.root)
@@ -488,5 +617,17 @@ mod tests {
             .as_array()
             .expect("held_out_workloads array");
         assert_eq!(held_out.len(), training::HELD_OUT.len());
+
+        // Also validate round-trip for aarch64-unknown-linux-musl.
+        let arm_dir = tempfile::TempDir::new().expect("arm tempdir");
+        let arm_manifest =
+            write_training_manifest(arm_dir.path(), "aarch64-unknown-linux-musl", &profile_path)
+                .expect("write arm manifest");
+        verify_training_manifest(&arm_manifest, "aarch64-unknown-linux-musl")
+            .expect("aarch64-musl manifest must pass disjointness verification");
+        assert!(
+            verify_training_manifest(&arm_manifest, "x86_64-unknown-linux-musl").is_err(),
+            "target mismatch must fail closed"
+        );
     }
 }

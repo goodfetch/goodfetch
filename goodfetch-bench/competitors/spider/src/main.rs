@@ -10,7 +10,7 @@
     reason = "standalone external competitor crate outside the Goodfetch workspace; workspace goodfetch-runtime/TaskTracker/Clock/sync wrappers are not dependencies"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -328,36 +328,87 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         website.set_http_client(client);
     }
 
+    let is_handled = spec.scenario == "handled";
+    let is_rendered = spec.render_js;
     let capacity = subscribe_capacity(spec.concurrency);
     let mut pages = website.subscribe(capacity);
     let (done, mut ended) = tokio::sync::oneshot::channel::<()>();
     let reading = tokio::spawn(async move {
         let mut items: Vec<Value> = Vec::new();
-        let mut seen = BTreeSet::new();
-        let mut record_page = |page: spider::page::Page| {
+        let mut first_result_ms: Option<f64> = None;
+        let mut last_consumed_ms: Option<f64> = None;
+        let mut record_page = |page: spider::page::Page| -> Result<(), String> {
             let status = page.status_code.as_u16();
             let url = page.get_url().to_owned();
-            if status == 200 && seen.insert(url.clone()) {
+            if status == 200 || status >= 400 {
+                let now_ms = started.elapsed().as_secs_f64() * 1000.0;
+                if first_result_ms.is_none() {
+                    first_result_ms = Some(now_ms);
+                }
+                last_consumed_ms = Some(now_ms);
                 let bytes = page.get_bytes().map_or(0, <[u8]>::len) as u64;
-                items.push(json!({
-                    "url": url,
-                    "status": status,
-                    "bytes": bytes,
-                }));
+                if is_handled && status == 200 {
+                    let fields = extract_handled_fields(page.get_html_bytes_u8(), &url)?;
+                    let title = fields
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    items.push(json!({
+                        "url": url,
+                        "status": status,
+                        "title": title,
+                        "format": "fields",
+                        "fields": fields,
+                        "bytes": bytes,
+                    }));
+                } else if is_rendered && status == 200 {
+                    let html = page.get_html_bytes_u8();
+                    let script_marker = extract_rendered_script_marker(html);
+                    let observed_viewport = extract_rendered_viewport(html);
+                    let sandbox_disabled = std::env::var("CHROME_ARGS")
+                        .ok()
+                        .is_some_and(|args| args.split_whitespace().any(|a| a == "--no-sandbox"));
+                    let mut rendered_page = serde_json::Map::new();
+                    rendered_page.insert("account".to_owned(), json!("public"));
+                    if let Some((width, height)) = observed_viewport {
+                        rendered_page.insert(
+                            "viewport".to_owned(),
+                            json!({ "width": width, "height": height }),
+                        );
+                    }
+                    rendered_page.insert(
+                        "sandbox".to_owned(),
+                        json!({ "state": if sandbox_disabled { "disabled" } else { "full" } }),
+                    );
+                    items.push(json!({
+                        "url": url,
+                        "status": status,
+                        "script_marker": script_marker,
+                        "rendered_page": Value::Object(rendered_page),
+                        "bytes": bytes,
+                    }));
+                } else {
+                    items.push(json!({
+                        "url": url,
+                        "status": status,
+                        "bytes": bytes,
+                    }));
+                }
             }
+            Ok(())
         };
         loop {
             tokio::select! {
                 page = pages.recv() => match page {
-                    Ok(page) => record_page(page),
+                    Ok(page) => record_page(page)?,
                     Err(RecvError::Lagged(lost)) => return Err(format!("page stream lost {lost} pages")),
-                    Err(RecvError::Closed) => return Ok(items),
+                    Err(RecvError::Closed) => return Ok((items, first_result_ms, last_consumed_ms)),
                 },
                 _ = &mut ended => loop {
                     match pages.try_recv() {
-                        Ok(page) => record_page(page),
+                        Ok(page) => record_page(page)?,
                         Err(TryRecvError::Lagged(lost)) => return Err(format!("page stream lost {lost} pages")),
-                        Err(_) => return Ok(items),
+                        Err(_) => return Ok((items, first_result_ms, last_consumed_ms)),
                     }
                 },
             }
@@ -374,14 +425,21 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
     website.crawl_raw().await;
 
     let _ = done.send(());
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let items = match reading.await {
-        Ok(Ok(items)) => items,
-        Ok(Err(err)) => return error_output(&err, elapsed_ms),
-        Err(err) => return error_output(&format!("collector task failed: {err}"), elapsed_ms),
+    let (items, first_result_ms, last_consumed_ms) = match reading.await {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => return error_output(&err, started.elapsed().as_secs_f64() * 1000.0),
+        Err(err) => {
+            return error_output(
+                &format!("collector task failed: {err}"),
+                started.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
     };
+    let close_completed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let fetched = items.len() as u64;
+    let steady_rate_per_sec =
+        compute_steady_rate_per_sec(fetched, first_result_ms, last_consumed_ms);
     let ok = fetched >= target;
     let error = if ok {
         Value::Null
@@ -395,8 +453,199 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
         "pages_fetched": fetched,
         "items": items,
         "browser_launched": spec.render_js,
-        "elapsed_ms": elapsed_ms,
+        "elapsed_ms": close_completed_ms,
+        "delivery_timing": {
+            "first_result_ms": first_result_ms,
+            "last_consumed_ms": last_consumed_ms,
+            "close_completed_ms": close_completed_ms,
+            "steady_rate_per_sec": steady_rate_per_sec,
+        },
     })
+}
+
+fn compute_steady_rate_per_sec(
+    fetched: u64,
+    first_result_ms: Option<f64>,
+    last_consumed_ms: Option<f64>,
+) -> Option<f64> {
+    if fetched < 2 {
+        return None;
+    }
+    let first = first_result_ms?;
+    let last = last_consumed_ms?;
+    if !first.is_finite() || !last.is_finite() || first < 0.0 || last <= first {
+        return None;
+    }
+    Some(((fetched - 1) as f64) / ((last - first) / 1000.0))
+}
+
+fn extract_rendered_script_marker(html: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(html).ok()?;
+    let needle = "data-rendered-marker=\"";
+    let start = text.find(needle)? + needle.len();
+    let rest = text.get(start..)?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_owned())
+}
+
+fn extract_rendered_viewport(html: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(html).ok()?;
+    let needle = "data-rendered-viewport=\"";
+    let start = text.find(needle)? + needle.len();
+    let rest = text.get(start..)?;
+    let end = rest.find('"')?;
+    let (w_str, h_str) = rest[..end].split_once('x')?;
+    let width: u32 = w_str.trim().parse().ok()?;
+    let height: u32 = h_str.trim().parse().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+#[cfg(feature = "handled")]
+const HANDLED_FIELDS: [(&str, &str, Option<&str>); 20] = [
+    ("title", "title", None),
+    ("name", "article.item > h1.name", None),
+    ("id", "article.item", Some("data-id")),
+    ("home", "nav > a", Some("href")),
+    ("home_label", "nav > a", None),
+    ("header", "header > p", None),
+    ("nav", "nav > p", None),
+    ("footer", "footer > p", None),
+    (
+        "first_child",
+        "ul.pages > li:nth-child(1) > a",
+        Some("href"),
+    ),
+    ("first_child_name", "ul.pages > li:nth-child(1) > a", None),
+    (
+        "second_child",
+        "ul.pages > li:nth-child(2) > a",
+        Some("href"),
+    ),
+    ("second_child_name", "ul.pages > li:nth-child(2) > a", None),
+    ("paragraph_1", "article.item > p:nth-of-type(1)", None),
+    ("paragraph_2", "article.item > p:nth-of-type(2)", None),
+    ("paragraph_3", "article.item > p:nth-of-type(3)", None),
+    ("paragraph_4", "article.item > p:nth-of-type(4)", None),
+    ("paragraph_5", "article.item > p:nth-of-type(5)", None),
+    ("paragraph_6", "article.item > p:nth-of-type(6)", None),
+    ("paragraph_7", "article.item > p:nth-of-type(7)", None),
+    ("paragraph_8", "article.item > p:nth-of-type(8)", None),
+];
+
+#[cfg(feature = "handled")]
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+#[cfg(feature = "handled")]
+fn handled_selectors() -> Result<&'static [lol_html::Selector], String> {
+    use std::sync::OnceLock;
+
+    static CACHED: OnceLock<Result<Vec<lol_html::Selector>, String>> = OnceLock::new();
+    let cached = CACHED.get_or_init(|| {
+        HANDLED_FIELDS
+            .iter()
+            .map(|(_, selector_str, _)| {
+                selector_str
+                    .parse::<lol_html::Selector>()
+                    .map_err(|err| format!("parsing selector `{selector_str}`: {err}"))
+            })
+            .collect()
+    });
+    match cached {
+        Ok(selectors) => Ok(selectors.as_slice()),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+#[cfg(feature = "handled")]
+fn extract_handled_fields(
+    html: &[u8],
+    url: &str,
+) -> Result<serde_json::Map<String, Value>, String> {
+    use std::cell::RefCell;
+
+    use lol_html::{ElementContentHandlers, HtmlRewriter, Settings};
+
+    #[derive(Default)]
+    struct FieldState {
+        value: Option<String>,
+        reading: bool,
+    }
+    let selectors = handled_selectors()?;
+    let states: RefCell<Vec<FieldState>> = RefCell::new(
+        HANDLED_FIELDS
+            .iter()
+            .map(|_| FieldState::default())
+            .collect(),
+    );
+    let mut handlers = Vec::with_capacity(HANDLED_FIELDS.len());
+    for (index, (_, _, attribute)) in HANDLED_FIELDS.iter().enumerate() {
+        let states_ref = &states;
+        let on_element = move |el: &mut lol_html::html_content::Element<'_, '_>| {
+            let field = &mut states_ref.borrow_mut()[index];
+            field.reading = field.value.is_none();
+            if field.reading {
+                field.value = match attribute {
+                    Some(name) => el.get_attribute(name),
+                    None => Some(String::new()),
+                };
+                field.reading = attribute.is_none();
+            }
+            Ok(())
+        };
+        let handler = ElementContentHandlers::default().element(on_element);
+        let handler = if attribute.is_none() {
+            handler.text(move |chunk: &mut lol_html::html_content::TextChunk<'_>| {
+                let field = &mut states_ref.borrow_mut()[index];
+                if field.reading
+                    && let Some(value) = field.value.as_mut()
+                {
+                    value.push_str(chunk.as_str());
+                }
+                Ok(())
+            })
+        } else {
+            handler
+        };
+        handlers.push((std::borrow::Cow::Borrowed(&selectors[index]), handler));
+    }
+    let mut rewriter = HtmlRewriter::new(
+        Settings {
+            element_content_handlers: handlers,
+            ..Settings::new()
+        },
+        |_: &[u8]| {},
+    );
+    let map_err = |err: lol_html::errors::RewritingError| format!("parsing {url}: {err}");
+    rewriter.write(html).map_err(map_err)?;
+    rewriter.end().map_err(map_err)?;
+    let mut out = serde_json::Map::with_capacity(HANDLED_FIELDS.len());
+    for ((name, _, _), field) in HANDLED_FIELDS.iter().zip(states.into_inner()) {
+        let value = field
+            .value
+            .map(|raw| collapse_whitespace(&html_escape::decode_html_entities(&raw)));
+        out.insert((*name).to_owned(), value.into());
+    }
+    Ok(out)
+}
+
+#[cfg(not(feature = "handled"))]
+fn extract_handled_fields(
+    _html: &[u8],
+    _url: &str,
+) -> Result<serde_json::Map<String, Value>, String> {
+    Err("Spider handled scenario requires building with `--features handled`".to_owned())
 }
 
 /// Fetch `{origin}/robots.txt` once and expand all `User-agent: *` `Disallow:`
@@ -816,6 +1065,9 @@ Disallow: /corpus/private
         let out = run_spider_trial(&spec).await;
         assert_eq!(out["ok"], Value::Bool(true), "unexpected output: {out}");
         assert_eq!(out["pages_fetched"], json!(3), "unexpected output: {out}");
+        assert!(out["delivery_timing"]["first_result_ms"].is_number());
+        assert!(out["delivery_timing"]["last_consumed_ms"].is_number());
+        assert!(out["delivery_timing"]["close_completed_ms"].is_number());
         assert_eq!(
             server.robots_fetches.load(Ordering::SeqCst),
             1,
@@ -843,5 +1095,96 @@ Disallow: /corpus/private
         let out = run_spider_trial(&spec).await;
         assert_eq!(out["ok"], Value::Bool(true), "unexpected output: {out}");
         assert_eq!(out["pages_fetched"], json!(2), "unexpected output: {out}");
+    }
+
+    #[test]
+    fn extract_handled_fields_reads_all_twenty_article_fields() {
+        let html = br#"<!doctype html>
+<html>
+<head><title>  Oak Bench &amp; Co.  </title></head>
+<body>
+<header><p>Tidewater Supply masthead</p></header>
+<nav>
+<p>Catalogue index navigation</p>
+<a href="/sites/5/1">Home</a>
+<ul class="pages">
+<li><a href="/sites/5/2">Pine Table</a></li>
+<li><a href="/sites/5/3">Cedar Stool</a></li>
+</ul>
+</nav>
+<main>
+<article class="item" data-id="S-0000001">
+<h1 class="name">Oak Bench</h1>
+<p>First paragraph.</p>
+<div class="ad-slot"><p>Sponsored offer</p></div>
+<p>Second paragraph.</p>
+<p>Third paragraph.</p>
+</article>
+</main>
+<footer><p>Tidewater Supply imprint and terms</p></footer>
+</body>
+</html>"#;
+        let fields = extract_handled_fields(html, "http://article.localhost/sites/5/1")
+            .expect("extract 20 handled fields");
+        assert_eq!(fields.len(), 20);
+        assert_eq!(fields["title"], json!("Oak Bench & Co."));
+        assert_eq!(fields["name"], json!("Oak Bench"));
+        assert_eq!(fields["id"], json!("S-0000001"));
+        assert_eq!(fields["home"], json!("/sites/5/1"));
+        assert_eq!(fields["home_label"], json!("Home"));
+        assert_eq!(fields["header"], json!("Tidewater Supply masthead"));
+        assert_eq!(fields["nav"], json!("Catalogue index navigation"));
+        assert_eq!(
+            fields["footer"],
+            json!("Tidewater Supply imprint and terms")
+        );
+        assert_eq!(fields["first_child"], json!("/sites/5/2"));
+        assert_eq!(fields["first_child_name"], json!("Pine Table"));
+        assert_eq!(fields["second_child"], json!("/sites/5/3"));
+        assert_eq!(fields["second_child_name"], json!("Cedar Stool"));
+        assert_eq!(fields["paragraph_1"], json!("First paragraph."));
+        assert_eq!(fields["paragraph_2"], json!("Second paragraph."));
+        assert_eq!(fields["paragraph_3"], json!("Third paragraph."));
+        assert_eq!(fields["paragraph_4"], Value::Null);
+        assert_eq!(fields["paragraph_8"], Value::Null);
+    }
+
+    #[test]
+    fn extract_handled_fields_returns_null_for_missing_html_attributes() {
+        let html = br#"<!doctype html>
+<html>
+<head><title>Missing Attrs</title></head>
+<body>
+<nav><a>Home without href</a></nav>
+<main>
+<article class="item">
+<h1 class="name">No ID Item</h1>
+</article>
+</main>
+</body>
+</html>"#;
+        let fields = extract_handled_fields(html, "http://article.localhost/sites/1/1")
+            .expect("extract handled fields with missing attributes");
+        assert_eq!(
+            fields["id"],
+            Value::Null,
+            "missing data-id attribute must serialize as null, not empty string"
+        );
+        assert_eq!(
+            fields["home"],
+            Value::Null,
+            "missing href attribute must serialize as null, not empty string"
+        );
+        assert_eq!(fields["home_label"], json!("Home without href"));
+        assert_eq!(
+            extract_rendered_viewport(
+                br#"<ul class="pages" data-rendered-viewport="1440x900"></ul>"#
+            ),
+            Some((1440, 900))
+        );
+        assert_eq!(
+            extract_rendered_viewport(br#"<ul class="pages"></ul>"#),
+            None
+        );
     }
 }

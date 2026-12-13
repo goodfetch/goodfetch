@@ -31,8 +31,8 @@ use crate::check::{self, Finding};
 use crate::environment::Environment;
 use crate::{github, output};
 
-pub(crate) use budget::Kind;
 use budget::{Bytes, Limit};
+pub(crate) use budget::{Kind, Subject};
 pub(crate) use files::{Measured, executables};
 pub(crate) use report::Report;
 use table::{Row, Verdict};
@@ -167,7 +167,10 @@ fn measure(mode: &Mode<'_>, root: &Path, files: &Path, save: Option<&Path>) -> R
                     profile.0
                 );
             }
-            measured.into_iter().map(ceiling_row).collect()
+            measured
+                .into_iter()
+                .map(ceiling_row)
+                .collect::<Result<Vec<_>>>()?
         }
         Mode::Estimate { main } => {
             // The estimate never fails: a report it cannot compare with is
@@ -230,18 +233,18 @@ fn measure(mode: &Mode<'_>, root: &Path, files: &Path, save: Option<&Path>) -> R
     Ok(check::report(&findings))
 }
 
-fn ceiling_row(file: Measured) -> Row {
-    let limit = budget::ceiling(file.product, file.kind);
+fn ceiling_row(file: Measured) -> Result<Row> {
+    let limit = budget::ceiling(file.product, file.kind, &file.name)?;
     let verdict = match limit {
         Limit::Ceiling(ceiling) if file.bytes > ceiling => Verdict::OverCeiling,
         Limit::Ceiling(_) | Limit::Increase(_) | Limit::None => Verdict::Within,
     };
-    Row {
+    Ok(Row {
         file,
         main: None,
         limit,
         verdict,
-    }
+    })
 }
 
 /// `file`'s row against `main`'s figures; `None` when `main`'s tree has no

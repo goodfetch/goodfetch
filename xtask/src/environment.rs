@@ -369,28 +369,31 @@ pub(crate) fn read_mem_available_gib() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
 
-    #[test]
-    fn test_tools_env_trims_whitespace_and_treats_blank_as_unset() {
-        for blank in ["", "   ", "\t\n "] {
-            let env = Environment::of(&[(
-                OsString::from("GOODFETCH_TEST_TOOLS"),
-                OsString::from(blank),
-            )]);
-            assert!(
-                env.test_tools.is_none(),
-                "expected blank GOODFETCH_TEST_TOOLS {blank:?} to be treated as unset, got {:?}",
-                env.test_tools
-            );
-        }
+    #[rstest]
+    #[case::empty("")]
+    #[case::spaces("   ")]
+    #[case::tabs_and_newline("\t\n ")]
+    fn goodfetch_test_tools_blank_value_is_treated_as_unset(#[case] raw: &str) {
+        let env = Environment::of(&[(OsString::from("GOODFETCH_TEST_TOOLS"), OsString::from(raw))]);
+        assert!(
+            env.test_tools.is_none(),
+            "expected blank GOODFETCH_TEST_TOOLS {raw:?} to be treated as unset, got {:?}",
+            env.test_tools
+        );
+    }
 
-        let padded = Environment::of(&[(
+    #[test]
+    fn goodfetch_test_tools_trims_surrounding_whitespace() {
+        let env = Environment::of(&[(
             OsString::from("GOODFETCH_TEST_TOOLS"),
             OsString::from("  custom/test-tools.json \n"),
         )]);
         assert_eq!(
-            padded.test_tools.as_deref(),
+            env.test_tools.as_deref(),
             Some(Path::new("custom/test-tools.json"))
         );
     }

@@ -108,7 +108,7 @@ impl Plan {
             test_tools_manifest.display().to_string(),
         )];
         let report_path = command_report_path(command)
-            .map(|report| resolve_path(report, base_dir))
+            .map(|report| resolve_report_path(report, base_dir))
             .transpose()?;
         let (package, test_target, test_name, required_tools, extra_env) = match command {
             Command::Collie(args) => (
@@ -185,6 +185,39 @@ fn resolve_path(path: &Path, base_dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("resolving path {}", path.display()))
 }
 
+fn has_trailing_separator(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes
+        .last()
+        .is_some_and(|&byte| byte == b'/' || (cfg!(windows) && byte == b'\\'))
+}
+
+fn ends_with_dot_segment(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.ends_with(b"/.") || (cfg!(windows) && bytes.ends_with(b"\\."))
+}
+
+fn resolve_report_path(report: &Path, base_dir: &Path) -> Result<PathBuf> {
+    if report.as_os_str().is_empty()
+        || has_trailing_separator(report)
+        || ends_with_dot_segment(report)
+        || report.file_name().is_none()
+    {
+        bail!(
+            "--report path {} must name a file, not an empty path or directory",
+            report.display()
+        );
+    }
+    let resolved = resolve_path(report, base_dir)?;
+    if resolved.file_name().is_none() {
+        bail!(
+            "--report path {} must name a file, not a directory",
+            resolved.display()
+        );
+    }
+    Ok(resolved)
+}
+
 fn command_report_path(command: &Command) -> Option<&Path> {
     match command {
         Command::Collie(args) | Command::Foxhound(args) => args.report.as_deref(),
@@ -242,6 +275,13 @@ fn validate_test_tools_manifest(manifest_path: &Path, required_tools: &[Tool]) -
                 manifest_path.display()
             )
         })?;
+        if !executable.is_absolute() {
+            bail!(
+                "GOODFETCH_TEST_TOOLS manifest {} entry {} must be an absolute path",
+                manifest_path.display(),
+                executable.display()
+            );
+        }
         let metadata = std::fs::metadata(executable).with_context(|| {
             format!(
                 "GOODFETCH_TEST_TOOLS manifest {} points to missing executable {}",
@@ -272,6 +312,12 @@ fn validate_test_tools_manifest(manifest_path: &Path, required_tools: &[Tool]) -
 }
 
 fn ensure_report_parent_dir(report_path: &Path) -> Result<()> {
+    if report_path.file_name().is_none() || report_path.is_dir() {
+        bail!(
+            "--report path {} must name a file, not a directory",
+            report_path.display()
+        );
+    }
     if let Some(parent) = report_path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -348,6 +394,8 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+
+    use rstest::rstest;
 
     use super::*;
 
@@ -460,32 +508,70 @@ mod tests {
     }
 
     #[test]
-    fn absolute_report_path_is_preserved_and_blank_test_tools_env_is_treated_as_unset() {
+    fn absolute_report_path_is_preserved() {
         let base = test_base();
         let abs_report = base.join("external/soak-abs.json");
         let cmd = Command::Resume1m(BenchmarkArgs {
             report: Some(abs_report.clone()),
             dry_run: true,
         });
-        for blank in ["", "   ", "\t "] {
-            let env = Environment::of(&[(
-                OsString::from("GOODFETCH_TEST_TOOLS"),
-                OsString::from(blank),
-            )]);
-            assert!(env.test_tools.is_none());
 
-            let plan =
-                Plan::for_command(&cmd, env.test_tools.as_deref(), &base).expect("plan builds");
-            assert!(plan.build_test_tools);
-            assert_eq!(
-                plan.test_tools_manifest,
-                base.join("target/test-tools.json")
-            );
-            assert!(plan.env_vars.contains(&(
-                "GOODFETCH_BENCH_REPORT_PATH".to_owned(),
-                abs_report.display().to_string(),
-            )));
-        }
+        let plan = Plan::for_command(&cmd, None, &base).expect("plan builds");
+        assert!(plan.build_test_tools);
+        assert!(plan.env_vars.contains(&(
+            "GOODFETCH_BENCH_REPORT_PATH".to_owned(),
+            abs_report.display().to_string(),
+        )));
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::spaces("   ")]
+    #[case::tab_and_space("\t ")]
+    fn blank_test_tools_env_is_treated_as_unset(#[case] blank: &str) {
+        let base = test_base();
+        let cmd = Command::Resume1m(BenchmarkArgs {
+            report: None,
+            dry_run: true,
+        });
+        let env = Environment::of(&[(
+            OsString::from("GOODFETCH_TEST_TOOLS"),
+            OsString::from(blank),
+        )]);
+        assert!(env.test_tools.is_none());
+
+        let plan = Plan::for_command(&cmd, env.test_tools.as_deref(), &base).expect("plan builds");
+        assert!(plan.build_test_tools);
+        assert_eq!(
+            plan.test_tools_manifest,
+            base.join("target/test-tools.json")
+        );
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::root("/")]
+    #[case::current_dir(".")]
+    #[case::parent_dir("..")]
+    #[case::trailing_slash("target/soak/")]
+    #[case::dot_segment("target/soak/.")]
+    fn plan_rejects_non_file_report_paths(#[case] raw_report: &str) {
+        let base = test_base();
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: Some(PathBuf::from(raw_report)),
+            dry_run: false,
+        });
+
+        let err = Plan::for_command(&cmd, None, &base)
+            .expect_err("non-file --report path must fail fast");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("must name a file"),
+            "expected non-file --report error for {raw_report:?}, got: {message}"
+        );
     }
 
     fn write_stub_file(path: &Path, content: &str, executable: bool) {
@@ -547,8 +633,28 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn run_creates_nested_report_parent_dir_before_launching_cargo() {
+    #[rstest]
+    #[case::soak(
+        Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: Some(PathBuf::from("target/soak/nested/collie.json")),
+            dry_run: false,
+        }),
+        "target/soak/nested"
+    )]
+    #[case::benchmark(
+        Command::Resume1m(BenchmarkArgs {
+            report: Some(PathBuf::from("target/bench/deep/resume.json")),
+            dry_run: false,
+        }),
+        "target/bench/deep"
+    )]
+    fn run_creates_nested_report_parent_dir_before_launching_cargo(
+        #[case] cmd: Command,
+        #[case] expected_parent: &str,
+    ) {
         let dir = tempfile::tempdir().expect("creates tempdir");
         let pg_bin = dir.path().join("bin/goodfetch-proving-ground");
         write_stub_file(&pg_bin, "#!/bin/sh\nexit 0\n", true);
@@ -563,28 +669,8 @@ mod tests {
         );
         let env = env_in(dir.path(), &stub_cargo, Some(&manifest));
 
-        let soak_cmd = Command::Collie(SoakArgs {
-            duration_secs: None,
-            cycles: Some(1),
-            warmup_cycles: None,
-            report: Some(PathBuf::from("target/soak/nested/collie.json")),
-            dry_run: false,
-        });
-        assert_eq!(
-            run(&soak_cmd, &env).expect("soak run succeeds"),
-            ExitCode::SUCCESS
-        );
-        assert!(dir.path().join("target/soak/nested").is_dir());
-
-        let bench_cmd = Command::Resume1m(BenchmarkArgs {
-            report: Some(PathBuf::from("target/bench/deep/resume.json")),
-            dry_run: false,
-        });
-        assert_eq!(
-            run(&bench_cmd, &env).expect("bench run succeeds"),
-            ExitCode::SUCCESS
-        );
-        assert!(dir.path().join("target/bench/deep").is_dir());
+        assert_eq!(run(&cmd, &env).expect("run succeeds"), ExitCode::SUCCESS);
+        assert!(dir.path().join(expected_parent).is_dir());
     }
 
     #[test]
@@ -598,8 +684,8 @@ mod tests {
         let blocker = dir.path().join("not-a-dir");
         std::fs::write(&blocker, "file").expect("writes blocker file");
 
-        let sentinel_cargo = dir.path().join("bin/should-not-run-cargo");
-        let env = env_in(dir.path(), &sentinel_cargo, Some(&manifest));
+        let (cargo, marker) = sentinel_cargo_stub(dir.path());
+        let env = env_in(dir.path(), &cargo, Some(&manifest));
         let cmd = Command::Collie(SoakArgs {
             duration_secs: None,
             cycles: Some(1),
@@ -614,6 +700,43 @@ mod tests {
             message.contains("parent directory"),
             "expected parent-directory creation error, got: {message}"
         );
+        assert!(
+            !marker.exists(),
+            "cargo must not run when parent creation fails"
+        );
+    }
+
+    #[test]
+    fn run_rejects_existing_directory_report_path() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let pg_bin = dir.path().join("bin/goodfetch-proving-ground");
+        write_stub_file(&pg_bin, "#!/bin/sh\nexit 0\n", true);
+        let manifest = dir.path().join("tools.json");
+        write_manifest(&manifest, &[("proving_ground", &pg_bin)]);
+
+        let existing_dir = dir.path().join("existing-report-dir");
+        std::fs::create_dir_all(&existing_dir).expect("creates existing report dir");
+
+        let (cargo, marker) = sentinel_cargo_stub(dir.path());
+        let env = env_in(dir.path(), &cargo, Some(&manifest));
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: Some(PathBuf::from("existing-report-dir")),
+            dry_run: false,
+        });
+
+        let err = run(&cmd, &env).expect_err("existing directory --report must fail fast");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("must name a file"),
+            "expected non-file --report error, got: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "cargo must not run when --report points to a directory"
+        );
     }
 
     fn sentinel_cargo_stub(dir: &Path) -> (PathBuf, PathBuf) {
@@ -625,13 +748,11 @@ mod tests {
             &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
             true,
         );
-        #[cfg(not(unix))]
-        let _ = &stub;
         (stub, marker)
     }
 
     #[test]
-    fn run_fails_fast_when_configured_test_tools_manifest_is_missing_or_invalid() {
+    fn run_fails_fast_when_configured_test_tools_manifest_is_missing() {
         let dir = tempfile::tempdir().expect("creates tempdir");
         let (cargo, marker) = sentinel_cargo_stub(dir.path());
         let cmd = Command::Collie(SoakArgs {
@@ -658,6 +779,19 @@ mod tests {
             !dir.path().join("target").exists(),
             "report parent dir must not be created when manifest validation fails"
         );
+    }
+
+    #[test]
+    fn run_fails_fast_when_configured_test_tools_manifest_is_unparseable() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let (cargo, marker) = sentinel_cargo_stub(dir.path());
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: None,
+            dry_run: false,
+        });
 
         let invalid = dir.path().join("bad-tools.json");
         std::fs::write(&invalid, "{ not valid json").expect("writes invalid manifest");
@@ -702,9 +836,19 @@ mod tests {
     }
 
     #[test]
-    fn run_fails_fast_when_configured_test_tools_executable_is_missing_or_invalid() {
+    fn run_fails_fast_when_configured_test_tools_executable_is_relative() {
         let dir = tempfile::tempdir().expect("creates tempdir");
         let (cargo, marker) = sentinel_cargo_stub(dir.path());
+        let manifest = dir.path().join("relative-bin.json");
+        write_manifest(
+            &manifest,
+            &[(
+                "proving_ground",
+                Path::new("target/debug/goodfetch-proving-ground"),
+            )],
+        );
+
+        let env = env_in(dir.path(), &cargo, Some(&manifest));
         let cmd = Command::Collie(SoakArgs {
             duration_secs: None,
             cycles: Some(1),
@@ -713,10 +857,35 @@ mod tests {
             dry_run: false,
         });
 
+        let err = run(&cmd, &env).expect_err("relative tool executable path must fail fast");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("absolute path"),
+            "expected absolute-path error, got: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "cargo must not run for relative tool executable"
+        );
+    }
+
+    #[test]
+    fn run_fails_fast_when_configured_test_tools_executable_is_missing() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let (cargo, marker) = sentinel_cargo_stub(dir.path());
         let missing_bin = dir.path().join("bin/nonexistent-proving-ground");
-        let manifest_missing_bin = dir.path().join("missing-bin.json");
-        write_manifest(&manifest_missing_bin, &[("proving_ground", &missing_bin)]);
-        let env = env_in(dir.path(), &cargo, Some(&manifest_missing_bin));
+        let manifest = dir.path().join("missing-bin.json");
+        write_manifest(&manifest, &[("proving_ground", &missing_bin)]);
+
+        let env = env_in(dir.path(), &cargo, Some(&manifest));
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: None,
+            dry_run: false,
+        });
+
         let err = run(&cmd, &env).expect_err("manifest pointing to missing binary must fail fast");
         let message = format!("{err:#}");
         assert!(
@@ -727,12 +896,26 @@ mod tests {
             !marker.exists(),
             "cargo must not run for missing executable"
         );
+    }
 
+    #[test]
+    fn run_fails_fast_when_configured_test_tools_executable_is_directory() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let (cargo, marker) = sentinel_cargo_stub(dir.path());
         let dir_as_bin = dir.path().join("bin/dir-entry");
         std::fs::create_dir_all(&dir_as_bin).expect("creates dir entry");
-        let manifest_dir_bin = dir.path().join("dir-bin.json");
-        write_manifest(&manifest_dir_bin, &[("proving_ground", &dir_as_bin)]);
-        let env = env_in(dir.path(), &cargo, Some(&manifest_dir_bin));
+        let manifest = dir.path().join("dir-bin.json");
+        write_manifest(&manifest, &[("proving_ground", &dir_as_bin)]);
+
+        let env = env_in(dir.path(), &cargo, Some(&manifest));
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: None,
+            dry_run: false,
+        });
+
         let err = run(&cmd, &env).expect_err("manifest pointing to directory must fail fast");
         let message = format!("{err:#}");
         assert!(
@@ -743,25 +926,37 @@ mod tests {
             !marker.exists(),
             "cargo must not run for directory tool entry"
         );
+    }
 
-        #[cfg(unix)]
-        {
-            let non_exec_bin = dir.path().join("bin/non-exec-proving-ground");
-            write_stub_file(&non_exec_bin, "#!/bin/sh\nexit 0\n", false);
-            let manifest_non_exec = dir.path().join("non-exec.json");
-            write_manifest(&manifest_non_exec, &[("proving_ground", &non_exec_bin)]);
-            let env = env_in(dir.path(), &cargo, Some(&manifest_non_exec));
-            let err = run(&cmd, &env)
-                .expect_err("manifest pointing to non-executable file must fail fast");
-            let message = format!("{err:#}");
-            assert!(
-                message.contains("not executable"),
-                "expected not-executable error, got: {message}"
-            );
-            assert!(
-                !marker.exists(),
-                "cargo must not run for non-executable file"
-            );
-        }
+    #[cfg(unix)]
+    #[test]
+    fn run_fails_fast_when_configured_test_tools_executable_is_not_executable() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let (cargo, marker) = sentinel_cargo_stub(dir.path());
+        let non_exec_bin = dir.path().join("bin/non-exec-proving-ground");
+        write_stub_file(&non_exec_bin, "#!/bin/sh\nexit 0\n", false);
+        let manifest = dir.path().join("non-exec.json");
+        write_manifest(&manifest, &[("proving_ground", &non_exec_bin)]);
+
+        let env = env_in(dir.path(), &cargo, Some(&manifest));
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: None,
+            dry_run: false,
+        });
+
+        let err =
+            run(&cmd, &env).expect_err("manifest pointing to non-executable file must fail fast");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("not executable"),
+            "expected not-executable error, got: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "cargo must not run for non-executable file"
+        );
     }
 }

@@ -61,6 +61,7 @@ compare = [
     "chrome",
     "collie_actions",
     "competitor",
+    "container_pod",
     "extraction",
     "gate",
     "identity",

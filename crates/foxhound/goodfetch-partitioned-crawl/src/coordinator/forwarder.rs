@@ -304,10 +304,10 @@ impl ForwarderHandle {
         guard.queued_items = guard.queued_items.saturating_sub(count);
     }
 
-    fn set_pending_count(&self, count: usize) {
+    fn add_pending_count(&self, count: usize) {
         let mut guard = self.state.lock();
         if !guard.closed {
-            guard.queued_items = count;
+            guard.queued_items = guard.queued_items.saturating_add(count);
         }
     }
 
@@ -1508,6 +1508,10 @@ async fn handle_local_items(
     if local_items.is_empty() {
         return Ok(LocalHandled::Progressed);
     }
+    let local_domains: BTreeSet<String> = local_items
+        .iter()
+        .map(|(_, link)| link.domain_key.clone())
+        .collect();
     match admit_local_reclassified(outbox, local_items, ctx).await {
         LocalAdmitOutcome::Admitted => Ok(LocalHandled::Progressed),
         LocalAdmitOutcome::SpillFailed(err) => Err(LocalFatal::Spill(err)),
@@ -1520,7 +1524,23 @@ async fn handle_local_items(
         }
         LocalAdmitOutcome::LocalEnded(detail) => {
             match refresh_ownership_for_target(outbox, ctx.target.local_partition, map, ctx).await {
-                RefreshOutcome::Refreshed => Ok(LocalHandled::Progressed),
+                RefreshOutcome::Refreshed => {
+                    let updated_map = Arc::clone(&ctx.target.map.read());
+                    let moved_off_local = updated_map.map_epoch > map.map_epoch
+                        && local_domains.iter().any(|domain| {
+                            updated_map.owner_of(domain).partition != ctx.target.local_partition
+                        });
+                    if moved_off_local {
+                        Ok(LocalHandled::Progressed)
+                    } else {
+                        tracing::debug!(
+                            %detail,
+                            map_epoch = updated_map.map_epoch,
+                            "ended local Partition owner refresh left local domains unchanged; backing off"
+                        );
+                        Ok(LocalHandled::Retryable(detail))
+                    }
+                }
                 RefreshOutcome::TerminalNoLiveOwner(term) => {
                     Err(LocalFatal::Incomplete("no_live_owner".to_owned(), term))
                 }
@@ -2184,7 +2204,9 @@ pub(super) async fn drain_outbound_windows(
                         "forwarding to Partition {target} (`{}`) failed: {msg}",
                         slot.run_id
                     );
-                    if msg.contains("run_not_found") {
+                    if error.code() == goodfetch_protocol::run::RUN_NOT_FOUND.name
+                        || msg.contains("run_not_found")
+                    {
                         let streak = not_live_streak.entry(target).or_insert(0);
                         *streak = streak.saturating_add(1);
                         if *streak >= MISSING_RUN_REFRESH_THRESHOLD {
@@ -2374,6 +2396,14 @@ async fn recv_next_forward_batch(
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Option<Vec<ForwardedItem>> {
     loop {
+        if is_cancelled(&task.starter, cancel_rx) {
+            forward_existing_terminal_if_any(task).await;
+            return None;
+        }
+        let overflow = task.handle.take_overflow_inbox();
+        if !overflow.is_empty() {
+            return Some(overflow);
+        }
         tokio::select! {
             () = task.starter.cancelled() => {
                 forward_existing_terminal_if_any(task).await;
@@ -2392,10 +2422,17 @@ async fn recv_next_forward_batch(
                 }
             }
             batch = rx.recv() => {
-                let mut pending_items = batch?;
+                let Some(mut pending_items) = batch else {
+                    let overflow = task.handle.take_overflow_inbox();
+                    if !overflow.is_empty() {
+                        return Some(overflow);
+                    }
+                    return None;
+                };
                 while let Ok(more) = rx.try_recv() {
                     pending_items.extend(more);
                 }
+                pending_items.extend(task.handle.take_overflow_inbox());
                 return Some(pending_items);
             }
         }
@@ -2425,7 +2462,7 @@ async fn run_forwarder_task(
     .await;
     let recovered_total = outbox.total_unacked_count() + recovered_local.len();
     if recovered_total > 0 {
-        task.handle.set_pending_count(recovered_total);
+        task.handle.add_pending_count(recovered_total);
         let mut drain_ctx = ForwarderDrainContext {
             target: &task.target,
             state: task.state.as_ref(),
@@ -2613,7 +2650,7 @@ mod tests {
             let local = outbox.enqueue(items, fixture.map, 0).await.unwrap();
             assert_eq!(local.len(), 0);
         } else {
-            handle.set_pending_count(outbox.total_unacked_count());
+            handle.add_pending_count(outbox.total_unacked_count());
         }
         let (_tx, mut rx) = mpsc::channel(8);
         let runtime = CrawlRuntime::default();
@@ -4076,5 +4113,318 @@ mod tests {
         assert!(outbox.has_spilled());
 
         owner.stop().await;
+    }
+
+    /// Regression for #4478 (Disprove R2 #2a): closing the outbound channel
+    /// while `overflow_inbox` still holds buffered links must drain and deliver
+    /// every buffered link before the forwarder task exits.
+    #[tokio::test]
+    async fn overflow_inbox_drains_when_channel_closes() {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-overflow-close-p0"),
+                slot(1, "part-1", "fwd-overflow-close-p1"),
+            ],
+        );
+        map.domain_overrides.insert("alpha.test".to_owned(), 1);
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+
+        let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let delivered_peer = Arc::clone(&delivered);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "part-0",
+            move |method, payload| {
+                assert_eq!(method, PEER_FORWARD_LINKS);
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                delivered_peer
+                    .lock()
+                    .extend(req.links.iter().map(|l| l.url.clone()));
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: req.links.len(),
+                    rerouted: 0,
+                    credits_granted: u32::try_from(req.links.len()).unwrap(),
+                    current_map_epoch: 1,
+                })
+                .unwrap())
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let crawl_id = RunId::parse("fwd-overflow-close").unwrap();
+        let local_run_id = RunId::parse("fwd-overflow-close-p0").unwrap();
+        let map_handle = Arc::new(RwLock::new(Arc::new(map)));
+        let (tx, mut rx) = mpsc::channel(1);
+        let (handle, cancel_rx) =
+            ForwarderHandle::for_target(crawl_id.clone(), 0, local_run_id.clone(), None);
+        let router = LivePartitionRouter {
+            local_partition: 0,
+            member_name: "part-0".to_owned(),
+            map: Arc::clone(&map_handle),
+            domain_keys: Arc::new(DomainKeys::default()),
+            outbound: tx,
+            handle: Arc::clone(&handle),
+            active_fetches: Mutex::new(BTreeMap::new()),
+        };
+
+        // Fill the 1-slot channel, then overflow 3 links into `overflow_inbox`.
+        router.forward(forwarded_items(1, "alpha.test", 1));
+        router.forward(forwarded_items(3, "beta.test", 1));
+        // Simulate `rx` already drained and `overflow_notify` permit already
+        // consumed before the sender closes.
+        let drained = rx.try_recv().expect("1-slot channel holds alpha item");
+        handle.note_resolved(drained.len());
+        handle.overflow_notify.notified().await;
+        drop(router);
+
+        let task = ForwarderTask {
+            target: ForwarderTarget {
+                crawl_id,
+                local_partition: 0,
+                local_run_id,
+                map: map_handle,
+                domain_keys: Arc::new(DomainKeys::default()),
+                run_folder: Some(env.folder().to_path_buf()),
+                durability: ForwardDurabilityPolicy::default(),
+                delivery_deadline: Duration::from_secs(2),
+            },
+            state: None,
+            runtime: CrawlRuntime::default(),
+            peer,
+            clock: Clock::system(),
+            starter: (**owner).clone(),
+            handle: Arc::clone(&handle),
+        };
+        run_forwarder_task(task, rx, cancel_rx).await;
+        owner.stop().await;
+
+        assert_eq!(
+            delivered.lock().len(),
+            3,
+            "all 3 buffered overflow_inbox links must be delivered before exit"
+        );
+        assert!(handle.terminal_error().is_none());
+        assert_eq!(handle.pending_count(), 0);
+    }
+
+    /// Regression for #4478 (Disprove R2 #2b): `run_forwarder_task` must add
+    /// `recovered_total` to `queued_items` rather than overwriting concurrent
+    /// `LivePartitionRouter::forward` increments made before `open_or_recover`
+    /// finished.
+    #[tokio::test]
+    async fn recovery_adds_to_concurrent_router_pending_count() {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-recover-count-p0"),
+                slot(1, "part-1", "fwd-recover-count-p1"),
+                slot(2, "part-2", "fwd-recover-count-p2"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+        map.domain_overrides.insert("gamma.test".to_owned(), 2);
+
+        // Seed 2 persisted links for target 1 into `forward-outbox.sqlite`.
+        let policy = ForwardDurabilityPolicy::default();
+        {
+            let (mut seed_outbox, _) = ForwardOutbox::open_or_recover(
+                Some(env.folder()),
+                policy,
+                &map,
+                0,
+                owner.blocking_threads(),
+            )
+            .await;
+            let local = seed_outbox
+                .enqueue(forwarded_items(2, "beta.test", 1), &map, 0)
+                .await
+                .unwrap();
+            assert_eq!(local.len(), 0);
+        }
+
+        let crawl_id = RunId::parse("fwd-recover-count").unwrap();
+        let local_run_id = RunId::parse("fwd-recover-count-p0").unwrap();
+        let map_handle = Arc::new(RwLock::new(Arc::new(map)));
+        let (tx, rx) = mpsc::channel(8);
+        let (handle, cancel_rx) =
+            ForwarderHandle::for_target(crawl_id.clone(), 0, local_run_id.clone(), None);
+        let router = LivePartitionRouter {
+            local_partition: 0,
+            member_name: "part-0".to_owned(),
+            map: Arc::clone(&map_handle),
+            domain_keys: Arc::new(DomainKeys::default()),
+            outbound: tx,
+            handle: Arc::clone(&handle),
+            active_fetches: Mutex::new(BTreeMap::new()),
+        };
+
+        // Forward 1 link for target 2 BEFORE `run_forwarder_task` runs
+        // `open_or_recover`, simulating a concurrent discovery on startup.
+        router.forward(forwarded_items(1, "gamma.test", 2));
+        assert_eq!(handle.pending_count(), 1);
+        drop(router);
+
+        let pending_during_target2 = Arc::new(Mutex::new(None::<usize>));
+        let pending_during_target2_peer = Arc::clone(&pending_during_target2);
+        let handle_peer = Arc::clone(&handle);
+        let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let delivered_peer = Arc::clone(&delivered);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "part-0",
+            move |method, payload| {
+                assert_eq!(method, PEER_FORWARD_LINKS);
+                let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                if req.target_partition == 2 {
+                    *pending_during_target2_peer.lock() = Some(handle_peer.pending_count());
+                }
+                delivered_peer
+                    .lock()
+                    .extend(req.links.iter().map(|l| l.url.clone()));
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: req.links.len(),
+                    rerouted: 0,
+                    credits_granted: u32::try_from(req.links.len()).unwrap(),
+                    current_map_epoch: 1,
+                })
+                .unwrap())
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let task = ForwarderTask {
+            target: ForwarderTarget {
+                crawl_id,
+                local_partition: 0,
+                local_run_id,
+                map: map_handle,
+                domain_keys: Arc::new(DomainKeys::default()),
+                run_folder: Some(env.folder().to_path_buf()),
+                durability: policy,
+                delivery_deadline: Duration::from_secs(2),
+            },
+            state: None,
+            runtime: CrawlRuntime::default(),
+            peer,
+            clock: Clock::system(),
+            starter: (**owner).clone(),
+            handle: Arc::clone(&handle),
+        };
+        run_forwarder_task(task, rx, cancel_rx).await;
+        owner.stop().await;
+
+        assert_eq!(delivered.lock().len(), 3);
+        assert_eq!(
+            *pending_during_target2.lock(),
+            Some(1),
+            "pending_count must still reflect the 1 unacked concurrent link after 2 recovered links ack"
+        );
+        assert_eq!(handle.pending_count(), 0);
+    }
+
+    /// Regression for #4478 (Disprove R2 #2c): when local admission fails with
+    /// `LocalEnded` and Lead returns `owner: Some(local_slot)` with unchanged
+    /// `map_epoch`, `handle_local_items` must treat it as retryable stall with
+    /// backoff and deadline rather than returning `Progressed` and 0-sleep spinning.
+    #[tokio::test(start_paused = true)]
+    async fn local_ended_same_epoch_owner_refresh_stalls_until_deadline() {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
+        let start = clock.now();
+        let mut map_e1 = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-local-spin-p0"),
+                slot(1, "part-1", "fwd-local-spin-p1"),
+            ],
+        );
+        map_e1.domain_overrides.insert("local.test".to_owned(), 0);
+
+        let resolve_calls = Arc::new(Mutex::new(0_u32));
+        let resolve_calls_peer = Arc::clone(&resolve_calls);
+        let map_e1_peer = map_e1.clone();
+        let local_slot = slot(0, "part-0", "fwd-local-spin-p0");
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+            "part-0",
+            |_, _| Ok(json!({ "ok": true })),
+            move |method, _| {
+                if method == PEER_RESOLVE_FORWARD_OWNER {
+                    let mut calls = resolve_calls_peer.lock();
+                    *calls += 1;
+                    assert!(
+                        *calls <= 15,
+                        "LocalEnded with unchanged map_epoch spun without backoff ({} calls)",
+                        *calls
+                    );
+                    return Ok(serde_json::to_value(ResolveForwardOwnerResponse {
+                        map: Some(map_e1_peer.clone()),
+                        owner: Some(local_slot.clone()),
+                        reason: None,
+                    })
+                    .unwrap());
+                }
+                Ok(json!({ "ok": true }))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let policy = ForwardDurabilityPolicy::default();
+        let crawl_id = RunId::parse("fwd-local-spin").unwrap();
+        let local_run_id = RunId::parse("fwd-local-spin-p0").unwrap();
+        let target = ForwarderTarget {
+            crawl_id: crawl_id.clone(),
+            local_partition: 0,
+            local_run_id: local_run_id.clone(),
+            map: Arc::new(RwLock::new(Arc::new(map_e1.clone()))),
+            domain_keys: Arc::new(DomainKeys::default()),
+            run_folder: Some(env.folder().to_path_buf()),
+            durability: policy,
+            delivery_deadline: Duration::from_millis(500),
+        };
+        let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            target.run_folder.as_deref(),
+            policy,
+            &map_e1,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let (handle, mut cancel_rx) = ForwarderHandle::for_target(crawl_id, 0, local_run_id, None);
+        let items = forwarded_items(1, "local.test", 0);
+        assert!(handle.try_begin_enqueue(&items));
+        tx.send(items).await.unwrap();
+
+        let outcome = run_custom_drain(
+            &target,
+            (&mut outbox, &mut rx, &mut cancel_rx),
+            &peer,
+            &clock,
+            &owner,
+            &handle,
+        )
+        .await;
+        let elapsed = clock.now().saturating_duration_since(start);
+        owner.stop().await;
+
+        assert_eq!(outcome, DrainOutcome::TerminalIncomplete);
+        assert!(
+            elapsed >= Duration::from_millis(500),
+            "elapsed: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_millis(800), "elapsed: {elapsed:?}");
+        let calls = *resolve_calls.lock();
+        assert!(
+            (8..=12).contains(&calls),
+            "expected ~10 backoff refreshes across 500ms / 50ms before deadline, got {calls}"
+        );
+        let err = handle.terminal_error().expect("deadline_exceeded error");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
+        assert_eq!(err.reason, "deadline_exceeded");
+        assert!(err.domains.contains(&"local.test".to_owned()));
     }
 }

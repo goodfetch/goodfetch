@@ -190,7 +190,6 @@ async fn anonymous_token(sources: &Sources, challenge: &str) -> Result<Option<St
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::net::TcpListener;
     use std::sync::Arc;
 
     use goodfetch_engine::audit::AuditLog;
@@ -218,7 +217,7 @@ mod tests {
             clippy::disallowed_types,
             reason = "the test binds a loopback listener so the TCP handshake opens before TLS client-certificate resolution"
         )]
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let home = Home::new(env.home().to_path_buf());
         let owner = TaskOwner::root(BlockingPolicy::Inline);

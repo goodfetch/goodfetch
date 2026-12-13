@@ -5,8 +5,8 @@
 )]
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Mutex;
 use std::sync::atomic::AtomicPtr;
+use std::sync::{Arc, Barrier, Mutex};
 
 use super::{Counting, live};
 
@@ -117,4 +117,96 @@ fn threads_past_the_slots_are_counted_too() {
         (held - before, counted()),
         (16 * (super::SLOTS as u64 + 64), before)
     );
+}
+
+#[test]
+fn realloc_shrink_and_null_allocations_keep_the_live_count_exact() {
+    struct AlwaysNull;
+
+    // SAFETY: returning null from allocation functions is permitted by `GlobalAlloc`.
+    unsafe impl GlobalAlloc for AlwaysNull {
+        unsafe fn alloc(&self, _layout: Layout) -> *mut u8 {
+            std::ptr::null_mut()
+        }
+
+        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+    }
+
+    let _one = ONE_AT_A_TIME.lock().unwrap();
+    free(allocate(8));
+    let before = counted();
+
+    let failing = Counting::new(AlwaysNull);
+    let layout = Layout::from_size_align(64, 8).unwrap();
+    // SAFETY: layout size is non-zero.
+    assert!(unsafe { failing.alloc(layout) }.is_null());
+    // SAFETY: layout size is non-zero.
+    assert!(unsafe { failing.alloc_zeroed(layout) }.is_null());
+    assert_eq!(counted(), before);
+
+    let block = allocate(2048);
+    let grown_layout = Layout::from_size_align(4096, 8).unwrap();
+    // SAFETY: `block` came from `COUNTED` and `4096` is non-zero.
+    let grown = unsafe { COUNTED.realloc(block.0, block.1, 4096) };
+    assert!(!grown.is_null());
+    let after_grow = counted();
+
+    // SAFETY: `grown` came from `COUNTED` with `grown_layout` and `512` is non-zero.
+    let shrunk = unsafe { COUNTED.realloc(grown, grown_layout, 512) };
+    assert!(!shrunk.is_null());
+    let after_shrink = counted();
+
+    free((shrunk, Layout::from_size_align(512, 8).unwrap()));
+
+    assert_eq!(
+        (after_grow - before, after_shrink - before, counted()),
+        (4096, 512, before)
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "starts more threads than Miri runs in a test's time")]
+fn concurrent_threads_past_the_slots_keep_the_shared_count_exact() {
+    let _one = ONE_AT_A_TIME.lock().unwrap();
+    free(allocate(8));
+    // Ensure the per-thread table is saturated so every worker thread below
+    // counts on `SHARED`.
+    for _ in 0..super::SLOTS {
+        std::thread::spawn(|| free(allocate(16))).join().unwrap();
+    }
+    let before = counted();
+
+    let workers = 8;
+    let rounds = 200;
+    let barrier = Arc::new(Barrier::new(workers));
+    let handles: Vec<_> = (0..workers)
+        .map(|_| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut held = Vec::with_capacity(rounds);
+                for _ in 0..rounds {
+                    let block = allocate(64);
+                    // SAFETY: `block` came from `COUNTED` and `128` is non-zero.
+                    let grown = unsafe { COUNTED.realloc(block.0, block.1, 128) };
+                    assert!(!grown.is_null());
+                    held.push((grown, Layout::from_size_align(128, 8).unwrap()));
+                }
+                barrier.wait();
+                let mid = counted();
+                barrier.wait();
+                for entry in held {
+                    free(entry);
+                }
+                mid
+            })
+        })
+        .collect();
+
+    let mids: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let expected_peak = (workers * rounds * 128) as u64;
+    for mid in mids {
+        assert_eq!(mid - before, expected_peak);
+    }
+    assert_eq!(counted(), before);
 }

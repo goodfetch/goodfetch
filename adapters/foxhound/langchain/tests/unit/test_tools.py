@@ -251,3 +251,18 @@ def test_form_tool_error_formatting_and_run_records_forwarding() -> None:
     assert observed_records_kwargs == [
         {"dataset": "catalog", "after": 1, "through": 2, "wall": False}
     ]
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-242")
+def test_foxhound_tools_builds_pydantic_schemas_lazily_on_demand() -> None:
+    """`foxhound_tools` defers Pydantic model creation until a schema is used."""
+    connection = _StubConnection()
+    built = foxhound_tools(connection, profile="full")
+    assert len(built) > 1
+    assert all(tool.model_dump()["args_schema"] is None for tool in built)
+
+    first_schema = built[0].args_schema
+    assert first_schema is not None
+    assert built[0].args_schema is first_schema
+    assert built[0].model_dump()["args_schema"] is first_schema
+    assert all(tool.model_dump()["args_schema"] is None for tool in built[1:])

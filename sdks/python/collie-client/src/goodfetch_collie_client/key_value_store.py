@@ -31,15 +31,6 @@ from pydantic import BaseModel
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.errors import ValueInvalidError
-from goodfetch_collie_client.generated.models import (
-    KeyValueStoreBytesValue,
-    KeyValueStoreContent,
-    KeyValueStoreDeleted,
-    KeyValueStoreKeyParams,
-    KeyValueStoreSetBytesParams,
-    KeyValueStoreSetParams,
-    KeyValueStoreValue,
-)
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -58,7 +49,13 @@ if TYPE_CHECKING:
 
     from typing_extensions import TypeForm
 
-    from goodfetch_collie_client.generated.models import KeyValueStoreAttempt, RunId
+    from goodfetch_collie_client.generated.models import (
+        KeyValueStoreAttempt,
+        KeyValueStoreKeyParams,
+        KeyValueStoreSetBytesParams,
+        KeyValueStoreSetParams,
+        RunId,
+    )
     from goodfetch_collie_client.schema import JSONSchema
     from goodfetch_collie_client.sequence import AsyncSequence, Sequence
 
@@ -164,10 +161,14 @@ class _Calls:
 
     def key_params(self, key: str) -> KeyValueStoreKeyParams:
         """What `get`, `get_bytes` and `delete` send for `key`."""
+        from goodfetch_collie_client.generated.models import KeyValueStoreKeyParams
+
         return KeyValueStoreKeyParams.model_construct(None, **self._on(key))
 
     def set_params(self, key: str, value: JSONValue) -> KeyValueStoreSetParams:
         """What `set` sends for `key`."""
+        from goodfetch_collie_client.generated.models import KeyValueStoreSetParams
+
         return KeyValueStoreSetParams.model_construct(
             None, **self._on(key), value=value
         )
@@ -176,6 +177,11 @@ class _Calls:
         self, key: str, content: bytes, content_type: str
     ) -> KeyValueStoreSetBytesParams:
         """What `set_bytes` sends for `key`."""
+        from goodfetch_collie_client.generated.models import (
+            KeyValueStoreContent,
+            KeyValueStoreSetBytesParams,
+        )
+
         return KeyValueStoreSetBytesParams.model_construct(
             None,
             **self._on(key),
@@ -242,6 +248,8 @@ def _read_back(key: str, result: object, schema: object) -> object:
         SchemaValidatorFailedError: A validator raised something other than a
             rejection.
     """
+    from goodfetch_collie_client.generated.models import KeyValueStoreValue
+
     stored = cast("JSONValue", result_of(KeyValueStoreValue, result).value)
     if schema is None or stored is None:
         return stored
@@ -260,6 +268,8 @@ def _read_back(key: str, result: object, schema: object) -> object:
 
 def _bytes_of(result: object) -> StoredBytes | None:
     """What `get_bytes` answers: the key's bytes, or `None` when it is absent."""
+    from goodfetch_collie_client.generated.models import KeyValueStoreBytesValue
+
     stored = result_of(KeyValueStoreBytesValue, result).bytes
     if stored is None:
         return None
@@ -268,6 +278,8 @@ def _bytes_of(result: object) -> StoredBytes | None:
 
 def _existed(result: object) -> bool:
     """What `delete` answers: whether the key existed."""
+    from goodfetch_collie_client.generated.models import KeyValueStoreDeleted
+
     return result_of(KeyValueStoreDeleted, result).existed
 
 

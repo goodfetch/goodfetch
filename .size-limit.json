@@ -1,158 +1,311 @@
 [
   {
     "name": "collie-client",
-    "path": [
-      "sdks/typescript/collie-client/src/**/*.ts",
-      "!sdks/typescript/collie-client/src/**/*.test.ts",
-      "!sdks/typescript/collie-client/src/**/*.test-d.ts",
-      "!sdks/typescript/collie-client/src/testing.ts",
-      "!sdks/typescript/collie-client/src/test-engine.ts",
-      "!sdks/typescript/collie-client/src/fake-error.ts",
-      "!sdks/typescript/collie-client/src/generated/types.ts",
-      "!sdks/typescript/collie-client/src/generated/shared-types.ts",
-      "!sdks/typescript/collie-client/src/generated/settings-types.ts",
-      "!sdks/typescript/collie-client/src/generated/mcp-tools.ts"
+    "path": "sdks/typescript/collie-client/dist/index.js",
+    "import": "*",
+    "ignore": [
+      "node:buffer",
+      "node:child_process",
+      "node:crypto",
+      "node:events",
+      "node:fs",
+      "node:fs/promises",
+      "node:http",
+      "node:https",
+      "node:module",
+      "node:net",
+      "node:os",
+      "node:path",
+      "node:process",
+      "node:stream",
+      "node:stream/web",
+      "node:timers",
+      "node:url",
+      "node:util",
+      "node:worker_threads",
+      "node:zlib",
+      "@opentelemetry/api"
     ],
-    "limit": "250 kB"
+    "limit": "100 kB"
   },
   {
     "name": "collie-client-browser",
-    "path": [
-      "sdks/typescript/collie-client/src/browser.ts",
-      "sdks/typescript/collie-client/src/rpc.ts",
-      "sdks/typescript/collie-client/src/framing.ts",
-      "sdks/typescript/collie-client/src/stream.ts",
-      "sdks/typescript/collie-client/src/errors.ts",
-      "sdks/typescript/collie-client/src/goodfetch-error.ts",
-      "sdks/typescript/collie-client/src/generated/connection.ts"
-    ],
+    "path": "sdks/typescript/collie-client/dist/browser.js",
+    "import": "*",
     "limit": "35 kB"
   },
   {
     "name": "collie-client-testing",
-    "path": [
-      "sdks/typescript/collie-client/src/testing.ts",
-      "sdks/typescript/collie-client/src/test-engine.ts",
-      "sdks/typescript/collie-client/src/fake-error.ts"
+    "path": "sdks/typescript/collie-client/dist/testing.js",
+    "import": "*",
+    "ignore": [
+      "node:buffer",
+      "node:child_process",
+      "node:crypto",
+      "node:events",
+      "node:fs",
+      "node:fs/promises",
+      "node:os",
+      "node:path",
+      "node:process",
+      "node:stream",
+      "node:stream/web",
+      "node:url",
+      "@opentelemetry/api"
     ],
     "limit": "15 kB"
   },
   {
     "name": "collie",
-    "path": [
-      "sdks/typescript/collie/src/index.ts",
-      "sdks/typescript/collie/src/collie.ts",
-      "sdks/typescript/collie/src/product.ts",
-      "sdks/typescript/collie/src/bin.ts"
+    "path": "sdks/typescript/collie/dist/index.js",
+    "import": "*",
+    "ignore": [
+      "node:child_process",
+      "node:fs",
+      "node:fs/promises",
+      "node:os",
+      "node:path",
+      "node:process",
+      "node:url",
+      "@goodfetch/collie-client",
+      "@opentelemetry/api"
     ],
     "limit": "25 kB"
   },
   {
     "name": "collie-testing",
-    "path": ["sdks/typescript/collie/src/testing.ts", "sdks/typescript/collie/src/test-engine.ts"],
+    "path": "sdks/typescript/collie/dist/testing.js",
+    "import": "*",
+    "ignore": [
+      "node:child_process",
+      "node:fs",
+      "node:fs/promises",
+      "node:os",
+      "node:path",
+      "node:process",
+      "node:url",
+      "@goodfetch/collie-client",
+      "@opentelemetry/api"
+    ],
     "limit": "15 kB"
   },
   {
     "name": "foxhound",
-    "path": [
-      "sdks/typescript/foxhound/src/**/*.ts",
-      "!sdks/typescript/foxhound/src/**/*.test.ts",
-      "!sdks/typescript/foxhound/src/**/*.test-d.ts",
-      "!sdks/typescript/foxhound/src/testing.ts",
-      "!sdks/typescript/foxhound/src/test-engine.ts",
-      "!sdks/typescript/foxhound/src/generated/types.ts",
-      "!sdks/typescript/foxhound/src/generated/shared-types.ts",
-      "!sdks/typescript/foxhound/src/generated/mcp-tools.ts"
+    "path": "sdks/typescript/foxhound/dist/index.js",
+    "import": "*",
+    "ignore": [
+      "node:buffer",
+      "node:child_process",
+      "node:crypto",
+      "node:events",
+      "node:fs",
+      "node:fs/promises",
+      "node:os",
+      "node:path",
+      "node:process",
+      "node:stream",
+      "node:stream/web",
+      "node:url",
+      "node:worker_threads",
+      "@goodfetch/collie-client",
+      "@opentelemetry/api"
     ],
-    "limit": "150 kB"
+    "limit": "100 kB"
   },
   {
     "name": "foxhound-testing",
-    "path": [
-      "sdks/typescript/foxhound/src/testing.ts",
-      "sdks/typescript/foxhound/src/test-engine.ts"
+    "path": "sdks/typescript/foxhound/dist/testing.js",
+    "import": "*",
+    "ignore": [
+      "node:buffer",
+      "node:child_process",
+      "node:crypto",
+      "node:events",
+      "node:fs",
+      "node:fs/promises",
+      "node:os",
+      "node:path",
+      "node:process",
+      "node:stream",
+      "node:stream/web",
+      "node:url",
+      "node:worker_threads",
+      "@goodfetch/collie-client",
+      "@opentelemetry/api"
     ],
-    "limit": "15 kB"
+    "limit": "40 kB"
   },
   {
     "name": "collie-ai-sdk",
-    "path": "adapters/collie/ai-sdk/src/index.ts",
+    "path": "adapters/collie/ai-sdk/dist/collie/ai-sdk/src/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/collie",
+      "@goodfetch/collie-client",
+      "@goodfetch/collie-client/mcp-tools",
+      "ai",
+      "@opentelemetry/api"
+    ],
     "limit": "25 kB"
   },
   {
     "name": "collie-langchain",
-    "path": "adapters/collie/langchain/src/index.ts",
+    "path": "adapters/collie/langchain/dist/collie/langchain/src/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/collie",
+      "@goodfetch/collie-client",
+      "@goodfetch/collie-client/mcp-tools",
+      "@langchain/core/tools",
+      "zod",
+      "@opentelemetry/api"
+    ],
     "limit": "25 kB"
   },
   {
     "name": "collie-mastra",
-    "path": "adapters/collie/mastra/src/index.ts",
+    "path": "adapters/collie/mastra/dist/collie/mastra/src/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/collie",
+      "@goodfetch/collie-client",
+      "@goodfetch/collie-client/mcp-tools",
+      "@mastra/core/tools",
+      "zod",
+      "@opentelemetry/api"
+    ],
     "limit": "25 kB"
   },
   {
     "name": "foxhound-ai-sdk",
-    "path": "adapters/foxhound/ai-sdk/src/index.ts",
+    "path": "adapters/foxhound/ai-sdk/dist/foxhound/ai-sdk/src/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/foxhound",
+      "@goodfetch/foxhound/mcp-tools",
+      "@goodfetch/collie-client",
+      "ai",
+      "@opentelemetry/api"
+    ],
     "limit": "25 kB"
   },
   {
     "name": "foxhound-langchain",
-    "path": [
-      "adapters/foxhound/langchain/src/index.ts",
-      "adapters/foxhound/langchain/src/loader.ts"
+    "path": "adapters/foxhound/langchain/dist/foxhound/langchain/src/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/foxhound",
+      "@goodfetch/foxhound/mcp-tools",
+      "@goodfetch/collie-client",
+      "@langchain/core/tools",
+      "@langchain/core/document_loaders/base",
+      "@langchain/core/documents",
+      "zod",
+      "@opentelemetry/api"
     ],
     "limit": "25 kB"
   },
   {
     "name": "foxhound-mastra",
-    "path": "adapters/foxhound/mastra/src/index.ts",
-    "limit": "25 kB"
-  },
-  {
-    "name": "collie-integrations-core",
-    "path": "integrations/collie/core/src/index.ts",
-    "limit": "25 kB"
-  },
-  {
-    "name": "n8n-nodes-collie",
-    "path": [
-      "integrations/collie/n8n/index.ts",
-      "integrations/collie/n8n/credentials/*.ts",
-      "integrations/collie/n8n/nodes/**/*.ts"
+    "path": "adapters/foxhound/mastra/dist/foxhound/mastra/src/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/foxhound",
+      "@goodfetch/foxhound/mcp-tools",
+      "@goodfetch/collie-client",
+      "@mastra/core/tools",
+      "zod",
+      "@opentelemetry/api"
     ],
     "limit": "25 kB"
   },
   {
+    "name": "collie-integrations-core",
+    "path": "integrations/collie/core/dist/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/collie-client",
+      "@goodfetch/collie-client/mcp-tools",
+      "@opentelemetry/api"
+    ],
+    "limit": "25 kB"
+  },
+  {
+    "name": "n8n-nodes-collie",
+    "path": "integrations/collie/n8n/dist/index.js",
+    "import": "*",
+    "ignore": ["@goodfetch/collie-integrations-core", "n8n-workflow"],
+    "limit": "25 kB"
+  },
+  {
     "name": "activepieces-collie",
-    "path": [
-      "integrations/collie/activepieces/src/index.ts",
-      "integrations/collie/activepieces/src/actions/*.ts",
-      "integrations/collie/activepieces/src/common/*.ts",
-      "integrations/collie/activepieces/src/triggers/*.ts"
+    "path": "integrations/collie/activepieces/dist/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/collie-integrations-core",
+      "@activepieces/pieces-framework",
+      "@activepieces/shared"
     ],
     "limit": "25 kB"
   },
   {
     "name": "foxhound-integrations-core",
-    "path": "integrations/foxhound/core/src/index.ts",
+    "path": "integrations/foxhound/core/dist/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/collie-client",
+      "@goodfetch/foxhound",
+      "@goodfetch/foxhound/mcp-tools",
+      "@opentelemetry/api"
+    ],
     "limit": "25 kB"
   },
   {
     "name": "n8n-nodes-foxhound",
-    "path": [
-      "integrations/foxhound/n8n/index.ts",
-      "integrations/foxhound/n8n/credentials/*.ts",
-      "integrations/foxhound/n8n/nodes/**/*.ts"
-    ],
+    "path": "integrations/foxhound/n8n/dist/index.js",
+    "import": "*",
+    "ignore": ["@goodfetch/foxhound-integrations-core", "n8n-workflow"],
     "limit": "25 kB"
   },
   {
     "name": "activepieces-foxhound",
-    "path": [
-      "integrations/foxhound/activepieces/src/index.ts",
-      "integrations/foxhound/activepieces/src/actions/*.ts",
-      "integrations/foxhound/activepieces/src/common/*.ts",
-      "integrations/foxhound/activepieces/src/triggers/*.ts"
+    "path": "integrations/foxhound/activepieces/dist/index.js",
+    "import": "*",
+    "ignore": [
+      "@goodfetch/foxhound-integrations-core",
+      "@activepieces/pieces-framework",
+      "@activepieces/shared"
     ],
     "limit": "25 kB"
+  },
+  {
+    "name": "website-route-js",
+    "path": "target/docs-site/budget/worst-route.js",
+    "disablePlugins": ["@size-limit/esbuild"],
+    "limit": "82 KiB"
+  },
+  {
+    "name": "website-css",
+    "path": "target/docs-site/build/assets/css/styles.*.css",
+    "disablePlugins": ["@size-limit/esbuild"],
+    "limit": "30 kB"
+  },
+  {
+    "name": "website-search-index-root",
+    "path": "target/docs-site/budget/search-index-root.json",
+    "disablePlugins": ["@size-limit/esbuild"],
+    "limit": "25 kB"
+  },
+  {
+    "name": "website-search-index-collie",
+    "path": "target/docs-site/budget/search-index-collie.json",
+    "disablePlugins": ["@size-limit/esbuild"],
+    "limit": "650 kB"
+  },
+  {
+    "name": "website-search-index-foxhound",
+    "path": "target/docs-site/budget/search-index-foxhound.json",
+    "disablePlugins": ["@size-limit/esbuild"],
+    "limit": "800 kB"
   }
 ]

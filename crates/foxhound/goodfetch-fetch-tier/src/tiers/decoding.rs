@@ -76,16 +76,19 @@ pub struct PageFacts {
 }
 
 /// Deconstructed parts of an [`Opened`] document consumed by `served`.
-pub(super) type OpenedParts = (
-    Arc<ServedDocument>,
-    Option<String>,
-    &'static Encoding,
-    Option<Read>,
-    crate::headers::Headers,
-    UseSignals,
-    Arc<untouched::Read>,
-    Classified,
-);
+pub(super) struct OpenedParts {
+    pub(super) document: Arc<ServedDocument>,
+    pub(super) not_document: Option<String>,
+    pub(super) encoding: &'static Encoding,
+    pub(super) read: Option<Read>,
+    pub(super) links: crate::headers::Headers,
+    pub(super) use_signals: UseSignals,
+    pub(super) untouched: Arc<untouched::Read>,
+    pub(super) classified: Classified,
+    /// Pre-built [`PageResponse`] from read-ahead block classification,
+    /// reused by `Served::open_served_page` to avoid rebuilding its header map.
+    pub(super) response: Option<PageResponse>,
+}
 
 /// A document a fetch answered, read as a served page holds it: its text,
 /// its encoding, its `Link` header fields, its AI-use signals and what the
@@ -107,6 +110,10 @@ pub(in crate::tiers) struct Opened {
     untouched: Arc<untouched::Read>,
     /// The Block cause its hand-off to the CPU pool classified.
     classified: Classified,
+    /// The [`PageResponse`] constructed for read-ahead block classification,
+    /// if read-ahead classification ran, carried forward to avoid rebuilding
+    /// its header map in `Served::open_served_page`.
+    response: Option<PageResponse>,
 }
 
 /// What a served document's hand-off to the CPU pool read of its Block
@@ -247,7 +254,7 @@ impl Decoding {
     pub(super) fn finish_for_serve(
         self,
         run: &Arc<BrowserRun>,
-        fetched: &crate::driver::Fetched,
+        fetched: &mut crate::driver::Fetched,
         extractor: Option<BuiltIn>,
         readers: &UntouchedReaders,
         ahead: Option<&ReadAhead>,
@@ -322,7 +329,7 @@ impl Decoded {
     fn opened(
         self,
         run: &Arc<BrowserRun>,
-        fetched: &crate::driver::Fetched,
+        fetched: &mut crate::driver::Fetched,
         (extractor, readers, own): (Option<BuiltIn>, &UntouchedReaders, bool),
         ahead: Option<&ReadAhead>,
     ) -> Opened {
@@ -385,19 +392,12 @@ impl Decoded {
                 formats_of(None),
             ),
         };
-        let classified =
-            ahead
-                .and_then(|ahead| ahead.blocks.as_ref())
-                .map_or(Classified::NotRead, |pages| {
-                    work.count(Row::PageBlockClassifications);
-                    let response = page_response(
-                        &fetched.url,
-                        fetched.status,
-                        fetched.headers.clone(),
-                        String::new(),
-                    );
-                    Classified::Read(pages.classify(&response, &html))
-                });
+        let links = fetched
+            .headers
+            .all("link")
+            .map(|value| ("link", value))
+            .collect();
+        let (classified, response) = classify_ahead(ahead, fetched, &html, work);
         // A handler's reads keep the page's untouched tree, or its HTML,
         // which the first read that needs a tree parses (ADR 0138).
         let tree = (readers.keeps() && not_document.is_none()).then(|| {
@@ -406,11 +406,6 @@ impl Decoded {
                 kept.unwrap_or_else(|| KeptFrom::Html(html.clone())),
             )
         });
-        let links = fetched
-            .headers
-            .all("link")
-            .map(|value| ("link", value))
-            .collect();
         Opened {
             document: Arc::new(ServedDocument {
                 run: Arc::clone(run),
@@ -429,8 +424,33 @@ impl Decoded {
             use_signals,
             untouched: Arc::new(untouched),
             classified,
+            response,
         }
     }
+}
+
+/// Runs read-ahead Block classification when `ahead` provides a classifier,
+/// moving `fetched.headers` into a [`PageResponse`] that `Served::open_served_page`
+/// reuses instead of building a second header map.
+fn classify_ahead(
+    ahead: Option<&ReadAhead>,
+    fetched: &mut crate::driver::Fetched,
+    html: &str,
+    work: &CountedWork,
+) -> (Classified, Option<PageResponse>) {
+    ahead
+        .and_then(|ahead| ahead.blocks.as_ref())
+        .map_or((Classified::NotRead, None), |pages| {
+            work.count(Row::PageBlockClassifications);
+            let response = page_response(
+                &fetched.url,
+                fetched.status,
+                std::mem::take(&mut fetched.headers),
+                String::new(),
+            );
+            let verdict = pages.classify(&response, html);
+            (Classified::Read(verdict), Some(response))
+        })
 }
 
 impl Opened {
@@ -447,7 +467,7 @@ impl Opened {
         let identity = &run.identity;
         Decoding::of(identity, &fetched, (None, readers, passed))
             .parsed(identity)
-            .opened(run, &fetched, (extractor, readers, false), None)
+            .opened(run, &mut fetched, (extractor, readers, false), None)
     }
 
     /// Checks whether a document whose encoding could only be guessed must
@@ -490,16 +510,17 @@ impl Opened {
     /// Consumes this [`Opened`] into its constituent parts for storage in
     /// `served`.
     pub(super) fn into_parts(self) -> OpenedParts {
-        (
-            self.document,
-            self.not_document,
-            self.encoding,
-            self.read,
-            self.links,
-            self.use_signals,
-            self.untouched,
-            self.classified,
-        )
+        OpenedParts {
+            document: self.document,
+            not_document: self.not_document,
+            encoding: self.encoding,
+            read: self.read,
+            links: self.links,
+            use_signals: self.use_signals,
+            untouched: self.untouched,
+            classified: self.classified,
+            response: self.response,
+        }
     }
 }
 
@@ -562,7 +583,7 @@ impl Reading for OpenedReading {
 
     fn read(
         &self,
-        (fetched, decoding): Self::Decoded,
+        (mut fetched, decoding): Self::Decoded,
         follows: &dyn Fn(&crate::refresh::Refresh) -> bool,
     ) -> HopRead<Opened> {
         // `ahead` reads only in a hand-off the document takes anyway.
@@ -577,7 +598,7 @@ impl Reading for OpenedReading {
         }
         HopRead::Document(decoded.opened(
             &self.run,
-            &fetched,
+            &mut fetched,
             (self.extractor, &self.readers, true),
             ahead,
         ))

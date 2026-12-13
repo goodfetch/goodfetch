@@ -1,15 +1,20 @@
-//! The extractor's benchmark scenario (ADR 0071; spec #580's performance
-//! budgets): `formats` over a pinned page of at least 1 MiB, every format
-//! of the request asked at once. The page is a literal block repeated: a
-//! head with Open Graph, Twitter and JSON-LD metadata, then articles with
-//! headings, paragraphs of links, e-mail addresses and telephone numbers,
-//! an image, a table, a microdata item and a navigation list.
+//! The extractor's benchmark scenarios (ADR 0071; spec #580's performance
+//! budgets; spec #4662): `formats` over a pinned page of at least 1 MiB,
+//! with separate multi-format, Markdown-only, and per-stage (`parse`,
+//! `clean`, `extract`, `format`) entry points.
+//!
+//! Results are summarized by a non-allocating length digest rather than
+//! `{read:?}` debug formatting so instruction and heap measurements reflect
+//! extraction itself.
 
-use std::fmt::Write as _;
-
-use goodfetch_extractor::{Context, Document, Serialization, formats};
+use dom_query::Matcher;
+use goodfetch_counted_work::{CountedWork, ParsedHtml, Row};
+use goodfetch_extractor::{
+    Chosen, CleanUp, Context, Document, Serialization, formats, measured_formats_of,
+};
 use goodfetch_protocol::page::{
     Asked, FormatsRequest, HtmlFormat, MarkdownContent, MarkdownFormat, MarkdownOptions,
+    PageFormats,
 };
 
 /// The page's URL, its base URL too.
@@ -63,6 +68,45 @@ pub(crate) fn page() -> String {
     html
 }
 
+/// Pre-parsed benchmark input for per-stage measurements outside the
+/// timed/counted region.
+pub(crate) struct StageInput {
+    pub(crate) html: String,
+    pub(crate) parsed: ParsedHtml,
+    pub(crate) clean_matcher: Matcher,
+}
+
+/// Builds the 1 MiB page, parses it once, and pre-compiles cosmetic clean-up
+/// selectors during benchmark setup.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "benchmark setup preparing a ParsedHtml fixture outside the measured region (ADR 0071)"
+)]
+pub(crate) fn stage_input() -> StageInput {
+    let html = page();
+    let work = CountedWork::default();
+    let parsed = work.parse_html(Row::PageParses, &html);
+    let clean_matcher = work.literal_selector(Row::PageSelectorCompilations, "nav, footer");
+    StageInput {
+        html,
+        parsed,
+        clean_matcher,
+    }
+}
+
+/// Representative cosmetic clean-up pass removing navigation and footer
+/// boilerplate selectors on the benchmark page using a pre-compiled matcher.
+struct BenchCleanUp<'a>(&'a Matcher);
+
+impl CleanUp for BenchCleanUp<'_> {
+    fn remove(&self, document: &ParsedHtml, _url: &str) -> bool {
+        let matched = document.select_matcher(self.0);
+        let removed = matched.length() > 0;
+        matched.remove();
+        removed
+    }
+}
+
 /// What the request asks: every format, Markdown's `fit` content and the
 /// main content's HTML.
 fn every_format() -> FormatsRequest {
@@ -81,8 +125,51 @@ fn every_format() -> FormatsRequest {
     }
 }
 
-/// Reads every format of `html`; the length of the result's JSON, so
-/// nothing is optimized away.
+fn markdown_only(content: MarkdownContent) -> FormatsRequest {
+    FormatsRequest {
+        markdown: Some(MarkdownFormat::Options(MarkdownOptions { content })),
+        ..FormatsRequest::default()
+    }
+}
+
+/// Non-allocating digest over `PageFormats` so results cannot be optimized
+/// away without paying `Debug` formatting allocations inside the benchmark.
+fn formats_digest(read: &PageFormats) -> usize {
+    let mut total = read.url.len() + read.base_url.len();
+    if let Some(md) = &read.markdown {
+        total += md.len();
+    }
+    if let Some(html) = &read.html {
+        total += html.len();
+    }
+    if let Some(text) = &read.text {
+        total += text.len();
+    }
+    if let Some(links) = &read.links {
+        total += links.len();
+    }
+    if let Some(images) = &read.images {
+        total += images.len();
+    }
+    if let Some(media) = &read.media {
+        total += media.len();
+    }
+    if let Some(tables) = &read.tables {
+        total += tables.len();
+    }
+    if let Some(metadata) = &read.metadata {
+        total += metadata.title.as_ref().map_or(0, String::len)
+            + metadata.json_ld.len()
+            + metadata.microdata.len();
+    }
+    if let Some(contacts) = &read.contacts {
+        total += contacts.emails.len() + contacts.phones.len() + contacts.social.len();
+    }
+    total
+}
+
+/// Reads every format of `html`; returns a non-allocating digest of the
+/// result so nothing is optimized away.
 pub(crate) fn read_every_format(html: &str) -> usize {
     let document = Document {
         html,
@@ -91,7 +178,64 @@ pub(crate) fn read_every_format(html: &str) -> usize {
         serialization: Serialization::Dom,
     };
     let read = formats(&document, &every_format(), &Context::default());
-    let mut written = String::new();
-    write!(written, "{read:?}").expect("invariant: writing to a String succeeds");
-    written.len()
+    formats_digest(&read)
+}
+
+/// Reads only full-body Markdown of `html`, isolating the Markdown
+/// conversion path from other formats and readability.
+pub(crate) fn read_markdown_full(html: &str) -> usize {
+    let document = Document {
+        html,
+        url: URL,
+        base_url: URL,
+        serialization: Serialization::Dom,
+    };
+    let read = formats(
+        &document,
+        &markdown_only(MarkdownContent::Full),
+        &Context::default(),
+    );
+    formats_digest(&read)
+}
+
+/// Stage 1 (`parse`): parses the 1 MiB HTML page into a `ParsedHtml` tree.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "measuring the HTML parse stage in isolation (ADR 0071)"
+)]
+pub(crate) fn stage_parse(html: &str) -> usize {
+    let parsed = CountedWork::default().parse_html(Row::PageParses, html);
+    usize::from(parsed.body().is_some())
+}
+
+/// Stage 2 (`clean`): applies cosmetic removal to a pre-parsed DOM tree.
+pub(crate) fn stage_clean(input: &StageInput) -> usize {
+    usize::from(BenchCleanUp(&input.clean_matcher).remove(&input.parsed, URL))
+}
+
+/// Stage 3 (`extract`): runs the built-in main-content extractor on a
+/// pre-parsed DOM tree.
+pub(crate) fn stage_extract(input: StageInput) -> usize {
+    Chosen::default()
+        .extractor()
+        .main_content(input.parsed, URL)
+        .map_or(0, |found| found.text().len())
+}
+
+/// Stage 4 (`format`): converts a pre-parsed DOM tree into Markdown without
+/// re-parsing HTML or running main-content extraction.
+pub(crate) fn stage_format(input: &StageInput) -> usize {
+    let document = Document {
+        html: &input.html,
+        url: URL,
+        base_url: URL,
+        serialization: Serialization::Dom,
+    };
+    let measured = measured_formats_of(
+        &document,
+        &input.parsed,
+        &markdown_only(MarkdownContent::Full),
+        &Context::default(),
+    );
+    formats_digest(&measured.formats)
 }

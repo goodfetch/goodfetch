@@ -29,7 +29,7 @@ The runtime inside each Product that executes every run, whichever surface start
 _Avoid_: framework, core, backend
 
 **Engine instance**:
-One process of an engine, named anew each time it starts and given in its `hello`: the positions of its events count within it, so a Client that meets a new one, as after a Daemon restart, resumes from an `events.resync`.
+One process of an engine, named anew each time it starts: the positions of its events count within it, so a Client that meets a new one, as after a Daemon restart, resynchronizes from current state.
 _Avoid_: engine ID, boot ID, session (a Session is a browsing identity)
 
 **Goodfetch Cloud**:
@@ -45,7 +45,7 @@ A message the Kennel shows through the operating system's notifications, only wh
 _Avoid_: alert, notification (for the Kennel's)
 
 **Needs you**:
-The engine's one list of everything waiting for a person across every run in the Run index and the stores beside it, which a Client reads, each item of a kind whose source, a domain crate's value, fills it, and gone once resolved or dismissed.
+The engine's one list of everything waiting for a person across every run in the Run index and the stores beside it, which a Client reads, each item sourced from the domain feature that raised it and cleared once resolved or dismissed.
 _Avoid_: inbox, to-do list, attention list
 
 **Client**:
@@ -109,7 +109,7 @@ A consistent copy of a Lead Daemon's stores from which another Group member can 
 _Avoid_: snapshot, Checkpoint (which is a run's)
 
 **Error code**:
-The stable name a Client receives when an operation fails, such as `page_check_failed`, which programs can match on and which keeps its meaning across releases of a major version.
+The stable name a Client receives when an operation fails, which programs can match on and which keeps its meaning across releases of a major version.
 _Avoid_: error name, error kind, status code
 
 **Trace context**:
@@ -229,11 +229,11 @@ The moment a Run asked to stop can stop without losing or repeating work: it adm
 _Avoid_: checkpoint (for the moment), graceful stop, barrier
 
 **Subscription**:
-One Client's stream of an engine's events, each at a position that only goes up within its Engine instance, sent no faster than the credits the Client grants; one whose queue of lossless events is full falls behind to an `events.resync` of the current state, so no producer and no other Subscription waits for it, and a telemetry event replaces the unsent one of its kind, counting it as dropped. A value's `on` returns one in TypeScript and Python (ADR 0081): a page's listener's events come on the `on` call itself, under the same credits, and a Session's on the Connection's own Subscription, which its listeners share, each through its own bounded queue, sent before the first `on` and cancelled once the last leaves; its `close()` cancels that call.
+One Client's credit-paced stream of an **Engine instance**'s events, ordered by increasing positions within that instance. A lagging queue resynchronizes from current state without blocking producers or other Subscriptions, while telemetry events replace older unsent ones and count drops.
 _Avoid_: listener (for the engine's side), feed, channel
 
 **Body handle**:
-The name, path and size of a page body stored as a file in its run's folder, which a Client on the same machine reads directly and any other through `page.body`.
+The name, path and size of a page body stored as a file in its run's folder, which a local **Client** reads directly and a remote one reads through the **Engine**.
 _Avoid_: blob, attachment, body reference
 
 **Partitioned crawl**:
@@ -249,11 +249,11 @@ The folder holding one user's Goodfetch data, caches and configuration on a mach
 _Avoid_: data dir, app folder, install folder
 
 **Resource governor**:
-The one part of each engine process that admits HTTP fetches, browser pages and model calls for all its runs, each kind between its floor and its ceiling, sized from the memory, CPU and Tokio saturation it measures and shared fairly between the runs.
+The one part of each engine process that admits HTTP fetches, browser pages and model calls for all its runs, each kind between its floor and its ceiling, sized from the memory, CPU and async runtime saturation it measures and shared fairly between the runs.
 _Avoid_: autoscaled pool, concurrency manager
 
 **Memory allowance**:
-The most memory an engine and its children may use, the tightest of its own cgroup's limit, its Windows Job object's, `governor.memory_allowance` and half of physical memory, against which its Resource governor judges pressure.
+The most memory an engine and its children may use, the tightest of its container limit, its operating-system job limit, its configured allowance and half of physical memory, against which its Resource governor judges pressure.
 _Avoid_: memory budget, memory limit (alone)
 
 **Lifecycle**:
@@ -269,7 +269,7 @@ The per-user folder, shared by both Products and every major, of pinned browser 
 _Avoid_: browser registry, browsers folder
 
 **Pinned artifact**:
-A download a Product version names by URL and digest, such as a browser build, Playwright's driver or a full Clean-up rules set, which the Browser cache holds and the engine fetches with a plain HTTPS GET, the only connection nobody configures. A Chrome for Testing build is fetched instead below `browser.mirror` when configuration sets one, an Operator-configured endpoint, and its bytes still have the pinned digest.
+A download a Product version names by URL and digest, such as a browser build, Playwright's driver or a full Clean-up rules set, which the Browser cache holds and the engine fetches over HTTPS. An operator-configured mirror may serve Chrome for Testing builds under the same pinned digest.
 _Avoid_: asset (for a pinned download)
 
 **Run index**:
@@ -295,6 +295,10 @@ _Avoid_: side effect, mutation, write
 **Effect key**:
 The name a program gives an Effect it declares, unique within its Run or within one crawl request, by which a retried or resumed run finds that Effect in the Effect journal.
 _Avoid_: step ID, effect name, idempotency key (the opaque key a site receives)
+
+**Sent mark**:
+The synchronized journal barrier committed before an **Engine** releases an **Effect**'s first covered command, so no covered Effect runs without a durable local record.
+_Avoid_: write-ahead mark, pre-commit marker
 
 **Reconciliation**:
 A person's recorded answer about an uncertain Effect: it happened, it did not happen, or it stays uncertain. An agent can ask for one but never give it.
@@ -333,7 +337,7 @@ A consistent, self-contained copy of a run's state from which the run can resume
 _Avoid_: snapshot, savepoint, backup
 
 **Durability level**:
-What a Run's state survives. Each value of `run_state.durability` sets a preset for `run_state.batch.*` and `run_state.commit_interval`, which a person can also set individually. A process crash can require repeating attempts in flight at `full`, `fast` and `periodic`. At `batch`, the default, up to one Run-state batch can also need repeating. A power cut has the same effect at `full` and `batch`. It can also roll back recent commits at `fast` or up to one `run_state.commit_interval` of work at `periodic`. At `off`, recovery discards the unclean Run folder. A clean stop loses nothing at any level.
+What a **Run**'s state survives across process crashes and power cuts, chosen as a preset over batching and synchronization settings. Levels range from per-attempt synchronized commits through batched commits (the default) and interval or unsynced commits down to discard-on-crash mode, while a clean stop loses nothing at any level.
 _Avoid_: persistence mode, sync mode, fsync mode
 
 **Run state**:
@@ -357,7 +361,7 @@ The most model Usage one run, or one Partitioned crawl, may spend, past which it
 _Avoid_: model budget, model Limit, AI quota
 
 **Path budget**:
-An entry of `crawl.path_budgets`: a glob matched against a URL's path and query, and the most requests a crawl admits whose URL it matches first, past which one is not added with `path_budget` and the Run ends `incomplete` (CO-08); a bound on a section of a site, not a Limit on Usage.
+A URL path-and-query rule capping how many requests a **Crawl** admits in one section of a site, past which further matches are refused and the **Run** ends with incomplete coverage; a section bound rather than a **Limit** on **Usage**.
 _Avoid_: path limit, section quota
 
 **Price table**:
@@ -442,6 +446,10 @@ _Avoid_: staleness, lag (for the whole measure), recency
 An RSS or Atom document listing a site's recent entries, which a crawl reads as a source of URLs.
 _Avoid_: feed (alone, a Subscription's word), news feed, RSS (for Atom too)
 
+**Standing source**:
+A recurring discovery endpoint, such as a **Syndication feed** or sitemap, that a **Continuous crawl** polls on its own schedule to admit newly published URLs.
+_Avoid_: feed source, recurring seed, poller
+
 **Politeness**:
 The per-domain and per-proxy limits on how hard a user's runs press one site or one proxy, shared by those runs.
 _Avoid_: rate limiting, throttling
@@ -475,31 +483,31 @@ A glob or a regular expression that a wait, a route or a kept response matches U
 _Avoid_: URL filter, URL match
 
 **Route**:
-A program's handler for the requests of a page, or of every page of a Session, whose URL its URL pattern matches: it answers each by sending it on, answering it with a response of its own, failing it, or passing it to the route armed before; one that answers nothing passes it on (ADR 0085).
+A program's handler for the requests of a page, or of every page of a Session, whose URL its URL pattern matches: it answers each by sending it on, answering it with a response of its own, failing it, or passing it to the route armed before; one that answers nothing passes it on.
 _Avoid_: interceptor, request handler
 
 **Interception**:
-The engine's one pipeline that every request of a page passes, in one written order: routes, the egress check and the domain policy, the Filter lists, the Response cache, the navigation gate and lease check, then the engine's own additions, such as the Session's cookies, which no route sees (ADR 0085).
+The engine's one pipeline that every request of a page passes, in one fixed order: routes, the egress check and the domain policy, the Filter lists, the Response cache, the navigation gate and lease check, then the engine's own additions, such as the Session's cookies, which no route sees.
 _Avoid_: middleware, request interception (for Playwright's routing)
 
 **Navigation gate**:
-What Foxhound sets on a crawl handler's page to admit, at the Interception's step 6, each main-frame navigation and hop, each `page.request` and each service worker's request carrying a navigation, holding one with a permit or refusing it for a site's preferences, and to judge a document once its response arrives; a page a program opens has none (ADRs 0087 and 0093).
+What Foxhound sets on a crawl handler's page to admit each main-frame navigation, redirect hop, page-originated request and service-worker navigation request under Politeness and Site preferences, and to judge the resulting document; a page a program opens directly has none.
 _Avoid_: politeness hook, admission hook, gatekeeper
 
 **Lease check**:
-What a crawl handler's page asks before each command it sends: whether its work item's Lease still holds, so a page past its Lease sends nothing more and raises the error Foxhound gives, and which call encloses its calls (ADRs 0003 and 0087).
+What a crawl handler's page asks before each command it sends: whether its work item's Lease still holds, so a page past its Lease sends nothing more and raises the error Foxhound gives, and which call encloses its calls.
 _Avoid_: lease guard, lease hook
 
 **Enclosing call**:
-The call whose timeout bounds the calls made inside it, such as a crawl handler's call for its page's calls: a call inside ends at that call's end if its own comes later, and its `deadline_exceeded` then names that call as `ended_by` (ADR 0080).
+The outer call whose timeout bounds the calls made inside it, such as a crawl handler's call bounding its page's calls, so an inner call ends when the outer deadline expires and attributes the timeout to it.
 _Avoid_: parent call, outer deadline
 
 **Response observer**:
-What Foxhound registers on a crawl handler's Session to receive the responses its pages observe whose URLs its URL patterns match, each body up to a byte cap, those a service worker answered included (ADR 0110).
+What Foxhound registers on a crawl handler's Session to receive the responses its pages observe whose URLs its URL patterns match, each body up to a byte cap, those a service worker answered included.
 _Avoid_: response hook, response listener, sniffer
 
 **Encoding**:
-The character encoding a document's or a response body's bytes are decoded with, a WHATWG Encoding, found in ADR 0119's order: a BOM, a forced one, the `Content-Type` charset, the declaration in its own bytes as Chrome reads it, then UTF-8.
+The WHATWG character encoding used to decode a document's or response body's bytes, resolved in fixed precedence from a byte-order mark, a forced override, the declared HTTP charset, in-document declarations and finally UTF-8.
 _Avoid_: character set, code page
 
 **Access mode**:
@@ -555,11 +563,11 @@ A Session's identity, cookies and storage, kept under a name so that later runs 
 _Avoid_: profile, context, login
 
 **Browser data folder**:
-The folder a browser the engine launched for a Run keeps its data in while it runs, in the Run's folder, one per browser of the Run's browser pool: Chrome's data directory (`--user-data-dir`), fresh for each launch and removed once the browser exited, never a person's Profile directory.
+The fresh, temporary data directory a browser launched by the **Engine** keeps inside a **Run**'s folder while running, one per browser in the **Browser pool**, removed on exit and never a person's **Profile directory**.
 _Avoid_: profile (alone), user data dir
 
 **Profile directory**:
-A browser's own folder of a person's browsing data, on which the engine can launch that browser in place; for the Chromium family, the data directory (Chrome's `--user-data-dir`), not the profile folder inside it that Chrome's `--profile-directory` names.
+A browser's own top-level folder of a person's browsing data on which the **Engine** can launch that browser in place, rather than an individual sub-profile folder nested inside it.
 _Avoid_: user data dir, profile (alone)
 
 **Session source**:
@@ -658,9 +666,9 @@ _Avoid_: results table, output, items
 One unit of structured data in a Dataset, committed once with the work that produced it.
 _Avoid_: row, document, item (an item is a unit of work)
 
-**SQL tab**:
-The read-only SQL query over the runs a person selects, each run's tables a table function that reads its run file, with no write, attach, install or outside read and with time, memory and row limits (`dataset.query`).
-_Avoid_: SQL console, query editor, DuckDB tab
+**Dataset query**:
+A read-only SQL query over one or more selected **Runs**, exposing each Run's tables without writes, attachments, extensions or outside reads, under time, memory and row limits.
+_Avoid_: SQL tab, SQL console, query editor, DuckDB tab
 
 **Key-value store**:
 A run's named storage for files, blobs and the user's own state.
@@ -729,7 +737,7 @@ The single list of engine operations, each classed read, idempotent write or Eff
 _Avoid_: tool list, API surface
 
 **Answer**:
-An operation's whole result as an SDK hands it to a program: its typed view, which reads only the fields that SDK knows, and the JSON it came from, which keeps the others (ADR 0082). A member that answers one field of its result or opens a Handle on what it started answers that value alone.
+An operation's whole result as an SDK hands it to a program: its typed view, which reads only the fields that SDK knows, and the raw JSON it came from, which keeps the others. A member that answers one field of its result or opens a Handle on what it started answers that value alone.
 _Avoid_: response (an HTTP Response), reply (the JSON-RPC message), envelope
 
 **Code mode**:
@@ -861,7 +869,7 @@ A test that passes and fails with the same pinned inputs. Unlike Drift, the faul
 _Avoid_: flake, intermittent test, unstable test
 
 **Earned passes**:
-The clean passes a red stress run leaves a crate's tests toward their counts, which the next gate run counts while the crate's inputs, the host and the base stay the same, so each test runs only what its count still owes.
+The clean passes a red stress run leaves a package's tests toward their counts, which the next gate run counts while the package's inputs, the host and the base stay the same, so each test runs only what its count still owes.
 _Avoid_: credit, credited passes
 
 **Live check**:
@@ -904,12 +912,32 @@ _Avoid_: cassette, fixture (alone), snapshot
 One thing the Proving ground asks a tool to do on one page family, with its starting URL and the expected result its oracle judges against. Called a task where the Proving ground is already the subject.
 _Avoid_: fixture, test case
 
+**Headroom certification**:
+Verification that a **Proving ground** host retains enough unused CPU and network capacity so throughput comparisons measure the target rather than host saturation.
+_Avoid_: capacity check, load certification, saturation test
+
+**Consistency probe**:
+A **Proving ground** check confirming that browser, TLS, header and script identity signals agree across every observed layer.
+_Avoid_: fingerprint check, stealth check, leak test
+
+**Online vendor tier**:
+Classification of online **Proving ground** vendor targets into zero-cost self-deployable Tier A targets and declined paid commercial Tier B targets.
+_Avoid_: vendor class, live target tier
+
+**Planned paired trial**:
+One paired-block benchmark unit comparing two targets on the same workload under randomized order, from which comparable results and **Standing** are recomputed.
+_Avoid_: benchmark run, comparison sample, trial pair
+
+**A/A calibration**:
+A same-build variance measurement on the benchmark host that separates execution, rebuild and environment noise to size confirmatory block counts.
+_Avoid_: baseline calibration, null run, noise check
+
 **Standing**:
-What a benchmark report says of a Product's figure against a comparator on one metric, computed by exact paired-block sign-flip permutation against a fixed product equivalence margin (`ROPE`/`TOST`) decoupled from host noise, with ordinal worst-rank completion for failed or timed-out trials (never injected into effect ratios): `ahead`, `behind`, `equivalent`, `inconclusive`, or `unreliable`.
+What a benchmark report says of a Product's figure against a comparator on one metric—ahead, behind, equivalent, inconclusive or unreliable—computed by exact paired-block sign-flip permutation against a fixed product equivalence margin decoupled from host noise, with worst-rank completion for failed or timed-out trials.
 _Avoid_: verdict, winner
 
 **Execution class**:
-The host-isolation contract under which a timed benchmark runs: `strict-exclusive` for publishable single-tenant measurements, or `dev-isolated` for non-publishable quiet-share iteration.
+The host-isolation contract under which a timed benchmark runs: strict exclusive for publishable single-tenant measurements, or development isolated for non-publishable quiet-share iteration.
 _Avoid_: bench mode, run mode, isolation mode
 
 **Result document**:
@@ -925,7 +953,7 @@ A goal a person reaches through a Product's public surfaces, written as steps fr
 _Avoid_: scenario, user story, critical user journey, flow, end-to-end test (for the Journey itself)
 
 **Smoke journey**:
-A Journey marked `smoke = true` in the catalog that belongs to the 8-Journey E2E Smoke Core run in the `T2` merge gate (`just journeys --smoke`), verifying CLI, Daemon, real Chromium, egress confinement, Audit log, and SDK wiring across Collie and Foxhound.
+One of the core end-to-end **Journeys** run in the pre-merge gate to verify CLI, Daemon, real browser, egress confinement, Audit log and SDK wiring across Collie and Foxhound.
 _Avoid_: sanity test, canary journey, quick e2e
 
 **Golden scenario**:
@@ -952,8 +980,12 @@ _Avoid_: browser roll, Chromium bump (for the pull request)
 The Goodfetch Chromium's source tree at the same revision, built with the same arguments but without Goodfetch's patches, against which the Chromium build gate tells a patch's failure from an upstream one.
 _Avoid_: baseline build, vanilla build, reference build
 
+**Control-build delta**:
+The comparison of **Goodfetch Chromium** against its **Control build** under the product equivalence margin to verify patch overhead and behavior.
+_Avoid_: patch delta, chromium overhead, build diff
+
 **Time budget**:
-The longest median (p50) duration a suite, a CI job or a whole "all green" run may take over its last 20 runs in its tier, as `TESTING.md`'s table gives them; a breach opens an issue (`xtask budgets`), and nothing fails.
+The longest median duration a suite, CI job or full verification run may take over its recent history in its tier; a breach opens a tracking issue and never fails a change on its own.
 _Avoid_: budget (alone), timeout (a job's hard stop)
 
 **Size budget**:
@@ -965,7 +997,7 @@ The committed files of each contract format: those its current version writes, a
 _Avoid_: golden files, legacy fixtures, test data (for these files)
 
 **Certified stand-in**:
-A shared test-only stand-in (such as `CertifiedFakeCdp`) whose observable protocol semantics are proved by running one parameterized conformance suite identically against both the stand-in and the real pinned dependency, so any behavioral divergence fails the suite.
+A shared test-only stand-in whose observable protocol semantics are proved by running one parameterized conformance suite identically against both the stand-in and the real pinned dependency, so any behavioral divergence fails the suite.
 _Avoid_: uncertified fake, mock browser, scripted mock
 
 **Scripted engine**:
@@ -997,7 +1029,7 @@ An absolute figure of time or resident memory that Goodfetch's engine is meant t
 _Avoid_: SLO, goal, budget (for a target)
 
 **Performance series**:
-The timed and counted measurements of Goodfetch's latest code persisted on demand per machine identity (`HostIdentityHard`) and checked for lasting shifts by Apache Otava change-point detection, never used to fail a single change.
+The timed and counted measurements of Goodfetch's latest code persisted on demand per machine identity and checked for lasting shifts by change-point detection, never used to fail a single change.
 _Avoid_: nightly benchmark, perf dashboard
 
 **Shared path**:
@@ -1021,7 +1053,7 @@ A dated departure from a **Cost contract** or other measured requirement recorde
 _Avoid_: permanent exemption, accepted baseline
 
 **Known-failure ratchet**:
-The version-controlled manifest (`ci/known-failures.toml`) that freezes pre-existing failures captured from an owner-authorized diagnostic baseline, each linked to a tracking issue, under a monotonic ratchet enforced by `xtask floor-guard` (removals allowed freely; additions refused without an explicit owner-authorized `Quality-change` trailer) and cleared to zero before `0.1.0` (`xtask release check`).
+The version-controlled manifest freezing pre-existing failures from an owner-authorized diagnostic baseline, each linked to a tracking issue, where removals are always allowed, additions require explicit owner authorization, and the count must reach zero before the first public minor release.
 _Avoid_: allowlist (for failing tests), xfail list, ignore list
 
 **Quick suite**:

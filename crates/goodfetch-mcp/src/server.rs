@@ -345,7 +345,7 @@ impl ServerHandler for McpServer {
         _context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListToolsResult, McpError>> + Send + '_ {
         let tools = self.options.profile.list_tools();
-        std::future::ready(Ok(ListToolsResult::with_all_items(tools)))
+        std::future::ready(Ok(ListToolsResult::with_all_items(tools.to_vec())))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

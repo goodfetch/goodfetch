@@ -352,7 +352,7 @@ impl WebhookSink {
         if batch.records.is_empty() {
             return Ok(Written::Delivered);
         }
-        let mut stack = vec![batch.records.as_slice()];
+        let mut stack = vec![&*batch.records];
         while let Some(slice) = stack.pop() {
             let body = self
                 .build_body(&batch.run, &batch.dataset, slice)

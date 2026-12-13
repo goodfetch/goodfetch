@@ -463,7 +463,7 @@ fn percent_decode(input: &str) -> String {
 // jscpd:ignore-end
 
 /// Formats a safe error message for startup failures written to stderr.
-pub(crate) struct StartupError(pub(crate) String);
+pub struct StartupError(pub String);
 
 impl fmt::Display for StartupError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

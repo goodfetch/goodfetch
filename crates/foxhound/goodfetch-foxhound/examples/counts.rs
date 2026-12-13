@@ -75,8 +75,10 @@
 //! cells, nor at `fast`. The cells at `batch` (`default`), `off` and `full`
 //! are each made two calls once their crawl started that no page will make
 //! again, a `key_value_store.set` outside a handler and a `run.add_seed` of
-//! a duplicate: `F2.batches` is the batches the writer sealed before their
-//! pages or their interval, less one for each such call, per Run.
+//! a duplicate: those explicit one-off calls seal under `BatchSeal::OneOff`
+//! separately from early seals, so `F2.batches` directly counts the batches
+//! the writer sealed early before their planned pages, bytes, or interval
+//! triggers, per Run.
 //!
 //! `F3.lease_reads` divides by the leases, a page's and a sitemap's, of the
 //! cells at a level that batches attempts whose memory budget holds their
@@ -208,9 +210,9 @@ use goodfetch_test_support::CountingVfs;
 use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
-    AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, HookMode, Navigation, Options,
-    Origins, PAGES, Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with,
-    entries, page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
+    AfterStart, Escalation, Frontier, Handler, HookMode, Navigation, Options, Origins, PAGES,
+    Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with, entries,
+    page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
 };
 use serde_json::{Map, Value, json};
 
@@ -607,14 +609,15 @@ const LEASE_READS_SPILLED: &str = "F3.lease_reads.spilled";
 /// (#2169): none counts in the other cells, whose admissions read it.
 const STATE_READS: &str = "F3.state_reads";
 
-/// The batches the writer sealed before their plan, less the one each of
-/// the crawl's [`BARRIER_CALLS`] may write: what is left is the Run's own,
-/// at most its start's and its end's.
+/// The batches the writer sealed early before their planned triggers (`pages`,
+/// `bytes`, `interval`), excluding explicit one-off calls (`Syncing::OneOff`)
+/// classified separately by the writer (never subtracted from unrelated early
+/// seals): what is left is the Run's own, at most its start's and its end's.
 const BATCHES: &str = "F2.batches";
 
-/// The cells whose crawl is made [`BARRIER_CALLS`], one at each level
-/// `F2.batches` and `F2.page_waits` are held at: their batches for calls
-/// that no page will make again are counted, and left out of the row.
+/// The cells whose crawl is sent one-off calls (`AfterStart::BarrierCalls`),
+/// one at each level `F2.batches` and `F2.page_waits` are held at: those calls
+/// seal separately as one-off commits without hiding unrelated early seals.
 const BARRIER_CELLS: [&str; 3] = ["default", "durability_off", "durability_full"];
 
 /// The Durability level `cell` runs at, `batch` when it sets none.
@@ -1400,8 +1403,6 @@ struct Counted {
     handler: bool,
     /// Its Durability level.
     level: &'static str,
-    /// The calls no page will make again its crawl was made.
-    barrier_calls: u64,
     /// Outcomes ending `unchanged` in a Continuous crawl (ADR 0139, ADR 0140).
     unchanged_outcomes: u64,
     /// Outcomes ending `succeeded` (changed / first visit) in a Continuous crawl.
@@ -1844,11 +1845,6 @@ fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
             frontier: cell.frontier.is_some(),
             handler: cell.handler,
             level: level(cell),
-            barrier_calls: if BARRIER_CELLS.contains(&cell.name) {
-                BARRIER_CALLS
-            } else {
-                0
-            },
             unchanged_outcomes: crawled.unchanged_outcomes,
             changed_outcomes: crawled.changed_outcomes,
             engine_configuration_reads: crawled.engine_configuration_reads,
@@ -2372,6 +2368,9 @@ fn run_cells(planted: Option<&str>, watched: Watched) -> (Vec<Counted>, Option<S
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    if f6_sink::try_handle_cli(&arguments) {
+        return;
+    }
     if let ["--valgrind", rest @ ..] = arguments.as_slice() {
         let planted = match rest {
             [] => None,
@@ -2398,6 +2397,9 @@ fn main() {
         return;
     }
     let (counted, shared) = run_cells(planted, watched);
+    if planted.is_none() && !matches!(watched, Watched::Traced { .. }) {
+        f6_sink::verify_all_with_negative_self_checks();
+    }
     let default = &counted[0];
     for cell in &counted {
         assert_removes(cell, default);
@@ -2686,9 +2688,909 @@ fn counts_of(cell: &Counted) -> Map<String, Value> {
         }),
     );
     let early = cell.count(Row::RunBatches);
-    counts.insert(
-        BATCHES.to_owned(),
-        json!(early.saturating_sub(cell.barrier_calls)),
-    );
+    counts.insert(BATCHES.to_owned(), json!(early));
     counts
+}
+
+/// Deterministic `F6` (Sink delivery) counted-work driver and negative
+/// self-checks (ADR 0140; Spec #4663 / Ticket #4705).
+///
+/// Measures per delivered batch:
+/// - `F6.opens`: store opens per delivered batch (`0`),
+/// - `F6.transactions`: destination transactions per delivered batch (`<= 1`),
+/// - `F6.writer_reads`: reads through the run file's writer per delivered batch (`0`),
+/// - `F6.postgres_round_trips_per_batch`: SQL round trips per steady-state
+///   PostgreSQL/Supabase batch (`<= 3`, invariant across batch sizes 1, 100, 256).
+#[expect(
+    clippy::disallowed_types,
+    reason = "counted-work harness counts SQLite commit-hook and writer-read invocations in-process"
+)]
+mod f6_sink {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
+    use goodfetch_sink::{
+        Batch, Delivered, DeliveryId, Driver, PostgresSink, Primitives as _, RunCopy, SqliteSink,
+        Status, Written,
+    };
+    use goodfetch_test_support::CountingVfs;
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use rusqlite::{Connection, OpenFlags};
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const F6_OPENS: &str = "F6.opens";
+    const F6_TRANSACTIONS: &str = "F6.transactions";
+    const F6_WRITER_READS: &str = "F6.writer_reads";
+    const F6_POSTGRES_ROUND_TRIPS: &str = "F6.postgres_round_trips_per_batch";
+
+    const BATCH_SIZE: usize = 8;
+    const MEASURED_BATCHES: u64 = 5;
+
+    static WRITER_READS: AtomicU64 = AtomicU64::new(0);
+
+    fn count_writer_reads(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(stmt, _) = event {
+            let sql = stmt.sql();
+            let trimmed = sql.trim_start();
+            if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("SELECT") {
+                WRITER_READS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    struct F6Measured {
+        batches: u64,
+        opens: u64,
+        transactions: u64,
+        writer_reads: u64,
+        postgres_round_trips: u64,
+    }
+
+    fn setup_run_file(writer: &Connection) {
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .expect("invariant: WAL mode");
+        for statement in goodfetch_dataset::TABLES.statements {
+            writer
+                .execute_batch(statement)
+                .expect("invariant: run file schema creates");
+        }
+    }
+
+    fn commit_batch(writer: &Connection, start_number: u64, count: usize) {
+        let tx = writer
+            .unchecked_transaction()
+            .expect("invariant: run file tx");
+        {
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT INTO records (dataset, number, work_item, url, committed_at, data, schema_hash, provenance)
+                     VALUES (?1, ?2, 'req-f6', 'https://shop.test/p', '2026-12-13T00:00:00Z', ?3, NULL, '{\"request_id\":\"req-f6\"}')",
+                )
+                .expect("invariant: record insert stmt");
+            for offset in 0..count {
+                let n = start_number + u64::try_from(offset).unwrap_or(0);
+                let value = json!({ "sku": format!("sku-{n}"), "price": n });
+                insert
+                    .execute((
+                        "items",
+                        i64::try_from(n).unwrap_or(i64::MAX),
+                        value.to_string(),
+                    ))
+                    .expect("invariant: record insert");
+            }
+        }
+        tx.commit().expect("invariant: dataset tx commit");
+    }
+
+    fn make_pg_batch(start_number: u64, size: usize) -> Batch {
+        let records: Vec<Delivered> = (0..size)
+            .map(|offset| {
+                let n = start_number + u64::try_from(offset).unwrap_or(0);
+                // Repeat conflict keys in larger batches to exercise Upsert
+                // intra-batch deduplication (preventing PostgreSQL ERROR 21000).
+                let sku = format!("sku-{}", (offset % 17) + 1);
+                Delivered {
+                    delivery_id: DeliveryId::new("run-f6", "pg", "items", n),
+                    number: n,
+                    committed_at: "2026-12-13T00:00:00Z".to_owned(),
+                    value: json!({ "sku": sku, "price": i64::try_from(n).unwrap_or(0) }),
+                    key: Some(json!([sku])),
+                }
+            })
+            .collect();
+        Batch {
+            run: RunCopy {
+                run_id: "run-f6".to_owned(),
+                run_epoch: 1,
+            },
+            dataset: "items".to_owned(),
+            declared_schema: None,
+            records: Arc::from(records),
+        }
+    }
+
+    fn measure_sqlite_delivery(planted: Option<&str>) -> (u64, u64, u64) {
+        let dir = tempfile::tempdir().expect("invariant: temp dir");
+        let run_path = dir.path().join("run.sqlite");
+        let sink_path = dir.path().join("sink.sqlite");
+        let vfs = CountingVfs::register();
+
+        let writer = Connection::open_with_flags_and_vfs(
+            &run_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            vfs.name(),
+        )
+        .expect("invariant: run writer opens");
+        setup_run_file(&writer);
+
+        let reader = Connection::open_with_flags_and_vfs(
+            &run_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            vfs.name(),
+        )
+        .expect("invariant: run reader opens");
+
+        let sink_conn = Connection::open_with_flags_and_vfs(
+            &sink_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            vfs.name(),
+        )
+        .expect("invariant: sink db opens");
+        sink_conn
+            .execute_batch("CREATE TABLE IF NOT EXISTS _f6_plant (n INTEGER NOT NULL);")
+            .expect("invariant: plant table creates");
+        let sink_txns = Arc::new(AtomicU64::new(0));
+        let sink_txns_hook = Arc::clone(&sink_txns);
+        let _ = sink_conn.commit_hook(Some(move || {
+            sink_txns_hook.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
+
+        let sink = SqliteSink::new(sink_conn, "items");
+        let mut driver = Driver::new(
+            "f6_sqlite",
+            sink,
+            RunCopy {
+                run_id: "run-f6".to_owned(),
+                run_epoch: 1,
+            },
+            vec!["items".to_owned()],
+        )
+        .with_clock(Clock::system())
+        .with_batch_records(BATCH_SIZE);
+
+        // Warm-up batch 1 establishes Sink tables, schema, and prepared statements.
+        commit_batch(&writer, 1, BATCH_SIZE);
+        assert_eq!(
+            driver.deliver(&reader).expect("invariant: warm deliver"),
+            Status::Complete
+        );
+
+        WRITER_READS.store(0, Ordering::Relaxed);
+        writer.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_writer_reads));
+
+        let mut opens_total = 0_u64;
+        let mut txns_total = 0_u64;
+        let mut writer_reads_total = 0_u64;
+
+        for batch_idx in 0..MEASURED_BATCHES {
+            let start = 1 + (batch_idx + 1) * u64::try_from(BATCH_SIZE).unwrap_or(0);
+            commit_batch(&writer, start, BATCH_SIZE);
+
+            let opens_before = vfs.opens();
+            let txns_before = sink_txns.load(Ordering::Relaxed);
+            let reads_before = WRITER_READS.load(Ordering::Relaxed);
+
+            assert_eq!(
+                driver.deliver(&reader).expect("invariant: batch deliver"),
+                Status::Complete
+            );
+
+            if planted == Some(F6_OPENS) {
+                let _extra = Connection::open_with_flags_and_vfs(
+                    &sink_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    vfs.name(),
+                )
+                .expect("invariant: planted open");
+            }
+            if planted == Some(F6_TRANSACTIONS) {
+                // Plant one real extra destination write transaction observed by
+                // `sink_conn`'s commit hook.
+                driver
+                    .sink()
+                    .connection()
+                    .execute_batch("BEGIN IMMEDIATE; INSERT INTO _f6_plant (n) VALUES (1); COMMIT;")
+                    .expect("invariant: planted sink transaction");
+            }
+            if planted == Some(F6_WRITER_READS) {
+                // Plant one real SELECT read on `writer` observed by `trace_v2`.
+                let _: i64 = writer
+                    .query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))
+                    .expect("invariant: planted writer read");
+            }
+
+            opens_total += vfs.opens().saturating_sub(opens_before);
+            txns_total += sink_txns
+                .load(Ordering::Relaxed)
+                .saturating_sub(txns_before);
+            writer_reads_total += WRITER_READS
+                .load(Ordering::Relaxed)
+                .saturating_sub(reads_before);
+        }
+
+        writer.trace_v2(TraceEventCodes::empty(), None);
+
+        (opens_total, txns_total, writer_reads_total)
+    }
+
+    fn push_pg_msg(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+        out.push(tag);
+        let len = i32::try_from(payload.len() + 4).expect("invariant: pg frame length fits i32");
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    fn read_cstr(buf: &[u8], pos: &mut usize) -> String {
+        let start = *pos;
+        let end = buf[start..]
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(buf.len(), |off| start + off);
+        let s = String::from_utf8_lossy(&buf[start..end]).into_owned();
+        *pos = (end + 1).min(buf.len());
+        s
+    }
+
+    fn read_i16(buf: &[u8], pos: &mut usize) -> i16 {
+        let bytes: [u8; 2] = buf[*pos..*pos + 2]
+            .try_into()
+            .expect("invariant: pg i16 bounds");
+        *pos += 2;
+        i16::from_be_bytes(bytes)
+    }
+
+    fn read_i32(buf: &[u8], pos: &mut usize) -> i32 {
+        let bytes: [u8; 4] = buf[*pos..*pos + 4]
+            .try_into()
+            .expect("invariant: pg i32 bounds");
+        *pos += 4;
+        i32::from_be_bytes(bytes)
+    }
+
+    fn describe_pg_statement(sql: &str) -> (Vec<i32>, Vec<(&'static str, i32, i16)>) {
+        const OID_TEXT: i32 = 25;
+        const OID_INT8: i32 = 20;
+        const OID_TEXT_ARRAY: i32 = 1009;
+        const OID_INT8_ARRAY: i32 = 1016;
+        const OID_JSONB_ARRAY: i32 = 3807;
+        const OID_FLOAT8_ARRAY: i32 = 1022;
+        const OID_BOOL_ARRAY: i32 = 1000;
+
+        if sql.contains("information_schema.columns") {
+            return (
+                vec![OID_TEXT],
+                vec![("column_name", OID_TEXT, -1), ("data_type", OID_TEXT, -1)],
+            );
+        }
+        if sql.contains("_goodfetch_deliveries") && sql.contains("RETURNING run_epoch") {
+            return (
+                vec![OID_TEXT, OID_TEXT, OID_INT8],
+                vec![("run_epoch", OID_INT8, 8)],
+            );
+        }
+        if sql.contains("FROM _goodfetch_delivery_log") && sql.contains("GROUP BY dataset") {
+            return (
+                vec![OID_TEXT, OID_TEXT, OID_INT8],
+                vec![("dataset", OID_TEXT, -1), ("max", OID_INT8, 8)],
+            );
+        }
+        if sql.contains("INTO _goodfetch_delivery_log") {
+            return (
+                vec![
+                    OID_TEXT,
+                    OID_TEXT,
+                    OID_INT8,
+                    OID_TEXT,
+                    OID_TEXT_ARRAY,
+                    OID_INT8_ARRAY,
+                ],
+                vec![("delivery_id", OID_TEXT, -1)],
+            );
+        }
+        if sql.contains("FROM UNNEST(") {
+            let mut oids = vec![OID_TEXT, OID_TEXT, OID_INT8];
+            let mut idx = 4_usize;
+            loop {
+                let marker = format!("${idx}::");
+                let Some(pos) = sql.find(&marker) else {
+                    break;
+                };
+                let rest = &sql[pos + marker.len()..];
+                let oid = if rest.starts_with("TEXT[]") {
+                    OID_TEXT_ARRAY
+                } else if rest.starts_with("BIGINT[]") {
+                    OID_INT8_ARRAY
+                } else if rest.starts_with("JSONB[]") {
+                    OID_JSONB_ARRAY
+                } else if rest.starts_with("DOUBLE PRECISION[]") {
+                    OID_FLOAT8_ARRAY
+                } else if rest.starts_with("BOOLEAN[]") {
+                    OID_BOOL_ARRAY
+                } else {
+                    OID_TEXT_ARRAY
+                };
+                oids.push(oid);
+                idx += 1;
+            }
+            return (oids, Vec::new());
+        }
+        (Vec::new(), Vec::new())
+    }
+
+    fn decode_pg_text_array(bytes: &[u8]) -> Vec<Vec<u8>> {
+        if bytes.len() < 12 {
+            return Vec::new();
+        }
+        let mut pos = 0_usize;
+        let ndim = read_i32(bytes, &mut pos);
+        let _has_null = read_i32(bytes, &mut pos);
+        let _elem_oid = read_i32(bytes, &mut pos);
+        if ndim <= 0 || bytes.len() < pos + 8 {
+            return Vec::new();
+        }
+        let dim = usize::try_from(read_i32(bytes, &mut pos)).unwrap_or(0);
+        let _lbound = read_i32(bytes, &mut pos);
+        let mut elems = Vec::with_capacity(dim);
+        for _ in 0..dim {
+            if pos + 4 > bytes.len() {
+                break;
+            }
+            let len = read_i32(bytes, &mut pos);
+            if len < 0 {
+                continue;
+            }
+            let n = usize::try_from(len).unwrap_or(0);
+            if pos + n > bytes.len() {
+                break;
+            }
+            elems.push(bytes[pos..pos + n].to_vec());
+            pos += n;
+        }
+        elems
+    }
+
+    fn write_row_description(out: &mut Vec<u8>, cols: &[(&str, i32, i16)]) {
+        let mut payload = Vec::new();
+        let count = i16::try_from(cols.len()).expect("invariant: col count fits i16");
+        payload.extend_from_slice(&count.to_be_bytes());
+        for &(name, oid, ty_size) in cols {
+            payload.extend_from_slice(name.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&0_i32.to_be_bytes()); // table oid
+            payload.extend_from_slice(&0_i16.to_be_bytes()); // attr num
+            payload.extend_from_slice(&oid.to_be_bytes());
+            payload.extend_from_slice(&ty_size.to_be_bytes());
+            payload.extend_from_slice(&(-1_i32).to_be_bytes()); // typmod
+            payload.extend_from_slice(&1_i16.to_be_bytes()); // binary format
+        }
+        push_pg_msg(out, b'T', &payload);
+    }
+
+    fn write_data_row(out: &mut Vec<u8>, fields: &[&[u8]]) {
+        let mut payload = Vec::new();
+        let count = i16::try_from(fields.len()).expect("invariant: field count fits i16");
+        payload.extend_from_slice(&count.to_be_bytes());
+        for field in fields {
+            let len = i32::try_from(field.len()).expect("invariant: field len fits i32");
+            payload.extend_from_slice(&len.to_be_bytes());
+            payload.extend_from_slice(field);
+        }
+        push_pg_msg(out, b'D', &payload);
+    }
+
+    struct BoundPortal {
+        stmt_name: String,
+        params: Vec<Option<Vec<u8>>>,
+    }
+
+    struct PgWireState {
+        tx_status: u8,
+        prepared: HashMap<String, String>,
+        portals: HashMap<String, BoundPortal>,
+        out: Vec<u8>,
+        wire_executes: Arc<AtomicU64>,
+        wire_parses: Arc<AtomicU64>,
+    }
+
+    impl PgWireState {
+        fn new(wire_executes: Arc<AtomicU64>, wire_parses: Arc<AtomicU64>) -> Self {
+            Self {
+                tx_status: b'I',
+                prepared: HashMap::new(),
+                portals: HashMap::new(),
+                out: Vec::new(),
+                wire_executes,
+                wire_parses,
+            }
+        }
+
+        fn handle_simple_query(&mut self, payload: &[u8]) {
+            let mut pos = 0;
+            let sql = read_cstr(payload, &mut pos);
+            let upper = sql.trim_start().to_ascii_uppercase();
+            if upper.starts_with("BEGIN") {
+                self.tx_status = b'T';
+                push_pg_msg(&mut self.out, b'C', b"BEGIN\0");
+            } else if upper.starts_with("COMMIT") {
+                self.tx_status = b'I';
+                push_pg_msg(&mut self.out, b'C', b"COMMIT\0");
+            } else if upper.starts_with("ROLLBACK") {
+                self.tx_status = b'I';
+                push_pg_msg(&mut self.out, b'C', b"ROLLBACK\0");
+            } else {
+                push_pg_msg(&mut self.out, b'C', b"OK\0");
+            }
+            push_pg_msg(&mut self.out, b'Z', &[self.tx_status]);
+        }
+
+        fn handle_describe(&mut self, payload: &[u8]) {
+            let kind = payload[0];
+            let mut pos = 1;
+            let name = read_cstr(payload, &mut pos);
+            let sql = if kind == b'S' {
+                self.prepared.get(&name).map_or("", String::as_str)
+            } else {
+                self.portals
+                    .get(&name)
+                    .and_then(|p| self.prepared.get(&p.stmt_name))
+                    .map_or("", String::as_str)
+            };
+            let (param_oids, result_cols) = describe_pg_statement(sql);
+            if kind == b'S' {
+                let mut pdesc = Vec::with_capacity(2 + param_oids.len() * 4);
+                let n = i16::try_from(param_oids.len()).expect("invariant: param count fits i16");
+                pdesc.extend_from_slice(&n.to_be_bytes());
+                for oid in param_oids {
+                    pdesc.extend_from_slice(&oid.to_be_bytes());
+                }
+                push_pg_msg(&mut self.out, b't', &pdesc);
+            }
+            if result_cols.is_empty() {
+                push_pg_msg(&mut self.out, b'n', &[]);
+            } else {
+                write_row_description(&mut self.out, &result_cols);
+            }
+        }
+
+        fn handle_bind(&mut self, payload: &[u8]) {
+            let mut pos = 0;
+            let portal_name = read_cstr(payload, &mut pos);
+            let stmt_name = read_cstr(payload, &mut pos);
+            let n_pfmt = usize::try_from(read_i16(payload, &mut pos)).unwrap_or(0);
+            pos += n_pfmt * 2;
+            let n_params = usize::try_from(read_i16(payload, &mut pos)).unwrap_or(0);
+            let mut params = Vec::with_capacity(n_params);
+            for _ in 0..n_params {
+                let plen = read_i32(payload, &mut pos);
+                if plen < 0 {
+                    params.push(None);
+                } else {
+                    let n = usize::try_from(plen).unwrap_or(0);
+                    params.push(Some(payload[pos..pos + n].to_vec()));
+                    pos += n;
+                }
+            }
+            self.portals
+                .insert(portal_name, BoundPortal { stmt_name, params });
+            push_pg_msg(&mut self.out, b'2', &[]);
+        }
+
+        fn handle_execute(&mut self, payload: &[u8]) {
+            let mut pos = 0;
+            let portal_name = read_cstr(payload, &mut pos);
+            self.wire_executes.fetch_add(1, Ordering::Relaxed);
+            if let Some(portal) = self.portals.get(&portal_name) {
+                let sql = self
+                    .prepared
+                    .get(&portal.stmt_name)
+                    .map_or("", String::as_str);
+                if sql.contains("_goodfetch_deliveries") && sql.contains("RETURNING run_epoch") {
+                    let default_epoch = 1_i64.to_be_bytes();
+                    let epoch_bytes = portal
+                        .params
+                        .get(2)
+                        .and_then(Option::as_deref)
+                        .unwrap_or(&default_epoch[..]);
+                    write_data_row(&mut self.out, &[epoch_bytes]);
+                    push_pg_msg(&mut self.out, b'C', b"INSERT 0 1\0");
+                } else if sql.contains("INTO _goodfetch_delivery_log") {
+                    let ids = portal
+                        .params
+                        .get(4)
+                        .and_then(Option::as_deref)
+                        .map(decode_pg_text_array)
+                        .unwrap_or_default();
+                    for id in &ids {
+                        write_data_row(&mut self.out, &[id.as_slice()]);
+                    }
+                    let tag = format!("INSERT 0 {}\0", ids.len());
+                    push_pg_msg(&mut self.out, b'C', tag.as_bytes());
+                } else if sql.contains("information_schema.columns")
+                    || sql.contains("GROUP BY dataset")
+                {
+                    push_pg_msg(&mut self.out, b'C', b"SELECT 0\0");
+                } else {
+                    push_pg_msg(&mut self.out, b'C', b"INSERT 0 1\0");
+                }
+            } else {
+                push_pg_msg(&mut self.out, b'C', b"OK\0");
+            }
+        }
+    }
+
+    async fn pg_startup_handshake(stream: &mut TcpStream) -> bool {
+        loop {
+            let mut len_buf = [0_u8; 4];
+            if stream.read_exact(&mut len_buf).await.is_err() {
+                return false;
+            }
+            let total_len = usize::try_from(i32::from_be_bytes(len_buf)).unwrap_or(0);
+            if total_len < 8 {
+                return false;
+            }
+            let mut body = vec![0_u8; total_len - 4];
+            if stream.read_exact(&mut body).await.is_err() {
+                return false;
+            }
+            let code = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+            if code == 80_877_103 {
+                if stream.write_all(b"N").await.is_err() {
+                    return false;
+                }
+                continue;
+            }
+            break;
+        }
+        let mut reply = Vec::new();
+        push_pg_msg(&mut reply, b'R', &0_i32.to_be_bytes());
+        for (k, v) in [
+            ("server_encoding", "UTF8"),
+            ("client_encoding", "UTF8"),
+            ("standard_conforming_strings", "on"),
+            ("TimeZone", "UTC"),
+        ] {
+            let mut p = Vec::new();
+            p.extend_from_slice(k.as_bytes());
+            p.push(0);
+            p.extend_from_slice(v.as_bytes());
+            p.push(0);
+            push_pg_msg(&mut reply, b'S', &p);
+        }
+        let mut backend_key = Vec::with_capacity(8);
+        backend_key.extend_from_slice(&1_i32.to_be_bytes());
+        backend_key.extend_from_slice(&1_i32.to_be_bytes());
+        push_pg_msg(&mut reply, b'K', &backend_key);
+        push_pg_msg(&mut reply, b'Z', b"I");
+        stream.write_all(&reply).await.is_ok()
+    }
+
+    async fn serve_pg_wire_conn(
+        mut stream: TcpStream,
+        wire_executes: Arc<AtomicU64>,
+        wire_parses: Arc<AtomicU64>,
+    ) {
+        if !pg_startup_handshake(&mut stream).await {
+            return;
+        }
+        let mut state = PgWireState::new(wire_executes, wire_parses);
+        loop {
+            let mut hdr = [0_u8; 5];
+            if stream.read_exact(&mut hdr).await.is_err() {
+                return;
+            }
+            let tag = hdr[0];
+            let len =
+                usize::try_from(i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])).unwrap_or(4);
+            let mut payload = vec![0_u8; len.saturating_sub(4)];
+            if !payload.is_empty() && stream.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            let flush = match tag {
+                b'X' => return,
+                b'Q' => {
+                    state.handle_simple_query(&payload);
+                    true
+                }
+                b'P' => {
+                    let mut pos = 0;
+                    let stmt_name = read_cstr(&payload, &mut pos);
+                    let sql = read_cstr(&payload, &mut pos);
+                    state.prepared.insert(stmt_name, sql);
+                    state.wire_parses.fetch_add(1, Ordering::Relaxed);
+                    push_pg_msg(&mut state.out, b'1', &[]);
+                    false
+                }
+                b'D' => {
+                    state.handle_describe(&payload);
+                    false
+                }
+                b'B' => {
+                    state.handle_bind(&payload);
+                    false
+                }
+                b'E' => {
+                    state.handle_execute(&payload);
+                    false
+                }
+                b'C' => {
+                    let kind = payload[0];
+                    let mut pos = 1;
+                    let name = read_cstr(&payload, &mut pos);
+                    if kind == b'S' {
+                        state.prepared.remove(&name);
+                    } else {
+                        state.portals.remove(&name);
+                    }
+                    push_pg_msg(&mut state.out, b'3', &[]);
+                    false
+                }
+                b'H' => true,
+                b'S' => {
+                    push_pg_msg(&mut state.out, b'Z', &[state.tx_status]);
+                    true
+                }
+                _ => false,
+            };
+            if flush {
+                if stream.write_all(&state.out).await.is_err() {
+                    return;
+                }
+                state.out.clear();
+            }
+        }
+    }
+
+    fn run_pg_wire_measurement(
+        port: u16,
+        exec_client: &AtomicU64,
+        parse_client: &AtomicU64,
+        planted_pg: bool,
+    ) -> u64 {
+        let dsn = format!("postgres://goodfetch@127.0.0.1:{port}/goodfetch?sslmode=disable");
+        let mut sink = PostgresSink::new(
+            dsn,
+            "items",
+            WriteMode::Upsert,
+            SchemaContract::Evolve,
+            false,
+        )
+        .expect("invariant: valid loopback postgres sink");
+
+        // Warm-up batch establishes tables, schema, and cached prepared statements.
+        let warm = make_pg_batch(1, 1);
+        assert_eq!(
+            sink.write(&warm).expect("invariant: warm pg write"),
+            Written::Delivered
+        );
+
+        // Verify steady-state wire Execute count is invariant across batch sizes
+        // 1, 100, and 256 with 0 steady-state Parse calls.
+        let mut measure_size = |start: u64, size: usize| -> u64 {
+            exec_client.store(0, Ordering::Relaxed);
+            parse_client.store(0, Ordering::Relaxed);
+            let batch = make_pg_batch(start, size);
+            assert_eq!(
+                sink.write(&batch).expect("invariant: steady pg write"),
+                Written::Delivered
+            );
+            let parses = parse_client.load(Ordering::Relaxed);
+            assert_eq!(
+                parses, 0,
+                "steady-state Postgres batch (size {size}) must prepare 0 new statements, saw {parses}"
+            );
+            let executes = exec_client.load(Ordering::Relaxed);
+            assert_eq!(
+                sink.last_batch_round_trips(),
+                executes,
+                "PostgresSink::last_batch_round_trips must match wire Execute count"
+            );
+            executes
+        };
+
+        let rt_1 = measure_size(1_000, 1);
+        let rt_100 = measure_size(2_000, 100);
+        let rt_256 = measure_size(3_000, 256);
+        assert_eq!(
+            rt_100, rt_1,
+            "PostgreSQL batch size 100 must execute the same wire round trips as batch size 1"
+        );
+        assert_eq!(
+            rt_256, rt_1,
+            "PostgreSQL batch size 256 must execute the same wire round trips as batch size 1"
+        );
+
+        // Measure `MEASURED_BATCHES` steady-state batches on the wire.
+        exec_client.store(0, Ordering::Relaxed);
+        parse_client.store(0, Ordering::Relaxed);
+        for batch_idx in 0..MEASURED_BATCHES {
+            let start = 10_000 + batch_idx * 1_000;
+            let batch = make_pg_batch(start, 100);
+            assert_eq!(
+                sink.write(&batch).expect("invariant: measured pg write"),
+                Written::Delivered
+            );
+            if planted_pg {
+                // Plant a real extra wire round trip on the same loopback PG socket.
+                let _ = sink
+                    .probe(&batch.run)
+                    .expect("invariant: planted extra wire round trip");
+            }
+        }
+        exec_client.load(Ordering::Relaxed)
+    }
+
+    fn measure_postgres_round_trips(planted: Option<&str>) -> u64 {
+        let rt = goodfetch_runtime::multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("invariant: tokio runtime");
+
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("invariant: loopback PG responder binds");
+            let port = listener
+                .local_addr()
+                .expect("invariant: loopback PG addr")
+                .port();
+            let wire_executes = Arc::new(AtomicU64::new(0));
+            let wire_parses = Arc::new(AtomicU64::new(0));
+
+            let owner = TaskOwner::root(BlockingPolicy::Threads);
+            let exec_srv = Arc::clone(&wire_executes);
+            let parse_srv = Arc::clone(&wire_parses);
+            let srv_starter = (*owner).clone();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            owner.spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => {
+                            let Ok((stream, _)) = accepted else {
+                                break;
+                            };
+                            let e = Arc::clone(&exec_srv);
+                            let p = Arc::clone(&parse_srv);
+                            srv_starter.spawn(async move {
+                                serve_pg_wire_conn(stream, e, p).await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            let exec_client = Arc::clone(&wire_executes);
+            let parse_client = Arc::clone(&wire_parses);
+            let planted_pg = planted == Some(F6_POSTGRES_ROUND_TRIPS);
+            let total_round_trips = owner
+                .blocking(move || {
+                    run_pg_wire_measurement(port, &exec_client, &parse_client, planted_pg)
+                })
+                .await;
+
+            let _ = stop_tx.send(());
+            owner.stop().await;
+            total_round_trips
+        })
+    }
+
+    fn measure(planted: Option<&str>) -> F6Measured {
+        let (opens, transactions, writer_reads) = measure_sqlite_delivery(planted);
+        let postgres_round_trips = measure_postgres_round_trips(planted);
+        F6Measured {
+            batches: MEASURED_BATCHES,
+            opens,
+            transactions,
+            writer_reads,
+            postgres_round_trips,
+        }
+    }
+
+    /// Handles `--f6 [--plant <row>]` CLI invocations, returning `true` if handled.
+    pub(super) fn try_handle_cli(arguments: &[&str]) -> bool {
+        let ["--f6", rest @ ..] = arguments else {
+            return false;
+        };
+        let planted = match rest {
+            [] => None,
+            ["--plant", row] => Some(*row),
+            other => panic!("usage: counts --f6 [--plant <row>], not {other:?}"),
+        };
+        print_json(planted);
+        true
+    }
+
+    fn verify_bounds(m: &F6Measured) -> Result<(), String> {
+        if m.batches == 0 {
+            return Err("F6 measured zero batches".to_owned());
+        }
+        if m.opens > 0 {
+            return Err(format!(
+                "{F6_OPENS} exceeded limit 0: {} over {} batches",
+                m.opens, m.batches
+            ));
+        }
+        if m.transactions > m.batches {
+            return Err(format!(
+                "{F6_TRANSACTIONS} exceeded limit 1/batch: {} over {} batches",
+                m.transactions, m.batches
+            ));
+        }
+        if m.writer_reads > 0 {
+            return Err(format!(
+                "{F6_WRITER_READS} exceeded limit 0: {} over {} batches",
+                m.writer_reads, m.batches
+            ));
+        }
+        if m.postgres_round_trips > 3 * m.batches {
+            return Err(format!(
+                "{F6_POSTGRES_ROUND_TRIPS} exceeded limit 3/batch: {} over {} batches",
+                m.postgres_round_trips, m.batches
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs the `F6` counted-work verification and negative self-checks for
+    /// all four `F6` rows (panicking if any bound fails or if any planted
+    /// extra unit fails to trip its bound).
+    pub(super) fn verify_all_with_negative_self_checks() {
+        let clean = measure(None);
+        if let Err(err) = verify_bounds(&clean) {
+            panic!("F6 counted-work verification failed: {err}");
+        }
+        for row in [
+            F6_OPENS,
+            F6_TRANSACTIONS,
+            F6_WRITER_READS,
+            F6_POSTGRES_ROUND_TRIPS,
+        ] {
+            let planted = measure(Some(row));
+            assert!(
+                verify_bounds(&planted).is_err(),
+                "F6 negative self-check failed: planting 1 extra unit of {row} did not fail verification"
+            );
+        }
+    }
+
+    /// Prints the `F6` cell in `xtask counts` JSON line format for `--f6`.
+    #[expect(
+        clippy::print_stdout,
+        reason = "counts-foxhound prints one JSON cell per line to stdout for xtask counts"
+    )]
+    pub(super) fn print_json(planted: Option<&str>) {
+        let m = measure(planted);
+        println!(
+            "{}",
+            json!({
+                "cell": "f6_sink",
+                "units": { "batches": m.batches },
+                "counts": {
+                    F6_OPENS: m.opens,
+                    F6_TRANSACTIONS: m.transactions,
+                    F6_WRITER_READS: m.writer_reads,
+                    F6_POSTGRES_ROUND_TRIPS: m.postgres_round_trips,
+                }
+            })
+        );
+    }
 }

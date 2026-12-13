@@ -2,11 +2,38 @@
   "labels": [
     {
       "name": "page",
+      "follow": [
+        {
+          "links": "a[href]",
+          "label": "page"
+        }
+      ],
       "extract": [
         {
           "dataset": "snapshots",
           "fields": {
-            "title": { "locator": { "kind": "css", "selector": "h1" } }
+            "title": {
+              "locator": { "kind": "css", "selector": "h1" },
+              "fallbacks": [{ "kind": "css", "selector": "title" }]
+            },
+            "subject_id": {
+              "locator": { "kind": "css", "selector": "article[data-id]" },
+              "attribute": "data-id"
+            },
+            "headline": {
+              "locator": { "kind": "css", "selector": "main h1" },
+              "fallbacks": [{ "kind": "css", "selector": "h1" }]
+            },
+            "excerpt": {
+              "locator": { "kind": "css", "selector": "article p" },
+              "fallbacks": [
+                { "kind": "css", "selector": "main p" },
+                { "kind": "css", "selector": "p" }
+              ]
+            },
+            "footer": {
+              "locator": { "kind": "css", "selector": "footer" }
+            }
           }
         }
       ]
@@ -14,7 +41,27 @@
   ],
   "datasets": [
     {
-      "name": "snapshots"
+      "name": "snapshots",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "title": { "type": ["string", "null"] },
+          "subject_id": { "type": ["string", "null"] },
+          "headline": { "type": ["string", "null"] },
+          "excerpt": { "type": ["string", "null"] },
+          "footer": { "type": ["string", "null"] }
+        }
+      }
     }
-  ]
+  ],
+  "settings": {
+    "crawl": {
+      "max_requests": 50,
+      "max_depth": 1
+    },
+    "timeout": {
+      "navigation": 15000,
+      "first_byte": 5000
+    }
+  }
 }

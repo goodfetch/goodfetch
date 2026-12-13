@@ -61,6 +61,8 @@ Evidence: [sinks, notifications and integrations research](../../rnd/research/ar
 
 The last record in a batch wins. "Only new or changed" delivers what change tracking reports against the Baseline. A record missing since the Baseline can be soft-deleted, by a complete run only (ADR 0036). The engine refuses a mode a destination cannot support. On Sheets and Notion, the engine does the lookup itself.
 
+> Amendment (2026-12-13, [ADR 0139](0139-a-continuous-crawl-is-a-run-that-revisits-each-url-by-its-revisit-policy-reads-syndication-feeds-as-standing-sources-and-ends-only-when-told.md)): in a Continuous crawl, "only new or changed" compares by key within the Run, a `gone` URL soft-deletes its Records, Sinks are probed again periodically, and Files Sinks roll by size and age.
+
 **Schema.** The declared schema comes first; otherwise it is inferred.
 - **Columns:** only added. A conflicting value widens the column to its lossless supertype, or goes to a variant column `<field>__v_<type>`.
 - **Contracts:** dlt-style, per Sink: `evolve` (the default), `freeze`, `discard_row` or `discard_value`.

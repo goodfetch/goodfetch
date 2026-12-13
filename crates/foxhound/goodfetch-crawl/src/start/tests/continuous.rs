@@ -1240,9 +1240,11 @@ impl goodfetch_engine::runs::CleanUpVersions for SwitchableRules {
         Result<goodfetch_engine::runs::Chosen, goodfetch_engine::CallError>,
     > {
         let digest = self.v1_digest.clone();
+        let published_at = Some(self.v1_published);
         Box::pin(async move {
             Ok(goodfetch_engine::runs::Chosen {
                 digest,
+                published_at,
                 fallback: None,
             })
         })
@@ -1251,22 +1253,24 @@ impl goodfetch_engine::runs::CleanUpVersions for SwitchableRules {
     fn held<'a>(
         &'a self,
         run: &'a goodfetch_engine::runs::RunParts,
-        _holding: goodfetch_engine::runs::Holding,
+        holding: goodfetch_engine::runs::Holding,
         _context: goodfetch_engine::runs::RulesContext<'a>,
     ) -> goodfetch_engine::runs::Answering<'a, ()> {
         let digest = self.v1_digest.clone();
         let published_at = self.v1_published;
         Box::pin(async move {
-            run.state
-                .write(move |connection| {
-                    goodfetch_engine::run_state::run_row::set_clean_up_version(
-                        connection,
-                        &digest,
-                        published_at,
-                    )
-                })
-                .await
-                .unwrap();
+            if holding == goodfetch_engine::runs::Holding::Resumed {
+                run.state
+                    .write_deferred(move |connection| {
+                        goodfetch_engine::run_state::run_row::set_clean_up_version(
+                            connection,
+                            &digest,
+                            published_at,
+                        )
+                    })
+                    .await
+                    .unwrap();
+            }
         })
     }
 
@@ -3864,20 +3868,24 @@ fn continuous_presets_and_template_recipes_run_end_to_end() {
                 .await;
 
             let mut reports = Vec::new();
-            for (preset, recipe_settings, decl) in declarations {
+            for (preset, mut recipe_settings, decl) in declarations {
                 let first_label = decl.labels[0].name.clone();
-                let started = client
-                    .call(
-                        "crawl.start",
-                        json!({
-                            "seeds": [{ "url": "https://shop.test/a", "label": first_label }],
-                            "datasets": [],
-                            "declaration": decl,
-                            "settings": recipe_settings,
-                        }),
-                        &mut handler,
-                    )
-                    .await;
+                // ADR 0080: `timeout.run` lives at the recipe/connection layer and is passed
+                // to `crawl.start` via its top-level `timeout` parameter rather than `settings`.
+                let run_timeout = recipe_settings
+                    .get_mut("timeout")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|timeout| timeout.remove("run"));
+                let mut start_params = json!({
+                    "seeds": [{ "url": "https://shop.test/a", "label": first_label }],
+                    "datasets": [],
+                    "declaration": decl,
+                    "settings": recipe_settings,
+                });
+                if let Some(timeout_ms) = run_timeout {
+                    start_params["timeout"] = timeout_ms;
+                }
+                let started = client.call("crawl.start", start_params, &mut handler).await;
                 let run_id = started["result"]["run_id"]
                     .as_str()
                     .unwrap_or_else(|| panic!("preset `{preset}` start failed: {started}"))

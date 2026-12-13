@@ -4,17 +4,20 @@ Third-party agent skills from the Language skills table of [`AGENTS.md`](../../A
 
 | Skill | Language | Source | Commit | License |
 |---|---|---|---|---|
+| `rust-stable` | Rust (ownership, lifetimes, traits, generics, Edition 2024) | [`rust-stable/SKILL.md`](rust-stable/SKILL.md) | `75ec1f5` | Apache-2.0 |
+| `rust-testing` | Rust (unit, integration, process/daemon, IPC, and async testing) | [`rust-testing/SKILL.md`](rust-testing/SKILL.md) | `75ec1f5` | Apache-2.0 |
+| `rust-unsafe-ffi` | Rust (`unsafe`, raw pointers, memory layout, C/ObjC FFI) | [`rust-unsafe-ffi/SKILL.md`](rust-unsafe-ffi/SKILL.md) | `75ec1f5` | Apache-2.0 |
 | `typescript-best-practices` | TypeScript | [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude/tree/046341e3aaf2405083973a37f860d0d2ea98e18a/plugins/pstack/skills/typescript-best-practices) | `046341e` | MIT |
 | `principle-type-system-discipline` | Any typed code: Rust, TypeScript, Python (also named by `typescript-best-practices`) | [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude/tree/046341e3aaf2405083973a37f860d0d2ea98e18a/plugins/pstack/skills/principle-type-system-discipline) | `046341e` | MIT |
 | `principle-boundary-discipline` | TypeScript (named by the two above) | [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude/tree/046341e3aaf2405083973a37f860d0d2ea98e18a/plugins/pstack/skills/principle-boundary-discipline) | `046341e` | MIT |
 | `principle-encode-lessons-in-structure` | TypeScript (named by `principle-type-system-discipline`) | [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude/tree/046341e3aaf2405083973a37f860d0d2ea98e18a/plugins/pstack/skills/principle-encode-lessons-in-structure) | `046341e` | MIT |
+| `ai-sdk` | TypeScript (Vercel AI SDK adapters: `adapters/*/ai-sdk`, `adapters/*/mastra`) | [`ai-sdk/SKILL.md`](ai-sdk/SKILL.md) | `75ec1f5` | — |
 | `ruff` | Python | [astral-sh/claude-code-plugins](https://github.com/astral-sh/claude-code-plugins/tree/f3ce88a7ba830f53afd6d944c1d0278ed318e142/plugins/astral/skills/ruff) | `f3ce88a` | MIT or Apache-2.0 |
 | `uv` | Python | [astral-sh/claude-code-plugins](https://github.com/astral-sh/claude-code-plugins/tree/f3ce88a7ba830f53afd6d944c1d0278ed318e142/plugins/astral/skills/uv) | `f3ce88a` | MIT or Apache-2.0 |
 
 Left out:
 
 - **Astral's `ty` skill:** Goodfetch type-checks Python with pyright and mypy.
-- **Rust skills:** the best one reviewed, Apollo's `rust-best-practices`, contradicts the Design and Rust sections of `STYLE.md` (trait-first generics, typestates for protocol state, `Arc<Mutex<…>>`, `std::thread::spawn`, global statics, `mod.rs`, `println!`). Rust uses the references named in `STYLE.md` instead.
 
 To update a skill, copy its folder again from a newer commit, update its row, and check the diff against `STYLE.md`.
 

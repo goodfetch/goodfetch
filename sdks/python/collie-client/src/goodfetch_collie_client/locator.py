@@ -14,10 +14,10 @@ import re
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, TypeAlias
 
-from goodfetch_collie_client.generated import models
 from goodfetch_collie_client.raw_call import AsyncHandle, Handle, carried_id
 
 if TYPE_CHECKING:
+    from goodfetch_collie_client.generated import models
     from goodfetch_collie_client.generated.closed_values import AriaRoleName
     from goodfetch_collie_client.generated.handles import AsyncLocator, Locator
 
@@ -32,6 +32,8 @@ Either a string or a compiled regular expression.
 
 def _text_match(value: TextMatch) -> models.LocatorText:
     """Converts a string or `re.Pattern` into the wire `LocatorText` model."""
+    from goodfetch_collie_client.generated import models
+
     if isinstance(value, str):
         return models.LocatorText(value)
     flags = ""
@@ -68,6 +70,8 @@ def _role_by(
     pressed: bool | None = None,
     selected: bool | None = None,
 ) -> models.LocatorBy:
+    from goodfetch_collie_client.generated import models
+
     payload: dict[str, object] = {
         "kind": "role",
         "role": models.AriaRole(role),
@@ -96,6 +100,8 @@ def _role_by(
 def _text_by(
     kind: str, text: TextMatch, *, exact: bool | None = None
 ) -> models.LocatorBy:
+    from goodfetch_collie_client.generated import models
+
     payload: dict[str, object] = {"kind": kind, "text": _text_match(text)}
     if exact is not None:
         payload["exact"] = exact
@@ -103,12 +109,16 @@ def _text_by(
 
 
 def _test_id_by(test_id: TextMatch) -> models.LocatorBy:
+    from goodfetch_collie_client.generated import models
+
     return models.LocatorBy.model_validate(
         {"kind": "test_id", "test_id": _text_match(test_id)}
     )
 
 
 def _query_of(locator: models.Locator) -> models.LocatorQuery:
+    from goodfetch_collie_client.generated import models
+
     payload: dict[str, object] = {}
     if locator.selector:
         payload["selector"] = locator.selector
@@ -120,6 +130,8 @@ def _query_of(locator: models.Locator) -> models.LocatorQuery:
 
 
 def _wire_locator(locator: AsyncHandle | Handle) -> models.Locator:
+    from goodfetch_collie_client.generated import models
+
     raw = carried_id(locator)
     if not isinstance(raw, models.Locator):
         msg = f"expected models.Locator, got {type(raw).__name__}"
@@ -128,6 +140,8 @@ def _wire_locator(locator: AsyncHandle | Handle) -> models.Locator:
 
 
 def _append_step(current: models.Locator, step: models.LocatorStep) -> models.Locator:
+    from goodfetch_collie_client.generated import models
+
     steps = [*current.steps, step] if current.steps else [step]
     if current.by is not None:
         return models.Locator(
@@ -151,6 +165,8 @@ def _filter_step(
     has_not: models.Locator | None = None,
     visible: bool | None = None,
 ) -> models.LocatorStep:
+    from goodfetch_collie_client.generated import models
+
     payload: dict[str, object] = {"kind": "filter"}
     if has_text is not None:
         payload["has_text"] = _text_match(has_text)
@@ -175,6 +191,8 @@ class AsyncPageLocators(AsyncHandle, ABC):
     def _make_locator(self, value: models.Locator) -> AsyncLocator: ...
 
     def _by(self, by: models.LocatorBy) -> AsyncLocator:
+        from goodfetch_collie_client.generated import models
+
         return self._make_locator(
             models.Locator(page_id=self._page_id(), selector="", by=by)
         )
@@ -254,6 +272,8 @@ class PageLocators(Handle, ABC):
     def _make_locator(self, value: models.Locator) -> Locator: ...
 
     def _by(self, by: models.LocatorBy) -> Locator:
+        from goodfetch_collie_client.generated import models
+
         return self._make_locator(
             models.Locator(page_id=self._page_id(), selector="", by=by)
         )
@@ -331,6 +351,8 @@ class AsyncLocatorMethods(AsyncHandle, ABC):
         return self._make_locator(_append_step(self._locator_id(), step))
 
     def _nested_by(self, by: models.LocatorBy) -> AsyncLocator:
+        from goodfetch_collie_client.generated import models
+
         step = models.LocatorStep.model_validate(
             {"kind": "locator", "locator": models.LocatorQuery(by=by)}
         )
@@ -345,6 +367,8 @@ class AsyncLocatorMethods(AsyncHandle, ABC):
         locator unique on Firefox or WebKit can raise `target_not_unique`
         there.
         """
+        from goodfetch_collie_client.generated import models
+
         step = models.LocatorStep.model_validate(
             {"kind": "locator", "locator": models.LocatorQuery(selector=selector)}
         )
@@ -436,6 +460,8 @@ class AsyncLocatorMethods(AsyncHandle, ABC):
 
     def and_(self, locator: AsyncLocator) -> AsyncLocator:
         """Keeps only elements matched by both locators (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         step = models.LocatorStep.model_validate(
             {"kind": "and", "locator": _query_of(_wire_locator(locator))}
         )
@@ -443,6 +469,8 @@ class AsyncLocatorMethods(AsyncHandle, ABC):
 
     def or_(self, locator: AsyncLocator) -> AsyncLocator:
         """Matches elements from either locator in document order (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         step = models.LocatorStep.model_validate(
             {"kind": "or", "locator": _query_of(_wire_locator(locator))}
         )
@@ -451,15 +479,21 @@ class AsyncLocatorMethods(AsyncHandle, ABC):
     @property
     def first(self) -> AsyncLocator:
         """Picks the first matched element (index 0), or none if empty (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         return self._with_step(models.LocatorStep.model_validate({"kind": "first"}))
 
     @property
     def last(self) -> AsyncLocator:
         """Picks the last matched element, or none if empty (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         return self._with_step(models.LocatorStep.model_validate({"kind": "last"}))
 
     def nth(self, index: int) -> AsyncLocator:
         """Picks the zero-based indexed match; negative counts from end (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         return self._with_step(
             models.LocatorStep.model_validate({"kind": "nth", "index": index})
         )
@@ -486,6 +520,8 @@ class LocatorMethods(Handle, ABC):
         return self._make_locator(_append_step(self._locator_id(), step))
 
     def _nested_by(self, by: models.LocatorBy) -> Locator:
+        from goodfetch_collie_client.generated import models
+
         step = models.LocatorStep.model_validate(
             {"kind": "locator", "locator": models.LocatorQuery(by=by)}
         )
@@ -500,6 +536,8 @@ class LocatorMethods(Handle, ABC):
         locator unique on Firefox or WebKit can raise `target_not_unique`
         there.
         """
+        from goodfetch_collie_client.generated import models
+
         step = models.LocatorStep.model_validate(
             {"kind": "locator", "locator": models.LocatorQuery(selector=selector)}
         )
@@ -583,6 +621,8 @@ class LocatorMethods(Handle, ABC):
 
     def and_(self, locator: Locator) -> Locator:
         """Keeps only elements matched by both locators (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         step = models.LocatorStep.model_validate(
             {"kind": "and", "locator": _query_of(_wire_locator(locator))}
         )
@@ -590,6 +630,8 @@ class LocatorMethods(Handle, ABC):
 
     def or_(self, locator: Locator) -> Locator:
         """Matches elements from either locator in document order (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         step = models.LocatorStep.model_validate(
             {"kind": "or", "locator": _query_of(_wire_locator(locator))}
         )
@@ -598,15 +640,21 @@ class LocatorMethods(Handle, ABC):
     @property
     def first(self) -> Locator:
         """Picks the first matched element (index 0), or none if empty (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         return self._with_step(models.LocatorStep.model_validate({"kind": "first"}))
 
     @property
     def last(self) -> Locator:
         """Picks the last matched element, or none if empty (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         return self._with_step(models.LocatorStep.model_validate({"kind": "last"}))
 
     def nth(self, index: int) -> Locator:
         """Picks the zero-based indexed match; negative counts from end (ADR 0085)."""
+        from goodfetch_collie_client.generated import models
+
         return self._with_step(
             models.LocatorStep.model_validate({"kind": "nth", "index": index})
         )

@@ -1769,8 +1769,16 @@ lazyfs-test:
     set -euo pipefail
     {{ just_executable() }} {{ _just_xtask }} lazyfs-fetch
     GOODFETCH_LAZYFS=$({{ _xtask }} lazyfs build)
+    if [[ "${GOODFETCH_TEST_TOOLS_PREPARED:-0}" == 1 && -f "${GOODFETCH_TEST_TOOLS:-}" ]]; then
+      export GOODFETCH_TEST_TOOLS
+    elif [[ "${GOODFETCH_GATE_RUNTIME_TEST_TOOLS_READY:-0}" == 1 && -f "$PWD/target/test-tools.json" ]]; then
+      export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    else
+      {{ just_executable() }} {{ _just_xtask }} _test-tools --tool proving_ground
+      export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    fi
     export GOODFETCH_LAZYFS GOODFETCH_TEST_SUITE=release
-    cargo nextest run -p goodfetch-test-support -p goodfetch-engine -p goodfetch-collie --profile ci \
+    cargo nextest run -p goodfetch-test-support -p goodfetch-engine -p goodfetch-collie -p goodfetch-foxhound --profile ci \
       --cargo-profile {{ test_profile }} --ignore-default-filter \
       -E 'kind(test) & test(/^lazyfs::/)'
 

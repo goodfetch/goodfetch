@@ -334,3 +334,285 @@ fn a_run_file_a_crash_left_at_off_is_discarded_and_the_run_starts_again() {
         "{started}"
     );
 }
+
+/// Rejects zero for each batch threshold and rejects zero memory budget with
+/// all thresholds `none` on the batched path (`!per_attempt`), while accepting
+/// zero budget with all thresholds `none` when `per_attempt` is true and
+/// accepting positive budget with all thresholds `none` on the batched path
+/// (spec #4746, #4780).
+///
+/// Covers: setting:run_state.batch.pages, setting:run_state.batch.interval,
+/// setting:run_state.batch.bytes, setting:run_state.batch.per_attempt,
+/// setting:run_state.memory.budget
+#[test]
+fn batch_threshold_and_memory_budget_rules_enforce_batched_path_and_allow_per_attempt() {
+    let env = TestEnv::new();
+
+    attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+
+            for (idx, field) in ["pages", "interval", "bytes"].into_iter().enumerate() {
+                let id = i64::try_from(idx + 1).unwrap();
+                let resp = call(
+                    &mut client,
+                    id,
+                    "run.start",
+                    json!({
+                        "run_id": format!("zero-{field}"),
+                        "settings": { "run_state": { "batch": { field: 0 } } },
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    resp["error"]["data"]["code"],
+                    json!("setting_invalid"),
+                    "{resp}"
+                );
+            }
+
+            let all_none = json!({ "pages": "none", "interval": "none", "bytes": "none" });
+            let batched_zero = call(
+                &mut client,
+                10,
+                "run.start",
+                json!({
+                    "run_id": "batched-zero-none",
+                    "settings": {
+                        "run_state": {
+                            "memory": { "budget": 0 },
+                            "batch": { "per_attempt": false, "pages": "none", "interval": "none", "bytes": "none" },
+                        }
+                    },
+                }),
+            )
+            .await;
+            assert_eq!(
+                batched_zero["error"]["data"]["code"],
+                json!("setting_invalid"),
+                "{batched_zero}"
+            );
+
+            for (id, run_id, run_state) in [
+                (
+                    11_i64,
+                    "per-attempt-zero-none",
+                    json!({ "durability": "full", "memory": { "budget": 0 }, "batch": all_none }),
+                ),
+                (
+                    13_i64,
+                    "batched-pos-none",
+                    json!({ "memory": { "budget": 4096 }, "batch": all_none }),
+                ),
+            ] {
+                let started = call(
+                    &mut client,
+                    id,
+                    "run.start",
+                    json!({ "run_id": run_id, "settings": { "run_state": run_state } }),
+                )
+                .await;
+                assert!(started.get("result").is_some(), "{run_id}: {started}");
+                let _ = call(
+                    &mut client,
+                    id + 1,
+                    "run.finish",
+                    json!({ "run_id": run_id }),
+                )
+                .await;
+            }
+        },
+    );
+}
+
+/// Seeds a Run at `off` with an acknowledged delivered identity, saves an
+/// independent live Checkpoint outside the disposable Run folder, then plants
+/// the `unclean` mark and an unreclaimed open Usage reservation from the dead
+/// epoch.
+fn prepare_crashed_off_run_with_live_checkpoint(
+    env: &TestEnv,
+    independent_checkpoint: &std::path::Path,
+) {
+    configure(
+        env,
+        "version = \"0.1\"\n\n[settings]\nrun_state.durability = \"off\"\n",
+    );
+    let ckpt_path = independent_checkpoint.display().to_string();
+    let live_checkpoint = attached_on(
+        &engine_with(Product::Collie, None),
+        env,
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+            assert!(
+                call(
+                    &mut client,
+                    1,
+                    "usage.set",
+                    json!({
+                        "scope": "install",
+                        "usage_kind": "paid_solves",
+                        "currency": "USD",
+                        "period": { "every": "month", "time_zone": "UTC" },
+                        "amount": 1_000_000,
+                    }),
+                )
+                .await
+                .get("result")
+                .is_some()
+            );
+            assert!(
+                call(
+                    &mut client,
+                    2,
+                    "run.start",
+                    json!({ "run_id": "off-crash" })
+                )
+                .await
+                .get("result")
+                .is_some()
+            );
+            assert!(
+                call(
+                    &mut client,
+                    3,
+                    "key_value_store.set",
+                    json!({ "run_id": "off-crash", "key": "delivered", "value": ["item-a"] }),
+                )
+                .await
+                .get("result")
+                .is_some()
+            );
+            let taken = call(
+                &mut client,
+                4,
+                "run.checkpoint",
+                json!({ "run_id": "off-crash", "location": ckpt_path }),
+            )
+            .await;
+            assert!(taken.get("result").is_some(), "{taken}");
+            let paused = call(
+                &mut client,
+                5,
+                "run.pause",
+                json!({ "run_id": "off-crash" }),
+            )
+            .await;
+            assert!(paused.get("result").is_some(), "{paused}");
+            taken
+        },
+    );
+    assert!(
+        independent_checkpoint.is_file(),
+        "live checkpoint must exist at independent location: {live_checkpoint}"
+    );
+    rusqlite::Connection::open(run_file(env, "off-crash"))
+        .unwrap()
+        .execute("INSERT OR IGNORE INTO unclean (id) VALUES (1)", [])
+        .unwrap();
+    let ledger = crate::ledger::Ledger::at(env.home().join("usage-ledger.sqlite"), None);
+    let at: jiff::Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();
+    let mut dead_charging = crate::ledger::Charging::new(
+        ledger,
+        crate::ledger::Holder {
+            run_id: "off-crash".to_owned(),
+            epoch: 1,
+            folder: env.home().join("1/runs/off-crash"),
+        },
+        crate::ledger::Placement {
+            product: Product::Collie,
+            scopes: vec![goodfetch_protocol::run::LimitScope {
+                kind: "install".to_owned(),
+                id: String::new(),
+            }],
+        },
+        crate::ledger::SliceSizing::default(),
+    );
+    let _open_reservation = dead_charging
+        .reserve("paid_solves", Some("USD"), 50_000, at)
+        .unwrap();
+}
+
+/// After an unclean `off` exit, offline `run.checkpoint` refuses the unsafe
+/// copy and creates no file, while an independent live `run.checkpoint` taken
+/// before the crash survives discarding the Run folder, reconciles an open
+/// Usage reservation on the next engine, and resumes cleanly under a stronger
+/// durability policy (`full`) while preserving the earlier `weakened` record
+/// (spec #4746, #4781).
+///
+/// Covers: story:3-27, story:3-30, story:3-70, operation:run.checkpoint,
+/// operation:run.resume, operation:usage.list
+#[test]
+fn unclean_off_exit_refuses_offline_checkpoint_and_restores_independent_live_checkpoint_with_stronger_policy()
+ {
+    let env = TestEnv::new();
+    let independent_checkpoint = env.folder().join("independent").join("live-safe.sqlite");
+    let refused_offline_copy = env
+        .folder()
+        .join("independent")
+        .join("unsafe-offline.sqlite");
+    prepare_crashed_off_run_with_live_checkpoint(&env, &independent_checkpoint);
+    configure(
+        &env,
+        "version = \"0.1\"\n\n[settings]\nrun_state.durability = \"full\"\n",
+    );
+    let refused_path = refused_offline_copy.display().to_string();
+    let ckpt_path = independent_checkpoint.display().to_string();
+    let replies = attached_on(
+        &engine_with(Product::Collie, Some(reading_synchronous())),
+        &env,
+        |mut client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+            let calls = [
+                (
+                    "run.checkpoint",
+                    json!({ "run_id": "off-crash", "location": refused_path }),
+                ),
+                ("usage.list", json!({})),
+                ("run.resume", json!({ "run_id": "off-crash" })),
+                (
+                    "run.resume",
+                    json!({ "run_id": "off-crash", "checkpoint": ckpt_path }),
+                ),
+                ("test.synchronous", json!({ "run_id": "off-crash" })),
+                (
+                    "key_value_store.get",
+                    json!({ "run_id": "off-crash", "key": "delivered" }),
+                ),
+                ("run.finish", json!({ "run_id": "off-crash" })),
+            ];
+            let mut out = Vec::with_capacity(calls.len());
+            for (idx, (method, params)) in calls.into_iter().enumerate() {
+                out.push(call(&mut client, i64::try_from(idx + 1).unwrap(), method, params).await);
+            }
+            out
+        },
+    );
+
+    assert_eq!(
+        replies[0]["error"]["data"]["code"],
+        json!("run_state_unavailable")
+    );
+    assert!(!refused_offline_copy.exists());
+    let limit = &replies[1]["result"]["limits"][0];
+    assert_eq!(limit["held"], json!(0));
+    assert!(limit["charged"].as_u64().unwrap_or(0) >= 50_000);
+    assert_eq!(replies[2]["error"]["data"]["code"], json!("run_not_found"));
+    assert_eq!(replies[3]["result"]["lifecycle"], json!("running"));
+    assert_eq!(replies[4]["result"], json!(2));
+    assert_eq!(replies[5]["result"]["value"], json!(["item-a"]));
+    assert_eq!(replies[6]["result"]["lifecycle"], json!("finished"));
+    assert!(
+        replies[6]["result"]["weakened"]
+            .as_array()
+            .is_some_and(|entries| entries
+                .iter()
+                .any(|entry| entry["key"] == "run_state.durability")),
+        "report must retain earlier `off` weakening history: {}",
+        replies[6]
+    );
+}

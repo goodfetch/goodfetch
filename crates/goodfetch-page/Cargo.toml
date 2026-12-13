@@ -112,6 +112,22 @@ goodfetch-dev-workspace-hack.workspace = true
 name = "counts-page"
 path = "examples/counts.rs"
 
+# On-demand pinned Chrome-for-Testing Collie action benchmark suite (>= 299
+# samples per action; Spec #4662 / ticket #4699). Kept as an `[[example]]` so
+# `xtask perf` never runs live Chromium under Valgrind and fast PR gates stay
+# unaffected.
+[[example]]
+name = "chromium-actions"
+path = "examples/chromium_actions.rs"
+
+# On-demand live-Chromium browser-pool lifecycle benchmark (open, reuse, crash
+# recovery, teardown; Spec #4662 / ticket #4701). Kept as an `[[example]]` so
+# `xtask perf` never runs live Chromium under Valgrind and fast PR gates stay
+# unaffected.
+[[example]]
+name = "pool-lifecycle"
+path = "examples/pool_lifecycle.rs"
+
 # ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
 [[bench]]
 name = "instructions"

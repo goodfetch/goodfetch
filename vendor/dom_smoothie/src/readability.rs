@@ -2,6 +2,10 @@
 // document as it was handed beside its parse, and the preparation and the
 // byline's removal made on each attempt's copy of the document rather than
 // on the document itself, so `parse` leaves it untouched (#2639).
+// Modified by Goodfetch (2026-12-13): `is_valid_document_url` and
+// `*_without_html` parse entry points that run full post-processing, relative
+// URI fixups, and text extraction without eagerly serializing `Article::content`
+// (#4977).
 use dom_query::local_name;
 use dom_query::{Document, NodeId, NodeRef, Selection};
 use foldhash::HashMap;
@@ -164,6 +168,13 @@ impl Readability {
         cfg: Option<Config>,
     ) -> Result<Self, ReadabilityError> {
         Self::with_document(Document::from(html), document_url, cfg)
+    }
+
+    /// Whether `url` is accepted as `document_url` by [`Readability::with_document`]
+    /// (Goodfetch): validates without constructing a throwaway empty DOM document.
+    #[must_use]
+    pub fn is_valid_document_url(url: &str) -> bool {
+        is_absolute_url(url, true)
     }
 
     /// Create a new `Readability` instance with a `dom_query::Document`
@@ -472,7 +483,11 @@ impl Readability {
         Ok((metadata, byline_node))
     }
 
-    fn parse_impl(&mut self, policy: Option<ParsePolicy>) -> Result<Article, ReadabilityError> {
+    fn parse_impl(
+        &mut self,
+        policy: Option<ParsePolicy>,
+        serialize_html: bool,
+    ) -> Result<Article, ReadabilityError> {
         let (metadata, byline) = self.read_metadata()?;
 
         if let Some(policy) = policy {
@@ -492,12 +507,19 @@ impl Readability {
             self.doc = doc;
         }
 
-        self.finish(metadata)
+        self.finish_with(metadata, serialize_html)
     }
 
     /// The article the document now holds, `#readability-page-1`,
-    /// post-processed, with `metadata`.
-    fn finish(&self, mut metadata: Metadata) -> Result<Article, ReadabilityError> {
+    /// post-processed, with `metadata`. When `serialize_html` is `false`,
+    /// skips eager `root_sel.html()` serialization, excerpt lookup, and
+    /// `chars().count()` while preserving post-processing, relative URI
+    /// fixups, and `text_content` identically (Goodfetch).
+    fn finish_with(
+        &self,
+        mut metadata: Metadata,
+        serialize_html: bool,
+    ) -> Result<Article, ReadabilityError> {
         let root_sel = self.doc.select_single_matcher(&MATCHER_CONTENT_ID);
 
         let Some(root_node) = root_sel.nodes().first() else {
@@ -506,7 +528,9 @@ impl Readability {
             return Err(ReadabilityError::GrabFailed);
         };
 
-        metadata.dir = get_dir_attr(root_node);
+        if serialize_html {
+            metadata.dir = get_dir_attr(root_node);
+        }
 
         self.post_process_content(&root_sel);
 
@@ -516,7 +540,7 @@ impl Readability {
         // first paragraph as the excerpt. This is used for displaying a preview of
         // the article's content.
 
-        if metadata.excerpt.is_none() {
+        if serialize_html && metadata.excerpt.is_none() {
             // TODO: Although this matches readability.js,
             // the procedure is far from perfect and requires improvement.
             metadata.excerpt = extract_excerpt(&root_sel);
@@ -527,14 +551,18 @@ impl Readability {
             TextMode::Formatted => root_node.formatted_text(),
             TextMode::Markdown => root_node.md(None),
         };
-        let text_length = text_content.chars().count();
+        let (content, text_length) = if serialize_html {
+            (root_sel.html(), text_content.chars().count())
+        } else {
+            (StrTendril::new(), 0)
+        };
 
         Ok(Article {
             title: metadata.title,
             byline: metadata.byline,
             dir: metadata.dir,
             lang: metadata.lang,
-            content: root_sel.html(),
+            content,
             text_content,
             length: text_length,
             excerpt: metadata.excerpt,
@@ -567,7 +595,14 @@ impl Readability {
     /// a [`ReadabilityError::TooManyElements`] error is returned.
     /// If the document fails to extract the content, a [`ReadabilityError::GrabFailed`] error is returned.
     pub fn parse(&mut self) -> Result<Article, ReadabilityError> {
-        self.parse_impl(None)
+        self.parse_impl(None, true)
+    }
+
+    /// [`Readability::parse`] without eagerly serializing `Article::content`
+    /// (Goodfetch): post-processing, relative URI fixups, `#readability-page-1`
+    /// in `self.doc`, and `Article::text_content` remain identical.
+    pub fn parse_without_html(&mut self) -> Result<Article, ReadabilityError> {
+        self.parse_impl(None, false)
     }
 
     /// [`Readability::parse`], answering beside the article the document as
@@ -575,7 +610,18 @@ impl Readability {
     /// it, so it is kept whether an attempt finds an article or none, and a
     /// caller reads a fallback of its own from it with no copy of its own.
     #[must_use]
-    pub fn parse_keeping(mut self) -> Kept {
+    pub fn parse_keeping(self) -> Kept {
+        self.parse_keeping_impl(true)
+    }
+
+    /// [`Readability::parse_keeping`] without eagerly serializing
+    /// `Article::content` (Goodfetch).
+    #[must_use]
+    pub fn parse_keeping_without_html(self) -> Kept {
+        self.parse_keeping_impl(false)
+    }
+
+    fn parse_keeping_impl(mut self, serialize_html: bool) -> Kept {
         let grabbed = self.read_metadata().and_then(|(metadata, byline)| {
             self.grab_article(&metadata, byline)
                 .map(|doc| (metadata, doc))
@@ -588,7 +634,7 @@ impl Readability {
             },
             Ok((metadata, doc)) => {
                 let untouched = std::mem::replace(&mut self.doc, doc);
-                let parsed = self.finish(metadata);
+                let parsed = self.finish_with(metadata, serialize_html);
                 Kept {
                     untouched,
                     parsed: parsed.map(|article| (article, self.doc)),
@@ -610,7 +656,16 @@ impl Readability {
     /// a [`ReadabilityError::TooManyElements`] error is returned.
     /// If the document fails to extract the content, a [`ReadabilityError::GrabFailed`] error is returned.
     pub fn parse_with_policy(&mut self, policy: ParsePolicy) -> Result<Article, ReadabilityError> {
-        self.parse_impl(Some(policy))
+        self.parse_impl(Some(policy), true)
+    }
+
+    /// [`Readability::parse_with_policy`] without eagerly serializing
+    /// `Article::content` (Goodfetch).
+    pub fn parse_with_policy_without_html(
+        &mut self,
+        policy: ParsePolicy,
+    ) -> Result<Article, ReadabilityError> {
+        self.parse_impl(Some(policy), false)
     }
 
     /// This method will search for a JSON-LD block in the page and

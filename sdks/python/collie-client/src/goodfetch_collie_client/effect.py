@@ -22,23 +22,6 @@ from goodfetch_collie_client.generated.errors import (
     EffectOutputInvalidError,
     EffectUncertainError,
 )
-from goodfetch_collie_client.generated.models import (
-    EffectClosed,
-    EffectClosed1,
-    EffectClosed3,
-    EffectCloseParams,
-    EffectOpened,
-    EffectOpened1,
-    EffectOpened2,
-    EffectOpened3,
-    EffectOpenParams,
-    EffectOutcome,
-    EffectOutcome1,
-    EffectOutcome2,
-    EffectOutcome3,
-    RunId,
-    UncertainEffect,
-)
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
     EXPERIMENTAL_OPERATIONS,
@@ -51,6 +34,12 @@ from goodfetch_collie_client.markers import warn_entry
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
 
+    from goodfetch_collie_client.generated.models import (
+        EffectCloseParams,
+        EffectOpenParams,
+        EffectOutcome,
+        UncertainEffect,
+    )
     from goodfetch_collie_client.point_in_time import PointInTime
 
 __all__ = [
@@ -162,6 +151,13 @@ def _decode_opened(
             source=str(answer or ""),
             raw=dict(members) if members is not None else {},
         )
+    from goodfetch_collie_client.generated.models import (
+        EffectOpened,
+        EffectOpened1,
+        EffectOpened2,
+        EffectOpened3,
+    )
+
     opened = result_of(EffectOpened, raw).root
     if isinstance(opened, EffectOpened1):
         return (opened.entry, opened.idempotency_key)
@@ -179,6 +175,12 @@ def _decode_opened(
 
 
 def _finish_returned(key: str, value: _T, raw_closed: object) -> EffectDone[_T]:
+    from goodfetch_collie_client.generated.models import (
+        EffectClosed,
+        EffectClosed1,
+        EffectClosed3,
+    )
+
     closed = result_of(EffectClosed, raw_closed).root
     if isinstance(closed, EffectClosed1):
         return EffectDone(
@@ -197,10 +199,14 @@ def _finish_returned(key: str, value: _T, raw_closed: object) -> EffectDone[_T]:
 
 
 def _open_params(run_id: str, key: str, repeatable: bool) -> EffectOpenParams:
+    from goodfetch_collie_client.generated.models import EffectOpenParams, RunId
+
     return EffectOpenParams(run_id=RunId(run_id), key=key, repeatable=repeatable)
 
 
 def _close_params(run_id: str, entry: str, outcome: EffectOutcome) -> EffectCloseParams:
+    from goodfetch_collie_client.generated.models import EffectCloseParams, RunId
+
     return EffectCloseParams(run_id=RunId(run_id), entry=entry, outcome=outcome)
 
 
@@ -213,6 +219,15 @@ async def run_effect_async(
     repeatable: bool = False,
 ) -> EffectResult[_T]:
     """Runs `effect.open`, `body`, and `effect.close` on an async Run."""
+    from goodfetch_collie_client.generated.models import (
+        EffectClosed,
+        EffectClosed3,
+        EffectOutcome,
+        EffectOutcome1,
+        EffectOutcome2,
+        EffectOutcome3,
+    )
+
     warn_entry("effect.open", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
     warn_entry("effect.close", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
 
@@ -282,6 +297,15 @@ def run_effect_sync(
     repeatable: bool = False,
 ) -> EffectResult[_T]:
     """Runs `effect.open`, `body`, and `effect.close` on a sync Run."""
+    from goodfetch_collie_client.generated.models import (
+        EffectClosed,
+        EffectClosed3,
+        EffectOutcome,
+        EffectOutcome1,
+        EffectOutcome2,
+        EffectOutcome3,
+    )
+
     warn_entry("effect.open", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
     warn_entry("effect.close", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
 

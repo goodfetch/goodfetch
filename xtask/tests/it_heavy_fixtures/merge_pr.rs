@@ -201,6 +201,12 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
            echo \"no-resume $GOODFETCH_GATE_NO_RESUME\" >>\"{calls}\"\n\
          fi\n\
          if [ \"$1\" = pre-merge ]; then\n\
+           if [ -f \"{record_incremental_env}\" ]; then\n\
+             pre_inc=absent\n\
+             [ ! -d target/debug/incremental ] || pre_inc=present\n\
+             printf 'CARGO_INCREMENTAL=%s\\nSCCACHE_ALLOW_INCREMENTAL=%s\\npre_incremental=%s\\n' \"${{CARGO_INCREMENTAL-unset}}\" \"${{SCCACHE_ALLOW_INCREMENTAL-unset}}\" \"$pre_inc\" >\"{record_incremental_env}.out\"\n\
+             mkdir -p target/debug/incremental/during-gate && : >target/debug/incremental/during-gate/s.bin\n\
+           fi\n\
            alone=\"\"\n\
            if mkdir \"{running}\" 2>/dev/null; then alone=1; else echo \"$*\" >>\"{together}\"; fi\n\
            if [ -f \"{base_listings}\" ]; then\n\
@@ -272,6 +278,7 @@ fn stand_in_just_script(folder: &Path, calls: &Path, head: &str) -> String {
         orphan_pid = folder.join("orphan-pid").display(),
         fd8_state = folder.join("fd8-state").display(),
         record_no_resume = folder.join("record-no-resume").display(),
+        record_incremental_env = folder.join("record-incremental-env").display(),
     )
 }
 
@@ -4044,5 +4051,63 @@ fn post_merge_hook_skips_on_red_gate() {
     assert!(
         !marker.exists(),
         "post-merge hook must not fire when the gate fails without merging"
+    );
+}
+
+#[test]
+fn merge_pr_forces_cargo_incremental_zero_unsets_sccache_incremental_and_prunes_stale_incremental()
+{
+    let (workspace, head) = pull_request();
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("gate"), "quick").unwrap();
+    let probe = stand_in.join("record-incremental-env");
+    std::fs::write(&probe, "1").unwrap();
+
+    // Pre-populate a stale incremental cache inside an existing merge-gate worktree's target/.
+    workspace.git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "--detach",
+        ".claude/worktrees/merge-gate",
+        "origin/main",
+    ]);
+    let stale_inc = workspace
+        .path()
+        .join(".claude/worktrees/merge-gate/target/debug/incremental/stale-crate");
+    std::fs::create_dir_all(&stale_inc).unwrap();
+    std::fs::write(stale_inc.join("session.bin"), b"stale").unwrap();
+
+    let run = merge_with(
+        &workspace,
+        &stand_in,
+        &[],
+        &[
+            ("GOODFETCH_GATE_MIN_FREE_GB", "0"),
+            ("CARGO_INCREMENTAL", "1"),
+            ("SCCACHE_ALLOW_INCREMENTAL", "1"),
+        ],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let recorded = std::fs::read_to_string(stand_in.join("record-incremental-env.out")).unwrap();
+    assert!(
+        recorded.contains("CARGO_INCREMENTAL=0\n"),
+        "merge-pr.sh must force CARGO_INCREMENTAL=0 even when caller sets 1:\n{recorded}"
+    );
+    assert!(
+        recorded.contains("SCCACHE_ALLOW_INCREMENTAL=unset\n"),
+        "merge-pr.sh must unset SCCACHE_ALLOW_INCREMENTAL:\n{recorded}"
+    );
+    assert!(
+        recorded.contains("pre_incremental=absent\n"),
+        "merge-pr.sh must remove stale target/debug/incremental before running pre-merge:\n{recorded}"
+    );
+    let post_inc = workspace
+        .path()
+        .join(".claude/worktrees/merge-gate/target/debug/incremental");
+    assert!(
+        !post_inc.exists(),
+        "merge-pr.sh sweep must remove any target/debug/incremental created during the gate"
     );
 }

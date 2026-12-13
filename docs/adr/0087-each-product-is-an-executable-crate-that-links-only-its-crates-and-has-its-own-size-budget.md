@@ -42,6 +42,8 @@ Every pull request runs the first three, each in seconds; the fourth runs where 
    - Collie's bans Foxhound's crates and the third-party crates only Foxhound's capabilities use, starting with DuckDB's crates, `wreq` and its BoringSSL, `x402-rs` and `alloy`, and the in-binary Sinks' database and object-store drivers. A third-party crate that only Foxhound's crates use joins the list in the pull request that adds it, and the fresh review checks it.
      > Amended by [ADR 0124](0124-collies-tls-relay-links-wreqs-boringssl-but-not-wreq-and-forwards-the-browsers-own-http2.md): Collie's TLS relay links BoringSSL through `btls`, `btls-sys` and `tokio-btls`, the fork `wreq` uses, at `wreq`'s version. Collie's list therefore bans `wreq` and the crates that exist for it (`wreq-proto`, `wreq-rt`, `http2`, `wreq-util`), not its BoringSSL. `btls`, `btls-sys` and `tokio-btls` are each a deny entry whose `wrappers` list its allowed direct parents: `tokio-btls` the relay's crate; `btls` the relay's crate and `tokio-btls`; `btls-sys` `btls`, and the relay's crate only if it calls the FFI itself.
      > Amended by [ADR 0133](0133-agent-work-follows-the-matt-pocock-skills-as-written-and-the-fresh-review-is-retired.md): no fresh review exists; this check is a review standard the `code-review` skill applies, and the owner sees its result before merging.
+     >
+     > Amendment (2026-12-13): Paid fetches are implemented by the clean-room crate `crates/foxhound/goodfetch-x402-wire` (banned from Collie in `ci/deny/collie.toml`) rather than third-party `x402-rs` / `alloy` (which remain defensively banned in `ci/deny/collie.toml`).
    - Each Product's bans the test-only crates: `goodfetch-test-support`, which builds the Scripted engine, and the crate of turmoil's network adapter (below).
      > Amended by [ADR 0125](0125-a-test-adapter-of-a-goodfetch-interface-is-its-own-test-only-crate-which-no-unit-test-of-a-crate-it-depends-on-takes.md): the bans cover every test adapter crate on ADR 0125's list, `goodfetch-simulation` and `goodfetch-scripted-model` to start with, beside `goodfetch-test-support`.
 3. **The Console's packages** (below): Collie's Console build fails to resolve a package import of Foxhound's screens, and the Console's lint configuration refuses a relative import that leaves its package.
@@ -109,6 +111,8 @@ Foxhound contains Collie, so only a Collie engine meets one: a Foxhound SDK or a
 | Raw executable per platform | 160 MB | 120 MB | — |
 | Each published crate's tarball (`.crate`) | 8 MiB | 8 MiB | — |
 | Each OCI image tag (ADR 0049) | none | none | +3 MB compressed |
+
+> Amendment (2026-12-13, Spec `#4669` / PR `#4952`): `xtask/src/size/budget.rs` now enforces hard release ceilings on OCI image tags (`slim` 150 MB, `default`/`latest` 600 MB, `node` 700 MB, `python` 700 MB, `full` 1,100 MB), the Goodfetch Chromium archive (250 MB), and Kennel (6 MB raw executable, 4 MB compressed `.zip` archive).
 
 - **Foxhound keeps ADR 0057's numbers.** ADR 0084 moved nothing out of what was the one binary.
 - **Collie's ceilings come from its components,** measured on macOS arm64 with thin LTO, stripped, before the engine's own code (research §7, ADR 0057):

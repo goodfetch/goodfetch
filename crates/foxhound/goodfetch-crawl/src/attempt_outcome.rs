@@ -208,6 +208,9 @@ pub(crate) struct Written {
     /// What the job changed of the crawl's requests by state, for the
     /// crawl's Run state to count.
     pub(crate) changed: Changed,
+    /// Accepted row bytes written by this outcome's job, counted toward
+    /// `run_state.batch.bytes` once the savepoint succeeds.
+    pub(crate) bytes: u64,
 }
 
 impl Outcome {
@@ -250,6 +253,9 @@ impl Outcome {
                             &discovered.label,
                             (&discovered.keys, &mut changed),
                         )?;
+                        committed.bytes = committed
+                            .bytes
+                            .saturating_add(crate::lease::leasable_bytes(&added));
                         committed.keyed.extend(added);
                     }
                     Ended::Committed(committed)
@@ -297,9 +303,19 @@ impl Outcome {
             )?,
         };
         record_warc_if_committed(connection, &ended, &warc_files)?;
+        let bytes = match &ended {
+            Ended::Committed(committed) => committed.bytes,
+            Ended::SitemapRead {
+                added: Some(added), ..
+            } => crate::lease::leasable_bytes(added),
+            Ended::LeaseLost
+            | Ended::Unsuccessful { .. }
+            | Ended::SitemapRead { added: None, .. } => 0,
+        };
         Ok(Written {
             ended,
             changed: changed.with_sitemaps(connection)?,
+            bytes,
         })
     }
 }

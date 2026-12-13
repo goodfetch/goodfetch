@@ -311,7 +311,8 @@ pub(super) fn entry_for_key(connection: &Connection, key: &str) -> rusqlite::Res
 
 /// Judges each of `entries`, whose bodies the engine cut short at its Run's
 /// end, as [`Row::settle`] judges one no engine runs, returning each settled
-/// entry with whether SQLite held it as `sent` before settlement.
+/// entry with whether SQLite held it as `sent` or `uncertain` before
+/// settlement.
 pub(super) fn interrupted(
     connection: &Connection,
     entries: &[i64],
@@ -321,7 +322,7 @@ pub(super) fn interrupted(
         if let Some(found) = row(connection, entry)? {
             let was_sent = matches!(
                 found.effect_state()?,
-                EffectState::Sent | EffectState::SentRepeatable
+                EffectState::Sent | EffectState::SentRepeatable | EffectState::Uncertain
             );
             found.settle(connection)?;
             settled.push((entry, was_sent));

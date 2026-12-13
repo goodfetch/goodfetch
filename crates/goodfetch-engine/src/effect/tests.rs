@@ -596,43 +596,46 @@ fn memory_journal() -> rusqlite::Connection {
 }
 
 /// Regression test: an idle `Shelf` whose `Arc` is still held by a concurrent
-/// caller must not be evicted by another Run's `Effects::shelf` call, while
-/// once every caller drops its `Arc`, eviction still reclaims the idle shelf.
+/// caller must not be evicted by another Run's `Effects::shelf` call.
 #[test]
 fn shelf_is_not_evicted_while_another_caller_holds_an_arc() {
     let effects = Effects::default();
     let run_1 = RunId::parse("run-1").unwrap();
     let run_2 = RunId::parse("run-2").unwrap();
-
     let shelf_1 = effects.shelf(&run_1, None);
-    assert!(shelf_1.book.lock().idle());
 
     // Another Run triggers `shelves.retain` while `shelf_1` is still idle
     // (before T1 locks `shelf_1.book`).
     let _shelf_2 = effects.shelf(&run_2, None);
+
     let looked_up = effects
         .shelf_of(&run_1)
         .expect("live Arc<Shelf> must not be evicted");
     assert!(Arc::ptr_eq(&shelf_1, &looked_up));
+}
 
-    // Once every external `Arc` is dropped, the idle shelf is reclaimed.
-    drop(looked_up);
-    drop(shelf_1);
-    let _ = effects.shelf(&run_2, None);
+/// Regression test: once every caller drops its `Arc<Shelf>`, an idle `Shelf`
+/// is reclaimed by the next `Effects::shelf` call.
+#[test]
+fn idle_shelf_is_reclaimed_after_all_callers_drop_their_arcs() {
+    let effects = Effects::default();
+    let run_1 = RunId::parse("run-1").unwrap();
+    let run_2 = RunId::parse("run-2").unwrap();
+    drop(effects.shelf(&run_1, None));
+
+    let _shelf_2 = effects.shelf(&run_2, None);
+
     assert!(effects.shelf_of(&run_1).is_none());
 }
 
-/// Regression test: when a `settle_run` future is dropped mid-write
-/// (`BodyActivity::Settling { active: false }`), a subsequent `open` on the
-/// same key drops the abandoned body (decrementing `ActiveEffects` and ending
-/// its attempt effect) and reserves `declaring` instead of hanging forever.
-#[test]
-fn abandoned_settle_releases_body_on_next_open_without_hanging() {
+fn book_with_abandoned_settle(
+    key: &str,
+    client: Client,
+) -> (ActiveEffects, Book, Owner, Arc<CountingWrites>) {
     let writes = CountingWrites::new();
     let writes_dyn: Arc<dyn crate::staging::AttemptWrites> = Arc::clone(&writes) as _;
-    let (client_a, _handle_a) = Client::new();
-    let owner_a = Owner {
-        client: client_a,
+    let owner = Owner {
+        client,
         attempt: Some(Attempt {
             writes: writes_dyn,
             id: EffectAttempt {
@@ -641,12 +644,6 @@ fn abandoned_settle_releases_body_on_next_open_without_hanging() {
             },
         }),
     };
-    let (client_b, _handle_b) = Client::new();
-    let owner_b = Owner {
-        client: client_b,
-        attempt: None,
-    };
-
     let active = ActiveEffects::default();
     let mut book = Book::new(active.clone());
     book.push_body(Body {
@@ -656,53 +653,67 @@ fn abandoned_settle_releases_body_on_next_open_without_hanging() {
             url: "https://example.test".to_owned(),
             label: "default".to_owned(),
         }),
-        key: "pay".to_owned(),
+        key: key.to_owned(),
         repeatable: false,
         activity: BodyActivity::Open,
-        owner: owner_a.clone(),
+        owner: owner.clone(),
     });
-    assert_eq!(active.count(), 1);
-
     assert_eq!(book.begin_settling(), SettleStep::Judge(vec![1]));
     book.abandon_settling(&[1]);
-    assert!(!book.has_live_body());
+    (active, book, owner, writes)
+}
 
-    // Another owner (or even Owner A retrying) must not hang or get `Reused`.
+/// Regression test: when a `settle_run` future is dropped mid-write
+/// (`BodyActivity::Settling { active: false }`), a subsequent `open` by another
+/// owner drops the abandoned body (decrementing `ActiveEffects` and ending its
+/// attempt effect) and reserves `declaring` instead of hanging forever.
+#[test]
+fn abandoned_settle_releases_body_for_another_owner_on_next_open() {
+    let (client_a, _handle_a) = Client::new();
+    let (active, mut book, _owner_a, writes) = book_with_abandoned_settle("pay", client_a);
+    let (client_b, _handle_b) = Client::new();
+    let owner_b = Owner {
+        client: client_b,
+        attempt: None,
+    };
+
+    let reservation = book.try_reserve_key("req-1", "pay", &owner_b);
+
     let KeyReservation::Reserved {
-        ticket,
         dropped_dead: Some(gone),
-    } = book.try_reserve_key("req-1", "pay", &owner_b)
+        ..
+    } = reservation
     else {
         panic!("expected abandoned settle body to be released and key reserved");
     };
+    assert!(!book.has_live_body());
     assert_eq!(active.count(), 0);
     gone.end_effect();
     assert_eq!(writes.ended.load(Ordering::Relaxed), 1);
-    book.finish_declaring(ticket);
+}
 
-    // Same-owner retry after an abandoned settle also reserves cleanly.
-    book.push_body(Body {
-        entry: 2,
-        request: Some(CrawlRequestRef {
-            id: "req-1".to_owned(),
-            url: "https://example.test".to_owned(),
-            label: "default".to_owned(),
-        }),
-        key: "pay-2".to_owned(),
-        repeatable: false,
-        activity: BodyActivity::Open,
-        owner: owner_a.clone(),
-    });
-    assert_eq!(book.begin_settling(), SettleStep::Judge(vec![2]));
-    book.abandon_settling(&[2]);
-    assert!(matches!(
-        book.try_reserve_key("req-1", "pay-2", &owner_a),
-        KeyReservation::Reserved {
-            dropped_dead: Some(_),
-            ..
-        }
-    ));
+/// Regression test: when a `settle_run` future is dropped mid-write
+/// (`BodyActivity::Settling { active: false }`), a same-owner retry on the key
+/// also releases the abandoned body and reserves cleanly instead of returning
+/// `Reused` or hanging.
+#[test]
+fn abandoned_settle_releases_body_for_same_owner_on_retry() {
+    let (client_a, _handle_a) = Client::new();
+    let (active, mut book, owner_a, writes) = book_with_abandoned_settle("pay", client_a);
+
+    let reservation = book.try_reserve_key("req-1", "pay", &owner_a);
+
+    let KeyReservation::Reserved {
+        dropped_dead: Some(gone),
+        ..
+    } = reservation
+    else {
+        panic!("expected same-owner retry to release abandoned settle body and reserve key");
+    };
+    assert!(!book.has_live_body());
     assert_eq!(active.count(), 0);
+    gone.end_effect();
+    assert_eq!(writes.ended.load(Ordering::Relaxed), 1);
 }
 
 /// Regression test: if `mark_sent` commits `state = 'sent'` in SQLite and its
@@ -839,71 +850,99 @@ fn aborted_marking_drops_uncommitted_open_row_on_close_fail() {
     assert!(journal_row(&connection, entry).unwrap().is_none());
 }
 
-/// Regression test: after a cancel-after-commit `mark_sent`, a subsequent
-/// `mark_unsent` adopts the earlier persisted `(first_command, since)` from
-/// SQLite rather than overwriting memory with the new command, and `settle_run`
-/// reports `ObservedEffectState::Uncertain, sent: true` matching SQLite.
-#[test]
-fn aborted_marking_retry_adopts_persisted_sent_mark_and_settle_reports_sent() {
+fn journal_with_aborted_sent_mark(
+    key: &str,
+    command: &str,
+    since: std::time::SystemTime,
+) -> (rusqlite::Connection, i64, Book) {
     let connection = memory_journal();
-    let Declared::Perform { entry: e1, .. } =
-        declare(&connection, None, "k-retry", false, &[9_u8; SECRET_BYTES]).unwrap()
+    let Declared::Perform { entry, .. } =
+        declare(&connection, None, key, false, &[9_u8; SECRET_BYTES]).unwrap()
     else {
         panic!("expected Perform");
     };
-    let Declared::Perform { entry: e2, .. } =
-        declare(&connection, None, "k-settle", false, &[9_u8; SECRET_BYTES]).unwrap()
-    else {
-        panic!("expected Perform");
-    };
-
     let mut book = Book::new(ActiveEffects::default());
     book.recorded = Some(Vec::new());
-    book.push_body(body(e1));
-    book.push_body(body(e2));
-
+    book.push_body(body(entry));
     let plan = book.begin_marking(MarkScope::All);
-    let t1 = UNIX_EPOCH + Duration::from_secs(200);
-    let _ = mark_sent(&connection, &plan.entries, "page.click", t1).unwrap();
+    let _ = mark_sent(&connection, &plan.entries, command, since).unwrap();
     book.abort_marking(&plan.entries);
+    (connection, entry, book)
+}
 
-    // Retry marking `e1` with a different command/time: SQLite keeps `t1`/`page.click`
-    // and `finish_marking` adopts that persisted mark in memory.
+/// Regression test: after a cancel-after-commit `mark_sent`, a subsequent
+/// `mark_unsent` adopts the earlier persisted `(first_command, since)` from
+/// SQLite rather than overwriting memory with the new command.
+#[test]
+fn aborted_marking_retry_adopts_persisted_sent_mark() {
+    let t1 = UNIX_EPOCH + Duration::from_secs(200);
+    let (connection, entry, mut book) = journal_with_aborted_sent_mark("k-retry", "page.click", t1);
+
     let retry = book.begin_marking(MarkScope::All);
-    assert_eq!(retry.entries, vec![e1, e2]);
     let t2 = UNIX_EPOCH + Duration::from_secs(250);
-    let persisted = mark_sent(&connection, &[e1], "page.lend", t2).unwrap();
-    assert_eq!(persisted, vec![(e1, "page.click".to_owned(), t1)]);
-    book.finish_marking(&[e1], &persisted);
-    // Abort `e2` again so `settle_run` sees it in `MarkingUncertain`.
-    book.abort_marking(&[e2]);
+    let persisted = mark_sent(&connection, &retry.entries, "page.lend", t2).unwrap();
+    book.finish_marking(&retry.entries, &persisted);
 
-    let CloseClaim::Claimed(snap_1) = book.begin_closing(e1) else {
-        panic!("expected close to claim e1");
+    assert_eq!(retry.entries, vec![entry]);
+    assert_eq!(persisted, vec![(entry, "page.click".to_owned(), t1)]);
+    let CloseClaim::Claimed(snapshot) = book.begin_closing(entry) else {
+        panic!("expected close to claim entry");
     };
-    assert!(!snap_1.marking_uncertain);
+    assert!(!snapshot.marking_uncertain);
     assert_eq!(
-        snap_1.sent,
+        snapshot.sent,
         Some(SentMark {
             command: "page.click".to_owned(),
             since: t1,
         })
     );
-    assert!(book.finish_closing(e1).is_some());
+}
 
-    // Settle `e2` (in `MarkingUncertain` in memory, `'sent'` in SQLite).
-    assert_eq!(book.begin_settling(), SettleStep::Judge(vec![e2]));
-    let settled = interrupted(&connection, &[e2]).unwrap();
-    assert_eq!(settled, vec![(e2, true)]);
-    let cut = book.judged(&[e2]);
-    for body in &cut {
-        let sent = settled
-            .iter()
-            .find(|(entry, _)| *entry == body.entry)
-            .map(|(_, was_sent)| *was_sent)
-            .unwrap();
-        record_settled_observed(&mut book, body, sent);
-    }
+/// Regression test: settling a body left in `MarkingUncertain` whose `sent`
+/// mark committed in SQLite records `ObservedEffectState::Uncertain` with
+/// `sent: true`.
+#[test]
+fn settle_reports_uncertain_sent_after_aborted_marking_committed() {
+    let t1 = UNIX_EPOCH + Duration::from_secs(200);
+    let (connection, entry, mut book) =
+        journal_with_aborted_sent_mark("k-settle", "page.click", t1);
+
+    let step = book.begin_settling();
+    let settled = interrupted(&connection, &[entry]).unwrap();
+    let cut = book.judged(&[entry]);
+    record_settled_observed(&mut book, &cut[0], settled[0].1);
+
+    assert_eq!(step, SettleStep::Judge(vec![entry]));
+    assert_eq!(settled, vec![(entry, true)]);
+    assert_eq!(cut.len(), 1);
+    let recorded = book.recorded.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].state, ObservedEffectState::Uncertain);
+    assert!(recorded[0].sent);
+}
+
+/// Regression test: if a first `settle_run` commits `interrupted` (turning
+/// SQLite `'sent'` into `'uncertain'`) and is dropped mid-`.await`, the retry
+/// `settle_run` still reports `ObservedEffectState::Uncertain` with
+/// `sent: true` rather than downgrading the already-`uncertain` row to
+/// `NotPerformed`.
+#[test]
+fn abandoned_settle_retry_reports_uncertain_row_as_sent() {
+    let t1 = UNIX_EPOCH + Duration::from_secs(200);
+    let (connection, entry, mut book) =
+        journal_with_aborted_sent_mark("k-abandoned-settle", "page.click", t1);
+    assert_eq!(book.begin_settling(), SettleStep::Judge(vec![entry]));
+    let _ = interrupted(&connection, &[entry]).unwrap();
+    book.abandon_settling(&[entry]);
+
+    let step = book.begin_settling();
+    let settled = interrupted(&connection, &[entry]).unwrap();
+    let cut = book.judged(&[entry]);
+    record_settled_observed(&mut book, &cut[0], settled[0].1);
+
+    assert_eq!(step, SettleStep::Judge(vec![entry]));
+    assert_eq!(settled, vec![(entry, true)]);
+    assert_eq!(cut.len(), 1);
     let recorded = book.recorded.unwrap();
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0].state, ObservedEffectState::Uncertain);

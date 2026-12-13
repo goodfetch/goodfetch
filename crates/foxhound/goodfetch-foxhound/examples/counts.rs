@@ -75,8 +75,10 @@
 //! cells, nor at `fast`. The cells at `batch` (`default`), `off` and `full`
 //! are each made two calls once their crawl started that no page will make
 //! again, a `key_value_store.set` outside a handler and a `run.add_seed` of
-//! a duplicate: `F2.batches` is the batches the writer sealed before their
-//! pages or their interval, less one for each such call, per Run.
+//! a duplicate: those explicit one-off calls seal under `BatchSeal::OneOff`
+//! separately from early seals, so `F2.batches` directly counts the batches
+//! the writer sealed early before their planned pages, bytes, or interval
+//! triggers, per Run.
 //!
 //! `F3.lease_reads` divides by the leases, a page's and a sitemap's, of the
 //! cells at a level that batches attempts whose memory budget holds their
@@ -208,9 +210,9 @@ use goodfetch_test_support::CountingVfs;
 use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
-    AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, HookMode, Navigation, Options,
-    Origins, PAGES, Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with,
-    entries, page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
+    AfterStart, Escalation, Frontier, Handler, HookMode, Navigation, Options, Origins, PAGES,
+    Plant, Recording, TierMode, body_bytes, committed_key_values, crawl_with, entries,
+    page_analysis_plant, page_zero_bytes, run_trace_plant, tier_choices_chosen,
 };
 use serde_json::{Map, Value, json};
 
@@ -607,14 +609,15 @@ const LEASE_READS_SPILLED: &str = "F3.lease_reads.spilled";
 /// (#2169): none counts in the other cells, whose admissions read it.
 const STATE_READS: &str = "F3.state_reads";
 
-/// The batches the writer sealed before their plan, less the one each of
-/// the crawl's [`BARRIER_CALLS`] may write: what is left is the Run's own,
-/// at most its start's and its end's.
+/// The batches the writer sealed early before their planned triggers (`pages`,
+/// `bytes`, `interval`), excluding explicit one-off calls (`Syncing::OneOff`)
+/// classified separately by the writer (never subtracted from unrelated early
+/// seals): what is left is the Run's own, at most its start's and its end's.
 const BATCHES: &str = "F2.batches";
 
-/// The cells whose crawl is made [`BARRIER_CALLS`], one at each level
-/// `F2.batches` and `F2.page_waits` are held at: their batches for calls
-/// that no page will make again are counted, and left out of the row.
+/// The cells whose crawl is sent one-off calls (`AfterStart::BarrierCalls`),
+/// one at each level `F2.batches` and `F2.page_waits` are held at: those calls
+/// seal separately as one-off commits without hiding unrelated early seals.
 const BARRIER_CELLS: [&str; 3] = ["default", "durability_off", "durability_full"];
 
 /// The Durability level `cell` runs at, `batch` when it sets none.
@@ -1400,8 +1403,6 @@ struct Counted {
     handler: bool,
     /// Its Durability level.
     level: &'static str,
-    /// The calls no page will make again its crawl was made.
-    barrier_calls: u64,
     /// Outcomes ending `unchanged` in a Continuous crawl (ADR 0139, ADR 0140).
     unchanged_outcomes: u64,
     /// Outcomes ending `succeeded` (changed / first visit) in a Continuous crawl.
@@ -1844,11 +1845,6 @@ fn run(cell: &Cell, planted: Option<&str>, watched: Watched) -> Counted {
             frontier: cell.frontier.is_some(),
             handler: cell.handler,
             level: level(cell),
-            barrier_calls: if BARRIER_CELLS.contains(&cell.name) {
-                BARRIER_CALLS
-            } else {
-                0
-            },
             unchanged_outcomes: crawled.unchanged_outcomes,
             changed_outcomes: crawled.changed_outcomes,
             engine_configuration_reads: crawled.engine_configuration_reads,
@@ -2692,10 +2688,7 @@ fn counts_of(cell: &Counted) -> Map<String, Value> {
         }),
     );
     let early = cell.count(Row::RunBatches);
-    counts.insert(
-        BATCHES.to_owned(),
-        json!(early.saturating_sub(cell.barrier_calls)),
-    );
+    counts.insert(BATCHES.to_owned(), json!(early));
     counts
 }
 

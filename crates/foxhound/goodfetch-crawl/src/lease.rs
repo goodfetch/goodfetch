@@ -272,6 +272,10 @@ pub(crate) struct Committed {
     /// (ADR 0138) and lease without reading the run file, whose readers do
     /// not see it before its batch is in the file (ADR 0142).
     pub(crate) keyed: Vec<work_items::Leased>,
+    /// Accepted row bytes written by this attempt commit (Records, inline
+    /// staged Key-value store writes, and accepted admitted work items),
+    /// counted once at the commit boundary for `run_state.batch.bytes`.
+    pub(crate) bytes: u64,
 }
 
 /// What an attempt's commit writes, taken from its lease while it held
@@ -322,6 +326,7 @@ impl Commit {
         let (writes, not_added, keyed) = (replayed.writes, replayed.not_added, replayed.keyed);
         changed.and(replayed.changed);
         let files = goodfetch_engine::key_value_store::apply(connection, &folder, writes)?;
+        let kv_bytes = staged_write_bytes(writes);
         let suspected = staged.suspected(connection)?;
         let fetched = staged.fetched().clone();
         let fields = staged.fields().clone();
@@ -338,16 +343,93 @@ impl Commit {
             indexes_records: declared.indexes_records(),
             clean_up_rules: &clean_up_rules,
         };
-        if !work_items::commit(connection, &work_item, epoch, committed, changed)? {
+        let Some(record_bytes) =
+            work_items::commit_counting(connection, &work_item, epoch, committed, changed)?
+        else {
             return Ok(None);
-        }
+        };
         let keyed = work_items::leasable_added(connection, &keyed)?;
+        let bytes = record_bytes
+            .saturating_add(kv_bytes)
+            .saturating_add(leasable_bytes(&keyed));
         Ok(Some(Committed {
             files,
             suspected,
             keyed,
+            bytes,
         }))
     }
+}
+
+/// Zero-allocation byte counter implementing [`std::io::Write`] for measuring
+/// encoded JSON byte lengths of staged Key-value store values or work-item
+/// payloads without allocating a temporary `String`.
+struct ByteCounter(u64);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_bytes(value: &serde_json::Value) -> u64 {
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+/// Accepted row bytes contributed by an attempt's staged Key-value store
+/// writes (inline rows only; large external files write only metadata).
+fn staged_write_bytes(writes: &[goodfetch_engine::staging::StagedWrite]) -> u64 {
+    use goodfetch_engine::key_value_store::INLINE_MAX_BYTES;
+    use goodfetch_engine::staging::StagedWrite;
+    let mut total = 0_u64;
+    for write in writes {
+        let row = match write {
+            StagedWrite::Set { key, value } => u64::try_from(key.len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(json_encoded_bytes(value)),
+            StagedWrite::SetBytes {
+                key,
+                content_type,
+                bytes,
+            } => {
+                let inline = if bytes.len() <= INLINE_MAX_BYTES {
+                    bytes.len()
+                } else {
+                    0
+                };
+                u64::try_from(key.len() + content_type.len() + inline).unwrap_or(u64::MAX)
+            }
+            StagedWrite::Delete { .. } => 0,
+        };
+        total = total.saturating_add(row);
+    }
+    total
+}
+
+/// Accepted row bytes contributed by newly admitted work items written into
+/// `work_items`.
+pub(crate) fn leasable_bytes(items: &[work_items::Leased]) -> u64 {
+    let mut total = 0_u64;
+    for item in items {
+        let req = &item.crawl_request;
+        let base = req.url.len()
+            + req.label.len()
+            + req.body.as_ref().map_or(0, |body| body.bytes().len());
+        let payload = req.payload.as_ref().map_or(0, json_encoded_bytes);
+        total = total
+            .saturating_add(u64::try_from(base).unwrap_or(u64::MAX))
+            .saturating_add(payload);
+    }
+    total
 }
 
 /// Why an attempt's commit did not count.

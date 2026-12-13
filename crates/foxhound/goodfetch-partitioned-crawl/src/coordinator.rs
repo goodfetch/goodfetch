@@ -476,10 +476,41 @@ impl CrawlRegistry {
         &mut self,
         incoming_crawl_id: &RunId,
         protected_crawls: &BTreeSet<RunId>,
+        now: tokio::time::Instant,
     ) -> Vec<RunId> {
         if self.known.contains_key(incoming_crawl_id) || self.known.len() < MAX_KNOWN_CRAWLS {
             return Vec::new();
         }
+        State::sweep_expired_prepared(&mut self.prepared, now);
+
+        let mut registry_protected: BTreeSet<RunId> = BTreeSet::new();
+        for entry in self.prepared.values() {
+            registry_protected.insert(entry.prepared.crawl_id.clone());
+        }
+        for (cid, items) in &self.pending_added_handoffs {
+            if !items.is_empty() {
+                registry_protected.insert(cid.clone());
+            }
+        }
+        for (cid, _) in self.pending_ended_owner_handoffs.keys() {
+            registry_protected.insert(cid.clone());
+        }
+        for (key, phase) in &self.outbound_handoffs {
+            if !matches!(phase, OutboundHandoffPhase::Completed) {
+                if let Some((cid, _)) = self.by_partition_run.get(&key.source_run_id) {
+                    registry_protected.insert(cid.clone());
+                }
+                if let Some((cid, _)) = self.by_partition_run.get(&key.to_run_id) {
+                    registry_protected.insert(cid.clone());
+                }
+            }
+        }
+        for (cid, handle) in &self.live_maps {
+            if Arc::strong_count(handle) > 1 {
+                registry_protected.insert(cid.clone());
+            }
+        }
+
         let mut evicted_parts = Vec::new();
         while self.known.len() >= MAX_KNOWN_CRAWLS {
             let candidate = self
@@ -488,21 +519,10 @@ impl CrawlRegistry {
                 .filter(|(cid, _)| {
                     *cid != incoming_crawl_id
                         && !protected_crawls.contains(*cid)
-                        && !self.pending_added_handoffs.contains_key(*cid)
-                        && self
-                            .live_maps
-                            .get(*cid)
-                            .is_none_or(|handle| Arc::strong_count(handle) <= 1)
+                        && !registry_protected.contains(*cid)
                 })
                 .min_by_key(|(cid, rec)| (rec.created_at, (*cid).clone()))
-                .map(|(cid, _)| cid.clone())
-                .or_else(|| {
-                    self.known
-                        .iter()
-                        .filter(|(cid, _)| *cid != incoming_crawl_id)
-                        .min_by_key(|(cid, rec)| (rec.created_at, (*cid).clone()))
-                        .map(|(cid, _)| cid.clone())
-                });
+                .map(|(cid, _)| cid.clone());
             let Some(victim) = candidate else {
                 break;
             };
@@ -1257,19 +1277,10 @@ impl State {
     fn active_protected_crawls(&self) -> BTreeSet<RunId> {
         let mut protected: BTreeSet<RunId> =
             self.reconcilers.lock().active.keys().cloned().collect();
-        let active_parts: Vec<RunId> = self
-            .active_forwarders
-            .lock()
-            .iter()
-            .filter(|(_, handle)| !handle.is_finished())
-            .map(|(part_id, _)| part_id.clone())
-            .collect();
-        if !active_parts.is_empty() {
-            let registry = self.registry.read();
-            for part_id in active_parts {
-                if let Some((crawl_id, _)) = registry.by_partition_run.get(&part_id) {
-                    protected.insert(crawl_id.clone());
-                }
+        let forwarders = self.active_forwarders.lock();
+        for handle in forwarders.values() {
+            if !handle.is_finished() {
+                protected.insert(handle.crawl_id().clone());
             }
         }
         protected
@@ -1283,6 +1294,21 @@ impl State {
         for part_id in part_ids {
             if let Some(handle) = guard.remove(part_id) {
                 handle.cancel();
+            }
+        }
+    }
+
+    fn prune_finished_forwarders(&self, part_ids: &[RunId]) {
+        if part_ids.is_empty() {
+            return;
+        }
+        let mut guard = self.active_forwarders.lock();
+        for part_id in part_ids {
+            if guard
+                .get(part_id)
+                .is_some_and(|handle| handle.is_finished())
+            {
+                guard.remove(part_id);
             }
         }
     }
@@ -1367,14 +1393,24 @@ impl State {
     }
 
     fn cache_record(&self, record: PartitionedCrawlRecord) -> PartitionedCrawlRecord {
-        let protected = if self.registry.read().known.len() >= MAX_KNOWN_CRAWLS {
-            self.active_protected_crawls()
-        } else {
-            BTreeSet::new()
-        };
-        let (merged, live_map, evicted_parts) = {
+        let mut now = self.monotonic_now();
+        let mut protected: Option<BTreeSet<RunId>> = None;
+        let (merged, live_map, evicted_parts) = loop {
             let mut registry = self.registry.write();
-            let evicted_parts = registry.evict_oldest_known_if_full(&record.crawl_id, &protected);
+            let needs_eviction = !registry.known.contains_key(&record.crawl_id)
+                && registry.known.len() >= MAX_KNOWN_CRAWLS;
+            if needs_eviction && protected.is_none() {
+                drop(registry);
+                protected = Some(self.active_protected_crawls());
+                now = self.monotonic_now();
+                continue;
+            }
+            let evicted_parts = match protected.as_ref() {
+                Some(protected) => {
+                    registry.evict_oldest_known_if_full(&record.crawl_id, protected, now)
+                }
+                None => Vec::new(),
+            };
             let live_map = registry.live_maps.get(&record.crawl_id).cloned();
             let updated = if let Some(existing) = registry.known.get_mut(&record.crawl_id) {
                 if record.map.map_epoch > existing.map.map_epoch {
@@ -1405,9 +1441,9 @@ impl State {
                 record
             };
             Self::sync_registry_indexes(&mut registry, &updated);
-            (updated, live_map, evicted_parts)
+            break (updated, live_map, evicted_parts);
         };
-        self.prune_removed_forwarders(&evicted_parts);
+        self.prune_finished_forwarders(&evicted_parts);
         Self::advance_live_map(live_map, merged.map.clone());
         merged
     }
@@ -1422,12 +1458,11 @@ impl State {
         crawl_id: &RunId,
         map: PartitionMap,
     ) -> Result<(u64, Option<PartitionedCrawlRecord>), CallError> {
-        let protected = if self.registry.read().known.len() >= MAX_KNOWN_CRAWLS {
-            self.active_protected_crawls()
-        } else {
-            BTreeSet::new()
-        };
-        let (effective_epoch, updated, live_map, evicted_parts) = {
+        let clock = self.clock().unwrap_or_else(Clock::system);
+        let mut now = clock.now();
+        let created_at = epoch_millis(clock.wall());
+        let mut protected: Option<BTreeSet<RunId>> = None;
+        let (effective_epoch, updated, live_map, evicted_parts) = loop {
             let mut registry = self.registry.write();
             let live_map = registry.live_maps.get(crawl_id).cloned();
             if let Some(existing) = registry.known.get_mut(crawl_id) {
@@ -1449,26 +1484,34 @@ impl State {
                 existing.map = map;
                 let updated = existing.clone();
                 Self::sync_registry_indexes(&mut registry, &updated);
-                (updated.map.map_epoch, Some(updated), live_map, Vec::new())
-            } else {
-                let evicted_parts = registry.evict_oldest_known_if_full(crawl_id, &protected);
-                let record = PartitionedCrawlRecord {
-                    crawl_id: crawl_id.clone(),
-                    map,
-                    created_at: 0,
-                    start_token: None,
-                    domain_keys: BTreeMap::new(),
-                    start_params: None,
-                    known_domains: BTreeSet::new(),
-                    departed: Vec::new(),
-                    incomplete_forwards: Vec::new(),
-                };
-                registry.known.insert(crawl_id.clone(), record.clone());
-                Self::sync_registry_indexes(&mut registry, &record);
-                (record.map.map_epoch, Some(record), live_map, evicted_parts)
+                break (updated.map.map_epoch, Some(updated), live_map, Vec::new());
             }
+            if registry.known.len() >= MAX_KNOWN_CRAWLS && protected.is_none() {
+                drop(registry);
+                protected = Some(self.active_protected_crawls());
+                now = clock.now();
+                continue;
+            }
+            let evicted_parts = match protected.as_ref() {
+                Some(protected) => registry.evict_oldest_known_if_full(crawl_id, protected, now),
+                None => Vec::new(),
+            };
+            let record = PartitionedCrawlRecord {
+                crawl_id: crawl_id.clone(),
+                map,
+                created_at,
+                start_token: None,
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            registry.known.insert(crawl_id.clone(), record.clone());
+            Self::sync_registry_indexes(&mut registry, &record);
+            break (record.map.map_epoch, Some(record), live_map, evicted_parts);
         };
-        self.prune_removed_forwarders(&evicted_parts);
+        self.prune_finished_forwarders(&evicted_parts);
         if let Some(ref rec) = updated {
             Self::advance_live_map(live_map, rec.map.clone());
         }
@@ -5682,5 +5725,331 @@ mod tests {
             driver
         );
         served.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies apply_published_map wall timestamp, every protected eviction class, expired-prepared sweep, no forced victim fallback, and live-forwarder preservation"
+    )]
+    async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancels_live_forwarders()
+     {
+        use goodfetch_engine::PeerExtensionHandler as _;
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_engine::{RunIndex, tasks::TaskStarter};
+        use goodfetch_protocol::connection::ProductVersion;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff::{PublishMapHandler, SourceCleanup};
+        use super::*;
+        use crate::handoff::{DomainMove, PublishMapRequest};
+
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let version = ProductVersion::parse("0.1.0").unwrap();
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        let base_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(500);
+        let paused_clock = Clock::paused(base_wall);
+        let run_index = RunIndex::of(
+            env.home().join("0.1").join("run-index.sqlite"),
+            &version,
+            None,
+            Arc::clone(&owner),
+        );
+        let _ = state.remember_host_handles(
+            || env.home().join("0.1").join(STORE.file()),
+            || owner.blocking_threads(),
+            None,
+            || run_index,
+            || paused_clock,
+            || TaskStarter::clone(&owner),
+        );
+
+        let make_slot = |crawl_name: &str, part: u32, member: &str| PartitionSlot {
+            partition: part,
+            member: member.to_owned(),
+            run_id: RunId::parse(&format!("{crawl_name}-p{part}")).unwrap(),
+            peer_address: format!("{member}:9671"),
+        };
+        let make_record = |crawl_name: &str, created_at: i64| -> PartitionedCrawlRecord {
+            let crawl_id = RunId::parse(crawl_name).unwrap();
+            let slot0 = make_slot(crawl_name, 0, "lead");
+            let slot1 = make_slot(crawl_name, 1, "worker-a");
+            PartitionedCrawlRecord {
+                crawl_id,
+                map: PartitionMap::new(1, vec![slot0, slot1]),
+                created_at,
+                start_token: None,
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            }
+        };
+
+        // 1. Insert crawl with expired `prepared` first (at t=0), then advance past PREPARED_TTL.
+        let expired_prep_rec = make_record("evict-expired-prep", 10);
+        state.cache_record(expired_prep_rec.clone());
+        state
+            .insert_prepared(PreparedPartition {
+                crawl_id: expired_prep_rec.crawl_id.clone(),
+                partition: 0,
+                run_id: expired_prep_rec.map.slots[0].run_id.clone(),
+                map: expired_prep_rec.map.clone(),
+                initial_seeds: Vec::new(),
+                initial_held_domains: Vec::new(),
+            })
+            .unwrap();
+        tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
+
+        // 2. Insert oldest protected crawls (created_at = 1..=7) covering every protection class.
+        // 2a: unexpired `prepared`
+        let prep_rec = make_record("prot-prepared", 1);
+        state.cache_record(prep_rec.clone());
+        state
+            .insert_prepared(PreparedPartition {
+                crawl_id: prep_rec.crawl_id.clone(),
+                partition: 0,
+                run_id: prep_rec.map.slots[0].run_id.clone(),
+                map: prep_rec.map.clone(),
+                initial_seeds: Vec::new(),
+                initial_held_domains: Vec::new(),
+            })
+            .unwrap();
+
+        // 2b: active live forwarder (keep cancel_rx alive!)
+        let fwd_rec = make_record("prot-forwarder", 2);
+        state.cache_record(fwd_rec.clone());
+        let (live_fwd, live_fwd_cancel_rx) = ForwarderHandle::for_target(
+            fwd_rec.crawl_id.clone(),
+            0,
+            fwd_rec.map.slots[0].run_id.clone(),
+            None,
+        );
+        assert_eq!(live_fwd.crawl_id(), &fwd_rec.crawl_id);
+        state
+            .active_forwarders
+            .lock()
+            .insert(fwd_rec.map.slots[0].run_id.clone(), Arc::clone(&live_fwd));
+
+        // 2c: active reconciler
+        let recon_rec = make_record("prot-reconciler", 3);
+        state.cache_record(recon_rec.clone());
+        let _recon_rx = state.ensure_reconciler_channel(&recon_rec.crawl_id);
+
+        // 2d: held live_map (strong_count > 1)
+        let live_map_rec = make_record("prot-livemap", 4);
+        state.cache_record(live_map_rec.clone());
+        let _held_live_map =
+            state.live_map_handle(&live_map_rec.crawl_id, live_map_rec.map.clone());
+
+        // 2e: pending_added_handoffs
+        let added_rec = make_record("prot-added-handoff", 5);
+        state.cache_record(added_rec.clone());
+        state.record_pending_added_handoffs(
+            &added_rec.crawl_id,
+            vec![PendingAddedHandoff {
+                map_epoch: 2,
+                source_peer_address: "lead:9671".to_owned(),
+                mv: DomainMove {
+                    domain_key: "alpha.test".to_owned(),
+                    from_partition: 0,
+                    from_member: "lead".to_owned(),
+                    from_run_id: added_rec.map.slots[0].run_id.clone(),
+                    to_partition: 1,
+                    to_member: "worker-a".to_owned(),
+                    to_run_id: added_rec.map.slots[1].run_id.clone(),
+                    to_peer_address: "worker-a:9671".to_owned(),
+                    map_epoch: 2,
+                },
+            }],
+        );
+
+        // 2f: pending_ended_owner_handoffs
+        let ended_rec = make_record("prot-ended-handoff", 6);
+        state.cache_record(ended_rec.clone());
+        state.set_pending_ended_owner_handoff(
+            ended_rec.crawl_id.clone(),
+            "beta.test".to_owned(),
+            ended_rec.map.slots[0].clone(),
+            ended_rec.map.slots[1].clone(),
+            2,
+        );
+
+        // 2g: non-Completed outbound_handoffs
+        let outbound_rec = make_record("prot-outbound-handoff", 7);
+        state.cache_record(outbound_rec.clone());
+        state.set_outbound_handoff_phase(
+            OutboundHandoffKey {
+                source_run_id: outbound_rec.map.slots[0].run_id.clone(),
+                to_run_id: outbound_rec.map.slots[1].run_id.clone(),
+                domain_key: "gamma.test".to_owned(),
+                map_epoch: 2,
+            },
+            OutboundHandoffPhase::PendingActivate {
+                had_refetch_stops: false,
+                cleanup: SourceCleanup::Live,
+                transferred_areas: Vec::new(),
+            },
+        );
+
+        // 3. Insert an old evictable crawl with Completed outbound_handoffs + a FINISHED forwarder.
+        let evict_completed_rec = make_record("evict-completed", 8);
+        state.cache_record(evict_completed_rec.clone());
+        state.set_outbound_handoff_phase(
+            OutboundHandoffKey {
+                source_run_id: evict_completed_rec.map.slots[0].run_id.clone(),
+                to_run_id: evict_completed_rec.map.slots[1].run_id.clone(),
+                domain_key: "done.test".to_owned(),
+                map_epoch: 2,
+            },
+            OutboundHandoffPhase::Completed,
+        );
+        let (finished_fwd, finished_fwd_rx) = ForwarderHandle::for_target(
+            evict_completed_rec.crawl_id.clone(),
+            0,
+            evict_completed_rec.map.slots[0].run_id.clone(),
+            None,
+        );
+        drop(finished_fwd_rx);
+        assert!(finished_fwd.is_finished());
+        state.active_forwarders.lock().insert(
+            evict_completed_rec.map.slots[0].run_id.clone(),
+            finished_fwd,
+        );
+
+        // 4. Publish an unknown crawl via PublishMapHandler: MUST stamp wall `created_at` (not 0)
+        //    so it does NOT look oldest under eviction!
+        let published_id = RunId::parse("published-fresh").unwrap();
+        let published_map = PartitionMap::new(2, vec![make_slot("published-fresh", 0, "lead")]);
+        let publish = PublishMapHandler(Arc::clone(&state));
+        publish
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(PublishMapRequest {
+                    crawl_id: published_id.clone(),
+                    map: published_map,
+                    hold_incoming_domains: Vec::new(),
+                    target_run_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let expected_wall_ms = epoch_millis(paused_clock.wall());
+        let published_rec = state.get_known(&published_id).unwrap();
+        assert_eq!(
+            published_rec.created_at, expected_wall_ms,
+            "apply_published_map must stamp wall created_at instead of 0"
+        );
+        assert!(published_rec.created_at > 10_000);
+
+        // 5. Fill past MAX_KNOWN_CRAWLS with inactive filler crawls (created_at = 100..),
+        //    plus an unknown `apply_published_map` once full to verify both eviction paths.
+        for idx in 0..(MAX_KNOWN_CRAWLS + 10) {
+            let filler = make_record(&format!("filler-{idx}"), 100 + i64::try_from(idx).unwrap());
+            state.cache_record(filler);
+        }
+        let published_while_full = RunId::parse("published-while-full").unwrap();
+        let (_, _) = state
+            .apply_published_map(
+                &published_while_full,
+                PartitionMap::new(2, vec![make_slot("published-while-full", 0, "lead")]),
+            )
+            .unwrap();
+        assert!(state.get_known(&published_while_full).is_some());
+
+        // All 7 protected crawls + the freshly published crawl MUST survive!
+        for protected_id in [
+            &prep_rec.crawl_id,
+            &fwd_rec.crawl_id,
+            &recon_rec.crawl_id,
+            &live_map_rec.crawl_id,
+            &added_rec.crawl_id,
+            &ended_rec.crawl_id,
+            &outbound_rec.crawl_id,
+            &published_id,
+        ] {
+            assert!(
+                state.get_known(protected_id).is_some(),
+                "protected/fresh crawl `{protected_id}` must survive eviction"
+            );
+        }
+        assert!(
+            state
+                .registry
+                .read()
+                .prepared
+                .contains_key(&prep_rec.map.slots[0].run_id),
+            "unexpired prepared entry must remain intact"
+        );
+        assert!(
+            !*live_fwd_cancel_rx.borrow(),
+            "live forwarder must NEVER be cancelled on cache eviction"
+        );
+        assert!(
+            state
+                .active_forwarders
+                .lock()
+                .contains_key(&fwd_rec.map.slots[0].run_id),
+            "live forwarder must remain registered"
+        );
+
+        // Old evictable crawls (completed outbound + finished forwarder, and expired prepared) MUST be evicted,
+        // and the finished forwarder must be pruned.
+        assert!(
+            state.get_known(&evict_completed_rec.crawl_id).is_none(),
+            "inactive crawl with only Completed outbound_handoffs + finished forwarder must be evicted"
+        );
+        assert!(
+            !state
+                .active_forwarders
+                .lock()
+                .contains_key(&evict_completed_rec.map.slots[0].run_id),
+            "finished forwarder for evicted crawl must be pruned"
+        );
+        assert!(
+            state.get_known(&expired_prep_rec.crawl_id).is_none(),
+            "crawl whose prepared entry expired past PREPARED_TTL must be swept and evicted"
+        );
+
+        // 6. When EVERY known crawl is protected, eviction MUST NOT force-evict a protected victim
+        //    or cancel a live forwarder.
+        let all_protected_state = Arc::new(State::new(CrawlRuntime::default()));
+        let mut held_maps = Vec::with_capacity(MAX_KNOWN_CRAWLS);
+        let oldest_protected = make_record("all-prot-0", 1);
+        all_protected_state.cache_record(oldest_protected.clone());
+        let (oldest_fwd, oldest_fwd_cancel_rx) = ForwarderHandle::for_target(
+            oldest_protected.crawl_id.clone(),
+            0,
+            oldest_protected.map.slots[0].run_id.clone(),
+            None,
+        );
+        all_protected_state
+            .active_forwarders
+            .lock()
+            .insert(oldest_protected.map.slots[0].run_id.clone(), oldest_fwd);
+        for idx in 1..MAX_KNOWN_CRAWLS {
+            let rec = make_record(&format!("all-prot-{idx}"), 1 + i64::try_from(idx).unwrap());
+            all_protected_state.cache_record(rec.clone());
+            held_maps.push(all_protected_state.live_map_handle(&rec.crawl_id, rec.map));
+        }
+        // Insert one more crawl when all MAX_KNOWN_CRAWLS entries are protected.
+        all_protected_state.cache_record(make_record("all-prot-overflow", 99_999));
+        assert!(
+            all_protected_state
+                .get_known(&oldest_protected.crawl_id)
+                .is_some(),
+            "all-protected registry must NOT force-evict oldest protected crawl"
+        );
+        assert!(
+            !*oldest_fwd_cancel_rx.borrow(),
+            "all-protected registry must NOT cancel live forwarder"
+        );
+        drop(held_maps);
+        drop(live_fwd_cancel_rx);
+        owner.stop().await;
     }
 }

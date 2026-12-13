@@ -213,6 +213,10 @@ impl ForwarderHandle {
         )
     }
 
+    pub(super) fn crawl_id(&self) -> &RunId {
+        &self.crawl_id
+    }
+
     pub(super) fn pending_count(&self) -> usize {
         let guard = self.state.lock();
         if guard.closed { 0 } else { guard.queued_items }

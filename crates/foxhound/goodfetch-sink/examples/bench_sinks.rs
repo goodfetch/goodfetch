@@ -32,7 +32,7 @@ use goodfetch_sink::schema::TableSchema;
 use goodfetch_sink::{
     Batch, Delivered, DeliveryId, Driver, DuckDbSink, Failure, FailureKind, FileDestination,
     FileProbe, FilesConfig, FilesSink, GuaranteeClass, Primitives, Probe, PutOutcome, RunCopy,
-    SqliteSink, Status, Written, plan_steady_state_batch,
+    SqliteSink, Status, Written,
 };
 use rusqlite::Connection;
 use serde_json::json;
@@ -133,18 +133,6 @@ impl FileDestination for CountingDestination {
             next_parts: BTreeMap::new(),
             superseded_by: None,
         })
-    }
-
-    fn put_part(
-        &mut self,
-        _key: &str,
-        bytes: Vec<u8>,
-        _run: &RunCopy,
-    ) -> Result<PutOutcome, Self::Error> {
-        self.parts += 1;
-        self.chunks += 1;
-        self.bytes += bytes.len();
-        Ok(PutOutcome::Written)
     }
 
     fn put_part_chunks(
@@ -282,7 +270,7 @@ fn bench_sqlite(run_file: &Connection, cfg: &Config) -> (f64, u64) {
     )
 }
 
-fn bench_postgres_plan(cfg: &Config) -> (f64, u64, usize) {
+fn bench_schema_prepare(cfg: &Config) -> (f64, usize, usize) {
     let batch = Batch {
         run: RunCopy {
             run_id: "bench-pg".to_owned(),
@@ -308,35 +296,37 @@ fn bench_postgres_plan(cfg: &Config) -> (f64, u64, usize) {
     };
     let mut schema = TableSchema::default();
     let mut applied = BTreeMap::new();
-    let _ = plan_steady_state_batch(
-        "products",
-        WriteMode::Upsert,
-        SchemaContract::Evolve,
-        false,
-        &mut schema,
-        &mut applied,
-        &batch,
-    )
-    .expect("invariant: warm plan");
-    let batches = cfg.records.div_ceil(cfg.batch_size);
-    let started = Instant::now();
-    let mut last_rt = 0_u64;
-    let mut last_rows = 0_usize;
-    for _ in 0..batches {
-        let plan = plan_steady_state_batch(
-            "products",
+    let _ = schema
+        .prepare_batch(
+            &mut applied,
+            &batch,
             WriteMode::Upsert,
             SchemaContract::Evolve,
             false,
-            &mut schema,
-            &mut applied,
-            &batch,
         )
-        .expect("invariant: steady plan");
-        last_rt = plan.round_trips;
-        last_rows = plan.deduplicated_rows;
+        .expect("invariant: warm prepare");
+    let batches = cfg.records.div_ceil(cfg.batch_size);
+    let started = Instant::now();
+    let mut last_prepared = 0_usize;
+    let mut total_changes = 0_usize;
+    for _ in 0..batches {
+        let (prepared, changes) = schema
+            .prepare_batch(
+                &mut applied,
+                &batch,
+                WriteMode::Upsert,
+                SchemaContract::Evolve,
+                false,
+            )
+            .expect("invariant: steady prepare");
+        last_prepared = prepared.len();
+        total_changes += changes.len();
     }
-    (started.elapsed().as_secs_f64() * 1000.0, last_rt, last_rows)
+    (
+        started.elapsed().as_secs_f64() * 1000.0,
+        last_prepared,
+        total_changes,
+    )
 }
 
 fn bench_driver_deliver_with(
@@ -382,7 +372,7 @@ fn main() {
     let (jsonl_ms, jsonl_chunks, jsonl_bytes) = bench_files(&run_file, &cfg, ExportFormat::Jsonl);
     let (csv_ms, csv_chunks, csv_bytes) = bench_files(&run_file, &cfg, ExportFormat::Csv);
     let (sqlite_ms, sqlite_count) = bench_sqlite(&run_file, &cfg);
-    let (pg_plan_ms, pg_rt, pg_dedup_rows) = bench_postgres_plan(&cfg);
+    let (schema_prep_ms, schema_prep_rows, schema_prep_changes) = bench_schema_prepare(&cfg);
 
     let rt = goodfetch_runtime::multi_thread()
         .worker_threads(2)
@@ -460,11 +450,11 @@ fn main() {
                 "ms": sqlite_ms,
                 "delivered": sqlite_count,
             },
-            "postgres_batch_plan": {
-                "ms": pg_plan_ms,
-                "round_trips_per_batch": pg_rt,
-                "deduplicated_rows": pg_dedup_rows,
-                "live_round_trips_per_batch": live_pg_rt,
+            "schema_prepare_batch": {
+                "ms": schema_prep_ms,
+                "prepared_rows": schema_prep_rows,
+                "steady_state_changes": schema_prep_changes,
+                "live_postgres_round_trips_per_batch": live_pg_rt,
             },
         })
     );

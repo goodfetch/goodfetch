@@ -431,10 +431,9 @@ impl Primitives for DedupWindowSink {
 /// Covers: story:6-293
 #[tokio::test(start_paused = true)]
 async fn deliver_with_shares_arc_records_counts_late_deliveries_and_splits_rejected() {
-    let clock = paused_clock(START_AT + Duration::from_secs(120));
-    // Records in `run_file` are committed at system wall time or current time;
-    // advance clock far past commit time to guarantee all delivered records
-    // fall outside the 1-second dedup window.
+    // `run_file` commits records at `"2026-01-05T09:00:00Z"` (`491_001` hours
+    // after `UNIX_EPOCH`); place the paused clock one hour past commit time so
+    // every delivered record falls outside the 1-second dedup window.
     let file = run_file(&[(
         "items",
         vec![
@@ -444,8 +443,7 @@ async fn deliver_with_shares_arc_records_counts_late_deliveries_and_splits_rejec
             json!({ "id": 4, "bad": false }),
         ],
     )]);
-    let future_clock = paused_clock(SystemTime::now() + Duration::from_secs(3600));
-    let _ = clock;
+    let future_clock = paused_clock(START_AT + Duration::from_hours(491_002));
 
     let mut driver = Driver::new(
         "zero-clone",
@@ -568,4 +566,176 @@ async fn deliver_with_runs_batches_concurrently_bounded_by_adaptive_concurrency(
     let mut numbers = seen_order.borrow().clone();
     numbers.sort_unstable();
     assert_eq!(numbers, (1..=12).collect::<Vec<u64>>());
+}
+
+/// Splitting a `RejectedRecords` batch must not leave sibling in-flight
+/// batches unpolled until their `write_bounded` timeouts expire.
+///
+/// Covers: story:6-293
+#[tokio::test(start_paused = true)]
+async fn deliver_with_split_rejected_does_not_starve_in_flight_timeouts() {
+    let clock = paused_clock(START_AT);
+    let file = run_file(&[(
+        "items",
+        vec![
+            json!({ "id": 1, "bad": false }),
+            json!({ "id": 2, "bad": true }),
+            json!({ "id": 3, "bad": false }),
+            json!({ "id": 4, "bad": false }),
+        ],
+    )]);
+
+    let mut driver = Driver::new(
+        "no-starve",
+        RecordingSink::new(clock),
+        copy_of("no-starve-run"),
+        vec!["items".to_owned()],
+    )
+    .with_clock(clock)
+    .with_batch_records(2)
+    .with_concurrency(2, 2)
+    .with_write_timeout(Duration::from_millis(50));
+
+    let delivered_ids: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+    let status = driver
+        .deliver_with(&file, |batch| {
+            let delivered_ids = Rc::clone(&delivered_ids);
+            async move {
+                let first = batch.records[0].number;
+                if batch.records.len() == 2 && first == 1 {
+                    // First batch fails immediately with RejectedRecords while
+                    // batch 2 is already in flight.
+                    clock.sleep(Duration::from_millis(1)).await;
+                    return Err(Failure::new(
+                        FailureKind::RejectedRecords,
+                        "poison record in batch 1",
+                    ));
+                }
+                if batch.records.len() == 1 {
+                    // Each split retry takes 35 ms (70 ms total > 50 ms write
+                    // timeout) so starving batch 2 during split would trip
+                    // batch 2's 50 ms timeout.
+                    clock.sleep(Duration::from_millis(35)).await;
+                    if batch.records[0].value.get("bad") == Some(&json!(true)) {
+                        return Err(Failure::new(FailureKind::RejectedRecords, "bad record"));
+                    }
+                } else {
+                    // Sibling in-flight batch 2 does two 20 ms I/O hops
+                    // (40 ms total < 50 ms write timeout). If unpolled during
+                    // batch 1's 70 ms split, the second hop cannot start until
+                    // after the 50 ms timeout has already elapsed.
+                    clock.sleep(Duration::from_millis(20)).await;
+                    clock.sleep(Duration::from_millis(20)).await;
+                }
+                delivered_ids
+                    .borrow_mut()
+                    .extend(batch.records.iter().map(|r| r.number));
+                Ok(Written::Delivered)
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(status, Status::CompleteWithRejections);
+    assert_eq!(driver.delivered_count(), 3);
+    let mut ids = delivered_ids.borrow().clone();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 3, 4]);
+    let side_effects = driver.drain_side_effects();
+    assert_eq!(side_effects.dead_letters.len(), 1);
+    assert_eq!(side_effects.dead_letters[0].number, 2);
+}
+
+#[derive(Default)]
+struct ProbeCountingSink {
+    probes: Rc<Cell<usize>>,
+}
+
+impl Primitives for ProbeCountingSink {
+    type Error = Failure;
+
+    fn probe(&mut self, _run: &RunCopy) -> Result<Probe, Failure> {
+        self.probes.set(self.probes.get() + 1);
+        Ok(Probe {
+            class: GuaranteeClass::Keyed,
+            delivered: BTreeMap::new(),
+        })
+    }
+
+    fn write(&mut self, _batch: &Batch) -> Result<Written, Failure> {
+        Ok(Written::Delivered)
+    }
+
+    fn map_failure(&self, error: Failure) -> Failure {
+        error
+    }
+}
+
+/// If sibling in-flight batches were already polled before a `RejectedRecords`
+/// split runs out of write tokens (`QuotaExhausted`), the driver must not
+/// restore `self.delivered` and skip re-probing on the next pass.
+///
+/// Covers: story:6-293
+#[tokio::test(start_paused = true)]
+async fn deliver_with_quota_exhausted_after_sibling_polled_reprobes_next_pass() {
+    let clock = paused_clock(START_AT);
+    let file = run_file(&[(
+        "items",
+        vec![
+            json!({ "id": 1, "bad": false }),
+            json!({ "id": 2, "bad": true }),
+            json!({ "id": 3, "bad": false }),
+            json!({ "id": 4, "bad": false }),
+        ],
+    )]);
+    let probes = Rc::new(Cell::new(0usize));
+    let mut driver = Driver::new(
+        "quota-reprobe",
+        ProbeCountingSink {
+            probes: Rc::clone(&probes),
+        },
+        copy_of("quota-reprobe-run"),
+        vec!["items".to_owned()],
+    )
+    .with_clock(clock)
+    .with_batch_records(2)
+    .with_concurrency(2, 2)
+    .with_rate(RateLimit::new(1, 2)); // 2 burst tokens -> enough for 2 initial in-flight batches, 0 left for split
+
+    let status = driver
+        .deliver_with(&file, |batch| async move {
+            let first = batch.records[0].number;
+            if first == 1 {
+                clock.sleep(Duration::from_millis(1)).await;
+                Err(Failure::new(
+                    FailureKind::RejectedRecords,
+                    "trigger split with empty bucket",
+                ))
+            } else {
+                clock.sleep(Duration::from_millis(10)).await;
+                Ok(Written::Delivered)
+            }
+        })
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        status,
+        Status::Behind { ref failure, .. } if failure.kind() == FailureKind::QuotaExhausted
+    ));
+    assert_eq!(probes.get(), 1);
+
+    // Advance past retry-after and deliver again: driver must re-probe because
+    // sibling batch 2 was already polled and delivered.
+    clock.sleep(Duration::from_secs(5)).await;
+    let status2 = driver
+        .deliver_with(&file, |_batch| async move { Ok(Written::Delivered) })
+        .await
+        .unwrap();
+    assert_eq!(status2, Status::Complete);
+    assert_eq!(
+        probes.get(),
+        2,
+        "driver must re-probe after QuotaExhausted when sibling in-flight batches were polled"
+    );
 }

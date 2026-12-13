@@ -91,10 +91,10 @@ impl FileDestination for MemoryFiles {
         })
     }
 
-    fn put_part(
+    fn put_part_chunks(
         &mut self,
         key: &str,
-        bytes: Vec<u8>,
+        chunks: Vec<bytes::Bytes>,
         _run: &RunCopy,
     ) -> Result<PutOutcome, Self::Error> {
         let mut puts = self.puts_seen.lock().unwrap();
@@ -102,6 +102,11 @@ impl FileDestination for MemoryFiles {
         if *self.fail_on_put.lock().unwrap() == Some(*puts) {
             // Simulate an interrupted upload: nothing is published at `key`.
             return Err("simulated interrupted upload".to_owned());
+        }
+        let total: usize = chunks.iter().map(bytes::Bytes::len).sum();
+        let mut bytes = Vec::with_capacity(total);
+        for chunk in chunks {
+            bytes.extend_from_slice(&chunk);
         }
         self.objects.lock().unwrap().insert(key.to_owned(), bytes);
         Ok(PutOutcome::Written)
@@ -733,19 +738,6 @@ impl FileDestination for ChunkRecordingFiles {
         })
     }
 
-    fn put_part(
-        &mut self,
-        key: &str,
-        bytes: Vec<u8>,
-        _run: &RunCopy,
-    ) -> Result<PutOutcome, Self::Error> {
-        self.parts
-            .lock()
-            .unwrap()
-            .insert(key.to_owned(), vec![bytes::Bytes::from(bytes)]);
-        Ok(PutOutcome::Written)
-    }
-
     fn put_part_chunks(
         &mut self,
         key: &str,
@@ -862,4 +854,60 @@ async fn files_sink_stream_encodes_into_chunks_byte_identical_across_formats() {
     let csv_text = String::from_utf8(csv_bytes).unwrap();
     // 1 header line + 200 record lines.
     assert_eq!(csv_text.lines().count(), 201);
+}
+
+/// A transient `put_part_chunks` error during `Driver::finish()` must retain
+/// the finalized compressed streaming part in memory so the retry uploads the
+/// full Export instead of a 0-byte file (spec #4663 / #4702).
+///
+/// Covers: story:6-287, sink:s3
+#[tokio::test(start_paused = true)]
+async fn files_mode_finish_retry_after_transient_upload_failure_preserves_streaming_part() {
+    let dest = MemoryFiles::new();
+    let clock = Clock::paused(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+    let config = FilesConfig {
+        format: ExportFormat::Jsonl,
+        compression: ExportCompression::Zstd,
+        max_records: 10,
+        ..FilesConfig::default()
+    };
+    let sink = FilesSink::new(SINK, "exports", config, clock, dest.clone());
+    let expected = items("p", 3);
+    let records = run_file(&[("products", expected.clone())]);
+    let mut driver = Driver::new(SINK, sink, copy(1), vec!["products".to_owned()])
+        .with_clock(clock)
+        .with_batch_records(10);
+
+    // Deliver buffers all 3 records in the open streaming part (max_records = 10).
+    assert_eq!(driver.deliver(&records).unwrap(), Status::Complete);
+    assert!(dest.snapshot().is_empty());
+
+    // Fail the first upload attempt during `Driver::finish()`.
+    dest.fail_put(1);
+    let first_finish = driver.finish();
+    assert!(
+        matches!(
+            first_finish,
+            Status::Behind { ref failure, .. } if failure.kind() == FailureKind::Transient
+        ),
+        "expected transient Behind on first finish, got {first_finish:?}"
+    );
+    assert!(dest.snapshot().is_empty());
+
+    // Advance past backoff and retry `deliver` + `finish` (mirroring
+    // `deliver_backlog`, which skips `probe()` because `self.delivered` stayed
+    // intact after `finish()` failure).
+    clock.sleep(Duration::from_secs(5)).await;
+    assert_eq!(driver.deliver(&records).unwrap(), Status::Complete);
+    assert_eq!(driver.finish(), Status::Complete);
+
+    let objects = dest.snapshot();
+    assert_eq!(objects.len(), 1);
+    let bytes = objects.values().next().unwrap();
+    assert!(
+        !bytes.is_empty(),
+        "retried finish must upload the full compressed part, not 0 bytes"
+    );
+    let decoded = decode_jsonl(bytes, ExportCompression::Zstd);
+    assert_eq!(decoded, expected);
 }

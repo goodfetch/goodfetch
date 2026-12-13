@@ -56,10 +56,7 @@ pub use guarantee::{meets, require};
 pub use mysql::{DEFAULT_MYSQL_TARGET, MySqlError, MySqlSink, map_mysql_error};
 pub use object_store_sink::{ObjectStoreBackend, ObjectStoreDestination, ObjectStoreError};
 pub use plugin_sink::{PluginSink, PluginSinkError, SinkAccounts, map_plugin_failure};
-pub use postgres::{
-    BatchSqlPlan, DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink, map_postgres_error,
-    plan_steady_state_batch,
-};
+pub use postgres::{DEFAULT_POSTGRES_TARGET, PostgresError, PostgresSink, map_postgres_error};
 pub use report::{SinkReportPart, SinkStateRow};
 pub use run::{Delivery, DeliveryHost, Sinks, contribution};
 pub use schedule::{

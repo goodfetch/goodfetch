@@ -17,7 +17,8 @@ use goodfetch_protocol::foxhound::sink::SinkFiles;
 use tokio::time::Instant;
 
 use crate::contract::{
-    Batch, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy, Written,
+    Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,
+    Written,
 };
 
 /// Default maximum Records per part (100,000; ADR 0026).
@@ -153,6 +154,8 @@ pub trait FileDestination: Send {
     /// Atomically publishes one complete Export part at `key`. An interrupted
     /// upload must never leave a partial file visible at `key`.
     ///
+    /// Delegates to [`FileDestination::put_part_chunks`].
+    ///
     /// # Errors
     ///
     /// Destination-specific write error.
@@ -177,18 +180,7 @@ pub trait FileDestination: Send {
         key: &str,
         chunks: Vec<Bytes>,
         run: &RunCopy,
-    ) -> Result<PutOutcome, Self::Error> {
-        if chunks.len() == 1 {
-            let only = chunks.into_iter().next().expect("invariant: length is 1");
-            return self.put_part(key, only.to_vec(), run);
-        }
-        let total: usize = chunks.iter().map(Bytes::len).sum();
-        let mut bytes = Vec::with_capacity(total);
-        for chunk in chunks {
-            bytes.extend_from_slice(&chunk);
-        }
-        self.put_part(key, bytes, run)
-    }
+    ) -> Result<PutOutcome, Self::Error>;
 
     /// Translates a destination error into the driver's [`Failure`].
     fn map_failure(&self, error: Self::Error) -> Failure;
@@ -213,13 +205,22 @@ struct BufferedTabularRow {
     committed_at: String,
 }
 
+enum StreamingPart {
+    Empty,
+    Open {
+        encoder: Box<PartEncoder>,
+        chunks: Vec<Bytes>,
+    },
+    /// Finalized compressed chunks retained until [`PutOutcome::Written`]
+    /// clears the open part so retries after transient upload failures
+    /// re-upload the complete part instead of an empty payload.
+    Finalized(Vec<Bytes>),
+}
+
 enum PartState {
     /// Non-table formats (`jsonl`, `json`, `xml`, `rss`, `atom`) encode and
     /// compress every Record directly into bounded chunks on arrival.
-    Streaming {
-        encoder: Option<Box<PartEncoder>>,
-        chunks: Vec<Bytes>,
-    },
+    Streaming(StreamingPart),
     /// Table formats (`csv`, `parquet`, `arrow_ipc`, `avro`, `xlsx`, etc.)
     /// require a column-union pass before encoding the part header, then
     /// stream-encode into bounded chunks on flush.
@@ -243,10 +244,7 @@ impl PartBuffer {
         let state = if config.format.is_table() {
             PartState::Tabular(Vec::new())
         } else {
-            PartState::Streaming {
-                encoder: None,
-                chunks: Vec::new(),
-            }
+            PartState::Streaming(StreamingPart::Empty)
         };
         Self {
             state,
@@ -267,10 +265,7 @@ impl PartBuffer {
 
     fn clear_open_part(&mut self) {
         match &mut self.state {
-            PartState::Streaming { encoder, chunks } => {
-                *encoder = None;
-                chunks.clear();
-            }
+            PartState::Streaming(streaming) => *streaming = StreamingPart::Empty,
             PartState::Tabular(rows) => rows.clear(),
         }
         self.record_count = 0;
@@ -284,6 +279,118 @@ impl PartBuffer {
     fn is_expired(&self, now: Instant, max_age: Duration) -> bool {
         self.opened_at
             .is_some_and(|opened| now.saturating_duration_since(opened) >= max_age)
+    }
+
+    fn finalize_chunks(
+        &mut self,
+        dataset: &str,
+        config: &FilesConfig,
+    ) -> Result<Vec<Bytes>, WriteExportError> {
+        match &mut self.state {
+            PartState::Streaming(streaming) => match streaming {
+                StreamingPart::Finalized(chunks) => Ok(chunks.clone()),
+                StreamingPart::Open { .. } => {
+                    let StreamingPart::Open {
+                        encoder,
+                        mut chunks,
+                    } = std::mem::replace(streaming, StreamingPart::Empty)
+                    else {
+                        unreachable!("checked StreamingPart::Open above");
+                    };
+                    let tail = encoder.finish();
+                    if !tail.is_empty() {
+                        chunks.push(Bytes::from(tail));
+                    }
+                    let out = chunks.clone();
+                    *streaming = StreamingPart::Finalized(chunks);
+                    Ok(out)
+                }
+                StreamingPart::Empty => Ok(Vec::new()),
+            },
+            PartState::Tabular(rows) => {
+                let part_records: Vec<PartRecord<'_>> = rows
+                    .iter()
+                    .map(|r| PartRecord {
+                        number: r.number,
+                        value: r.value_json.as_str(),
+                        committed_at: r.committed_at.as_str(),
+                    })
+                    .collect();
+                self.columns.see(&part_records);
+                let mut enc = self.columns.begin_part(
+                    dataset,
+                    config.format,
+                    &config.export_options,
+                    config.compression,
+                )?;
+                let mut out = Vec::new();
+                for record in &part_records {
+                    enc.write_record(record);
+                    if let Some(chunk) = enc.take_chunk(STREAM_CHUNK_BYTES) {
+                        out.push(Bytes::from(chunk));
+                    }
+                }
+                let tail = enc.finish();
+                if !tail.is_empty() {
+                    out.push(Bytes::from(tail));
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    fn push_record(
+        &mut self,
+        dataset: &str,
+        config: &FilesConfig,
+        record: &Delivered,
+        value_json: String,
+        approx: usize,
+        now: Instant,
+    ) -> Result<bool, WriteExportError> {
+        if self.opened_at.is_none() {
+            self.opened_at = Some(now);
+            self.first_delivery_id = Some(record.delivery_id.clone());
+            self.first_number = Some(record.number);
+        }
+        match &mut self.state {
+            PartState::Streaming(streaming) => {
+                if matches!(streaming, StreamingPart::Empty) {
+                    let started = self.columns.begin_part(
+                        dataset,
+                        config.format,
+                        &config.export_options,
+                        config.compression,
+                    )?;
+                    *streaming = StreamingPart::Open {
+                        encoder: Box::new(started),
+                        chunks: Vec::new(),
+                    };
+                }
+                let StreamingPart::Open { encoder, chunks } = streaming else {
+                    unreachable!("invariant: finalized streaming part is flushed before appending");
+                };
+                encoder.write_record(&PartRecord {
+                    number: record.number,
+                    value: value_json.as_str(),
+                    committed_at: record.committed_at.as_str(),
+                });
+                if let Some(chunk) = encoder.take_chunk(STREAM_CHUNK_BYTES) {
+                    chunks.push(Bytes::from(chunk));
+                }
+            }
+            PartState::Tabular(rows) => {
+                rows.push(BufferedTabularRow {
+                    number: record.number,
+                    value_json,
+                    committed_at: record.committed_at.clone(),
+                });
+            }
+        }
+        self.last_number = Some(record.number);
+        self.record_count += 1;
+        self.estimated_bytes += approx;
+        Ok(self.record_count >= config.max_records || self.estimated_bytes >= config.max_bytes)
     }
 }
 
@@ -363,50 +470,9 @@ impl<D: FileDestination> FilesSink<D> {
         let last_number = buffer
             .last_number
             .expect("invariant: non-empty part has last_number");
-        let chunks = match &mut buffer.state {
-            PartState::Streaming { encoder, chunks } => {
-                let mut out = std::mem::take(chunks);
-                if let Some(enc) = encoder.take() {
-                    let tail = enc.finish();
-                    if !tail.is_empty() {
-                        out.push(Bytes::from(tail));
-                    }
-                }
-                out
-            }
-            PartState::Tabular(rows) => {
-                let part_records: Vec<PartRecord<'_>> = rows
-                    .iter()
-                    .map(|r| PartRecord {
-                        number: r.number,
-                        value: r.value_json.as_str(),
-                        committed_at: r.committed_at.as_str(),
-                    })
-                    .collect();
-                buffer.columns.see(&part_records);
-                let mut enc = buffer
-                    .columns
-                    .begin_part(
-                        dataset,
-                        self.config.format,
-                        &self.config.export_options,
-                        self.config.compression,
-                    )
-                    .map_err(FilesError::Encode)?;
-                let mut out = Vec::new();
-                for record in &part_records {
-                    enc.write_record(record);
-                    if let Some(chunk) = enc.take_chunk(STREAM_CHUNK_BYTES) {
-                        out.push(Bytes::from(chunk));
-                    }
-                }
-                let tail = enc.finish();
-                if !tail.is_empty() {
-                    out.push(Bytes::from(tail));
-                }
-                out
-            }
-        };
+        let chunks = buffer
+            .finalize_chunks(dataset, &self.config)
+            .map_err(FilesError::Encode)?;
         let key = format_part_key(
             &self.prefix,
             &run.run_id,
@@ -514,11 +580,12 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
             let value_json =
                 serde_json::to_string(&record.value).unwrap_or_else(|_| "null".to_owned());
             let approx = value_json.len() + 1;
-            let would_exceed_bytes = {
+            let needs_flush = {
                 let buf = &self.buffers[&batch.dataset];
-                !buf.is_empty() && buf.estimated_bytes + approx > self.config.max_bytes
+                matches!(buf.state, PartState::Streaming(StreamingPart::Finalized(_)))
+                    || (!buf.is_empty() && buf.estimated_bytes + approx > self.config.max_bytes)
             };
-            if would_exceed_bytes
+            if needs_flush
                 && let Some(superseded) = self.flush_dataset(&batch.dataset, &batch.run)?
             {
                 return Ok(Written::Superseded {
@@ -526,55 +593,19 @@ impl<D: FileDestination> Primitives for FilesSink<D> {
                 });
             }
 
-            let should_roll = {
-                let buf = self
-                    .buffers
-                    .get_mut(&batch.dataset)
-                    .expect("invariant: buffer inserted above");
-                if buf.opened_at.is_none() {
-                    buf.opened_at = Some(now);
-                    buf.first_delivery_id = Some(record.delivery_id.clone());
-                    buf.first_number = Some(record.number);
-                }
-                match &mut buf.state {
-                    PartState::Streaming { encoder, chunks } => {
-                        let enc = if let Some(enc) = encoder {
-                            enc
-                        } else {
-                            let started = buf
-                                .columns
-                                .begin_part(
-                                    &batch.dataset,
-                                    self.config.format,
-                                    &self.config.export_options,
-                                    self.config.compression,
-                                )
-                                .map_err(FilesError::Encode)?;
-                            encoder.insert(Box::new(started))
-                        };
-                        enc.write_record(&PartRecord {
-                            number: record.number,
-                            value: value_json.as_str(),
-                            committed_at: record.committed_at.as_str(),
-                        });
-                        if let Some(chunk) = enc.take_chunk(STREAM_CHUNK_BYTES) {
-                            chunks.push(Bytes::from(chunk));
-                        }
-                    }
-                    PartState::Tabular(rows) => {
-                        rows.push(BufferedTabularRow {
-                            number: record.number,
-                            value_json,
-                            committed_at: record.committed_at.clone(),
-                        });
-                    }
-                }
-                buf.last_number = Some(record.number);
-                buf.record_count += 1;
-                buf.estimated_bytes += approx;
-                buf.record_count >= self.config.max_records
-                    || buf.estimated_bytes >= self.config.max_bytes
-            };
+            let should_roll = self
+                .buffers
+                .get_mut(&batch.dataset)
+                .expect("invariant: buffer inserted above")
+                .push_record(
+                    &batch.dataset,
+                    &self.config,
+                    record,
+                    value_json,
+                    approx,
+                    now,
+                )
+                .map_err(FilesError::Encode)?;
             if should_roll
                 && let Some(superseded) = self.flush_dataset(&batch.dataset, &batch.run)?
             {

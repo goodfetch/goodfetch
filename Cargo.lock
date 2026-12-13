@@ -3705,6 +3705,7 @@ dependencies = [
  "goodfetch-engine",
  "goodfetch-page",
  "goodfetch-protocol",
+ "goodfetch-runtime",
  "goodfetch-test-support",
  "goodfetch-workspace-hack",
  "gungraun",

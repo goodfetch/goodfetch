@@ -1,14 +1,9 @@
 //! `goodfetch-sink` instruction benchmarks under gungraun Callgrind with
 //! `MiMalloc` matching shipped Foxhound executables (ADRs 0071, 0140; Spec #4663 / #4705).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "instruction benchmark harness builds bounded in-memory inputs on a deterministic clock"
-)]
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use goodfetch_engine::clock::Clock;
@@ -18,7 +13,6 @@ use goodfetch_sink::schema::TableSchema;
 use goodfetch_sink::{
     Batch, Delivered, DeliveryId, DuckDbSink, Failure, FailureKind, FileDestination, FileProbe,
     FilesConfig, FilesSink, GuaranteeClass, Primitives as _, PutOutcome, RunCopy,
-    plan_steady_state_batch,
 };
 use gungraun::prelude::*;
 use serde_json::json;
@@ -26,12 +20,12 @@ use serde_json::json;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-fn sample_batch(size: usize, repeat_keys: bool) -> Batch {
-    let records: Vec<Delivered> = (1..=size)
-        .map(|i| {
-            let n = u64::try_from(i).unwrap_or(1);
+fn sample_batch(start_number: u64, size: usize, repeat_keys: bool) -> Batch {
+    let records: Vec<Delivered> = (0..size)
+        .map(|offset| {
+            let n = start_number + u64::try_from(offset).unwrap_or(0);
             let sku = if repeat_keys {
-                format!("sku-{}", (i % 32) + 1)
+                format!("sku-{}", (offset % 32) + 1)
             } else {
                 format!("sku-{n}")
             };
@@ -42,8 +36,8 @@ fn sample_batch(size: usize, repeat_keys: bool) -> Batch {
                 value: json!({
                     "sku": sku,
                     "title": format!("Product {n}"),
-                    "price": f64::from(u32::try_from(i % 500).unwrap_or(1)) + 0.99,
-                    "in_stock": i % 2 == 0,
+                    "price": f64::from(u32::try_from(offset % 500).unwrap_or(1)) + 0.99,
+                    "in_stock": offset % 2 == 0,
                 }),
                 key: Some(json!([sku])),
             }
@@ -78,17 +72,6 @@ impl FileDestination for CountingNullDestination {
         })
     }
 
-    fn put_part(
-        &mut self,
-        _key: &str,
-        bytes: Vec<u8>,
-        _run: &RunCopy,
-    ) -> Result<PutOutcome, Self::Error> {
-        self.chunks_written += 1;
-        self.bytes_written += bytes.len();
-        Ok(PutOutcome::Written)
-    }
-
     fn put_part_chunks(
         &mut self,
         _key: &str,
@@ -105,27 +88,24 @@ impl FileDestination for CountingNullDestination {
     }
 }
 
-#[library_benchmark]
-#[bench::batch_256_upsert_dedup(sample_batch(256, true))]
-fn postgres_batch_plan(batch: Batch) -> (u64, usize) {
+fn setup_schema_prepare_batch(size: usize) -> (TableSchema, BTreeMap<String, bool>, Batch) {
     let mut schema = TableSchema::default();
     let mut applied = BTreeMap::new();
-    let plan = plan_steady_state_batch(
-        "products",
-        WriteMode::Upsert,
-        SchemaContract::Evolve,
-        false,
-        &mut schema,
-        &mut applied,
-        black_box(&batch),
-    )
-    .expect("invariant: valid benchmark batch");
-    black_box((plan.round_trips, plan.deduplicated_rows))
+    let warm = sample_batch(1, 1, true);
+    let _ = schema
+        .prepare_batch(
+            &mut applied,
+            &warm,
+            WriteMode::Upsert,
+            SchemaContract::Evolve,
+            false,
+        )
+        .expect("invariant: warm schema prepare");
+    let steady = sample_batch(2, size, true);
+    (schema, applied, steady)
 }
 
-#[library_benchmark]
-#[bench::batch_256_append(sample_batch(256, false))]
-fn duckdb_appender_write(batch: Batch) -> usize {
+fn setup_duckdb_batch(size: usize) -> (DuckDbSink, Batch) {
     let mut sink = DuckDbSink::open(
         ":memory:",
         "products",
@@ -134,15 +114,14 @@ fn duckdb_appender_write(batch: Batch) -> usize {
         false,
     )
     .expect("invariant: in-memory duckdb opens");
-    let _ = sink.probe(&batch.run).expect("invariant: probe");
-    let _ = sink.write(black_box(&batch)).expect("invariant: write");
-    black_box(batch.records.len())
+    let warm = sample_batch(1, 1, false);
+    let _ = sink.probe(&warm.run).expect("invariant: probe");
+    let _ = sink.write(&warm).expect("invariant: warm write");
+    let steady = sample_batch(2, size, false);
+    (sink, steady)
 }
 
-#[library_benchmark]
-#[bench::batch_256_jsonl_zstd(sample_batch(256, false))]
-fn files_streaming_write(batch: Batch) -> (usize, usize) {
-    let clock = Clock::paused(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+fn setup_files_batch(size: usize) -> (FilesSink<CountingNullDestination>, Batch) {
     let config = FilesConfig {
         format: ExportFormat::Jsonl,
         compression: ExportCompression::Zstd,
@@ -154,10 +133,43 @@ fn files_streaming_write(batch: Batch) -> (usize, usize) {
         "lake",
         "bench",
         config,
-        clock,
+        Clock::system(),
         CountingNullDestination::default(),
     );
+    let batch = sample_batch(1, size, false);
     let _ = sink.probe(&batch.run).expect("invariant: probe");
+    (sink, batch)
+}
+
+#[library_benchmark]
+#[bench::batch_256_upsert_steady(setup = setup_schema_prepare_batch, args = (256))]
+fn schema_prepare_batch(
+    (mut schema, mut applied, batch): (TableSchema, BTreeMap<String, bool>, Batch),
+) -> (usize, usize) {
+    let (prepared, changes) = schema
+        .prepare_batch(
+            &mut applied,
+            black_box(&batch),
+            WriteMode::Upsert,
+            SchemaContract::Evolve,
+            false,
+        )
+        .expect("invariant: valid benchmark batch");
+    black_box((prepared.len(), changes.len()))
+}
+
+#[library_benchmark]
+#[bench::batch_256_append_steady(setup = setup_duckdb_batch, args = (256))]
+fn duckdb_appender_write((mut sink, batch): (DuckDbSink, Batch)) -> usize {
+    let _ = sink.write(black_box(&batch)).expect("invariant: write");
+    black_box(batch.records.len())
+}
+
+#[library_benchmark]
+#[bench::batch_256_jsonl_zstd_steady(setup = setup_files_batch, args = (256))]
+fn files_streaming_write(
+    (mut sink, batch): (FilesSink<CountingNullDestination>, Batch),
+) -> (usize, usize) {
     let _ = sink.write(black_box(&batch)).expect("invariant: write");
     let _ = sink.finish(&batch.run).expect("invariant: finish");
     let dest = sink.destination();
@@ -167,7 +179,7 @@ fn files_streaming_write(batch: Batch) -> (usize, usize) {
 library_benchmark_group!(
     name = sinks,
     benchmarks = [
-        postgres_batch_plan,
+        schema_prepare_batch,
         duckdb_appender_write,
         files_streaming_write
     ]

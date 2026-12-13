@@ -445,6 +445,12 @@ impl<S: Primitives> Driver<S> {
         }
     }
 
+    /// Borrows the underlying Sink.
+    #[must_use]
+    pub const fn sink(&self) -> &S {
+        &self.sink
+    }
+
     /// Consumes the driver and returns its underlying Sink.
     #[must_use]
     pub fn into_sink(self) -> S {

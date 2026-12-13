@@ -17,7 +17,6 @@
     reason = "on-demand benchmark prints one JSON result object to stdout"
 )]
 
-use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use goodfetch_counted_work::{CountedWork, Row};
@@ -114,7 +113,7 @@ fn holder_for(run_id: &str, delegates: bool) -> Holder {
     Holder {
         run_id: run_id.to_owned(),
         epoch: 1,
-        run_folder: PathBuf::from(format!("/tmp/{run_id}")),
+        run_folder: std::env::temp_dir().join(run_id),
         delegates,
     }
 }
@@ -441,7 +440,7 @@ fn main() {
     let rule = real_domain_rule();
     let ram = bench_ram(config.domains, config.permits_ram, &rule);
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = goodfetch_runtime::multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()

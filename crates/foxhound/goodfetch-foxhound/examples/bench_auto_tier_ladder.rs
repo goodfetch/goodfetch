@@ -29,7 +29,7 @@
     reason = "on-demand benchmark prints one JSON result object to stdout"
 )]
 
-#[path = "bench_harness/mod.rs"]
+#[path = "support/bench_harness.rs"]
 mod bench_harness;
 
 use std::collections::{BTreeMap, HashMap};
@@ -606,7 +606,7 @@ fn main() {
         .with_metrics(Metrics::default());
 
     let start_req = build_start_request(per_rung);
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
         .expect("invariant: tokio runtime");

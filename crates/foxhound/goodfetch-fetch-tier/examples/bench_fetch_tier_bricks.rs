@@ -227,7 +227,7 @@ fn main() {
     let smoke = std::env::args().skip(1).any(|arg| arg == "--smoke");
     let requests = if smoke { 64 } else { 256 };
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rt = goodfetch_runtime::multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()

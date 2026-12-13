@@ -641,6 +641,73 @@ async fn check_duplicate_key_upsert_batch(proxied_dsn: &str, direct_dsn: &str) {
     assert_eq!(total_count, 102);
 }
 
+#[cfg(target_os = "linux")]
+async fn check_sparse_column_upsert_invariance(proxied_dsn: &str, direct_dsn: &str) {
+    let dsn_sparse = proxied_dsn.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let sink = PostgresSink::new(
+            &dsn_sparse,
+            "upsert_sparse_cols",
+            WriteMode::Upsert,
+            SchemaContract::Evolve,
+            false,
+        )
+        .unwrap();
+        let db = run_file(&[(
+            "items",
+            vec![
+                json!({ "sku": "K1", "price": 10, "note": "old1" }),
+                json!({ "sku": "K2", "price": 10, "note": "old2" }),
+            ],
+        )]);
+        let mut driver = Driver::new("pg_sparse", sink, copy(1), vec!["items".to_owned()])
+            .with_clock(Clock::system())
+            .with_batch_records(256)
+            .keyed(Some(vec!["sku".to_owned()]));
+        assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+
+        // Deliver K1 omitting `note` alone in a 1-record batch.
+        commit(&db, "items", 3, &[json!({ "sku": "K1", "price": 20 })]);
+        assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+
+        // Deliver K2 omitting `note` alongside K3 carrying `note` in a 2-record batch.
+        commit(
+            &db,
+            "items",
+            4,
+            &[
+                json!({ "sku": "K2", "price": 20 }),
+                json!({ "sku": "K3", "price": 30, "note": "present" }),
+            ],
+        );
+        assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+    })
+    .await
+    .unwrap();
+
+    let client = connect_pg(direct_dsn).await;
+    let rows = client
+        .query(
+            "SELECT sku, price, note FROM upsert_sparse_cols ORDER BY sku",
+            &[],
+        )
+        .await
+        .unwrap();
+    let actual: Vec<(String, i64, Option<String>)> = rows
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(
+        actual,
+        vec![
+            ("K1".to_owned(), 20, None),
+            ("K2".to_owned(), 20, None),
+            ("K3".to_owned(), 30, Some("present".to_owned())),
+        ],
+        "Upsert omitting an optional field must be batch-boundary-invariant (K1 alone == K2 alongside K3)"
+    );
+}
+
 /// PostgreSQL & Supabase batched writes execute in `<= 3` SQL round trips per
 /// batch regardless of batch size (batch size 100 == batch size 1), and
 /// `WriteMode::Upsert` deduplicates intra-batch duplicate conflict keys
@@ -718,6 +785,11 @@ async fn postgres_batched_writes_bounded_round_trips_and_upsert_dedup() {
     proxy.reset();
     check_duplicate_key_upsert_batch(&proxied_dsn, &pg.dsn).await;
     assert!(proxy.count() > 0);
+
+    // 3. Sparse optional columns on WriteMode::Upsert must produce identical
+    // full-row semantics whether delivered alone or alongside a record carrying
+    // the optional column (spec #4663 / F2).
+    check_sparse_column_upsert_invariance(&proxied_dsn, &pg.dsn).await;
 }
 
 /// Live check against a real PostgreSQL instance (disabled until owner approves;

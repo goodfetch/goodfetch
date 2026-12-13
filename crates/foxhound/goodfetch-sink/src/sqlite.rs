@@ -117,6 +117,12 @@ impl SqliteSink {
         self
     }
 
+    /// Borrows the SQLite connection backing this Sink.
+    #[must_use]
+    pub const fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// Every schema change this Sink has applied so far.
     #[must_use]
     pub fn schema_changes(&self) -> &[SchemaChange] {

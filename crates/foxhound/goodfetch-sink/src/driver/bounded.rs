@@ -2,7 +2,7 @@
 //! `timeout.sink_write`-bounded delivery on [`Driver`] (ADRs 0026, 0059
 //! and 0080).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -102,46 +102,75 @@ impl<S: Primitives> Driver<S> {
         let delivered_before = self.delivered_count;
         let mut read_cursor = delivered.clone();
         let mut in_flight = FuturesOrdered::new();
+        let mut drained = VecDeque::new();
         let mut eof = false;
         let mut trailing_missing_dls = Vec::new();
+        let mut other_in_flight_polled = false;
         loop {
-            while !eof && in_flight.len() < self.concurrency.limit() {
-                if !in_flight.is_empty() && !self.has_write_token() {
-                    break;
+            if drained.is_empty() {
+                while !eof && in_flight.len() < self.concurrency.limit() {
+                    if !in_flight.is_empty() && !self.has_write_token() {
+                        break;
+                    }
+                    let read = self.read_chunk(run_file, dataset, fields, &mut read_cursor)?;
+                    let Some((records, last)) = read.chunk else {
+                        trailing_missing_dls.extend(read.missing_key_dead_letters);
+                        eof = true;
+                        break;
+                    };
+                    if let Some(behind) = self.acquire_write_token() {
+                        self.preserve_delivered_on_quota(
+                            &behind,
+                            delivered_before,
+                            other_in_flight_polled,
+                            delivered,
+                        );
+                        return Ok(Some(behind));
+                    }
+                    read_cursor.insert(dataset.to_owned(), last);
+                    let records: Arc<[Delivered]> = Arc::from(records);
+                    let records_ref = Arc::clone(&records);
+                    let batch = Batch {
+                        run: run.clone(),
+                        dataset: dataset.to_owned(),
+                        declared_schema: declared_schema.cloned(),
+                        records,
+                    };
+                    let clock = self.clock;
+                    let timeout = self.write_timeout;
+                    let fut = write(batch);
+                    let missing_dls = read.missing_key_dead_letters;
+                    in_flight.push_back(async move {
+                        let result = write_bounded(clock, timeout, fut).await;
+                        (records_ref, missing_dls, last, result)
+                    });
                 }
-                let read = self.read_chunk(run_file, dataset, fields, &mut read_cursor)?;
-                let Some((records, last)) = read.chunk else {
-                    trailing_missing_dls.extend(read.missing_key_dead_letters);
-                    eof = true;
-                    break;
-                };
-                if let Some(behind) = self.acquire_write_token() {
-                    self.preserve_delivered_on_quota(&behind, delivered_before, delivered);
-                    return Ok(Some(behind));
-                }
-                read_cursor.insert(dataset.to_owned(), last);
-                let records: Arc<[Delivered]> = Arc::from(records);
-                let records_ref = Arc::clone(&records);
-                let batch = Batch {
-                    run: run.clone(),
-                    dataset: dataset.to_owned(),
-                    declared_schema: declared_schema.cloned(),
-                    records,
-                };
-                let clock = self.clock;
-                let timeout = self.write_timeout;
-                let fut = write(batch);
-                let missing_dls = read.missing_key_dead_letters;
-                in_flight.push_back(async move {
-                    let result = write_bounded(clock, timeout, fut).await;
-                    (records_ref, missing_dls, last, result)
-                });
             }
 
-            let Some((records_ref, missing_dls, last, result)) = in_flight.next().await else {
+            let next_item = if let Some(item) = drained.pop_front() {
+                Some(item)
+            } else {
+                if in_flight.len() > 1 {
+                    other_in_flight_polled = true;
+                }
+                in_flight.next().await
+            };
+            let Some((records_ref, missing_dls, last, result)) = next_item else {
                 break;
             };
             self.dead_letters.extend(missing_dls);
+            // Before running sequential `split_rejected_bounded` retries on a
+            // rejected batch, drain any sibling in-flight futures so their
+            // `write_bounded` timers cannot expire while unpolled.
+            if matches!(
+                result,
+                Err(ref failure) if failure.kind() == FailureKind::RejectedRecords
+            ) {
+                while let Some(sibling) = in_flight.next().await {
+                    other_in_flight_polled = true;
+                    drained.push_back(sibling);
+                }
+            }
             if let Some(early) = self
                 .handle_bounded_result(
                     run,
@@ -155,7 +184,12 @@ impl<S: Primitives> Driver<S> {
                 )
                 .await
             {
-                self.preserve_delivered_on_quota(&early, delivered_before, delivered);
+                self.preserve_delivered_on_quota(
+                    &early,
+                    delivered_before,
+                    other_in_flight_polled,
+                    delivered,
+                );
                 return Ok(Some(early));
             }
         }
@@ -172,12 +206,14 @@ impl<S: Primitives> Driver<S> {
         &mut self,
         early: &Status,
         delivered_before: u64,
+        other_in_flight_polled: bool,
         delivered: &BTreeMap<String, u64>,
     ) {
         if matches!(
             early,
             Status::Behind { failure, .. } if failure.kind() == FailureKind::QuotaExhausted
         ) && self.delivered_count == delivered_before
+            && !other_in_flight_polled
         {
             self.delivered = Some(delivered.clone());
         }

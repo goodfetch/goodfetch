@@ -228,21 +228,36 @@ impl SftpDestination {
         } else {
             format!("{parent}/.tmp-{filename}-{nonce}")
         };
-        let mut remote = session.create(&tmp_path).await?;
-        for chunk in chunks {
-            if !chunk.is_empty() {
-                remote.write_all(chunk).await.map_err(|err| {
-                    SftpError::Sftp(russh_sftp::client::error::Error::IO(err.to_string()))
-                })?;
+        let mut remote = match session.create(&tmp_path).await {
+            Ok(file) => file,
+            Err(err) => {
+                let _ = session.close().await;
+                return Err(SftpError::Sftp(err));
             }
+        };
+        let write_result: Result<(), SftpError> = async {
+            for chunk in chunks {
+                if !chunk.is_empty() {
+                    remote.write_all(chunk).await.map_err(|err| {
+                        SftpError::Sftp(russh_sftp::client::error::Error::IO(err.to_string()))
+                    })?;
+                }
+            }
+            remote.flush().await.map_err(|err| {
+                SftpError::Sftp(russh_sftp::client::error::Error::IO(err.to_string()))
+            })?;
+            remote.shutdown().await.map_err(|err| {
+                SftpError::Sftp(russh_sftp::client::error::Error::IO(err.to_string()))
+            })?;
+            Ok(())
         }
-        remote.flush().await.map_err(|err| {
-            SftpError::Sftp(russh_sftp::client::error::Error::IO(err.to_string()))
-        })?;
-        remote.shutdown().await.map_err(|err| {
-            SftpError::Sftp(russh_sftp::client::error::Error::IO(err.to_string()))
-        })?;
+        .await;
         drop(remote);
+        if let Err(err) = write_result {
+            let _ = session.remove_file(&tmp_path).await;
+            let _ = session.close().await;
+            return Err(err);
+        }
         let renamed = match session.posix_rename(&tmp_path, &final_path).await {
             Ok(true) => Ok(()),
             Ok(false) => session.rename(&tmp_path, &final_path).await,

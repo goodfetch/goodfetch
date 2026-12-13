@@ -730,14 +730,25 @@ fn prepare_rows_for_write_mode<'a>(
                     rows[prev_idx].valid_to = Some(committed_at);
                 }
             }
-            for (key, first_committed_at) in first_seen {
-                conn.execute(
-                    &format!(
-                        "UPDATE {table_q} SET _goodfetch_valid_to = ?
-                         WHERE _goodfetch_dataset = ? AND _goodfetch_key = ? AND _goodfetch_valid_to IS NULL"
-                    ),
-                    duckdb::params![first_committed_at, dataset, key],
-                )?;
+            if !first_seen.is_empty() {
+                let entries: Vec<(&str, &str)> =
+                    first_seen.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                for chunk in entries.chunks(SQL_IN_CHUNK_SIZE / 2) {
+                    let values_sql = vec!["(?, ?)"; chunk.len()].join(", ");
+                    let sql = format!(
+                        "UPDATE {table_q} AS t
+                         SET _goodfetch_valid_to = v.valid_to
+                         FROM (VALUES {values_sql}) AS v(k, valid_to)
+                         WHERE t._goodfetch_dataset = ? AND t._goodfetch_key = v.k AND t._goodfetch_valid_to IS NULL"
+                    );
+                    let mut params: Vec<DuckValue> = Vec::with_capacity(chunk.len() * 2 + 1);
+                    for (key, first_committed_at) in chunk {
+                        params.push(DuckValue::Text((*key).to_owned()));
+                        params.push(DuckValue::Text((*first_committed_at).to_owned()));
+                    }
+                    params.push(DuckValue::Text(dataset.to_owned()));
+                    conn.execute(&sql, params_from_iter(params))?;
+                }
             }
         }
     }

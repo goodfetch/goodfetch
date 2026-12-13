@@ -158,18 +158,7 @@ impl MongoBackend {
 
         // Validate keys before writing anything so keyed modes route keyless
         // Records straight to dead letters without partial writes.
-        let mut rejected = Vec::new();
-        let mut prepared = Vec::with_capacity(params.records.len());
-        for record in &params.records {
-            match prepare_record(record, params) {
-                Ok(item) => prepared.push(item),
-                Err(reason) => rejected.push(SinkPluginRejectedRecord {
-                    delivery_id: record.delivery_id.clone(),
-                    number: record.number,
-                    reason,
-                }),
-            }
-        }
+        let (prepared, rejected) = prepare_batch(params);
         if !rejected.is_empty() {
             return Ok(SinkPluginDeliverResult {
                 delivered: false,
@@ -1685,26 +1674,48 @@ pub(crate) fn classify_topology(hello_doc: &Document) -> GuaranteeClass {
     }
 }
 
-/// Validates and converts every Record in `params` into a BSON [`Document`],
-/// returning the count of prepared documents and total serialized BSON bytes
-/// (used by MongoDB Sink benchmarks).
+/// Validates and converts every Record in `params` into a [`PreparedRecord`],
+/// collecting any rejected records without performing partial writes.
+fn prepare_batch(
+    params: &SinkPluginDeliverParams,
+) -> (Vec<PreparedRecord>, Vec<SinkPluginRejectedRecord>) {
+    let mut rejected = Vec::new();
+    let mut prepared = Vec::with_capacity(params.records.len());
+    for record in &params.records {
+        match prepare_record(record, params) {
+            Ok(item) => prepared.push(item),
+            Err(reason) => rejected.push(SinkPluginRejectedRecord {
+                delivery_id: record.delivery_id.clone(),
+                number: record.number,
+                reason,
+            }),
+        }
+    }
+    (prepared, rejected)
+}
+
+/// Benchmark entrypoint that exercises the same batch preparation path as
+/// [`MongoBackend::deliver`] and serializes every prepared [`Document`] to
+/// BSON bytes.
 ///
 /// # Errors
 ///
 /// Returns the first validation or BSON conversion error message.
+#[doc(hidden)]
 pub fn prepare_batch_documents(params: &SinkPluginDeliverParams) -> Result<(usize, usize), String> {
-    let mut prepared_count = 0_usize;
+    let (prepared, rejected) = prepare_batch(params);
+    if let Some(first) = rejected.into_iter().next() {
+        return Err(first.reason);
+    }
     let mut total_bson_bytes = 0_usize;
-    for record in &params.records {
-        let prepared = prepare_record(record, params)?;
-        total_bson_bytes += prepared
+    for item in &prepared {
+        total_bson_bytes += item
             .document
             .to_vec()
             .map_err(|err| format!("BSON serialization failed: {err}"))?
             .len();
-        prepared_count += 1;
     }
-    Ok((prepared_count, total_bson_bytes))
+    Ok((prepared.len(), total_bson_bytes))
 }
 
 struct PreparedRecord {

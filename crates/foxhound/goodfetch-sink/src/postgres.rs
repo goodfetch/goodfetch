@@ -12,7 +12,7 @@
 //! translation) kept together so the steady-state planner and live executor
 //! share one SQL shape and round-trip invariant.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
@@ -96,7 +96,6 @@ pub struct PostgresSink {
     schema: Option<TableSchema>,
     schema_applied_for: BTreeMap<String, bool>,
     last_batch_round_trips: u64,
-    total_write_round_trips: u64,
 }
 
 impl fmt::Debug for PostgresSink {
@@ -151,7 +150,6 @@ impl PostgresSink {
             schema: None,
             schema_applied_for: BTreeMap::new(),
             last_batch_round_trips: 0,
-            total_write_round_trips: 0,
         })
     }
 
@@ -160,12 +158,6 @@ impl PostgresSink {
     #[must_use]
     pub const fn last_batch_round_trips(&self) -> u64 {
         self.last_batch_round_trips
-    }
-
-    /// Cumulative SQL round trips executed across all `write` calls on this Sink.
-    #[must_use]
-    pub const fn total_write_round_trips(&self) -> u64 {
-        self.total_write_round_trips
     }
 
     /// Creates a new PostgreSQL (or Supabase direct) Sink targeting `table`
@@ -442,7 +434,6 @@ impl PostgresSink {
         {
             tx.rollback().await?;
             self.last_batch_round_trips = round_trips;
-            self.total_write_round_trips = self.total_write_round_trips.saturating_add(round_trips);
             return Ok(Written::Superseded {
                 run_epoch: superseded,
             });
@@ -489,7 +480,6 @@ impl PostgresSink {
 
         tx.commit().await?;
         self.last_batch_round_trips = round_trips;
-        self.total_write_round_trips = self.total_write_round_trips.saturating_add(round_trips);
         self.schema = Some(working_schema);
         self.schema_applied_for = working_applied;
         Ok(Written::Delivered)
@@ -1015,13 +1005,7 @@ async fn insert_rows_batched(
         return Ok(false);
     }
 
-    let user_cols: Vec<(&str, ColumnType)> = rows
-        .iter()
-        .flat_map(|p| p.row.columns.keys().map(String::as_str))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|col| (col, schema.column_type(col).unwrap_or(ColumnType::Text)))
-        .collect();
+    let user_cols = schema.columns();
 
     let has_history_close = mode == WriteMode::History && !close_keys.is_empty();
     let table_q = quote_ident(table);
@@ -1199,84 +1183,6 @@ fn append_on_conflict_clause(sql: &mut String, mode: WriteMode, user_cols: &[(&s
     }
 }
 
-/// Result of planning a steady-state batched PostgreSQL write (used by
-/// benchmarks and `F6.postgres_round_trips_per_batch` counted-work checks).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BatchSqlPlan {
-    /// Total SQL round trips inside the transaction for this batch (fence +
-    /// batched delivery-log `UNNEST` + batched data `UNNEST`, always `<= 3` in
-    /// steady state regardless of batch size).
-    pub round_trips: u64,
-    /// Number of surviving rows after intra-batch deduplication.
-    pub deduplicated_rows: usize,
-    /// Generated batched `UNNEST` SQL statement for the surviving rows.
-    pub sql: String,
-}
-
-/// Plans the steady-state SQL statements that [`PostgresSink::write_async`]
-/// executes for `batch` (using the exact same schema preparation, intra-batch
-/// conflict-key deduplication, and `UNNEST` SQL builder as live delivery).
-///
-/// # Errors
-///
-/// [`PostgresError::RejectedRecord`] if any Record violates `contract` or
-/// lacks a required key under a keyed `mode`.
-pub fn plan_steady_state_batch(
-    table: &str,
-    mode: WriteMode,
-    contract: SchemaContract,
-    flatten: bool,
-    schema: &mut TableSchema,
-    schema_applied_for: &mut BTreeMap<String, bool>,
-    batch: &Batch,
-) -> Result<BatchSqlPlan, PostgresError> {
-    let (prepared_records, pending_changes) = schema
-        .prepare_batch(schema_applied_for, batch, mode, contract, flatten)
-        .map_err(PostgresError::RejectedRecord)?;
-    let mut round_trips = 1_u64; // check_and_bump_fence
-    if !pending_changes.is_empty() {
-        round_trips += 1;
-        if mode == WriteMode::Replace {
-            round_trips += 1;
-        }
-    }
-    if prepared_records.is_empty() {
-        return Ok(BatchSqlPlan {
-            round_trips,
-            deduplicated_rows: 0,
-            sql: String::new(),
-        });
-    }
-    round_trips += 1; // admit_delivery_log_batch (UNNEST)
-    let admitted: HashSet<String> = prepared_records
-        .iter()
-        .map(|(record, _)| record.delivery_id.as_str().to_owned())
-        .collect();
-    let (rows, close_keys, _) = prepare_pg_rows(mode, &prepared_records, &admitted);
-    if rows.is_empty() {
-        return Ok(BatchSqlPlan {
-            round_trips,
-            deduplicated_rows: 0,
-            sql: String::new(),
-        });
-    }
-    let user_cols: Vec<(&str, ColumnType)> = rows
-        .iter()
-        .flat_map(|p| p.row.columns.keys().map(String::as_str))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|col| (col, schema.column_type(col).unwrap_or(ColumnType::Text)))
-        .collect();
-    let has_history_close = mode == WriteMode::History && !close_keys.is_empty();
-    let sql = build_unnest_insert_sql(&quote_ident(table), mode, &user_cols, has_history_close);
-    round_trips += 1; // insert_rows_batched (UNNEST)
-    Ok(BatchSqlPlan {
-        round_trips,
-        deduplicated_rows: rows.len(),
-        sql,
-    })
-}
-
 /// Translates [`PostgresError`] into the driver's [`Failure`] (ADR 0127).
 pub fn map_postgres_error(error: PostgresError) -> Failure {
     match error {
@@ -1359,5 +1265,34 @@ mod tests {
         let rendered = format!("{sink:?}");
         assert!(!rendered.contains("super-secret-pg-pass"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn unnest_upsert_sql_is_invariant_across_sparse_column_subsets() {
+        let mut schema = TableSchema::default();
+        let _ = schema.prepare_record(
+            &serde_json::json!({ "sku": "K1", "price": 10, "note": "initial", "tag": "a" }),
+            SchemaContract::Evolve,
+            false,
+        );
+        let cols_full = schema.columns();
+        let sql_full = build_unnest_insert_sql("\"items\"", WriteMode::Upsert, &cols_full, false);
+
+        // Even after preparing a sparse record that omits `note` and `tag`,
+        // `schema.columns()` produces the exact same SQL statement so
+        // `self.statements` stays O(1) bounded and Upsert semantics stay
+        // batch-boundary-invariant.
+        let _ = schema.prepare_record(
+            &serde_json::json!({ "sku": "K1", "price": 20 }),
+            SchemaContract::Evolve,
+            false,
+        );
+        let cols_sparse = schema.columns();
+        let sql_sparse =
+            build_unnest_insert_sql("\"items\"", WriteMode::Upsert, &cols_sparse, false);
+
+        assert_eq!(sql_sparse, sql_full);
+        assert!(sql_sparse.contains("\"note\" = EXCLUDED.\"note\""));
+        assert!(sql_sparse.contains("\"tag\" = EXCLUDED.\"tag\""));
     }
 }

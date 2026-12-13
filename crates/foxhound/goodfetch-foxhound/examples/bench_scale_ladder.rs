@@ -1,9 +1,9 @@
 //! On-demand Layer 3 Foxhound crawl scale ladder across ADR 0025's
 //! `1 / 8 / 64 / 256` page scale tiers (Spec #4663 / Ticket #4707).
 //!
-//! Run smoke check (`1 / 8 / 64 / 256` pages in-memory):
+//! Run smoke check (`1 / 8 / 64` pages in-memory):
 //!   `cargo run -p goodfetch-foxhound --example bench_scale_ladder -- --smoke`
-//! Run full scale ladder:
+//! Run full scale ladder (`1 / 8 / 64 / 256` pages in-memory):
 //!   `cargo run --release -p goodfetch-foxhound --example bench_scale_ladder`
 
 #![expect(
@@ -15,7 +15,7 @@
     reason = "on-demand benchmark prints one JSON result object to stdout"
 )]
 
-#[path = "bench_harness/mod.rs"]
+#[path = "support/bench_harness.rs"]
 mod bench_harness;
 
 use std::collections::BTreeMap;
@@ -145,7 +145,7 @@ fn run_scale_rung(pages: usize) -> Value {
         },
     });
 
-    let rt = tokio::runtime::Builder::new_current_thread()
+    let rt = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
         .expect("invariant: tokio runtime");

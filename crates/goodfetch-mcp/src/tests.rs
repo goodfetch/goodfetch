@@ -4437,3 +4437,87 @@ fn tools_list_with_stale_meta_version_returns_unsupported_protocol_version() {
         "reply: {reply}"
     );
 }
+
+/// MCP `error_tool_result` projects `session_persistence_failed` as a
+/// non-retryable `unavailable` tool error preserving `input_dispatched`,
+/// `recovery_confirmed`, `stage`, and `saved_identity_retained`, distinct from
+/// pre-input refusals (`session_not_savable`, `domain_not_allowed`; #4785).
+#[test]
+fn session_persistence_failed_projects_in_mcp_without_retry_flag() {
+    use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::session::{
+        DOMAIN_NOT_ALLOWED, SESSION_NOT_SAVABLE, SESSION_PERSISTENCE_FAILED,
+        SessionPersistenceFailedDetails, SessionPersistenceStage,
+    };
+
+    let details = SessionPersistenceFailedDetails {
+        session_id: SessionId("run-1/session-1".to_owned()),
+        operation: "page.mouse.click".to_owned(),
+        stage: SessionPersistenceStage::Capture,
+        input_dispatched: true,
+        recovery_confirmed: false,
+        saved_identity_retained: Some("acct-main".to_owned()),
+        fix: "Do not repeat `page.mouse.click`; verify the outcome at the site.".to_owned(),
+    };
+    let details_map = serde_json::to_value(&details)
+        .unwrap()
+        .as_object()
+        .cloned()
+        .unwrap();
+    let error = ErrorObject {
+        code: SESSION_PERSISTENCE_FAILED.group.json_rpc_class(),
+        message: "Session state persistence failed after `page.mouse.click`.".to_owned(),
+        data: ErrorData {
+            code: SESSION_PERSISTENCE_FAILED.name.to_owned(),
+            retryable: SESSION_PERSISTENCE_FAILED.retryable,
+            details: details_map,
+        },
+    };
+
+    let tool_result = crate::projection::error_tool_result(&error, Some("page.mouse.click"));
+    assert_eq!(tool_result.is_error, Some(true));
+    let structured = tool_result
+        .structured_content
+        .as_ref()
+        .expect("structuredContent present");
+    assert_eq!(structured["code"], "session_persistence_failed");
+    assert_eq!(structured["group"], "unavailable");
+    assert_eq!(structured["retryable"], false);
+    assert_eq!(structured["stage"], "capture");
+    assert_eq!(structured["input_dispatched"], true);
+    assert_eq!(structured["recovery_confirmed"], false);
+    assert_eq!(structured["saved_identity_retained"], "acct-main");
+    let first_text = tool_result.content[0]
+        .as_text()
+        .expect("text content block");
+    assert!(
+        first_text
+            .text
+            .starts_with("Do not repeat `page.mouse.click`;"),
+        "fix must lead text block: {}",
+        first_text.text
+    );
+
+    // Pre-input refusals stay distinct under their own codes and groups.
+    let refusal = ErrorObject {
+        code: DOMAIN_NOT_ALLOWED.group.json_rpc_class(),
+        message: "Domain refused before input.".to_owned(),
+        data: ErrorData {
+            code: DOMAIN_NOT_ALLOWED.name.to_owned(),
+            retryable: DOMAIN_NOT_ALLOWED.retryable,
+            details: serde_json::Map::new(),
+        },
+    };
+    let refusal_result =
+        crate::projection::error_tool_result(&refusal, Some("session.add_cookies"));
+    assert_eq!(
+        refusal_result.structured_content.as_ref().unwrap()["code"],
+        "domain_not_allowed"
+    );
+    assert_eq!(
+        refusal_result.structured_content.as_ref().unwrap()["group"],
+        "refused"
+    );
+    assert_ne!(SESSION_NOT_SAVABLE.name, SESSION_PERSISTENCE_FAILED.name);
+}

@@ -203,3 +203,77 @@ fn a_run_report_exits_by_how_its_run_ended(
         exit
     );
 }
+
+/// `session_persistence_failed` projects on the CLI as a non-retryable
+/// `unavailable` failure preserving post-input delivery evidence, distinct
+/// from pre-input refusals (`session_not_savable`, `domain_not_allowed`,
+/// `secret_input_refused`; Spec #4748 / #4785).
+#[test]
+fn session_persistence_failed_projects_non_retryable_distinct_from_pre_input_refusals() {
+    use goodfetch_engine::CallError;
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::session::{
+        DOMAIN_NOT_ALLOWED, SESSION_NOT_SAVABLE, SESSION_PERSISTENCE_FAILED,
+        SessionPersistenceFailedDetails, SessionPersistenceStage,
+    };
+    use goodfetch_protocol::secrets::SECRET_INPUT_REFUSED;
+
+    let details = SessionPersistenceFailedDetails {
+        session_id: SessionId("run-1/session-1".to_owned()),
+        operation: "page.mouse.click".to_owned(),
+        stage: SessionPersistenceStage::Storage,
+        input_dispatched: true,
+        recovery_confirmed: false,
+        saved_identity_retained: Some("acct-main".to_owned()),
+        fix: "Do not automatically repeat `page.mouse.click`; verify the outcome at the site."
+            .to_owned(),
+    };
+    let wire = CallError::new(
+        &SESSION_PERSISTENCE_FAILED,
+        "Session state persistence failed after `page.mouse.click`.",
+        &details,
+    )
+    .to_error_object();
+
+    assert_eq!(
+        of_error(&wire.data.code, super::group(&wire)),
+        ErrorGroup::Unavailable.exit_code()
+    );
+    let projected = super::super::output::command_failed(wire, Some("page.mouse.click"));
+    assert_eq!(projected.error.code, "session_persistence_failed");
+    assert_eq!(projected.error.group, ErrorGroup::Unavailable);
+    assert!(!projected.error.retryable);
+    assert_eq!(projected.error.details["stage"], "storage");
+    assert_eq!(projected.error.details["input_dispatched"], true);
+    assert_eq!(projected.error.details["recovery_confirmed"], false);
+    assert_eq!(
+        projected.error.details["saved_identity_retained"],
+        "acct-main"
+    );
+
+    // Pre-input refusals stay under their distinct groups and exit codes.
+    assert_eq!(
+        (
+            SESSION_NOT_SAVABLE.group,
+            SESSION_NOT_SAVABLE.retryable,
+            of_error(SESSION_NOT_SAVABLE.name, SESSION_NOT_SAVABLE.group)
+        ),
+        (ErrorGroup::Program, false, ErrorGroup::Program.exit_code())
+    );
+    assert_eq!(
+        (
+            DOMAIN_NOT_ALLOWED.group,
+            DOMAIN_NOT_ALLOWED.retryable,
+            of_error(DOMAIN_NOT_ALLOWED.name, DOMAIN_NOT_ALLOWED.group)
+        ),
+        (ErrorGroup::Refused, false, ErrorGroup::Refused.exit_code())
+    );
+    assert_eq!(
+        (
+            SECRET_INPUT_REFUSED.group,
+            SECRET_INPUT_REFUSED.retryable,
+            of_error(SECRET_INPUT_REFUSED.name, SECRET_INPUT_REFUSED.group)
+        ),
+        (ErrorGroup::Refused, false, ErrorGroup::Refused.exit_code())
+    );
+}

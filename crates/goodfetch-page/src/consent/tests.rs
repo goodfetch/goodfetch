@@ -950,6 +950,11 @@ fn settled_waits_for_accepted_outcome_audit_and_consent_items_before_verdict_res
             !recorded_consent.is_empty(),
             "expected consent-set cookie diff to be recorded before verdict resolved"
         );
+        assert!(
+            !recorded_consent.has_unconfirmed_scope()
+                && recorded_consent.is_verified("consent.test"),
+            "expected verified consent scope after successful post-accept snapshot"
+        );
         drop(recorded_consent);
 
         h.finish().await;
@@ -1045,10 +1050,17 @@ fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
             }),
             "expected consent_wall_accepted Audit entry despite snapshot timeout: {entries:?}"
         );
+        let consent_state = h.accepted_consent.lock().await;
         assert!(
-            h.accepted_consent.lock().await.is_empty(),
+            consent_state.is_empty(),
             "expected consent-item diff to be skipped when post-accept snapshot times out"
         );
+        assert!(
+            consent_state.has_unconfirmed_scope()
+                && consent_state.unconfirmed_domains().contains("consent.test"),
+            "expected consent scope to be marked unconfirmed when post-accept snapshot times out (#4785)"
+        );
+        drop(consent_state);
 
         h.finish().await;
     });

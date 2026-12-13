@@ -383,3 +383,370 @@ fn a_record_holding_a_resolved_secret_value_is_kept_with_its_placeholder() {
         )
     );
 }
+
+/// What one in-memory code-free crawl run with `extraction.removal_share: "exact"`
+/// produced: report, Audit JSONL, extracted Markdown by URL, per-Record Provenance,
+/// trace Provenance lines, and F1 counted-work metrics (#4887).
+struct CleanedCrawlOutcome {
+    report: Value,
+    audit_jsonl: String,
+    markdown_by_url: std::collections::BTreeMap<String, String>,
+    record_provenances: Vec<Value>,
+    trace_provenance: Vec<Value>,
+    parses: u64,
+    readability_runs: u64,
+    share_readability_runs: u64,
+    tree_copies: u64,
+    analysis_handoffs: u64,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in-memory integration test reads its own run file and trace file after the engine exits (ADR 0140)"
+)]
+fn run_cleaned_exact_crawl(
+    run_id: &str,
+    logs_provenance: bool,
+    block_classification: bool,
+) -> CleanedCrawlOutcome {
+    use goodfetch_counted_work::Row;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::metrics::Metrics;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+    use goodfetch_memory_site::{MemorySite, Page};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{ProductVersion, Surface};
+    use goodfetch_test_client::Hello;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let page_html = |title: &str, body: &str, next: Option<&str>| {
+        let link = next
+            .map(|href| format!(r#"<p><a href="{href}">Next article</a></p>"#))
+            .unwrap_or_default();
+        Page::html(format!(
+            "<!doctype html><html><head><title>{title}</title></head><body>\
+             <article><h1>{title}</h1>\
+             <div class=\"ad--banner\"><p>Promotional banner text removed by EasyList cosmetic rules.</p></div>\
+             <p>{body}</p>\
+             <p>Second detailed paragraph with enough readable text so main content extraction stays non-empty and stable across every page.</p>\
+             {link}</article></body></html>"
+        ))
+    };
+
+    let env = TestEnv::new();
+    let tiers = MemorySite::new(move |url| match url.path() {
+        "/" => page_html(
+            "Seed Article",
+            "Seed article body describing coastal winds and braided lines in clear detail.",
+            Some("/p1"),
+        ),
+        "/p1" => page_html(
+            "Page One",
+            "First page body discussing bridle knots, tension checks, and light air launch angles.",
+            Some("/p2"),
+        ),
+        "/p2" => page_html(
+            "Page Two",
+            "Second page body covering reel selection, line wear, and steady ridge flying.",
+            Some("/p3"),
+        ),
+        "/p3" => page_html(
+            "Page Three",
+            "Third page body summarizing storage care, salt rinses, and seasonal maintenance.",
+            None,
+        ),
+        _ => Page::not_found(),
+    })
+    .tiers();
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(tiers);
+    let engine = Engine::new(identity, &composition)
+        .unwrap()
+        .with_metrics(metrics);
+    let (report, audit_jsonl) = goodfetch_test_support::runtime().block_on(async {
+        let dependencies = Dependencies {
+            environment: std::collections::BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let clock = Clock::paused(env.start_time());
+        let _subscriber =
+            tracing::subscriber::set_default(goodfetch_test_support::subscriber(move || {
+                clock.wall()
+            }));
+        let (network, dialer) = transport::in_memory();
+        let client = async {
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = BufReader::new(reader).lines();
+            let send = async |writer: &mut transport::ConnectionWriter, message: &Value| {
+                writer
+                    .write_all(message.to_string().as_bytes())
+                    .await
+                    .unwrap();
+                writer.write_all(b"\n").await.unwrap();
+            };
+            send(
+                &mut writer,
+                &Hello::needing(Product::Foxhound)
+                    .id("hello")
+                    .surface(Surface::Rust)
+                    .with(|params| params.product_version = version.clone())
+                    .message(),
+            )
+            .await;
+            send(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "start",
+                    "method": "crawl.start",
+                    "params": {
+                        "run_id": run_id,
+                        "seeds": [{ "url": "https://kites.test/", "label": "page" }],
+                        "datasets": [],
+                        "extraction": {
+                            "formats": { "markdown": true },
+                            "follow": "scope",
+                        },
+                        "settings": {
+                            "dataset": { "records": true },
+                            "extraction": { "removal_share": "exact" },
+                            "provenance": { "log": logs_provenance },
+                            "frontier": { "learning": false },
+                            "fetch": {
+                                "tier": "http",
+                                "block_classification": block_classification,
+                            },
+                            "politeness": { "domain": { "delay": 0 } },
+                            "crawl": { "handler": { "concurrency": 1 } },
+                        },
+                    },
+                }),
+            )
+            .await;
+
+            let mut report = Value::Null;
+            let mut audit_jsonl = String::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let id = message["id"].as_str().unwrap_or_default();
+                if id == "start" {
+                    assert!(message.get("result").is_some(), "{message}");
+                    send(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": "finish",
+                            "method": "run.finish",
+                            "params": { "run_id": run_id },
+                        }),
+                    )
+                    .await;
+                } else if id == "finish" {
+                    assert!(message.get("result").is_some(), "{message}");
+                    report = message["result"].clone();
+                    send(
+                        &mut writer,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": "audit",
+                            "method": "audit.export",
+                            "params": {},
+                        }),
+                    )
+                    .await;
+                } else if id == "audit" {
+                    assert!(message.get("result").is_some(), "{message}");
+                    audit_jsonl = serde_json::to_string(&message["result"]["entries"]).unwrap();
+                    break;
+                }
+            }
+            writer.shutdown().await.unwrap();
+            while let Ok(Some(_)) = lines.next_line().await {}
+            (report, audit_jsonl)
+        };
+        let (served, done) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            client
+        );
+        served.unwrap();
+        done
+    });
+
+    let connection = run_file(&env, run_id);
+    let mut statement = connection
+        .prepare("SELECT data, provenance FROM records WHERE dataset = 'pages' ORDER BY number")
+        .unwrap();
+    let mut markdown_by_url = std::collections::BTreeMap::new();
+    let mut record_provenances = Vec::new();
+    for row in statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+    {
+        let (data_text, prov_text) = row.unwrap();
+        let data: Value = serde_json::from_str(&data_text).unwrap();
+        let prov: Value = serde_json::from_str(&prov_text).unwrap();
+        let url = data["url"].as_str().unwrap().to_owned();
+        let markdown = data["markdown"].as_str().unwrap().to_owned();
+        markdown_by_url.insert(url, markdown);
+        record_provenances.push(prov);
+    }
+
+    let trace_path = HomeLayout::of(env.home())
+        .run_trace(run_id, goodfetch_protocol::home::RUN_TRACE_PROVENANCE);
+    let trace_provenance = std::fs::read_to_string(trace_path)
+        .map(|text| {
+            text.lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    CleanedCrawlOutcome {
+        report,
+        audit_jsonl,
+        markdown_by_url,
+        record_provenances,
+        trace_provenance,
+        parses: work.read(Row::PageParses),
+        readability_runs: work.read(Row::PageReadabilityRuns),
+        share_readability_runs: work.read(Row::PageShareReadabilityRuns),
+        tree_copies: work.read(Row::PageTreeCopies),
+        analysis_handoffs: work.read(Row::PageAnalysisHandoffs),
+    }
+}
+
+/// With `extraction.removal_share: "exact"`, `formats: { markdown: true }`, and
+/// `dataset.records: true`, turning `provenance.log` off delivers identical
+/// cleaned Markdown and retains per-Record Provenance while skipping the exact
+/// untouched-page read (`F1.share_readability_runs == 0`) and `formats` trace
+/// assembly, preserving Audit events, warnings, Verdict, and independent
+/// `fetch.block_classification` behavior (#4887).
+///
+/// Covers: setting:provenance.log, setting:extraction.removal_share, setting:dataset.records, setting:fetch.block_classification
+#[test]
+fn provenance_log_off_skips_exact_share_and_trace_while_delivering_cleaned_markdown() {
+    fn warning_codes(report: &Value) -> Vec<&str> {
+        report["warnings"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|w| w["code"].as_str()).collect())
+            .unwrap_or_default()
+    }
+    fn weakened_keys(report: &Value) -> Vec<&str> {
+        report["weakened"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|s| s["key"].as_str()).collect())
+            .unwrap_or_default()
+    }
+    fn verdict_reasons(report: &Value) -> Vec<&str> {
+        report["verdict_reasons"]
+            .as_array()
+            .map(|list| list.iter().filter_map(|r| r["code"].as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    let log_on = run_cleaned_exact_crawl("exact-log-on", true, true);
+    let log_off = run_cleaned_exact_crawl("exact-log-off", false, true);
+    let log_and_block_off = run_cleaned_exact_crawl("exact-log-block-off", false, false);
+
+    assert_eq!(log_on.report["requests"]["succeeded"], json!(4));
+    assert_eq!(log_on.report["verdict"], json!("verified"));
+    assert_eq!(log_on.markdown_by_url.len(), 4);
+    assert_eq!(log_on.record_provenances.len(), 4);
+    for (url, md) in &log_on.markdown_by_url {
+        assert!(
+            !md.trim().is_empty(),
+            "expected non-empty markdown for {url}"
+        );
+        assert!(
+            !md.contains("Promotional banner text"),
+            "cosmetic rule must remove .ad--banner on {url}: {md}"
+        );
+    }
+    let formats_entries: Vec<&Value> = log_on
+        .trace_provenance
+        .iter()
+        .filter(|entry| entry["action"] == "formats")
+        .collect();
+    assert_eq!(
+        formats_entries.len(),
+        4,
+        "logging on must emit 4 formats Provenance entries: {:?}",
+        log_on.trace_provenance
+    );
+    for entry in &formats_entries {
+        assert_eq!(entry["share_measure"], json!("exact"), "{entry}");
+        assert!(
+            entry["removed"]
+                .as_array()
+                .is_some_and(|removed| !removed.is_empty()),
+            "expected cosmetic removal recorded in {entry}"
+        );
+    }
+    assert_eq!(
+        log_on.share_readability_runs, 4,
+        "exact share with provenance.log=true must run 4 untouched-page readability reads"
+    );
+
+    // Logging off: identical cleaned Markdown and retained per-Record Provenance,
+    // zero exact-share readability reads, zero trace provenance entries, fewer tree copies.
+    assert_eq!(log_off.report["requests"]["succeeded"], json!(4));
+    assert_eq!(log_off.report["verdict"], json!("verified"));
+    assert_eq!(log_off.markdown_by_url, log_on.markdown_by_url);
+    assert_eq!(log_off.record_provenances.len(), 4);
+    assert!(
+        log_off.trace_provenance.is_empty(),
+        "provenance.log=false must emit no trace provenance lines: {:?}",
+        log_off.trace_provenance
+    );
+    assert_eq!(
+        log_off.share_readability_runs, 0,
+        "provenance.log=false must skip ShareMeasure::Exact extra untouched-page reads"
+    );
+    assert_eq!(log_off.readability_runs, log_on.readability_runs);
+    assert_eq!(log_off.analysis_handoffs, log_on.analysis_handoffs);
+    assert!(
+        log_off.parses + log_off.tree_copies < log_on.parses + log_on.tree_copies,
+        "provenance.log=false must avoid exact-share extra parse/tree copy (off: parses={}, copies={}; on: parses={}, copies={})",
+        log_off.parses,
+        log_off.tree_copies,
+        log_on.parses,
+        log_on.tree_copies
+    );
+    assert!(warning_codes(&log_off.report).contains(&"provenance_off"));
+    assert!(!warning_codes(&log_off.report).contains(&"records_off"));
+    assert!(!warning_codes(&log_off.report).contains(&"block_classification_off"));
+    assert!(weakened_keys(&log_off.report).contains(&"provenance.log"));
+    assert!(log_off.audit_jsonl.contains("provenance.log"));
+
+    // Independent block_classification=false flips Verdict to needs_review while
+    // keeping provenance_off warning and cleaned Markdown delivery intact.
+    assert_eq!(log_and_block_off.report["requests"]["succeeded"], json!(4));
+    assert_eq!(log_and_block_off.report["verdict"], json!("needs_review"));
+    assert!(verdict_reasons(&log_and_block_off.report).contains(&"fetch.block_classification"));
+    assert!(warning_codes(&log_and_block_off.report).contains(&"provenance_off"));
+    assert!(warning_codes(&log_and_block_off.report).contains(&"block_classification_off"));
+    assert_eq!(log_and_block_off.markdown_by_url, log_on.markdown_by_url);
+    assert_eq!(log_and_block_off.share_readability_runs, 0);
+}

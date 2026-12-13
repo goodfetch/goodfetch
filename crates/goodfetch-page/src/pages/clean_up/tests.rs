@@ -49,14 +49,14 @@ fn read_measured(request: Value, measure: ShareMeasure) -> (usize, Option<Value>
         (&document, None),
         Serialization::Served,
         request,
-        (&counted, measure),
+        (&counted, Some(measure)),
         (None, &hidden),
         &goodfetch_counted_work::CountedWork::default(),
     );
 
     (
         reported.try_iter().count(),
-        done.map(|done| done.entry(&PageId("page-1".to_owned()), None)),
+        done.and_then(|done| done.entry(&PageId("page-1".to_owned()), None)),
     )
 }
 
@@ -176,7 +176,7 @@ fn a_browser_pages_formats_read_parses_its_serialization_once_with_every_format(
         (&document, None),
         Serialization::Dom,
         request,
-        (Chosen::default().extractor(), ShareMeasure::default()),
+        (Chosen::default().extractor(), Some(ShareMeasure::default())),
         (None, &hidden),
         &work,
     );
@@ -184,7 +184,8 @@ fn a_browser_pages_formats_read_parses_its_serialization_once_with_every_format(
     assert_eq!(work.read(goodfetch_counted_work::Row::PageParses), 1);
     assert!(!formats.html.unwrap().contains("ad-slot"));
     let done = done.unwrap();
-    assert_eq!(done.removed.len(), 1);
+    let entry = done.entry(&PageId("page-all".to_owned()), None).unwrap();
+    assert_eq!(entry["removed"].as_array().map(Vec::len), Some(1));
     let removed_fields: Vec<&str> = done.removed_fields().names().collect();
     assert_eq!(
         removed_fields,
@@ -222,7 +223,7 @@ fn removal_report_lists_cleaned_fields_only_when_elements_were_removed() {
         (&document, None),
         Serialization::Dom,
         request,
-        (Chosen::default().extractor(), ShareMeasure::default()),
+        (Chosen::default().extractor(), Some(ShareMeasure::default())),
         (None, &hidden),
         &work,
     );
@@ -233,7 +234,7 @@ fn removal_report_lists_cleaned_fields_only_when_elements_were_removed() {
         (&document, None),
         Serialization::Dom,
         request,
-        (Chosen::default().extractor(), ShareMeasure::default()),
+        (Chosen::default().extractor(), Some(ShareMeasure::default())),
         (None, &[]),
         &work,
     );
@@ -312,13 +313,14 @@ fn estimate_default_misses_loss_from_removed_shadow_slot_hiding_article() {
         (&document, None),
         Serialization::Dom,
         request,
-        (&est_extractor, ShareMeasure::default()),
+        (&est_extractor, Some(ShareMeasure::default())),
         (None, &hidden),
         &est_work,
     );
     let est_entry = est_read
         .unwrap()
-        .entry(&PageId("page-slot-est".to_owned()), None);
+        .entry(&PageId("page-slot-est".to_owned()), None)
+        .unwrap();
 
     assert_eq!(est_formats.markdown.as_deref(), Some(""));
     assert_eq!(est_runs_rx.try_iter().count(), 0);
@@ -353,13 +355,14 @@ fn estimate_default_misses_loss_from_removed_shadow_slot_hiding_article() {
         (&document, None),
         Serialization::Dom,
         request,
-        (&exact_extractor, ShareMeasure::Exact),
+        (&exact_extractor, Some(ShareMeasure::Exact)),
         (None, &hidden),
         &exact_work,
     );
     let exact_entry = exact_read
         .unwrap()
-        .entry(&PageId("page-slot-exact".to_owned()), None);
+        .entry(&PageId("page-slot-exact".to_owned()), None)
+        .unwrap();
 
     assert_eq!(exact_runs_rx.try_iter().count(), 1);
     assert_eq!(
@@ -399,13 +402,14 @@ fn estimate_default_overstates_loss_when_unrelated_banner_is_removed() {
         (&document, None),
         Serialization::Served,
         request,
-        (Chosen::default().extractor(), ShareMeasure::default()),
+        (Chosen::default().extractor(), Some(ShareMeasure::default())),
         (None, &hidden),
         &goodfetch_counted_work::CountedWork::default(),
     );
     let est_entry = est_read
         .unwrap()
-        .entry(&PageId("page-banner-est".to_owned()), None);
+        .entry(&PageId("page-banner-est".to_owned()), None)
+        .unwrap();
     assert_eq!(est_entry["share_measure"], json!("estimate"));
     assert!(
         est_entry["share"].as_f64() > Some(0.20),
@@ -417,13 +421,14 @@ fn estimate_default_overstates_loss_when_unrelated_banner_is_removed() {
         (&document, None),
         Serialization::Served,
         request,
-        (Chosen::default().extractor(), ShareMeasure::Exact),
+        (Chosen::default().extractor(), Some(ShareMeasure::Exact)),
         (None, &hidden),
         &goodfetch_counted_work::CountedWork::default(),
     );
     let exact_entry = exact_read
         .unwrap()
-        .entry(&PageId("page-banner-exact".to_owned()), None);
+        .entry(&PageId("page-banner-exact".to_owned()), None)
+        .unwrap();
     assert_eq!(exact_entry["share_measure"], json!("exact"));
     assert!(
         exact_entry["main_content"]["before"].as_u64() > Some(100),
@@ -467,11 +472,14 @@ fn exact_compares_selected_extractor_lengths_at_boundary_missing_and_equal_words
         (&page, None),
         Serialization::Served,
         text_req,
-        (&exact_20, ShareMeasure::Exact),
+        (&exact_20, Some(ShareMeasure::Exact)),
         (None, &hidden),
         &goodfetch_counted_work::CountedWork::default(),
     );
-    let entry_20 = read_20.unwrap().entry(&PageId("p-20".to_owned()), None);
+    let entry_20 = read_20
+        .unwrap()
+        .entry(&PageId("p-20".to_owned()), None)
+        .unwrap();
     assert_eq!(rx.try_iter().count(), 2);
     assert_eq!(
         (
@@ -498,11 +506,14 @@ fn exact_compares_selected_extractor_lengths_at_boundary_missing_and_equal_words
         (&page, None),
         Serialization::Served,
         text_req,
-        (&over_20, ShareMeasure::Exact),
+        (&over_20, Some(ShareMeasure::Exact)),
         (None, &hidden),
         &goodfetch_counted_work::CountedWork::default(),
     );
-    let entry_over = read_over.unwrap().entry(&PageId("p-over".to_owned()), None);
+    let entry_over = read_over
+        .unwrap()
+        .entry(&PageId("p-over".to_owned()), None)
+        .unwrap();
     assert_eq!(rx.try_iter().count(), 2);
     assert_eq!(
         entry_over["main_content"],
@@ -538,11 +549,14 @@ fn exact_handles_missing_measurements_and_equal_length_different_words() {
         (&page, None),
         Serialization::Served,
         text_req,
-        (&no_removal, ShareMeasure::Exact),
+        (&no_removal, Some(ShareMeasure::Exact)),
         (None, &[]),
         &goodfetch_counted_work::CountedWork::default(),
     );
-    let entry_none = read_none.unwrap().entry(&PageId("p-none".to_owned()), None);
+    let entry_none = read_none
+        .unwrap()
+        .entry(&PageId("p-none".to_owned()), None)
+        .unwrap();
     assert_eq!(rx.try_iter().count(), 1);
     assert_eq!(
         (
@@ -572,13 +586,14 @@ fn exact_handles_missing_measurements_and_equal_length_different_words() {
         (&empty_doc, None),
         Serialization::Served,
         text_req,
-        (&missing_mc, ShareMeasure::Exact),
+        (&missing_mc, Some(ShareMeasure::Exact)),
         (None, &hidden),
         &goodfetch_counted_work::CountedWork::default(),
     );
     let entry_missing = read_missing
         .unwrap()
-        .entry(&PageId("p-missing".to_owned()), None);
+        .entry(&PageId("p-missing".to_owned()), None)
+        .unwrap();
     assert_eq!(
         (
             &entry_missing["main_content"],
@@ -618,11 +633,14 @@ fn exact_equal_length_different_words_measures_zero_loss() {
         (&page, None),
         Serialization::Served,
         text_req,
-        (&equal_len, ShareMeasure::Exact),
+        (&equal_len, Some(ShareMeasure::Exact)),
         (None, &hidden),
         &goodfetch_counted_work::CountedWork::default(),
     );
-    let entry_eq = read_eq.unwrap().entry(&PageId("p-eq".to_owned()), None);
+    let entry_eq = read_eq
+        .unwrap()
+        .entry(&PageId("p-eq".to_owned()), None)
+        .unwrap();
     assert_eq!(rx.try_iter().count(), 2);
     assert_eq!(formats_eq.text.as_deref(), Some("delta epsil zeta"));
     assert_eq!(
@@ -662,13 +680,14 @@ fn cleaned_reads_emit_formats_entry_even_without_removal_while_uncleaned_emit_no
             (&document, None),
             Serialization::Served,
             request,
-            (Chosen::default().extractor(), ShareMeasure::default()),
+            (Chosen::default().extractor(), Some(ShareMeasure::default())),
             (None, &[]),
             &goodfetch_counted_work::CountedWork::default(),
         );
         let entry = done
             .unwrap_or_else(|| panic!("expected formats entry for {req_json}"))
-            .entry(&PageId("p-clean".to_owned()), None);
+            .entry(&PageId("p-clean".to_owned()), None)
+            .unwrap();
         assert_eq!(
             (
                 &entry["action"],
@@ -701,7 +720,7 @@ fn cleaned_reads_emit_formats_entry_even_without_removal_while_uncleaned_emit_no
             (&document, None),
             Serialization::Served,
             request,
-            (Chosen::default().extractor(), ShareMeasure::Exact),
+            (Chosen::default().extractor(), Some(ShareMeasure::Exact)),
             (None, &hidden),
             &work,
         );
@@ -743,7 +762,7 @@ fn preserves_reader_order_landmark_fallback_and_f1_counts_over_three_units() {
             (&document, None),
             Serialization::Served,
             request,
-            (&NoMainContent, ShareMeasure::default()),
+            (&NoMainContent, Some(ShareMeasure::default())),
             (None, &hidden),
             &work,
         );
@@ -768,4 +787,175 @@ fn preserves_reader_order_landmark_fallback_and_f1_counts_over_three_units() {
         "marginal F1.selector_compilations after first unit must be 0"
     );
     assert!(work.read(goodfetch_counted_work::Row::PageTreeCopies) <= 3);
+}
+
+/// With `provenance.log` off (`measure = None`), cosmetic removal still cleans
+/// the requested formats and reports `removed_fields` for sample comparison,
+/// while skipping `ShareMeasure::Exact`'s extra untouched-page read
+/// (`F1.share_readability_runs == 0`, no second parse/tree copy) and returning
+/// `None` from `FormatsRead::entry` (#4887).
+#[test]
+fn logging_off_delivers_cleaned_formats_and_removed_fields_without_exact_share_or_trace_entry() {
+    let document = SerializedDocument {
+        html: ARTICLE.into(),
+        url: "https://kites.test/journal/lines".to_owned(),
+        base_url: "https://kites.test/journal/lines".to_owned(),
+    };
+    let request: FormatsRequest = serde_json::from_value(
+        json!({ "markdown": true, "html": { "kind": "cleaned" }, "text": true }),
+    )
+    .unwrap();
+    let hidden = [".ad-slot".to_owned()];
+
+    let on_work = goodfetch_counted_work::CountedWork::default();
+    let (on_tx, on_rx) = mpsc::channel();
+    let on_extractor = Counted { runs: on_tx };
+    let (on_formats, on_read) = read(
+        (&document, None),
+        Serialization::Served,
+        request,
+        (&on_extractor, Some(ShareMeasure::Exact)),
+        (None, &hidden),
+        &on_work,
+    );
+    let on_read = on_read.unwrap();
+    let on_entry = on_read
+        .entry(&PageId("p-on".to_owned()), None)
+        .expect("logging on must emit formats entry");
+
+    let off_work = goodfetch_counted_work::CountedWork::default();
+    let (off_tx, off_rx) = mpsc::channel();
+    let off_extractor = Counted { runs: off_tx };
+    let (off_formats, off_read) = read(
+        (&document, None),
+        Serialization::Served,
+        request,
+        (&off_extractor, None),
+        (None, &hidden),
+        &off_work,
+    );
+    let off_read = off_read.unwrap();
+
+    assert_eq!(off_formats, on_formats);
+    assert!(
+        !off_formats
+            .markdown
+            .as_deref()
+            .unwrap()
+            .contains("Buy a reel today")
+    );
+    assert!(!off_formats.html.as_deref().unwrap().contains("ad-slot"));
+    assert_eq!(
+        off_read.removed_fields().names().collect::<Vec<_>>(),
+        on_read.removed_fields().names().collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        off_read.removed_fields().names().collect::<Vec<_>>(),
+        vec!["main_content", "markdown", "html", "text"]
+    );
+    assert_eq!(on_entry["share_measure"], json!("exact"));
+    assert!(
+        off_read.entry(&PageId("p-off".to_owned()), None).is_none(),
+        "logging off must assemble no formats Provenance entry"
+    );
+    assert_eq!(on_rx.try_iter().count(), 2);
+    assert_eq!(
+        on_work.read(goodfetch_counted_work::Row::PageShareReadabilityRuns),
+        1
+    );
+    assert_eq!(on_work.read(goodfetch_counted_work::Row::PageParses), 2);
+    assert_eq!(off_rx.try_iter().count(), 1);
+    assert_eq!(
+        off_work.read(goodfetch_counted_work::Row::PageShareReadabilityRuns),
+        0
+    );
+    assert_eq!(off_work.read(goodfetch_counted_work::Row::PageParses), 1);
+}
+
+/// On a served document with a kept tree, logging off (`measure = None`) copies
+/// the tree once for cleaned formatting and skips the extra tree copy and
+/// `F1.share_readability_runs` read that `ShareMeasure::Exact` takes, across
+/// three pages (#4887).
+#[test]
+fn logging_off_with_kept_tree_skips_exact_share_tree_copy_over_three_units() {
+    let hidden = [".ad-slot".to_owned()];
+    let request: FormatsRequest = serde_json::from_value(json!({ "markdown": true })).unwrap();
+
+    let on_work = goodfetch_counted_work::CountedWork::default();
+    let off_work = goodfetch_counted_work::CountedWork::default();
+    let mut off_compilations_after_first = 0;
+
+    for index in 0..3 {
+        let html = ARTICLE.replace(
+            "Choosing a kite line",
+            &format!("Choosing kite line {index}"),
+        );
+        let document = SerializedDocument {
+            html: html.into(),
+            url: format!("https://kites.test/kept/{index}"),
+            base_url: format!("https://kites.test/kept/{index}"),
+        };
+        let on_kept = on_work.parse_html(goodfetch_counted_work::Row::PageParses, &document.html);
+        let off_kept = off_work.parse_html(goodfetch_counted_work::Row::PageParses, &document.html);
+
+        let (on_formats, on_read) = read(
+            (&document, Some(&on_kept)),
+            Serialization::Served,
+            request,
+            (Chosen::default().extractor(), Some(ShareMeasure::Exact)),
+            (None, &hidden),
+            &on_work,
+        );
+        let (off_formats, off_read) = read(
+            (&document, Some(&off_kept)),
+            Serialization::Served,
+            request,
+            (Chosen::default().extractor(), None),
+            (None, &hidden),
+            &off_work,
+        );
+        let on_read = on_read.unwrap();
+        let off_read = off_read.unwrap();
+        assert_eq!(off_formats, on_formats);
+        assert_eq!(
+            off_read.removed_fields().names().collect::<Vec<_>>(),
+            vec!["main_content", "markdown"]
+        );
+        assert!(
+            on_read
+                .entry(&PageId(format!("on-{index}")), None)
+                .is_some()
+        );
+        assert!(
+            off_read
+                .entry(&PageId(format!("off-{index}")), None)
+                .is_none()
+        );
+        if index == 0 {
+            off_compilations_after_first =
+                off_work.read(goodfetch_counted_work::Row::PageSelectorCompilations);
+        }
+    }
+
+    assert_eq!(on_work.read(goodfetch_counted_work::Row::PageParses), 3);
+    assert_eq!(on_work.read(goodfetch_counted_work::Row::PageTreeCopies), 6);
+    assert_eq!(
+        on_work.read(goodfetch_counted_work::Row::PageShareReadabilityRuns),
+        3
+    );
+
+    assert_eq!(off_work.read(goodfetch_counted_work::Row::PageParses), 3);
+    assert_eq!(
+        off_work.read(goodfetch_counted_work::Row::PageTreeCopies),
+        3
+    );
+    assert_eq!(
+        off_work.read(goodfetch_counted_work::Row::PageShareReadabilityRuns),
+        0
+    );
+    assert_eq!(
+        off_work.read(goodfetch_counted_work::Row::PageSelectorCompilations),
+        off_compilations_after_first,
+        "marginal F1.selector_compilations after first unit must be 0"
+    );
 }

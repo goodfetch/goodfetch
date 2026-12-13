@@ -185,6 +185,7 @@ struct PartitionSession {
     extensions: BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>,
     run_file: PathBuf,
     moving_fetches: Arc<Mutex<usize>>,
+    moving_fetched_urls: Arc<Mutex<Vec<String>>>,
     writer: transport::ConnectionWriter,
     lines: tokio::io::Lines<BufReader<transport::ConnectionReader>>,
 }
@@ -366,9 +367,14 @@ where
     let env = TestEnv::new();
     let moving_fetches = Arc::new(Mutex::new(0_usize));
     let moving_fetches_site = Arc::clone(&moving_fetches);
+    let moving_fetched_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let moving_fetched_urls_site = Arc::clone(&moving_fetched_urls);
     let site = MemorySite::new(move |url: &Url| {
         if url.as_str().contains("moving.test") {
             *moving_fetches_site.lock() += 1;
+            moving_fetched_urls_site
+                .lock()
+                .push(url.as_str().to_owned());
         }
         Page::html("<html><body>ok</body></html>")
     });
@@ -445,6 +451,7 @@ where
             extensions,
             run_file,
             moving_fetches,
+            moving_fetched_urls,
             writer,
             lines,
         })
@@ -2549,8 +2556,8 @@ async fn reconcile_withdrawn_target_pending_activate_preserves_newer_epoch_held_
                 .unwrap()
             };
             assert_eq!(
-                surviving_pending, 1,
-                "epoch-2 PendingActivate cleanup must NOT wipe live pending work_items when source owns moving.test at epoch 3"
+                surviving_pending, 0,
+                "epoch-2 PendingActivate cleanup must commit-drain stale pre-epoch-2 pending rows before epoch-3 snapshot install"
             );
             let fenced_err = session
                 .runtime
@@ -2780,6 +2787,240 @@ async fn reconcile_withdrawn_target_pending_activate_does_not_wipe_readopted_liv
                 stop_count, 1,
                 "adopted refetch_stop must survive delayed epoch-2 cleanup"
             );
+
+            session.abort_run(&source_run_id).await;
+        },
+    )
+    .await;
+}
+
+fn moving_handoff_item(url: &str) -> goodfetch_crawl::partition::DomainHandoffItem {
+    goodfetch_crawl::partition::DomainHandoffItem {
+        url: url.to_owned(),
+        label: "page".to_owned(),
+        payload: None,
+        method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
+        body: None,
+        key: None,
+        priority: 0,
+        forefront: false,
+        depth: 0,
+        domain_key: "moving.test".to_owned(),
+    }
+}
+
+async fn setup_pending_activate_moving(
+    session: &PartitionSession,
+    crawl_id: &RunId,
+    source_run_id: &RunId,
+    target_run_id: &RunId,
+) {
+    session
+        .fence_and_admit(source_run_id, "moving.test", "https://moving.test/page-1")
+        .await;
+    let initial_drain =
+        call_drain_moving(session, crawl_id, source_run_id, target_run_id, false).await;
+    assert_eq!(initial_drain.handed_off, Vec::<String>::new());
+    assert_eq!(
+        count_sentinel(&session.run_file, "moving.test", "__goodfetch_draining_out"),
+        1
+    );
+}
+
+async fn adopt_activate_and_assert_fetched_moving(
+    session: &PartitionSession,
+    crawl_id: &RunId,
+    source_run_id: &RunId,
+    map_epoch: u64,
+    (pending_urls, seen_urls, expected_urls): (&[&str], &[&str], &[&str]),
+    reason: &str,
+) {
+    let seen_fingerprints = seen_urls
+        .iter()
+        .map(|url| {
+            let parsed = Url::parse(url).unwrap();
+            goodfetch_frontier::canonical_identity(
+                &parsed,
+                goodfetch_frontier::Declared {
+                    method: &goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
+                    body: None,
+                    key: None,
+                    keeps_fragment: false,
+                },
+            )
+        })
+        .collect();
+    let ack = install_moving_handoff_from(
+        session,
+        crawl_id,
+        source_run_id,
+        "worker-b",
+        1,
+        map_epoch,
+        DomainHandoffSnapshot {
+            domain_key: "moving.test".to_owned(),
+            seen_fingerprints,
+            pending: pending_urls
+                .iter()
+                .map(|url| moving_handoff_item(url))
+                .collect(),
+            domain_state: BTreeMap::new(),
+        },
+    )
+    .await;
+    assert!(ack.acked);
+    activate_moving_from(session, crawl_id, source_run_id, "worker-b", 1, map_epoch).await;
+
+    for _ in 0..100 {
+        if session.moving_fetched_urls.lock().len() >= expected_urls.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let expected: Vec<String> = expected_urls.iter().map(|u| (*u).to_owned()).collect();
+    assert_eq!(
+        session.moving_fetched_urls.lock().as_slice(),
+        expected.as_slice(),
+        "{reason}"
+    );
+}
+
+/// Regression for #4512 (Disprove R3 #2a): if epoch-2 `A -> B` reached
+/// `PendingActivate`, `B` withdraws at epoch 3 returning `moving.test` to `A`,
+/// and the removal `PublishMap` (carrying `hold_incoming_domains: ["moving.test"]`)
+/// is dropped before `run_added_drain_batch` sends `PublishMap(epoch 3, hold: [])`
+/// + `DrainDomains(epoch 2, reconcile_withdrawn_target: true)`:
+/// 1. `A` MUST commit-drain stale epoch-2 pending `page-1` and MUST place/preserve
+///    a `held_incoming` fence so `A` never unfences or fetches before `runs adopt`.
+/// 2. After `runs adopt` delivers `B`'s epoch-3 snapshot (`pending: [page-2]`,
+///    `seen_fingerprints: [fp(page-1)]`) and activates epoch 3, `A` fetches ONLY
+///    `page-2` and never re-fetches `page-1`.
+#[tokio::test]
+async fn reconcile_withdrawn_target_pending_activate_keeps_hold_when_removal_publish_map_dropped() {
+    let crawl_id = RunId::parse("reconcile-drop-pm-crawl").unwrap();
+    let source_run_id = RunId::parse("reconcile-drop-pm-p0").unwrap();
+    let target_run_id = RunId::parse("reconcile-drop-pm-p1").unwrap();
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4521,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: source_run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        pending_activate_peer(),
+        move |mut session| async move {
+            setup_pending_activate_moving(&session, &crawl_id, &source_run_id, &target_run_id)
+                .await;
+            publish_single_slot_map_without_holds(&session, &crawl_id, &source_run_id, 3).await;
+
+            let reconciled =
+                call_drain_moving(&session, &crawl_id, &source_run_id, &target_run_id, true).await;
+            assert_eq!(reconciled.handed_off, vec!["moving.test".to_owned()]);
+            assert_eq!(
+                count_sentinel(&session.run_file, "moving.test", "__goodfetch_draining_out"),
+                0
+            );
+            let surviving_pending: i64 = {
+                let db = Connection::open(&session.run_file).unwrap();
+                db.query_row(
+                    "SELECT COUNT(*) FROM work_items WHERE domain_key = 'moving.test' AND status = 'pending'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                surviving_pending, 0,
+                "stale pre-epoch-2 pending work_items must be drained before runs adopt"
+            );
+            let fenced_err = session
+                .runtime
+                .admit_forwarded(&source_run_id, vec![seed("https://moving.test/fwd-e3")])
+                .await
+                .expect_err("source MUST stay fenced awaiting runs adopt even when removal PublishMap dropped");
+            assert_eq!(fenced_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert_eq!(
+                *session.moving_fetches.lock(),
+                0,
+                "NoConcurrentFetch: source MUST NOT fetch before runs adopt"
+            );
+
+            adopt_activate_and_assert_fetched_moving(
+                &session,
+                &crawl_id,
+                &source_run_id,
+                3,
+                (
+                    &["https://moving.test/page-2"],
+                    &["https://moving.test/page-1"],
+                    &["https://moving.test/page-2"],
+                ),
+                "source must fetch ONLY adopted page-2 and never re-fetch page-1",
+            )
+            .await;
+
+            session.abort_run(&source_run_id).await;
+        },
+    )
+    .await;
+}
+
+/// Regression for #4512 (Disprove R3 #2b, reconcile-before-adopt order with zero
+/// dropped `PublishMap`s): epoch-2 `A -> B` reaches `PendingActivate`, `B` withdraws
+/// at epoch 3 (`PublishMap(3, hold: ["moving.test"])` arrives), epoch-2 reconcile
+/// runs BEFORE `runs adopt`, and then `runs adopt` delivers `B`'s snapshot
+/// (`pending: [page-2]`, `seen_fingerprints: [fp(page-1)]`) and activates epoch 3.
+/// `A` MUST NOT re-fetch `page-1`.
+#[tokio::test]
+async fn reconcile_withdrawn_target_pending_activate_does_not_double_fetch_reconcile_before_adopt()
+{
+    let crawl_id = RunId::parse("reconcile-2b-before-crawl").unwrap();
+    let source_run_id = RunId::parse("reconcile-2b-before-p0").unwrap();
+    let target_run_id = RunId::parse("reconcile-2b-before-p1").unwrap();
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4522,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: source_run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        pending_activate_peer(),
+        move |mut session| async move {
+            setup_pending_activate_moving(&session, &crawl_id, &source_run_id, &target_run_id)
+                .await;
+            publish_single_slot_return_map(&session, &crawl_id, &source_run_id, 3, "worker-b")
+                .await;
+
+            let reconciled =
+                call_drain_moving(&session, &crawl_id, &source_run_id, &target_run_id, true).await;
+            assert_eq!(reconciled.handed_off, vec!["moving.test".to_owned()]);
+            assert_eq!(*session.moving_fetches.lock(), 0);
+
+            adopt_activate_and_assert_fetched_moving(
+                &session,
+                &crawl_id,
+                &source_run_id,
+                3,
+                (
+                    &["https://moving.test/page-2"],
+                    &["https://moving.test/page-1"],
+                    &["https://moving.test/page-2"],
+                ),
+                "reconcile-before-adopt must fetch ONLY page-2 and never double-fetch page-1",
+            )
+            .await;
 
             session.abort_run(&source_run_id).await;
         },

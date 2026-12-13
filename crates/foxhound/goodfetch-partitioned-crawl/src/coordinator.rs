@@ -1297,29 +1297,31 @@ impl State {
         }
     }
 
-    /// Returns `true` when `source_run_id` re-acquired (or is re-adopting)
-    /// `domain_key` at a strictly newer `map_epoch` than `map_epoch`, so
-    /// delayed epoch-`map_epoch` source cleanup MUST NOT delete `source_run_id`'s
-    /// live `work_items`, `visited`, `payloads`, `partition_domain_state`, or
-    /// `refetch_stops` (#4512).
+    /// Returns `true` when `source_run_id` has already installed a newer-epoch
+    /// snapshot or activated `domain_key` at a strictly newer `map_epoch` than
+    /// `map_epoch`, so delayed epoch-`map_epoch` source cleanup MUST NOT delete
+    /// `source_run_id`'s live `work_items`, `visited`, `payloads`,
+    /// `partition_domain_state`, or `refetch_stops` (#4512).
+    ///
+    /// A bare `record.map` owner change or `PublishMap` `held_incoming` fence
+    /// without a newer-epoch snapshot install is NOT enough: while awaiting
+    /// `runs adopt`, `source_run_id` still holds only stale pre-`map_epoch`
+    /// rows that must be commit-drained while keeping `held_incoming` fenced.
     fn domain_reassigned_to_source_since(
         &self,
-        crawl_id: &RunId,
         source_run_id: &RunId,
         domain_key: &str,
         map_epoch: u64,
     ) -> bool {
         let registry = self.registry.read();
-        if registry.known.get(crawl_id).is_some_and(|record| {
-            record.map.map_epoch > map_epoch
-                && record.map.owner_of(domain_key).run_id == *source_run_id
-        }) {
-            return true;
-        }
         if registry
             .held_incoming_fences
             .get(&(source_run_id.clone(), domain_key.to_owned()))
-            .is_some_and(|fence| fence.map_epoch > map_epoch)
+            .is_some_and(|fence| {
+                fence
+                    .snapshot_installed_epoch
+                    .is_some_and(|epoch| epoch > map_epoch)
+            })
         {
             return true;
         }
@@ -1328,6 +1330,25 @@ impl State {
                 && key.domain_key == domain_key
                 && key.map_epoch > map_epoch
         })
+    }
+
+    /// Returns `Some(current_epoch)` when `crawl_id`'s current map advanced
+    /// past `map_epoch` and assigns `domain_key` back to `source_run_id`, so
+    /// delayed epoch-`map_epoch` cleanup knows it must ensure a `held_incoming`
+    /// fence before committing the stale drain even if the removal `PublishMap`
+    /// hold was dropped (#4512).
+    fn domain_reassigned_to_source_in_map(
+        &self,
+        crawl_id: &RunId,
+        source_run_id: &RunId,
+        domain_key: &str,
+        map_epoch: u64,
+    ) -> Option<u64> {
+        let registry = self.registry.read();
+        let record = registry.known.get(crawl_id)?;
+        (record.map.map_epoch > map_epoch
+            && record.map.owner_of(domain_key).run_id == *source_run_id)
+            .then_some(record.map.map_epoch)
     }
 
     /// Returns `true` when `crawl_id`'s current map advanced past `map_epoch`

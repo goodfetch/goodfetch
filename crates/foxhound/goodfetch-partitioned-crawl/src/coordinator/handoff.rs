@@ -295,8 +295,8 @@ async fn commit_handoff_snapshot_or_offline(
     initially_live: bool,
     offline_adopt_eligible: bool,
 ) -> Result<Option<usize>, CallError> {
+    let domain_key = snapshot.domain_key.clone();
     if initially_live {
-        let domain_key = snapshot.domain_key.clone();
         match state
             .install_domain_handoff_if_live(target_run_id, snapshot.clone())
             .await?
@@ -308,21 +308,24 @@ async fn commit_handoff_snapshot_or_offline(
                     [(domain_key, Some(from_member.to_owned()))],
                     true,
                 );
-                Ok(Some(installed))
+                return Ok(Some(installed));
             }
-            HandoffInstall::TargetNotLive if offline_adopt_eligible => Ok(
-                install_offline_adopted_domain(state, target_run_id, snapshot)
-                    .await?
-                    .then_some(0),
-            ),
-            HandoffInstall::TargetNotLive => Ok(None),
+            HandoffInstall::TargetNotLive if offline_adopt_eligible => {}
+            HandoffInstall::TargetNotLive => return Ok(None),
         }
+    }
+    if offline_adopt_eligible
+        && install_offline_adopted_domain(state, target_run_id, snapshot).await?
+    {
+        state.record_held_incoming_fences(
+            target_run_id,
+            map_epoch,
+            [(domain_key, Some(from_member.to_owned()))],
+            true,
+        );
+        Ok(Some(0))
     } else {
-        Ok(
-            install_offline_adopted_domain(state, target_run_id, snapshot)
-                .await?
-                .then_some(0),
-        )
+        Ok(None)
     }
 }
 
@@ -1525,7 +1528,7 @@ async fn cleanup_acked_source_domain(
     if state.has_newer_draining_out(source_run_id, domain_key, map_epoch) {
         return true;
     }
-    if state.domain_reassigned_to_source_since(crawl_id, source_run_id, domain_key, map_epoch) {
+    if state.domain_reassigned_to_source_since(source_run_id, domain_key, map_epoch) {
         return cleanup_reowned_source_domain(state, source_run_id, domain_key, map_epoch, cleanup)
             .await;
     }
@@ -1543,8 +1546,27 @@ async fn cleanup_acked_source_domain(
     }
     match cleanup {
         SourceCleanup::Live => {
-            let preserve_held_incoming =
+            let mut preserve_held_incoming =
                 state.has_newer_held_incoming(source_run_id, domain_key, map_epoch);
+            if !preserve_held_incoming
+                && let Some(newer_epoch) = state.domain_reassigned_to_source_in_map(
+                    crawl_id,
+                    source_run_id,
+                    domain_key,
+                    map_epoch,
+                )
+            {
+                state.record_held_incoming_fences(
+                    source_run_id,
+                    newer_epoch,
+                    [(domain_key.to_owned(), None)],
+                    false,
+                );
+                state
+                    .hold_incoming_domains_if_live(source_run_id, vec![domain_key.to_owned()])
+                    .await;
+                preserve_held_incoming = true;
+            }
             if let Err(error) = state
                 .commit_drained_domain_if_live(
                     source_run_id,

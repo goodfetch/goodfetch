@@ -175,6 +175,13 @@ pub(crate) enum CgroupState {
 }
 
 impl CgroupState {
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "Linux and tests construct CgroupState::Active and return None"
+        )
+    )]
     fn unavailable_reason(&self) -> Option<&str> {
         match self {
             #[cfg(any(target_os = "linux", test))]
@@ -444,6 +451,13 @@ impl TreeSampleAccumulator {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn downgrade_cgroup_unavailable(&mut self, reason: impl Into<String>) {
+        if self.cgroup_state.unavailable_reason().is_none() {
+            self.cgroup_state = CgroupState::Unavailable(reason.into());
+        }
+    }
+
     pub(crate) fn finalize(
         mut self,
         executable_bytes: Option<u64>,
@@ -451,6 +465,11 @@ impl TreeSampleAccumulator {
     ) -> Resident {
         let descendants_observed =
             u32::try_from(self.distinct_descendants.len()).unwrap_or(u32::MAX);
+
+        if self.cgroup_state.unavailable_reason().is_none() && self.cgroup_peak_bytes.is_none() {
+            self.cgroup_state =
+                CgroupState::Unavailable("cgroup v2 memory.peak was not observed".to_owned());
+        }
 
         let (peak_bytes, metric, working_set_bytes, fallback_metric, fallback_reason) =
             if let Some(pss) = self.peak_sum_pss_bytes {
@@ -624,6 +643,18 @@ mod linux {
     const FAST_INTERVAL: Duration = Duration::from_micros(250);
     const FAST_WINDOW: Duration = Duration::from_millis(300);
     const STEADY_INTERVAL: Duration = Duration::from_millis(5);
+    /// Maximum wait for `systemd-run --user --scope` to enter its transient
+    /// scope cgroup and `execvp` the measured command before sampling starts.
+    const SCOPE_EXEC_TIMEOUT: Duration = Duration::from_secs(2);
+    const SCOPE_EXEC_POLL: Duration = Duration::from_micros(250);
+    const SYSTEMD_SCOPE_MEMORY_PROBE: &str = concat!(
+        "rel=\"\"; ",
+        "while IFS= read -r line; do ",
+        "case \"$line\" in 0::*) rel=${line#0::}; break ;; esac; ",
+        "done < /proc/self/cgroup; ",
+        "case \"$rel\" in *.scope) ;; *) exit 1 ;; esac; ",
+        "[ -r \"/sys/fs/cgroup$rel/memory.current\" ] && [ -r \"/sys/fs/cgroup$rel/memory.peak\" ]",
+    );
 
     static LEAF_COUNTER: AtomicU64 = AtomicU64::new(0);
     static SYSTEMD_SCOPE_AVAILABLE: OnceLock<bool> = OnceLock::new();
@@ -667,7 +698,9 @@ mod linux {
                     "-p",
                     "MemoryAccounting=yes",
                     "--",
-                    "true",
+                    "/bin/sh",
+                    "-c",
+                    SYSTEMD_SCOPE_MEMORY_PROBE,
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -675,6 +708,107 @@ mod linux {
                 .status()
                 .is_ok_and(|status| status.success())
         })
+    }
+
+    pub(super) fn exe_is_systemd_run(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "systemd-run" || name.starts_with("systemd-run "))
+    }
+
+    fn pid_is_systemd_run(pid: u32) -> bool {
+        std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe_is_systemd_run(&exe))
+    }
+
+    struct ScopeReady {
+        cgroup_dir: Option<PathBuf>,
+        exec_observed: bool,
+    }
+
+    fn wait_for_scope_exec(root_pid: u32, unit_name: &str) -> ScopeReady {
+        let deadline = Instant::now() + SCOPE_EXEC_TIMEOUT;
+        let mut discovered = None;
+        loop {
+            if discovered.is_none() {
+                discovered = discover_scope_cgroup(root_pid, unit_name);
+            }
+            if discovered.is_some()
+                && let Ok(exe) = std::fs::read_link(format!("/proc/{root_pid}/exe"))
+                && !exe_is_systemd_run(&exe)
+            {
+                return ScopeReady {
+                    cgroup_dir: discovered,
+                    exec_observed: true,
+                };
+            }
+            if !is_pid_alive_not_zombie(root_pid) || Instant::now() >= deadline {
+                if discovered.is_none() {
+                    discovered = discover_scope_cgroup(root_pid, unit_name);
+                }
+                return ScopeReady {
+                    cgroup_dir: discovered,
+                    exec_observed: false,
+                };
+            }
+            std::thread::sleep(SCOPE_EXEC_POLL);
+        }
+    }
+
+    /// Terminates all processes remaining in a transient `systemd-run --user --scope`
+    /// cgroup, preferring a direct write to `<cgroup_dir>/cgroup.kill` and falling
+    /// back to `systemctl --user kill --signal=SIGKILL <unit_name>` when the cgroup
+    /// directory was not discovered yet or `cgroup.kill` is unavailable.
+    fn kill_scope_cgroup(cgroup_dir: Option<&Path>, unit_name: &str) {
+        let mut need_systemctl_fallback = true;
+        if let Some(dir) = cgroup_dir {
+            if std::fs::write(dir.join("cgroup.kill"), b"1").is_ok() {
+                need_systemctl_fallback = false;
+            } else if !dir.is_dir() {
+                return;
+            }
+        }
+        if need_systemctl_fallback {
+            let _ = Command::new("systemctl")
+                .args(["--user", "kill", "--signal=SIGKILL", unit_name])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if let Some(dir) = cgroup_dir {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while dir.is_dir() && !read_cgroup_pids(dir).is_empty() && Instant::now() < deadline {
+                let _ = std::fs::write(dir.join("cgroup.kill"), b"1");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    struct ScopeCleanup {
+        unit_name: Option<Arc<str>>,
+        shared_cgroup_dir: Arc<Mutex<Option<PathBuf>>>,
+        root_pid: u32,
+    }
+
+    impl ScopeCleanup {
+        fn kill_now(&self) {
+            let Some(unit) = self.unit_name.as_deref() else {
+                return;
+            };
+            let dir = self
+                .shared_cgroup_dir
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .or_else(|| discover_scope_cgroup(self.root_pid, unit));
+            kill_scope_cgroup(dir.as_deref(), unit);
+        }
+    }
+
+    impl Drop for ScopeCleanup {
+        fn drop(&mut self) {
+            self.kill_now();
+        }
     }
 
     pub(super) fn build_systemd_scope_command(
@@ -922,85 +1056,11 @@ mod linux {
         }
     }
 
-    pub(super) fn measure_child(
-        command: &mut Command,
-        child_io: ChildIo,
-        initial_phase: Phase,
-        drive: impl FnOnce(&mut Child, &PhaseHandle) -> Result<()>,
-    ) -> Result<Resident> {
-        let SpawnedChild {
-            mut child,
-            owned_cgroup,
-            scope_unit,
-            initial_cgroup_dir,
-            cgroup_state,
-        } = spawn_measured_child(command, child_io)?;
-
-        let root_pid = child.id();
-        let shared_cgroup_dir = Arc::new(Mutex::new(initial_cgroup_dir));
-
-        let acc = Arc::new(Mutex::new({
-            let mut a = TreeSampleAccumulator::new(root_pid, cgroup_state);
-            a.set_active_phase(initial_phase);
-            a
-        }));
-
-        let exec_sampler = executable::Sampler::start(root_pid);
-
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        let sampler_acc = Arc::clone(&acc);
-        let sampler_cg = Arc::clone(&shared_cgroup_dir);
-        let sampler_unit = scope_unit.clone();
-        let sampler_thread = std::thread::spawn(move || {
-            let started = Instant::now();
-            loop {
-                sample_once(root_pid, sampler_unit.as_deref(), &sampler_cg, &sampler_acc);
-                let interval = if started.elapsed() < FAST_WINDOW {
-                    FAST_INTERVAL
-                } else {
-                    STEADY_INTERVAL
-                };
-                match stop_rx.recv_timeout(interval) {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        });
-
-        let mark_acc = Arc::clone(&acc);
-        let mark_cg = Arc::clone(&shared_cgroup_dir);
-        let mark_unit = scope_unit.clone();
-        let phase_handle = PhaseHandle {
-            on_mark: Box::new(move |phase| {
-                if let Ok(mut guard) = mark_acc.lock() {
-                    guard.set_active_phase(phase);
-                }
-                sample_once(root_pid, mark_unit.as_deref(), &mark_cg, &mark_acc);
-                if let Ok(mut guard) = mark_acc.lock() {
-                    guard.mark_phase(phase);
-                }
-            }),
-        };
-
-        let driven = drive(&mut child, &phase_handle);
-        drop(phase_handle);
-        if driven.is_err() {
-            if let Some(cg) = &owned_cgroup {
-                cg.kill_all();
-            } else if let Ok(guard) = shared_cgroup_dir.lock()
-                && let Some(dir) = guard.as_ref()
-            {
-                let _ = std::fs::write(dir.join("cgroup.kill"), b"1");
-            }
-            let _ = child.kill();
-        }
-
-        let status = child.wait().context("waiting for the measured command");
-        let _ = stop_tx.send(());
-        let _ = sampler_thread.join();
-        let executable_bytes = exec_sampler.finish();
-
-        // Read final cgroup v2 counters while the leaf/scope cgroup is still open.
+    fn record_post_exit_cgroup_metrics(
+        shared_cgroup_dir: &Mutex<Option<PathBuf>>,
+        scope_unit: Option<&str>,
+        acc: &Mutex<TreeSampleAccumulator>,
+    ) {
         let final_cgroup_dir = shared_cgroup_dir
             .lock()
             .ok()
@@ -1012,9 +1072,142 @@ mod linux {
                 guard.record_cgroup_post_exit(final_peak, final_ws);
             }
         }
+        if let Ok(mut guard) = acc.lock()
+            && guard.cgroup_peak_bytes.is_none()
+        {
+            let reason = if final_cgroup_dir.is_some() {
+                "cgroup v2 memory.peak was not readable (memory controller not delegated or unsupported)"
+            } else if scope_unit.is_some() {
+                "systemd user scope cgroup exited before memory.peak could be observed"
+            } else {
+                "cgroup v2 memory.peak was not observed"
+            };
+            guard.downgrade_cgroup_unavailable(reason);
+        }
+    }
 
-        // Explicitly drop cgroup after reading final counters (kills any stray descendants).
+    fn spawn_sampler_thread(
+        root_pid: u32,
+        scope_unit: Option<Arc<str>>,
+        skip_root_if_systemd_run: bool,
+        shared_cgroup_dir: Arc<Mutex<Option<PathBuf>>>,
+        acc: Arc<Mutex<TreeSampleAccumulator>>,
+    ) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let started = Instant::now();
+            loop {
+                sample_once(
+                    root_pid,
+                    scope_unit.as_deref(),
+                    skip_root_if_systemd_run,
+                    &shared_cgroup_dir,
+                    &acc,
+                );
+                let interval = if started.elapsed() < FAST_WINDOW {
+                    FAST_INTERVAL
+                } else {
+                    STEADY_INTERVAL
+                };
+                match stop_rx.recv_timeout(interval) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+        (stop_tx, handle)
+    }
+
+    pub(super) fn measure_child(
+        command: &mut Command,
+        child_io: ChildIo,
+        initial_phase: Phase,
+        drive: impl FnOnce(&mut Child, &PhaseHandle) -> Result<()>,
+    ) -> Result<Resident> {
+        let SpawnedChild {
+            mut child,
+            owned_cgroup,
+            scope_unit,
+            mut initial_cgroup_dir,
+            cgroup_state,
+        } = spawn_measured_child(command, child_io)?;
+
+        let root_pid = child.id();
+        let scope_exec_observed = if let Some(unit) = scope_unit.as_deref() {
+            let ready = wait_for_scope_exec(root_pid, unit);
+            if ready.cgroup_dir.is_some() {
+                initial_cgroup_dir = ready.cgroup_dir;
+            }
+            ready.exec_observed
+        } else {
+            true
+        };
+        let skip_root_if_systemd_run = scope_unit.is_some() && !scope_exec_observed;
+        let shared_cgroup_dir = Arc::new(Mutex::new(initial_cgroup_dir));
+        let scope_cleanup = ScopeCleanup {
+            unit_name: scope_unit.clone(),
+            shared_cgroup_dir: Arc::clone(&shared_cgroup_dir),
+            root_pid,
+        };
+
+        let acc = Arc::new(Mutex::new({
+            let mut a = TreeSampleAccumulator::new(root_pid, cgroup_state);
+            a.set_active_phase(initial_phase);
+            a
+        }));
+
+        let exec_sampler = scope_exec_observed.then(|| executable::Sampler::start(root_pid));
+        let (stop_tx, sampler_thread) = spawn_sampler_thread(
+            root_pid,
+            scope_unit.clone(),
+            skip_root_if_systemd_run,
+            Arc::clone(&shared_cgroup_dir),
+            Arc::clone(&acc),
+        );
+
+        let mark_acc = Arc::clone(&acc);
+        let mark_cg = Arc::clone(&shared_cgroup_dir);
+        let mark_unit = scope_unit.clone();
+        let phase_handle = PhaseHandle {
+            on_mark: Box::new(move |phase| {
+                if let Ok(mut guard) = mark_acc.lock() {
+                    guard.set_active_phase(phase);
+                }
+                sample_once(
+                    root_pid,
+                    mark_unit.as_deref(),
+                    skip_root_if_systemd_run,
+                    &mark_cg,
+                    &mark_acc,
+                );
+                if let Ok(mut guard) = mark_acc.lock() {
+                    guard.mark_phase(phase);
+                }
+            }),
+        };
+
+        let driven = drive(&mut child, &phase_handle);
+        drop(phase_handle);
+        if driven.is_err() {
+            if let Some(cg) = &owned_cgroup {
+                cg.kill_all();
+            } else {
+                scope_cleanup.kill_now();
+            }
+            let _ = child.kill();
+        }
+
+        let status = child.wait().context("waiting for the measured command");
+        let _ = stop_tx.send(());
+        let _ = sampler_thread.join();
+        let executable_bytes = exec_sampler.and_then(executable::Sampler::finish);
+
+        // Read final cgroup v2 counters while the leaf/scope cgroup is still open.
+        record_post_exit_cgroup_metrics(&shared_cgroup_dir, scope_unit.as_deref(), &acc);
+
+        // Explicitly drop cgroup/scope after reading final counters (kills any stray descendants).
         drop(owned_cgroup);
+        drop(scope_cleanup);
 
         let status = status?;
         driven?;
@@ -1051,6 +1244,7 @@ mod linux {
     fn sample_once(
         root_pid: u32,
         scope_unit: Option<&str>,
+        skip_root_if_systemd_run: bool,
         shared_cgroup_dir: &Mutex<Option<PathBuf>>,
         acc: &Mutex<TreeSampleAccumulator>,
     ) {
@@ -1068,6 +1262,9 @@ mod linux {
         let mut per_pid = Vec::with_capacity(pid_set.len());
         let mut errors = TickErrors::default();
         for pid in pid_set {
+            if skip_root_if_systemd_run && pid == root_pid && pid_is_systemd_run(pid) {
+                continue;
+            }
             match std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
                 Ok(raw) => {
                     if let Some(sample) = parse_smaps_rollup_bytes(&raw) {
@@ -1850,5 +2047,63 @@ Anonymous:         10240 kB
             Some(std::ffi::OsStr::new("1"))
         )));
         assert!(envs.contains(&(std::ffi::OsStr::new("GOODFETCH_TEST_DROP"), None)));
+
+        assert!(linux::exe_is_systemd_run(std::path::Path::new(
+            "/usr/bin/systemd-run"
+        )));
+        assert!(linux::exe_is_systemd_run(std::path::Path::new(
+            "/usr/bin/systemd-run (deleted)"
+        )));
+        assert!(!linux::exe_is_systemd_run(std::path::Path::new(
+            "/usr/bin/gnusleep"
+        )));
+        assert!(!linux::exe_is_systemd_run(std::path::Path::new(
+            "/usr/local/bin/systemd-run-helper"
+        )));
+    }
+
+    #[test]
+    fn accumulator_downgrades_active_cgroup_when_cgroup_peak_is_absent() {
+        let mut acc = TreeSampleAccumulator::new(100, CgroupState::Active);
+        acc.record_tick(
+            Phase::Workload,
+            &[(100, SmapsRollupSample::new(8 * MIB, Some(6 * MIB)))],
+            None,
+            None,
+            TickErrors::default(),
+        );
+        acc.record_cgroup_post_exit(None, None);
+        let resident = acc.finalize(None, None);
+        assert_eq!(resident.metric, RssMetric::SumPss);
+        assert_eq!(resident.cgroup_peak_bytes, None);
+        assert_eq!(resident.fallback_metric, Some(RssMetric::SumPss));
+        assert!(
+            resident
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("memory.peak")),
+            "expected explicit memory.peak fallback disclosure, got {:?}",
+            resident.fallback_reason
+        );
+
+        let mut custom = TreeSampleAccumulator::new(100, CgroupState::Active);
+        custom.record_tick(
+            Phase::Workload,
+            &[(100, SmapsRollupSample::new(8 * MIB, Some(6 * MIB)))],
+            None,
+            None,
+            TickErrors::default(),
+        );
+        custom.downgrade_cgroup_unavailable("memory controller not delegated");
+        let resident = custom.finalize(None, None);
+        assert_eq!(resident.fallback_metric, Some(RssMetric::SumPss));
+        assert!(
+            resident
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("memory controller not delegated")),
+            "expected custom downgrade disclosure, got {:?}",
+            resident.fallback_reason
+        );
     }
 }

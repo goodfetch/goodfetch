@@ -943,6 +943,20 @@ fn probed_str<'a>(outcome: &'a Outcome, name: &str) -> Option<&'a str> {
         .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
 }
 
+#[cfg(target_os = "linux")]
+fn xtask_with_systemd_user_env(workspace: &Workspace, args: &[&str]) -> Outcome {
+    let forwarded_owned: Vec<(&str, std::ffi::OsString)> =
+        ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+            .into_iter()
+            .filter_map(|name| std::env::var_os(name).map(|value| (name, value)))
+            .collect();
+    let forwarded: Vec<(&str, &std::ffi::OsStr)> = forwarded_owned
+        .iter()
+        .map(|(name, value)| (*name, value.as_os_str()))
+        .collect();
+    workspace.xtask_with_env(args, &forwarded)
+}
+
 /// On Linux, `xtask rss probe` runs the child tree inside a rootless `cgroup v2`
 /// leaf, captures a forked short-lived child's memory in simultaneous `sum(PSS)`
 /// plus working-set bytes, and distinguishes the child's individual peak from
@@ -965,7 +979,8 @@ fn linux_rootless_cgroup_v2_probe_captures_forked_child_sum_pss_and_distinguishe
         "time.sleep(0.05)\n",
     );
 
-    let outcome = workspace.xtask(&["rss", "probe", "--", "python3", "-c", script]);
+    let outcome =
+        xtask_with_systemd_user_env(&workspace, &["rss", "probe", "--", "python3", "-c", script]);
 
     assert_eq!(
         outcome.code, 0,
@@ -1074,12 +1089,24 @@ fn host_has_delegated_cgroup_v2() -> bool {
             {
                 let probe_dir = dir.join(format!("goodfetch-it-probe-{}", std::process::id()));
                 if std::fs::create_dir(&probe_dir).is_ok() {
+                    let has_memory = probe_dir.join("memory.current").is_file()
+                        && probe_dir.join("memory.peak").is_file();
                     let _ = std::fs::remove_dir(&probe_dir);
-                    return true;
+                    if has_memory {
+                        return true;
+                    }
                 }
             }
         }
     }
+    let scope_probe = concat!(
+        "rel=\"\"; ",
+        "while IFS= read -r line; do ",
+        "case \"$line\" in 0::*) rel=${line#0::}; break ;; esac; ",
+        "done < /proc/self/cgroup; ",
+        "case \"$rel\" in *.scope) ;; *) exit 1 ;; esac; ",
+        "[ -r \"/sys/fs/cgroup$rel/memory.current\" ] && [ -r \"/sys/fs/cgroup$rel/memory.peak\" ]",
+    );
     std::process::Command::new("systemd-run")
         .args([
             "--user",
@@ -1088,7 +1115,9 @@ fn host_has_delegated_cgroup_v2() -> bool {
             "-p",
             "MemoryAccounting=yes",
             "--",
-            "true",
+            "/bin/sh",
+            "-c",
+            scope_probe,
         ])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

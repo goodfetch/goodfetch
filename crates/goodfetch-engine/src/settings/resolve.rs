@@ -33,7 +33,8 @@ use goodfetch_protocol::run::durability::{
     BATCH_THRESHOLD_SHAPE, BatchThreshold, RUN_STATE_COMMIT_INTERVAL,
 };
 use goodfetch_protocol::run::{
-    RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES, RUN_STATE_MEMORY_BUDGET,
+    RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES,
+    RUN_STATE_BATCH_PER_ATTEMPT, RUN_STATE_MEMORY_BUDGET,
 };
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::TIMEOUT_SECRET;
@@ -1142,9 +1143,12 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
     })
 }
 
-/// Refuses a memory budget of 0 with every batch threshold `none`: no
-/// batch would be sealed and nothing written may stay in memory, so nothing
-/// would ever leave it (spec #2138, G-11 Q9).
+/// Refuses a memory budget of 0 with every batch threshold `none` on the
+/// batched path (`!run_state.batch.per_attempt`): no batch would be sealed and
+/// nothing written may stay in memory, so nothing would ever leave it (spec
+/// #2138, G-11 Q9; spec #4746, #4780). When `run_state.batch.per_attempt` is
+/// true, the three batch thresholds are unused because each attempt is its own
+/// batch.
 ///
 /// # Errors
 ///
@@ -1153,6 +1157,13 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
 fn refuse_unbounded_memory(
     settings: &BTreeMap<&'static str, Effective>,
 ) -> Result<(), SettingsError> {
+    if settings
+        .get(RUN_STATE_BATCH_PER_ATTEMPT.name)
+        .and_then(|effective| effective.value.as_bool())
+        == Some(true)
+    {
+        return Ok(());
+    }
     let thresholds = [
         &RUN_STATE_BATCH_PAGES,
         &RUN_STATE_BATCH_INTERVAL,

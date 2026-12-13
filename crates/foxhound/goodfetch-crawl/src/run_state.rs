@@ -1024,6 +1024,91 @@ impl RunState {
         self
     }
 
+    /// Whether each attempt commits in a batch of its own (`per_attempt`).
+    pub(crate) fn per_attempt(&self) -> bool {
+        self.stored.per_attempt()
+    }
+
+    /// Responds to a Resource governor memory-pressure transition (ADR 0142,
+    /// #4780):
+    /// - When `under_pressure` is `false`, clears the pressure flag so retained
+    ///   state may grow within `run_state.memory.budget` again.
+    /// - When `under_pressure` is `true` with all batch thresholds disabled on
+    ///   the batched path, seals pending changes FIRST before evicting committed
+    ///   state.
+    /// - When `under_pressure` is `true` with an active batch threshold, evicts
+    ///   committed state without bringing the scheduled batch seal forward.
+    ///
+    /// # Errors
+    ///
+    /// Returns a run-file error if sealing pending state fails.
+    pub(crate) async fn handle_memory_pressure(
+        &mut self,
+        under_pressure: bool,
+    ) -> Result<(), StateError> {
+        if self.stored.per_attempt() {
+            return Ok(());
+        }
+        if !under_pressure {
+            if self.stored.under_memory_pressure() {
+                self.stored.set_memory_pressure(false);
+            }
+            return Ok(());
+        }
+        if !self.stored.has_batch_threshold() && self.stored.has_open_batch() {
+            self.seal().await?;
+        }
+        self.stored.set_memory_pressure(true);
+        self.kept.spill();
+        self.revisits.spill();
+        self.stored.evict_committed();
+        Ok(())
+    }
+
+    /// Enforces `run_state.memory.budget` on the batched path when all batch
+    /// thresholds are `none` (ADR 0142, #4780): after an atomic group has been
+    /// allowed to cross the budget, seals pending state before evicting
+    /// committed state down to budget (or completely while under governor
+    /// memory pressure). When any batch threshold is active, returns without
+    /// bringing the scheduled seal forward.
+    ///
+    /// # Errors
+    ///
+    /// Returns a run-file error if sealing pending state fails.
+    pub(crate) async fn enforce_memory_budget(&mut self) -> Result<(), StateError> {
+        if self.stored.per_attempt()
+            || self.stored.has_batch_threshold()
+            || !self.stored.has_open_batch()
+        {
+            return Ok(());
+        }
+        let retained = self
+            .stored
+            .frontier_bytes()
+            .saturating_add(self.kept.bytes())
+            .saturating_add(self.revisits.bytes())
+            .saturating_add(self.stored.open_batch_bytes());
+        let under_pressure = self.stored.under_memory_pressure();
+        if !under_pressure && retained <= self.stored.memory_budget() {
+            return Ok(());
+        }
+        self.seal().await?;
+        if under_pressure {
+            self.kept.spill();
+            self.revisits.spill();
+            self.stored.evict_committed();
+        } else {
+            self.stored.prune_frontier();
+            let _ = self.kept.whole(|| self.stored.frontier_bytes());
+            let _ = self.revisits.holds_whole(|| {
+                self.stored
+                    .frontier_bytes()
+                    .saturating_add(self.kept.bytes())
+            });
+        }
+        Ok(())
+    }
+
     /// Keeps each of `ids` out of [`waiting`](Self::waiting) until a read
     /// sees the change a job of the writer made to it: it ended, or a rule
     /// merged it (ADR 0142), in the commit after those the writer had

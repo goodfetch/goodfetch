@@ -16,7 +16,7 @@
 
 use std::time::Duration;
 
-use goodfetch_counted_work::Row;
+use goodfetch_counted_work::BatchSeal;
 use goodfetch_protocol::ops::RUN_STATE_BATCH_ROWS;
 use goodfetch_protocol::run::durability::BatchThreshold;
 use opentelemetry::metrics::Histogram;
@@ -24,8 +24,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::{
-    BatchSync, Completion, Job, Marks, Queued, RunStateError, RunStateOptions, Syncing, Writer,
-    begin, finish, roll_back,
+    BatchSync, Completion, Job, Marks, OpenBatchTelemetry, Queued, RunStateError, RunStateOptions,
+    SentSync, Syncing, WriteOutcome, Writer, begin, finish, roll_back,
 };
 use crate::clock::Clock;
 use crate::metrics::Metrics;
@@ -40,6 +40,7 @@ pub(super) struct Batching {
     /// When the open batch began, which its timer watches.
     opened: watch::Sender<Option<Instant>>,
     open: Option<OpenBatch>,
+    telemetry: std::sync::Arc<OpenBatchTelemetry>,
     /// `goodfetch.run_state.batch_rows`.
     rows: Histogram<u64>,
 }
@@ -63,6 +64,34 @@ struct OpenBatch {
     /// Whether its writes ask its commit to declare how the Run's charges
     /// reach the file.
     declare: bool,
+    /// Strongest barrier present in the open batch (`Early` dominates `OneOff`).
+    barrier: BarrierState,
+}
+
+/// Strongest barrier queued inside an open batch transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BarrierState {
+    #[default]
+    None,
+    OneOff,
+    Early,
+}
+
+impl BarrierState {
+    fn merge(&mut self, kind: BarrierKind) {
+        *self = match (*self, kind) {
+            (Self::Early, _) | (_, BarrierKind::Early { .. }) => Self::Early,
+            (_, BarrierKind::OneOff) => Self::OneOff,
+        };
+    }
+
+    fn merge_state(&mut self, other: Self) {
+        *self = match (*self, other) {
+            (Self::Early, _) | (_, Self::Early) => Self::Early,
+            (Self::OneOff, _) | (_, Self::OneOff) => Self::OneOff,
+            (Self::None, Self::None) => Self::None,
+        };
+    }
 }
 
 impl Batching {
@@ -74,6 +103,7 @@ impl Batching {
         options: &RunStateOptions,
         owner: &TaskOwner,
         mailbox: &mpsc::Sender<Queued>,
+        telemetry: std::sync::Arc<OpenBatchTelemetry>,
     ) -> Option<Self> {
         let durability = options.durability;
         if durability.per_attempt {
@@ -101,6 +131,7 @@ impl Batching {
             clock: options.clock,
             opened,
             open: None,
+            telemetry,
             rows,
         })
     }
@@ -115,16 +146,29 @@ impl Batching {
         self.open.as_ref().is_some_and(|open| !open.synced)
     }
 
-    /// Whether the open batch holds any barrier or pending charge declaration.
-    fn has_barrier(&self) -> bool {
-        self.open
-            .as_ref()
-            .is_some_and(|open| !open.owed.is_empty() || open.declare)
+    /// Whether the open batch holds any unrelated early barrier or pending
+    /// charge declaration.
+    fn has_early_barrier(&self) -> bool {
+        self.open.as_ref().is_some_and(|open| {
+            open.barrier == BarrierState::Early
+                || open.declare
+                || (!open.owed.is_empty() && open.barrier != BarrierState::OneOff)
+        })
     }
 
-    /// The threshold the open batch has reached, if any.
-    fn reached_threshold(&self) -> Option<Sealed> {
-        self.open.as_ref().and_then(|open| self.reached(open))
+    /// Whether the open batch holds only explicit program-level one-off barriers.
+    fn has_one_off_barrier(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.barrier == BarrierState::OneOff)
+    }
+
+    /// Whether the open batch has reached any planned threshold (`pages`,
+    /// `bytes`, or `interval`).
+    fn reached_planned(&self) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|open| self.is_planned_threshold_reached(open))
     }
 
     /// Starts tracking a newly opened SQLite transaction as the open batch
@@ -140,49 +184,110 @@ impl Batching {
             riding: 0,
             owed: Vec::new(),
             declare: false,
+            barrier: BarrierState::None,
         });
         self.opened.send_replace(Some(began));
+        self.telemetry.opened();
     }
 
-    /// Runs `group`'s writes against the open batch, accounting riding rows
-    /// and barrier completions; returns `Some(Err(error))` when a write ended
-    /// the SQLite transaction, leaving remaining group completions in `owed`
-    /// for [`Self::abort_open`].
+    /// Runs `group`'s writes against the open batch, buffering riding
+    /// completions until the entire group succeeds without ending the
+    /// transaction; returns `Some(Err(error))` when any write ended the
+    /// SQLite transaction, leaving every member of the failed group (including
+    /// earlier riding writes and unrun tail writes) in `owed` for
+    /// [`Self::abort_open`].
     fn run_group<'a>(
         &mut self,
         group: Vec<Queued>,
         owes: bool,
         running: impl FnOnce(bool) -> super::Running<'a>,
-    ) -> Option<Result<(), RunStateError>> {
+    ) -> Option<Result<GroupRiding, RunStateError>> {
         let open = self.open.as_mut()?;
         let running = running(open.synced);
         let mut jobs = group.into_iter();
+        let mut riding = Vec::new();
+        let mut riding_applied = 0_u64;
+        let mut barriers = Vec::new();
+        let mut pages = 0_u64;
+        let mut bytes = 0_u64;
+        let mut rows = 0_u64;
+        let mut declare = false;
+        let mut barrier = BarrierState::None;
         while let Some(queued) = jobs.next() {
             let answered = answered(&queued, owes);
-            let (completion, ends_batch) = (queued.write)(Some(running));
-            open.rows += 1;
-            if let Some(error) = ends_batch {
-                open.owed.push(completion);
-                // The rest of the group never runs: in a transaction SQLite
-                // ended, each of its statements would commit on its own.
-                let refused = jobs.by_ref().map(|queued| (queued.write)(None).0);
-                open.owed.extend(refused);
-                return Some(Err(error));
-            }
-            match answered {
-                Answered::Riding { ended, bytes } => {
-                    open.pages = open.pages.saturating_add(ended);
-                    open.bytes = open.bytes.saturating_add(bytes);
-                    open.riding = open.riding.saturating_add(1);
-                    completion(Ok(()));
-                }
-                Answered::Barrier { declaring } => {
-                    open.declare |= declaring;
+            let (completion, outcome) = (queued.write)(Some(running));
+            match outcome {
+                WriteOutcome::EndedGroup(error) => {
+                    open.owed.extend(riding);
+                    open.owed.extend(barriers);
                     open.owed.push(completion);
+                    // The rest of the group never runs: in a transaction SQLite
+                    // ended, each of its statements would commit on its own.
+                    let refused = jobs.by_ref().map(|queued| (queued.write)(None).0);
+                    open.owed.extend(refused);
+                    return Some(Err(error));
+                }
+                WriteOutcome::RolledBack => match answered {
+                    Answered::Riding { .. } => riding.push(completion),
+                    Answered::Barrier(kind) => {
+                        barrier.merge(kind);
+                        barriers.push(completion);
+                    }
+                },
+                WriteOutcome::Applied { bytes: measured } => {
+                    rows = rows.saturating_add(1);
+                    match answered {
+                        Answered::Riding {
+                            ended,
+                            bytes: written,
+                        } => {
+                            pages = pages.saturating_add(ended);
+                            bytes = bytes.saturating_add(written).saturating_add(measured);
+                            riding_applied = riding_applied.saturating_add(1);
+                            riding.push(completion);
+                        }
+                        Answered::Barrier(kind) => {
+                            if let BarrierKind::Early { declaring } = kind {
+                                declare |= declaring;
+                            }
+                            barrier.merge(kind);
+                            barriers.push(completion);
+                        }
+                    }
                 }
             }
         }
-        Some(Ok(()))
+        open.rows = open.rows.saturating_add(rows);
+        open.pages = open.pages.saturating_add(pages);
+        open.bytes = open.bytes.saturating_add(bytes);
+        let total_bytes = open.bytes;
+        open.declare |= declare;
+        open.barrier.merge_state(barrier);
+        open.owed.extend(barriers);
+        self.telemetry.set_bytes(total_bytes);
+        Some(Ok(GroupRiding {
+            completions: riding,
+            applied: riding_applied,
+        }))
+    }
+
+    /// Holds `riding` completions until the imminent batch commit finishes, so
+    /// a commit failure acknowledges no member of the group.
+    fn defer_riding(&mut self, riding: GroupRiding) {
+        if let Some(open) = &mut self.open {
+            open.owed.extend(riding.completions);
+        }
+    }
+
+    /// Answers `riding` completions now because the open batch stays open
+    /// after the group succeeded.
+    fn answer_riding(&mut self, riding: GroupRiding) {
+        if let Some(open) = &mut self.open {
+            open.riding = open.riding.saturating_add(riding.applied);
+        }
+        for completion in riding.completions {
+            completion(Ok(()));
+        }
     }
 
     /// Appends `seals` completions to the open batch when one is open,
@@ -211,6 +316,7 @@ impl Batching {
     ) -> Option<BatchOutcome> {
         let open = self.open.take()?;
         self.opened.send_replace(None);
+        self.telemetry.closed();
         let outcome = match commit(open.synced, open.declare) {
             Ok(declared) => {
                 self.rows.record(open.rows, &[]);
@@ -242,6 +348,7 @@ impl Batching {
             return;
         };
         self.opened.send_replace(None);
+        self.telemetry.closed();
         let attempts = rolled_back_attempts(open.owed.len(), last);
         on_rollback(open.synced, attempts, open.riding);
         for completion in open.owed {
@@ -249,20 +356,16 @@ impl Batching {
         }
     }
 
-    /// The threshold `open` reached, if any: its pages or its age, which
-    /// the batch's plan seals it at, before its bytes, which seal it early.
-    fn reached(&self, open: &OpenBatch) -> Option<Sealed> {
+    /// Whether `open` reached any planned threshold (`pages`, `bytes`, or
+    /// `interval`): all three are planned triggers, and simultaneous triggers
+    /// on the same batch count once as [`BatchSeal::Planned`] (ADR 0140,
+    /// ADR 0142).
+    fn is_planned_threshold_reached(&self, open: &OpenBatch) -> bool {
         let at = |threshold: BatchThreshold, count: u64| matches!(threshold, BatchThreshold::At(at) if count >= at.get());
         let aged = self
             .interval
             .is_some_and(|every| self.clock.now() >= open.began + every);
-        if at(self.pages, open.pages) || aged {
-            Some(Sealed::Planned)
-        } else if at(self.bytes, open.bytes) {
-            Some(Sealed::Early)
-        } else {
-            None
-        }
+        at(self.pages, open.pages) || at(self.bytes, open.bytes) || aged
     }
 }
 
@@ -274,6 +377,13 @@ fn rolled_back_attempts(owed_len: usize, last: bool) -> u64 {
     } else {
         u64::try_from(owed_len).unwrap_or(u64::MAX)
     }
+}
+
+/// Riding writes executed in the current group, buffered until the group
+/// finishes without ending the transaction.
+struct GroupRiding {
+    completions: Vec<Completion>,
+    applied: u64,
 }
 
 /// Accounting returned when an open batch rolls back on commit.
@@ -290,16 +400,14 @@ struct BatchOutcome {
     owed: Vec<Completion>,
 }
 
-/// Why the writer commits its open batch, which `F2.batches` counts by
-/// (ADR 0140's note on batching).
-#[derive(Clone, Copy)]
-enum Sealed {
-    /// At its plan: its pages reached `run_state.batch.pages`, its age
-    /// `run_state.batch.interval`, or a sync fell due at
-    /// `run_state.commit_interval`.
-    Planned,
-    /// Before it: a barrier, a seal, its bytes, or the writer's end.
-    Early,
+/// Why a barrier write commits the open batch at the end of its group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarrierKind {
+    /// An explicit program-level one-off call (`Syncing::OneOff`).
+    OneOff,
+    /// An unrelated early barrier (startup/shutdown, Effect sent mark,
+    /// charge declaration, or an explicit `Syncing::Required` write).
+    Early { declaring: bool },
 }
 
 /// How a write in the open batch is answered.
@@ -308,7 +416,7 @@ enum Answered {
     /// `bytes` towards the thresholds.
     Riding { ended: u64, bytes: u64 },
     /// Once the batch commits, which it commits at the end of its group.
-    Barrier { declaring: bool },
+    Barrier(BarrierKind),
 }
 
 /// How `queued` is answered in the open batch while the file `owes` the
@@ -317,11 +425,12 @@ fn answered(queued: &Queued, owes: bool) -> Answered {
     match (&queued.job, queued.syncing) {
         (Job::Write, Syncing::Attempt { ended, bytes }) => Answered::Riding { ended, bytes },
         (Job::Write, Syncing::Deferred { charged }) if charged > 0 && owes => {
-            Answered::Barrier { declaring: true }
+            Answered::Barrier(BarrierKind::Early { declaring: true })
         }
         (Job::Write, Syncing::Deferred { .. }) => Answered::Riding { ended: 0, bytes: 0 },
-        (_, Syncing::Declaring) => Answered::Barrier { declaring: true },
-        _ => Answered::Barrier { declaring: false },
+        (Job::Write, Syncing::OneOff) => Answered::Barrier(BarrierKind::OneOff),
+        (_, Syncing::Declaring) => Answered::Barrier(BarrierKind::Early { declaring: true }),
+        _ => Answered::Barrier(BarrierKind::Early { declaring: false }),
     }
 }
 
@@ -331,12 +440,18 @@ impl Writer {
     /// or a threshold is reached; a group that holds the writer's `last`
     /// write commits it synced at every level, and one that holds an
     /// Effect's sent mark (`sent`) at every level but `off`.
-    pub(super) fn batch(&mut self, group: Vec<Queued>, ticked: bool, last: bool, sent: bool) {
+    pub(super) fn batch(
+        &mut self,
+        group: Vec<Queued>,
+        ticked: bool,
+        last: bool,
+        sent: SentSync,
+    ) -> Result<(), RunStateError> {
         let interval_due = self
             .interval
             .as_ref()
             .is_some_and(|interval| interval.plan(ticked, last).synced);
-        let sync_due = interval_due || sent;
+        let sync_due = interval_due || sent.needs_sync();
         let unsynced_stop =
             last && matches!(self.durability.sync, BatchSync::Never | BatchSync::Off);
         let open_unsynced = self
@@ -344,72 +459,115 @@ impl Writer {
             .as_ref()
             .is_some_and(Batching::has_unsynced_open);
         if unsynced_stop && open_unsynced {
-            self.stop_in_open_batch(group);
-            return;
+            return self.stop_in_open_batch(group);
         }
         // A sync falls due: a batch open on a connection that does not sync
         // commits first, since a connection switches to syncing outside a
-        // transaction only.
+        // transaction only. If that commit fails, abort `group` rather than
+        // running against rolled-back prior state.
         if sync_due && open_unsynced {
-            self.commit_batch(Sealed::Planned, false, false);
+            let sealed = if interval_due {
+                BatchSeal::Planned
+            } else {
+                BatchSeal::Early
+            };
+            if let Err(error) = self.commit_batch(sealed, false, false) {
+                self.fail_group(group, last, &error);
+                return Err(error);
+            }
         }
-        let synced_stop = self.synced_stop(last);
+        let synced_stop = match self.synced_stop(last, sent.already_full()) {
+            Ok(synced) => synced,
+            Err(error) => {
+                self.fail_group(group, last, &error);
+                return Err(error);
+            }
+        };
         let clean = self.marked && synced_stop;
         let synced = match self.durability.sync {
             BatchSync::Each => true,
             BatchSync::Interval(_) => sync_due,
-            BatchSync::Never => synced_stop || sent,
+            BatchSync::Never => synced_stop || sent.needs_sync(),
             BatchSync::Off => synced_stop,
         };
         let commit = sync_due || last;
         if group.is_empty() && !commit {
-            self.commit_reached();
-            return;
+            return self.commit_reached();
         }
-        let open = if self.batching.as_ref().is_some_and(Batching::has_open) {
-            self.run_in_batch(group, last)
+        if group.is_empty()
+            && !last
+            && !self.batching.as_ref().is_some_and(Batching::has_open)
+            && !self.interval.as_ref().is_some_and(|interval| interval.owed)
+        {
+            return Ok(());
+        }
+        let Some(riding) = (if self.batching.as_ref().is_some_and(Batching::has_open) {
+            self.run_in_batch(group, last)?
         } else {
-            self.open(synced, group, last)
+            self.open(synced, group, last)?
+        }) else {
+            return Ok(());
         };
-        if !open {
-            return;
-        }
-        // The open batch's writes ran: any barrier among them commits it.
-        let barrier = self.batching.as_ref().is_some_and(Batching::has_barrier);
-        if interval_due && !last {
-            self.commit_batch(Sealed::Planned, clean, last);
-        } else if commit || barrier {
-            self.commit_batch(Sealed::Early, clean, last);
+        // The open batch's writes ran: decide whether the batch commits now
+        // and classify the single physical seal once across overlapping causes.
+        let has_early = last
+            || sent.needs_sync()
+            || self
+                .batching
+                .as_ref()
+                .is_some_and(Batching::has_early_barrier);
+        let has_one_off = self
+            .batching
+            .as_ref()
+            .is_some_and(Batching::has_one_off_barrier);
+        let reached_planned = self
+            .batching
+            .as_ref()
+            .is_some_and(Batching::reached_planned);
+        let sealed = if has_early {
+            Some(BatchSeal::Early)
+        } else if interval_due || reached_planned {
+            Some(BatchSeal::Planned)
+        } else if has_one_off {
+            Some(BatchSeal::OneOff)
         } else {
-            self.commit_reached();
+            None
+        };
+        if let Some(sealed) = sealed {
+            if let Some(batching) = &mut self.batching {
+                batching.defer_riding(riding);
+            }
+            return self.commit_batch(sealed, clean, last);
+        } else if let Some(batching) = &mut self.batching {
+            batching.answer_riding(riding);
         }
+        Ok(())
     }
 
     /// Commits the open batch, if one is open, before an operation that needs
     /// the writer's connections outside a write transaction (switching to
     /// syncing, or [`WriterConnection::warm`]).
-    pub(super) fn commit_open_batch(&mut self) {
-        self.commit_batch(Sealed::Early, false, false);
+    pub(super) fn commit_open_batch(&mut self) -> Result<(), RunStateError> {
+        self.commit_batch(BatchSeal::Early, false, false)
     }
 
-    /// Opens a batch, `synced` or not, holding `group`'s writes: whether
-    /// it opened, its writes having all run. When it cannot open, every
-    /// write of `group` is answered with the failure.
-    fn open(&mut self, synced: bool, group: Vec<Queued>, last: bool) -> bool {
+    /// Opens a batch, `synced` or not, holding `group`'s writes: returns the
+    /// buffered riding completions once every write of `group` ran cleanly.
+    /// When it cannot open, every write of `group` is answered with the
+    /// failure.
+    fn open(
+        &mut self,
+        synced: bool,
+        group: Vec<Queued>,
+        last: bool,
+    ) -> Result<Option<GroupRiding>, RunStateError> {
         if self.batching.is_none() {
-            return false;
+            return Ok(None);
         }
         let connection = self.connection.for_group(synced);
         if let Err(error) = begin(connection, &self.path, self.epoch) {
-            if !last && matches!(error, RunStateError::Storage { .. }) {
-                let attempts = u64::try_from(group.len()).unwrap_or(u64::MAX);
-                self.signals.record_rolled_back(attempts, 0);
-            }
-            self.signals.failed(&self.path, &error);
-            for queued in group {
-                (queued.write)(None).0(Err(error.clone()));
-            }
-            return false;
+            self.fail_group(group, last, &error);
+            return Err(error);
         }
         if let Some(batching) = &mut self.batching {
             batching.begin_open(synced);
@@ -417,9 +575,14 @@ impl Writer {
         self.run_in_batch(group, last)
     }
 
-    /// Runs `group`'s writes in the open batch: whether it is still open,
-    /// a write having ended it on a full disk or an I/O error.
-    fn run_in_batch(&mut self, group: Vec<Queued>, last: bool) -> bool {
+    /// Runs `group`'s writes in the open batch: returns the buffered riding
+    /// completions while the batch stays open, or `Err` when a write ended it
+    /// on a storage error or premature transaction termination.
+    fn run_in_batch(
+        &mut self,
+        group: Vec<Queued>,
+        last: bool,
+    ) -> Result<Option<GroupRiding>, RunStateError> {
         let owes = self.deferral.owes();
         let Some(result) = self.batching.as_mut().and_then(|batching| {
             batching.run_group(group, owes, |synced| super::Running {
@@ -428,13 +591,13 @@ impl Writer {
                 watch: self.signals.watch(),
             })
         }) else {
-            return false;
+            return Ok(None);
         };
         match result {
-            Ok(()) => true,
+            Ok(riding) => Ok(Some(riding)),
             Err(error) => {
                 self.fail_batch(&error, last);
-                false
+                Err(error)
             }
         }
     }
@@ -447,7 +610,7 @@ impl Writer {
         }
         if let Some(batching) = &mut self.batching {
             if batching.attach_seals(seals) {
-                self.commit_batch(Sealed::Early, false, false);
+                let _ = self.commit_batch(BatchSeal::Early, false, false);
             }
         } else {
             for seal in seals {
@@ -456,22 +619,35 @@ impl Writer {
         }
     }
 
-    /// Commits the open batch when it reached a threshold.
-    fn commit_reached(&mut self) {
-        if let Some(sealed) = self.batching.as_ref().and_then(Batching::reached_threshold) {
-            self.commit_batch(sealed, false, false);
+    /// Commits the open batch when it reached a planned threshold.
+    fn commit_reached(&mut self) -> Result<(), RunStateError> {
+        if self
+            .batching
+            .as_ref()
+            .is_some_and(Batching::reached_planned)
+        {
+            self.commit_batch(BatchSeal::Planned, false, false)
+        } else {
+            Ok(())
         }
     }
 
-    /// Commits the open batch, `sealed` at its plan or before it, clearing
-    /// the "unclean" mark when `clean`, as the writer's `last` commit or
-    /// not, then answers its barriers.
-    fn commit_batch(&mut self, sealed: Sealed, clean: bool, last: bool) {
-        if let Some((answer, owed)) = self.write_open(sealed, clean, last) {
-            for completion in owed {
-                completion(answer.clone());
-            }
+    /// Commits the open batch, `sealed` at its plan, for a one-off call, or
+    /// early, clearing the "unclean" mark when `clean`, as the writer's `last`
+    /// commit or not, then answers its barriers.
+    fn commit_batch(
+        &mut self,
+        sealed: BatchSeal,
+        clean: bool,
+        last: bool,
+    ) -> Result<(), RunStateError> {
+        let Some((answer, owed)) = self.write_open(sealed, clean, last) else {
+            return Ok(());
+        };
+        for completion in owed {
+            completion(answer.clone());
         }
+        answer
     }
 
     /// Stops the writer at a level that syncs no batch while a batch is
@@ -480,28 +656,36 @@ impl Writer {
     /// last batch; then [`Writer::sync_stop`] syncs it. The batch's
     /// barriers, the last write's among them, are answered once that sync
     /// is in the file.
-    fn stop_in_open_batch(&mut self, group: Vec<Queued>) {
-        if !self.run_in_batch(group, true) {
-            return;
+    fn stop_in_open_batch(&mut self, group: Vec<Queued>) -> Result<(), RunStateError> {
+        let Some(riding) = self.run_in_batch(group, true)? else {
+            return Ok(());
+        };
+        if let Some(batching) = &mut self.batching {
+            batching.defer_riding(riding);
         }
-        let Some((answer, owed)) = self.write_open(Sealed::Early, false, false) else {
-            return;
+        let Some((answer, owed)) = self.write_open(BatchSeal::Early, false, false) else {
+            return Ok(());
         };
         let answer = answer.and_then(|()| self.sync_stop());
         for completion in owed {
             completion(answer.clone());
         }
+        answer
     }
 
     /// Syncs what the writer committed unsynced before it stops, in a
     /// commit of its own that writes no batch's rows and clears the
     /// "unclean" mark: a connection switches to syncing outside a
-    /// transaction only, so the batch committed before the switch. Without
-    /// the switch, the stop syncs nothing and the mark stays, as a crash
-    /// would leave it.
+    /// transaction only, so the batch committed before the switch. If the
+    /// switch fails, the stop returns the error and the unclean mark stays.
     fn sync_stop(&mut self) -> Result<(), RunStateError> {
-        if !self.synced_stop(true) {
-            return Ok(());
+        match self.synced_stop(true, false) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(error) => {
+                self.signals.failed(&self.path, &error);
+                return Err(error);
+            }
         }
         let connection = &self.connection.connection;
         let marks = Marks {
@@ -528,7 +712,7 @@ impl Writer {
     /// does: what its barriers are owed, and those barriers, unanswered.
     fn write_open(
         &mut self,
-        sealed: Sealed,
+        sealed: BatchSeal,
         clean: bool,
         last: bool,
     ) -> Option<(Result<(), RunStateError>, Vec<Completion>)> {
@@ -562,9 +746,7 @@ impl Writer {
             Ok(declared) => {
                 self.deferral.declared(declared);
                 self.signals.commits.send_modify(|count| *count += 1);
-                if matches!(sealed, Sealed::Early) {
-                    self.signals.work.count(Row::RunBatches);
-                }
+                self.signals.work.record_batch_seal(sealed);
                 self.committed(synced, last);
                 Ok(())
             }
@@ -652,6 +834,6 @@ fn batch_timer(
 impl Drop for Writer {
     /// A writer whose every handle is gone commits its open batch.
     fn drop(&mut self) {
-        self.commit_batch(Sealed::Early, false, true);
+        let _ = self.commit_batch(BatchSeal::Early, false, true);
     }
 }

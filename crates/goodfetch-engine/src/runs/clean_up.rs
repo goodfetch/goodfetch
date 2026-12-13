@@ -45,6 +45,10 @@ pub struct RulesContext<'a> {
 pub struct Chosen {
     /// Its digest, which the Run's state records.
     pub digest: String,
+    /// When the version was published, recorded alongside `digest` in the
+    /// Run's initial row so the report has it without a second write
+    /// (ADR 0047).
+    pub published_at: Option<SystemTime>,
     /// Why it is not the version the Run's settings ask for, when it is not:
     /// what [`CleanUpVersions::held`] records in Provenance and warns of.
     pub fallback: Option<Fallback>,

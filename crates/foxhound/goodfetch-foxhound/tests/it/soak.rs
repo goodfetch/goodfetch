@@ -661,3 +661,243 @@ fn resume_1m_urls_benchmark() {
     assert!(report.resume_elapsed_ms.is_finite() && report.resume_elapsed_ms > 0.0);
     assert!(report.peak_pss_bytes > 0);
 }
+
+/// Measured throughput, peak `sum(PSS)`, and completion duration for one
+/// shipped crawl Recipe (`#4682`).
+#[derive(Debug, serde::Serialize)]
+struct ShippedRecipeMetric {
+    recipe: String,
+    pages_fetched: u64,
+    records_extracted: u64,
+    max_requests_bound: u64,
+    max_depth_bound: u64,
+    timeout_navigation_ms: u64,
+    timeout_first_byte_ms: u64,
+    timeout_run_ms: u64,
+    elapsed_secs: f64,
+    throughput_pages_per_sec: f64,
+    peak_pss_bytes: u64,
+}
+
+/// Aggregate benchmark report for the three shipped Recipes (`archive`,
+/// `monitoring`, `news`; `#4682`).
+#[derive(Debug, serde::Serialize)]
+struct ShippedRecipesBenchmarkReport {
+    seed: u64,
+    recipes: Vec<ShippedRecipeMetric>,
+}
+
+struct LoadedRecipeBounds {
+    declaration: Value,
+    max_requests: u64,
+    max_depth: u64,
+    timeout_navigation_ms: u64,
+    timeout_first_byte_ms: u64,
+    timeout_run_ms: u64,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "recipe benchmark reads shipped crawl.json and goodfetch-recipe.toml from checkout"
+)]
+fn load_shipped_recipe_bounds(recipe_name: &str) -> LoadedRecipeBounds {
+    let recipe_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("recipes")
+        .join(recipe_name);
+    let pkg = goodfetch_engine::recipe::package(&recipe_dir)
+        .unwrap_or_else(|err| panic!("reading recipes/{recipe_name} package: {err:?}"));
+    let manifest_settings = Value::Object(pkg.manifest.settings);
+    let decl_text = std::fs::read_to_string(recipe_dir.join("crawl.json"))
+        .unwrap_or_else(|err| panic!("reading recipes/{recipe_name}/crawl.json: {err}"));
+    let declaration: Value = serde_json::from_str(&decl_text).unwrap();
+    LoadedRecipeBounds {
+        max_requests: declaration
+            .pointer("/settings/crawl/max_requests")
+            .and_then(Value::as_u64)
+            .unwrap(),
+        max_depth: declaration
+            .pointer("/settings/crawl/max_depth")
+            .and_then(Value::as_u64)
+            .unwrap(),
+        timeout_navigation_ms: declaration
+            .pointer("/settings/timeout/navigation")
+            .and_then(Value::as_u64)
+            .unwrap(),
+        timeout_first_byte_ms: declaration
+            .pointer("/settings/timeout/first_byte")
+            .and_then(Value::as_u64)
+            .unwrap(),
+        timeout_run_ms: manifest_settings
+            .pointer("/timeout/run")
+            .and_then(Value::as_u64)
+            .unwrap(),
+        declaration,
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "recipe benchmark measures wall-clock duration outside async workers"
+)]
+fn benchmark_one_shipped_recipe(
+    proving_ground: &ProvingGround,
+    recipe_name: &str,
+    label: &str,
+    dataset: &str,
+    host: &str,
+) -> ShippedRecipeMetric {
+    let loaded = load_shipped_recipe_bounds(recipe_name);
+
+    let env = TestEnv::new();
+    let daemon = Daemon::start_program(&env, Path::new(FOXHOUND), DAEMON_DEADLINE).unwrap();
+    let daemon_pid = daemon.pid();
+    let mut connection = on_the_daemon(&daemon);
+
+    let root_url = proving_ground.url(host, "/sites/500/1");
+    let run_id = format!("recipe-bench-{recipe_name}");
+    let started_at = Instant::now();
+    let started = connection.call_handling(
+        "start",
+        "crawl.start",
+        &json!({
+            "run_id": run_id,
+            "timeout": loaded.timeout_run_ms,
+            "seeds": [{ "url": root_url, "label": label }],
+            "datasets": [],
+            "declaration": loaded.declaration,
+            "settings": settings(
+                proving_ground,
+                &json!({
+                    "fetch": { "tier": "http" },
+                    "politeness": { "domain": { "delay": 0, "concurrency": 8 } },
+                    "site_preferences": { "respect_robots_txt": false },
+                }),
+            ),
+        }),
+        &mut no_handler,
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    let finished = connection.call_handling(
+        "finish",
+        "run.finish",
+        &json!({ "run_id": run_id }),
+        &mut no_handler,
+    );
+    let elapsed_secs = started_at.elapsed().as_secs_f64().max(1e-6);
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "recipe `{recipe_name}` benchmark did not finish: {finished}"
+    );
+    let peak_pss_bytes = process_tree_sum_pss_bytes(daemon_pid).unwrap();
+    let pages_fetched = finished["result"]["usage"]["requests"]
+        .as_u64()
+        .unwrap_or(0);
+    let dataset_page = connection.call_handling(
+        "dataset-page",
+        "dataset.page",
+        &json!({ "run_id": run_id, "dataset": dataset, "limit": 1000 }),
+        &mut no_handler,
+    );
+    let records_extracted = dataset_page["result"]["records"]
+        .as_array()
+        .map_or(0, |records| u64::try_from(records.len()).unwrap());
+
+    drop(connection);
+    daemon.stop(&env).unwrap();
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "fetched page count is a small recipe benchmark total well within 52-bit precision"
+    )]
+    let throughput_pages_per_sec = (pages_fetched as f64) / elapsed_secs;
+
+    ShippedRecipeMetric {
+        recipe: recipe_name.to_owned(),
+        pages_fetched,
+        records_extracted,
+        max_requests_bound: loaded.max_requests,
+        max_depth_bound: loaded.max_depth,
+        timeout_navigation_ms: loaded.timeout_navigation_ms,
+        timeout_first_byte_ms: loaded.timeout_first_byte_ms,
+        timeout_run_ms: loaded.timeout_run_ms,
+        elapsed_secs,
+        throughput_pages_per_sec,
+        peak_pss_bytes,
+    }
+}
+
+/// On-demand throughput, peak `sum(PSS)`, and completion duration benchmark for
+/// the shipped `archive`, `monitoring`, and `news` crawl Recipes (`#4682`).
+///
+/// Marked `#[ignore = "on-demand benchmark"]` so it never executes inside `T1`,
+/// `T2`, or `nextest-t3`. Invoked via `cargo run --bin xtask -- soak recipes`.
+#[test]
+#[ignore = "on-demand benchmark"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "on-demand recipe benchmark writes optional JSON report file outside async workers"
+)]
+fn shipped_recipes_benchmark() {
+    let pg_env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&pg_env, SEED).unwrap();
+    let recipes = vec![
+        benchmark_one_shipped_recipe(
+            &proving_ground,
+            "archive",
+            "page",
+            "archive",
+            "realistic.localhost",
+        ),
+        benchmark_one_shipped_recipe(
+            &proving_ground,
+            "monitoring",
+            "page",
+            "snapshots",
+            "article.localhost",
+        ),
+        benchmark_one_shipped_recipe(
+            &proving_ground,
+            "news",
+            "article",
+            "articles",
+            "article.localhost",
+        ),
+    ];
+    let report = ShippedRecipesBenchmarkReport {
+        seed: SEED,
+        recipes,
+    };
+    let json_report = serde_json::to_string_pretty(&report).unwrap();
+    if let Ok(path) = std::env::var("GOODFETCH_BENCH_REPORT_PATH") {
+        std::fs::write(&path, &json_report).unwrap();
+    }
+    for metric in &report.recipes {
+        assert!(
+            metric.pages_fetched > 0 && metric.pages_fetched <= metric.max_requests_bound,
+            "recipe `{}` pages_fetched out of bounds:\n{json_report}",
+            metric.recipe
+        );
+        assert_eq!(
+            metric.records_extracted, metric.pages_fetched,
+            "recipe `{}` should extract one record per fetched page:\n{json_report}",
+            metric.recipe
+        );
+        assert!(
+            metric.throughput_pages_per_sec.is_finite() && metric.throughput_pages_per_sec > 0.0,
+            "{json_report}"
+        );
+        assert!(metric.peak_pss_bytes > 0, "{json_report}");
+        assert!(
+            metric.elapsed_secs <= Duration::from_millis(metric.timeout_run_ms).as_secs_f64(),
+            "{json_report}"
+        );
+    }
+}

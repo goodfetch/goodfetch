@@ -1,6 +1,6 @@
 ## Goodfetch Chromium
 
-Decided in [ADR 0074](../adr/0074-the-goodfetch-chromium-is-gated-where-it-is-built-against-a-control-build-of-the-same-revision.md). Suites are those of [Suites, commands and time budgets](suites-commands-and-time-budgets.md); Live checks, diagnostic runs and the results store are those of [Flaky tests and Live checks](flaky-tests-and-live-checks.md).
+Decided in [ADR 0074](../adr/0074-the-goodfetch-chromium-is-gated-where-it-is-built-against-a-control-build-of-the-same-revision.md). Suites are those of [Suites, commands and time budgets](suites-commands-and-time-budgets.md); Live checks, diagnostic runs and the results store are those of [Flaky tests and Live checks](flaky-tests-and-live-checks.md). Authoritative exact sign-flip / Monte Carlo TOST and 95% CI formulas live in `goodfetch-bench/src/stats.rs`.
 
 ### The Chromium build gate
 

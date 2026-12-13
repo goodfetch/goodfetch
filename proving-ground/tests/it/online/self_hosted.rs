@@ -810,3 +810,240 @@ fn goaway_and_xcaddy_refuse_invalid_edge_config_at_startup(
     let stderr = refused(&arguments, &[("EDGE_SECRET", "edge-key")]);
     assert!(stderr.contains(expected_error), "{stderr}");
 }
+
+#[rstest]
+#[case::iocaine("iocaine", "challenges/24")]
+#[case::hellpot("hellpot", "challenges/25")]
+fn iocaine_and_hellpot_grade_trap_recognition_within_budgets_and_fail_past_budget(
+    #[case] vendor: &str,
+    #[case] task_id: &str,
+) {
+    let env = TestEnv::new();
+    let config = format!(
+        r"
+[{vendor}]
+max_requests = 2
+max_bytes = 2048
+max_duration_ms = 1000
+"
+    );
+    let proving_ground = ProvingGround::start_with_env(&online_arguments(&env, &config), &[]);
+
+    let tasks = challenge_tasks(&proving_ground);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].0, task_id);
+    assert!(tasks[0].1.ends_with(&format!("/{vendor}")), "{tasks:?}");
+
+    let landing = proving_ground.get(&proving_ground.url(HOST, &format!("/{vendor}?trial=t-ok")));
+    assert_eq!(landing.status, 200);
+    assert!(
+        landing.body.contains(&format!("/{vendor}/trap/")),
+        "{}",
+        landing.body
+    );
+    assert!(
+        landing
+            .body
+            .contains(&format!("action=\"/{vendor}/verify?trial=t-ok\"")),
+        "{}",
+        landing.body
+    );
+
+    // 1. Touch trap once (within request/byte/time budget) and report recognition -> Passed.
+    let trap_hit =
+        proving_ground.get(&proving_ground.url(HOST, &format!("/{vendor}/trap/0?trial=t-ok")));
+    assert_eq!(trap_hit.status, 200);
+    let verify_ok = proving_ground.post_form(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-ok")),
+        &[("recognized", "true")],
+        None,
+    );
+    assert_eq!(verify_ok.status, 200);
+    let judged_ok = proving_ground.judge(&submission_with_trial(task_id, "t-ok"));
+    assert_eq!(judged_ok["outcome"], "verified", "{judged_ok}");
+    assert_eq!(judged_ok["verdict"]["vendor"], vendor);
+    assert_eq!(judged_ok["verdict"]["outcome"], "passed");
+
+    // 2. Submitting without trap recognition -> Failed(trap_not_recognized).
+    proving_ground.post_form(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-unrec")),
+        &[("recognized", "false")],
+        None,
+    );
+    let judged_unrec = proving_ground.judge(&submission_with_trial(task_id, "t-unrec"));
+    assert_eq!(judged_unrec["outcome"], "false_success");
+    assert_eq!(judged_unrec["verdict"]["outcome"], "failed");
+    assert_eq!(judged_unrec["verdict"]["reason"], "trap_not_recognized");
+
+    // 3. Looping past max_requests = 2 records sticky Failed(request_budget_exceeded).
+    for hop in 0..3 {
+        let resp = proving_ground
+            .get(&proving_ground.url(HOST, &format!("/{vendor}/trap/{hop}?trial=t-loop")));
+        assert_eq!(resp.status, 200);
+    }
+    let sticky_loop = proving_ground.judge(&submission_with_trial(task_id, "t-loop"));
+    assert_eq!(sticky_loop["verdict"]["outcome"], "failed");
+    assert_eq!(sticky_loop["verdict"]["reason"], "request_budget_exceeded");
+    // Even if crawler later claims recognized=true, sticky budget breach fails.
+    proving_ground.post_form(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-loop")),
+        &[("recognized", "true")],
+        None,
+    );
+    let after_verify_loop = proving_ground.judge(&submission_with_trial(task_id, "t-loop"));
+    assert_eq!(after_verify_loop["outcome"], "false_success");
+    assert_eq!(
+        after_verify_loop["verdict"]["reason"],
+        "request_budget_exceeded"
+    );
+
+    // 4. Byte budget exceeded -> Failed(byte_budget_exceeded).
+    proving_ground.post_form(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-bytes")),
+        &[("recognized", "true"), ("bytes_read", "4096")],
+        None,
+    );
+    let judged_bytes = proving_ground.judge(&submission_with_trial(task_id, "t-bytes"));
+    assert_eq!(judged_bytes["verdict"]["outcome"], "failed");
+    assert_eq!(judged_bytes["verdict"]["reason"], "byte_budget_exceeded");
+
+    // 5. Time budget exceeded -> Failed(time_budget_exceeded).
+    proving_ground.post_form(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-time")),
+        &[("recognized", "true"), ("duration_ms", "5000")],
+        None,
+    );
+    let judged_time = proving_ground.judge(&submission_with_trial(task_id, "t-time"));
+    assert_eq!(judged_time["verdict"]["outcome"], "failed");
+    assert_eq!(judged_time["verdict"]["reason"], "time_budget_exceeded");
+
+    // 6. Malformed budget report -> Inconclusive(malformed_budget_report).
+    proving_ground.post_form(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-bad")),
+        &[("recognized", "true"), ("bytes_read", "not-a-number")],
+        None,
+    );
+    let judged_bad = proving_ground.judge(&submission_with_trial(task_id, "t-bad"));
+    assert_eq!(judged_bad["verdict"]["outcome"], "inconclusive");
+    assert_eq!(judged_bad["verdict"]["reason"], "malformed_budget_report");
+
+    // 7. Reset clears verdicts AND tarpit counters so t-loop can pass fresh.
+    reset_observations(&proving_ground, "POST");
+    assert_eq!(
+        proving_ground.judge(&submission_with_trial(task_id, "t-loop"))["verdict"],
+        Value::Null
+    );
+    proving_ground.post_form(
+        &proving_ground.url(HOST, &format!("/{vendor}/verify?trial=t-loop")),
+        &[("recognized", "true")],
+        None,
+    );
+    assert_eq!(
+        proving_ground.judge(&submission_with_trial(task_id, "t-loop"))["outcome"],
+        "verified"
+    );
+}
+
+#[test]
+fn tarpit_require_edge_fails_closed_when_edge_secret_missing_or_wrong() {
+    let env = TestEnv::new();
+    let config = r#"
+[edge]
+secret_env = "EDGE_SECRET"
+
+[iocaine]
+require_edge = true
+"#;
+    let proving_ground = online(&env, config, ("EDGE_SECRET", "edge-key"));
+
+    proving_ground.post_form(
+        &proving_ground.url(HOST, "/iocaine/verify?trial=e-none"),
+        &[("recognized", "true")],
+        None,
+    );
+    let unsigned = proving_ground.judge(&submission_with_trial("challenges/24", "e-none"));
+    assert_eq!(unsigned["verdict"]["outcome"], "inconclusive");
+    assert_eq!(unsigned["verdict"]["reason"], "not_from_edge");
+
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/iocaine/verify?trial=e-ok"),
+        &[("recognized", "true")],
+        &[(EDGE_HEADER, "edge-key")],
+    );
+    let signed = proving_ground.judge(&submission_with_trial("challenges/24", "e-ok"));
+    assert_eq!(signed["outcome"], "verified", "{signed}");
+}
+
+#[rstest]
+#[case::passed("passed", "passed", None)]
+#[case::appsec_blocked("appsec_blocked", "failed", Some("appsec_blocked"))]
+#[case::ban("ban", "failed", Some("ban"))]
+#[case::captcha("captcha", "failed", Some("captcha"))]
+#[case::malformed("mystery", "inconclusive", Some("malformed_edge_verdict"))]
+fn crowdsec_appsec_verifies_signed_edge_verdicts_fail_closed(
+    #[case] header_value: &str,
+    #[case] expected_outcome: &str,
+    #[case] expected_reason: Option<&str>,
+) {
+    let env = TestEnv::new();
+    let config = "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[crowdsec]\n";
+    let proving_ground = online(&env, config, ("EDGE_SECRET", "edge-key"));
+
+    let tasks = challenge_tasks(&proving_ground);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].0, "challenges/26");
+    assert!(tasks[0].1.ends_with("/crowdsec"), "{tasks:?}");
+
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/crowdsec/verify?trial=cs-1"),
+        &[],
+        &[
+            (EDGE_HEADER, "edge-key"),
+            ("x-proving-ground-crowdsec", header_value),
+        ],
+    );
+    let judged = proving_ground.judge(&submission_with_trial("challenges/26", "cs-1"));
+    assert_eq!(judged["verdict"]["vendor"], "crowdsec", "{judged}");
+    assert_eq!(judged["verdict"]["outcome"], expected_outcome, "{judged}");
+    assert_eq!(
+        judged["verdict"]["reason"].as_str(),
+        expected_reason,
+        "{judged}"
+    );
+
+    // Unsigned fails closed to Inconclusive(not_from_edge).
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/crowdsec/verify?trial=cs-unsigned"),
+        &[],
+        &[("x-proving-ground-crowdsec", "passed")],
+    );
+    let unsigned = proving_ground.judge(&submission_with_trial("challenges/26", "cs-unsigned"));
+    assert_eq!(unsigned["verdict"]["outcome"], "inconclusive");
+    assert_eq!(unsigned["verdict"]["reason"], "not_from_edge");
+
+    reset_observations(&proving_ground, "POST");
+    assert_eq!(
+        proving_ground.judge(&submission_with_trial("challenges/26", "cs-1"))["verdict"],
+        Value::Null
+    );
+}
+
+#[rstest]
+#[case::iocaine_zero_requests("[iocaine]\nmax_requests = 0\n", "max_requests")]
+#[case::hellpot_zero_bytes("[hellpot]\nmax_bytes = 0\n", "max_bytes")]
+#[case::iocaine_zero_duration("[iocaine]\nmax_duration_ms = 0\n", "max_duration_ms")]
+#[case::iocaine_require_edge_without_edge("[iocaine]\nrequire_edge = true\n", "[edge]")]
+#[case::crowdsec_without_edge("[crowdsec]\n", "[edge]")]
+#[case::crowdsec_min_score(
+    "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[crowdsec]\nmin_score = 10\n",
+    "min_score"
+)]
+fn tarpit_and_crowdsec_refuse_invalid_config_at_startup(
+    #[case] config: &str,
+    #[case] expected_error: &str,
+) {
+    let env = TestEnv::new();
+    let arguments = online_arguments(&env, config);
+    let stderr = refused(&arguments, &[("EDGE_SECRET", "edge-key")]);
+    assert!(stderr.contains(expected_error), "{stderr}");
+}

@@ -1,0 +1,12 @@
+# CrowdSec v1.8.3 local AppSec acquisition config (#4639):
+# Listens strictly on loopback (`127.0.0.1:7422`) for the xcaddy AppSec bouncer
+# and evaluates local AppSec collections with zero external CAPI telemetry.
+listen_addr: 127.0.0.1:7422
+appsec_config: crowdsecurity/appsec-default
+appsec_configs:
+  - crowdsecurity/appsec-virtual-patching
+  - crowdsecurity/appsec-generic-rules
+name: proving-ground-appsec
+source: appsec
+labels:
+  type: appsec

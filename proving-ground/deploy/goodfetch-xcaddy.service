@@ -13,6 +13,7 @@ Environment=XCADDY_BIND=127.0.0.1:8926
 Environment=XDG_CONFIG_HOME=/tmp/xcaddy-config
 Environment=XDG_DATA_HOME=/tmp/xcaddy-data
 EnvironmentFile=/etc/goodfetch-proving-ground/edge.env
+EnvironmentFile=-/etc/goodfetch-proving-ground/crowdsec-bouncer.env
 DynamicUser=yes
 Restart=on-failure
 RestartSec=5

@@ -1,14 +1,24 @@
-# Single compiled xcaddy bundle (#4638): coraza-caddy@v2.6.2 + OWASP CRS
-# v4.31.0, Cerberus@v0.5.0, and caddy-defender@v0.10.2 running as one loopback
-# unit (`127.0.0.1:8926`) behind cloudflared, forwarding fail-closed `[edge]`
-# headers (`X-Proving-Ground-Edge`) plus service-specific verdict headers to
-# the online Proving ground (`127.0.0.1:8920`).
+# Single compiled xcaddy bundle (#4638, #4639): coraza-caddy@v2.6.2 + OWASP CRS
+# v4.31.0, Cerberus@v0.5.0, caddy-defender@v0.10.2, and CrowdSec AppSec bouncer
+# (`caddy-crowdsec-bouncer@v0.15.1`) running as one loopback unit
+# (`127.0.0.1:8926`) behind cloudflared, forwarding fail-closed `[edge]` headers
+# (`X-Proving-Ground-Edge`) plus service-specific verdict headers to the online
+# Proving ground (`127.0.0.1:8920`).
 {
 	auto_https off
 	admin off
 	order coraza_waf first
+	order crowdsec before appsec
+	order appsec before reverse_proxy
 	order cerberus before reverse_proxy
 	order defender before reverse_proxy
+	crowdsec {
+		api_url http://127.0.0.1:8080
+		api_key {env.CROWDSEC_BOUNCER_API_KEY}
+		ticker_interval 15s
+		appsec_url http://127.0.0.1:7422
+		appsec_fail_open false
+	}
 }
 
 http://127.0.0.1:8926 {
@@ -47,6 +57,16 @@ http://127.0.0.1:8926 {
 			header_up Host challenges.test
 			header_up X-Proving-Ground-Edge {env.PROVING_GROUND_EDGE_SECRET}
 			header_up X-Proving-Ground-Caddy-Defender passed
+		}
+	}
+
+	handle /crowdsec* {
+		crowdsec
+		appsec
+		reverse_proxy http://127.0.0.1:8920 {
+			header_up Host challenges.test
+			header_up X-Proving-Ground-Edge {env.PROVING_GROUND_EDGE_SECRET}
+			header_up X-Proving-Ground-Crowdsec passed
 		}
 	}
 

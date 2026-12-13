@@ -113,6 +113,7 @@ mod config;
 mod consent;
 mod edge;
 mod recaptcha;
+mod tarpit;
 mod trial;
 
 use self::altcha::{Altcha, AltchaHis};
@@ -121,6 +122,7 @@ pub(crate) use self::config::Config;
 use self::config::{CastleSection, FriendlyCaptchaSection};
 use self::edge::EdgeVendor;
 use self::recaptcha::Recaptcha;
+use self::tarpit::{Tarpit, TarpitKind};
 use self::trial::{CAPACITY as TRIAL_CAPACITY, TrialVerdicts};
 
 use std::collections::{HashSet, VecDeque};
@@ -197,6 +199,9 @@ pub(crate) enum Vendor {
     Coraza,
     Cerberus,
     CaddyDefender,
+    Iocaine,
+    Hellpot,
+    Crowdsec,
 }
 
 impl Vendor {
@@ -235,6 +240,9 @@ impl Vendor {
             Self::Coraza => "coraza",
             Self::Cerberus => "cerberus",
             Self::CaddyDefender => "caddy_defender",
+            Self::Iocaine => "iocaine",
+            Self::Hellpot => "hellpot",
+            Self::Crowdsec => "crowdsec",
         }
     }
 }
@@ -413,6 +421,7 @@ enum Check {
     AltchaHis(AltchaHis),
     Anubis(Anubis),
     Edge(EdgeVendor),
+    Tarpit(Tarpit),
     Consent(consent::Prompt),
     Castle(Castle),
     AiLabyrinth(AiLabyrinth),
@@ -428,6 +437,7 @@ impl Check {
             Self::AltchaHis(_) => Vendor::AltchaHis,
             Self::Anubis(anubis) => anubis.vendor(),
             Self::Edge(edge) => edge.vendor(),
+            Self::Tarpit(tarpit) => tarpit.vendor(),
             Self::Consent(prompt) => prompt.vendor(),
             Self::Castle(_) => Vendor::Castle,
             Self::AiLabyrinth(_) => Vendor::AiLabyrinth,
@@ -484,7 +494,6 @@ impl Online {
             .and_then(|origin| url::Url::parse(origin).ok())
             .and_then(|parsed| parsed.host_str().map(str::to_owned));
         let mut checks = build_token_checks(config, origin_host.as_deref(), &read)?;
-        let mut edge_origins = Vec::new();
         if let Some(section) = &config.altcha {
             checks.push(Check::Altcha(Altcha::new(
                 section,
@@ -507,37 +516,21 @@ impl Online {
             let key = read(name, &section.secret_env)?;
             checks.push(Check::Anubis(Anubis::new(mode, section.algorithm, &key)?));
         }
-        for (name, section) in [
-            ("cloudflare_bot_score", &config.cloudflare_bot_score),
-            ("aws_waf", &config.aws_waf),
-            ("botid", &config.botid),
-            ("goaway", &config.goaway),
-            ("coraza", &config.coraza),
-            ("cerberus", &config.cerberus),
-            ("caddy_defender", &config.caddy_defender),
+        let edge_checks = build_edge_checks(config)?;
+        checks.extend(edge_checks.checks);
+        let edge_origins = edge_checks.origins;
+        for (kind, section) in [
+            (TarpitKind::Iocaine, &config.iocaine),
+            (TarpitKind::Hellpot, &config.hellpot),
         ] {
             let Some(section) = section else { continue };
-            if config.edge.is_none() {
-                bail!("the {name} section needs an [edge] section, the secret its edge sends");
+            if section.require_edge && config.edge.is_none() {
+                bail!(
+                    "the {} section sets require_edge = true and needs an [edge] section",
+                    kind.vendor().name()
+                );
             }
-            let edge = match (name, section.min_score) {
-                ("cloudflare_bot_score", min_score) => EdgeVendor::CloudflareBotScore {
-                    min_score: min_score.unwrap_or(CLOUDFLARE_MIN_SCORE),
-                },
-                (_, Some(_)) => bail!(
-                    "the {name} section sets min_score, which only reCAPTCHA and Cloudflare's bot score take"
-                ),
-                ("aws_waf", None) => EdgeVendor::AwsWaf,
-                ("botid", None) => EdgeVendor::Botid,
-                ("goaway", None) => EdgeVendor::Goaway,
-                ("coraza", None) => EdgeVendor::Coraza,
-                ("cerberus", None) => EdgeVendor::Cerberus,
-                _ => EdgeVendor::CaddyDefender,
-            };
-            if let Some(origin) = &section.origin {
-                edge_origins.push((edge.vendor(), origin.clone()));
-            }
-            checks.push(Check::Edge(edge));
+            checks.push(Check::Tarpit(Tarpit::new(kind, section)));
         }
         checks.extend(consent::prompts(config).map(Check::Consent));
         if let Some(section) = &config.castle {
@@ -584,6 +577,7 @@ impl Online {
                     siteverify.replayed.lock().clear();
                 }
                 Check::AiLabyrinth(labyrinth) => labyrinth.reset(),
+                Check::Tarpit(tarpit) => tarpit.reset(),
                 Check::Recaptcha(_)
                 | Check::Anubis(_)
                 | Check::Edge(_)
@@ -667,6 +661,17 @@ impl Online {
                 self.record_verdict(trial, &trap_verdict);
                 return Some((reply, Some(trap_verdict)));
             }
+            (Check::Tarpit(tarpit), &Method::GET, None) => {
+                return Some((tarpit.page(trial.as_deref()), None));
+            }
+            (Check::Tarpit(tarpit), &Method::GET, Some(subpath)) if subpath != "verify" => {
+                let (reply, mut trap_verdict) = tarpit.serve_trap(subpath, trial.as_deref());
+                if let Some(verdict) = trap_verdict.as_mut() {
+                    verdict.trial.clone_from(&trial);
+                    self.record_verdict(trial, verdict);
+                }
+                return Some((reply, trap_verdict));
+            }
             (Check::Consent(_), _, None | Some("answer"))
             | (Check::Anubis(_), _, None)
             | (Check::AiLabyrinth(_), _, Some("trap")) => {
@@ -674,55 +679,71 @@ impl Online {
             }
             (Check::Anubis(_) | Check::Consent(_), _, Some(_)) => return None,
             (_, &Method::GET, None) => return Some((page(check, trial.as_deref()), None)),
-            (_, &Method::POST, Some("verify")) => match check {
-                Check::Siteverify(siteverify) => {
-                    let field = siteverify.vendor.field();
-                    match exchange::form_value(form(), field).filter(|token| !token.is_empty()) {
-                        Some(token) => self.verify(siteverify, &token).await,
-                        None => Verdict::new(check.vendor(), Outcome::Failed, "missing_token"),
-                    }
-                }
-                Check::Recaptcha(recaptcha) => {
-                    match exchange::form_value(form(), "g-recaptcha-response")
-                        .filter(|token| !token.is_empty())
-                    {
-                        Some(token) => recaptcha.verify(&self.client, &token).await,
-                        None => Verdict::new(Vendor::Recaptcha, Outcome::Failed, "missing_token"),
-                    }
-                }
-                Check::Altcha(altcha) => altcha.verify(exchange::form_value(form(), "altcha")),
-                Check::AltchaHis(his) => his.verify(
-                    exchange::form_value(form(), "altcha")
-                        .or_else(|| exchange::form_value(form(), "altcha_his")),
-                ),
-                Check::Edge(edge) => self.edge(*edge, headers),
-                Check::Castle(castle) => {
-                    match exchange::form_value(form(), "castle_request_token")
-                        .filter(|token| !token.is_empty())
-                    {
-                        Some(token) => castle.verify(&self.client, &token, headers).await,
-                        None => Verdict::new(Vendor::Castle, Outcome::Failed, "missing_token"),
-                    }
-                }
-                Check::AiLabyrinth(labyrinth) => labyrinth.verify(trial.as_deref()),
-                Check::FriendlyCaptcha(friendly_captcha) => {
-                    match exchange::form_value(form(), "frc-captcha-response")
-                        .filter(|token| !token.trim().is_empty())
-                    {
-                        Some(token) => friendly_captcha.verify(&self.client, &token).await,
-                        None => {
-                            Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, "missing_token")
-                        }
-                    }
-                }
-                Check::Anubis(_) | Check::Consent(_) => return None,
-            },
+            (_, &Method::POST, Some("verify")) => {
+                self.verify_post(check, form(), headers, trial.as_deref())
+                    .await?
+            }
             (_, _, None | Some("verify")) => return Some((method_not_allowed(), None)),
             _ => return None,
         };
         verdict.trial.clone_from(&trial);
         self.record_verdict(trial, &verdict);
         Some((verdict_page(&verdict), Some(verdict)))
+    }
+
+    /// Evaluates `POST /<vendor>/verify` for `check`.
+    async fn verify_post(
+        &self,
+        check: &Check,
+        form: &str,
+        headers: &HeaderMap,
+        trial: Option<&str>,
+    ) -> Option<Verdict> {
+        let verdict = match check {
+            Check::Siteverify(siteverify) => {
+                let field = siteverify.vendor.field();
+                match exchange::form_value(form, field).filter(|token| !token.is_empty()) {
+                    Some(token) => self.verify(siteverify, &token).await,
+                    None => Verdict::new(check.vendor(), Outcome::Failed, "missing_token"),
+                }
+            }
+            Check::Recaptcha(recaptcha) => {
+                match exchange::form_value(form, "g-recaptcha-response")
+                    .filter(|token| !token.is_empty())
+                {
+                    Some(token) => recaptcha.verify(&self.client, &token).await,
+                    None => Verdict::new(Vendor::Recaptcha, Outcome::Failed, "missing_token"),
+                }
+            }
+            Check::Altcha(altcha) => altcha.verify(exchange::form_value(form, "altcha")),
+            Check::AltchaHis(his) => his.verify(
+                exchange::form_value(form, "altcha")
+                    .or_else(|| exchange::form_value(form, "altcha_his")),
+            ),
+            Check::Edge(edge) => self.edge(*edge, headers),
+            Check::Tarpit(tarpit) => {
+                tarpit.verify(trial, form, headers, self.edge_secret.as_deref())
+            }
+            Check::Castle(castle) => {
+                match exchange::form_value(form, "castle_request_token")
+                    .filter(|token| !token.is_empty())
+                {
+                    Some(token) => castle.verify(&self.client, &token, headers).await,
+                    None => Verdict::new(Vendor::Castle, Outcome::Failed, "missing_token"),
+                }
+            }
+            Check::AiLabyrinth(labyrinth) => labyrinth.verify(trial),
+            Check::FriendlyCaptcha(friendly_captcha) => {
+                match exchange::form_value(form, "frc-captcha-response")
+                    .filter(|token| !token.trim().is_empty())
+                {
+                    Some(token) => friendly_captcha.verify(&self.client, &token).await,
+                    None => Verdict::new(Vendor::FriendlyCaptcha, Outcome::Failed, "missing_token"),
+                }
+            }
+            Check::Anubis(_) | Check::Consent(_) => return None,
+        };
+        Some(verdict)
     }
 
     /// Stores `verdict` in the per-trial bounded LRU when `trial` is set, else
@@ -812,6 +833,52 @@ impl Online {
             Some(Err(_)) => Verdict::new(vendor, Outcome::Inconclusive, "malformed_edge_verdict"),
         }
     }
+}
+
+struct EdgeChecks {
+    checks: Vec<Check>,
+    origins: Vec<(Vendor, String)>,
+}
+
+/// Builds configured edge vendor checks and their optional per-vendor origins.
+fn build_edge_checks(config: &Config) -> Result<EdgeChecks> {
+    let mut checks = Vec::new();
+    let mut origins = Vec::new();
+    for (name, section) in [
+        ("cloudflare_bot_score", &config.cloudflare_bot_score),
+        ("aws_waf", &config.aws_waf),
+        ("botid", &config.botid),
+        ("goaway", &config.goaway),
+        ("coraza", &config.coraza),
+        ("cerberus", &config.cerberus),
+        ("caddy_defender", &config.caddy_defender),
+        ("crowdsec", &config.crowdsec),
+    ] {
+        let Some(section) = section else { continue };
+        if config.edge.is_none() {
+            bail!("the {name} section needs an [edge] section, the secret its edge sends");
+        }
+        let edge = match (name, section.min_score) {
+            ("cloudflare_bot_score", min_score) => EdgeVendor::CloudflareBotScore {
+                min_score: min_score.unwrap_or(CLOUDFLARE_MIN_SCORE),
+            },
+            (_, Some(_)) => bail!(
+                "the {name} section sets min_score, which only reCAPTCHA and Cloudflare's bot score take"
+            ),
+            ("aws_waf", None) => EdgeVendor::AwsWaf,
+            ("botid", None) => EdgeVendor::Botid,
+            ("goaway", None) => EdgeVendor::Goaway,
+            ("coraza", None) => EdgeVendor::Coraza,
+            ("cerberus", None) => EdgeVendor::Cerberus,
+            ("caddy_defender", None) => EdgeVendor::CaddyDefender,
+            _ => EdgeVendor::Crowdsec,
+        };
+        if let Some(origin) = &section.origin {
+            origins.push((edge.vendor(), origin.clone()));
+        }
+        checks.push(Check::Edge(edge));
+    }
+    Ok(EdgeChecks { checks, origins })
 }
 
 /// Builds configured Siteverify token vendor checks and Google reCAPTCHA Enterprise.
@@ -1028,9 +1095,11 @@ fn page(check: &Check, trial: Option<&str>) -> Reply {
         Check::AltchaHis(_) => altcha::widget("altcha_his", &suffix, true),
         Check::Castle(castle) => castle.widget(),
         Check::FriendlyCaptcha(friendly_captcha) => friendly_captcha.widget(),
-        Check::Anubis(_) | Check::Edge(_) | Check::Consent(_) | Check::AiLabyrinth(_) => {
-            String::new()
-        }
+        Check::Anubis(_)
+        | Check::Edge(_)
+        | Check::Tarpit(_)
+        | Check::Consent(_)
+        | Check::AiLabyrinth(_) => String::new(),
     };
     let mut page = format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{name}</title></head><body>"

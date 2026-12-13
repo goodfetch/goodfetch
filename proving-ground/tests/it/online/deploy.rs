@@ -280,6 +280,14 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
         "http://{}",
         unit_environment("goodfetch-xcaddy.service", "XCADDY_BIND")
     );
+    let iocaine = format!(
+        "http://{}",
+        unit_environment("goodfetch-iocaine.service", "IOCAINE_BIND")
+    );
+    let hellpot = format!(
+        "http://{}",
+        unit_environment("goodfetch-hellpot.service", "HELLPOT_BIND")
+    );
 
     assert_eq!(
         tunnel["ingress"],
@@ -298,8 +306,20 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
             },
             {
                 "hostname": "challenges.goodfetch.dev",
-                "path": "^/(coraza|cerberus|caddy_defender)(/|$)",
+                "path": "^/(coraza|cerberus|caddy_defender|crowdsec)(/|$)",
                 "service": xcaddy,
+                "originRequest": { "httpHostHeader": HOST },
+            },
+            {
+                "hostname": "challenges.goodfetch.dev",
+                "path": "^/iocaine/trap(/|$)",
+                "service": iocaine,
+                "originRequest": { "httpHostHeader": HOST },
+            },
+            {
+                "hostname": "challenges.goodfetch.dev",
+                "path": "^/hellpot/trap(/|$)",
+                "service": hellpot,
                 "originRequest": { "httpHostHeader": HOST },
             },
             {
@@ -511,6 +531,9 @@ fn commented_activation_templates_in_online_toml_parse_and_start_on_configured_o
         "coraza",
         "cerberus",
         "caddy_defender",
+        "iocaine",
+        "hellpot",
+        "crowdsec",
     ] {
         assert!(
             table.contains_key(section),
@@ -864,6 +887,136 @@ fn goaway_and_xcaddy_units_configs_and_workflow_align_with_pinned_versions() {
         "coraza-caddy/v2@v2.6.2",
         "cerberus@v0.5.0",
         "caddy-defender@v0.10.2",
+    ] {
+        assert!(
+            workflow_text.contains(pinned),
+            "proving-ground-online.yml must pin `{pinned}`"
+        );
+    }
+}
+
+#[test]
+fn iocaine_and_hellpot_units_and_pins_align() {
+    let deploy_sh = read(&deploy_file("deploy.sh"));
+    assert_eq!(shell_assignment(&deploy_sh, "IOCAINE_VERSION"), "3.6.0");
+    assert_eq!(shell_assignment(&deploy_sh, "HELLPOT_VERSION"), "0.5.4");
+
+    for (name, var, expected_bind) in [
+        (
+            "goodfetch-iocaine.service",
+            "IOCAINE_BIND",
+            "127.0.0.1:8927",
+        ),
+        (
+            "goodfetch-hellpot.service",
+            "HELLPOT_BIND",
+            "127.0.0.1:8928",
+        ),
+    ] {
+        let unit = read(&deploy_file(name));
+        for directive in [
+            "DynamicUser=yes",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=yes",
+            "PrivateTmp=yes",
+            "PrivateDevices=yes",
+            "CapabilityBoundingSet=",
+        ] {
+            assert!(
+                unit.contains(directive),
+                "{name} missing hardened directive `{directive}`"
+            );
+        }
+        assert_eq!(unit_environment(name, var), expected_bind);
+    }
+
+    let workflow_text = read(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.github/workflows/proving-ground-online.yml"),
+    );
+    for pinned in ["iocaine", "3.6.0", "v0.5.4"] {
+        assert!(
+            workflow_text.contains(pinned),
+            "proving-ground-online.yml must pin `{pinned}`"
+        );
+    }
+}
+
+#[test]
+fn crowdsec_local_lapi_appsec_unit_and_caddy_bouncer_align() {
+    let deploy_sh = read(&deploy_file("deploy.sh"));
+    assert_eq!(shell_assignment(&deploy_sh, "CROWDSEC_VERSION"), "1.8.3");
+    assert_eq!(
+        shell_assignment(&deploy_sh, "CADDY_CROWDSEC_VERSION"),
+        "v0.15.1"
+    );
+    let crowdsec_sha = shell_assignment(&deploy_sh, "CROWDSEC_SHA256");
+    assert!(
+        crowdsec_sha.len() == 64
+            && crowdsec_sha
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "CROWDSEC_SHA256 must be 64 lowercase hex digits, got `{crowdsec_sha}`"
+    );
+
+    let crowdsec_unit = read(&deploy_file("goodfetch-crowdsec.service"));
+    for directive in [
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "CapabilityBoundingSet=",
+        "ReadWritePaths=/etc/crowdsec /var/lib/crowdsec",
+    ] {
+        assert!(
+            crowdsec_unit.contains(directive),
+            "goodfetch-crowdsec.service missing `{directive}`"
+        );
+    }
+
+    let crowdsec_config = read(&deploy_file("crowdsec-config.yaml"));
+    assert!(
+        crowdsec_config.contains("127.0.0.1:8080"),
+        "crowdsec-config.yaml must bind local LAPI on 127.0.0.1:8080"
+    );
+    assert!(
+        crowdsec_config.contains("online_client: null")
+            || crowdsec_config.contains("enable: false"),
+        "crowdsec-config.yaml must explicitly disable CAPI / external telemetry"
+    );
+    let crowdsec_appsec = read(&deploy_file("crowdsec-appsec.yaml"));
+    assert!(
+        crowdsec_appsec.contains("127.0.0.1:7422"),
+        "crowdsec-appsec.yaml must bind AppSec on 127.0.0.1:7422"
+    );
+    assert!(
+        crowdsec_appsec.contains("crowdsecurity/appsec-virtual-patching"),
+        "crowdsec-appsec.yaml must load local AppSec collections"
+    );
+
+    let caddyfile = read(&deploy_file("Caddyfile"));
+    for required in [
+        "api_url http://127.0.0.1:8080",
+        "appsec_url http://127.0.0.1:7422",
+        "appsec_fail_open false",
+        "handle /crowdsec*",
+        "X-Proving-Ground-Crowdsec passed",
+    ] {
+        assert!(
+            caddyfile.contains(required),
+            "Caddyfile missing CrowdSec AppSec wiring `{required}`"
+        );
+    }
+
+    let workflow_text = read(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.github/workflows/proving-ground-online.yml"),
+    );
+    for pinned in [
+        "caddy-crowdsec-bouncer/http@v0.15.1",
+        "caddy-crowdsec-bouncer/appsec@v0.15.1",
     ] {
         assert!(
             workflow_text.contains(pinned),

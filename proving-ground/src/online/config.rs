@@ -31,6 +31,9 @@ pub(crate) struct Config {
     pub(super) coraza: Option<EdgeSection>,
     pub(super) cerberus: Option<EdgeSection>,
     pub(super) caddy_defender: Option<EdgeSection>,
+    pub(super) iocaine: Option<TarpitSection>,
+    pub(super) hellpot: Option<TarpitSection>,
+    pub(super) crowdsec: Option<EdgeSection>,
     pub(super) onetrust: Option<OneTrustSection>,
     pub(super) cookiebot: Option<CookiebotSection>,
     pub(super) cookieyes: Option<CookieYesSection>,
@@ -225,6 +228,21 @@ pub(super) struct EdgeSection {
     pub(super) origin: Option<String>,
 }
 
+/// Decoy/tarpit vendor section (`[iocaine]`, `[hellpot]`, #4639).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TarpitSection {
+    /// Maximum allowed trap requests before failing with `request_budget_exceeded`.
+    pub(super) max_requests: Option<u32>,
+    /// Maximum allowed trap bytes before failing with `byte_budget_exceeded`.
+    pub(super) max_bytes: Option<u64>,
+    /// Maximum allowed trap dwell duration in milliseconds before failing with `time_budget_exceeded`.
+    pub(super) max_duration_ms: Option<u64>,
+    /// Whether `/verify` must carry a valid `[edge]` header fail-closed.
+    #[serde(default)]
+    pub(super) require_edge: bool,
+}
+
 /// OneTrust's section: its domain script's ID.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -310,6 +328,7 @@ impl Config {
             &config.coraza,
             &config.cerberus,
             &config.caddy_defender,
+            &config.crowdsec,
         ]
         .into_iter()
         .flatten()
@@ -383,6 +402,18 @@ impl Config {
             && friendly_captcha.site_key.trim().is_empty()
         {
             bail!("the friendly_captcha section requires a non-empty site_key");
+        }
+        for (name, section) in [("iocaine", &config.iocaine), ("hellpot", &config.hellpot)] {
+            let Some(section) = section else { continue };
+            if section.max_requests == Some(0) {
+                bail!("the {name} section's max_requests must be greater than 0");
+            }
+            if section.max_bytes == Some(0) {
+                bail!("the {name} section's max_bytes must be greater than 0");
+            }
+            if section.max_duration_ms == Some(0) {
+                bail!("the {name} section's max_duration_ms must be greater than 0");
+            }
         }
         Ok(config)
     }

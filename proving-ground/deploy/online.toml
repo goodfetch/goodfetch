@@ -107,3 +107,21 @@ secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
 #
 # caddy-defender v0.10.2 responder via xcaddy (challenges/23):
 # [caddy_defender]
+#
+# --- Rung 2 $0 self-hosted tarpits & local CrowdSec AppSec (#4628 / #4639) ---
+#
+# Iocaine v3.6.0 Markov labyrinth (challenges/24; trap budget grading):
+# [iocaine]
+# # max_requests = 5
+# # max_bytes = 65536
+# # max_duration_ms = 5000
+#
+# HellPot v0.5.4 slow-drip HTTP tarpit (challenges/25; trap budget grading):
+# [hellpot]
+# # max_requests = 3
+# # max_bytes = 32768
+# # max_duration_ms = 5000
+#
+# CrowdSec v1.8.3 local LAPI + local AppSec via xcaddy bouncer (challenges/26;
+# zero CAPI telemetry; requires [edge]):
+# [crowdsec]

@@ -19,6 +19,7 @@ pub(super) enum EdgeVendor {
     Coraza,
     Cerberus,
     CaddyDefender,
+    Crowdsec,
 }
 
 impl EdgeVendor {
@@ -31,6 +32,7 @@ impl EdgeVendor {
             Self::Coraza => Vendor::Coraza,
             Self::Cerberus => Vendor::Cerberus,
             Self::CaddyDefender => Vendor::CaddyDefender,
+            Self::Crowdsec => Vendor::Crowdsec,
         }
     }
 
@@ -45,6 +47,7 @@ impl EdgeVendor {
             Self::Coraza => "x-proving-ground-coraza",
             Self::Cerberus => "x-proving-ground-cerberus",
             Self::CaddyDefender => "x-proving-ground-caddy-defender",
+            Self::Crowdsec => "x-proving-ground-crowdsec",
         }
     }
 
@@ -98,6 +101,11 @@ impl EdgeVendor {
             Self::CaddyDefender => {
                 judge_self_hosted_edge(vendor, value, &["drop", "garbage", "tarpit"])
             }
+            Self::Crowdsec => judge_self_hosted_edge(
+                vendor,
+                value,
+                &["appsec_blocked", "ban", "banned", "captcha"],
+            ),
         }
     }
 }

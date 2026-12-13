@@ -1,0 +1,19 @@
+// Iocaine v3.6.0 Markov labyrinth configuration (#4639):
+// Listens strictly on loopback (127.0.0.1:8927) behind cloudflared for
+// `/iocaine/trap/*` decoy routes.
+server main {
+    bind "127.0.0.1:8927"
+    use handler-from="proving-ground-labyrinth"
+}
+
+declare-handler proving-ground-labyrinth {
+    generator markov {
+        min-words 64
+        max-words 192
+    }
+    links {
+        prefix "/iocaine/trap/"
+        min-links 4
+        max-links 12
+    }
+}

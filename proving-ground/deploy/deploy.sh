@@ -25,6 +25,11 @@ OWASP_CRS_VERSION=4.31.0
 OWASP_CRS_SHA256=70e8c32ea5b57962a9081c74b738a498dcd299b1fc32099de6444b8ca5cdd8f5
 CERBERUS_VERSION=v0.5.0
 CADDY_DEFENDER_VERSION=v0.10.2
+CADDY_CROWDSEC_VERSION=v0.15.1
+IOCAINE_VERSION=3.6.0
+HELLPOT_VERSION=0.5.4
+CROWDSEC_VERSION=1.8.3
+CROWDSEC_SHA256=276c7f6eebdc228f2ec5843daabfd0af6183dd7c4603a3033998c17fbb480aa3
 VERCEL_VERSION=65.12.1
 WRANGLER_VERSION=4.20.0
 
@@ -139,7 +144,7 @@ fi
 
 # Shared `[edge]` secret file for loopback reverse proxies (`go-away`, `xcaddy`).
 needs_edge_env=false
-if has_section goaway || has_section coraza || has_section cerberus || has_section caddy_defender; then
+if has_section goaway || has_section coraza || has_section cerberus || has_section caddy_defender || has_section crowdsec; then
   needs_edge_env=true
 fi
 if [[ $needs_edge_env == true ]]; then
@@ -159,10 +164,10 @@ if has_section goaway; then
   services+=(goodfetch-goaway.service)
 fi
 
-# Single compiled xcaddy binary (`coraza-caddy` + OWASP CRS + `cerberus` + `caddy-defender`).
-if has_section coraza || has_section cerberus || has_section caddy_defender; then
+# Single compiled xcaddy binary (`coraza-caddy` + OWASP CRS + `cerberus` + `caddy-defender` + CrowdSec bouncer).
+if has_section coraza || has_section cerberus || has_section caddy_defender || has_section crowdsec; then
   xcaddy_bin=${PROVING_GROUND_XCADDY_BIN:-}
-  [[ -n $xcaddy_bin && -x $xcaddy_bin ]] || fail "PROVING_GROUND_XCADDY_BIN is unset or not executable (expected xcaddy $XCADDY_VERSION with coraza-caddy $CORAZA_CADDY_VERSION, cerberus $CERBERUS_VERSION, caddy-defender $CADDY_DEFENDER_VERSION)"
+  [[ -n $xcaddy_bin && -x $xcaddy_bin ]] || fail "PROVING_GROUND_XCADDY_BIN is unset or not executable (expected xcaddy $XCADDY_VERSION with coraza-caddy $CORAZA_CADDY_VERSION, cerberus $CERBERUS_VERSION, caddy-defender $CADDY_DEFENDER_VERSION, caddy-crowdsec-bouncer $CADDY_CROWDSEC_VERSION)"
   install -m 755 "$xcaddy_bin" "$opt/xcaddy"
   install -m 644 "$here/Caddyfile" "$opt/"
   curl -fsSL -o "$work/owasp-crs.tar.gz" \
@@ -174,6 +179,38 @@ if has_section coraza || has_section cerberus || has_section caddy_defender; the
     cp "$opt/owasp-crs/crs-setup.conf.example" "$opt/owasp-crs/crs-setup.conf"
   fi
   services+=(goodfetch-xcaddy.service)
+fi
+
+# Iocaine v3.6.0 Markov labyrinth (built in workflow at pinned v3.6.0).
+if has_section iocaine; then
+  iocaine_bin=${PROVING_GROUND_IOCAINE_BIN:-}
+  [[ -n $iocaine_bin && -x $iocaine_bin ]] || fail "PROVING_GROUND_IOCAINE_BIN is unset or not executable (expected pinned iocaine $IOCAINE_VERSION)"
+  install -m 755 "$iocaine_bin" "$opt/iocaine"
+  install -m 644 "$here/iocaine-config.kdl" "$opt/"
+  services+=(goodfetch-iocaine.service)
+fi
+
+# HellPot v0.5.4 slow-drip HTTP stream tarpit (built statically in workflow).
+if has_section hellpot; then
+  hellpot_bin=${PROVING_GROUND_HELLPOT_BIN:-}
+  [[ -n $hellpot_bin && -x $hellpot_bin ]] || fail "PROVING_GROUND_HELLPOT_BIN is unset or not executable (expected pinned hellpot v$HELLPOT_VERSION)"
+  install -m 755 "$hellpot_bin" "$opt/hellpot"
+  install -m 644 "$here/hellpot-config.toml" "$opt/"
+  services+=(goodfetch-hellpot.service)
+fi
+
+# CrowdSec v1.8.3 local LAPI + local AppSec (strictly zero CAPI telemetry).
+if has_section crowdsec; then
+  curl -fsSL -o "$work/crowdsec-release.tgz" \
+    "https://github.com/crowdsecurity/crowdsec/releases/download/v$CROWDSEC_VERSION/crowdsec-release.tgz"
+  echo "$CROWDSEC_SHA256  $work/crowdsec-release.tgz" | sha256sum --check --quiet
+  mkdir -p "$work/crowdsec"
+  tar -xzf "$work/crowdsec-release.tgz" -C "$work/crowdsec" --strip-components=1
+  install -m 755 "$work/crowdsec/cmd/crowdsec/crowdsec" "$opt/crowdsec"
+  install -m 755 "$work/crowdsec/cmd/crowdsec-cli/cscli" "$opt/cscli"
+  install -m 644 "$here/crowdsec-config.yaml" "$opt/crowdsec-config.yaml"
+  install -m 644 "$here/crowdsec-appsec.yaml" "$opt/crowdsec-appsec.yaml"
+  services+=(goodfetch-crowdsec.service)
 fi
 for service in "${services[@]}"; do
   install -m 644 "$here/$service" "$units/"
@@ -201,7 +238,20 @@ shift 2
 rm -rf /etc/goodfetch-proving-ground
 tar -xzf "$archive" -C / --no-overwrite-dir
 rm "$archive"
-for optional_unit in goodfetch-anubis.service goodfetch-cap.service goodfetch-goaway.service goodfetch-xcaddy.service; do
+if [[ " $* " =~ " goodfetch-crowdsec.service " ]]; then
+  install -d -m 750 /etc/crowdsec /etc/crowdsec/acquis.d /var/lib/crowdsec /var/lib/crowdsec/data
+  install -m 640 /opt/goodfetch-proving-ground/crowdsec-config.yaml /etc/crowdsec/config.yaml
+  install -m 640 /opt/goodfetch-proving-ground/crowdsec-appsec.yaml /etc/crowdsec/acquis.d/appsec.yaml
+  /opt/goodfetch-proving-ground/cscli -c /etc/crowdsec/config.yaml collections install crowdsecurity/appsec-virtual-patching crowdsecurity/appsec-generic-rules --force >/dev/null 2>&1 || true
+  if [[ ! -f /etc/goodfetch-proving-ground/crowdsec-bouncer.env ]]; then
+    bouncer_key=$(/opt/goodfetch-proving-ground/cscli -c /etc/crowdsec/config.yaml bouncers add goodfetch-xcaddy -o raw)
+    (
+      umask 077
+      printf 'CROWDSEC_BOUNCER_API_KEY=%s\n' "$bouncer_key" >/etc/goodfetch-proving-ground/crowdsec-bouncer.env
+    )
+  fi
+fi
+for optional_unit in goodfetch-anubis.service goodfetch-cap.service goodfetch-goaway.service goodfetch-xcaddy.service goodfetch-iocaine.service goodfetch-hellpot.service goodfetch-crowdsec.service; do
   if [[ ! " $* " =~ " $optional_unit " && -e "/etc/systemd/system/$optional_unit" ]]; then
     systemctl disable --now "$optional_unit"
     rm "/etc/systemd/system/$optional_unit"

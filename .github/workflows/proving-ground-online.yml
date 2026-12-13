@@ -39,7 +39,7 @@ jobs:
           persist-credentials: false
       - name: Build the Proving ground
         run: cargo build --release --locked --package goodfetch-proving-ground
-      - name: Build pinned GoAway v0.7.0 and single xcaddy bundle
+      - name: Build pinned GoAway v0.7.0, single xcaddy bundle, Iocaine v3.6.0, and HellPot v0.5.4
         run: |
           set -euo pipefail
           mkdir -p target/deploy
@@ -55,11 +55,22 @@ jobs:
             --with github.com/corazawaf/coraza-caddy/v2@v2.6.2 \
             --with github.com/sjtug/cerberus@v0.5.0 \
             --with github.com/JasonLovesDoggo/caddy-defender@v0.10.2 \
+            --with github.com/hslatman/caddy-crowdsec-bouncer/http@v0.15.1 \
+            --with github.com/hslatman/caddy-crowdsec-bouncer/appsec@v0.15.1 \
             --output "$GITHUB_WORKSPACE/target/deploy/xcaddy"
+          git clone --depth 1 --branch v0.5.4 https://github.com/yunginnanet/HellPot.git "$go_tmp/hellpot"
+          (
+            cd "$go_tmp/hellpot"
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o "$GITHUB_WORKSPACE/target/deploy/hellpot" .
+          )
+          cargo install --locked --root "$go_tmp/iocaine-root" --version 3.6.0 iocaine
+          cp "$go_tmp/iocaine-root/bin/iocaine" "$GITHUB_WORKSPACE/target/deploy/iocaine"
       - name: Deploy
         env:
           PROVING_GROUND_GOAWAY_BIN: target/deploy/go-away
           PROVING_GROUND_XCADDY_BIN: target/deploy/xcaddy
+          PROVING_GROUND_IOCAINE_BIN: target/deploy/iocaine
+          PROVING_GROUND_HELLPOT_BIN: target/deploy/hellpot
           PROVING_GROUND_DEPLOY_HOST: ${{ secrets.PROVING_GROUND_DEPLOY_HOST }}
           PROVING_GROUND_DEPLOY_SSH_KEY: ${{ secrets.PROVING_GROUND_DEPLOY_SSH_KEY }}
           PROVING_GROUND_DEPLOY_KNOWN_HOSTS: ${{ secrets.PROVING_GROUND_DEPLOY_KNOWN_HOSTS }}

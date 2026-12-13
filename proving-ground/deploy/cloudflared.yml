@@ -25,8 +25,18 @@ ingress:
     originRequest:
       httpHostHeader: challenges.test
   - hostname: challenges.goodfetch.dev
-    path: ^/(coraza|cerberus|caddy_defender)(/|$)
+    path: ^/(coraza|cerberus|caddy_defender|crowdsec)(/|$)
     service: http://127.0.0.1:8926
+    originRequest:
+      httpHostHeader: challenges.test
+  - hostname: challenges.goodfetch.dev
+    path: ^/iocaine/trap(/|$)
+    service: http://127.0.0.1:8927
+    originRequest:
+      httpHostHeader: challenges.test
+  - hostname: challenges.goodfetch.dev
+    path: ^/hellpot/trap(/|$)
+    service: http://127.0.0.1:8928
     originRequest:
       httpHostHeader: challenges.test
   - hostname: challenges.goodfetch.dev

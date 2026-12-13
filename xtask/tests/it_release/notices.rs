@@ -635,3 +635,82 @@ use = "unmodified"
         failing.stderr
     );
 }
+
+/// CC-BY-4.0 under `only = "downloaded-mouse-trajectories"` passes for a
+/// `human-input` entry with `use = "download-only"`, and fails when embedded
+/// or declared under another input set (ADR 0018, #4624).
+#[test]
+fn downloaded_mouse_trajectories_cc_by_passes_for_download_only_and_fails_otherwise() {
+    let workspace = installed_workspace();
+    let manifest = r#"
+set = "human-input"
+
+[[input]]
+name = "Boğaziçi University Mouse Dynamics Dataset"
+version = "v2"
+license = "CC-BY-4.0"
+source = "https://doi.org/10.17632/w6cxr8yc7p.2"
+use = "download-only"
+"#
+    .as_bytes();
+    workspace.write("human-input/third-party.toml", manifest);
+
+    let passing = workspace.xtask(&["notices", "--out", "target/notices.json"]);
+    assert_eq!(
+        (passing.findings(), passing.code),
+        (vec![], 0),
+        "{}",
+        passing.stderr
+    );
+    let inv = inventory(&workspace);
+    let entry = notice(
+        &inv,
+        "human-input",
+        "Boğaziçi University Mouse Dynamics Dataset",
+    );
+    assert_eq!(entry["license"], "CC-BY-4.0");
+    assert_eq!(entry["use"], "download-only");
+
+    workspace.edit(
+        "human-input/third-party.toml",
+        r#"use = "download-only""#,
+        r#"use = "unmodified""#,
+    );
+    let embedded = workspace.xtask(&["notices"]);
+    assert_eq!(
+        (embedded.findings(), embedded.code),
+        (
+            vec![finding(
+                "license-not-allowed",
+                "human-input Boğaziçi University Mouse Dynamics Dataset@v2"
+            )],
+            1
+        ),
+        "{}",
+        embedded.stderr
+    );
+
+    workspace.edit(
+        "human-input/third-party.toml",
+        "set = \"human-input\"",
+        "set = \"identity-population\"",
+    );
+    workspace.edit(
+        "human-input/third-party.toml",
+        r#"use = "unmodified""#,
+        r#"use = "download-only""#,
+    );
+    let wrong_set = workspace.xtask(&["notices"]);
+    assert_eq!(
+        (wrong_set.findings(), wrong_set.code),
+        (
+            vec![finding(
+                "license-not-allowed",
+                "identity-population Boğaziçi University Mouse Dynamics Dataset@v2"
+            )],
+            1
+        ),
+        "{}",
+        wrong_set.stderr
+    );
+}

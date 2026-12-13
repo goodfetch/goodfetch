@@ -64,6 +64,10 @@ pub(crate) enum Use {
     /// The compiled form of Filter lists embedded in the executable (CC
     /// BY-SA, ADRs 0018 and 0047); never code.
     CompiledFilterLists,
+    /// Runtime-downloaded mouse trajectory data (`human-input` declared with
+    /// `use = "download-only"`), never embedded or compiled into any Product
+    /// executable (CC-BY-4.0, ADR 0018, #4624).
+    DownloadedMouseTrajectories,
 }
 
 /// Every license of the allowlist at `root`, in its order.

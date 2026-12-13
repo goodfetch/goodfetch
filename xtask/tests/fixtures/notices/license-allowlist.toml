@@ -19,6 +19,9 @@
 #   ADR 0018). A crate or package fetched from its registry is unmodified.
 # - `compiled-filter-lists`: the compiled form of Filter lists the executable
 #   embeds (CC BY-SA, ADRs 0018 and 0047); never code.
+# - `downloaded-mouse-trajectories`: runtime-downloaded mouse trajectory data
+#   (`human-input` with `use = "download-only"`), never compiled or embedded
+#   into any Product executable (CC-BY-4.0, ADR 0018, #4624).
 # - `{ ecosystem = "npm" | "python", package = "<name>" }`: that one package,
 #   and no other package under the same license.
 
@@ -82,3 +85,11 @@ only = "unmodified-files"
 [[license]]
 id = "CC-BY-SA-4.0"
 only = "compiled-filter-lists"
+
+[[license]]
+id = "CC-BY-4.0"
+only = { ecosystem = "npm", package = "caniuse-lite" }
+
+[[license]]
+id = "CC-BY-4.0"
+only = "downloaded-mouse-trajectories"

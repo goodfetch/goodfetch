@@ -606,7 +606,26 @@ impl Sessions {
                     trace: run.trace.clone(),
                     run_index: open.run_index.clone(),
                     audit: run.engine.audit().clone(),
+                    session_id: session.clone(),
                     accepted_consent: Arc::clone(&open.accepted_consent),
+                    on_source_changed: Some({
+                        let weak_open = Arc::downgrade(open);
+                        let recovery_ledger = self.recovery_ledger.clone();
+                        Arc::new(move || {
+                            let weak_open = std::sync::Weak::clone(&weak_open);
+                            let recovery_ledger = recovery_ledger.clone();
+                            Box::pin(async move {
+                                if let Some(open) = weak_open.upgrade() {
+                                    super::persist_recorded_source_background(
+                                        &open,
+                                        &recovery_ledger,
+                                        goodfetch_protocol::settings::CONSENT_DOMAINS.name,
+                                    )
+                                    .await;
+                                }
+                            })
+                        })
+                    }),
                     navigation_provenance: run.navigation_provenance.clone(),
                 },
                 &sheets,

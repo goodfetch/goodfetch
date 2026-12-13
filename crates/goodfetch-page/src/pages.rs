@@ -3989,6 +3989,7 @@ async fn record_consent_pause_accepted(
             &goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED,
             serde_json::json!({
                 "domain": domain,
+                "session_id": page.session,
                 "key": goodfetch_protocol::settings::CONSENT_ON_WALL.name,
                 "layer": goodfetch_protocol::settings::SettingsLayer::Run,
                 "by": "person",

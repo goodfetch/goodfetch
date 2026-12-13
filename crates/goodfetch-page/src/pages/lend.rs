@@ -137,14 +137,6 @@ impl<T> LendRegistry<T> {
         true
     }
 
-    #[cfg(test)]
-    fn get(&self, id: &CdpEndpointId) -> Option<&T> {
-        match self.lends.get(id) {
-            Some(LendSlot::Active { open, .. }) => Some(open),
-            Some(LendSlot::FinalizedBeforeInsert { .. } | LendSlot::NeedsRestore(_)) | None => None,
-        }
-    }
-
     fn begin_finalize(&mut self, id: &CdpEndpointId) -> Option<CancellationToken> {
         match self.lends.get_mut(id) {
             Some(LendSlot::Active {
@@ -798,6 +790,10 @@ mod tests {
         }
     }
 
+    fn has_active<T>(registry: &LendRegistry<T>, id: &CdpEndpointId) -> bool {
+        matches!(registry.lends.get(id), Some(LendSlot::Active { .. }))
+    }
+
     #[test]
     fn lend_registry_keeps_handle_visible_during_teardown_until_finish_remove() {
         let mut registry = LendRegistry::default();
@@ -815,17 +811,17 @@ mod tests {
         assert!(registry.begin_finalize(&id).is_some());
         assert!(registry.begin_finalize(&id).is_none());
 
-        // While teardown (`end_lend` + Provenance) is still running, `get`
-        // keeps returning the entry so concurrent `close_lend` calls await
+        // While teardown (`end_lend` + Provenance) is still running, the active
+        // entry stays in place so concurrent `close_lend` calls await
         // `close_and_wait` instead of returning early.
-        assert!(registry.get(&id).is_some());
+        assert!(has_active(&registry, &id));
         assert!(!*dropped.lock());
 
         // Once teardown succeeds, `finish_remove` takes the entry and drops it.
         let open =
             registry.finish_remove(&id, session_id, page_id, LendRestorationOutcome::Restored);
         assert!(open.is_some());
-        assert!(registry.get(&id).is_none());
+        assert!(!has_active(&registry, &id));
         drop(open);
         assert!(*dropped.lock());
         assert!(registry.lends.is_empty());
@@ -856,7 +852,7 @@ mod tests {
             CancellationToken::new(),
         ));
         assert!(*dropped.lock());
-        assert!(registry.get(&id).is_none());
+        assert!(!has_active(&registry, &id));
         assert!(registry.lends.is_empty());
     }
 

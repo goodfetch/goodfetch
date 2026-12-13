@@ -84,7 +84,11 @@ fn reapply_after_attach_restores_every_emulation_command() {
         let (_, result, sent) = tokio::join!(
             driver.run(),
             async {
-                let res = page.reapply_after_attach(&emulation).await;
+                let res = async {
+                    page.reapply_shared_after_attach(&emulation).await?;
+                    page.reapply_page_local_after_attach(&emulation).await
+                }
+                .await;
                 drop((page, browser));
                 res
             },

@@ -695,14 +695,18 @@ impl Drop for RestoreCancelGuard {
         }
         match self.scope {
             LendRestorationScope::Shared => {
-                *self.session_quarantine.lock() = Some(LendQuarantine {
-                    reason: "restoration cancelled before shared settings were confirmed"
-                        .to_owned(),
-                });
+                if let Some(mut slot) = self.session_quarantine.lock_on_drop() {
+                    *slot = Some(LendQuarantine {
+                        reason: "restoration cancelled before shared settings were confirmed"
+                            .to_owned(),
+                    });
+                }
             }
             LendRestorationScope::PageLocal => {
-                if let Some(page_quarantine) = &self.page_quarantine {
-                    *page_quarantine.lock() = Some(LendQuarantine {
+                if let Some(page_quarantine) = &self.page_quarantine
+                    && let Some(mut slot) = page_quarantine.lock_on_drop()
+                {
+                    *slot = Some(LendQuarantine {
                         reason: "restoration cancelled before page-local overrides were confirmed"
                             .to_owned(),
                     });
@@ -3364,7 +3368,7 @@ impl Sessions {
             stage,
             SessionPersistenceStage::Capture | SessionPersistenceStage::ConsentScope
         ) {
-            update_recorded_source_open(open).await;
+            let _ = update_recorded_source_open(open).await;
         }
         persistence_failed_error(
             &sid,
@@ -3386,9 +3390,45 @@ impl Sessions {
             let Some(open) = self.index.session(session_id) else {
                 return;
             };
-            update_recorded_source_open(&open).await;
+            let _ = update_recorded_source_open(&open).await;
         })
     }
+}
+
+/// Re-seals `page_sessions.source` from a background task (such as the Consent
+/// prompt runner or interception pipeline) and records an unconfirmed recovery
+/// failure if sealing or SQLite storage fails (#4784, #4785).
+async fn persist_recorded_source_background(
+    open: &Session,
+    recovery_ledger: &SessionRecoveryLedger,
+    operation: &'static str,
+) {
+    let Err(stage) = update_recorded_source_open(open).await else {
+        return;
+    };
+    let (last_durable, latest_observation) = state_summaries(open).await;
+    let sid = session_id(open.run.identity.id(), open.position);
+    let (effective_input_dispatched, effective_retained) = {
+        let previous = open.unconfirmed_recovery.lock();
+        let dispatched = previous.as_ref().is_some_and(|prev| prev.input_dispatched);
+        let retained = previous
+            .as_ref()
+            .and_then(|p| p.saved_identity_retained.clone());
+        (dispatched, retained)
+    };
+    let report = SessionRecoveryReport {
+        session_id: sid,
+        recovery_confirmed: false,
+        stage,
+        operation: operation.to_owned(),
+        input_dispatched: effective_input_dispatched,
+        last_durable,
+        latest_observation,
+        saved_identity_retained: effective_retained,
+    };
+    *open.unconfirmed_recovery.lock() = Some(report.clone());
+    recovery_ledger.record(open.run.identity.id(), report.clone());
+    trace::provenance_with(&open.run.trace, || provenance_entry(&report)).await;
 }
 
 /// Whether `open` is an owned, serving Session whose cookies and storage are
@@ -3440,9 +3480,9 @@ async fn retained_saved_identity(
     }
 }
 
-async fn update_recorded_source_open(open: &Session) {
+async fn update_recorded_source_open(open: &Session) -> Result<(), SessionPersistenceStage> {
     if open.life.pooled() || !open.life.serves() {
-        return;
+        return Ok(());
     }
     let accepted = open.accepted_consent.lock().await.clone();
     let unconfirmed_recovery = open.unconfirmed_recovery.lock().clone();
@@ -3459,18 +3499,15 @@ async fn update_recorded_source_open(open: &Session) {
         &accepted,
         unconfirmed_recovery.as_ref(),
     );
-    let sealed = match open
+    let sealed = open
         .run
         .keys
         .seal(&SOURCE, &open.position.to_string(), encoded.as_bytes())
         .await
-    {
-        Ok(sealed) => sealed,
-        Err(error) => {
+        .map_err(|error| {
             tracing::debug!(%error, "could not re-seal Session source metadata");
-            return;
-        }
-    };
+            SessionPersistenceStage::Encryption
+        })?;
     let position = open.position;
     let update = move |connection: &rusqlite::Connection| {
         connection
@@ -3485,9 +3522,10 @@ async fn update_recorded_source_open(open: &Session) {
     } else {
         open.run.state.write(update).await
     };
-    if let Err(error) = result {
+    result.map_err(|error| {
         tracing::debug!(%error, "could not update Session source metadata in run state");
-    }
+        SessionPersistenceStage::Storage
+    })
 }
 
 /// Seals and writes `to_persist` into `page_sessions.state` when it differs
@@ -5917,27 +5955,55 @@ fn recorded_settings(
         .map_err(|error| unavailable(run, &error, context))
 }
 
+/// Registrable domains where Audit recorded `consent_wall_accepted` for a
+/// Run, scoped per `SessionId` when entries carry `"session_id"` and falling
+/// back to Run-wide only for legacy entries without `"session_id"` (#4785).
+#[derive(Default)]
+struct AuditConsentDomains {
+    by_session: BTreeMap<SessionId, BTreeSet<String>>,
+    run_wide_legacy: BTreeSet<String>,
+}
+
+impl AuditConsentDomains {
+    fn for_session(&self, session_id: &SessionId) -> BTreeSet<String> {
+        let mut domains = self.run_wide_legacy.clone();
+        if let Some(scoped) = self.by_session.get(session_id) {
+            domains.extend(scoped.iter().cloned());
+        }
+        domains
+    }
+}
+
 /// Reads registrable domains where the Audit log recorded
 /// `consent_wall_accepted` for `run`, once per `run.resume`, so reopening a
 /// Session whose `page_sessions.source` lost consent-scope evidence marks
-/// those domains unconfirmed (#4785).
+/// those domains unconfirmed without poisoning unrelated Sessions (#4785).
 async fn accepted_consent_domains_from_audit(
     run: &Arc<BrowserRun>,
     context: &CallContext,
-) -> BTreeSet<String> {
+) -> AuditConsentDomains {
     let audit = context.engine().audit().clone();
     let run_id = run.identity.id().clone();
     let Ok(entries) = run.identity.owner().blocking(move || audit.export()).await else {
-        return BTreeSet::new();
+        return AuditConsentDomains::default();
     };
-    let mut domains = BTreeSet::new();
+    let mut domains = AuditConsentDomains::default();
     for exported in entries {
         let entry = &exported.entry;
         if entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
             && entry.run_id.as_ref() == Some(&run_id)
             && let Some(domain) = entry.details.get("domain").and_then(Value::as_str)
         {
-            domains.insert(domain.to_ascii_lowercase());
+            let domain = domain.to_ascii_lowercase();
+            if let Some(sid) = entry.details.get("session_id").and_then(Value::as_str) {
+                domains
+                    .by_session
+                    .entry(SessionId(sid.to_owned()))
+                    .or_default()
+                    .insert(domain);
+            } else {
+                domains.run_wide_legacy.insert(domain);
+            }
         }
     }
     domains
@@ -5970,18 +6036,19 @@ async fn reopened_session(
     settings: Values,
     source: Option<Sealed>,
     state: Option<Sealed>,
-    audit_consent_domains: &BTreeSet<String>,
+    audit_consent_domains: &AuditConsentDomains,
     context: &CallContext,
 ) -> Result<Session, CallError> {
+    let session = session_id(run.identity.id(), position);
     let mut reopened_source = match source {
         Some(sealed) => opened_source(&sealed, position, run, context).await?,
         None => ReopenedSource::default(),
     };
-    for domain in audit_consent_domains {
-        if !reopened_source.accepted_consent.is_verified(domain) {
+    for domain in audit_consent_domains.for_session(&session) {
+        if !reopened_source.accepted_consent.is_verified(&domain) {
             reopened_source
                 .accepted_consent
-                .mark_scope_unconfirmed(domain);
+                .mark_scope_unconfirmed(&domain);
         }
     }
     let borrowed = reopened_source.borrowed;
@@ -6019,7 +6086,6 @@ async fn reopened_session(
         emulation,
         identified,
     } = reopened;
-    let session = session_id(run.identity.id(), position);
     let gpc = GpcPlan::of_presented(
         &settings,
         run.identity.settings().map(RunSettings::resolved),

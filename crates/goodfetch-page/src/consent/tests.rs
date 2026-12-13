@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use goodfetch_counted_work::Row;
@@ -101,6 +102,7 @@ struct Harness {
     walls: Walls,
     sheets: Arc<Sheets>,
     accepted_consent: Arc<Mutex<ConsentAcceptedState>>,
+    source_persisted: Arc<AtomicUsize>,
     played: Played,
     engine: Served,
     connection: Served,
@@ -144,6 +146,8 @@ impl Harness {
         let walls = owner.consent_walls().clone();
         let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
         let accepted_consent = Arc::new(Mutex::new(ConsentAcceptedState::default()));
+        let source_persisted = Arc::new(AtomicUsize::new(0));
+        let persist_counter = Arc::clone(&source_persisted);
         let consent = Consent::default();
         let on_child = {
             let start_fut = consent.start(
@@ -154,7 +158,12 @@ impl Harness {
                     trace: live.run.trace.clone(),
                     run_index: live.run.engine.run_index().clone(),
                     audit: live.run.engine.audit().clone(),
+                    session_id: session_id.clone(),
                     accepted_consent: Arc::clone(&accepted_consent),
+                    on_source_changed: Some(Arc::new(move || {
+                        persist_counter.fetch_add(1, Ordering::AcqRel);
+                        Box::pin(async {})
+                    })),
                     navigation_provenance: live.run.navigation_provenance.clone(),
                 },
                 &sheets,
@@ -187,6 +196,7 @@ impl Harness {
             walls,
             sheets,
             accepted_consent,
+            source_persisted,
             played,
             engine,
             connection,
@@ -941,9 +951,15 @@ fn settled_waits_for_accepted_outcome_audit_and_consent_items_before_verdict_res
             entries.iter().any(|entry| {
                 entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
                     && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["session_id"] == json!(h.session_id.0)
                     && entry.entry.details["layer"] == json!("user_configuration")
             }),
-            "expected consent_wall_accepted Audit entry immediately after verdict: {entries:?}"
+            "expected session-scoped consent_wall_accepted Audit entry immediately after verdict: {entries:?}"
+        );
+        assert_eq!(
+            h.source_persisted.load(Ordering::Acquire),
+            1,
+            "consent.domains acceptance must persist updated source metadata"
         );
         let recorded_consent = h.accepted_consent.lock().await;
         assert!(
@@ -1046,9 +1062,15 @@ fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
             entries.iter().any(|entry| {
                 entry.entry.kind == goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED.name
                     && entry.entry.details["domain"] == json!("consent.test")
+                    && entry.entry.details["session_id"] == json!(h.session_id.0)
                     && entry.entry.details["layer"] == json!("user_configuration")
             }),
-            "expected consent_wall_accepted Audit entry despite snapshot timeout: {entries:?}"
+            "expected session-scoped consent_wall_accepted Audit entry despite snapshot timeout: {entries:?}"
+        );
+        assert_eq!(
+            h.source_persisted.load(Ordering::Acquire),
+            1,
+            "consent acceptance timeout must still persist updated source metadata"
         );
         let consent_state = h.accepted_consent.lock().await;
         assert!(
@@ -1056,7 +1078,8 @@ fn settled_resolves_and_records_audit_when_accepted_outcome_snapshot_stalls() {
             "expected consent-item diff to be skipped when post-accept snapshot times out"
         );
         assert!(
-            consent_state.has_unconfirmed_scope()
+            !consent_state.is_verified("consent.test")
+                && consent_state.has_unconfirmed_scope()
                 && consent_state.unconfirmed_domains().contains("consent.test"),
             "expected consent scope to be marked unconfirmed when post-accept snapshot times out (#4785)"
         );

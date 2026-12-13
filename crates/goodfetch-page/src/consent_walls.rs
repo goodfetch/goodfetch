@@ -395,10 +395,13 @@ pub(crate) struct ConsentAcceptedState {
 
 impl ConsentAcceptedState {
     /// Records `items` set by a consent acceptance on registrable `domain`,
-    /// marking `domain`'s consent scope verified.
+    /// marking `domain`'s consent scope verified unless an earlier wall on
+    /// `domain` already left its scope unconfirmed.
     pub(crate) fn record(&mut self, domain: &str, items: ConsentAcceptedItems) {
         let key = domain.to_ascii_lowercase();
-        self.verified_domains.insert(key.clone());
+        if !self.unconfirmed_domains.contains(&key) {
+            self.verified_domains.insert(key.clone());
+        }
         if items.is_empty() {
             return;
         }
@@ -408,14 +411,20 @@ impl ConsentAcceptedState {
     /// Marks `domain` as having verified consent-scope evidence (used when
     /// restoring verified metadata from `page_sessions.source`).
     pub(crate) fn mark_verified(&mut self, domain: &str) {
-        self.verified_domains.insert(domain.to_ascii_lowercase());
+        let key = domain.to_ascii_lowercase();
+        if !self.unconfirmed_domains.contains(&key) {
+            self.verified_domains.insert(key);
+        }
     }
 
     /// Marks `domain`'s consent scope as unconfirmed (capture timed out/failed
-    /// or restart lost consent-scope evidence), causing unsafe saves to be
-    /// withheld (#4785).
+    /// or restart lost consent-scope evidence), clearing any stale verified
+    /// entry so a subsequent restart cannot treat a later unconfirmed wall as
+    /// verified (#4785).
     pub(crate) fn mark_scope_unconfirmed(&mut self, domain: &str) {
-        self.unconfirmed_domains.insert(domain.to_ascii_lowercase());
+        let key = domain.to_ascii_lowercase();
+        self.verified_domains.remove(&key);
+        self.unconfirmed_domains.insert(key);
     }
 
     /// Whether `domain` has verified consent-scope evidence.

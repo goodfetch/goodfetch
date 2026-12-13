@@ -3237,3 +3237,26 @@ fn run_stop_flushes_pending_provenance_for_open_pages() {
     assert_eq!(failed_entries[0]["slot"], json!("consent_extra"));
     assert_eq!(failed_entries[0]["witnessed_intervention"], json!(true));
 }
+
+#[test]
+fn audit_consent_domains_scopes_entries_per_session_with_legacy_fallback() {
+    let mut domains = super::AuditConsentDomains::default();
+    let s1 = goodfetch_protocol::page::SessionId("run-1.session-1".to_owned());
+    let s2 = goodfetch_protocol::page::SessionId("run-1.session-2".to_owned());
+    domains
+        .by_session
+        .entry(s1.clone())
+        .or_default()
+        .insert("shop.example".to_owned());
+    domains.run_wide_legacy.insert("legacy.example".to_owned());
+
+    let for_s1 = domains.for_session(&s1);
+    let for_s2 = domains.for_session(&s2);
+    assert!(for_s1.contains("shop.example"));
+    assert!(for_s1.contains("legacy.example"));
+    assert!(
+        !for_s2.contains("shop.example"),
+        "session-scoped consent acceptance must not poison sibling sessions"
+    );
+    assert!(for_s2.contains("legacy.example"));
+}

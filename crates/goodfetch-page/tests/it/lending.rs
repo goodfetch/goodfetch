@@ -37,7 +37,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -1483,14 +1483,14 @@ fn restoration_holds_sibling_call_and_cancellation_quarantines_session() {
     let _env = TestEnv::new();
     let home = tempfile::tempdir().unwrap();
     let withhold_reset = Arc::new(AtomicBool::new(true));
-    let reset_seen = Arc::new(AtomicUsize::new(0));
+    let reset_seen = Arc::new(tokio::sync::Notify::new());
     let hook_withhold = Arc::clone(&withhold_reset);
     let hook_seen = Arc::clone(&reset_seen);
     let fake = start_lending_fake_with_hook(
         CertifiedFakeCdp::new(),
         Box::new(move |cmd, _| {
             if cmd.method == "Browser.resetPermissions" {
-                hook_seen.fetch_add(1, Ordering::AcqRel);
+                hook_seen.notify_one();
                 if hook_withhold.load(Ordering::Acquire) {
                     return CdpPipeAction::Withhold;
                 }
@@ -1532,13 +1532,9 @@ fn restoration_holds_sibling_call_and_cancellation_quarantines_session() {
                 .send_request("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep_id }))
                 .await;
             // Wait until Browser.resetPermissions has actually reached the browser.
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while reset_seen.load(Ordering::Acquire) == 0 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("timed out waiting for Browser.resetPermissions");
+            tokio::time::timeout(Duration::from_secs(5), reset_seen.notified())
+                .await
+                .expect("timed out waiting for Browser.resetPermissions");
 
             // Concurrently send a call on sibling Tab 2 -> must be HELD by Session-wide lend_teardown!
             let sibling_req_id = rpc

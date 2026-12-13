@@ -3388,18 +3388,6 @@ impl PageDriver {
             .await
     }
 
-    /// Re-applies `emulation` (shared permissions, then Page-local identity
-    /// locale, device emulation, and network throttling) to this page after a
-    /// Lent page's attach ends (ADRs 0083 and 0089).
-    #[cfg(test)]
-    pub(crate) async fn reapply_after_attach(
-        &self,
-        emulation: &SessionEmulation,
-    ) -> Result<(), CallError> {
-        self.reapply_shared_after_attach(emulation).await?;
-        self.reapply_page_local_after_attach(emulation).await
-    }
-
     /// Whether the browser asks the engine for authentication credentials:
     /// its Session's egress relay's, an HTTP or HTTPS proxy's, or the
     /// Session's domain-bound `session.http_credentials`.

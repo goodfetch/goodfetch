@@ -1092,6 +1092,7 @@ impl ForwardOutbox {
             }
             let owner = map.owner_of(&link.domain_key).partition;
             if owner == local_partition {
+                self.loaded_seqs.insert(seq);
                 local_items.push((seq, link));
                 continue;
             }
@@ -1119,6 +1120,7 @@ impl ForwardOutbox {
         }
         if let Err(err) = self.persist_or_fail_spill_overflow(to_spill_only).await {
             for (seq, _) in &local_items {
+                self.loaded_seqs.remove(seq);
                 self.unpersisted_loaded.remove(seq);
             }
             return Err(err.with_local_items(&local_items));
@@ -1138,7 +1140,7 @@ impl ForwardOutbox {
             return Ok(Vec::new());
         }
         let zero_budget = self.policy.memory_budget_bytes == 0;
-        if zero_budget && !self.loaded_seqs.is_empty() {
+        if zero_budget && !self.in_memory_domains.is_empty() {
             return Ok(Vec::new());
         }
         if !zero_budget && self.in_memory_bytes >= self.policy.memory_budget_bytes {
@@ -1189,12 +1191,13 @@ impl ForwardOutbox {
             let owner = map.owner_of(&link.domain_key).partition;
             if owner == local_partition {
                 self.spilled_count = self.spilled_count.saturating_sub(1);
+                self.loaded_seqs.insert(seq);
                 local_items.push((seq, link));
                 continue;
             }
             let est_bytes = estimate_link_bytes(&link);
             if !zero_budget
-                && !self.loaded_seqs.is_empty()
+                && !self.in_memory_domains.is_empty()
                 && self.in_memory_bytes.saturating_add(est_bytes) > self.policy.memory_budget_bytes
             {
                 break;
@@ -1271,6 +1274,8 @@ impl ForwardOutbox {
                     self.in_memory_domains.insert(seq, domain_key);
                 }
                 Err(overflow_link) => {
+                    self.loaded_seqs.remove(&seq);
+                    self.in_memory_domains.remove(&seq);
                     spill_overflow.push((seq, *overflow_link));
                 }
             }
@@ -1326,7 +1331,6 @@ impl ForwardOutbox {
         for (seq, link, est_bytes) in drained {
             let owner = map.owner_of(&link.domain_key).partition;
             if owner == local_partition {
-                self.loaded_seqs.remove(&seq);
                 self.in_memory_domains.remove(&seq);
                 local_items.push((seq, link));
                 continue;
@@ -1345,6 +1349,7 @@ impl ForwardOutbox {
         }
         if let Err(err) = self.persist_or_fail_spill_overflow(spill_overflow).await {
             for (seq, _) in &local_items {
+                self.loaded_seqs.remove(seq);
                 self.unpersisted_loaded.remove(seq);
             }
             return Err(err.with_local_items(&local_items));
@@ -3941,5 +3946,135 @@ mod tests {
             },
             |_, _| Ok(json!({ "ok": true })),
         ))
+    }
+
+    /// Regression for #4478 (Disprove R2 #1): under durable policy
+    /// (`persist_pending = true`), enqueuing a locally owned item writes its
+    /// row to SQLite `pending_forwards`. Its `seq` MUST be inserted into
+    /// `loaded_seqs` so an immediate `refill_from_spill` (as in
+    /// `absorb_ready_channels` before `mark_local_admitted`) never re-reads
+    /// the local row, never decrements `spilled_count` (stranding an earlier
+    /// spilled remote row in SQLite), and never duplicates the local item to
+    /// double-decrement `ForwarderHandle::pending_count()`.
+    #[tokio::test]
+    async fn durable_local_enqueue_tracks_loaded_seqs_without_stranding_spilled_remote() {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-local-seq-p0"),
+                slot(1, "part-1", "fwd-local-seq-p1"),
+            ],
+        );
+        map.domain_overrides.insert("remote.test".to_owned(), 1);
+        map.domain_overrides.insert("local.test".to_owned(), 0);
+
+        let policy = ForwardDurabilityPolicy::default();
+        let (mut outbox, initial_local) = ForwardOutbox::open_or_recover(
+            Some(env.home()),
+            policy,
+            &map,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
+        assert_eq!(initial_local.len(), 0);
+
+        // Fill target 1's CreditWindow (`MAX_PENDING_LINKS`) + 1 spilled remote item.
+        let remote_count = crate::forwarding::MAX_PENDING_LINKS + 1;
+        let remote_items = forwarded_items(remote_count, "remote.test", 1);
+        let remote_local = outbox.enqueue(remote_items, &map, 0).await.unwrap();
+        assert_eq!(remote_local.len(), 0);
+        assert!(
+            outbox.has_spilled(),
+            "overflowing remote item past MAX_PENDING_LINKS must spill to SQLite"
+        );
+        assert_eq!(outbox.total_unacked_count(), remote_count);
+
+        // Enqueue 1 locally owned item while the spilled remote row sits in SQLite,
+        // then immediately call `refill_from_spill` BEFORE `mark_local_admitted`,
+        // matching `absorb_ready_channels`.
+        let local_batch = forwarded_items(1, "local.test", 0);
+        let local_from_enqueue = outbox.enqueue(local_batch, &map, 0).await.unwrap();
+        assert_eq!(local_from_enqueue.len(), 1);
+
+        let dup_from_refill = outbox.refill_from_spill(&map, 0).await.unwrap();
+        assert_eq!(
+            dup_from_refill.len(),
+            0,
+            "refill_from_spill must NOT re-read non-spilled local row before mark_local_admitted"
+        );
+        assert!(
+            outbox.has_spilled(),
+            "spilled remote item must NOT be stranded by decrementing spilled_count for a local row"
+        );
+        assert_eq!(outbox.total_unacked_count(), remote_count);
+
+        // Admit the local item, then drain every remote batch and verify all
+        // `remote_count` remote URLs (including the spilled row) are delivered.
+        let local_seqs: Vec<u64> = local_from_enqueue.iter().map(|(seq, _)| *seq).collect();
+        outbox.mark_local_admitted(&local_seqs).await;
+
+        let mut delivered_urls = BTreeSet::new();
+        while outbox.has_unacked() {
+            let refilled_local = outbox.refill_from_spill(&map, 0).await.unwrap();
+            assert_eq!(refilled_local.len(), 0);
+            if let Some((_seqs, batch)) = outbox.take_batch(1) {
+                let n = u32::try_from(batch.len()).unwrap();
+                for link in batch {
+                    delivered_urls.insert(link.url);
+                }
+                let acked = outbox.acknowledge_batch(1, n).await;
+                assert_eq!(acked, usize::try_from(n).unwrap());
+            } else {
+                panic!(
+                    "outbox still has_unacked()={} but take_batch(1) returned None",
+                    outbox.total_unacked_count()
+                );
+            }
+        }
+        assert_eq!(
+            delivered_urls.len(),
+            remote_count,
+            "all {remote_count} remote links (including the spilled row) must be delivered"
+        );
+
+        // Also verify `absorb_ready_channels` + `handle.pending_count()` stays exact:
+        // enqueue `remote_count` remote + 1 local through handle/rx, check pending_count
+        // after local admission equals `remote_count` (not double-decremented).
+        let (handle, _cancel_rx) = ForwarderHandle::for_target(
+            RunId::parse("fwd-local-seq").unwrap(),
+            0,
+            RunId::parse("fwd-local-seq-p0").unwrap(),
+            None,
+        );
+        let (tx, mut rx) = mpsc::channel(4);
+        let r_items = forwarded_items(remote_count, "remote.test", 1);
+        assert!(handle.try_begin_enqueue(&r_items));
+        tx.send(r_items).await.unwrap();
+        let l_items = forwarded_items(1, "local.test", 0);
+        assert!(handle.try_begin_enqueue(&l_items));
+        tx.send(l_items).await.unwrap();
+
+        let local_absorbed = absorb_ready_channels(&mut outbox, &mut rx, &map, 0, &handle)
+            .await
+            .unwrap();
+        assert_eq!(
+            local_absorbed.len(),
+            1,
+            "absorb_ready_channels must return each local item exactly once"
+        );
+        let seqs: Vec<u64> = local_absorbed.iter().map(|(seq, _)| *seq).collect();
+        outbox.mark_local_admitted(&seqs).await;
+        handle.note_resolved(seqs.len());
+        assert_eq!(
+            handle.pending_count(),
+            remote_count,
+            "pending_count must stay {remote_count} (not double-decremented by duplicate local item)"
+        );
+        assert!(outbox.has_spilled());
+
+        owner.stop().await;
     }
 }

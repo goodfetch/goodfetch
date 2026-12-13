@@ -215,16 +215,19 @@ fn frontier_over_8_bytes_per_url_is_noted() {
 #[rstest]
 #[case::renamed_in_the_head(
     &[("hundred_thousand_urls", 1_700_000), ("no_urls", 1_000_000)],
-    &[("hundred_thousand", 1_700_000), ("no_urls", 1_000_000)]
+    &[("hundred_thousand", 1_700_000), ("no_urls", 1_000_000)],
+    true
 )]
 #[case::removed_from_the_head(
     &[("hundred_thousand_urls", 1_700_000), ("no_urls", 1_000_000)],
-    &[("no_urls", 1_000_000)]
+    &[("no_urls", 1_000_000)],
+    true
 )]
-#[case::half_added_in_the_head(&[], &[("hundred_thousand_urls", 1_700_000)])]
+#[case::half_added_in_the_head(&[], &[("hundred_thousand_urls", 1_700_000)], false)]
 fn frontier_ceiling_with_a_benchmark_the_head_lacks_fails(
     #[case] base: &[(&str, u64)],
     #[case] head: &[(&str, u64)],
+    #[case] removed_from_base: bool,
 ) {
     let workspace = Workspace::from_fixture("empty");
     let lines = |scenarios: &[(&str, u64)]| -> String {
@@ -238,13 +241,17 @@ fn frontier_ceiling_with_a_benchmark_the_head_lacks_fails(
 
     let outcome = compare(&workspace, &["--gungraun-base", "perf/base.jsonl"]);
 
-    assert_eq!(
-        outcome.findings(),
-        vec![finding(
-            "ceiling-not-measured",
-            &format!("{HUNDRED_THOUSAND_URLS} heap-bytes-per-url")
-        )]
-    );
+    let mut expected = vec![finding(
+        "ceiling-not-measured",
+        &format!("{HUNDRED_THOUSAND_URLS} heap-bytes-per-url"),
+    )];
+    if removed_from_base {
+        expected.push(finding(
+            "performance-removed",
+            &format!("{HUNDRED_THOUSAND_URLS} global-maximum-bytes"),
+        ));
+    }
+    assert_eq!(outcome.findings(), expected);
     assert_eq!(outcome.code, 1, "{}", outcome.stderr);
 }
 

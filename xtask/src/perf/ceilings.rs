@@ -65,11 +65,10 @@ type Figures<'a> = BTreeMap<(&'a str, Figure), u64>;
 pub(crate) fn check(root: &Path, rows: &[Row], base: &BTreeSet<String>) -> Result<Vec<Check>> {
     let head: Figures<'_> = rows
         .iter()
-        .map(|row| {
-            (
-                (row.measured.subject.as_str(), row.measured.figure),
-                row.measured.head,
-            )
+        .filter_map(|row| {
+            row.measured
+                .head_value()
+                .map(|head| ((row.measured.subject.as_str(), row.measured.figure), head))
         })
         .collect();
     let measured: BTreeSet<&str> = head

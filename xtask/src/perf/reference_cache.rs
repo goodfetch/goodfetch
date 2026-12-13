@@ -132,6 +132,338 @@ impl HostFingerprint {
             callgrind_names: std::env::var(CALLGRIND_NAMES_ENV).unwrap_or_default(),
         }
     }
+
+    /// Deterministic fallback key (`sha256:<64-hex>`) derived from legacy
+    /// `HostFingerprint` fields when a checkpoint predates `HostIdentityHard`.
+    pub(crate) fn legacy_hard_hash(&self) -> String {
+        let mut feed = HardHashFeed::new(b"goodfetch-perf.legacy-host-fingerprint.v1\0");
+        feed.str("cpu_model", &self.cpu_model);
+        feed.str("kernel", &self.kernel);
+        feed.str("rustc_version", &self.rustc_version);
+        feed.str("ci_image_digest", &self.ci_image_digest);
+        feed.str("valgrind_version", &self.valgrind_version);
+        feed.str("gungraun_runner_version", &self.gungraun_runner_version);
+        feed.str("glibc_version", &self.glibc_version);
+        feed.str("rustflags", &self.rustflags);
+        feed.str("callgrind_names", &self.callgrind_names);
+        for (k, v) in &self.cargo_profile_bench {
+            feed.str(k, v);
+        }
+        feed.finish()
+    }
+}
+
+/// Domain separator shared byte-for-byte with `goodfetch-bench` and `xtask pgo matrix`.
+const HOST_HARD_HASH_DOMAIN: &[u8] = b"goodfetch-bench.host-identity-hard.v1\0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TransparentHugePagesState {
+    Always,
+    Madvise,
+    Never,
+    Unsupported,
+    Unknown,
+}
+
+impl TransparentHugePagesState {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Madvise => "madvise",
+            Self::Never => "never",
+            Self::Unsupported => "unsupported",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OptimizationFlag {
+    Enabled,
+    Disabled,
+}
+
+impl OptimizationFlag {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum PgoDisclosure {
+    Enabled { training_workloads: String },
+    Disabled,
+}
+
+/// Immutable hardware, kernel, frequency/THP policy, and build equivalence tier
+/// hashed deterministically into `host_hard_hash` (Spec #4659 / #4666).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HostIdentityHard {
+    pub(crate) arch: String,
+    pub(crate) os: String,
+    pub(crate) kernel: String,
+    pub(crate) cpu_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_stepping: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_microcode: Option<String>,
+    pub(crate) logical_cpus: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) smt_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) numa_nodes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) physical_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_governor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) turbo_enabled: Option<bool>,
+    pub(crate) thp_state: TransparentHugePagesState,
+    pub(crate) allocator: String,
+    pub(crate) build_profile: String,
+    pub(crate) pgo: PgoDisclosure,
+    pub(crate) symbol_ordering: OptimizationFlag,
+}
+
+impl HostIdentityHard {
+    /// Detects the current host's immutable hardware & OS identity for
+    /// longitudinal `Performance series` partitioning.
+    pub(crate) fn detect() -> Self {
+        let logical_cpus =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok();
+        let cpu_stepping = cpuinfo
+            .as_deref()
+            .and_then(|s| cpuinfo_field(s, "stepping"));
+        let cpu_microcode = cpuinfo
+            .as_deref()
+            .and_then(|s| cpuinfo_field(s, "microcode"));
+        let smt_enabled = std::fs::read_to_string("/sys/devices/system/cpu/smt/active")
+            .ok()
+            .and_then(|s| match s.trim() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
+        let numa_nodes = std::fs::read_dir("/sys/devices/system/node")
+            .ok()
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .and_then(|n| n.strip_prefix("node"))
+                            .is_some_and(|rest| {
+                                !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                            })
+                    })
+                    .count()
+            })
+            .and_then(|count| u32::try_from(count).ok())
+            .filter(|&n| n > 0);
+        let physical_memory_bytes = detect_physical_memory_bytes();
+        let cpu_governor =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        let turbo_enabled = detect_turbo_enabled();
+        let thp_state = detect_thp_state();
+        Self {
+            arch: std::env::consts::ARCH.to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            kernel: detect_kernel(),
+            cpu_model: detect_cpu_model(),
+            cpu_stepping,
+            cpu_microcode,
+            logical_cpus,
+            smt_enabled,
+            numa_nodes,
+            physical_memory_bytes,
+            cpu_governor,
+            turbo_enabled,
+            thp_state,
+            allocator: "mimalloc".to_owned(),
+            build_profile: "bench".to_owned(),
+            pgo: PgoDisclosure::Disabled,
+            symbol_ordering: OptimizationFlag::Disabled,
+        }
+    }
+
+    /// Computes the deterministic SHA-256 (`sha256:<64-hex>`) matching
+    /// `goodfetch-bench` and `xtask pgo matrix` byte-for-byte.
+    pub(crate) fn host_hard_hash(&self) -> String {
+        let mut feed = HardHashFeed::new(HOST_HARD_HASH_DOMAIN);
+        feed.str("arch", &self.arch);
+        feed.str("os", &self.os);
+        feed.str("kernel", &self.kernel);
+        feed.str("cpu_model", &self.cpu_model);
+        feed.opt_str("cpu_stepping", self.cpu_stepping.as_deref());
+        feed.opt_str("cpu_microcode", self.cpu_microcode.as_deref());
+        feed.u64(
+            "logical_cpus",
+            u64::try_from(self.logical_cpus).unwrap_or(u64::MAX),
+        );
+        feed.opt_bool("smt_enabled", self.smt_enabled);
+        feed.opt_u64("numa_nodes", self.numa_nodes.map(u64::from));
+        feed.opt_u64("physical_memory_bytes", self.physical_memory_bytes);
+        feed.opt_str("cpu_governor", self.cpu_governor.as_deref());
+        feed.opt_bool("turbo_enabled", self.turbo_enabled);
+        feed.str("thp_state", self.thp_state.label());
+        feed.str("allocator", &self.allocator);
+        feed.str("build_profile", &self.build_profile);
+        match &self.pgo {
+            PgoDisclosure::Disabled => {
+                feed.str("pgo", "disabled");
+                feed.opt_str("pgo_training", None);
+            }
+            PgoDisclosure::Enabled { training_workloads } => {
+                feed.str("pgo", "enabled");
+                feed.opt_str("pgo_training", Some(training_workloads));
+            }
+        }
+        feed.str("symbol_ordering", self.symbol_ordering.label());
+        feed.finish()
+    }
+}
+
+struct HardHashFeed(Sha256);
+
+impl HardHashFeed {
+    fn new(domain: &[u8]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(domain);
+        Self(hasher)
+    }
+
+    fn str(&mut self, field: &str, value: &str) {
+        self.0.update(field.as_bytes());
+        self.0.update(b"=");
+        self.0
+            .update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_le_bytes());
+        self.0.update(value.as_bytes());
+        self.0.update(b"\0");
+    }
+
+    fn opt_str(&mut self, field: &str, value: Option<&str>) {
+        self.0.update(field.as_bytes());
+        if let Some(v) = value {
+            self.0.update(b"=1:");
+            self.0
+                .update(u64::try_from(v.len()).unwrap_or(u64::MAX).to_le_bytes());
+            self.0.update(v.as_bytes());
+        } else {
+            self.0.update(b"=0");
+        }
+        self.0.update(b"\0");
+    }
+
+    fn u64(&mut self, field: &str, value: u64) {
+        self.0.update(field.as_bytes());
+        self.0.update(b"=");
+        self.0.update(value.to_le_bytes());
+        self.0.update(b"\0");
+    }
+
+    fn opt_u64(&mut self, field: &str, value: Option<u64>) {
+        self.0.update(field.as_bytes());
+        if let Some(v) = value {
+            self.0.update(b"=1:");
+            self.0.update(v.to_le_bytes());
+        } else {
+            self.0.update(b"=0");
+        }
+        self.0.update(b"\0");
+    }
+
+    fn opt_bool(&mut self, field: &str, value: Option<bool>) {
+        self.0.update(field.as_bytes());
+        match value {
+            Some(true) => self.0.update(b"=1:1"),
+            Some(false) => self.0.update(b"=1:0"),
+            None => self.0.update(b"=0"),
+        }
+        self.0.update(b"\0");
+    }
+
+    fn finish(self) -> String {
+        let digest = self.0.finalize();
+        let mut out = String::with_capacity("sha256:".len() + digest.len() * 2);
+        out.push_str("sha256:");
+        for byte in digest {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+fn cpuinfo_field(cpuinfo: &str, key: &str) -> Option<String> {
+    cpuinfo.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        (k.trim() == key)
+            .then(|| v.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn detect_physical_memory_bytes() -> Option<u64> {
+    if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+                return kib.checked_mul(1024);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(raw) = command_stdout("sysctl", &["-n", "hw.memsize"]) {
+        return raw.parse::<u64>().ok();
+    }
+    None
+}
+
+fn detect_turbo_enabled() -> Option<bool> {
+    if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/cpufreq/boost") {
+        return match raw.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+    }
+    if let Ok(raw) = std::fs::read_to_string("/sys/devices/system/cpu/intel_pstate/no_turbo") {
+        return match raw.trim() {
+            "0" => Some(true),
+            "1" => Some(false),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn detect_thp_state() -> TransparentHugePagesState {
+    if !cfg!(target_os = "linux") {
+        return TransparentHugePagesState::Unsupported;
+    }
+    let Ok(raw) = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled") else {
+        return TransparentHugePagesState::Unknown;
+    };
+    if raw.contains("[always]") {
+        TransparentHugePagesState::Always
+    } else if raw.contains("[madvise]") {
+        TransparentHugePagesState::Madvise
+    } else if raw.contains("[never]") {
+        TransparentHugePagesState::Never
+    } else {
+        TransparentHugePagesState::Unknown
+    }
 }
 
 /// Projected view of one `(commit, tree_position, fingerprint)` entry returned

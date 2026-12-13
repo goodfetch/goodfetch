@@ -38,7 +38,7 @@ use crate::calibration::{
 };
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::identity::HostIdentity;
-use crate::schema::MicroError;
+use crate::schema::{MicroError, WorkerFileOutput};
 use crate::session::{
     ActiveHostSession, HostSessionParams, native_backend, open_host_session, write_pretty_json,
 };
@@ -200,6 +200,12 @@ pub fn verify_aa_zero_of_299(aa: &IntraBinaryAaResult) -> Result<(), Calibration
 
 /// Default deterministic Layer 1 brick executed by live `calibrate-aa` probes.
 pub const DEFAULT_AA_PROBE_BRICK: &str = "parse-extract/dom-query-tree";
+
+/// Default scale passed to [`DEFAULT_AA_PROBE_BRICK`] during live `calibrate-aa`
+/// probes so each release-mode probe performs ~20–30 ms of pure CPU work
+/// (avoiding sub-5 ms timer/page-fault jitter while keeping the full ~69-probe
+/// calibration sweep under a few seconds).
+pub const DEFAULT_AA_PROBE_SCALE: u64 = 300;
 
 /// Deterministic `envp` padding sizes (bytes) used to isolate `sigma_env`
 /// (`0`, `1 KiB`, `8 KiB`).
@@ -1635,6 +1641,25 @@ fn run_aa_probe(
     cores: &[u32],
     envp_pad_bytes: usize,
 ) -> Result<f64, MicroError> {
+    // Clear any output written by an earlier probe so a probe whose worker
+    // fails to write `worker_out` never silently reads stale timing.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "goodfetch-bench is a synchronous host harness managing temp worker output files (STYLE.md)"
+    )]
+    match std::fs::remove_file(worker_out) {
+        Ok(()) => {}
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(MicroError::Io {
+                context: format!(
+                    "removing stale calibrate-aa worker output `{}`",
+                    worker_out.display()
+                ),
+                source,
+            });
+        }
+    }
     let mut env = BTreeMap::new();
     if envp_pad_bytes > 0 {
         env.insert(
@@ -1642,17 +1667,22 @@ fn run_aa_probe(
             "x".repeat(envp_pad_bytes),
         );
     }
+    let mut args = vec![
+        "__worker".to_owned(),
+        "--brick".to_owned(),
+        probe_brick.to_owned(),
+        "--mode".to_owned(),
+        "wall".to_owned(),
+    ];
+    if probe_brick == DEFAULT_AA_PROBE_BRICK {
+        args.push("--scale".to_owned());
+        args.push(DEFAULT_AA_PROBE_SCALE.to_string());
+    }
+    args.push("--out".to_owned());
+    args.push(worker_out.display().to_string());
     let spec = CommandSpec {
         program: exe.to_path_buf(),
-        args: vec![
-            "__worker".to_owned(),
-            "--brick".to_owned(),
-            probe_brick.to_owned(),
-            "--mode".to_owned(),
-            "wall".to_owned(),
-            "--out".to_owned(),
-            worker_out.display().to_string(),
-        ],
+        args,
         cwd: None,
         env,
         timeout: Duration::from_secs(60),
@@ -1704,7 +1734,43 @@ fn run_aa_probe(
             ),
         });
     }
-    Ok(run.usage.wall_seconds.max(1e-6))
+    read_aa_probe_wall_seconds(probe_brick, worker_out)
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "nanosecond probe wall durations stay well within f64's 53-bit significand"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "goodfetch-bench is a synchronous host harness reading temp worker output files (STYLE.md)"
+)]
+fn read_aa_probe_wall_seconds(probe_brick: &str, worker_out: &Path) -> Result<f64, MicroError> {
+    let raw = std::fs::read_to_string(worker_out).map_err(|source| MicroError::WorkerFailed {
+        brick: probe_brick.to_owned(),
+        detail: format!(
+            "reading calibrate-aa worker output `{}`: {source}",
+            worker_out.display()
+        ),
+    })?;
+    let payload: WorkerFileOutput =
+        serde_json::from_str(&raw).map_err(|source| MicroError::WorkerFailed {
+            brick: probe_brick.to_owned(),
+            detail: format!(
+                "parsing calibrate-aa worker output `{}`: {source}",
+                worker_out.display()
+            ),
+        })?;
+    if payload.wall_ns == 0 {
+        return Err(MicroError::WorkerFailed {
+            brick: probe_brick.to_owned(),
+            detail: format!(
+                "calibrate-aa worker output `{}` reported wall_ns = 0",
+                worker_out.display()
+            ),
+        });
+    }
+    Ok((payload.wall_ns as f64) / 1_000_000_000.0)
 }
 
 #[expect(

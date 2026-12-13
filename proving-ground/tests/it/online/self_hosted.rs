@@ -132,8 +132,8 @@ key_prefix = "0"
     let page = proving_ground.get(&proving_ground.url(HOST, "/altcha?trial=p2-1"));
     assert_eq!(page.status, 200);
     assert!(
-        page.body.contains("altcha@3.8.0/dist/main/altcha.js"),
-        "expected altcha@3.8.0/dist/main/altcha.js widget, got {}",
+        page.body.contains("altcha@3.9.0/dist/main/altcha.js"),
+        "expected altcha@3.9.0/dist/main/altcha.js widget, got {}",
         page.body
     );
     assert!(
@@ -280,7 +280,7 @@ fn solve_and_post_his(proving_ground: &ProvingGround, trial: &str, his_export: &
         .json();
     let post_path = handshake["his"]["url"]
         .as_str()
-        .expect("altcha@3.8.0 HIS handshake URL");
+        .expect("altcha@3.9.0 HIS handshake URL");
     let challenge = proving_ground
         .post_json(
             &proving_ground.url(HOST, post_path),
@@ -318,7 +318,7 @@ key_prefix = "0"
 
     let page = proving_ground.get(&proving_ground.url(HOST, "/altcha_his?trial=his-1"));
     assert_eq!(page.status, 200);
-    assert!(page.body.contains("altcha@3.8.0/dist/main/altcha.js"));
+    assert!(page.body.contains("altcha@3.9.0/dist/main/altcha.js"));
     assert!(
         page.body
             .contains(r#"challenge="/altcha_his/challenge?trial=his-1""#)
@@ -326,7 +326,7 @@ key_prefix = "0"
     assert!(!page.body.contains("data-his"));
     assert!(!page.body.contains("challengeurl"));
 
-    // Multi-channel Collector.export() matching real altcha@3.8.0 wire schema.
+    // Multi-channel Collector.export() matching real altcha@3.9.0 wire schema.
     let valid_his = json!({
         "v": 2,
         "time": 1_718_000_000_000_u64,

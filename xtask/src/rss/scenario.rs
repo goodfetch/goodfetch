@@ -213,11 +213,14 @@ impl Scenario {
     /// Drives the started executable, `child`, through the scenario until
     /// it exits: an Attached engine's input ends, a Daemon is stopped.
     /// `site` is the Proving ground's, which only the crawl reads.
+    /// `on_phase` receives phase boundaries (first exchange, first delivered
+    /// result, idle, workload).
     pub(crate) fn drive(
         self,
         needs: Product,
         site: Option<&Site<'_>>,
         child: &mut Child,
+        on_phase: &mut dyn FnMut(crawl::Phase),
     ) -> Result<()> {
         let stdin = child.stdin.take().context("the engine's stdin is piped")?;
         let stdout = child
@@ -225,11 +228,11 @@ impl Scenario {
             .take()
             .context("the engine's stdout is piped")?;
         match self.work() {
-            Work::IdleAttachedEngine => idle_attached_engine(needs, stdin, stdout),
-            Work::IdleDaemon => idle_daemon(needs, child, stdin, stdout),
+            Work::IdleAttachedEngine => idle_attached_engine(needs, stdin, stdout, on_phase),
+            Work::IdleDaemon => idle_daemon(needs, child, stdin, stdout, on_phase),
             Work::Crawl(_) => {
                 let site = site.context("the crawl needs the Proving ground's address")?;
-                crawl::crawl(stdin, stdout, site)
+                crawl::crawl(stdin, stdout, site, on_phase)
             }
         }
     }
@@ -276,7 +279,12 @@ fn hello_with(needs: Product, token: Option<String>) -> Result<Vec<u8>> {
 
 /// Opens with `hello`, checks the engine accepted it, idles, and ends the
 /// input.
-fn idle_attached_engine(needs: Product, mut stdin: ChildStdin, stdout: ChildStdout) -> Result<()> {
+fn idle_attached_engine(
+    needs: Product,
+    mut stdin: ChildStdin,
+    stdout: ChildStdout,
+    on_phase: &mut dyn FnMut(crawl::Phase),
+) -> Result<()> {
     stdin
         .write_all(&hello_line(needs)?)
         .context("sending hello")?;
@@ -290,7 +298,9 @@ fn idle_attached_engine(needs: Product, mut stdin: ChildStdin, stdout: ChildStdo
         Ok(Message::Response(_)) => {}
         _ => bail!("the engine did not accept hello: {}", reply.trim_end()),
     }
+    on_phase(crawl::Phase::FirstExchange);
     std::thread::sleep(IDLE);
+    on_phase(crawl::Phase::Idle);
     drop(stdin);
     // Its output stays open until it exits, so ending never fails a write.
     std::io::copy(&mut stdout, &mut std::io::sink()).context("reading the engine's output")?;
@@ -306,6 +316,7 @@ fn idle_daemon(
     child: &mut Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    on_phase: &mut dyn FnMut(crawl::Phase),
 ) -> Result<()> {
     let mut stdout = BufReader::new(stdout);
     let mut line = String::new();
@@ -323,6 +334,7 @@ fn idle_daemon(
         )
     })?;
     std::thread::sleep(DAEMON_IDLE);
+    on_phase(crawl::Phase::Idle);
     let (reader, mut writer) = connect(&runtime.endpoint)?;
     let mut reader = BufReader::new(reader);
     writer
@@ -330,6 +342,7 @@ fn idle_daemon(
         .and_then(|()| writer.flush())
         .context("sending hello to the Daemon")?;
     reply(&mut reader, "hello")?;
+    on_phase(crawl::Phase::FirstExchange);
     let mut stop = serde_json::to_vec(&json!({
         "jsonrpc": "2.0", "id": 1, "method": "daemon.stop", "params": {},
     }))?;

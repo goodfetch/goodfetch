@@ -38,6 +38,19 @@ impl<R: AsyncRead + Unpin> Incoming<R> {
         (self.stream, self.buffer)
     }
 
+    /// Drains up to `limit` already-buffered bytes into `to` without awaiting
+    /// the underlying stream, returning how many bytes were moved.
+    pub(crate) fn drain_buffered(&mut self, limit: u64, to: &mut Vec<u8>) -> u64 {
+        if limit == 0 || self.buffer.is_empty() {
+            return 0;
+        }
+        let taken =
+            usize::try_from(limit).map_or(self.buffer.len(), |limit| limit.min(self.buffer.len()));
+        to.extend_from_slice(&self.buffer[..taken]);
+        self.buffer.drain(..taken);
+        widened(taken)
+    }
+
     /// Reads more: false at the stream's end.
     ///
     /// # Errors

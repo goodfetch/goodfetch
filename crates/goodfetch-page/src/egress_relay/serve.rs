@@ -32,7 +32,7 @@ use tokio::io::{
 use super::answers::{AUTHENTICATE, ESTABLISHED, failed};
 use super::client_hello::{ClientHello, Noting};
 use super::deadlines::{HEAD_DEADLINE, IDLE_DEADLINE, within, within_or_none};
-use super::head::{self, Head, Target, Unread};
+use super::head::{self, Body, Head, Target, Unread};
 use super::message::{Incoming, widened};
 // The relay's own `NetError`, which the benchmark scenarios that compile
 // this file in give it too.
@@ -1037,6 +1037,11 @@ where
     }
 }
 
+/// Largest fixed-length response body coalesced with its response head into a
+/// single browser write to eliminate back-to-back head/body syscalls on small
+/// subresources while keeping larger and streaming bodies unbuffered.
+const COALESCE_BODY_LIMIT: u64 = 16 * 1024;
+
 /// Passes the site's answer to a request, a `HEAD` one when `to_head`, to
 /// the browser as it came: its interim answers (`1xx`), then its final
 /// one, ended as its framing says; or a protocol switch (`101`), the last
@@ -1057,29 +1062,54 @@ where
 {
     let mut down = 0_u64;
     loop {
-        let (bytes, answered) = from_site.answer(to_head).await.map_err(|unread| {
+        let (mut bytes, answered) = from_site.answer(to_head).await.map_err(|unread| {
             io::Error::from(match unread {
                 Unread::Closed => io::ErrorKind::UnexpectedEof,
                 Unread::Malformed => io::ErrorKind::InvalidData,
             })
         })?;
-        to_browser.write_all(&bytes).await?;
-        to_browser.flush().await?;
-        down = down.saturating_add(widened(bytes.len()));
+        let head_len = widened(bytes.len());
         if answered.status == 101 {
-            return Ok((down, End::Switched));
+            to_browser.write_all(&bytes).await?;
+            to_browser.flush().await?;
+            return Ok((down.saturating_add(head_len), End::Switched));
         }
         if (100..200).contains(&answered.status) {
+            to_browser.write_all(&bytes).await?;
+            to_browser.flush().await?;
+            down = down.saturating_add(head_len);
             continue;
         }
-        let body = from_site.pass_body(answered.body, to_browser).await?;
-        to_browser.flush().await?;
+        let body = match answered.body {
+            Body::Length(length) if length <= COALESCE_BODY_LIMIT => {
+                let ready = from_site.drain_buffered(length, &mut bytes);
+                to_browser.write_all(&bytes).await?;
+                to_browser.flush().await?;
+                let remaining = length.saturating_sub(ready);
+                if remaining > 0 {
+                    let rest = from_site
+                        .pass_body(Body::Length(remaining), to_browser)
+                        .await?;
+                    to_browser.flush().await?;
+                    ready.saturating_add(rest)
+                } else {
+                    ready
+                }
+            }
+            other => {
+                to_browser.write_all(&bytes).await?;
+                to_browser.flush().await?;
+                let body = from_site.pass_body(other, to_browser).await?;
+                to_browser.flush().await?;
+                body
+            }
+        };
         let end = if answered.closes {
             End::Closing
         } else {
             End::Kept
         };
-        return Ok((down.saturating_add(body), end));
+        return Ok((down.saturating_add(head_len).saturating_add(body), end));
     }
 }
 

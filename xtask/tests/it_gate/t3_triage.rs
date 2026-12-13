@@ -1764,3 +1764,287 @@ fn bisect_unavailable_and_debt_status_emit_actionable_null_anchor_guidance() {
         debt.stdout
     );
 }
+
+/// Builds a synthetic 8-merge first-parent history where PR #205 flips
+/// `state.txt` from `ok` to `broken`, plus a fake `samply` script that logs its
+/// exact argv and writes a synthetic save-only profile file.
+fn synthetic_eight_merge_history() -> (Workspace, tempfile::TempDir, String, String) {
+    let workspace = repository();
+    workspace.git(&["switch", "--quiet", "main"]);
+    workspace.write("state.txt", b"ok\n");
+    workspace.git(&["add", "state.txt"]);
+    workspace.git(&["commit", "--quiet", "-m", "baseline green T3"]);
+    let good_sha = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let records_dir = tempfile::tempdir().unwrap();
+    let record_out = workspace.xtask(&[
+        "gate",
+        "t3",
+        "record-green",
+        "--records",
+        records_dir.path().to_str().unwrap(),
+        "--commit",
+        &good_sha,
+    ]);
+    assert_eq!(record_out.code, 0, "{}", record_out.stderr);
+
+    let mut culprit_sha = String::new();
+    for pr in 201_u64..=208 {
+        let branch = format!("pr-{pr}");
+        workspace.git(&["switch", "--quiet", "-c", &branch]);
+        if pr == 205 {
+            workspace.write("state.txt", b"broken\n");
+            workspace.git(&["add", "state.txt"]);
+        } else {
+            let file = format!("unrelated-{pr}.txt");
+            workspace.write(&file, format!("{pr}\n").as_bytes());
+            workspace.git(&["add", &file]);
+        }
+        workspace.git(&["commit", "--quiet", "-m", &format!("work on PR {pr}")]);
+        workspace.git(&["switch", "--quiet", "main"]);
+        workspace.git(&[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            &branch,
+            "-m",
+            &format!("perf(spec): land change (#{pr})"),
+        ]);
+        if pr == 205 {
+            workspace
+                .git(&["rev-parse", "HEAD"])
+                .trim()
+                .clone_into(&mut culprit_sha);
+        }
+    }
+    (workspace, records_dir, good_sha, culprit_sha)
+}
+
+fn write_fake_samply(dir: &Path, log_path: &Path, succeed: bool) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let script = dir.join(if succeed {
+        "fake-samply-ok.sh"
+    } else {
+        "fake-samply-denied.sh"
+    });
+    let body = if succeed {
+        format!(
+            r#"#!/usr/bin/env sh
+set -eu
+printf '%s\n' "$@" > "{log}"
+printf 'PWD=%s\n' "$PWD" >> "{log}"
+printf 'STATE=%s\n' "$(cat state.txt 2>/dev/null || echo missing)" >> "{log}"
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output)
+      out="$2"
+      shift 2
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+# Execute the profiled target command (which may exit non-zero on the culprit commit)
+# and still persist the save-only profile artifact.
+set +e
+"$@"
+set -e
+printf 'fake-samply-gzip-payload' > "$out"
+exit 0
+"#,
+            log = log_path.display()
+        )
+    } else {
+        format!(
+            r#"#!/usr/bin/env sh
+printf '%s\n' "$@" > "{log}"
+echo "'/proc/sys/kernel/perf_event_paranoid' is currently set to 4." >&2
+exit 1
+"#,
+            log = log_path.display()
+        )
+    };
+    std::fs::write(&script, body).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    script
+}
+
+#[test]
+fn facf_bisect_isolates_noisy_regression_and_archives_save_only_samply_profile() {
+    let (workspace, records_dir, _good_sha, culprit_sha) = synthetic_eight_merge_history();
+    let records = records_dir.path();
+    let profile_dir = tempfile::tempdir().unwrap();
+    let tools_dir = tempfile::tempdir().unwrap();
+    let samply_log = tools_dir.path().join("samply-argv.log");
+    let fake_samply = write_fake_samply(tools_dir.path(), &samply_log, true);
+
+    // Deterministic noisy probe: flips the verdict on probe #1 and probe #4
+    // (1/5 noise pattern) so naive single-probe git bisect would misfire,
+    // while FACF recovers and isolates PR #205 (`culprit_sha`).
+    let noisy_probe = r#"
+state=$(cat state.txt)
+iter=${GOODFETCH_FLAKE_CHECK_ITERATION:-1}
+if [ "$state" = ok ]; then
+  if [ "$iter" = 1 ] || [ "$iter" = 4 ]; then exit 1; else exit 0; fi
+else
+  if [ "$iter" = 1 ] || [ "$iter" = 4 ]; then exit 0; else exit 1; fi
+fi
+"#;
+    let out = workspace.xtask(&[
+        "t3-triage",
+        "--runner",
+        "nextest",
+        "--test",
+        "goodfetch-engine::it perf::noisy_step",
+        "--records",
+        records.to_str().unwrap(),
+        "--bisect-mode",
+        "facf",
+        "--test-command",
+        noisy_probe,
+        "--profile-dir",
+        profile_dir.path().to_str().unwrap(),
+        "--samply-bin",
+        fake_samply.to_str().unwrap(),
+        "--local-only",
+        "--json",
+    ]);
+    assert_eq!(
+        out.code, 0,
+        "stderr: {}\nstdout: {}",
+        out.stderr, out.stdout
+    );
+
+    let report: Value = serde_json::from_str(&out.stdout).expect("valid JSON report");
+    assert_eq!(report["outcome"], "deterministic-regression");
+    assert_eq!(report["bisect_mode"], "facf");
+    assert_eq!(report["bisect_skipped"], false);
+    assert_eq!(report["culprit_commit"], culprit_sha);
+    assert_eq!(report["introducing_pr"], 205);
+    assert!(
+        report["facf"]["posterior"].as_f64().unwrap_or(0.0) >= 0.95,
+        "expected FACF posterior >= 0.95: {report}"
+    );
+    assert!(
+        report["facf"]["probes"].as_u64().unwrap_or(0) >= 4,
+        "expected multiple confirming probes: {report}"
+    );
+
+    // Verify save-only samply profile capture and sidecar report archival.
+    assert_eq!(report["samply_profile"]["status"], "captured");
+    let profile_path = Path::new(report["samply_profile"]["path"].as_str().unwrap());
+    let report_path = Path::new(report["samply_profile"]["report_path"].as_str().unwrap());
+    assert!(
+        profile_path.is_file() && std::fs::metadata(profile_path).unwrap().len() > 0,
+        "expected non-empty samply profile at {}",
+        profile_path.display()
+    );
+    assert!(
+        report_path.is_file(),
+        "expected archived sidecar triage report at {}",
+        report_path.display()
+    );
+    let archived: Value =
+        serde_json::from_str(&std::fs::read_to_string(report_path).unwrap()).unwrap();
+    assert_eq!(archived["culprit_commit"], culprit_sha);
+
+    let logged = std::fs::read_to_string(&samply_log).unwrap();
+    assert!(
+        logged.contains("record\n")
+            && logged.contains("--save-only\n")
+            && logged.contains("--output\n")
+            && logged.contains("STATE=broken\n"),
+        "expected samply record --save-only invoked on checked-out culprit commit:\n{logged}"
+    );
+}
+
+#[test]
+fn facf_bisect_reports_inconclusive_when_stationary_noise_dominates() {
+    let (workspace, records_dir, _good_sha, _culprit_sha) = synthetic_eight_merge_history();
+    let records = records_dir.path();
+
+    // Pure stationary 50% noise independent of commit state (`iter % 2 == 0`).
+    let pure_noise_probe = "[ $((GOODFETCH_FLAKE_CHECK_ITERATION % 2)) -eq 0 ]";
+    let out = workspace.xtask(&[
+        "t3-triage",
+        "--runner",
+        "nextest",
+        "--test",
+        "goodfetch-engine::it perf::pure_noise",
+        "--records",
+        records.to_str().unwrap(),
+        "--bisect-mode",
+        "facf",
+        "--test-command",
+        pure_noise_probe,
+        "--no-samply",
+        "--local-only",
+        "--json",
+    ]);
+    assert_eq!(
+        out.code, 0,
+        "stderr: {}\nstdout: {}",
+        out.stderr, out.stdout
+    );
+
+    let report: Value = serde_json::from_str(&out.stdout).expect("valid JSON report");
+    assert_eq!(report["outcome"], "inconclusive");
+    assert_eq!(report["bisect_mode"], "facf");
+    assert_eq!(report["bisect_skipped"], false);
+    assert!(report["culprit_commit"].is_null());
+    assert!(
+        report["facf"]["inconclusive_reason"].as_str().is_some(),
+        "expected explicit FACF inconclusive_reason: {report}"
+    );
+    assert!(
+        report["samply_profile"].is_null(),
+        "samply must not run when no culprit commit was isolated: {report}"
+    );
+}
+
+#[test]
+fn samply_unavailable_preserves_culprit_report_and_discloses_reason() {
+    let (workspace, records_dir, _good_sha, culprit_sha) = synthetic_merge_history();
+    let records = records_dir.path();
+    let tools_dir = tempfile::tempdir().unwrap();
+    let samply_log = tools_dir.path().join("samply-denied.log");
+    let denied_samply = write_fake_samply(tools_dir.path(), &samply_log, false);
+
+    let deterministic_probe = "test \"$(cat state.txt)\" = ok";
+    let out = workspace.xtask(&[
+        "t3-triage",
+        "--runner",
+        "nextest",
+        "--test",
+        "goodfetch-engine::it parser::samply_denied",
+        "--records",
+        records.to_str().unwrap(),
+        "--test-command",
+        deterministic_probe,
+        "--samply-bin",
+        denied_samply.to_str().unwrap(),
+        "--local-only",
+        "--json",
+    ]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+
+    let report: Value = serde_json::from_str(&out.stdout).expect("valid JSON report");
+    assert_eq!(report["outcome"], "deterministic-regression");
+    assert_eq!(report["culprit_commit"], culprit_sha);
+    assert_eq!(report["introducing_pr"], 102);
+    assert_eq!(report["samply_profile"]["status"], "unavailable");
+    assert!(
+        report["samply_profile"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("perf_event_paranoid")),
+        "expected perf_event_paranoid failure disclosed: {report}"
+    );
+}

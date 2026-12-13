@@ -573,3 +573,98 @@ fn a_run_measures_the_reference_and_holds_the_head_to_it(
     );
     assert!(!tree.exists(), "the reference's tree is removed");
 }
+
+/// D3 on-demand / `#1933` / Release checkpoint readiness (#4729): passing
+/// `--gating enforced` enforces `drift-reference`, `performance-change`, and
+/// `over-ceiling` findings with exit code 1 while keeping default pre-release
+/// `budget::GATING == Informational`, keeping `drift-reference-not-measured`
+/// unconditionally fail-closed, and keeping `drift-reference-acceptance-unneeded`
+/// advisory.
+#[test]
+fn d3_enforced_gating_fails_drift_and_regression_while_keeping_unneeded_acceptance_advisory() {
+    let workspace = Workspace::from_fixture("empty");
+    let id = format!("{BENCHMARK} instructions");
+    write(&workspace, "perf/base.jsonl", &line("Ir", 1_000));
+    write(&workspace, "perf/head.jsonl", &line("Ir", 1_250));
+    write(&workspace, "perf/reference.jsonl", &line("Ir", 1_000));
+
+    let enforced = workspace.xtask(&[
+        "perf",
+        "compare",
+        "--gating",
+        "enforced",
+        "--gungraun-base",
+        "perf/base.jsonl",
+        "--gungraun",
+        "perf/head.jsonl",
+        "--reference-gungraun",
+        "perf/reference.jsonl",
+    ]);
+    assert_eq!(
+        (enforced.findings(), enforced.code),
+        (
+            vec![
+                finding("performance-change", &id),
+                finding("drift-reference", &id),
+            ],
+            1
+        ),
+        "{}",
+        enforced.stdout
+    );
+    assert!(
+        enforced.stdout.contains(
+            "no pull request accepts this: only an ADR amendment the owner approves does (ADR 0140)"
+        ),
+        "{}",
+        enforced.stdout
+    );
+
+    // Returning within 1.10x of reference stays advisory even under `--gating enforced`.
+    workspace.write(PIN_FILE, accepting(&id, 1_200).as_bytes());
+    write(&workspace, "perf/head.jsonl", &line("Ir", 1_050));
+    let advisory = workspace.xtask(&[
+        "perf",
+        "compare",
+        "--gating",
+        "enforced",
+        "--gungraun-base",
+        "perf/base.jsonl",
+        "--gungraun",
+        "perf/head.jsonl",
+        "--reference-gungraun",
+        "perf/reference.jsonl",
+    ]);
+    assert_eq!(
+        (advisory.findings(), advisory.notes(), advisory.code),
+        (
+            vec![],
+            vec![finding("drift-reference-acceptance-unneeded", &id)],
+            0
+        ),
+        "{}",
+        advisory.stdout
+    );
+
+    // An unmeasured reference fails closed under both default Informational and Enforced.
+    workspace.write("perf/reference.jsonl", b"");
+    let unmeasured = workspace.xtask(&[
+        "perf",
+        "compare",
+        "--gating",
+        "enforced",
+        "--gungraun",
+        "perf/head.jsonl",
+        "--reference-gungraun",
+        "perf/reference.jsonl",
+    ]);
+    assert_eq!(
+        (unmeasured.findings(), unmeasured.code),
+        (
+            vec![finding("drift-reference-not-measured", "drift.reference")],
+            1
+        ),
+        "{}",
+        unmeasured.stdout
+    );
+}

@@ -138,10 +138,15 @@ pub(crate) enum Command {
         /// Optional host fingerprint JSON override (for deterministic tests).
         #[arg(long, hide = true)]
         host_fingerprint: Option<String>,
+        /// Budget gating mode (defaults to `budget::GATING`, `informational`
+        /// under X20 until `#1933`; pass `enforced` for D3 on-demand, `#1933`,
+        /// or Release checkpoints).
+        #[arg(long, value_enum, default_value_t = budget::GATING)]
+        gating: Gating,
     },
     /// Holds the measured figures to their thresholds over the base's and to
     /// their ceilings, and writes the table.
-    Compare(Reports),
+    Compare(Box<Reports>),
     /// Saves what a pull request's "Performance change" section and its
     /// acceptance comments accept, for a later `compare` under the deny.
     #[command(group(clap::ArgGroup::new("pull").required(true).args(["number", "commit"])))]
@@ -167,10 +172,11 @@ pub(crate) enum Command {
         #[command(flatten)]
         github: github::Arguments,
     },
-    /// Appends one manual or milestone `main` checkpoint to the strictly local
-    /// JSONL checkpoint series (amended ADR 0071, zero crons).
+    /// Appends one manual, milestone, or gate-timing checkpoint to the
+    /// persisted `HostIdentityHard`-keyed series in
+    /// `goodfetch/local-controlled-reports` (amended ADR 0071, zero crons).
     Checkpoint {
-        /// Whether this checkpoint is `manual` or `milestone`.
+        /// Whether this checkpoint is `manual`, `milestone`, or `gate-timing`.
         #[arg(long, value_enum, default_value_t = checkpoint_series::CheckpointKind::Manual)]
         kind: checkpoint_series::CheckpointKind,
         /// Commit SHA recorded for the checkpoint (defaults to `HEAD`).
@@ -179,28 +185,46 @@ pub(crate) enum Command {
         /// Optional `perf-figures.json` produced by `xtask perf run` to ingest.
         #[arg(long)]
         figures: Option<PathBuf>,
+        /// Optional `goodfetch-gate-timings.jsonl` file to ingest idempotently
+        /// for longitudinal gate drift and cost-per-merge reporting.
+        #[arg(long)]
+        gate_timings: Option<PathBuf>,
         /// Explicit `<metric_id>=<value>` pairs to record (repeatable).
         #[arg(long = "metric", value_name = "ID=VALUE")]
         metrics: Vec<String>,
-        /// Optional path to the append-only local checkpoint JSONL series
-        /// (defaults to `<git-common-dir>/goodfetch-perf/perf-checkpoints.jsonl`).
+        /// Optional path to the append-only checkpoint JSONL series (defaults
+        /// to `<local-controlled-reports>/performance-series/<host_hard_hash>/perf-checkpoints.jsonl`).
         #[arg(long)]
         series: Option<PathBuf>,
     },
-    /// Runs a read-only E-Divisive change-point scan over the local checkpoint
-    /// series (active once at least 15 checkpoints exist) and reports any
-    /// detected step change along with its introducing commit.
+    /// Runs a read-only Apache Otava / E-Divisive change-point scan over the
+    /// persisted `HostIdentityHard`-keyed checkpoint series (active once at
+    /// least 15 checkpoints exist per host) with BH/BY FDR control and
+    /// optional gate-timing drift and cost-per-merge reporting.
     DriftScan {
-        /// Optional path to the append-only local checkpoint JSONL series
-        /// (defaults to `<git-common-dir>/goodfetch-perf/perf-checkpoints.jsonl`).
+        /// Optional path to a checkpoint JSONL file or `performance-series/`
+        /// directory (defaults to `<local-controlled-reports>/performance-series`).
         #[arg(long)]
         series: Option<PathBuf>,
-        /// Significance threshold for the permutation test (default 0.05).
+        /// Optional `goodfetch-gate-timings.jsonl` file to include on demand
+        /// in longitudinal drift and cost-per-merge reporting (read-only).
+        #[arg(long)]
+        gate_timings: Option<PathBuf>,
+        /// Significance / FDR threshold (default 0.05).
         #[arg(long, default_value_t = checkpoint_series::DEFAULT_ALPHA)]
         alpha: f64,
-        /// Permutation count for the E-Divisive test (default 499).
+        /// Permutation count for change-point testing (default 3,839).
         #[arg(long, default_value_t = checkpoint_series::DEFAULT_PERMUTATIONS)]
         permutations: usize,
+        /// Multiplicity control policy (`bh` or `by`, default `bh`).
+        #[arg(long, value_enum, default_value_t = checkpoint_series::FdrMethod::Bh)]
+        fdr: checkpoint_series::FdrMethod,
+        /// Change-point detector backend (`auto`, `otava`, or `builtin`).
+        #[arg(long, value_enum, default_value_t = checkpoint_series::DetectorBackend::Auto)]
+        detector: checkpoint_series::DetectorBackend,
+        /// Optional host hourly rate in USD for estimated cost-per-merge reporting.
+        #[arg(long)]
+        hourly_rate_usd: Option<f64>,
         /// Emit the scan report as JSON instead of human-readable text.
         #[arg(long)]
         json: bool,
@@ -260,8 +284,22 @@ pub(crate) struct Reports {
     /// (`perf-figures.json` in the job's JUnit folder).
     #[arg(long)]
     save: Option<PathBuf>,
+    /// Expected figure identifiers (`<subject> <figure>`, repeatable) that must
+    /// produce head measurements; any expected figure absent from head is
+    /// reported with [`Verdict::Missing`].
+    #[arg(long)]
+    expected: Vec<String>,
+    /// Budget gating mode (defaults to `budget::GATING`, `informational` under
+    /// X20 until `#1933`; pass `enforced` for D3 on-demand, `#1933`, or Release
+    /// checkpoints).
+    #[arg(long, value_enum, default_value_t = budget::GATING)]
+    gating: Gating,
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "top-level subcommand dispatch enumerates all xtask perf commands"
+)]
 pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCode> {
     let (root, cargo) = (environment.root.as_path(), environment.cargo.as_os_str());
     match command {
@@ -296,6 +334,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             summary,
             reference_cache,
             host_fingerprint,
+            gating,
         } => run_measured(
             cargo,
             root,
@@ -304,6 +343,7 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             summary,
             reference_cache,
             host_fingerprint.as_deref(),
+            gating,
         ),
         Command::Compare(reports) => compare(root, &reports),
         Command::PullRequest {
@@ -332,18 +372,49 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             kind,
             commit,
             figures,
+            gate_timings,
             metrics,
             series,
-        } => record_checkpoint(root, environment, kind, commit, figures, &metrics, series),
+        } => record_checkpoint(
+            root,
+            environment,
+            kind,
+            commit,
+            figures,
+            gate_timings,
+            &metrics,
+            series,
+        ),
         Command::DriftScan {
             series,
+            gate_timings,
             alpha,
             permutations,
+            fdr,
+            detector,
+            hourly_rate_usd,
             json,
-        } => run_drift_scan(root, environment, series, alpha, permutations, json),
+        } => run_drift_scan(
+            root,
+            environment,
+            series,
+            gate_timings,
+            checkpoint_series::ScanOptions {
+                alpha,
+                permutations,
+                fdr,
+                detector,
+                hourly_rate_usd,
+            },
+            json,
+        ),
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI run subcommand passes distinct measurement, summary, cache, and gating options"
+)]
 fn run_measured(
     cargo: &std::ffi::OsStr,
     root: &Path,
@@ -352,6 +423,7 @@ fn run_measured(
     summary: Option<PathBuf>,
     reference_cache: Option<PathBuf>,
     host_fingerprint: Option<&str>,
+    gating: Gating,
 ) -> Result<ExitCode> {
     let fingerprint = host_fingerprint.map(serde_json::from_str).transpose()?;
     let reference_cache = reference_cache.map(|path| environment.path(&path));
@@ -361,6 +433,7 @@ fn run_measured(
         &measure::RunOptions {
             reference_cache: reference_cache.as_deref(),
             fingerprint,
+            size_limit: bundle::measure_with_node_path,
         },
     )?;
     let reports = Reports {
@@ -377,6 +450,8 @@ fn run_measured(
         pull_request,
         summary,
         save: Some(PathBuf::from("target/junit").join(figures::FILE_NAME)),
+        expected: Vec::new(),
+        gating,
     };
     compare(root, &reports)
 }
@@ -385,15 +460,43 @@ fn run_measured(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI checkpoint arguments are distinct user inputs"
+)]
 fn record_checkpoint(
     root: &Path,
     environment: &Environment,
     kind: checkpoint_series::CheckpointKind,
     commit: Option<String>,
     figures_path: Option<PathBuf>,
+    gate_timings_path: Option<PathBuf>,
     explicit_metrics: &[String],
     series: Option<PathBuf>,
 ) -> Result<ExitCode> {
+    let host_identity_hard = reference_cache::HostIdentityHard::detect();
+    let host_hard_hash = host_identity_hard.host_hard_hash();
+    let fingerprint = reference_cache::HostFingerprint::detect(root);
+    let series_path = resolve_write_series_path(root, environment, series, &host_hard_hash);
+
+    if let Some(timings) = gate_timings_path {
+        let timings_full = environment.path(&timings);
+        let appended = checkpoint_series::ingest_gate_timings(
+            &series_path,
+            &timings_full,
+            &host_identity_hard,
+            &fingerprint,
+        )?;
+        output::line(&format!(
+            "perf checkpoint: ingested {appended} new gate-timing record(s) from {} to {}",
+            timings_full.display(),
+            series_path.display()
+        ));
+        if figures_path.is_none() && explicit_metrics.is_empty() {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
     let commit = match commit {
         Some(sha) => sha,
         None => crate::git::commit(root, "HEAD")?,
@@ -420,16 +523,23 @@ fn record_checkpoint(
         metrics.insert(id.to_owned(), value);
     }
     if metrics.is_empty() {
-        anyhow::bail!("provide --figures <path> or at least one --metric <id>=<value>");
+        anyhow::bail!(
+            "provide --figures <path>, --gate-timings <path>, or at least one --metric <id>=<value>"
+        );
     }
-    let series_path = resolve_series_path(root, environment, series);
-    let fingerprint = reference_cache::HostFingerprint::detect(root);
-    let checkpoint = checkpoint_series::new_checkpoint(commit.clone(), kind, fingerprint, metrics);
+    let checkpoint = checkpoint_series::new_host_checkpoint(
+        commit.clone(),
+        kind,
+        host_identity_hard,
+        fingerprint,
+        metrics,
+    );
     checkpoint_series::append(&series_path, &checkpoint)?;
     output::line(&format!(
-        "perf checkpoint: appended {} ({} metric(s)) to {}",
+        "perf checkpoint: appended {} ({} metric(s), host={}) to {}",
         &commit[..commit.len().min(9)],
         checkpoint.metrics.len(),
+        &host_hard_hash[..host_hard_hash.len().min(19)],
         series_path.display()
     ));
     Ok(ExitCode::SUCCESS)
@@ -439,19 +549,32 @@ fn run_drift_scan(
     root: &Path,
     environment: &Environment,
     series: Option<PathBuf>,
-    alpha: f64,
-    permutations: usize,
+    gate_timings: Option<PathBuf>,
+    options: checkpoint_series::ScanOptions,
     json: bool,
 ) -> Result<ExitCode> {
-    if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
-        anyhow::bail!("--alpha must be a finite number in (0, 1], got {alpha}");
+    if !options.alpha.is_finite() || options.alpha <= 0.0 || options.alpha > 1.0 {
+        anyhow::bail!(
+            "--alpha must be a finite number in (0, 1], got {}",
+            options.alpha
+        );
     }
-    if permutations == 0 {
+    if options.permutations == 0 {
         anyhow::bail!("--permutations must be at least 1");
     }
-    let series_path = resolve_series_path(root, environment, series);
-    let checkpoints = checkpoint_series::read_all(&series_path)?;
-    let report = checkpoint_series::scan(&checkpoints, alpha, permutations);
+    let series_path = resolve_read_series_path(root, environment, series);
+    let mut checkpoints = checkpoint_series::read_all(&series_path)?;
+    if let Some(timings_path) = gate_timings {
+        let host_identity_hard = reference_cache::HostIdentityHard::detect();
+        let fingerprint = reference_cache::HostFingerprint::detect(root);
+        let extra = checkpoint_series::read_gate_timings_as_checkpoints(
+            &environment.path(&timings_path),
+            &host_identity_hard,
+            &fingerprint,
+        )?;
+        checkpoint_series::extend_deduplicated(&mut checkpoints, extra);
+    }
+    let report = checkpoint_series::scan_with(&checkpoints, options)?;
     if json {
         output::line(&serde_json::to_string_pretty(&report)?);
     } else {
@@ -460,11 +583,27 @@ fn run_drift_scan(
     Ok(ExitCode::SUCCESS)
 }
 
-fn resolve_series_path(root: &Path, environment: &Environment, series: Option<PathBuf>) -> PathBuf {
+fn resolve_write_series_path(
+    root: &Path,
+    environment: &Environment,
+    series: Option<PathBuf>,
+    host_hard_hash: &str,
+) -> PathBuf {
     if let Some(path) = series {
         return environment.path(&path);
     }
-    checkpoint_series::default_path(root)
+    checkpoint_series::default_path_for_host(root, host_hard_hash)
+}
+
+fn resolve_read_series_path(
+    root: &Path,
+    environment: &Environment,
+    series: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(path) = series {
+        return environment.path(&path);
+    }
+    checkpoint_series::default_series_root(root)
 }
 
 fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
@@ -480,12 +619,15 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     // What the base measured, so a ceiling whose benchmark or entry the head
     // lost still fails.
     let mut base_measured = gungraun::benchmarks(&base_paths)?;
+    let mut bundle_ceiling_findings = Vec::new();
     if let Some(head) = &reports.size_head {
+        let head_path = root.join(head);
         let base = reports.size_base.as_ref().map(|path| root.join(path));
         if let Some(base) = &base {
             base_measured.extend(bundle::entry_subjects(base)?);
         }
-        measured.extend(bundle::read(base.as_deref(), &root.join(head))?);
+        bundle_ceiling_findings.extend(bundle_ceiling_findings_for(&head_path)?);
+        measured.extend(bundle::read(base.as_deref(), &head_path)?);
     }
     if let Some(head) = &reports.protocol_head {
         let base = reports.protocol_base.as_ref().map(|path| root.join(path));
@@ -493,6 +635,10 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
             base_measured.extend(protocol::entry_subjects(base)?);
         }
         measured.extend(protocol::read(base.as_deref(), &root.join(head))?);
+    }
+    if !reports.expected.is_empty() {
+        let expected = parse_expected_figures(&reports.expected)?;
+        compare::apply_expected(&mut measured, &expected);
     }
     let mut rows: Vec<Row> = measured.into_iter().map(compare::row).collect();
     rows.sort_by_key(|row| row.measured.id());
@@ -509,7 +655,7 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     let ceilings = ceilings::check(root, &rows, &base_measured)?;
     let accepted = reference::accepted(root)?;
     let reference = reference::check(&rows, reference_figures(root, reports)?, &accepted);
-    let gating = budget::GATING;
+    let gating = reports.gating;
     let mut text = format!(
         "### Performance budget\n\n{}{}\n#### Absolute ceilings\n\n{}\n#### Reference build\n\n{}",
         match gating {
@@ -534,12 +680,19 @@ fn compare(root: &Path, reports: &Reports) -> Result<ExitCode> {
     if let Some(summary) = &reports.summary {
         output::append(&root.join(summary), &format!("{text}\n"))?;
     }
-    let mut budget_findings: Vec<Finding> =
-        rows.iter().filter_map(|row| finding(row, gating)).collect();
+    let mut budget_findings = Vec::new();
+    // A broken or dropped measurement fails whatever the gating.
+    let mut findings = ceilings::not_measured(&ceilings);
+    findings.extend(bundle_ceiling_findings);
+    for row in &rows {
+        match row_finding(row, gating) {
+            Some(RowFinding::Budget(finding)) => budget_findings.push(finding),
+            Some(RowFinding::Integrity(finding)) => findings.push(finding),
+            None => {}
+        }
+    }
     budget_findings.extend(ceilings::over(&ceilings, gating));
     budget_findings.extend(reference::drift(&reference, gating));
-    // A broken measurement fails whatever the gating.
-    let mut findings = ceilings::not_measured(&ceilings);
     findings.extend(admission::findings(&admissions));
     findings.extend(reference::not_measured(&reference));
     // ADR 0140 (note of 2026-12-09): returning within 1.10× is always advisory
@@ -576,10 +729,15 @@ fn reference_figures(root: &Path, reports: &Reports) -> Result<Option<Vec<figure
     Ok(Some(figures))
 }
 
-fn finding(row: &Row, gating: Gating) -> Option<Finding> {
+enum RowFinding {
+    Budget(Finding),
+    Integrity(Finding),
+}
+
+fn row_finding(row: &Row, gating: Gating) -> Option<RowFinding> {
     let id = row.measured.id();
     match row.verdict {
-        Verdict::Tripped => Some(Finding::new(
+        Verdict::Tripped => Some(RowFinding::Budget(Finding::new(
             "performance-change",
             id,
             format!(
@@ -589,7 +747,17 @@ fn finding(row: &Row, gating: Gating) -> Option<Finding> {
                     "list it with its change and reason in the pull request's \"Performance change\" section"
                 )
             ),
-        )),
+        ))),
+        Verdict::Removed => Some(RowFinding::Integrity(Finding::new(
+            "performance-removed",
+            id,
+            "present on the base but absent from the head; restore it or list it as `removed` with its reason in the pull request's \"Performance change\" section",
+        ))),
+        Verdict::Missing => Some(RowFinding::Integrity(Finding::new(
+            "performance-missing",
+            id,
+            "expected on the head but failed to produce measurements; fix the measurement or list it as `missing` with its reason in the pull request's \"Performance change\" section",
+        ))),
         // `ceilings` reports every ceiling, a row's own included.
         Verdict::OverCeiling
         | Verdict::Within
@@ -597,6 +765,48 @@ fn finding(row: &Row, gating: Gating) -> Option<Finding> {
         | Verdict::New
         | Verdict::Accepted => None,
     }
+}
+
+fn bundle_ceiling_findings_for(head_path: &Path) -> Result<Vec<Finding>> {
+    Ok(bundle::failed_entries(head_path)?
+        .into_iter()
+        .map(|failed| {
+            let message = match failed.size_limit {
+                Some(limit) => format!(
+                    "is {} against its size-limit ceiling of {}; no \"Performance change\" section passes an absolute ceiling",
+                    table::value(Figure::Brotli, failed.size),
+                    table::value(Figure::Brotli, limit),
+                ),
+                None => format!(
+                    "is {} and failed its size-limit absolute ceiling (passed=false)",
+                    table::value(Figure::Brotli, failed.size),
+                ),
+            };
+            Finding::new(
+                "size-limit-ceiling",
+                figure::id(&bundle::subject(&failed.name), Figure::Brotli),
+                message,
+            )
+        })
+        .collect())
+}
+
+fn parse_expected_figures(raw: &[String]) -> Result<Vec<(String, Figure)>> {
+    raw.iter()
+        .map(|entry| {
+            let Some((subject, figure_name)) = entry.trim().rsplit_once(' ') else {
+                anyhow::bail!("--expected `{entry}` must be `<subject> <figure>`");
+            };
+            let subject = subject.trim();
+            if subject.is_empty() {
+                anyhow::bail!("--expected `{entry}` has an empty subject");
+            }
+            let figure = Figure::from_name(figure_name.trim()).ok_or_else(|| {
+                anyhow::anyhow!("--expected `{entry}` has unknown figure `{figure_name}`")
+            })?;
+            Ok((subject.to_owned(), figure))
+        })
+        .collect()
 }
 
 /// Splits `--bench-targets` on whitespace or commas, dropping empty segments.

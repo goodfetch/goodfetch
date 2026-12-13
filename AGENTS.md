@@ -61,14 +61,11 @@ Where a skill differs from Goodfetch's ADRs, `STYLE.md`, or `TESTING.md` (e.g., 
 - Before writing or auditing `unsafe` Rust, raw pointers, memory layout, or C/ObjC FFI boundaries and callbacks, read and follow [rust-unsafe-ffi](.agents/skills/rust-unsafe-ffi/SKILL.md).
 - When designing Rust integration tests, daemon/IPC process tests, or `cargo test` isolation strategies (within the repo's TDD seams), read and follow [rust-testing](.agents/skills/rust-testing/SKILL.md).
 
-### TypeScript, Python, SQL, and benchmarking
+### TypeScript, Python, and benchmarking
 
 - When writing or reviewing any typed code (Rust, TypeScript, Python), read and follow [principle-type-system-discipline](.agents/skills/principle-type-system-discipline/SKILL.md).
 - Before reading or editing `.ts` or `.tsx` files, read and follow [typescript-best-practices](.agents/skills/typescript-best-practices/SKILL.md).
-- When changing Vercel AI SDK adapters (`adapters/*/ai-sdk`, `adapters/*/mastra`), read and follow [ai-sdk](.agents/skills/ai-sdk/SKILL.md).
-- When editing `website/` React components or Vercel configs (`website/vercel.json`, `proving-ground/deploy/botid/vercel.json`), load your host's React (`vercel-react-best-practices`, `writing-react-effects`, `vercel-composition-patterns`) and Vercel (`deploy-to-vercel`, `vercel-cli-with-tokens`, `vercel-optimize`) skills when installed.
 - When working with Python code, packages, or tools, read and follow [ruff](.agents/skills/ruff/SKILL.md) and [uv](.agents/skills/uv/SKILL.md).
-- When working on the PostgreSQL or Supabase Sinks (`crates/foxhound/goodfetch-sink/`), load `postgres` (and `supabase-postgres-best-practices` when installed on your host).
 - When running, planning, or triaging timed benchmarks or host-metrology workloads, read and follow [quiet-benchmarking](.agents/skills/quiet-benchmarking/SKILL.md).
 
 ## Agent skills

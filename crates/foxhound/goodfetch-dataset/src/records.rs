@@ -12,6 +12,8 @@
 //! [`Query`] takes, in number order: the one query a reader, an Export and
 //! a Sink share, which [`Pages`] reads a page at a time.
 
+mod search_text;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -27,6 +29,7 @@ use goodfetch_protocol::foxhound::provenance::RecordProvenance;
 use rusqlite::{Connection, ToSql as _};
 
 use crate::rejections::{self, Rejection};
+use search_text::{SearchTextScratch, extract_search_text};
 
 /// Records, in the order they were pushed, each of which holds for the
 /// Dataset it names, and the rejections of those that did not: the only
@@ -151,9 +154,8 @@ pub struct Committing<'a> {
 }
 
 /// Indexes one committed Record, its Dataset `?1` and number `?2`: the
-/// words of every string and number anywhere in its JSON text `?3`.
-const INDEX_RECORD: &str = "INSERT INTO record_search (dataset, number, text)
-     VALUES (?1, ?2, (SELECT group_concat(value, ' ') FROM json_tree(?3) WHERE type IN ('text', 'integer', 'real')))";
+/// words of every string and number extracted from its masked JSON text `?3`.
+const INDEX_RECORD: &str = "INSERT INTO record_search (dataset, number, text) VALUES (?1, ?2, ?3)";
 
 impl Committing<'_> {
     /// Commits `records` as [`commit`] does and also answers the total UTF-8
@@ -189,6 +191,7 @@ impl Committing<'_> {
         let committed_at = committed_at.to_sql()?;
         let mut counted: Vec<DatasetRecords> = Vec::new();
         let mut bytes: u64 = 0;
+        let mut search_text = SearchTextScratch::default();
         let work = self.work;
         for (record, schema_hash) in records.records.iter().zip(&records.schema_hashes) {
             // What the row below does per Record: its JSON text, masked as it
@@ -209,7 +212,8 @@ impl Committing<'_> {
                 |row| row.get(0),
             )?;
             if let Some(index) = &mut index {
-                index.execute((&record.dataset, number, &data))?;
+                let text = extract_search_text(&data, &mut search_text);
+                index.execute((&record.dataset, number, text))?;
             }
             bytes = bytes.saturating_add(row_bytes);
             match counted
@@ -330,9 +334,7 @@ pub fn warm_search_index(connection: &Connection) -> rusqlite::Result<()> {
             .execute([])?;
     }
     let warmed = (|| -> rusqlite::Result<()> {
-        let mut insert = connection.prepare_cached(
-            "INSERT INTO record_search (dataset, number, text) VALUES (?1, ?2, ?3)",
-        )?;
+        let mut insert = connection.prepare_cached(INDEX_RECORD)?;
         let mut flush = connection
             .prepare_cached("INSERT INTO record_search (record_search) VALUES ('flush')")?;
         insert.execute(("", 0_i64, "a"))?;

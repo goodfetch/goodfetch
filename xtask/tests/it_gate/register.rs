@@ -540,9 +540,10 @@ fn just_lint_runs_the_check() {
     );
 }
 
-/// The live `ci/quality-register.toml` classifies 40-50 boundary I/O and
-/// algorithmic invariants as `tier = "enforced"`, closes false O(1)/N
-/// Exceptions X1/X4/X5, and defines all six dedicated `E1.*.websocket` rows.
+/// The live `ci/quality-register.toml` classifies boundary I/O and
+/// algorithmic invariants as `tier = "enforced"` (55 baseline + 10 promoted
+/// in `#4729`), closes false O(1)/N Exceptions X1/X4/X5, and defines all six
+/// dedicated `E1.*.websocket` rows.
 #[test]
 fn live_register_tiers_affine_scaling_and_websocket_rows() {
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -556,8 +557,8 @@ fn live_register_tiers_affine_scaling_and_websocket_rows() {
         .filter(|row| row.get("tier").and_then(toml::Value::as_str) == Some("enforced"))
         .count();
     assert!(
-        (40..=55).contains(&enforced),
-        "expected 40-55 enforced rows pre-0.1.0, found {enforced}"
+        (55..=70).contains(&enforced),
+        "expected 55-70 enforced rows pre-0.1.0, found {enforced}"
     );
     let exceptions = parsed["exception"].as_array().unwrap();
     let exception_ids: Vec<&str> = exceptions

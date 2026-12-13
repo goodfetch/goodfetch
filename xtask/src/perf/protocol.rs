@@ -15,7 +15,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::figure::{Figure, Measured};
+use super::figure::{Figure, HeadValue, Measured};
 
 /// Relative path to the committed per-profile `tools/list` wire-byte snapshot.
 pub(crate) const PROFILE_TOOLS_LIST_SNAP: &str =
@@ -620,18 +620,31 @@ pub(crate) fn entry_subjects(path: &Path) -> Result<BTreeSet<String>> {
 }
 
 /// Every head protocol count, paired with the base's count for the same
-/// subject when a base report is given.
+/// subject when a base report is given; base entries absent from head are
+/// emitted with [`HeadValue::Removed`].
 pub(crate) fn read(base: Option<&Path>, head: &Path) -> Result<Vec<Measured>> {
     let base = base.map(entries).transpose()?.unwrap_or_default();
-    Ok(entries(head)?
-        .into_iter()
-        .map(|(subject, bytes)| Measured {
-            base: base.get(&subject).copied(),
-            subject,
+    let head = entries(head)?;
+    let mut measured: Vec<Measured> = head
+        .iter()
+        .map(|(subject, &bytes)| Measured {
+            base: base.get(subject).copied(),
+            subject: subject.clone(),
             figure: Figure::WireBytes,
-            head: bytes,
+            head: HeadValue::Measured(bytes),
         })
-        .collect())
+        .collect();
+    for (subject, base_bytes) in base {
+        if !head.contains_key(&subject) {
+            measured.push(Measured {
+                subject,
+                figure: Figure::WireBytes,
+                base: Some(base_bytes),
+                head: HeadValue::Removed,
+            });
+        }
+    }
+    Ok(measured)
 }
 
 #[cfg(test)]
@@ -970,5 +983,62 @@ def test_retry_failed_protocol_counts() -> None:
             "def test_connect_protocol_counts() -> None:\n    assert x == snapshot({'bytes': {'sent': 1, 'received': 2}})\ndef test_connect_protocol_counts() -> None:\n    assert x == snapshot({'bytes': {'sent': 3, 'received': 4}})\n",
         );
         assert!(extract_py_sdk_counts(&dup, &mut BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn protocol_comparison_emits_removed_and_missing_verdicts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_report = dir.path().join("protocol-base.json");
+        let head_report = dir.path().join("protocol-head.json");
+        let base_entries = vec![
+            Entry {
+                name: "mcp/tools-list/collie/browser".to_owned(),
+                bytes: 2_000,
+            },
+            Entry {
+                name: "mcp/tool-result/removed_workload".to_owned(),
+                bytes: 4_500,
+            },
+        ];
+        let head_entries = vec![Entry {
+            name: "mcp/tools-list/collie/browser".to_owned(),
+            bytes: 2_000,
+        }];
+        std::fs::write(
+            &base_report,
+            serde_json::to_vec_pretty(&base_entries).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &head_report,
+            serde_json::to_vec_pretty(&head_entries).unwrap(),
+        )
+        .unwrap();
+
+        let mut measured = read(Some(&base_report), &head_report).expect("read protocol counts");
+        compare::apply_expected(
+            &mut measured,
+            &[(
+                "mcp/tool-result/expected_missing".to_owned(),
+                Figure::WireBytes,
+            )],
+        );
+        let rows: Vec<_> = measured.into_iter().map(compare::row).collect();
+
+        let removed = rows
+            .iter()
+            .find(|row| row.measured.subject == "mcp/tool-result/removed_workload")
+            .expect("removed protocol row");
+        assert_eq!(removed.verdict, Verdict::Removed);
+        assert_eq!(removed.measured.base, Some(4_500));
+        assert_eq!(removed.measured.head, HeadValue::Removed);
+
+        let missing = rows
+            .iter()
+            .find(|row| row.measured.subject == "mcp/tool-result/expected_missing")
+            .expect("missing protocol row");
+        assert_eq!(missing.verdict, Verdict::Missing);
+        assert_eq!(missing.measured.base, None);
+        assert_eq!(missing.measured.head, HeadValue::Missing);
     }
 }

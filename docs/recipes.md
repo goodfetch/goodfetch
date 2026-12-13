@@ -6,7 +6,7 @@ products: [collie, foxhound]
 
 # Recipes
 
-This guide is for a person who packages an automation as a Recipe, so that it runs the same on their machine and on a hosted engine. A Recipe is a folder whose root holds its manifest, `goodfetch-recipe.toml`.
+This guide is for a person who packages an automation as a Recipe, so that it runs the same on their machine and on an Exposed Daemon. A Recipe is a folder whose root holds its manifest, `goodfetch-recipe.toml`.
 
 ## The manifest
 

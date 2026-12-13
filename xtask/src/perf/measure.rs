@@ -121,10 +121,15 @@ pub(crate) struct BuildOptions<'a> {
     pub(crate) mem_available_gib: Option<u64>,
 }
 
-/// Options controlling `xtask perf run` host-local caching.
+/// Function that runs `size-limit --json` in a worktree via `NODE_PATH`
+/// without creating `node_modules` symlinks and enforces configured ceilings.
+pub(crate) type BundleRunner = fn(&Path, &Path, &Path) -> Result<PathBuf>;
+
+/// Options controlling `xtask perf run` host-local caching and bundle measurement.
 pub(crate) struct RunOptions<'a> {
     pub(crate) reference_cache: Option<&'a Path>,
     pub(crate) fingerprint: Option<HostFingerprint>,
+    pub(crate) size_limit: BundleRunner,
 }
 
 /// What `build` prepared, for `run`.
@@ -1389,7 +1394,7 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
 
     let (base_report, head_report, reference_report) = write_side_reports(&out, &plan, &prepared)?;
 
-    // Check worktree cleanliness BEFORE `size_limit` links `node_modules`.
+    // Check worktree cleanliness for base and reference cache persistence.
     let base_is_clean = is_clean_tree_at(&tree, &plan.base);
     let ref_is_clean = plan
         .reference
@@ -1408,13 +1413,13 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
     if has_new_targets && admission.is_none() && main_had_jobs {
         output::error(&format!("{TAIL_ACTIVE_MARKER} (active=0)"));
     }
-    let (size_reference, protocol_reference) = resolve_reference_aux_reports(
+    let ref_aux = resolve_reference_aux_reports(
         root,
         &out,
         &plan,
         prepared.cached_reference_entry.as_deref(),
+        options.size_limit,
     )?;
-
     persist_cache_entries(
         &cache_path,
         &fingerprint,
@@ -1425,27 +1430,44 @@ pub(crate) fn run(cargo: &OsStr, root: &Path, options: &RunOptions<'_>) -> Resul
         newly_measured_base,
         newly_measured_head,
         newly_measured_ref,
-        size_reference.as_deref(),
-        protocol_reference.as_deref(),
+        ref_aux.0.as_deref(),
+        ref_aux.1.as_deref(),
     )?;
-
-    let (size_base, size_head, protocol_base, protocol_head) =
-        measure_head_base_aux_reports(root, &tree, &out)?;
+    let head_base_aux = measure_head_base_aux_reports(root, &tree, &out, options.size_limit)?;
     copy_reports(root)?;
     remove_reference_tree(root)?;
+    Ok(build_reports(
+        root,
+        (&base_report, &head_report, reference_report.as_deref()),
+        admission.as_deref(),
+        head_base_aux,
+        ref_aux,
+    ))
+}
+
+fn build_reports(
+    root: &Path,
+    gungraun_paths: (&Path, &Path, Option<&Path>),
+    admission: Option<&Path>,
+    head_base_aux: AuxReports,
+    ref_aux: (Option<PathBuf>, Option<PathBuf>),
+) -> Reports {
     let relative = |path: &Path| path.strip_prefix(root).unwrap_or(path).to_path_buf();
-    Ok(Reports {
-        base: relative(&base_report),
-        head: relative(&head_report),
-        admission: admission.as_deref().map(relative),
+    let (base, head, reference) = gungraun_paths;
+    let (size_base, size_head, protocol_base, protocol_head) = head_base_aux;
+    let (size_reference, protocol_reference) = ref_aux;
+    Reports {
+        base: relative(base),
+        head: relative(head),
+        admission: admission.map(relative),
         size_base: size_base.as_deref().map(relative),
         size_head: size_head.as_deref().map(relative),
         protocol_base: protocol_base.as_deref().map(relative),
         protocol_head: protocol_head.as_deref().map(relative),
-        reference: reference_report.as_deref().map(relative),
+        reference: reference.map(relative),
         size_reference: size_reference.as_deref().map(relative),
         protocol_reference: protocol_reference.as_deref().map(relative),
-    })
+    }
 }
 
 fn write_side_reports(
@@ -1899,6 +1921,7 @@ fn resolve_reference_aux_reports(
     out: &Path,
     plan: &Plan,
     cached_entry: Option<&CacheEntry>,
+    size_limit: BundleRunner,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>)> {
     if let Some(entry) = cached_entry {
         let size_ref = entry
@@ -2040,7 +2063,12 @@ type AuxReports = (
     Option<PathBuf>,
 );
 
-fn measure_head_base_aux_reports(root: &Path, tree: &Path, out: &Path) -> Result<AuxReports> {
+fn measure_head_base_aux_reports(
+    root: &Path,
+    tree: &Path,
+    out: &Path,
+    size_limit: BundleRunner,
+) -> Result<AuxReports> {
     let (size_base, size_head) = if root.join(SIZE_LIMIT_CONFIG).is_file() {
         let size_base = tree
             .join(SIZE_LIMIT_CONFIG)
@@ -2100,11 +2128,11 @@ fn verify_shadow_diff(
 
     let cached_map: BTreeMap<String, u64> = gungraun::read(&[&cached_path])?
         .into_iter()
-        .map(|m| (m.id(), m.head))
+        .filter_map(|m| m.head_value().map(|v| (m.id(), v)))
         .collect();
     let measured_map: BTreeMap<String, u64> = gungraun::read(&[&measured_path])?
         .into_iter()
-        .map(|m| (m.id(), m.head))
+        .filter_map(|m| m.head_value().map(|v| (m.id(), v)))
         .collect();
 
     for (id, &cached_val) in &cached_map {
@@ -2457,7 +2485,7 @@ fn admit(
     let new_benchmarks: BTreeSet<(String, String)> =
         gungraun::read_joined(&[base_report], &[head_report])?
             .into_iter()
-            .filter(|measured| measured.base.is_none())
+            .filter(|measured| measured.base.is_none() && measured.head_value().is_some())
             .filter_map(|measured| admission_filter(&measured.subject))
             .filter(|(target, _)| plan.head_targets.contains(target))
             .collect();
@@ -2494,57 +2522,6 @@ fn admit(
     }
     let _ = run_pool(jobs, budget, emit_tail, None)?;
     Ok(Some(folder))
-}
-
-/// Runs size-limit in `folder` (the head's workspace or the base's tree),
-/// with the head's installed packages, and writes its JSON report.
-fn size_limit(root: &Path, folder: &Path, report: &Path) -> Result<PathBuf> {
-    let root_abs =
-        std::fs::canonicalize(root).with_context(|| format!("resolving {}", root.display()))?;
-    let folder_abs =
-        std::fs::canonicalize(folder).with_context(|| format!("resolving {}", folder.display()))?;
-    let root_modules = root_abs.join("node_modules");
-    if folder_abs != root_abs {
-        link_node_modules(&root_modules, &folder_abs.join("node_modules"))?;
-    }
-    let output = Command::new(root_modules.join(".bin/size-limit"))
-        .arg("--json")
-        .current_dir(&folder_abs)
-        .stderr(Stdio::inherit())
-        .output()
-        .context("running size-limit")?;
-    // size-limit exits non-zero when an entry passes its own `limit`; the
-    // report is still whole, and `compare` holds the limits.
-    let _: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .with_context(|| format!("size-limit wrote no JSON report in {}", folder.display()))?;
-    std::fs::write(report, &output.stdout)
-        .with_context(|| format!("writing {}", report.display()))?;
-    Ok(report.to_path_buf())
-}
-
-fn link_node_modules(root_modules: &Path, modules: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(modules) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            if std::fs::read_link(modules).ok().as_deref() == Some(root_modules) {
-                return Ok(());
-            }
-            std::fs::remove_file(modules)
-                .with_context(|| format!("removing stale symlink {}", modules.display()))?;
-        }
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("inspecting {}", modules.display()));
-        }
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(root_modules, modules)
-            .context("linking the head's node_modules into the base")?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    bail!("size-limit on the base needs a Unix host to link node_modules")
 }
 
 /// Copies every report into the JUnit folder the job uploads.

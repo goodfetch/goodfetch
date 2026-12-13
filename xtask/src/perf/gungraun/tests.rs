@@ -1,6 +1,6 @@
 use rstest::rstest;
 
-use super::super::figure::{Figure, Measured};
+use super::super::figure::{Figure, HeadValue, Measured};
 use super::{read, read_joined, source};
 
 /// A benchmark's ID reads back as its package, its bench file and its
@@ -149,9 +149,10 @@ fn write_join_fixtures(
 }
 
 /// Joining independent `base.jsonl` and `head.jsonl` on `(benchmark_id, figure)`
-/// produces the exact same `Measured` rows as legacy `--baseline=base` `old`-field
-/// parsing across multi-metric summaries, parameterized IDs, new benchmarks
-/// (`base: None`), and benchmarks removed from head.
+/// produces the exact same measured `Measured` rows as legacy `--baseline=base`
+/// `old`-field parsing across multi-metric summaries, parameterized IDs, and new
+/// benchmarks (`base: None`), while explicitly surfacing base-only benchmarks as
+/// [`HeadValue::Removed`].
 #[test]
 fn read_joined_matches_legacy_old_field_parsing_exactly() {
     let dir = tempfile::tempdir().expect("invariant: tempdir");
@@ -164,7 +165,12 @@ fn read_joined_matches_legacy_old_field_parsing_exactly() {
     let from_join =
         read_joined(&[&independent_base], &[&independent_head]).expect("read_joined succeeds");
 
-    assert_eq!(from_join, from_legacy);
+    let head_present: Vec<Measured> = from_join
+        .iter()
+        .filter(|m| m.head != HeadValue::Removed)
+        .cloned()
+        .collect();
+    assert_eq!(head_present, from_legacy);
     assert_eq!(
         from_join,
         vec![
@@ -172,35 +178,78 @@ fn read_joined_matches_legacy_old_field_parsing_exactly() {
                 subject: "goodfetch-frontier/instructions::frontier::push".to_owned(),
                 figure: Figure::Instructions,
                 base: Some(1_000),
-                head: 1_025,
+                head: HeadValue::Measured(1_025),
             },
             Measured {
                 subject: "goodfetch-frontier/heap::frontier::enqueue/hundred_thousand_urls"
                     .to_owned(),
                 figure: Figure::TotalAllocations,
                 base: Some(500),
-                head: 510,
+                head: HeadValue::Measured(510),
             },
             Measured {
                 subject: "goodfetch-frontier/heap::frontier::enqueue/hundred_thousand_urls"
                     .to_owned(),
                 figure: Figure::TotalBytes,
                 base: Some(120_000),
-                head: 121_500,
+                head: HeadValue::Measured(121_500),
             },
             Measured {
                 subject: "goodfetch-frontier/heap::frontier::enqueue/hundred_thousand_urls"
                     .to_owned(),
                 figure: Figure::GlobalMaximumBytes,
                 base: Some(80_000),
-                head: 80_400,
+                head: HeadValue::Measured(80_400),
             },
             Measured {
                 subject: "goodfetch-engine/instructions::dispatch::new_path/small".to_owned(),
                 figure: Figure::Instructions,
                 base: None,
-                head: 42_000,
+                head: HeadValue::Measured(42_000),
+            },
+            Measured {
+                subject: "goodfetch-frontier/instructions::frontier::removed".to_owned(),
+                figure: Figure::Instructions,
+                base: Some(9_999),
+                head: HeadValue::Removed,
             },
         ]
+    );
+}
+
+#[test]
+fn read_joined_marks_head_metric_without_new_value_as_missing() {
+    let dir = tempfile::tempdir().expect("invariant: tempdir");
+    let base = dir.path().join("base.jsonl");
+    let head = dir.path().join("head.jsonl");
+    let frontier = "crates/foxhound/goodfetch-frontier";
+    write_jsonl(
+        &base,
+        &[summary_line(
+            frontier,
+            "instructions::frontier::push",
+            None,
+            &[("Ir", None, Some(1_000))],
+        )],
+    );
+    write_jsonl(
+        &head,
+        &[summary_line(
+            frontier,
+            "instructions::frontier::push",
+            None,
+            &[("Ir", None, None)],
+        )],
+    );
+
+    let joined = read_joined(&[&base], &[&head]).expect("read_joined succeeds");
+    assert_eq!(
+        joined,
+        vec![Measured {
+            subject: "goodfetch-frontier/instructions::frontier::push".to_owned(),
+            figure: Figure::Instructions,
+            base: Some(1_000),
+            head: HeadValue::Missing,
+        }]
     );
 }

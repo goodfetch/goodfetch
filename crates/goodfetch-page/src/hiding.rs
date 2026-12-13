@@ -65,7 +65,7 @@ use crate::trace::provenance;
 
 use self::documents::FrameId;
 pub(crate) use self::documents::Part;
-pub(crate) use self::sheets::Sheets;
+pub(crate) use self::sheets::{ConsentSheetOutcome, Sheets};
 
 /// The read of a frame's URL, classes and IDs.
 const COLLECT: &str = include_str!("hiding/collect.js");

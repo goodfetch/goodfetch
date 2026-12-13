@@ -1838,3 +1838,86 @@ fn transport_proxy_https_list_provider_tunnels_when_trusted_and_fails_closed_whe
     assert_eq!(untrusted["upstream_head_bytes"], Value::Null);
     assert_eq!(untrusted["failure_code"], json!("proxy_unavailable"));
 }
+
+/// Upstream TCP connections opened by `proxy::relay::Upstream::connect` enable
+/// `TCP_NODELAY` so Nagle + delayed-ACK never stalls relayed proxy traffic.
+#[tokio::test]
+async fn upstream_connect_enables_tcp_nodelay() {
+    use crate::egress_relay::leg::Leg;
+
+    let env = TestEnv::new();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let (_, refusals) = audit(&env, &owner);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = upstream(address, socks5(), "relay-password", refusals);
+
+    let (leg, accepted) = tokio::join!(upstream.connect(), listener.accept());
+    let _accepted = accepted.unwrap();
+    let Some(Leg::Plain(stream)) = leg else {
+        panic!("expected Plain upstream TCP leg");
+    };
+    let nodelay = stream.nodelay().unwrap();
+
+    owner.cancel();
+    assert!(
+        nodelay,
+        "proxy relay upstream TcpStream must enable TCP_NODELAY"
+    );
+}
+
+/// Entering `proxy::relay::relay` enables `TCP_NODELAY` on the accepted client
+/// socket, verified deterministically via a cloned OS socket handle.
+#[tokio::test]
+async fn accepted_client_socket_enables_tcp_nodelay_on_relay_entry() {
+    let env = TestEnv::new();
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let (_, refusals) = audit(&env, &owner);
+    let relay_password = "relay-nodelay-password";
+    let relay_auth = basic(USERNAME, relay_password);
+    let (proxy_addr, _) =
+        fake_http_proxy(&owner, vec!["HTTP/1.1 200 Connection Established\r\n\r\n"]).await;
+    let upstream = upstream(
+        proxy_addr,
+        Mode::Http {
+            authorization: None,
+            tls: None,
+        },
+        relay_password,
+        refusals,
+    );
+
+    let clients = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (client_res, accepted_res) = tokio::join!(
+        TcpStream::connect(clients.local_addr().unwrap()),
+        clients.accept()
+    );
+    let mut client = client_res.unwrap();
+    let (relayed, _) = accepted_res.unwrap();
+
+    // Clone the accepted OS socket handle so we can query `TCP_NODELAY` on the
+    // exact descriptor before and after `relay` handles the connection.
+    let std_relayed = relayed.into_std().unwrap();
+    let observer = std_relayed.try_clone().unwrap();
+    let relayed = TcpStream::from_std(std_relayed).unwrap();
+    assert!(
+        !observer.nodelay().unwrap(),
+        "accepted loopback socket must start with TCP_NODELAY disabled"
+    );
+
+    let driving = async {
+        let req = connect_to("127.0.0.1:443", Some(&relay_auth));
+        client.write_all(req.as_bytes()).await.unwrap();
+        let head = read_http_head(&mut client).await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        drop(client);
+    };
+    tokio::join!(relay(relayed, &upstream), driving);
+    let nodelay_after = observer.nodelay().unwrap();
+
+    owner.cancel();
+    assert!(
+        nodelay_after,
+        "proxy::relay must enable TCP_NODELAY on the accepted client socket"
+    );
+}

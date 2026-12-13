@@ -208,14 +208,13 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
-        let count = seeds.len();
-        match live.asking.seeds(seeds, None).await {
-            Ok(Some(Some(Ok(_)))) => Ok(count),
-            Ok(Some(Some(Err(refused)))) => Err(refused),
-            Ok(Some(None) | None) => Ok(0),
-            Err(error) => Err(CallError::protocol(
-                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
-                format!("failed to admit forwarded links into `{run_id}`: {error}"),
+        match live.asking.admit_forwarded(seeds).await {
+            Ok(Ok(count)) => Ok(count),
+            Ok(Err(refused)) => Err(refused),
+            Err(error) => Err(map_handoff_state_error(
+                run_id,
+                "admit forwarded links",
+                &error,
             )),
         }
     }
@@ -376,6 +375,7 @@ impl CrawlRuntime {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(partition_not_live(run_id));
         };
+        live.invariants.mark_held_incoming(&domains);
         live.asking
             .hold_incoming_domains(domains)
             .await

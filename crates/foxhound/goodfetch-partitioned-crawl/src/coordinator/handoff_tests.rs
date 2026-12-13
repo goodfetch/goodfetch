@@ -42,12 +42,13 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-use super::handoff::{ListDomainsHandler, PartitionMembershipHook};
+use super::handoff::{ListDomainsHandler, PartitionMembershipHook, ResolveForwardOwnerHandler};
 use super::{HOST_HANDLES_UNINITIALIZED, PreparedPartition, State};
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
     HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
     PEER_ACTIVATE_DOMAIN, PEER_DRAIN_DOMAINS, PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS,
+    PEER_PUBLISH_MAP, PublishMapRequest, ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{ArchivedPartition, PartitionedCrawlRecord, STORE_STATEMENTS};
@@ -1446,4 +1447,427 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
         driver
     );
     served.unwrap();
+}
+
+/// Regression for #4478 (Disprove #208 #1): `admit_forwarded` must refuse
+/// domains currently held incoming or draining out with retryable `RUN_BUSY`,
+/// and admit them cleanly once unfenced or rolled back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admit_forwarded_refuses_held_incoming_and_draining_domains_with_run_busy() {
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        |_, _| Ok(json!({ "ok": true })),
+        |_, _| Ok(json!({ "ok": true })),
+    ));
+    let crawl_id = RunId::parse("fence-admit-crawl").unwrap();
+    let run_id = RunId::parse("fence-admit-p0").unwrap();
+    let run_id_for_body = run_id.clone();
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4478,
+            crawl_id,
+            partition: 0,
+            member: "lead",
+            run_id,
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            // 1. Initially held domain (`stay.test`) refuses forwarded links with RUN_BUSY.
+            let initial_err = session
+                .runtime
+                .admit_forwarded(&run_id_for_body, vec![seed("https://stay.test/fwd-1")])
+                .await
+                .expect_err("initial held_incoming domain must refuse admit_forwarded");
+            assert_eq!(initial_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
+            assert!(initial_err.retryable());
+
+            // 2. Dynamically held domain (`held.test`) refuses until unfenced.
+            session
+                .runtime
+                .hold_incoming_domains(&run_id_for_body, vec!["held.test".to_owned()])
+                .await
+                .unwrap();
+            let held_err = session
+                .runtime
+                .admit_forwarded(&run_id_for_body, vec![seed("https://held.test/fwd-1")])
+                .await
+                .expect_err("held_incoming domain must refuse admit_forwarded");
+            assert_eq!(held_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
+            assert!(held_err.retryable());
+
+            session
+                .runtime
+                .unfence_domains(&run_id_for_body, vec!["held.test".to_owned()])
+                .await
+                .unwrap();
+            let admitted = session
+                .runtime
+                .admit_forwarded(&run_id_for_body, vec![seed("https://held.test/fwd-1")])
+                .await
+                .expect("unfenced domain must accept admit_forwarded");
+            assert_eq!(admitted, 1);
+
+            // 3. Draining-out domain (`moving.test`) refuses until rolled back.
+            session
+                .fence_and_admit(
+                    &run_id_for_body,
+                    "moving.test",
+                    "https://moving.test/page-1",
+                )
+                .await;
+            let _ = session
+                .runtime
+                .fence_and_drain_domains(&run_id_for_body, vec!["moving.test".to_owned()])
+                .await
+                .unwrap();
+            let draining_err = session
+                .runtime
+                .admit_forwarded(&run_id_for_body, vec![seed("https://moving.test/fwd-2")])
+                .await
+                .expect_err("draining_out domain must refuse admit_forwarded");
+            assert_eq!(draining_err.code(), goodfetch_protocol::run::RUN_BUSY.name);
+            assert!(draining_err.retryable());
+
+            session
+                .runtime
+                .rollback_drained_domains(&run_id_for_body, vec!["moving.test".to_owned()])
+                .await
+                .unwrap();
+            let admitted_after_rollback = session
+                .runtime
+                .admit_forwarded(&run_id_for_body, vec![seed("https://moving.test/fwd-2")])
+                .await
+                .expect("rolled-back domain must accept admit_forwarded");
+            assert_eq!(admitted_after_rollback, 1);
+
+            session.abort_run(&run_id_for_body).await;
+        },
+    )
+    .await;
+}
+
+struct EndedOwnerResolveFixture {
+    _env: TestEnv,
+    _peer: Arc<dyn GroupPeer>,
+    owner: Arc<TaskOwner>,
+    state: Arc<State>,
+    crawl_id: RunId,
+    allow_drain: Arc<Mutex<bool>>,
+    events: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
+    let env = TestEnv::new();
+    let clock = Clock::system();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let version = ProductVersion::parse("0.1.0").unwrap();
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+
+    let crawl_id = RunId::parse("ended-owner-order-crawl").unwrap();
+    let p0_id = RunId::parse("ended-owner-order-p0").unwrap();
+    let p1_id = RunId::parse("ended-owner-order-p1").unwrap();
+    let mut map = PartitionMap::new(
+        1,
+        vec![
+            PartitionSlot {
+                partition: 0,
+                member: "worker-a".to_owned(),
+                run_id: p0_id.clone(),
+                peer_address: "worker-a:9671".to_owned(),
+            },
+            PartitionSlot {
+                partition: 1,
+                member: "worker-b".to_owned(),
+                run_id: p1_id,
+                peer_address: "worker-b:9672".to_owned(),
+            },
+        ],
+    );
+    map.domain_overrides.insert("alpha.test".to_owned(), 1);
+    state.cache_record(PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map,
+        created_at: 1,
+        domain_keys: BTreeMap::new(),
+        start_params: None,
+        known_domains: BTreeSet::from(["alpha.test".to_owned()]),
+        departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
+    });
+
+    let allow_drain = Arc::new(Mutex::new(false));
+    let allow_drain_peer = Arc::clone(&allow_drain);
+    let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let events_peer = Arc::clone(&events);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            events_peer
+                .lock()
+                .push((method.to_owned(), payload.clone()));
+            if method == PEER_DRAIN_DOMAINS {
+                let handed_off = if *allow_drain_peer.lock() {
+                    vec!["alpha.test".to_owned()]
+                } else {
+                    Vec::new()
+                };
+                return Ok(serde_json::to_value(DrainDomainsResponse { handed_off }).unwrap());
+            }
+            Ok(json!({ "ok": true }))
+        },
+        move |method, params| {
+            if method == RUN_PROGRESS_READ.name {
+                let run_id = params["run_id"].as_str().unwrap_or_default();
+                let mut progress = running_progress_json(run_id);
+                if run_id != p0_id.as_str() {
+                    progress["lifecycle"] = json!("finished");
+                }
+                return Ok(progress);
+            }
+            Ok(json!({ "ok": true }))
+        },
+    ));
+    let run_index = RunIndex::of(
+        env.home().join("0.1").join("run-index.sqlite"),
+        &version,
+        None,
+        Arc::clone(&owner),
+    );
+    state.remember_host_handles(
+        || env.folder().join("partitioned-crawls.sqlite"),
+        || owner.blocking_threads(),
+        Some(&peer),
+        || run_index.clone(),
+        || clock,
+    );
+    EndedOwnerResolveFixture {
+        _env: env,
+        _peer: peer,
+        owner,
+        state,
+        crawl_id,
+        allow_drain,
+        events,
+    }
+}
+
+/// Regression for #4478 (Disprove #208 #1): `ResolveForwardOwnerHandler` must
+/// drain the ended owner to the live target BEFORE committing/broadcasting
+/// `new_map`, omit `map` on `handoff_unavailable` without bumping `map_epoch`
+/// or broadcasting `publish_map`, and broadcast `publish_map` with empty
+/// `hold_incoming_domains` only after the drain succeeds.
+#[tokio::test]
+async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_unavailable() {
+    let EndedOwnerResolveFixture {
+        _env,
+        _peer,
+        owner,
+        state,
+        crawl_id,
+        allow_drain,
+        events,
+    } = ended_owner_resolve_fixture();
+    let handler = ResolveForwardOwnerHandler(Arc::clone(&state));
+    let req = ResolveForwardOwnerRequest {
+        crawl_id: crawl_id.clone(),
+        domain_key: "alpha.test".to_owned(),
+        ended_partition: 1,
+        known_map_epoch: 1,
+    };
+
+    let raw_fail = handler
+        .handle(
+            "worker-a".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(&req).unwrap(),
+        )
+        .await
+        .unwrap();
+    let resp_fail: ResolveForwardOwnerResponse = serde_json::from_value(raw_fail).unwrap();
+    assert!(resp_fail.owner.is_none());
+    assert!(resp_fail.map.is_none());
+    assert_eq!(resp_fail.reason.as_deref(), Some("handoff_unavailable"));
+    assert_eq!(state.get_known(&crawl_id).unwrap().map.map_epoch, 1);
+    assert!(events.lock().iter().all(|(m, _)| m != PEER_PUBLISH_MAP));
+
+    events.lock().clear();
+    *allow_drain.lock() = true;
+    let raw_ok = handler
+        .handle(
+            "worker-a".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(&req).unwrap(),
+        )
+        .await
+        .unwrap();
+    let resp_ok: ResolveForwardOwnerResponse = serde_json::from_value(raw_ok).unwrap();
+    assert_eq!(resp_ok.owner.as_ref().map(|s| s.partition), Some(0));
+    assert!(resp_ok.reason.is_none());
+    let published_map = resp_ok.map.expect("successful drain returns new map");
+    assert_eq!(published_map.map_epoch, 2);
+    assert_eq!(published_map.owner_of("alpha.test").partition, 0);
+
+    let recorded = events.lock().clone();
+    let first_drain_idx = recorded
+        .iter()
+        .position(|(m, _)| m == PEER_DRAIN_DOMAINS)
+        .expect("drain_domains must be sent");
+    let first_publish_idx = recorded
+        .iter()
+        .position(|(m, _)| m == PEER_PUBLISH_MAP)
+        .expect("publish_map must be broadcast after drain succeeds");
+    assert!(first_drain_idx < first_publish_idx);
+    for (method, payload) in &recorded {
+        if method == PEER_PUBLISH_MAP {
+            let pub_req: PublishMapRequest = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(pub_req.hold_incoming_domains, Vec::<String>::new());
+        }
+    }
+
+    owner.stop().await;
+}
+
+fn local_busy_map_and_item(
+    local_run_id: &RunId,
+    remote_run_id: RunId,
+) -> (PartitionMap, goodfetch_crawl::partition::ForwardedItem) {
+    let mut map_e2 = PartitionMap::new(
+        2,
+        vec![
+            PartitionSlot {
+                partition: 0,
+                member: "lead".to_owned(),
+                run_id: local_run_id.clone(),
+                peer_address: "lead:9671".to_owned(),
+            },
+            PartitionSlot {
+                partition: 1,
+                member: "worker-b".to_owned(),
+                run_id: remote_run_id,
+                peer_address: "worker-b:9672".to_owned(),
+            },
+        ],
+    );
+    map_e2.domain_overrides.insert("local.test".to_owned(), 0);
+    let item = goodfetch_crawl::partition::ForwardedItem {
+        url: "https://local.test/reclassified-1".to_owned(),
+        domain_key: "local.test".to_owned(),
+        label: "page".to_owned(),
+        method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
+        body: None,
+        payload: None,
+        priority: 0,
+        forefront: false,
+        key: None,
+        target_partition: 1,
+        map_epoch: 1,
+    };
+    (map_e2, item)
+}
+
+/// Regression for #4478 (Disprove #208 #1): when links reclassify onto
+/// `local_partition` while that domain is temporarily fenced (`held_incoming`),
+/// `admit_local_reclassified` receives `RUN_BUSY` and must retry until unfenced
+/// instead of terminating with `no_live_owner`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_reclassified_run_busy_retries_until_unfenced() {
+    use super::forwarder::{
+        DrainOutcome, ForwardDurabilityPolicy, ForwardOutbox, ForwarderDrainContext,
+        ForwarderHandle, ForwarderTarget, drain_outbound_windows,
+    };
+    use crate::sync::RwLock;
+    use goodfetch_frontier::DomainKeys;
+
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
+    let crawl_id = RunId::parse("local-busy-crawl").unwrap();
+    let local_run_id = RunId::parse("local-busy-p0").unwrap();
+    let remote_run_id = RunId::parse("local-busy-p1").unwrap();
+    let (crawl_for_body, local_for_body, peer_for_body) =
+        (crawl_id.clone(), local_run_id.clone(), Arc::clone(&peer));
+
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4479,
+            crawl_id,
+            partition: 0,
+            member: "lead",
+            run_id: local_run_id,
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned(), "local.test".to_owned()],
+        },
+        peer,
+        move |mut session| async move {
+            let env = TestEnv::new();
+            let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let (map_e2, item) = local_busy_map_and_item(&local_for_body, remote_run_id);
+            let policy = ForwardDurabilityPolicy::default();
+            let target = ForwarderTarget {
+                crawl_id: crawl_for_body,
+                local_partition: 0,
+                local_run_id: local_for_body.clone(),
+                map: Arc::new(RwLock::new(Arc::new(map_e2.clone()))),
+                domain_keys: Arc::new(DomainKeys::default()),
+                run_folder: Some(env.folder().to_path_buf()),
+                durability: policy,
+                delivery_deadline: Duration::from_secs(5),
+            };
+            let (mut outbox, _) = ForwardOutbox::open_or_recover(
+                target.run_folder.as_deref(),
+                policy,
+                &map_e2,
+                0,
+                owner.blocking_threads(),
+            )
+            .await;
+            let (handle, mut cancel_rx) = ForwarderHandle::for_target(
+                target.crawl_id.clone(),
+                0,
+                local_for_body.clone(),
+                None,
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            tx.send(vec![item]).await.unwrap();
+
+            let (rt_unfence, id_unfence, clock) = (
+                session.runtime.clone(),
+                local_for_body.clone(),
+                Clock::system(),
+            );
+            owner.spawn(async move {
+                clock.sleep(Duration::from_millis(120)).await;
+                rt_unfence
+                    .unfence_domains(&id_unfence, vec!["local.test".to_owned()])
+                    .await
+                    .unwrap();
+            });
+            let starter = goodfetch_engine::tasks::TaskStarter::clone(&owner);
+            let mut ctx = ForwarderDrainContext {
+                target: &target,
+                state: None,
+                runtime: &session.runtime,
+                peer: &peer_for_body,
+                clock: &clock,
+                starter: &starter,
+                handle: &handle,
+                cancel_rx: &mut cancel_rx,
+            };
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                drain_outbound_windows(&mut outbox, &mut rx, &mut ctx),
+            )
+            .await
+            .expect("drain_outbound_windows must finish after unfence");
+            owner.stop().await;
+
+            assert_eq!(outcome, DrainOutcome::Drained);
+            assert!(handle.terminal_error().is_none());
+            session.abort_run(&local_for_body).await;
+        },
+    )
+    .await;
 }

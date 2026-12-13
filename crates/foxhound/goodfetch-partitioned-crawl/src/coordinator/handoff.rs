@@ -850,18 +850,66 @@ async fn drain_ended_owner_to_live_target(
     .is_ok_and(|handed_off| handed_off.iter().any(|d| d == domain_key))
 }
 
+async fn commit_and_broadcast_drained_owner(
+    state: &Arc<State>,
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    domain_key: &str,
+    target: PartitionSlot,
+) -> Result<Option<ResolveForwardOwnerResponse>, CallError> {
+    let Some((outcome, updated_record)) = state.mutate_known_record(crawl_id, |current| {
+        let slot = current.map.slot(target.partition)?;
+        if slot.run_id != target.run_id {
+            return None;
+        }
+        if current.map.owner_of(domain_key).partition == target.partition {
+            current.known_domains.insert(domain_key.to_owned());
+            return Some((current.map.clone(), false));
+        }
+        let new_map = current
+            .map
+            .with_domain_override(domain_key.to_owned(), target.partition)?;
+        current.map = new_map.clone();
+        current.known_domains.insert(domain_key.to_owned());
+        Some((new_map, true))
+    }) else {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("unknown Partitioned crawl `{crawl_id}`"),
+        ));
+    };
+    let Some((new_map, published)) = outcome else {
+        return Ok(None);
+    };
+    if published {
+        trace_publish_map(new_map.map_epoch);
+        state.persist_record_async(updated_record).await;
+        // The domain was already installed, activated, and unfenced on `target`
+        // by `drain_ended_owner_to_live_target`, so pass an empty hold map to
+        // avoid re-fencing it after activation (#4478).
+        broadcast_publish_map(peer, crawl_id, &new_map, &BTreeMap::new()).await;
+    }
+    Ok(Some(ResolveForwardOwnerResponse {
+        map: Some(new_map),
+        owner: Some(target),
+        reason: None,
+    }))
+}
+
 async fn retry_pending_ended_owner_handoff(
     state: &Arc<State>,
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     domain_key: &str,
-) -> Option<ResolveForwardOwnerResponse> {
-    let (ended_slot, pending_target, pending_epoch) =
-        state.pending_ended_owner_handoff(crawl_id, domain_key)?;
+) -> Result<Option<ResolveForwardOwnerResponse>, CallError> {
+    let Some((ended_slot, pending_target, pending_epoch)) =
+        state.pending_ended_owner_handoff(crawl_id, domain_key)
+    else {
+        return Ok(None);
+    };
     if !is_partition_slot_live(state, peer, &pending_target).await {
-        return None;
+        return Ok(None);
     }
-    let map = state.get_known(crawl_id).map(|r| r.map);
     if drain_ended_owner_to_live_target(
         peer,
         crawl_id,
@@ -873,17 +921,20 @@ async fn retry_pending_ended_owner_handoff(
     .await
     {
         state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
-        return Some(ResolveForwardOwnerResponse {
-            map,
-            owner: Some(pending_target),
-            reason: None,
-        });
+        return commit_and_broadcast_drained_owner(
+            state,
+            peer,
+            crawl_id,
+            domain_key,
+            pending_target,
+        )
+        .await;
     }
-    Some(ResolveForwardOwnerResponse {
-        map,
+    Ok(Some(ResolveForwardOwnerResponse {
+        map: None,
         owner: None,
         reason: Some("handoff_unavailable".to_owned()),
-    })
+    }))
 }
 
 async fn choose_next_live_owner(
@@ -908,53 +959,44 @@ async fn choose_next_live_owner(
     None
 }
 
-async fn publish_and_drain_ended_owner(
+async fn drain_and_publish_ended_owner(
     state: &Arc<State>,
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     domain_key: &str,
     current_owner: PartitionSlot,
     target: PartitionSlot,
-    updated_record: PartitionedCrawlRecord,
-) -> ResolveForwardOwnerResponse {
-    let new_map = updated_record.map.clone();
+    base_epoch: u64,
+) -> Result<Option<ResolveForwardOwnerResponse>, CallError> {
     let source_to_drain = state
         .pending_ended_owner_handoff(crawl_id, domain_key)
         .map_or(current_owner, |(original_ended, _, _)| original_ended);
+    let drain_epoch = base_epoch.saturating_add(1);
     state.set_pending_ended_owner_handoff(
         crawl_id.clone(),
         domain_key.to_owned(),
         source_to_drain.clone(),
         target.clone(),
-        new_map.map_epoch,
+        drain_epoch,
     );
-    trace_publish_map(new_map.map_epoch);
-    state.persist_record_async(updated_record).await;
-    let mut hold_by_member = BTreeMap::new();
-    hold_by_member.insert(target.member.clone(), vec![domain_key.to_owned()]);
-    broadcast_publish_map(peer, crawl_id, &new_map, &hold_by_member).await;
-
-    let owner = if drain_ended_owner_to_live_target(
+    if !drain_ended_owner_to_live_target(
         peer,
         crawl_id,
         &source_to_drain,
         &target,
         domain_key,
-        new_map.map_epoch,
+        drain_epoch,
     )
     .await
     {
-        state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
-        Some(target)
-    } else {
-        None
-    };
-    let reason = owner.is_none().then(|| "handoff_unavailable".to_owned());
-    ResolveForwardOwnerResponse {
-        map: Some(new_map),
-        owner,
-        reason,
+        return Ok(Some(ResolveForwardOwnerResponse {
+            map: None,
+            owner: None,
+            reason: Some("handoff_unavailable".to_owned()),
+        }));
     }
+    state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
+    commit_and_broadcast_drained_owner(state, peer, crawl_id, domain_key, target).await
 }
 
 async fn resolve_forward_owner_inner(
@@ -966,7 +1008,7 @@ async fn resolve_forward_owner_inner(
     let _guard = lock.lock().await;
 
     if let Some(resp) =
-        retry_pending_ended_owner_handoff(state, peer, &req.crawl_id, &req.domain_key).await
+        retry_pending_ended_owner_handoff(state, peer, &req.crawl_id, &req.domain_key).await?
     {
         return Ok(resp);
     }
@@ -982,6 +1024,7 @@ async fn resolve_forward_owner_inner(
         let base_epoch = snapshot.map.map_epoch;
         let current_owner = snapshot.map.owner_of(&req.domain_key).clone();
         if is_partition_slot_live(state, peer, &current_owner).await {
+            state.clear_pending_ended_owner_handoff(&req.crawl_id, &req.domain_key);
             return Ok(ResolveForwardOwnerResponse {
                 map: Some(snapshot.map),
                 owner: Some(current_owner),
@@ -1001,27 +1044,19 @@ async fn resolve_forward_owner_inner(
             });
         };
 
-        let Some((_new_map, updated_record)) = commit_domain_override_at_epoch(
-            state,
-            &req.crawl_id,
-            base_epoch,
-            &req.domain_key,
-            target.partition,
-        )?
-        else {
-            continue;
-        };
-
-        return Ok(publish_and_drain_ended_owner(
+        if let Some(resp) = drain_and_publish_ended_owner(
             state,
             peer,
             &req.crawl_id,
             &req.domain_key,
             current_owner,
             target,
-            updated_record,
+            base_epoch,
         )
-        .await);
+        .await?
+        {
+            return Ok(resp);
+        }
     }
     Err(CallError::protocol(
         ProtocolFailure::InternalError,

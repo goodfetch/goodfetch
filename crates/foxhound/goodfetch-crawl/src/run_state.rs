@@ -716,6 +716,16 @@ impl RunState {
         self.stored.partition_router()
     }
 
+    /// The crawl's shared [`crate::invariants::Invariants`].
+    pub(crate) fn invariants(&self) -> &crate::invariants::Invariants {
+        self.stored.invariants()
+    }
+
+    /// How this crawl keys request URLs into per-domain queues.
+    pub(crate) fn keys(&self) -> &goodfetch_engine::admission::Keys {
+        self.stored.keys()
+    }
+
     /// Exports and removes moving `domains` from the sealed run file and
     /// re-reads the exact post-handoff [`Tally`] (ADR 0054 and ADR 0142).
     pub(crate) async fn export_and_remove_domains(

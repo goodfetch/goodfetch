@@ -78,7 +78,6 @@ use futures_util::StreamExt as _;
 use futures_util::future::join_all;
 use futures_util::stream::FuturesUnordered;
 use goodfetch_dataset::Datasets;
-use goodfetch_engine::CallContext;
 use goodfetch_engine::admission::{Admission, Ended, SecondCopies, Waiting, Wakes};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
@@ -90,6 +89,7 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::Ending;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::{Resolved, RunSettings};
+use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::{
     AttemptBytes, ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver,
     HopChecks, HttpFrom, HttpTier, KeptResponsesConfig, LocalSource, ReservedSend, RunHandOver,
@@ -124,7 +124,7 @@ use goodfetch_protocol::foxhound::fetch::{
     FETCH_KEPT_RESPONSES_URLS, FETCH_SAMPLE_COUNT, FETCH_SAMPLE_REFRESH_AFTER, FETCH_TIER_RACE,
     FetchTier, KeptResponseUrl, SampleRefresh,
 };
-use goodfetch_protocol::foxhound::frontier::FRONTIER_LEARNING;
+use goodfetch_protocol::foxhound::frontier::{FRONTIER_LEARNING, Seed};
 use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
 use goodfetch_protocol::foxhound::outcomes::{OutcomeKind, SkipReason};
 use goodfetch_protocol::foxhound::report::{
@@ -141,7 +141,7 @@ use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::proxy::{PROXY_KIND, ProxyKind};
 use goodfetch_protocol::page::{SITE_PREFERENCES_REFUSED, SessionId};
 use goodfetch_protocol::run::{
-    EndingError, NothingDone, RUN_STATE_UNAVAILABLE, RunDetails, RunWarning, StopReason,
+    EndingError, NothingDone, RUN_BUSY, RUN_STATE_UNAVAILABLE, RunDetails, RunWarning, StopReason,
 };
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::{CLEAN_UP_FOLLOW_LATEST, CONSENT_HANDLING};
@@ -165,9 +165,9 @@ use crate::partition::DomainHandoffSnapshot;
 use crate::policy::{CrawlPolicy, resumed_domain_policy};
 use crate::progress::{self, InFlight, Room, SharedInFlight};
 use crate::run_state::{
-    AnalysisAdmission, Asking, AttemptSessions, Chosen, Drawing, Drawn, DrawnSession, Local,
-    Message, Opening, OutcomeWriter, PartitionCommand, PermitAsk, QueuedEnd, Ran, RunState,
-    StateError, Stored, Unkeyed, Within,
+    AnalysisAdmission, Ask, Asking, AttemptSessions, Chosen, Drawing, Drawn, DrawnSession, Local,
+    Message, Opening, OutcomeWriter, PartitionCommand, PermitAsk, Question, QueuedEnd, Ran,
+    RunState, StateError, Stored, Unkeyed, Within,
 };
 use crate::serving::{self, Crawls, Opened, OpeningGuard, Server};
 use crate::tier_choice::{self, AttemptPlan, ForcedWallTest, Sampling, TierChoices, Unit};
@@ -1850,7 +1850,96 @@ async fn handle_partition_command(
             let _ = answer.send(result);
             false
         }
+        PartitionCommand::AdmitForwarded { seeds, answer } => {
+            admit_forwarded_command(run, (admission, state, handoffs), in_flight, seeds, answer)
+                .await
+        }
     }
+}
+
+async fn admit_forwarded_command(
+    run: &CrawlRun,
+    (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
+    in_flight: &SharedInFlight,
+    seeds: Vec<Seed>,
+    answer: oneshot::Sender<Result<Result<usize, CallError>, StateError>>,
+) -> bool {
+    if seeds.is_empty() {
+        let _ = answer.send(Ok(Ok(0)));
+        return false;
+    }
+    if let Some(domain) = fenced_forwarded_domain(&seeds, state, handoffs) {
+        let run_id = run.identity().id().clone();
+        let _ = answer.send(Ok(Err(CallError::new(
+            &RUN_BUSY,
+            format!(
+                "Partition Run `{run_id}` is fencing domain `{domain}` during handoff; retry forwarding once handoff completes."
+            ),
+            &RunDetails { run_id, path: None },
+        ))));
+        return false;
+    }
+    if let Some(forget_ms) = state.forget_after_ms() {
+        forget_stale_identities(run, state, forget_ms).await;
+    }
+    let count = seeds.len();
+    let (seeds_tx, seeds_rx) = oneshot::channel();
+    let added = state
+        .answer(Question::Stored(Box::new(Ask::Seeds {
+            seeds,
+            answer: seeds_tx,
+        })))
+        .await;
+    let result = match seeds_rx.await {
+        Ok(Ok(Some(Ok(_)))) => Ok(Ok(count)),
+        Ok(Ok(Some(Err(refused)))) => Ok(Err(refused)),
+        Ok(Ok(None)) => Ok(Ok(0)),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(StateError::Closed),
+    };
+    let _ = answer.send(result);
+    let Some(added) = added else {
+        return false;
+    };
+    if state.forget_after_ms().is_some() {
+        let now_ms = now_ms_of(run);
+        let _ = run
+            .state()
+            .write(move |connection| {
+                goodfetch_frontier::VisitedStore::new(connection).stamp_unseen(now_ms)
+            })
+            .await;
+    }
+    for waiting in added {
+        admission.enqueue(waiting);
+    }
+    show_counted(run, state, in_flight, []).await;
+    true
+}
+
+fn fenced_forwarded_domain(
+    seeds: &[Seed],
+    state: &RunState,
+    handoffs: &PartitionHandoffs,
+) -> Option<String> {
+    let invariants = state.invariants();
+    let keys = state.keys();
+    seeds.iter().find_map(|seed| {
+        let url = match seed {
+            Seed::Request(request) => request.url.as_str(),
+            Seed::Sitemap(sitemap) => sitemap.sitemap.as_str(),
+            Seed::Syndication(syndication) => syndication.syndication.as_str(),
+        };
+        let domain = keys.key(url);
+        let is_held =
+            handoffs.held_incoming.contains(&domain) || invariants.is_held_incoming(&domain);
+        let is_draining = invariants.is_draining_out(&domain)
+            || handoffs
+                .pending_drains
+                .iter()
+                .any(|drain| drain.domains.iter().any(|d| d == &domain));
+        (is_held || is_draining).then_some(domain)
+    })
 }
 
 /// The ending of a crawl whose state or admission failed with `error`, or

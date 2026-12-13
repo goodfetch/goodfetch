@@ -182,7 +182,7 @@ impl Drop for ForwarderExitGuard {
 }
 
 impl ForwarderHandle {
-    fn for_target(
+    pub(super) fn for_target(
         crawl_id: RunId,
         source_partition: u32,
         source_run_id: RunId,
@@ -1423,6 +1423,7 @@ pub(super) enum DrainOutcome {
 enum LocalAdmitOutcome {
     Admitted,
     LocalEnded(String),
+    LocalBusy(String),
     Failed(String),
     SpillFailed(SpillFailure),
 }
@@ -1473,8 +1474,12 @@ async fn admit_local_reclassified(
                 "local Partition `{}` could not admit reclassified links: {msg}",
                 ctx.target.local_run_id
             );
-            if msg.contains("run_not_found") {
+            if error.code() == goodfetch_protocol::run::RUN_NOT_FOUND.name
+                || msg.contains("run_not_found")
+            {
                 LocalAdmitOutcome::LocalEnded(detail)
+            } else if error.code() == goodfetch_protocol::run::RUN_BUSY.name || error.retryable() {
+                LocalAdmitOutcome::LocalBusy(detail)
             } else {
                 LocalAdmitOutcome::Failed(detail)
             }
@@ -1497,6 +1502,10 @@ async fn handle_local_items(
     match admit_local_reclassified(outbox, local_items, ctx).await {
         LocalAdmitOutcome::Admitted => Ok(LocalHandled::Progressed),
         LocalAdmitOutcome::SpillFailed(err) => Err(LocalFatal::Spill(err)),
+        LocalAdmitOutcome::LocalBusy(detail) => {
+            tracing::debug!(%detail, "local Partition busy/fenced for reclassified links; retrying");
+            Ok(LocalHandled::Retryable(detail))
+        }
         LocalAdmitOutcome::Failed(detail) => {
             Err(LocalFatal::Incomplete("no_live_owner".to_owned(), detail))
         }
@@ -1652,7 +1661,8 @@ async fn refresh_ownership_for_target(
             ));
             continue;
         };
-        if let Some(updated_map) = resp.map
+        if resp.owner.is_some()
+            && let Some(updated_map) = resp.map
             && updated_map.map_epoch > latest_map.map_epoch
         {
             latest_map = updated_map;
@@ -2012,6 +2022,7 @@ pub(super) async fn drain_outbound_windows(
                 } else {
                     match handle_local_items(outbox, re_local, &latest_map, ctx).await {
                         Ok(LocalHandled::Progressed) => {
+                            stalls.clear_target(local_partition);
                             made_progress = true;
                         }
                         Ok(LocalHandled::Retryable(detail)) => {
@@ -3785,5 +3796,146 @@ mod tests {
         assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
         assert_eq!(err.reason, "deadline_exceeded");
         assert!(err.domains.contains(&"beta.test".to_owned()));
+    }
+
+    /// Regression for #4478 (Disprove #208 #1): when `partition.resolve_owner`
+    /// returns `owner: None` (`handoff_unavailable`), the forwarder must NOT
+    /// adopt `resp.map` or forward links to the unready target; once a later
+    /// retry returns `owner: Some(slot)`, it adopts the map and drains cleanly.
+    #[tokio::test(start_paused = true)]
+    async fn resolve_owner_unavailable_does_not_adopt_map_or_forward_until_ready() {
+        let env = TestEnv::new();
+        let mut map_e1 = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-unavail-p0"),
+                slot(1, "part-1", "fwd-unavail-p1"),
+                slot(2, "part-2", "fwd-unavail-p2"),
+            ],
+        );
+        map_e1.domain_overrides.insert("beta.test".to_owned(), 1);
+        let mut map_e2 = map_e1.clone();
+        map_e2.map_epoch = 2;
+        map_e2.domain_overrides.insert("beta.test".to_owned(), 2);
+
+        let resolve_calls = Arc::new(Mutex::new(0_u32));
+        let p2_received_before_ready = Arc::new(Mutex::new(0_usize));
+        let p2_received_total = Arc::new(Mutex::new(0_usize));
+        let peer = unavailable_then_ready_peer(
+            map_e2,
+            slot(2, "part-2", "fwd-unavail-p2"),
+            Arc::clone(&resolve_calls),
+            Arc::clone(&p2_received_before_ready),
+            Arc::clone(&p2_received_total),
+        );
+
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
+        let policy = ForwardDurabilityPolicy::default();
+        let target = ForwarderTarget {
+            crawl_id: RunId::parse("fwd-unavail").unwrap(),
+            local_partition: 0,
+            local_run_id: RunId::parse("fwd-unavail-p0").unwrap(),
+            map: Arc::new(RwLock::new(Arc::new(map_e1.clone()))),
+            domain_keys: Arc::new(DomainKeys::default()),
+            run_folder: Some(env.folder().to_path_buf()),
+            durability: policy,
+            delivery_deadline: Duration::from_secs(5),
+        };
+        let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            target.run_folder.as_deref(),
+            policy,
+            &map_e1,
+            0,
+            owner.blocking_threads(),
+        )
+        .await;
+        let (handle, mut cancel_rx) = ForwarderHandle::new();
+        let items = forwarded_items(4, "beta.test", 1);
+        handle.note_enqueued(items.len());
+        let local = outbox.enqueue(items, &map_e1, 0).await.unwrap();
+        assert_eq!(local.len(), 0);
+        let (_tx, mut rx) = mpsc::channel(4);
+
+        let outcome = run_custom_drain(
+            &target,
+            (&mut outbox, &mut rx, &mut cancel_rx),
+            &peer,
+            &clock,
+            &owner,
+            &handle,
+        )
+        .await;
+        owner.stop().await;
+
+        assert_eq!(outcome, DrainOutcome::Drained);
+        assert_eq!(
+            *p2_received_before_ready.lock(),
+            0,
+            "forwarder must NOT adopt resp.map or forward to p2 while owner is None"
+        );
+        assert_eq!(*resolve_calls.lock(), 2);
+        assert_eq!(*p2_received_total.lock(), 4);
+    }
+
+    fn unavailable_then_ready_peer(
+        map_e2: PartitionMap,
+        p2_slot: PartitionSlot,
+        resolve_calls: Arc<Mutex<u32>>,
+        p2_before: Arc<Mutex<usize>>,
+        p2_total: Arc<Mutex<usize>>,
+    ) -> Arc<dyn GroupPeer> {
+        let resolve_calls_mem = Arc::clone(&resolve_calls);
+        Arc::new(ScriptedPeer::with_lead(
+            "part-0",
+            move |method, payload| {
+                if method == PEER_FORWARD_LINKS {
+                    let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                    if req.target_partition == 1 {
+                        return Err(CallError::new(
+                            &RUN_NOT_FOUND,
+                            "Partition Run `fwd-unavail-p1` is not live",
+                            &goodfetch_protocol::run::RunDetails {
+                                run_id: RunId::parse("fwd-unavail-p1").unwrap(),
+                                path: None,
+                            },
+                        ));
+                    }
+                    if req.target_partition == 2 {
+                        if *resolve_calls_mem.lock() < 2 {
+                            *p2_before.lock() += req.links.len();
+                        }
+                        *p2_total.lock() += req.links.len();
+                        return Ok(serde_json::to_value(ForwardLinksResponse {
+                            accepted: req.links.len(),
+                            rerouted: 0,
+                            credits_granted: u32::try_from(req.links.len()).unwrap(),
+                            current_map_epoch: 2,
+                        })
+                        .unwrap());
+                    }
+                }
+                Ok(json!({ "ok": true }))
+            },
+            move |method, _| {
+                if method == PEER_RESOLVE_FORWARD_OWNER {
+                    let mut calls = resolve_calls.lock();
+                    *calls += 1;
+                    let (owner, reason) = if *calls == 1 {
+                        (None, Some("handoff_unavailable".to_owned()))
+                    } else {
+                        (Some(p2_slot.clone()), None)
+                    };
+                    return Ok(serde_json::to_value(ResolveForwardOwnerResponse {
+                        map: Some(map_e2.clone()),
+                        owner,
+                        reason,
+                    })
+                    .unwrap());
+                }
+                Ok(json!({ "ok": true }))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ))
     }
 }

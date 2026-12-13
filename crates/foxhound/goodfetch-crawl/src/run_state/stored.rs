@@ -1304,6 +1304,11 @@ impl Stored {
         &self.invariants
     }
 
+    /// How this crawl keys request URLs into per-domain queues.
+    pub(super) fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
     /// Lists every distinct domain key persisted in the sealed run file
     /// (ADR 0054 and ADR 0142).
     pub(super) async fn distinct_domains(&self) -> Result<Vec<String>, StateError> {

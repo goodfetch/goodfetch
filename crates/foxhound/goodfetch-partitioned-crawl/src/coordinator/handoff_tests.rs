@@ -2536,3 +2536,224 @@ async fn reconcile_withdrawn_target_pending_activate_preserves_newer_epoch_held_
     )
     .await;
 }
+
+/// Regression for #4512 (Disprove #208 #4): if a concurrent map epoch bump or
+/// crawl removal beats `rebalance_crawl_for_added_member` after `new_slot` was
+/// already prepared and started on the added member, Lead MUST send best-effort
+/// `run.abort` + `partition.unprepare_member` so `new_slot` is never orphaned
+/// running outside the committed `PartitionMap` (while never aborting a slot
+/// that was already committed for that same `(member, run_id)`).
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers concurrent epoch bump, concurrent crawl removal, and already-present slot cases on on_member_added"
+)]
+async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot() {
+    use goodfetch_protocol::run::RUN_ABORT;
+
+    #[derive(Clone, Copy)]
+    enum RaceKind {
+        EpochBumpDifferentMember,
+        CrawlRemoved,
+        AlreadyPresentSameSlot,
+    }
+
+    for kind in [
+        RaceKind::EpochBumpDifferentMember,
+        RaceKind::CrawlRemoved,
+        RaceKind::AlreadyPresentSameSlot,
+    ] {
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let version = ProductVersion::parse("0.1.0").unwrap();
+        let clock = Clock::system();
+        let crawl_id = RunId::parse("orphan-rebal").unwrap();
+        let p0 = RunId::parse("orphan-rebal-p0").unwrap();
+        let p1 = RunId::parse("orphan-rebal-p1").unwrap();
+        let p2 = RunId::parse("orphan-rebal-p2").unwrap();
+        let map_e1 = PartitionMap::new(
+            1,
+            vec![
+                PartitionSlot {
+                    partition: 0,
+                    member: "lead".to_owned(),
+                    run_id: p0.clone(),
+                    peer_address: "lead:9671".to_owned(),
+                },
+                PartitionSlot {
+                    partition: 1,
+                    member: "worker-a".to_owned(),
+                    run_id: p1.clone(),
+                    peer_address: "worker-a:9671".to_owned(),
+                },
+            ],
+        );
+        let start_params: CrawlStartParams = serde_json::from_value(json!({
+            "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
+        }))
+        .unwrap();
+
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        state.cache_record(PartitionedCrawlRecord {
+            crawl_id: crawl_id.clone(),
+            map: map_e1.clone(),
+            created_at: 100,
+            domain_keys: BTreeMap::new(),
+            start_params: Some(start_params),
+            known_domains: BTreeSet::from(["alpha.test".to_owned()]),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        });
+
+        let aborted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let unprepared = Arc::new(Mutex::new(Vec::<String>::new()));
+        let published = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let state_for_race = Arc::clone(&state);
+        let crawl_for_race = crawl_id.clone();
+        let map_e1_for_race = map_e1.clone();
+        let p2_for_race = p2.clone();
+        let aborted_rpc = Arc::clone(&aborted);
+        let unprepared_ext = Arc::clone(&unprepared);
+        let published_ext = Arc::clone(&published);
+
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "lead",
+            move |method, payload| {
+                if method == PEER_LIST_DOMAINS {
+                    return Ok(serde_json::to_value(ListDomainsResponse {
+                        domains: vec!["alpha.test".to_owned()],
+                    })
+                    .unwrap());
+                }
+                if method == super::PEER_PREPARE_MEMBER {
+                    return Ok(json!({ "ok": true, "prepared_marker": true }));
+                }
+                if method == super::PEER_UNPREPARE_MEMBER {
+                    unprepared_ext
+                        .lock()
+                        .push(payload["run_id"].as_str().unwrap_or_default().to_owned());
+                    return Ok(json!({ "ok": true, "removed": true }));
+                }
+                if method == PEER_PUBLISH_MAP {
+                    if let Some(epoch) = payload["map"]["map_epoch"].as_u64() {
+                        published_ext.lock().push(epoch);
+                    }
+                    return Ok(json!({ "ok": true }));
+                }
+                Ok(json!({ "ok": true }))
+            },
+            move |method, params| {
+                if method == RUN_PROGRESS_READ.name {
+                    let run_id = params["run_id"].as_str().unwrap_or_default();
+                    return Ok(running_progress_json(run_id));
+                }
+                if method == CRAWL_START.name {
+                    // Simulate a concurrent state change right as `new_slot`
+                    // finishes starting on `worker-b`, before Lead commits.
+                    match kind {
+                        RaceKind::EpochBumpDifferentMember => {
+                            let mut slots = map_e1_for_race.slots.clone();
+                            slots.push(PartitionSlot {
+                                partition: 2,
+                                member: "worker-c".to_owned(),
+                                run_id: p2_for_race.clone(),
+                                peer_address: "worker-c:9673".to_owned(),
+                            });
+                            let _ = state_for_race.mutate_known_record(&crawl_for_race, |cur| {
+                                cur.map = PartitionMap::new(2, slots);
+                            });
+                        }
+                        RaceKind::CrawlRemoved => {
+                            let _ = state_for_race.remove_crawl_metadata(&crawl_for_race, None);
+                        }
+                        RaceKind::AlreadyPresentSameSlot => {
+                            let mut slots = map_e1_for_race.slots.clone();
+                            slots.push(PartitionSlot {
+                                partition: 2,
+                                member: "worker-b".to_owned(),
+                                run_id: p2_for_race.clone(),
+                                peer_address: "worker-b:9672".to_owned(),
+                            });
+                            let _ = state_for_race.mutate_known_record(&crawl_for_race, |cur| {
+                                cur.map = PartitionMap::new(2, slots);
+                            });
+                        }
+                    }
+                    return Ok(json!({ "ok": true }));
+                }
+                if method == RUN_ABORT.name {
+                    aborted_rpc
+                        .lock()
+                        .push(params["run_id"].as_str().unwrap_or_default().to_owned());
+                    return Ok(json!({ "ok": true }));
+                }
+                Ok(json!({ "ok": true }))
+            },
+        ));
+
+        let run_index = RunIndex::of(
+            env.home().join("0.1").join("run-index.sqlite"),
+            &version,
+            None,
+            Arc::clone(&owner),
+        );
+        let ctx = GroupMembershipContext {
+            peer: Arc::clone(&peer),
+            home: Home::new(env.home().to_path_buf()),
+            product_version: version,
+            task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+            run_index,
+            clock,
+        };
+        let hook = PartitionMembershipHook(Arc::clone(&state));
+        hook.on_member_added("worker-b".to_owned(), "worker-b:9672".to_owned(), ctx)
+            .await;
+
+        assert!(
+            published.lock().is_empty(),
+            "stale rebalance must not publish map after conflict"
+        );
+        match kind {
+            RaceKind::EpochBumpDifferentMember => {
+                assert_eq!(
+                    aborted.lock().as_slice(),
+                    &[p2.as_str().to_owned()],
+                    "orphaned new_slot must be aborted on concurrent epoch bump"
+                );
+                assert_eq!(
+                    unprepared.lock().as_slice(),
+                    &[p2.as_str().to_owned()],
+                    "orphaned new_slot must be unprepared on concurrent epoch bump"
+                );
+                let rec = state.get_known(&crawl_id).unwrap();
+                assert_eq!(rec.map.map_epoch, 2);
+                assert_eq!(rec.map.slot(2).unwrap().member, "worker-c");
+            }
+            RaceKind::CrawlRemoved => {
+                assert_eq!(
+                    aborted.lock().as_slice(),
+                    &[p2.as_str().to_owned()],
+                    "orphaned new_slot must be aborted on concurrent crawl removal"
+                );
+                assert_eq!(
+                    unprepared.lock().as_slice(),
+                    &[p2.as_str().to_owned()],
+                    "orphaned new_slot must be unprepared on concurrent crawl removal"
+                );
+                assert!(state.get_known(&crawl_id).is_none());
+            }
+            RaceKind::AlreadyPresentSameSlot => {
+                assert!(
+                    aborted.lock().is_empty(),
+                    "already-committed (member, run_id) slot must NOT be aborted"
+                );
+                assert!(
+                    unprepared.lock().is_empty(),
+                    "already-committed (member, run_id) slot must NOT be unprepared"
+                );
+            }
+        }
+        owner.stop().await;
+    }
+}

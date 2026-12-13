@@ -31,7 +31,8 @@ use goodfetch_protocol::group::LeadEpoch;
 use goodfetch_protocol::home::{RUN_FILE, RUN_INDEX};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{
-    Lifecycle, RUN_PROGRESS_READ, RUN_REPORT, RUN_USAGE, RunId, RunProgress, RunReport, RunUsage,
+    Lifecycle, RUN_ABORT, RUN_PROGRESS_READ, RUN_REPORT, RUN_USAGE, RunAbortParams, RunId,
+    RunProgress, RunReport, RunUsage,
 };
 use serde_json::{Value, json};
 
@@ -2183,6 +2184,28 @@ async fn list_slot_domains_with_warm_retry(
     }
 }
 
+enum AddedSlotCommit {
+    Committed(PartitionMap),
+    Orphaned,
+    AlreadyPresent,
+}
+
+async fn abort_and_unprepare_orphan_slot(peer: &Arc<dyn GroupPeer>, slot: &PartitionSlot) {
+    let _ = peer
+        .call_member_rpc(
+            slot.member.clone(),
+            slot.peer_address.clone(),
+            RUN_ABORT.name.to_owned(),
+            serde_json::to_value(&RunAbortParams {
+                run_id: slot.run_id.clone(),
+                forwarded: false,
+            })
+            .expect("invariant: RunAbortParams encodes"),
+        )
+        .await;
+    best_effort_unprepare_slot(peer, slot).await;
+}
+
 async fn rebalance_crawl_for_added_member(
     state: &Arc<State>,
     mut record: PartitionedCrawlRecord,
@@ -2239,17 +2262,36 @@ async fn rebalance_crawl_for_added_member(
         return;
     }
 
-    let Some((Some(committed_map), updated_record)) =
-        state.mutate_known_record(&record.crawl_id, |current| {
-            current.known_domains.extend(domains.iter().cloned());
-            if current.map.map_epoch != old_map.map_epoch {
-                return None;
-            }
-            current.map = new_map.clone();
-            Some(new_map.clone())
-        })
-    else {
-        return;
+    let commit = state.mutate_known_record(&record.crawl_id, |current| {
+        current.known_domains.extend(domains.iter().cloned());
+        if current.map.map_epoch != old_map.map_epoch {
+            let already_present = current
+                .map
+                .slots
+                .iter()
+                .any(|slot| slot.run_id == new_slot.run_id && slot.member == new_slot.member);
+            return if already_present {
+                AddedSlotCommit::AlreadyPresent
+            } else {
+                AddedSlotCommit::Orphaned
+            };
+        }
+        current.map = new_map.clone();
+        AddedSlotCommit::Committed(new_map.clone())
+    });
+    let (committed_map, updated_record) = match commit {
+        Some((AddedSlotCommit::Committed(committed_map), updated_record)) => {
+            (committed_map, updated_record)
+        }
+        Some((AddedSlotCommit::AlreadyPresent, _)) => return,
+        Some((AddedSlotCommit::Orphaned, _)) | None => {
+            // A concurrent epoch bump or crawl removal beat us after `new_slot`
+            // was already prepared and started on `new_slot.member`. Abort and
+            // unprepare the orphaned slot so it does not linger outside the
+            // committed `PartitionMap` (#4512).
+            abort_and_unprepare_orphan_slot(&ctx.peer, &new_slot).await;
+            return;
+        }
     };
     trace_publish_map(committed_map.map_epoch);
     state.persist_record_async(updated_record).await;

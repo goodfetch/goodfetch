@@ -30,3 +30,8 @@ Each framework adapter declares the framework's current major at its first publi
 | Collie | `@goodfetch/collie-langchain` | npm | `@langchain/core` | `^1.1.8` |
 | Collie | `goodfetch-collie-langchain` | PyPI | `langchain-core` | `>=1.0.0,<2` |
 | Collie | `@goodfetch/collie-mastra` | npm | `@mastra/core` | `^1.0.0` |
+| Goodfetch Foxhound | `@goodfetch/foxhound-ai-sdk` | npm | `ai` | `^7.0.0` |
+| Foxhound | `@goodfetch/foxhound-langchain` | npm | `@langchain/core` | `^1.1.8` |
+| Foxhound | `goodfetch-foxhound-langchain` | PyPI | `langchain-core` | `>=1.0.0,<2` |
+| Foxhound | `@goodfetch/foxhound-mastra` | npm | `@mastra/core` | `^1.0.0` |
+| Foxhound | `goodfetch-foxhound-llamaindex` | PyPI | `llama-index-core` | `>=0.12.0,<1` |

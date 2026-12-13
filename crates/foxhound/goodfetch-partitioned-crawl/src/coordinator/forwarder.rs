@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use goodfetch_crawl::CrawlRuntime;
@@ -56,6 +56,11 @@ pub(super) const DEFAULT_FORWARD_DELIVERY_DEADLINE: Duration = Duration::from_se
 /// Bounded channel capacity between Run-state admission and the per-Partition
 /// peer-link forwarder task (`STYLE.md` bounded channels).
 const FORWARDER_CHANNEL_CAPACITY: usize = 128;
+
+/// Maximum buffered items in [`ForwarderHandle`]'s overflow inbox before
+/// failing closed with `partition_forward_incomplete` (`STYLE.md` bounded
+/// buffers).
+const MAX_OVERFLOW_INBOX_ITEMS: usize = 4096;
 
 /// SQLite sidecar filename inside a Partition's run folder storing pending
 /// forwarded links under the effective durability policy / memory spill budget.
@@ -130,76 +135,300 @@ impl ForwardDurabilityPolicy {
     }
 }
 
+#[derive(Debug, Default)]
+struct ForwarderHandleState {
+    queued_items: usize,
+    closed: bool,
+    terminal_error: Option<ForwardingIncompleteRecord>,
+    overflow_inbox: VecDeque<ForwardedItem>,
+}
+
 /// Live handle to one Partition's outbound link forwarder task so `run.progress`,
 /// `run.report`, `run.stop`/`run.abort`, and tests observe pending work, cancel
 /// cleanly, and surface structured incomplete errors (#4478).
-#[derive(Debug)]
 pub(super) struct ForwarderHandle {
-    queued_items: Mutex<usize>,
-    terminal_error: Mutex<Option<ForwardingIncompleteRecord>>,
+    state: Mutex<ForwarderHandleState>,
     cancel_tx: watch::Sender<bool>,
-    overflow_inbox: Mutex<VecDeque<ForwardedItem>>,
     overflow_notify: Notify,
+    crawl_id: RunId,
+    source_partition: u32,
+    source_run_id: RunId,
+    coordinator_state: Option<Weak<State>>,
+}
+
+impl std::fmt::Debug for ForwarderHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ForwarderHandle")
+            .field("crawl_id", &self.crawl_id)
+            .field("source_partition", &self.source_partition)
+            .field("source_run_id", &self.source_run_id)
+            .field("has_coordinator_state", &self.coordinator_state.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Drop guard attached to `run_forwarder_task` so any task exit (normal return,
+/// cancellation, or panic unwind) marks the handle closed, resets pending
+/// counts to zero, and drops buffered overflow items without aborting on an
+/// interrupted lock (`STYLE.md`, ADR 0148).
+struct ForwarderExitGuard {
+    handle: Arc<ForwarderHandle>,
+}
+
+impl Drop for ForwarderExitGuard {
+    fn drop(&mut self) {
+        self.handle.mark_exited_on_drop();
+    }
 }
 
 impl ForwarderHandle {
-    fn new() -> (Arc<Self>, watch::Receiver<bool>) {
+    fn for_target(
+        crawl_id: RunId,
+        source_partition: u32,
+        source_run_id: RunId,
+        coordinator_state: Option<Weak<State>>,
+    ) -> (Arc<Self>, watch::Receiver<bool>) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         (
             Arc::new(Self {
-                queued_items: Mutex::new(0),
-                terminal_error: Mutex::new(None),
+                state: Mutex::new(ForwarderHandleState::default()),
                 cancel_tx,
-                overflow_inbox: Mutex::new(VecDeque::new()),
                 overflow_notify: Notify::new(),
+                crawl_id,
+                source_partition,
+                source_run_id,
+                coordinator_state,
             }),
             cancel_rx,
         )
     }
 
+    #[cfg(test)]
+    fn new() -> (Arc<Self>, watch::Receiver<bool>) {
+        Self::for_target(
+            RunId::parse("test-forwarder-crawl").expect("invariant: valid test crawl id"),
+            0,
+            RunId::parse("test-forwarder-crawl-p0").expect("invariant: valid test run id"),
+            None,
+        )
+    }
+
     pub(super) fn pending_count(&self) -> usize {
-        *self.queued_items.lock()
+        let guard = self.state.lock();
+        if guard.closed { 0 } else { guard.queued_items }
     }
 
     pub(super) fn terminal_error(&self) -> Option<ForwardingIncompleteRecord> {
-        self.terminal_error.lock().clone()
+        self.state.lock().terminal_error.clone()
     }
 
     pub(super) fn is_finished(&self) -> bool {
-        self.cancel_tx.is_closed()
+        self.cancel_tx.is_closed() || self.state.lock().closed
     }
 
     pub(super) fn cancel(&self) {
         let _ = self.cancel_tx.send(true);
     }
 
+    fn build_incomplete_record(
+        &self,
+        reason: &str,
+        message: String,
+        undelivered_count: usize,
+        domains: BTreeSet<String>,
+    ) -> ForwardingIncompleteRecord {
+        ForwardingIncompleteRecord {
+            code: PARTITION_FORWARD_INCOMPLETE.to_owned(),
+            message,
+            source_partition: self.source_partition,
+            source_run_id: self.source_run_id.clone(),
+            undelivered_count: u64::try_from(undelivered_count.max(1)).unwrap_or(u64::MAX),
+            domains: domains.into_iter().collect(),
+            reason: reason.to_owned(),
+        }
+    }
+
+    fn record_on_coordinator(&self, record: ForwardingIncompleteRecord) {
+        if let Some(coord) = self.coordinator_state.as_ref().and_then(Weak::upgrade) {
+            coord.record_incomplete_forward(&self.crawl_id, record);
+        }
+    }
+
+    #[cfg(test)]
     fn note_enqueued(&self, count: usize) {
-        let mut q = self.queued_items.lock();
-        *q = q.saturating_add(count);
+        let mut guard = self.state.lock();
+        if !guard.closed {
+            guard.queued_items = guard.queued_items.saturating_add(count);
+        }
+    }
+
+    fn try_begin_enqueue(&self, items: &[ForwardedItem]) -> bool {
+        let newly_recorded = {
+            let mut guard = self.state.lock();
+            if !guard.closed {
+                guard.queued_items = guard.queued_items.saturating_add(items.len());
+                return true;
+            }
+            guard.queued_items = 0;
+            guard.overflow_inbox.clear();
+            if guard.terminal_error.is_none() {
+                let domains: BTreeSet<String> =
+                    items.iter().map(|i| i.domain_key.clone()).collect();
+                let record = self.build_incomplete_record(
+                    "forwarder_closed",
+                    format!(
+                        "forwarder task exited before {} link(s) could be queued",
+                        items.len()
+                    ),
+                    items.len(),
+                    domains,
+                );
+                guard.terminal_error = Some(record.clone());
+                Some(record)
+            } else {
+                None
+            }
+        };
+        if let Some(record) = newly_recorded {
+            self.record_on_coordinator(record);
+        }
+        false
     }
 
     fn note_resolved(&self, count: usize) {
-        let mut q = self.queued_items.lock();
-        *q = q.saturating_sub(count);
+        let mut guard = self.state.lock();
+        guard.queued_items = guard.queued_items.saturating_sub(count);
     }
 
     fn set_pending_count(&self, count: usize) {
-        *self.queued_items.lock() = count;
+        let mut guard = self.state.lock();
+        if !guard.closed {
+            guard.queued_items = count;
+        }
     }
 
     fn push_overflow_inbox(&self, items: Vec<ForwardedItem>) {
-        self.overflow_inbox.lock().extend(items);
-        self.overflow_notify.notify_one();
+        let mut should_cancel = false;
+        let mut should_notify = false;
+        let newly_recorded = {
+            let mut guard = self.state.lock();
+            if guard.closed {
+                guard.queued_items = 0;
+                guard.overflow_inbox.clear();
+                if guard.terminal_error.is_none() {
+                    let domains: BTreeSet<String> =
+                        items.iter().map(|i| i.domain_key.clone()).collect();
+                    let record = self.build_incomplete_record(
+                        "forwarder_closed",
+                        format!(
+                            "forwarder task exited before {} link(s) could be buffered",
+                            items.len()
+                        ),
+                        items.len(),
+                        domains,
+                    );
+                    guard.terminal_error = Some(record.clone());
+                    Some(record)
+                } else {
+                    None
+                }
+            } else if guard.overflow_inbox.len().saturating_add(items.len())
+                > MAX_OVERFLOW_INBOX_ITEMS
+            {
+                let mut domains: BTreeSet<String> = guard
+                    .overflow_inbox
+                    .iter()
+                    .map(|i| i.domain_key.clone())
+                    .collect();
+                domains.extend(items.iter().map(|i| i.domain_key.clone()));
+                let undelivered = guard.queued_items.max(items.len());
+                let record = self.build_incomplete_record(
+                    "overflow_inbox_full",
+                    format!(
+                        "forwarder overflow inbox exceeded {MAX_OVERFLOW_INBOX_ITEMS}-item cap with {undelivered} undelivered link(s)"
+                    ),
+                    undelivered,
+                    domains,
+                );
+                let rec = if guard.terminal_error.is_none() {
+                    guard.terminal_error = Some(record.clone());
+                    Some(record)
+                } else {
+                    None
+                };
+                guard.closed = true;
+                guard.queued_items = 0;
+                guard.overflow_inbox.clear();
+                should_cancel = true;
+                should_notify = true;
+                rec
+            } else {
+                guard.overflow_inbox.extend(items);
+                should_notify = true;
+                None
+            }
+        };
+        if let Some(record) = newly_recorded {
+            self.record_on_coordinator(record);
+        }
+        if should_cancel {
+            self.cancel();
+        }
+        if should_notify {
+            self.overflow_notify.notify_one();
+        }
+    }
+
+    fn fail_closed_post_exit(&self, items: Vec<ForwardedItem>) {
+        let newly_recorded = {
+            let mut guard = self.state.lock();
+            guard.closed = true;
+            guard.queued_items = 0;
+            guard.overflow_inbox.clear();
+            if guard.terminal_error.is_none() && !items.is_empty() {
+                let domains: BTreeSet<String> =
+                    items.iter().map(|i| i.domain_key.clone()).collect();
+                let record = self.build_incomplete_record(
+                    "forwarder_closed",
+                    format!(
+                        "forwarder task exited before {} link(s) could be sent",
+                        items.len()
+                    ),
+                    items.len(),
+                    domains,
+                );
+                guard.terminal_error = Some(record.clone());
+                Some(record)
+            } else {
+                None
+            }
+        };
+        if let Some(record) = newly_recorded {
+            self.record_on_coordinator(record);
+        }
     }
 
     fn take_overflow_inbox(&self) -> Vec<ForwardedItem> {
-        let mut guard = self.overflow_inbox.lock();
-        guard.drain(..).collect()
+        let mut guard = self.state.lock();
+        guard.overflow_inbox.drain(..).collect()
     }
 
     fn record_terminal(&self, record: ForwardingIncompleteRecord) {
-        *self.terminal_error.lock() = Some(record);
-        *self.queued_items.lock() = 0;
+        let mut guard = self.state.lock();
+        if guard.terminal_error.is_none() {
+            guard.terminal_error = Some(record);
+        }
+        guard.closed = true;
+        guard.queued_items = 0;
+        guard.overflow_inbox.clear();
+    }
+
+    fn mark_exited_on_drop(&self) {
+        if let Some(mut guard) = self.state.lock_on_drop() {
+            guard.closed = true;
+            guard.queued_items = 0;
+            guard.overflow_inbox.clear();
+        }
     }
 }
 
@@ -249,22 +478,25 @@ impl PartitionRouter for LivePartitionRouter {
         if items.is_empty() {
             return;
         }
-        self.handle.note_enqueued(items.len());
+        if !self.handle.try_begin_enqueue(&items) {
+            return;
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             match self.outbound.try_send(items) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(items)) => {
                     // On an inline runtime we cannot block inside `forward`;
-                    // hand to the forwarder's overflow inbox so the task
-                    // spills/enqueues them without dropping any item (#4478).
+                    // hand to the bounded overflow inbox (failing closed when
+                    // full) so the task spills/enqueues without unbounded
+                    // growth or silent drops (#4478).
                     self.handle.push_overflow_inbox(items);
                 }
                 Err(mpsc::error::TrySendError::Closed(items)) => {
-                    self.handle.push_overflow_inbox(items);
+                    self.handle.fail_closed_post_exit(items);
                 }
             }
         } else if let Err(mpsc::error::SendError(items)) = self.outbound.blocking_send(items) {
-            self.handle.push_overflow_inbox(items);
+            self.handle.fail_closed_post_exit(items);
         }
     }
 
@@ -1129,6 +1361,41 @@ fn is_cancelled(starter: &TaskStarter, cancel_rx: &watch::Receiver<bool>) -> boo
     starter.is_cancelled() || *cancel_rx.borrow()
 }
 
+async fn forward_existing_terminal_to_lead(
+    crawl_id: &RunId,
+    peer: &Arc<dyn GroupPeer>,
+    state: Option<&Arc<State>>,
+    record: ForwardingIncompleteRecord,
+) {
+    if let Some(state) = state {
+        state.record_incomplete_forward(crawl_id, record.clone());
+    }
+    let payload = serde_json::to_value(ReportIncompleteForwardRequest {
+        crawl_id: crawl_id.clone(),
+        record,
+    })
+    .expect("invariant: ReportIncompleteForwardRequest encodes");
+    let _ = peer
+        .call_lead_extension(PEER_REPORT_INCOMPLETE_FORWARD.to_owned(), payload)
+        .await;
+}
+
+async fn handle_cancelled_drain(
+    outbox: &mut ForwardOutbox,
+    detail: String,
+    ctx: &ForwarderDrainContext<'_>,
+) -> DrainOutcome {
+    if let Some(existing) = ctx.handle.terminal_error() {
+        forward_existing_terminal_to_lead(&ctx.target.crawl_id, ctx.peer, ctx.state, existing)
+            .await;
+        return DrainOutcome::TerminalIncomplete;
+    }
+    if outbox.has_unacked() {
+        report_incomplete_outcome(outbox, "cancelled", detail, ctx).await;
+    }
+    DrainOutcome::Cancelled
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "single forwarder drain loop coordinating batch send, 3-streak ownership refresh under deadline, local reclassification, spill refill, and cancellation"
@@ -1148,19 +1415,15 @@ pub(super) async fn drain_outbound_windows(
 
     loop {
         if is_cancelled(ctx.starter, ctx.cancel_rx) {
-            if outbox.has_unacked() {
-                report_incomplete_outcome(
-                    outbox,
-                    "cancelled",
-                    format!(
-                        "forwarding cancelled with {} undelivered link(s)",
-                        outbox.total_unacked_count()
-                    ),
-                    ctx,
-                )
-                .await;
-            }
-            return DrainOutcome::Cancelled;
+            return handle_cancelled_drain(
+                outbox,
+                format!(
+                    "forwarding cancelled with {} undelivered link(s)",
+                    outbox.total_unacked_count()
+                ),
+                ctx,
+            )
+            .await;
         }
 
         let map = Arc::clone(&ctx.target.map.read());
@@ -1244,9 +1507,8 @@ pub(super) async fn drain_outbound_windows(
             let rpc_outcome = tokio::select! {
                 () = ctx.starter.cancelled() => {
                     outbox.fail_in_flight(target);
-                    report_incomplete_outcome(
+                    return handle_cancelled_drain(
                         outbox,
-                        "cancelled",
                         format!(
                             "forwarding cancelled while {} link(s) awaited acknowledgement",
                             outbox.total_unacked_count()
@@ -1254,14 +1516,12 @@ pub(super) async fn drain_outbound_windows(
                         ctx,
                     )
                     .await;
-                    return DrainOutcome::Cancelled;
                 }
                 changed = ctx.cancel_rx.changed() => {
                     if changed.is_err() || *ctx.cancel_rx.borrow() {
                         outbox.fail_in_flight(target);
-                        report_incomplete_outcome(
+                        return handle_cancelled_drain(
                             outbox,
-                            "cancelled",
                             format!(
                                 "forwarding cancelled while {} link(s) awaited acknowledgement",
                                 outbox.total_unacked_count()
@@ -1269,7 +1529,6 @@ pub(super) async fn drain_outbound_windows(
                             ctx,
                         )
                         .await;
-                        return DrainOutcome::Cancelled;
                     }
                     continue;
                 }
@@ -1383,10 +1642,20 @@ pub(super) async fn drain_outbound_windows(
             }
             tokio::select! {
                 () = ctx.starter.cancelled() => {
-                    if outbox.has_unacked() {
-                        report_incomplete_outcome(
+                    return handle_cancelled_drain(
+                        outbox,
+                        format!(
+                            "forwarding cancelled during retry backoff with {} undelivered link(s)",
+                            outbox.total_unacked_count()
+                        ),
+                        ctx,
+                    )
+                    .await;
+                }
+                changed = ctx.cancel_rx.changed() => {
+                    if changed.is_err() || *ctx.cancel_rx.borrow() {
+                        return handle_cancelled_drain(
                             outbox,
-                            "cancelled",
                             format!(
                                 "forwarding cancelled during retry backoff with {} undelivered link(s)",
                                 outbox.total_unacked_count()
@@ -1394,24 +1663,6 @@ pub(super) async fn drain_outbound_windows(
                             ctx,
                         )
                         .await;
-                    }
-                    return DrainOutcome::Cancelled;
-                }
-                changed = ctx.cancel_rx.changed() => {
-                    if changed.is_err() || *ctx.cancel_rx.borrow() {
-                        if outbox.has_unacked() {
-                            report_incomplete_outcome(
-                                outbox,
-                                "cancelled",
-                                format!(
-                                    "forwarding cancelled during retry backoff with {} undelivered link(s)",
-                                    outbox.total_unacked_count()
-                                ),
-                                ctx,
-                            )
-                            .await;
-                        }
-                        return DrainOutcome::Cancelled;
                     }
                 }
                 () = ctx.clock.sleep(FORWARD_RETRY_DELAY) => {}
@@ -1432,9 +1683,16 @@ struct ForwarderTask {
 
 async fn run_forwarder_task(
     task: ForwarderTask,
-    mut rx: mpsc::Receiver<Vec<ForwardedItem>>,
+    rx: mpsc::Receiver<Vec<ForwardedItem>>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
+    // Drop order: `rx` is declared after `_exit_guard`, so on any return or
+    // unwind `rx` closes first and `_exit_guard` then marks the handle closed
+    // and resets `queued_items = 0` under one mutex.
+    let _exit_guard = ForwarderExitGuard {
+        handle: Arc::clone(&task.handle),
+    };
+    let mut rx = rx;
     let initial_map = Arc::clone(&task.target.map.read());
     let (mut outbox, recovered_local) = ForwardOutbox::open_or_recover(
         task.target.run_folder.as_deref(),
@@ -1470,9 +1728,29 @@ async fn run_forwarder_task(
     }
     loop {
         let pending_items = tokio::select! {
-            () = task.starter.cancelled() => return,
+            () = task.starter.cancelled() => {
+                if let Some(existing) = task.handle.terminal_error() {
+                    forward_existing_terminal_to_lead(
+                        &task.target.crawl_id,
+                        &task.peer,
+                        task.state.as_ref(),
+                        existing,
+                    )
+                    .await;
+                }
+                return;
+            }
             changed = cancel_rx.changed() => {
                 if changed.is_err() || *cancel_rx.borrow() {
+                    if let Some(existing) = task.handle.terminal_error() {
+                        forward_existing_terminal_to_lead(
+                            &task.target.crawl_id,
+                            &task.peer,
+                            task.state.as_ref(),
+                            existing,
+                        )
+                        .await;
+                    }
                     return;
                 }
                 continue;
@@ -1530,7 +1808,12 @@ pub(super) fn spawn_forwarder(
     context: &CallContext,
 ) -> (Arc<LivePartitionRouter>, Arc<ForwarderHandle>) {
     let (tx, rx) = mpsc::channel::<Vec<ForwardedItem>>(FORWARDER_CHANNEL_CAPACITY);
-    let (handle, cancel_rx) = ForwarderHandle::new();
+    let (handle, cancel_rx) = ForwarderHandle::for_target(
+        target.crawl_id.clone(),
+        target.local_partition,
+        target.local_run_id.clone(),
+        state.as_ref().map(Arc::downgrade),
+    );
     let router = Arc::new(LivePartitionRouter {
         local_partition: target.local_partition,
         member_name: peer.member_name().to_owned(),
@@ -2144,5 +2427,108 @@ mod tests {
         assert_eq!(mode.to_ascii_lowercase(), "wal");
         let (recovered, _) = ForwardOutbox::open_or_recover(Some(env.folder()), policy, &map, 0);
         assert_eq!(recovered.total_unacked_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn overflow_inbox_cap_fails_closed_with_partition_forward_incomplete() {
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-cap-p0"),
+                slot(1, "part-1", "fwd-cap-p1"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+        // Channel of capacity 1 with unconsumed receiver so the 2nd send overflows.
+        let (tx, _rx) = mpsc::channel(1);
+        let (handle, _cancel_rx) = ForwarderHandle::new();
+        let router = LivePartitionRouter {
+            local_partition: 0,
+            member_name: "part-0".to_owned(),
+            map: Arc::new(RwLock::new(Arc::new(map))),
+            domain_keys: Arc::new(DomainKeys::default()),
+            outbound: tx,
+            handle: Arc::clone(&handle),
+            active_fetches: Mutex::new(BTreeMap::new()),
+        };
+
+        // Fill the 1-slot channel.
+        router.forward(forwarded_items(1, "beta.test", 1));
+        // Push 4096 items into overflow inbox (at cap, not yet failed).
+        router.forward(forwarded_items(4096, "beta.test", 1));
+        assert!(handle.terminal_error().is_none());
+        // Pushing 1 more item exceeds MAX_OVERFLOW_INBOX_ITEMS (4096) and must fail closed.
+        router.forward(forwarded_items(1, "beta.test", 1));
+
+        let err = handle
+            .terminal_error()
+            .expect("overflow past 4096 must fail closed with partition_forward_incomplete");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
+        assert_eq!(err.reason, "overflow_inbox_full");
+        assert!(err.undelivered_count >= 4097);
+        assert_eq!(err.domains, vec!["beta.test".to_owned()]);
+        assert_eq!(
+            handle.pending_count(),
+            0,
+            "failed-closed handle must clear pending_count so run.report never hangs"
+        );
+        assert!(handle.take_overflow_inbox().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forward_after_forwarder_exit_never_bumps_pending_count_or_overflow() {
+        let mut map = test_map(
+            1,
+            vec![
+                slot(0, "part-0", "fwd-closed-p0"),
+                slot(1, "part-1", "fwd-closed-p1"),
+            ],
+        );
+        map.domain_overrides.insert("beta.test".to_owned(), 1);
+        let (tx, rx) = mpsc::channel(2);
+        let (handle, _cancel_rx) = ForwarderHandle::new();
+        let router = Arc::new(LivePartitionRouter {
+            local_partition: 0,
+            member_name: "part-0".to_owned(),
+            map: Arc::new(RwLock::new(Arc::new(map))),
+            domain_keys: Arc::new(DomainKeys::default()),
+            outbound: tx,
+            handle: Arc::clone(&handle),
+            active_fetches: Mutex::new(BTreeMap::new()),
+        });
+        drop(rx);
+
+        // 1. Async runtime path (`try_send -> Closed`).
+        router.forward(forwarded_items(3, "beta.test", 1));
+        assert_eq!(
+            handle.pending_count(),
+            0,
+            "Closed send must not bump pending_count"
+        );
+        assert!(
+            handle.take_overflow_inbox().is_empty(),
+            "Closed send must not append to overflow_inbox"
+        );
+        let err = handle
+            .terminal_error()
+            .expect("post-exit send must surface terminal error");
+        assert_eq!(err.code, PARTITION_FORWARD_INCOMPLETE);
+
+        // 2. Non-Tokio thread path (`blocking_send -> SendError`).
+        let router_bg = Arc::clone(&router);
+        std::thread::spawn(move || {
+            router_bg.forward(forwarded_items(2, "beta.test", 1));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(
+            handle.pending_count(),
+            0,
+            "SendError on blocking_send must not bump pending_count"
+        );
+        assert!(
+            handle.take_overflow_inbox().is_empty(),
+            "SendError on blocking_send must not append to overflow_inbox"
+        );
     }
 }

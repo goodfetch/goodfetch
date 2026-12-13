@@ -1,10 +1,10 @@
-> **Archived.** `rnd/` is frozen R&D material, kept for inspiration only (ADR 0032). Nothing in it is an adopted term or decision, only broken links are ever edited, and its lab CI (`pnpm lab ci`) runs only when `rnd/` changes and is never a required check. The Products' decisions live in `docs/adr/`.
+> **Archived.** `rnd/` is frozen R&D material, kept for inspiration only (ADR 0032). Nothing in it is an adopted term or decision, only broken links are ever edited, and its lab CI (`pnpm lab ci`) runs only when `rnd/` changes and is never a required check. The Products' decisions live in `docs/adr/`. The sourced research archive and consolidated anti-bot reference wiki formerly under `rnd/research/` moved to the private repository `goodfetch/research` (#4594).
 
 # Goodfetch — final R&D report
 
 **Date:** October 10, 2026. **Status:** post-test report. **Final decision:** project owner.
 
-This folder gathers everything that was used to **choose** Goodfetch's architecture and stack: the proposals written before testing, the R&D plan, the proposed ADRs, the sourced research and the lab that measured each choice.
+This folder gathers everything that was used to **choose** Goodfetch's architecture and stack: the proposals written before testing, the R&D plan, the proposed ADRs, and the lab that measured each choice (the sourced research formerly under `rnd/research/` now lives in private `goodfetch/research`).
 
 Nothing in this report is a hand-written figure: each result points to a run in the [ledger](lab/ledger/results-ledger.json), to a computed verdict ([`lab/verdicts/`](lab/verdicts/)) or to a dated report ([`lab/reports/`](lab/reports/)).
 
@@ -312,7 +312,7 @@ All durations come from a Mac M3 Max (macOS 27). None is publishable as is.
 | Extraction by blocks | 7 page types = 7 blocks | Decided by the per-page analysis | Already done |
 | All durations | Mac, not bare-metal Linux | Design decisions only | Reference host ([preparation](plan/reference-host.md)) |
 | Firecracker | No KVM | Container pool | Linux with KVM |
-| Requested segment, pricing, priorities, sinks | Desk research only | None | Interviews ([kit](research/market-and-cloud/)) |
+| Requested segment, pricing, priorities, sinks | Desk research only | None | Interviews (kit in private `goodfetch/research`: `market-and-cloud/`) |
 | Stealth profile | Out of scope | None | Owner's decision and work |
 
 ---
@@ -339,5 +339,5 @@ These are lab defects found along the way, all fixed. To keep in mind going forw
 | [`proposals/`](proposals/) | Pre-test proposals: [proposal](proposals/proposition-goodfetch.md), [architecture](proposals/architecture.md), [API](proposals/api.md), [product design](proposals/product-design.md), [documentation plan](proposals/documentation-plan.md), [console mockup](proposals/design/goodfetch-console.html) | Historical, written before the tests |
 | [`plan/`](plan/) | [R&D plan](plan/rd-plan.md), [reference host](plan/reference-host.md) | Phases P0 to P9 |
 | [`adr/`](adr/) | **Proposed** ADRs: [0001 language](adr/0001-runtime-language.md), [0002 access and identity](adr/0002-access-identity-stealth.md), [0003 sessions](adr/0003-session-model.md) | R&D drafts, not adopted |
-| [`research/`](research/) | Sourced research ([index](research/README.md)) and [market track](research/market-and-cloud/) | Dated sources |
+| `research/` *(moved)* | Sourced research index, 8 domain folders, and consolidated anti-bot reference wiki | Moved to private `goodfetch/research` (#4594) |
 | [`lab/`](lab/) | Test harness: engine, lanes, fixtures and oracles, [decisions](lab/decisions/), [ledger](lab/ledger/), [verdicts](lab/verdicts/), [reports](lab/reports/); usage guide in [`lab/README.md`](lab/README.md) | Executable from `rnd/lab` |

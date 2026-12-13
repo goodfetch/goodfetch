@@ -353,3 +353,5 @@ Decided in [Crawl definition and handler context](https://github.com/goodfetch/g
     > Amended by [ADR 0105](0105-a-programs-tests-replay-a-response-recording-in-a-test-engine-that-reaches-no-site.md): a test builds no `CrawlContext`; `runHandler` builds it from a saved document and runs the handler.
   - [Effects a program declares in code](https://github.com/goodfetch/goodfetch/issues/500) (ADR 0106): a declared Effect must be checked rather than repeated, since a handler re-runs on a retry, an escalation, a sample comparison and a lost lease.
   - **Merge order.** ADR 0092 merged first and carries this ADR's note under its "Amends ADR 0083" item: `session.source`, `session.http_credentials`, `session.recovery.human_pause`, `session.page_check` and `secrets.*` are also set on a Label. Links to ADRs on `main` become relative.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

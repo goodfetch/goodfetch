@@ -47,3 +47,5 @@ Decided in [Parallel implementations of one contract have no rule that their sha
 
 - **`STYLE.md`.** Design states the rule beside "a trait only where two adapters exist".
 - **ADR 0037.** Every area follows this ADR, as it follows ADRs 0126 and 0127, since any area may build several implementations of a contract: Secret providers (area 4) and Notification channels (area 11) among them. Areas 3, 5, 6, 7 and 9 also list it in their rows. Each spec names its drivers and primitives.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

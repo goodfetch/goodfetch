@@ -275,3 +275,5 @@ These rules resolve the earlier notes on [batch visibility and recovery](https:/
 - **Comparisons.** The former unset domain cap predates #1499. The defaults are one in flight per domain key and one second between starts, subject to site requirements. Distinguish ordinary pacing, Default work with a disclosed pacing override and Matched work. ADR 0140’s November amendment keeps competitive ratios in the report.
 
 > Amendment (2026-12-13, [ADR 0025](0025-benchmark-per-verified-result-on-the-proving-ground.md) 2026-11-30): `just compare` cited in the historical notes above has been retired and replaced by `just bench compare` in `goodfetch-bench/`.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

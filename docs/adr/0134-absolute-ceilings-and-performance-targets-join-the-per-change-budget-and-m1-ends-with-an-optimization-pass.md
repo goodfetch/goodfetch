@@ -182,3 +182,5 @@ Both scenarios run in the Release suite on every OS, are checked by a ratio so t
 > - **Affine cost scaling `C(N) = a + b*N`:** per-unit counted work and memory ceilings model fixed startup overhead `a` separately from marginal per-unit slope `b` (`C(N) = a + b*N`), replacing flat averages distorted by small-`N` fixed costs.
 >
 > Amendment (2026-12-13, [ADR 0025](0025-benchmark-per-verified-result-on-the-proving-ground.md) 2026-11-30): `just compare` and `just compare-spider` referenced throughout the historical notes above have been retired and replaced by `just bench compare` in the unified Rust harness (`goodfetch-bench/`).
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

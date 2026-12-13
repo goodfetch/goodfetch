@@ -154,3 +154,5 @@ The 3 MB "tray binary" target of the grilling assumed a binary holding only the 
 - **ADR 0060.** The Kennel's socket opening carries an `#[expect]` naming this ADR. A toolkit's internal threads do not trip the lints.
 - **Glossary.** **Kennel** and **Desktop notice** are defined.
 - **Throwaway build.** The build that checked this design is kept on a throwaway branch, out of `main`, linked from [#1915](https://github.com/goodfetch/goodfetch/issues/1915).
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -185,3 +185,5 @@ The not-added reasons of ADR 0093 gain `invalid_url`, `max_url_length`, `max_pat
 - **The Proving ground** gains the pages these cases need, beside ADR 0025's crawler traps and duplicate URLs: a hash-routed app, a faceted listing whose robots.txt disallows its facet parameters, a relative-link loop on a host answering 200 for any path, a host where `/a` and `/a/` and `www.` and the bare host serve different pages, and a sitemap cross-submitted from another host's robots.txt.
 - **The pitfall catalog.** Rows U02, U05, U06, U07, U09, U10 and U20 close as Handled, each citing this ADR and its `TESTING.md` cases.
 - **The `prototype/sdk-api` sketch** holds the four reasons, the four settings and the `equivalent_form` learned rule in each language.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

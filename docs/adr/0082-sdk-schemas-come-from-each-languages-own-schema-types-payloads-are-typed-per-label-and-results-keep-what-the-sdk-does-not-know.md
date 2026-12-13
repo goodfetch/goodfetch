@@ -91,3 +91,5 @@ ADR 0079 decided how unknown codes, outcome kinds and enum values are kept. For 
 - **`GLOSSARY.md`** gains **Label** and **Payload**.
 - **Area 3 (Engine runtime)** builds the schema hash in the Checkpoint and the refused resume. **Area 6 (Collection)** builds typed Datasets, Payload storage and the size cap. **Area 9 (AI and agent)** builds the validation callback inside ADR 0012's retry loop. **Area 11 (Client surfaces)** builds each language's schema input, the typed Label handle, tolerant results and the error classes. Each lists this ADR.
 - **The `prototype/sdk-api` sketch** holds this ADR's signatures in its `data` files for each language, with provisional `extract`, `enqueue` and `push` signatures in its snippets until their tickets decide them. The concurrency sketch's placeholder `Record` takes its Dataset's type once Crawl output in code decides how Records are read.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -128,3 +128,5 @@ Scenario 08 asks a crawl to "stop all model use once the crawl has spent a set a
 Preserve known attempts, measurements and per-model amounts on results, errors and aggregates. Mark incomplete coverage explicitly. If a sent attempt ends before its counts arrive and the next reports 120 tokens, the two attempts have 120 known tokens with incomplete coverage. Keep the total list-price estimate unknown when it cannot be computed. A known zero stays zero. Show a conservative charge against a Limit separately. A Reservation alone proves neither dispatch nor measured Usage.
 
 Keep `model_unavailable` reasons open and an optional relative wait in whole milliseconds. That wait grants no new permission. Exhausted funds or withdrawn authority preclude automatic retry.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

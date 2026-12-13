@@ -268,3 +268,5 @@ Crawlee 4, unreleased, now keeps the same request manager across repeated `run()
 - **Other tickets of the map.**
   - [Effects a program declares in code](https://github.com/goodfetch/goodfetch/issues/500) (ADR 0106): a resume re-runs program code. A Collie program runs again from its top in the same Run, a crawl's requests that were in flight run again, and `retryFailed` re-runs failed requests' handlers, so a declared Effect is checked rather than repeated in each; a Run that `startedAs` `ended` runs nothing.
   - [API sketch: type-checked stubs and golden scenarios](https://github.com/goodfetch/goodfetch/issues/483): every scenario that opens a Run ends it with `finish()`, and scenario 07 is a start with an ID, `retryFailed()` and `finish()`.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

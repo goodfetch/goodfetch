@@ -242,3 +242,5 @@ A Feature with an entry in `features/exceptions.toml` is **excepted**, by its ev
   > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console, so what this says of the Console ends; the rest stands.
 
 > Corrected on 2026-10-19 in [#370](https://github.com/goodfetch/goodfetch/issues/370): the coverage and in-diff mutation jobs start only while the month's count is below 550 minutes, so a run that starts just below can pass 550 by up to its timeout; they leave ADR 0064's expected 450 minutes to its own runs, rather than never taking them.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

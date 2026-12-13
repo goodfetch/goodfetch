@@ -125,6 +125,7 @@ pub fn parse_smaps_rollup(raw: &str) -> MemorySample {
         phys_footprint_bytes: Metric::Unsupported,
         private_working_set_bytes: Metric::Unsupported,
         max_rss_bytes: Metric::NotApplicable,
+        idle_memory_bytes: Metric::NotApplicable,
     }
 }
 

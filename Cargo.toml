@@ -476,6 +476,8 @@ tempfile = { version = "3.27.0", default-features = false }
 # `.goodfetchignore` files leave out in gitignore's syntax (issue 1663).
 ignore = { version = "0.4.35", default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+# Pinned o200k_base BPE tokenizer for deterministic MCP tools/list token caps (#4708).
+tiktoken-rs = { version = "0.12.1", default-features = false }
 # rcgen's dates; the Proving ground's leaf certificates are dated from its
 # clock, and a Daemon group's from the engine's.
 time = { version = "0.3.55", default-features = false, features = ["std"] }

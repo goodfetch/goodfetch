@@ -19,14 +19,19 @@ use rmcp::model::{
 };
 use serde_json::{Map, Value};
 
+/// Compact JSON wire serialization of a `tools/list` response for `tools`
+/// (ADR 0065, ADR 0071, #1360, #4708).
+#[must_use]
+pub fn tools_list_wire_json(tools: &[Tool]) -> String {
+    let payload = ListToolsResult::with_all_items(tools.to_vec());
+    serde_json::to_string(&payload).expect("invariant: ListToolsResult serializes")
+}
+
 /// Compact JSON wire byte count of a `tools/list` response for `tools`
 /// (ADR 0065, ADR 0071, issue 1360).
 #[must_use]
 pub fn tools_list_wire_bytes(tools: &[Tool]) -> usize {
-    let payload = ListToolsResult::with_all_items(tools.to_vec());
-    serde_json::to_vec(&payload)
-        .expect("invariant: ListToolsResult serializes")
-        .len()
+    tools_list_wire_json(tools).len()
 }
 
 /// Compact JSON wire byte count of a `tools/call` [`CallToolResult`]
@@ -150,12 +155,19 @@ pub fn error_tool_result(error: &ErrorObject, operation: Option<&str>) -> CallTo
 /// Formats a successful engine result as an MCP [`CallToolResult`] carrying
 /// `structuredContent` (`snake_case`), its JSON serialized as text for hosts
 /// without structure, and an image content block when the result carries a
-/// screenshot (ADR 0070, #1359).
+/// screenshot (ADR 0070, #1359, #4708).
+///
+/// Raw base64 image payloads are stripped from both `ContentBlock::text` and
+/// `structuredContent`, keeping both as valid compact JSON objects carrying
+/// `bytes`, `mime_type`, `omitted_base64: true`, and optional `resource_uri`,
+/// while `ContentBlock::image` carries the sole intact base64 copy. Failed
+/// captures never project an image block or leak raw image bytes into JSON.
 #[must_use]
-pub fn success_tool_result(value: Value) -> CallToolResult {
+pub fn success_tool_result(mut value: Value) -> CallToolResult {
+    let screenshot = extract_and_strip_screenshot(&mut value);
     let json_text = serde_json::to_string(&value).expect("invariant: JSON value serializes");
     let mut content = vec![ContentBlock::text(json_text)];
-    if let Some((data, mime_type)) = extract_screenshot(&value) {
+    if let Some((data, mime_type)) = screenshot {
         content.push(ContentBlock::image(data, mime_type));
     }
     let mut result = CallToolResult::success(content);
@@ -163,32 +175,223 @@ pub fn success_tool_result(value: Value) -> CallToolResult {
     result
 }
 
-/// Extracts base64 screenshot `(data, mime_type)` if the result carries one.
-fn extract_screenshot(value: &Value) -> Option<(String, String)> {
-    let object = value.as_object()?;
-    if let Some((data, mime)) = image_fields(object) {
-        return Some((data, mime));
+/// Verifies that neither `ContentBlock::text` nor `structuredContent` carries
+/// raw inline base64 image bytes (a `data:image/...;base64,` URI or an image
+/// object still holding `data`/`base64`).
+///
+/// # Errors
+///
+/// Returns a diagnostic message describing the first inline base64 violation.
+pub fn verify_zero_inline_base64_in_json(result: &CallToolResult) -> Result<(), String> {
+    for (idx, block) in result.content.iter().enumerate() {
+        if let Some(text) = block.as_text() {
+            if text.text.contains("data:image/") && text.text.contains(";base64,") {
+                return Err(format!(
+                    "content[{idx}] text block contains an inline data:image base64 URI"
+                ));
+            }
+            if let Ok(parsed) = serde_json::from_str::<Value>(&text.text) {
+                check_value_for_inline_image_base64(&parsed, &format!("content[{idx}].text"))?;
+            }
+        }
     }
-    if let Some(nested) = object.get("screenshot").and_then(Value::as_object) {
-        return image_fields(nested);
+    if let Some(structured) = result.structured_content.as_ref() {
+        check_value_for_inline_image_base64(structured, "structuredContent")?;
+    }
+    Ok(())
+}
+
+fn check_value_for_inline_image_base64(value: &Value, path: &str) -> Result<(), String> {
+    match value {
+        Value::String(s) => {
+            if s.contains("data:image/") && s.contains(";base64,") {
+                return Err(format!("{path} contains an inline data:image base64 URI"));
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for (idx, item) in items.iter().enumerate() {
+                check_value_for_inline_image_base64(item, &format!("{path}[{idx}]"))?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            let is_image_obj = map
+                .get("mime_type")
+                .or_else(|| map.get("content_type"))
+                .and_then(Value::as_str)
+                .is_some_and(|mime| mime.starts_with("image/"))
+                || map.get("omitted_base64").and_then(Value::as_bool) == Some(true);
+            if is_image_obj {
+                for key in ["data", "base64"] {
+                    if map
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        return Err(format!(
+                            "{path}.{key} retains raw base64 image payload in JSON projection"
+                        ));
+                    }
+                }
+            }
+            for (k, v) in map {
+                check_value_for_inline_image_base64(v, &format!("{path}.{k}"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Extracts base64 screenshot `(data, mime_type)` and strips raw base64 fields
+/// in place, leaving a compact JSON summary (`bytes`, `mime_type`,
+/// `omitted_base64: true`, and any existing `resource_uri`).
+fn extract_and_strip_screenshot(value: &mut Value) -> Option<(String, String)> {
+    let object = value.as_object_mut()?;
+    if is_failed_capture(object) {
+        strip_failed_capture_fields(object);
+        if let Some(nested) = object.get_mut("screenshot").and_then(Value::as_object_mut) {
+            strip_raw_capture_fields(nested);
+        }
+        return None;
+    }
+    if let Some(extracted) = strip_image_fields(object) {
+        return Some(extracted);
+    }
+    if let Some(nested) = object.get_mut("screenshot").and_then(Value::as_object_mut) {
+        if is_failed_capture(nested) {
+            strip_raw_capture_fields(nested);
+            return None;
+        }
+        return strip_image_fields(nested);
     }
     None
 }
 
-fn image_fields(object: &Map<String, Value>) -> Option<(String, String)> {
+fn is_failed_capture(object: &Map<String, Value>) -> bool {
+    object.get("ok").and_then(Value::as_bool) == Some(false)
+        || object.get("failed").and_then(Value::as_bool) == Some(true)
+        || object.get("error").is_some_and(|v| !v.is_null())
+}
+
+fn has_image_mime(object: &Map<String, Value>) -> bool {
+    object
+        .get("mime_type")
+        .or_else(|| object.get("content_type"))
+        .and_then(Value::as_str)
+        .is_some_and(|mime| mime.starts_with("image/"))
+}
+
+fn is_inline_data_image_uri(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.contains("data:image/") && s.contains(";base64,"))
+}
+
+fn strip_failed_capture_fields(object: &mut Map<String, Value>) {
+    if has_image_mime(object) {
+        strip_raw_capture_fields(object);
+        return;
+    }
+    for key in ["data", "base64"] {
+        if object.get(key).is_some_and(is_inline_data_image_uri) {
+            object.remove(key);
+        }
+    }
+}
+
+fn strip_raw_capture_fields(object: &mut Map<String, Value>) {
+    object.remove("data");
+    object.remove("base64");
+}
+
+fn strip_image_fields(object: &mut Map<String, Value>) -> Option<(String, String)> {
     let mime = object
         .get("mime_type")
         .or_else(|| object.get("content_type"))
-        .and_then(Value::as_str)?;
-    if !mime.starts_with("image/") {
-        return None;
-    }
-    let data = object
+        .and_then(Value::as_str)
+        .filter(|m| m.starts_with("image/"))?
+        .to_owned();
+
+    let has_data = object
         .get("data")
-        .or_else(|| object.get("base64"))
-        .and_then(Value::as_str)?;
-    if data.is_empty() {
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    let has_base64 = object
+        .get("base64")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_data && !has_base64 {
         return None;
     }
-    Some((data.to_owned(), mime.to_owned()))
+
+    let removed_data = object.remove("data").and_then(|v| match v {
+        Value::String(s) if !s.is_empty() => Some(s),
+        _ => None,
+    });
+    let removed_base64 = object.remove("base64").and_then(|v| match v {
+        Value::String(s) if !s.is_empty() => Some(s),
+        _ => None,
+    });
+    let data = removed_data.or(removed_base64)?;
+
+    let decoded_bytes = decoded_base64_byte_len(&data);
+    object.insert("mime_type".to_owned(), Value::String(mime.clone()));
+    object.insert("bytes".to_owned(), Value::Number(decoded_bytes.into()));
+    object.insert("omitted_base64".to_owned(), Value::Bool(true));
+
+    Some((data, mime))
+}
+
+fn decoded_base64_byte_len(data: &str) -> u64 {
+    let mut symbols: usize = 0;
+    let mut padding: usize = 0;
+    let mut valid_base64 = true;
+
+    for byte in data.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            padding += 1;
+            if padding > 2 {
+                valid_base64 = false;
+            }
+            continue;
+        }
+        if padding > 0
+            || !matches!(
+                byte,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'-' | b'_'
+            )
+        {
+            valid_base64 = false;
+        }
+        symbols += 1;
+    }
+
+    let total = symbols + padding;
+    if total == 0 {
+        return 0;
+    }
+    if valid_base64 && padding > 0 && total.is_multiple_of(4) {
+        // Every 4 padded base64 bytes decode to 3 bytes minus trailing `=` padding.
+        return u64::try_from((total / 4) * 3 - padding).unwrap_or(u64::MAX);
+    }
+    if valid_base64 && padding == 0 {
+        let tail = match symbols % 4 {
+            0 => Some(0),
+            2 => Some(1),
+            3 => Some(2),
+            _ => None,
+        };
+        if let Some(tail) = tail {
+            return u64::try_from((symbols / 4) * 3 + tail).unwrap_or(u64::MAX);
+        }
+    }
+    u64::try_from(data.len())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(3)
+        / 4
 }

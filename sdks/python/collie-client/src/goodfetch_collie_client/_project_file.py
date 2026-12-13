@@ -31,19 +31,16 @@ from goodfetch_collie_client.generated.errors import (
     FormatVersionUnsupportedError,
     SettingInvalidError,
 )
-from goodfetch_collie_client.generated.models import (
-    ProjectSettings,
-    SettingLimit,
-    SettingsLayer,
-)
 from goodfetch_collie_client.handle import NotGiven
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
+    from goodfetch_collie_client.generated.models import ProjectSettings
+
 __all__ = ["ConnectTimeout", "ProjectFile", "ProjectTimeout", "read_project"]
 
-_LAYER = SettingsLayer.project_configuration
+_LAYER = "project_configuration"
 """The layer a project file's values and refusals are at."""
 
 _TIMEOUT_CONNECT = "timeout.connect"
@@ -126,6 +123,8 @@ def read_project(
     if file is None:
         return None
     settings = _project_settings(file, _read(file))
+    from goodfetch_collie_client.generated.models import ProjectSettings
+
     carried = ProjectSettings(path=file, settings=_json_table(file, settings))
     return ProjectFile(
         carried, _connect_timeout_of(file, _nested(settings, _TIMEOUT_CONNECT))
@@ -343,11 +342,17 @@ def _connect_timeout_of(file: str, value: object | None) -> ProjectTimeout | Non
         "remove it for 30 s"
     )
     shown = _json_value(file, value)
+    from goodfetch_collie_client.generated.models import SettingLimit, SettingsLayer
+
     raise SettingInvalidError(
         f"The project file's `{_TIMEOUT_CONNECT}`, {json.dumps(shown)}: {reason}; "
         f"{fix}.",
         fix=fix,
-        limit=SettingLimit(key=_TIMEOUT_CONNECT, value=shown, layer=_LAYER),
+        limit=SettingLimit(
+            key=_TIMEOUT_CONNECT,
+            value=shown,
+            layer=SettingsLayer.project_configuration,
+        ),
         details={"key": _TIMEOUT_CONNECT, "layer": _LAYER, "reason": reason},
     )
 

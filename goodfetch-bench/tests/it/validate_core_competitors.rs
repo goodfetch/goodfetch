@@ -102,8 +102,10 @@ fn all_eight_core_competitors_discover_and_validate_manifests() {
         }
     }
 
-    // Spider README allocators (jemalloc + mimalloc) must be promoted to RowClass::Main
-    // under Peak (spec #4144, ticket #4175).
+    // Spider separates build/allocator selection from guarantee selection (#4790):
+    // Peak x Default and Peak x Matched share identical build settings, while
+    // system, jemalloc, and mimalloc are declared as RowClass::Main build variants
+    // under identical guarantees with workload-preselected documented primary.
     let spider = load_competitor_dir(&competitors_dir.join("spider"), &root).expect("load spider");
     let peak_default = spider
         .manifest
@@ -111,38 +113,56 @@ fn all_eight_core_competitors_discover_and_validate_manifests() {
         .peak_default
         .as_ref()
         .expect("spider peak_default");
-    assert_eq!(peak_default.allocator, "jemalloc");
-    assert_eq!(peak_default.row_class, RowClass::Main);
-
     let peak_matched = &spider.manifest.profiles.peak_matched;
-    assert_eq!(peak_matched.allocator, "mimalloc");
+    assert_eq!(peak_default.allocator, peak_matched.allocator);
+    assert_eq!(peak_default.row_class, RowClass::Main);
     assert_eq!(peak_matched.row_class, RowClass::Main);
 
     let base_matched = &spider.manifest.profiles.base_matched;
     assert_eq!(base_matched.allocator, "system");
     assert_eq!(base_matched.row_class, RowClass::Main);
 
+    let variant_allocators: Vec<&str> = spider
+        .manifest
+        .build_variants
+        .iter()
+        .map(|v| v.allocator.as_str())
+        .collect();
+    assert_eq!(variant_allocators, vec!["system", "jemalloc", "mimalloc"]);
+    assert!(
+        spider
+            .manifest
+            .build_variants
+            .iter()
+            .all(|v| v.row_class == RowClass::Main)
+    );
+    assert_eq!(
+        spider.manifest.documented_primary_allocator("raw"),
+        Some("jemalloc")
+    );
+    assert_eq!(
+        spider.manifest.documented_primary_allocator("handled"),
+        Some("mimalloc")
+    );
+
     // Spider allocator profiles must resolve to distinct target directories so
     // building system, jemalloc, and mimalloc never overwrites one another (F11).
     let os = goodfetch_bench::competitor::TargetOs::current();
-    let sys_cmd = spider.manifest.run_cmd.resolve_argv_with_allocator(
-        os,
-        &spider.dir,
-        &root,
-        &base_matched.allocator,
-    );
-    let je_cmd = spider.manifest.run_cmd.resolve_argv_with_allocator(
-        os,
-        &spider.dir,
-        &root,
-        &peak_default.allocator,
-    );
-    let mi_cmd = spider.manifest.run_cmd.resolve_argv_with_allocator(
-        os,
-        &spider.dir,
-        &root,
-        &peak_matched.allocator,
-    );
+    let sys_cmd =
+        spider
+            .manifest
+            .run_cmd
+            .resolve_argv_with_allocator(os, &spider.dir, &root, "system");
+    let je_cmd =
+        spider
+            .manifest
+            .run_cmd
+            .resolve_argv_with_allocator(os, &spider.dir, &root, "jemalloc");
+    let mi_cmd =
+        spider
+            .manifest
+            .run_cmd
+            .resolve_argv_with_allocator(os, &spider.dir, &root, "mimalloc");
     assert_ne!(sys_cmd, je_cmd);
     assert_ne!(sys_cmd, mi_cmd);
     assert_ne!(je_cmd, mi_cmd);

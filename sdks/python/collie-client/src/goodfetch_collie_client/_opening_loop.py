@@ -11,25 +11,28 @@ called from any thread.
 
 from __future__ import annotations
 
-from typing import assert_never
+from typing import TYPE_CHECKING
 
 import anyio
 import anyio.lowlevel
 
 from goodfetch_collie_client.generated.errors import EventLoopMismatchError
-from goodfetch_collie_client.generated.models import Product
 from goodfetch_collie_client.goodfetch_error import runtime_message
 
+if TYPE_CHECKING:
+    from goodfetch_collie_client.generated.models import Product
 
-def _sync_client(needs: Product) -> str:
+
+def _sync_client(needs: Product | str) -> str:
     """The sync client class of the Product `needs`, which the fix names."""
-    match needs:
-        case Product.collie:
+    match str(needs):
+        case "collie":
             return "Collie"
-        case Product.foxhound:
+        case "foxhound":
             return "Foxhound"
-        case _:
-            assert_never(needs)
+        case other:
+            message = f"unexpected Product {other!r}"
+            raise ValueError(message)
 
 
 def _running_loop() -> object | None:
@@ -43,7 +46,7 @@ def _running_loop() -> object | None:
 class OpeningLoop:
     """The event loop that opened a Connection, the only one that may use it."""
 
-    def __init__(self, needs: Product) -> None:
+    def __init__(self, needs: Product | str) -> None:
         """Takes the running loop for the opener, of a Connection to `needs`.
 
         Raises:

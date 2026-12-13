@@ -170,6 +170,49 @@ describe("a Channel", () => {
     },
   );
 
+  test(
+    "accepts a single message larger than maxQueuedWriteBytes when the write queue is empty, preventing deadlock",
+    { tags: ["error:connection_overloaded"] },
+    async () => {
+      const writes: (() => void)[] = [];
+      const writable = new WritableStream<Uint8Array>(
+        { write: () => new Promise<void>((resolve) => writes.push(resolve)) },
+        new CountQueuingStrategy({ highWaterMark: 16 }),
+      );
+      const transport = { readable: new ReadableStream<Uint8Array>(), writable };
+      const channel = new Channel(transport, owner, { maxQueuedWriteBytes: 10 });
+      const pending: Promise<unknown>[] = [];
+      onTestFinished(async () => {
+        while (writes.length > 0) {
+          writes.shift()?.();
+        }
+        channel.abandon();
+        await channel.ended;
+        await Promise.all(pending);
+      });
+
+      // First oversized call is accepted because nothing is queued yet.
+      pending.push(channel.call("sample.echo", { text: "x".repeat(64) }).catch(() => undefined));
+      await settled();
+      expect(writes).toHaveLength(1);
+
+      // A second call while the first is still unwritten is refused.
+      const overloaded = await failure(channel.call("sample.echo", {}));
+      expect(overloaded).toBeInstanceOf(ConnectionOverloadedError);
+      expect(overloaded).toMatchObject({
+        code: "connection_overloaded",
+        details: { bound: "queued_write_bytes", value: 10 },
+      });
+
+      // Once the first write finishes and the queue is empty again, another oversized call is accepted.
+      writes.shift()?.();
+      await settled();
+      pending.push(channel.call("sample.echo", { text: "y".repeat(64) }).catch(() => undefined));
+      await settled();
+      expect(writes).toHaveLength(1);
+    },
+  );
+
   test.for([0, -1, 1.5, Number.NaN])(
     "refuses a bound of %s, taking neither stream",
     { tags: ["error:setting_invalid"] },

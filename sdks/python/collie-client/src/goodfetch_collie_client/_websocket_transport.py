@@ -42,14 +42,23 @@ _UNLOGGED.disabled = True
 _MESSAGE_OPCODES: Final = frozenset({Opcode.TEXT, Opcode.BINARY, Opcode.CONT})
 """The frames that carry a message's bytes."""
 
+MAX_MESSAGE_BYTES: Final = 16 * 1024 * 1024
+"""Maximum inbound WebSocket message size, matching the engine's 16 MiB framing cap."""
+
 
 async def open_websocket(
-    stream: ByteStream, url: str, *, origin: str
+    stream: ByteStream,
+    url: str,
+    *,
+    origin: str,
+    max_message_bytes: int = MAX_MESSAGE_BYTES,
 ) -> ByteStream | None:
     """The Connection's transport over a WebSocket to `url`, opened on `stream`.
 
     The handshake sends `origin`, the Daemon's own, as a Client outside a
     browser does (ADRs 0049 and 0067), and offers `WEBSOCKET_SUBPROTOCOL`.
+    Inbound messages (single-frame or reassembled) are bounded to
+    `max_message_bytes` (16 MiB by default, matching the engine's framing cap).
     `None`, once `stream` is closed, when the handshake failed: the Daemon
     refused it, `stream` ended, or it took no subprotocol, which a Daemon of
     another protocol major does and a WebSocket does not tell apart.
@@ -58,8 +67,7 @@ async def open_websocket(
         parse_uri(url),
         origin=Origin(origin),
         subprotocols=[Subprotocol(WEBSOCKET_SUBPROTOCOL)],
-        # As over stdio, the Client takes a message of any length.
-        max_size=None,
+        max_size=max_message_bytes,
         logger=_UNLOGGED,
     )
     protocol.send_request(protocol.connect())
@@ -103,24 +111,54 @@ class _WebSocketStream(ByteStream):
         self._message: list[bytes] = []
         """The bytes of the message being received, frame by frame."""
         self._unread = b""
-        """What `receive` has not returned yet of the last line."""
+        """Current unread line backing `_unread_view`."""
+        self._unread_view: memoryview | None = None
+        """Zero-copy view of `_unread` while draining across `receive` calls."""
+        self._unread_offset = 0
+        """Next unread byte offset inside `_unread_view`."""
         self._unsent = bytearray()
         """What was written past its last full line."""
+        self._unsent_scanned = 0
+        """Byte offset in `_unsent` up to which no line feed is present."""
         self._ended = False
         self._send_lock = anyio.Lock()
+
+    def _clear_unread(self) -> None:
+        if self._unread_view is not None:
+            self._unread_view.release()
+            self._unread_view = None
+        self._unread = b""
+        self._unread_offset = 0
 
     async def receive(self, max_bytes: int = 65536) -> bytes:
         """Up to `max_bytes` of the next message received, as one line.
 
+        Drains buffered lines via a cursor and `memoryview` so multi-chunk reads
+        run in linear time and memory without copying remaining suffixes.
+
         Raises:
             anyio.EndOfStream: The Daemon closed the WebSocket, or its stream ended.
-            anyio.BrokenResourceError: The Daemon broke the WebSocket's framing.
+            anyio.BrokenResourceError: The Daemon broke the WebSocket's framing
+                or exceeded `max_message_bytes`.
         """
         while True:
-            line = self._unread or self._next_line()
-            if line is not None:
-                self._unread = line[max_bytes:]
-                return line[:max_bytes]
+            if self._unread_view is None:
+                line = self._next_line()
+                if line is not None:
+                    if max_bytes >= len(line):
+                        return line
+                    self._unread = line
+                    self._unread_view = memoryview(line)
+                    self._unread_offset = 0
+            if self._unread_view is not None:
+                start = self._unread_offset
+                end = min(start + max_bytes, len(self._unread_view))
+                chunk = bytes(self._unread_view[start:end])
+                if end >= len(self._unread_view):
+                    self._clear_unread()
+                else:
+                    self._unread_offset = end
+                return chunk
             if self._ended:
                 raise anyio.EndOfStream
             if self._protocol.parser_exc is not None:
@@ -161,18 +199,29 @@ class _WebSocketStream(ByteStream):
     async def send(self, item: bytes) -> None:
         """Sends each whole line written as one text message.
 
+        Tracks the scanned offset in `_unsent` so multi-chunk writes search only
+        newly appended bytes for line-feed delimiters.
+
         Raises:
             anyio.ClosedResourceError: The WebSocket is closing or closed.
         """
+        scan_from = self._unsent_scanned
         self._unsent += item
-        end = self._unsent.find(b"\n")
+        start = 0
+        end = self._unsent.find(b"\n", scan_from)
         try:
             while end != -1:
-                self._protocol.send_text(bytes(self._unsent[:end]))
-                del self._unsent[: end + 1]
-                end = self._unsent.find(b"\n")
+                self._protocol.send_text(bytes(self._unsent[start:end]))
+                start = end + 1
+                end = self._unsent.find(b"\n", start)
         except InvalidState as cause:
+            if start:
+                del self._unsent[:start]
+            self._unsent_scanned = 0
             raise anyio.ClosedResourceError from cause
+        if start:
+            del self._unsent[:start]
+        self._unsent_scanned = len(self._unsent)
         await self._flush()
 
     async def send_eof(self) -> None:
@@ -190,6 +239,7 @@ class _WebSocketStream(ByteStream):
 
     async def aclose(self) -> None:
         """Closes the stream under the WebSocket at once."""
+        self._clear_unread()
         await self._stream.aclose()
 
     async def _flush(self) -> None:

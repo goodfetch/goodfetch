@@ -28,7 +28,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::calibration::{
-    CalibrationConfig, CalibrationConfigError, load_builtin_calibrated, load_calibrated_from_path,
+    CalibrationConfig, CalibrationConfigError, MarginConvention, load_builtin_calibrated,
+    load_calibrated_from_path,
 };
 use crate::compare::CompetitiveReport;
 use crate::competitor::{
@@ -37,13 +38,17 @@ use crate::competitor::{
 };
 use crate::identity::HostIdentity;
 use crate::stats::{
-    MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PrimaryMetric, StandingComparison, StandingVerdict,
-    WilsonInterval, compare_campaign_arms, wilson_ci95,
+    ClaimsManifest, MIN_EXPLORATORY_BLOCKS, PairedStatsConfig, PrimaryMetric, StandingComparison,
+    StandingVerdict, WilsonInterval, audit_spider_http_claims_primary, compare_campaign_claims,
+    wilson_ci95,
 };
 use crate::trial_schema::{
     Layer3TrialRecord, RedoInvalidationReason, parse_ndjson, serialize_ndjson,
 };
-use crate::views::{CellThreePlusOneViews, build_views};
+use crate::types::{ExcludedRecoveryTool, Metric, ProvenanceAudit};
+use crate::views::{
+    CellThreePlusOneViews, FeasibilityStatus, audit_trials_provenance, build_views,
+};
 
 /// Schema version for `bench/results/<id>/summary.json`.
 pub const PUBLISHED_SUMMARY_SCHEMA_VERSION: &str = "goodfetch-bench.published.summary.v1";
@@ -126,6 +131,27 @@ pub enum PublishError {
     #[error("invalid run data: {reason}")]
     InvalidRunData {
         /// Parse or schema failure detail.
+        reason: String,
+    },
+
+    /// Required predeclared claims manifest is missing (never infer the plan from returned tools).
+    #[error("missing predeclared claims manifest: {reason}")]
+    MissingClaimsManifest {
+        /// Where the manifest was looked for.
+        reason: String,
+    },
+
+    /// Predeclared claims manifest or raw trial pairing/coverage failed validation.
+    #[error("invalid claims or paired trial evidence: {reason}")]
+    InvalidClaimsEvidence {
+        /// Specific manifest or pairing rejection detail.
+        reason: String,
+    },
+
+    /// Required build, cache, sandbox, guarantee, recovery, or version-track provenance failed (`#4790`).
+    #[error("missing or invalid provenance: {reason}")]
+    InvalidProvenance {
+        /// Specific provenance rejection detail.
         reason: String,
     },
 
@@ -754,15 +780,7 @@ pub fn is_harness_only_path(path: &str) -> bool {
 /// or a first-party variant such as `collie-guard-off`).
 #[must_use]
 pub fn is_first_party_arm(arm: &str) -> bool {
-    matches!(
-        arm.trim().to_ascii_lowercase().as_str(),
-        "foxhound"
-            | "collie"
-            | "collie-guard-off"
-            | "goodfetch-foxhound"
-            | "goodfetch-collie"
-            | "goodfetch-collie-guard-off"
-    )
+    crate::types::is_first_party_arm_name(arm)
 }
 
 /// Canonical Product display name per ADR 0094 and ADR 0097.
@@ -826,6 +844,11 @@ pub struct ReviewWindowEntry {
     /// True when this configuration was updated at its maintainer's request (not held again).
     #[serde(default)]
     pub maintainer_corrected: bool,
+    /// Optional start date of an active 14-day review window inherited by a documented
+    /// correction (`#4791`, ADR 0025): a correction inherits the remaining wait rather
+    /// than either skipping the active wait or restarting a new 14-day clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_window_start: Option<IsoDate>,
 }
 
 /// Committed competitor review-window registry (`bench/review-windows.toml`).
@@ -888,7 +911,19 @@ impl ReviewWindowsRegistry {
             return HoldStatus::HeldNotAnnounced;
         };
         if entry.maintainer_corrected {
-            return HoldStatus::Published;
+            let mut wait_until: Option<IsoDate> = None;
+            if let Some(public_date) = self.repository_public_date {
+                let initial_end = public_date.add_days(REVIEW_WINDOW_DAYS);
+                wait_until = Some(wait_until.map_or(initial_end, |cur| cur.max(initial_end)));
+            }
+            if let Some(inherited_start) = entry.inherited_window_start {
+                let inherited_end = inherited_start.add_days(REVIEW_WINDOW_DAYS);
+                wait_until = Some(wait_until.map_or(inherited_end, |cur| cur.max(inherited_end)));
+            }
+            return match wait_until {
+                Some(until) if publish_date < until => HoldStatus::HeldUntil { until },
+                _ => HoldStatus::Published,
+            };
         }
         let Some(announced_date) = entry.announced_date else {
             return HoldStatus::HeldNotAnnounced;
@@ -1373,7 +1408,121 @@ pub struct HarnessCorrection {
     pub link: String,
     /// Harness files changed between `version_commit` and `run_commit`.
     pub changed_files: Vec<String>,
+    /// Prior dated report folder preserved unmodified when this correction was written
+    /// as a separate dated edition (`#4791`, ADR 0025).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior_edition_folder: Option<String>,
 }
+
+/// Publication status of a multi-arm conclusion (best-rival ranking or Pareto frontier)
+/// that may depend on competitor rows under 14-day maintainer review (`#4791`, ADR 0025).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DependentConclusionStatus {
+    /// Every arm participating in this scope is disclosed; the conclusion is published.
+    Published,
+    /// One or more arms participating in this scope are held under maintainer review;
+    /// dependent conclusions are deferred until disclosure while preserving the full Holm family.
+    Deferred {
+        /// Held arm identifier(s) whose withheld evidence defers this conclusion.
+        held_arms: Vec<String>,
+        /// Human-readable deferral explanation.
+        reason: String,
+    },
+}
+
+/// Best-rival comparative conclusion for one full cell scope (`#4791`, ADR 0025).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BestRivalConclusion {
+    /// Family / scenario name.
+    pub family: String,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default)]
+    pub host_hard_hash: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    pub lifecycle: LifecycleKind,
+    /// Deterministic workload configuration digest.
+    #[serde(default)]
+    pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
+    /// Compile axis (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    pub guarantee_axis: GuaranteeAxis,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Active concurrency.
+    pub concurrency: u32,
+    /// Network latency profile for this scope.
+    #[serde(default)]
+    pub network_profile: crate::types::NetworkLatencyProfile,
+    /// Primary metric ranked across eligible rivals.
+    pub primary_metric: PrimaryMetric,
+    /// Published vs deferred status.
+    pub status: DependentConclusionStatus,
+    /// Winning eligible rival arm identifier (`None` when deferred or no eligible rival exists).
+    /// Includes `[allocator]` suffix when an allocator is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_rival_arm: Option<String>,
+    /// Winning eligible rival allocator (`None` when deferred, no eligible rival, or no allocator declared).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_rival_allocator: Option<String>,
+    /// Winning rival absolute primary metric value (`None` when deferred or unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_rival_value: Option<f64>,
+    /// Eligible non-held rival arms evaluated (`empty` when deferred).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eligible_rivals: Vec<String>,
+    /// Rival arms excluded because completion fell below the 95% feasibility floor, recovery capability lacked, or invalidation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ineligible_rivals: Vec<String>,
+}
+
+/// Non-dominated Pareto frontier conclusion over feasible (`>= 95%` verified completion)
+/// arms for one full cell scope (`#4791`, ADR 0025).
+// ADR 0025 (#4791): flat JSON schema fields mirror `BestRivalConclusion` directly so
+// downstream summary/report consumers keep stable top-level scope keys without `flatten`.
+// jscpd:ignore-start
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParetoFrontierConclusion {
+    /// Family / scenario name.
+    pub family: String,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default)]
+    pub host_hard_hash: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    pub lifecycle: LifecycleKind,
+    /// Deterministic workload configuration digest.
+    #[serde(default)]
+    pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
+    /// Compile axis (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    pub guarantee_axis: GuaranteeAxis,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Active concurrency.
+    pub concurrency: u32,
+    /// Network latency profile for this scope.
+    #[serde(default)]
+    pub network_profile: crate::types::NetworkLatencyProfile,
+    /// Published vs deferred status.
+    pub status: DependentConclusionStatus,
+    /// Non-dominated feasible arms on the Pareto frontier (`empty` when deferred).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frontier_arms: Vec<String>,
+    /// Arms excluded from the frontier because completion fell below the 95% feasibility floor or recovery capability lacked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub infeasible_arms: Vec<String>,
+}
+// jscpd:ignore-end
 
 /// Declared favorable direction of a performance claim (`story:2-22`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1445,28 +1594,79 @@ impl ArmProductKind {
     }
 }
 
-/// A declared performance claim attached to published results (`story:2-22`).
+/// A declared performance claim attached to published results (`story:2-22`, `#4787`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PublishedClaim {
     /// Stable claim identifier (for example `foxhound-vs-spider-raw-peak-matched-c16`).
     pub id: String,
     /// Goodfetch Product named by this claim (ADR 0094).
     pub product: String,
+    /// Candidate arm identifier (`foxhound`, `collie`, etc.).
+    #[serde(default)]
+    pub candidate_arm: String,
     /// Family / scenario name.
     pub family: String,
+    /// Compile axis (`base` or `peak`).
+    #[serde(default = "default_peak_compile_axis")]
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    #[serde(default = "default_matched_guarantee_axis")]
+    pub guarantee_axis: GuaranteeAxis,
+    /// Active worker concurrency.
+    #[serde(default)]
+    pub concurrency: u32,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<LifecycleKind>,
+    /// Deterministic workload digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_digest: Option<String>,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_hard_hash: Option<String>,
+    /// Candidate allocation strategy (`mimalloc`, `system`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_allocator: Option<String>,
+    /// Rival allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_allocator: Option<String>,
+    /// Candidate build identifier (commit SHA or release version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_build: Option<String>,
+    /// Rival build identifier (commit SHA or pinned release version).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_build: Option<String>,
     /// Primary metric evaluated.
     pub metric: PrimaryMetric,
     /// Rival comparator arm.
     pub comparator: String,
     /// Declared favorable direction (`higher_is_better` or `lower_is_better`).
     pub direction: ClaimDirection,
-    /// Minimum effect size `Δ` on the log-ratio scale.
+    /// Minimum relative effect margin `m` (for example `0.05` for 5%).
     pub minimum_effect_delta: f64,
+    /// Margin convention applied to this claim (`literal_reference_relative` for current reports;
+    /// defaults to `legacy_symmetric_log_delta` when deserializing historical reports).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// Verdict (or `None` while competitor is held under 14-day review).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<StandingVerdict>,
     /// Hold status for the comparator row.
     pub hold_status: HoldStatus,
+}
+
+const fn default_peak_compile_axis() -> CompileAxis {
+    CompileAxis::Peak
+}
+
+const fn default_matched_guarantee_axis() -> GuaranteeAxis {
+    GuaranteeAxis::Matched
 }
 
 /// One release asset entry linked by SHA-256 digest (ADR 0032).
@@ -1542,14 +1742,32 @@ pub struct PublishedConfigurations {
 pub struct PublishedCellRow {
     /// Campaign identifier.
     pub campaign: String,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default)]
+    pub host_hard_hash: String,
     /// Family / scenario name.
     pub family: String,
     /// Named Product (`Goodfetch Collie` / `Goodfetch Foxhound`) or competitor arm label (ADR 0094).
     pub product: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    #[serde(default = "default_warm_lifecycle")]
+    pub lifecycle: LifecycleKind,
+    /// Deterministic workload digest.
+    #[serde(default)]
+    pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
     /// Compile axis (`base` or `peak`).
     pub compile_axis: CompileAxis,
     /// Guarantee axis (`default` or `matched`).
     pub guarantee_axis: GuaranteeAxis,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Allocation strategy (`system`, `jemalloc`, `mimalloc`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocator: Option<String>,
     /// Active worker concurrency.
     pub concurrency: u32,
     /// Arm identifier.
@@ -1574,16 +1792,43 @@ pub struct PublishedStandingRow {
     pub product: String,
     /// Family / scenario name.
     pub family: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    #[serde(default = "default_warm_lifecycle")]
+    pub lifecycle: LifecycleKind,
+    /// Deterministic workload digest.
+    #[serde(default)]
+    pub workload_digest: String,
+    /// Declared workload size (for example page count).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_size: Option<u64>,
     /// Compile axis.
     pub compile_axis: CompileAxis,
     /// Guarantee axis.
     pub guarantee_axis: GuaranteeAxis,
+    /// Declared settings/controls profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_profile: Option<String>,
+    /// Deterministic `HostIdentityHard` SHA-256 fingerprint.
+    #[serde(default)]
+    pub host_hard_hash: String,
     /// Active concurrency.
     pub concurrency: u32,
     /// Candidate arm identifier.
     pub candidate_arm: String,
     /// Rival arm identifier.
     pub rival_arm: String,
+    /// Candidate allocation strategy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_allocator: Option<String>,
+    /// Rival allocation strategy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_allocator: Option<String>,
+    /// Candidate build identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_build: Option<String>,
+    /// Rival build identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rival_build: Option<String>,
     /// Maintainer review hold status for `rival_arm`.
     pub hold_status: HoldStatus,
     /// Exact human-readable status label.
@@ -1608,6 +1853,14 @@ pub struct PublishedVerdicts {
     pub target_label: String,
     /// Products reached by this run (`Goodfetch Collie`, `Goodfetch Foxhound`).
     pub products: Vec<String>,
+    /// Margin convention applied (`literal_reference_relative` for current reports;
+    /// historical reports without this field deserialize as `legacy_symmetric_log_delta`).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
+    /// Total number of pre-registered claims evaluated in the single unified
+    /// Holm-Bonferroni family (preserved unchanged across 14-day holds and disclosures; `#4791`).
+    #[serde(default)]
+    pub holm_family_size: usize,
     /// All paired Standings (losses and inconclusive included; held rivals named).
     pub standings: Vec<PublishedStandingRow>,
     /// Declared claims linked to published verdicts (`story:2-22`).
@@ -1646,6 +1899,10 @@ pub struct PublishedSummary {
     pub published_date: IsoDate,
     /// Products reached by this run (`Goodfetch Collie`, `Goodfetch Foxhound`, ADR 0094/0097).
     pub products: Vec<String>,
+    /// Margin convention applied (`literal_reference_relative` for current reports;
+    /// historical reports without this field deserialize as `legacy_symmetric_log_delta`).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// Named machine identity card.
     pub host: HostIdentity,
     /// Optional harness-only correction annotation (`#2452`).
@@ -1661,6 +1918,18 @@ pub struct PublishedSummary {
     pub standings: Vec<PublishedStandingRow>,
     /// Declared claims.
     pub claims: Vec<PublishedClaim>,
+    /// Total number of pre-registered claims in the single unified Holm-Bonferroni family (`#4791`).
+    #[serde(default)]
+    pub holm_family_size: usize,
+    /// Best-rival comparative conclusions per scope (deferred when any rival in scope is held; `#4791`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub best_rival_conclusions: Vec<BestRivalConclusion>,
+    /// Feasible Pareto frontier conclusions per scope (deferred when any arm in scope is held; `#4791`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pareto_frontier_conclusions: Vec<ParetoFrontierConclusion>,
+    /// Rival tools transparently excluded from comparative ranking because they lack required recovery (`#4790`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_recovery_tools: Vec<ExcludedRecoveryTool>,
     /// Relative path to the comparison Markdown report from repo root.
     pub compare_report_path: String,
     /// Relative path to `release-assets.json` from repo root.
@@ -1681,6 +1950,10 @@ pub struct PublishedCompareReport {
     pub published_date: IsoDate,
     /// Products reached by this comparison report.
     pub products: Vec<String>,
+    /// Margin convention applied (`literal_reference_relative` for current reports;
+    /// historical reports without this field deserialize as `legacy_symmetric_log_delta`).
+    #[serde(default = "MarginConvention::legacy")]
+    pub margin_convention: MarginConvention,
     /// Named machine identity card.
     pub host: HostIdentity,
     /// Optional harness-only correction annotation.
@@ -1692,6 +1965,18 @@ pub struct PublishedCompareReport {
     pub cells: Vec<PublishedCellRow>,
     /// Whole-run Standings (every verdict; held rivals named with figures suppressed).
     pub standings: Vec<PublishedStandingRow>,
+    /// Total number of pre-registered claims in the single unified Holm-Bonferroni family (`#4791`).
+    #[serde(default)]
+    pub holm_family_size: usize,
+    /// Best-rival comparative conclusions per scope (deferred when any rival in scope is held; `#4791`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub best_rival_conclusions: Vec<BestRivalConclusion>,
+    /// Feasible Pareto frontier conclusions per scope (deferred when any arm in scope is held; `#4791`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pareto_frontier_conclusions: Vec<ParetoFrontierConclusion>,
+    /// Rival tools transparently excluded from comparative ranking because they lack required recovery (`#4790`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_recovery_tools: Vec<ExcludedRecoveryTool>,
     /// Digest-linked release assets (raw data, redacted traces, Callgrind outputs).
     pub release_assets: Vec<ReleaseAssetEntry>,
 }
@@ -1737,6 +2022,14 @@ pub struct PublishRequest {
     /// `<run_dir>/calibration.toml`, `<repo_root>/goodfetch-bench/calibration.toml`,
     /// and the built-in config via [`load_builtin_calibrated`]).
     pub calibration_config: Option<PathBuf>,
+    /// Optional inline predeclared [`ClaimsManifest`] shared with `release-gate` (`#4787`).
+    pub claims_manifest: Option<ClaimsManifest>,
+    /// Optional explicit path to `claims-manifest.json` (`#4787`).
+    pub claims_manifest_path: Option<PathBuf>,
+}
+
+const fn default_warm_lifecycle() -> LifecycleKind {
+    LifecycleKind::Warm
 }
 
 impl PublishRequest {
@@ -1755,6 +2048,8 @@ impl PublishRequest {
             min_blocks: MIN_EXPLORATORY_BLOCKS,
             proving_ground_seed: crate::compare::DEFAULT_COMPARE_SEED,
             calibration_config: None,
+            claims_manifest: None,
+            claims_manifest_path: None,
         }
     }
 }
@@ -1836,7 +2131,8 @@ pub fn publish_run_with_git(
             reason: format!("recomputing derived views from raw trials: {err}"),
         })?;
     let redo_disclosure = summarize_redo_disclosure(&trials)?;
-    validate_report_and_trials(&report, &trials, &recomputed_views, effective_min_blocks)?;
+    let provenance_audit =
+        validate_report_and_trials(&report, &trials, &recomputed_views, effective_min_blocks)?;
 
     // 4. Validate commit, active trial commit consistency, and harness-only diff rule.
     let run_commit_sha = CommitSha::parse(&report.commit)?;
@@ -1855,8 +2151,30 @@ pub fn publish_run_with_git(
         PublishTarget::Version(version) => {
             let version_commit = git.version_commit(&req.repo_root, version)?;
             let run_commit = run_commit_sha;
-            let correction = if run_commit.matches(&version_commit) {
+            let prior_summary_path = req
+                .repo_root
+                .join("bench")
+                .join("results")
+                .join(version.as_str())
+                .join("summary.json");
+            let prior_edition_exists = prior_summary_path.is_file();
+            let prior_published_date = if prior_edition_exists {
+                std::fs::read_to_string(&prior_summary_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<PublishedSummary>(&raw).ok())
+                    .map(|summary| summary.published_date)
+            } else {
                 None
+            };
+            let mut correction = if run_commit.matches(&version_commit) {
+                req.correction_link.clone().map(|link| HarnessCorrection {
+                    version_commit,
+                    run_commit: run_commit.as_str().to_owned(),
+                    date: publish_date,
+                    link,
+                    changed_files: Vec::new(),
+                    prior_edition_folder: None,
+                })
             } else {
                 let changed =
                     git.diff_files(&req.repo_root, &version_commit, run_commit.as_str())?;
@@ -1885,15 +2203,46 @@ pub fn publish_run_with_git(
                     date: publish_date,
                     link,
                     changed_files: changed,
+                    prior_edition_folder: None,
                 })
             };
+            // Retain BOTH dated reports whenever a correction OR a later-date post-disclosure
+            // recomputation is published after an earlier dated edition of the same version
+            // already exists (`#4791`, ADR 0025).
+            let is_correction_edition = correction.is_some() || req.correction_link.is_some();
+            let is_later_date_recomputation =
+                prior_published_date.is_some_and(|prior_date| prior_date != publish_date);
+            let folder_name =
+                if prior_edition_exists && (is_correction_edition || is_later_date_recomputation) {
+                    if let Some(corr) = correction.as_mut() {
+                        corr.prior_edition_folder = Some(version.as_str().to_owned());
+                    }
+                    let base = if is_correction_edition {
+                        format!("{version}-correction-{publish_date}")
+                    } else {
+                        format!("{version}-edition-{publish_date}")
+                    };
+                    let base_summary = req
+                        .repo_root
+                        .join("bench")
+                        .join("results")
+                        .join(&base)
+                        .join("summary.json");
+                    if base_summary.is_file() {
+                        format!("{base}-{}", run_commit.short())
+                    } else {
+                        base
+                    }
+                } else {
+                    version.as_str().to_owned()
+                };
             let tag = req
                 .release_tag
                 .clone()
                 .unwrap_or_else(|| format!("v{version}"));
             (
                 Some(version.as_str().to_owned()),
-                version.as_str().to_owned(),
+                folder_name,
                 tag,
                 correction,
             )
@@ -1923,16 +2272,29 @@ pub fn publish_run_with_git(
         }
     };
 
-    // 4b. Recompute every Standing exclusively from raw trials.ndjson using the
-    //     validated CalibrationConfig (ignoring any pre-baked report.standings).
+    // 4b. Require the predeclared ClaimsManifest (never infer the plan from
+    //     whichever tools returned) and recompute every Standing exclusively
+    //     from raw trials.ndjson in one unified Holm-Bonferroni pass (#4787).
+    let claims_manifest = resolve_claims_manifest(req, &report)?;
+    let spider_primary_violations = audit_spider_http_claims_primary(&claims_manifest);
+    if !spider_primary_violations.is_empty() {
+        let reasons: Vec<String> = spider_primary_violations
+            .iter()
+            .map(|v| format!("[{}] {}", v.kind.label(), v.message))
+            .collect();
+        return Err(PublishError::InvalidProvenance {
+            reason: reasons.join("; "),
+        });
+    }
     let mut stats_cfg = PairedStatsConfig::confirmatory("foxhound")
         .with_execution_class(report.execution_class)
         .with_rate_card(report.rate_card.clone())
         .with_rope_delta(calibration.rope_delta);
     stats_cfg.alpha = calibration.alpha;
-    let candidate_arms = collect_candidate_arms(&trials);
-    let candidate_refs: Vec<&str> = candidate_arms.iter().map(String::as_str).collect();
-    let recomputed_standings = compare_campaign_arms(&trials, &candidate_refs, &stats_cfg);
+    let recomputed_standings = compare_campaign_claims(&trials, &claims_manifest, &stats_cfg)
+        .map_err(|err| PublishError::InvalidClaimsEvidence {
+            reason: err.to_string(),
+        })?;
 
     // 5. Verify competitor versions match committed manifests and lockfiles at the run's commit,
     //    and compute each arm's canonical config digest (excluding version bumps).
@@ -1968,10 +2330,32 @@ pub fn publish_run_with_git(
     // 7. Determine Products reached (ADR 0094 / ADR 0097) from recomputed views/standings.
     let products = collect_products_reached(&recomputed_views, &recomputed_standings);
 
-    // 8. Build whole-run cells, standings, and claims (applying hold-back to held competitors).
+    // 8. Build whole-run cells, standings, claims, and dependent multi-arm conclusions
+    //    (applying hold-back to held competitors while preserving full Holm family `m`).
+    let holm_family_size = claims_manifest.claims.len();
+    let excluded_recovery_tools = provenance_audit.excluded_tools;
+    let publishable_standings: Vec<StandingComparison> = recomputed_standings
+        .iter()
+        .filter(|st| !is_recovery_excluded(&excluded_recovery_tools, &st.rival_arm, &st.family))
+        .cloned()
+        .collect();
+    let ineligible_rival_cells = collect_ineligible_rival_cells(&trials);
     let cells = build_published_cells(&recomputed_views, &arm_holds);
-    let standings = build_published_standings(&recomputed_standings, &arm_holds);
-    let claims = build_published_claims(&req.run_dir, &recomputed_standings, &arm_holds)?;
+    let standings = build_published_standings(&publishable_standings, &arm_holds);
+    let claims = build_published_claims(&req.run_dir, &publishable_standings, &arm_holds)?;
+    let best_rival_conclusions = build_best_rival_conclusions(
+        &recomputed_views,
+        &recomputed_standings,
+        &arm_holds,
+        &excluded_recovery_tools,
+        &ineligible_rival_cells,
+    );
+    let pareto_frontier_conclusions = build_pareto_frontier_conclusions(
+        &recomputed_views,
+        &arm_holds,
+        &excluded_recovery_tools,
+        &ineligible_rival_cells,
+    );
 
     // 9. Stage redacted release assets (raw trials with held competitors withheld, traces, Callgrind)
     //    and compute SHA-256 digests.
@@ -2012,6 +2396,7 @@ pub fn publish_run_with_git(
         folder_name: folder_name.clone(),
         published_date: publish_date,
         products: products.clone(),
+        margin_convention: MarginConvention::current(),
         host: report.host.clone(),
         harness_correction: harness_correction.clone(),
         redo_disclosure: redo_disclosure.clone(),
@@ -2019,6 +2404,10 @@ pub fn publish_run_with_git(
         cells: cells.clone(),
         standings: standings.clone(),
         claims: claims.clone(),
+        holm_family_size,
+        best_rival_conclusions: best_rival_conclusions.clone(),
+        pareto_frontier_conclusions: pareto_frontier_conclusions.clone(),
+        excluded_recovery_tools: excluded_recovery_tools.clone(),
         compare_report_path: compare_report_rel,
         release_assets_path: release_assets_rel,
     };
@@ -2028,6 +2417,8 @@ pub fn publish_run_with_git(
         published_date: publish_date,
         target_label: folder_name.clone(),
         products: products.clone(),
+        margin_convention: MarginConvention::current(),
+        holm_family_size,
         standings: standings.clone(),
         claims,
     };
@@ -2046,11 +2437,16 @@ pub fn publish_run_with_git(
         commit: report.commit.clone(),
         published_date: publish_date,
         products,
+        margin_convention: MarginConvention::current(),
         host: report.host.clone(),
         harness_correction,
         redo_disclosure,
         cells,
         standings,
+        holm_family_size,
+        best_rival_conclusions,
+        pareto_frontier_conclusions,
+        excluded_recovery_tools,
         release_assets: release_assets.assets.clone(),
     };
 
@@ -2153,25 +2549,41 @@ fn require_publish_calibration(req: &PublishRequest) -> Result<CalibrationConfig
     Ok(load_builtin_calibrated()?)
 }
 
-fn collect_candidate_arms(trials: &[Layer3TrialRecord]) -> Vec<String> {
-    let present: BTreeSet<&str> = trials
-        .iter()
-        .filter(|t| t.is_active())
-        .map(|t| t.key.arm.as_str())
-        .filter(|arm| is_first_party_arm(arm))
-        .collect();
-    let mut ordered = Vec::with_capacity(present.len());
-    for preferred in ["foxhound", "collie", "collie-guard-off"] {
-        if present.contains(preferred) {
-            ordered.push(preferred.to_owned());
-        }
+fn resolve_claims_manifest(
+    req: &PublishRequest,
+    report: &CompetitiveReport,
+) -> Result<ClaimsManifest, PublishError> {
+    if let Some(manifest) = &req.claims_manifest {
+        return Ok(manifest.clone());
     }
-    for arm in present {
-        if !ordered.iter().any(|existing| existing == arm) {
-            ordered.push(arm.to_owned());
-        }
+    if let Some(path) = req.claims_manifest_path.as_deref() {
+        let raw = std::fs::read_to_string(path).map_err(|source| PublishError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        return serde_json::from_str(&raw).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing `{}`: {err}", path.display()),
+        });
     }
-    ordered
+    let manifest_path = req.run_dir.join("claims-manifest.json");
+    if manifest_path.is_file() {
+        let raw = std::fs::read_to_string(&manifest_path).map_err(|source| PublishError::Io {
+            path: manifest_path.clone(),
+            source,
+        })?;
+        return serde_json::from_str(&raw).map_err(|err| PublishError::InvalidRunData {
+            reason: format!("parsing `{}`: {err}", manifest_path.display()),
+        });
+    }
+    if let Some(manifest) = &report.claims_manifest {
+        return Ok(manifest.clone());
+    }
+    Err(PublishError::MissingClaimsManifest {
+        reason: format!(
+            "no predeclared claims manifest found (checked PublishRequest::claims_manifest, `{}` and report.claims_manifest); publication never infers the plan from whichever tools returned",
+            manifest_path.display()
+        ),
+    })
 }
 
 type RedoBlockScope<'a> = (
@@ -2180,8 +2592,10 @@ type RedoBlockScope<'a> = (
     &'a str,
     LifecycleKind,
     &'a str,
+    Option<u64>,
     CompileAxis,
     GuaranteeAxis,
+    Option<&'a str>,
     u32,
     u32,
 );
@@ -2193,8 +2607,10 @@ fn redo_scope(rec: &Layer3TrialRecord) -> RedoBlockScope<'_> {
         rec.key.host_id.as_str(),
         rec.lifecycle,
         rec.key.workload_digest.as_str(),
+        rec.key.workload_size,
         rec.key.compile_axis,
         rec.key.guarantee_axis,
+        rec.key.settings_profile.as_deref(),
         rec.key.concurrency,
         rec.key.block,
     )
@@ -2262,7 +2678,7 @@ fn validate_report_and_trials(
     trials: &[Layer3TrialRecord],
     recomputed_views: &[CellThreePlusOneViews],
     min_blocks: usize,
-) -> Result<(), PublishError> {
+) -> Result<ProvenanceAudit, PublishError> {
     if !report.publishable || !report.host.is_publishable() {
         return Err(PublishError::NotPublishable {
             reason: format!(
@@ -2276,7 +2692,10 @@ fn validate_report_and_trials(
 
     validate_named_machine(&report.host)?;
 
-    let active_trials: Vec<&Layer3TrialRecord> = trials.iter().filter(|t| t.is_active()).collect();
+    let active_trials: Vec<&Layer3TrialRecord> = trials
+        .iter()
+        .filter(|t| t.is_active() && !t.is_descriptive_site_ledger())
+        .collect();
     if active_trials.is_empty() {
         return Err(PublishError::InsufficientTrials {
             cell: "all".to_owned(),
@@ -2292,10 +2711,34 @@ fn validate_report_and_trials(
     }
 
     let trial_blocks_by_cell = validate_active_trials(&active_trials)?;
-    validate_view_cells(recomputed_views, &trial_blocks_by_cell, min_blocks)
+    validate_view_cells(recomputed_views, &trial_blocks_by_cell, min_blocks)?;
+
+    let provenance_audit = audit_trials_provenance(trials, report.execution_class);
+    if !provenance_audit.claim_eligible {
+        let reasons: Vec<String> = provenance_audit
+            .violations
+            .iter()
+            .map(|v| format!("[{}] {}", v.kind.label(), v.message))
+            .collect();
+        return Err(PublishError::InvalidProvenance {
+            reason: reasons.join("; "),
+        });
+    }
+    Ok(provenance_audit)
 }
 
-type CellBlockKey<'a> = (&'a str, CompileAxis, GuaranteeAxis, u32, &'a str);
+type CellBlockKey<'a> = (
+    &'a str,
+    LifecycleKind,
+    &'a str,
+    Option<u64>,
+    CompileAxis,
+    GuaranteeAxis,
+    Option<&'a str>,
+    Option<&'a str>,
+    u32,
+    &'a str,
+);
 
 fn validate_active_trials<'a>(
     active_trials: &[&'a Layer3TrialRecord],
@@ -2313,14 +2756,73 @@ fn validate_active_trials<'a>(
                 ),
             });
         }
+        let first_party = is_first_party_arm(&trial.key.arm);
+        if let Some(verdict) = trial.action_witness.as_ref() {
+            if verdict.totals.invalid_observation > 0 || !verdict.totals.reconciles_to_plan() {
+                return Err(PublishError::FailedSameWork {
+                    reason: format!(
+                        "trial `{}` ({}/{}) recorded invalid action witness observation(s) (invalid={}, accounted {}/{})",
+                        trial.key.attempt_id,
+                        trial.family,
+                        trial.key.arm,
+                        verdict.totals.invalid_observation,
+                        verdict.totals.accounted_tasks(),
+                        verdict.totals.planned_tasks
+                    ),
+                });
+            }
+            if first_party
+                && (!verdict.forced_dispatch_contract_ok
+                    || verdict.totals.reported_success_contradicted_by_site > 0
+                    || verdict.totals.tool_failed > 0)
+            {
+                return Err(PublishError::FailedSameWork {
+                    reason: format!(
+                        "first-party trial `{}` ({}/{}) failed action witness verification (forced_dispatch_ok={}, contradicted={}, tool_failed={})",
+                        trial.key.attempt_id,
+                        trial.family,
+                        trial.key.arm,
+                        verdict.forced_dispatch_contract_ok,
+                        verdict.totals.reported_success_contradicted_by_site,
+                        verdict.totals.tool_failed
+                    ),
+                });
+            }
+        }
+        if first_party
+            && (!trial.oracle_ok
+                || trial.false_success_count > 0
+                || !trial.witness_eligibility.is_eligible()
+                || trial.surviving_children > 0)
+        {
+            return Err(PublishError::FailedSameWork {
+                reason: format!(
+                    "first-party trial `{}` ({}/{}) failed product correctness verification (oracle_ok={}, false_success={}, witness_eligible={}, surviving_children={})",
+                    trial.key.attempt_id,
+                    trial.family,
+                    trial.key.arm,
+                    trial.oracle_ok,
+                    trial.false_success_count,
+                    trial.witness_eligibility.is_eligible(),
+                    trial.surviving_children
+                ),
+            });
+        }
         // Trials with `!trial.same_work_ok` (while host/network/oracle invalidation is
-        // still `Valid`) are NOT aborted here: they flow into unconditional completion-rate
-        // (with Wilson 95% CI) and Lachin ordinal worst-rank Standing views (#4731).
+        // still `Valid` and first-party oracle/correctness checks pass) flow into
+        // unconditional completion-rate (with Wilson 95% CI) and Lachin ordinal
+        // worst-rank Standing views (#4731); rival-only failures become ineligible
+        // without aborting publication (#4791).
         trial_blocks_by_cell
             .entry((
                 trial.family.as_str(),
+                trial.lifecycle,
+                trial.key.workload_digest.as_str(),
+                trial.key.workload_size,
                 trial.key.compile_axis,
                 trial.key.guarantee_axis,
+                trial.key.settings_profile.as_deref(),
+                trial.key.allocator.as_deref(),
                 trial.key.concurrency,
                 trial.key.arm.as_str(),
             ))
@@ -2364,8 +2866,13 @@ fn validate_view_cells(
         let observed_blocks = trial_blocks_by_cell
             .get(&(
                 cell.family.as_str(),
+                cell.lifecycle,
+                cell.workload_digest.as_str(),
+                cell.workload_size,
                 cell.compile_axis,
                 cell.guarantee_axis,
+                cell.settings_profile.as_deref(),
+                cell.allocator.as_deref(),
                 cell.concurrency,
                 cell.arm.as_str(),
             ))
@@ -2922,10 +3429,16 @@ fn build_published_cells(
                 .map_or_else(|| cell.product.clone(), str::to_owned);
             PublishedCellRow {
                 campaign: cell.campaign.clone(),
+                host_hard_hash: cell.host_hard_hash.clone(),
                 family: cell.family.clone(),
                 product,
+                lifecycle: cell.lifecycle,
+                workload_digest: cell.workload_digest.clone(),
+                workload_size: cell.workload_size,
                 compile_axis: cell.compile_axis,
                 guarantee_axis: cell.guarantee_axis,
+                settings_profile: cell.settings_profile.clone(),
+                allocator: cell.allocator.clone(),
                 concurrency: cell.concurrency,
                 arm: cell.arm.clone(),
                 hold_status,
@@ -2956,11 +3469,20 @@ fn build_published_standings(
             PublishedStandingRow {
                 product,
                 family: st.family.clone(),
+                lifecycle: st.lifecycle,
+                workload_digest: st.workload_digest.clone(),
+                workload_size: st.workload_size,
                 compile_axis: st.compile_axis,
                 guarantee_axis: st.guarantee_axis,
+                settings_profile: st.settings_profile.clone(),
+                host_hard_hash: st.host_hard_hash.clone(),
                 concurrency: st.concurrency,
                 candidate_arm: st.candidate_arm.clone(),
                 rival_arm: st.rival_arm.clone(),
+                candidate_allocator: st.candidate_allocator.clone(),
+                rival_allocator: st.rival_allocator.clone(),
+                candidate_build: st.candidate_build.clone(),
+                rival_build: st.rival_build.clone(),
                 hold_status,
                 hold_label: hold_status.display_label(),
                 standing: (!hold_status.is_held()).then(|| st.clone()),
@@ -2971,6 +3493,110 @@ fn build_published_standings(
             }
         })
         .collect()
+}
+
+fn published_claim_matches_standing(claim: &PublishedClaim, st: &StandingComparison) -> bool {
+    let product = product_display_name(&st.candidate_arm).unwrap_or(&st.candidate_arm);
+    let arm_ok = claim.candidate_arm.is_empty() || claim.candidate_arm == st.candidate_arm;
+    let concurrency_ok = claim.concurrency == 0 || claim.concurrency == st.concurrency;
+    let id_ok = st
+        .claim_id
+        .as_deref()
+        .is_none_or(|st_id| claim.id.is_empty() || claim.id == st_id);
+    st.family == claim.family
+        && st.rival_arm == claim.comparator
+        && st.primary_metric == claim.metric
+        && product == claim.product
+        && arm_ok
+        && st.compile_axis == claim.compile_axis
+        && st.guarantee_axis == claim.guarantee_axis
+        && concurrency_ok
+        && claim.lifecycle.is_none_or(|lc| st.lifecycle == lc)
+        && claim
+            .workload_digest
+            .as_deref()
+            .is_none_or(|d| st.workload_digest == d)
+        && claim
+            .workload_size
+            .is_none_or(|sz| st.workload_size == Some(sz))
+        && claim
+            .settings_profile
+            .as_deref()
+            .is_none_or(|sp| st.settings_profile.as_deref() == Some(sp))
+        && claim
+            .host_hard_hash
+            .as_deref()
+            .is_none_or(|h| st.host_hard_hash == h)
+        && claim
+            .candidate_allocator
+            .as_deref()
+            .is_none_or(|a| st.candidate_allocator.as_deref() == Some(a))
+        && claim
+            .rival_allocator
+            .as_deref()
+            .is_none_or(|a| st.rival_allocator.as_deref() == Some(a))
+        && claim
+            .candidate_build
+            .as_deref()
+            .is_none_or(|b| st.candidate_build.as_deref() == Some(b))
+        && claim
+            .rival_build
+            .as_deref()
+            .is_none_or(|b| st.rival_build.as_deref() == Some(b))
+        && id_ok
+}
+
+fn published_claim_from_standing(
+    st: &StandingComparison,
+    arm_holds: &BTreeMap<String, HoldStatus>,
+) -> PublishedClaim {
+    let hold_status = arm_holds
+        .get(&st.rival_arm)
+        .copied()
+        .unwrap_or(HoldStatus::Published);
+    let product = product_display_name(&st.candidate_arm)
+        .unwrap_or(&st.candidate_arm)
+        .to_owned();
+    let id = st.claim_id.clone().unwrap_or_else(|| {
+        format!(
+            "{}-vs-{}-{}-{}-{}-c{}",
+            st.candidate_arm,
+            st.rival_arm,
+            st.family,
+            st.compile_axis.label(),
+            st.guarantee_axis.label(),
+            st.concurrency
+        )
+    });
+    PublishedClaim {
+        id,
+        product,
+        candidate_arm: st.candidate_arm.clone(),
+        family: st.family.clone(),
+        compile_axis: st.compile_axis,
+        guarantee_axis: st.guarantee_axis,
+        concurrency: st.concurrency,
+        lifecycle: Some(st.lifecycle),
+        workload_digest: Some(st.workload_digest.clone()),
+        workload_size: st.workload_size,
+        settings_profile: st.settings_profile.clone(),
+        host_hard_hash: Some(st.host_hard_hash.clone()),
+        candidate_allocator: st.candidate_allocator.clone(),
+        rival_allocator: st.rival_allocator.clone(),
+        candidate_build: st.candidate_build.clone(),
+        rival_build: st.rival_build.clone(),
+        metric: st.primary_metric,
+        comparator: st.rival_arm.clone(),
+        direction: if st.primary_metric.higher_is_better() {
+            ClaimDirection::HigherIsBetter
+        } else {
+            ClaimDirection::LowerIsBetter
+        },
+        minimum_effect_delta: st.rope_delta,
+        margin_convention: st.margin_convention,
+        verdict: (!hold_status.is_held()).then_some(st.verdict),
+        hold_status,
+    }
 }
 
 fn build_published_claims(
@@ -2984,70 +3610,572 @@ fn build_published_claims(
             path: claims_path.clone(),
             source,
         })?;
-        let mut loaded: Vec<PublishedClaim> =
+        let loaded: Vec<PublishedClaim> =
             serde_json::from_str(&raw).map_err(|err| PublishError::InvalidRunData {
                 reason: format!("parsing `{}`: {err}", claims_path.display()),
             })?;
-        for claim in &mut loaded {
-            let hold = arm_holds
-                .get(&claim.comparator)
-                .copied()
-                .unwrap_or(HoldStatus::Published);
-            claim.hold_status = hold;
-            if hold.is_held() {
-                claim.verdict = None;
-            } else {
-                let recomputed_verdict = standings
-                    .iter()
-                    .find(|st| {
-                        st.family == claim.family
-                            && st.rival_arm == claim.comparator
-                            && st.primary_metric == claim.metric
-                            && product_display_name(&st.candidate_arm).unwrap_or(&st.candidate_arm)
-                                == claim.product
-                    })
-                    .map(|st| st.verdict);
-                claim.verdict = recomputed_verdict;
+        // Every entry in claims.json must uniquely resolve to a predeclared
+        // standing recomputed from raw trials (rejecting undeclared or
+        // ambiguous entries and never trusting pre-baked verdicts; #4787).
+        let mut matched_indices: BTreeSet<usize> = BTreeSet::new();
+        for claim in &loaded {
+            let matches: Vec<usize> = standings
+                .iter()
+                .enumerate()
+                .filter(|(_, st)| published_claim_matches_standing(claim, st))
+                .map(|(idx, _)| idx)
+                .collect();
+            match matches.as_slice() {
+                [idx] => {
+                    if !matched_indices.insert(*idx) {
+                        return Err(PublishError::InvalidClaimsEvidence {
+                            reason: format!(
+                                "claims.json contains duplicate entry matching claim `{}`",
+                                claim.id
+                            ),
+                        });
+                    }
+                }
+                [] => {
+                    return Err(PublishError::InvalidClaimsEvidence {
+                        reason: format!(
+                            "claims.json declares claim `{}` ({}/{} vs {}) absent from predeclared claims manifest",
+                            claim.id, claim.product, claim.family, claim.comparator
+                        ),
+                    });
+                }
+                _ => {
+                    return Err(PublishError::InvalidClaimsEvidence {
+                        reason: format!(
+                            "claims.json entry `{}` ambiguously matches {} recomputed standings; full claim identity is required",
+                            claim.id,
+                            matches.len()
+                        ),
+                    });
+                }
             }
         }
-        return Ok(loaded);
+        if matched_indices.len() != standings.len() {
+            return Err(PublishError::InvalidClaimsEvidence {
+                reason: format!(
+                    "claims.json covers {} of {} predeclared standings; every planned claim must be accounted for",
+                    matched_indices.len(),
+                    standings.len()
+                ),
+            });
+        }
     }
 
     Ok(standings
         .iter()
-        .map(|st| {
-            let hold_status = arm_holds
-                .get(&st.rival_arm)
-                .copied()
-                .unwrap_or(HoldStatus::Published);
-            let product = product_display_name(&st.candidate_arm)
-                .unwrap_or(&st.candidate_arm)
-                .to_owned();
-            PublishedClaim {
-                id: format!(
-                    "{}-vs-{}-{}-{}-{}-c{}",
-                    st.candidate_arm,
-                    st.rival_arm,
-                    st.family,
-                    st.compile_axis.label(),
-                    st.guarantee_axis.label(),
-                    st.concurrency
-                ),
-                product,
-                family: st.family.clone(),
-                metric: st.primary_metric,
-                comparator: st.rival_arm.clone(),
-                direction: if st.primary_metric.higher_is_better() {
-                    ClaimDirection::HigherIsBetter
-                } else {
-                    ClaimDirection::LowerIsBetter
-                },
-                minimum_effect_delta: st.rope_delta,
-                verdict: (!hold_status.is_held()).then_some(st.verdict),
-                hold_status,
-            }
-        })
+        .map(|st| published_claim_from_standing(st, arm_holds))
         .collect())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ConclusionScopeKey {
+    family: String,
+    host_hard_hash: String,
+    lifecycle: LifecycleKind,
+    workload_digest: String,
+    workload_size: Option<u64>,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    settings_profile: Option<String>,
+    concurrency: u32,
+}
+
+impl ConclusionScopeKey {
+    fn from_standing(st: &StandingComparison) -> Self {
+        Self {
+            family: st.family.clone(),
+            host_hard_hash: st.host_hard_hash.clone(),
+            lifecycle: st.lifecycle,
+            workload_digest: st.workload_digest.clone(),
+            workload_size: st.workload_size,
+            compile_axis: st.compile_axis,
+            guarantee_axis: st.guarantee_axis,
+            settings_profile: st.settings_profile.clone(),
+            concurrency: st.concurrency,
+        }
+    }
+
+    fn from_cell(cell: &CellThreePlusOneViews) -> Self {
+        Self {
+            family: cell.family.clone(),
+            host_hard_hash: cell.host_hard_hash.clone(),
+            lifecycle: cell.lifecycle,
+            workload_digest: cell.workload_digest.clone(),
+            workload_size: cell.workload_size,
+            compile_axis: cell.compile_axis,
+            guarantee_axis: cell.guarantee_axis,
+            settings_profile: cell.settings_profile.clone(),
+            concurrency: cell.concurrency,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CellEligibilityKey {
+    family: String,
+    host_hard_hash: String,
+    lifecycle: LifecycleKind,
+    workload_digest: String,
+    workload_size: Option<u64>,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    settings_profile: Option<String>,
+    concurrency: u32,
+    network_profile: crate::types::NetworkLatencyProfile,
+    arm: String,
+    allocator: Option<String>,
+}
+
+impl CellEligibilityKey {
+    fn from_trial(trial: &Layer3TrialRecord) -> Self {
+        Self {
+            family: trial.family.clone(),
+            host_hard_hash: trial.key.host_id.clone(),
+            lifecycle: trial.lifecycle,
+            workload_digest: trial.key.workload_digest.clone(),
+            workload_size: trial.key.workload_size,
+            compile_axis: trial.key.compile_axis,
+            guarantee_axis: trial.key.guarantee_axis,
+            settings_profile: trial.key.settings_profile.clone(),
+            concurrency: trial.key.concurrency,
+            network_profile: trial.network_profile,
+            arm: trial.key.arm.clone(),
+            allocator: trial.key.allocator.clone(),
+        }
+    }
+
+    fn from_cell(cell: &CellThreePlusOneViews) -> Self {
+        Self {
+            family: cell.family.clone(),
+            host_hard_hash: cell.host_hard_hash.clone(),
+            lifecycle: cell.lifecycle,
+            workload_digest: cell.workload_digest.clone(),
+            workload_size: cell.workload_size,
+            compile_axis: cell.compile_axis,
+            guarantee_axis: cell.guarantee_axis,
+            settings_profile: cell.settings_profile.clone(),
+            concurrency: cell.concurrency,
+            network_profile: cell.network_profile,
+            arm: cell.arm.clone(),
+            allocator: cell.allocator.clone(),
+        }
+    }
+}
+
+fn collect_ineligible_rival_cells(trials: &[Layer3TrialRecord]) -> BTreeSet<CellEligibilityKey> {
+    let mut ineligible = BTreeSet::new();
+    for trial in trials {
+        if !trial.is_active()
+            || trial.is_descriptive_site_ledger()
+            || is_first_party_arm(&trial.key.arm)
+            || trial.key.arm.ends_with("@previous")
+        {
+            continue;
+        }
+        let action_failed = trial.action_witness.as_ref().is_some_and(|v| {
+            !v.forced_dispatch_contract_ok
+                || v.totals.reported_success_contradicted_by_site > 0
+                || v.totals.tool_failed > 0
+        });
+        let correctness_failed = !trial.oracle_ok
+            || trial.false_success_count > 0
+            || !trial.witness_eligibility.is_eligible()
+            || trial.surviving_children > 0
+            || action_failed;
+        if correctness_failed {
+            ineligible.insert(CellEligibilityKey::from_trial(trial));
+        }
+    }
+    ineligible
+}
+
+fn arm_variant_label(arm: &str, allocator: Option<&str>) -> String {
+    match allocator.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(alloc) => format!("{arm}[{alloc}]"),
+        None => arm.to_owned(),
+    }
+}
+
+fn is_recovery_excluded(excluded_tools: &[ExcludedRecoveryTool], arm: &str, family: &str) -> bool {
+    excluded_tools
+        .iter()
+        .any(|excl| excl.arm == arm && excl.family == family)
+}
+
+fn cell_metric_value(cell: &CellThreePlusOneViews, metric: PrimaryMetric) -> Option<f64> {
+    let val = match metric {
+        PrimaryMetric::ThroughputVerifiedPerSec => Some(cell.view1_raw.throughput_verified_per_sec),
+        PrimaryMetric::WallMsPerVerified => cell.view2_per_verified.wall_ms_per_verified,
+        PrimaryMetric::ComputeDensityUsdPer1k => {
+            cell.view4_compute_density.usd_per_1k_verified.as_usd()
+        }
+        PrimaryMetric::DedicatedUsdPer1k => cell.view3_dedicated_host.usd_per_1k_verified.as_usd(),
+        PrimaryMetric::PeakMemoryBytes => {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "byte counts fit well within f64 for ranking comparison"
+            )]
+            let pss = match cell.view2_per_verified.peak_sum_pss_bytes {
+                Metric::Measured(b) => Some(b as f64),
+                _ => None,
+            };
+            pss
+        }
+    };
+    val.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn build_best_rival_conclusions(
+    views: &[CellThreePlusOneViews],
+    standings: &[StandingComparison],
+    arm_holds: &BTreeMap<String, HoldStatus>,
+    excluded_tools: &[ExcludedRecoveryTool],
+    ineligible_rival_cells: &BTreeSet<CellEligibilityKey>,
+) -> Vec<BestRivalConclusion> {
+    let mut metrics_by_scope: BTreeMap<ConclusionScopeKey, BTreeSet<PrimaryMetric>> =
+        BTreeMap::new();
+    for st in standings {
+        if st.rival_arm.ends_with("@previous") {
+            continue;
+        }
+        let scope = ConclusionScopeKey::from_standing(st);
+        metrics_by_scope
+            .entry(scope)
+            .or_default()
+            .insert(st.primary_metric);
+    }
+
+    let mut rival_cells_by_scope: BTreeMap<
+        ConclusionScopeKey,
+        BTreeMap<crate::types::NetworkLatencyProfile, Vec<&CellThreePlusOneViews>>,
+    > = BTreeMap::new();
+    for cell in views {
+        if is_first_party_arm(&cell.arm) || cell.arm.ends_with("@previous") {
+            continue;
+        }
+        let scope = ConclusionScopeKey::from_cell(cell);
+        rival_cells_by_scope
+            .entry(scope)
+            .or_default()
+            .entry(cell.network_profile)
+            .or_default()
+            .push(cell);
+    }
+
+    let mut out = Vec::new();
+    for (scope, metrics) in metrics_by_scope {
+        let Some(by_network) = rival_cells_by_scope.get(&scope) else {
+            continue;
+        };
+        for (&network_profile, rival_cells) in by_network {
+            let held_arms: Vec<String> = rival_cells
+                .iter()
+                .filter(|cell| arm_holds.get(&cell.arm).is_some_and(|h| h.is_held()))
+                .map(|cell| cell.arm.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for &primary_metric in &metrics {
+                out.push(evaluate_best_rival_for_scope(
+                    &scope,
+                    network_profile,
+                    primary_metric,
+                    rival_cells,
+                    &held_arms,
+                    excluded_tools,
+                    ineligible_rival_cells,
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn evaluate_best_rival_for_scope(
+    scope: &ConclusionScopeKey,
+    network_profile: crate::types::NetworkLatencyProfile,
+    primary_metric: PrimaryMetric,
+    rival_cells: &[&CellThreePlusOneViews],
+    held_arms: &[String],
+    excluded_tools: &[ExcludedRecoveryTool],
+    ineligible_rival_cells: &BTreeSet<CellEligibilityKey>,
+) -> BestRivalConclusion {
+    if !held_arms.is_empty() {
+        let reason = format!(
+            "deferred best-rival conclusion for `{}` ({}) while rival(s) {} remain under 14-day maintainer review",
+            scope.family,
+            primary_metric.label(),
+            held_arms.join(", ")
+        );
+        return BestRivalConclusion {
+            family: scope.family.clone(),
+            host_hard_hash: scope.host_hard_hash.clone(),
+            lifecycle: scope.lifecycle,
+            workload_digest: scope.workload_digest.clone(),
+            workload_size: scope.workload_size,
+            compile_axis: scope.compile_axis,
+            guarantee_axis: scope.guarantee_axis,
+            settings_profile: scope.settings_profile.clone(),
+            concurrency: scope.concurrency,
+            network_profile,
+            primary_metric,
+            status: DependentConclusionStatus::Deferred {
+                held_arms: held_arms.to_vec(),
+                reason,
+            },
+            best_rival_arm: None,
+            best_rival_allocator: None,
+            best_rival_value: None,
+            eligible_rivals: Vec::new(),
+            ineligible_rivals: Vec::new(),
+        };
+    }
+
+    let mut eligible: Vec<(String, Option<String>, f64)> = Vec::new();
+    let mut ineligible: BTreeSet<String> = BTreeSet::new();
+    for &cell in rival_cells {
+        let label = arm_variant_label(&cell.arm, cell.allocator.as_deref());
+        let is_feasible = cell.invalidation.is_valid()
+            && cell.feasibility == FeasibilityStatus::MeetsFloor
+            && cell.view1_raw.verified_results > 0
+            && cell.view1_raw.false_success_count == 0
+            && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family)
+            && !ineligible_rival_cells.contains(&CellEligibilityKey::from_cell(cell));
+        if !is_feasible {
+            ineligible.insert(label);
+            continue;
+        }
+        if let Some(val) = cell_metric_value(cell, primary_metric) {
+            eligible.push((label, cell.allocator.clone(), val));
+        } else {
+            ineligible.insert(label);
+        }
+    }
+
+    let higher = primary_metric.higher_is_better();
+    eligible.sort_by(|a, b| {
+        let ord = if higher {
+            b.2.total_cmp(&a.2)
+        } else {
+            a.2.total_cmp(&b.2)
+        };
+        ord.then_with(|| a.0.cmp(&b.0))
+    });
+    let (best_rival_arm, best_rival_allocator, best_rival_value) = eligible
+        .first()
+        .map_or((None, None, None), |(label, alloc, val)| {
+            (Some(label.clone()), alloc.clone(), Some(*val))
+        });
+    BestRivalConclusion {
+        family: scope.family.clone(),
+        host_hard_hash: scope.host_hard_hash.clone(),
+        lifecycle: scope.lifecycle,
+        workload_digest: scope.workload_digest.clone(),
+        workload_size: scope.workload_size,
+        compile_axis: scope.compile_axis,
+        guarantee_axis: scope.guarantee_axis,
+        settings_profile: scope.settings_profile.clone(),
+        concurrency: scope.concurrency,
+        network_profile,
+        primary_metric,
+        status: DependentConclusionStatus::Published,
+        best_rival_arm,
+        best_rival_allocator,
+        best_rival_value,
+        eligible_rivals: eligible.into_iter().map(|(label, _, _)| label).collect(),
+        ineligible_rivals: ineligible.into_iter().collect(),
+    }
+}
+
+fn pareto_dominates(a: &CellThreePlusOneViews, b: &CellThreePlusOneViews) -> bool {
+    let tp_a = a.view1_raw.throughput_verified_per_sec;
+    let tp_b = b.view1_raw.throughput_verified_per_sec;
+    if !tp_a.is_finite() || !tp_b.is_finite() {
+        return false;
+    }
+    let cost_a = a
+        .view4_compute_density
+        .usd_per_1k_verified
+        .as_usd()
+        .filter(|v| v.is_finite());
+    let cost_b = b
+        .view4_compute_density
+        .usd_per_1k_verified
+        .as_usd()
+        .filter(|v| v.is_finite());
+    let pss_a = match a.view2_per_verified.peak_sum_pss_bytes {
+        Metric::Measured(v) => Some(v),
+        _ => None,
+    };
+    let pss_b = match b.view2_per_verified.peak_sum_pss_bytes {
+        Metric::Measured(v) => Some(v),
+        _ => None,
+    };
+
+    let mut strictly_better = false;
+
+    if tp_a + 1e-12 < tp_b {
+        return false;
+    }
+    if tp_a > tp_b + 1e-12 {
+        strictly_better = true;
+    }
+
+    match (cost_a, cost_b) {
+        (Some(ca), Some(cb)) => {
+            if ca > cb + 1e-12 {
+                return false;
+            }
+            if ca + 1e-12 < cb {
+                strictly_better = true;
+            }
+        }
+        (None, Some(_)) => return false,
+        _ => {}
+    }
+
+    match (pss_a, pss_b) {
+        (Some(pa), Some(pb)) => {
+            if pa > pb {
+                return false;
+            }
+            if pa < pb {
+                strictly_better = true;
+            }
+        }
+        (None, Some(_)) => return false,
+        _ => {}
+    }
+
+    strictly_better
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Pareto frontier builder keeps hold deferral, sum(PSS) eligibility, and non-dominated filtering cohesive"
+)]
+fn build_pareto_frontier_conclusions(
+    views: &[CellThreePlusOneViews],
+    arm_holds: &BTreeMap<String, HoldStatus>,
+    excluded_tools: &[ExcludedRecoveryTool],
+    ineligible_rival_cells: &BTreeSet<CellEligibilityKey>,
+) -> Vec<ParetoFrontierConclusion> {
+    let mut cells_by_scope: BTreeMap<
+        (ConclusionScopeKey, crate::types::NetworkLatencyProfile),
+        Vec<&CellThreePlusOneViews>,
+    > = BTreeMap::new();
+    for cell in views {
+        if cell.arm.ends_with("@previous") {
+            continue;
+        }
+        let scope = ConclusionScopeKey::from_cell(cell);
+        cells_by_scope
+            .entry((scope, cell.network_profile))
+            .or_default()
+            .push(cell);
+    }
+
+    let mut out = Vec::new();
+    for ((scope, network_profile), cells) in cells_by_scope {
+        let mut held_arms: BTreeSet<String> = BTreeSet::new();
+        for cell in &cells {
+            if arm_holds.get(&cell.arm).is_some_and(|h| h.is_held()) {
+                held_arms.insert(cell.arm.clone());
+            }
+        }
+        if !held_arms.is_empty() {
+            let held_vec: Vec<String> = held_arms.iter().cloned().collect();
+            let reason = format!(
+                "deferred Pareto frontier for `{}` while arm(s) {} remain under 14-day maintainer review",
+                scope.family,
+                held_vec.join(", ")
+            );
+            out.push(ParetoFrontierConclusion {
+                family: scope.family,
+                host_hard_hash: scope.host_hard_hash,
+                lifecycle: scope.lifecycle,
+                workload_digest: scope.workload_digest,
+                workload_size: scope.workload_size,
+                compile_axis: scope.compile_axis,
+                guarantee_axis: scope.guarantee_axis,
+                settings_profile: scope.settings_profile,
+                concurrency: scope.concurrency,
+                network_profile,
+                status: DependentConclusionStatus::Deferred {
+                    held_arms: held_vec,
+                    reason,
+                },
+                frontier_arms: Vec::new(),
+                infeasible_arms: Vec::new(),
+            });
+            continue;
+        }
+
+        let scope_measures_pss = cells.iter().any(|c| {
+            matches!(
+                c.view2_per_verified.peak_sum_pss_bytes,
+                Metric::Measured(_) | Metric::Partial { .. }
+            )
+        });
+        let mut feasible: Vec<&CellThreePlusOneViews> = Vec::new();
+        let mut infeasible: BTreeSet<String> = BTreeSet::new();
+        for &cell in &cells {
+            let label = arm_variant_label(&cell.arm, cell.allocator.as_deref());
+            let pss_ok = match cell.view2_per_verified.peak_sum_pss_bytes {
+                Metric::Measured(_) => true,
+                Metric::Partial { .. } => false,
+                _ => !scope_measures_pss,
+            };
+            let is_feasible = cell.invalidation.is_valid()
+                && cell.feasibility == FeasibilityStatus::MeetsFloor
+                && cell.view1_raw.verified_results > 0
+                && cell.view1_raw.false_success_count == 0
+                && pss_ok
+                && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family)
+                && !ineligible_rival_cells.contains(&CellEligibilityKey::from_cell(cell));
+            if is_feasible {
+                feasible.push(cell);
+            } else {
+                infeasible.insert(label);
+            }
+        }
+
+        let mut frontier: BTreeSet<String> = BTreeSet::new();
+        for (idx, &candidate) in feasible.iter().enumerate() {
+            let dominated = feasible
+                .iter()
+                .enumerate()
+                .any(|(other_idx, &other)| other_idx != idx && pareto_dominates(other, candidate));
+            if !dominated {
+                frontier.insert(arm_variant_label(
+                    &candidate.arm,
+                    candidate.allocator.as_deref(),
+                ));
+            }
+        }
+
+        out.push(ParetoFrontierConclusion {
+            family: scope.family,
+            host_hard_hash: scope.host_hard_hash,
+            lifecycle: scope.lifecycle,
+            workload_digest: scope.workload_digest,
+            workload_size: scope.workload_size,
+            compile_axis: scope.compile_axis,
+            guarantee_axis: scope.guarantee_axis,
+            settings_profile: scope.settings_profile,
+            concurrency: scope.concurrency,
+            network_profile,
+            status: DependentConclusionStatus::Published,
+            frontier_arms: frontier.into_iter().collect(),
+            infeasible_arms: infeasible.into_iter().collect(),
+        });
+    }
+    out
 }
 
 fn build_published_trial_summary(
@@ -3222,6 +4350,7 @@ fn render_compare_report_markdown(report: &PublishedCompareReport) -> String {
     render_report_header(&mut md, report);
     render_report_cells_table(&mut md, &report.cells);
     render_report_standings_table(&mut md, &report.standings);
+    render_report_dependent_conclusions(&mut md, report);
     render_report_assets_table(&mut md, &report.release_assets);
     md
 }
@@ -3255,6 +4384,12 @@ fn render_report_header(md: &mut String, report: &PublishedCompareReport) {
         md,
         "- **Rerun command:** `{}`",
         report.host.reproduction_command()
+    );
+    let _ = writeln!(
+        md,
+        "- **Margin convention:** `{}` — {}",
+        report.margin_convention.label(),
+        report.margin_convention.disclosure()
     );
     if report.redo_disclosure.total_redo_blocks == 0 {
         let _ = writeln!(md, "- **Interleaved --redo retries:** 0\n");
@@ -3309,22 +4444,55 @@ fn format_completion_with_ci(
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "memory byte values formatted in MiB fit well within f64 display precision"
+)]
+fn format_memory_metric_mib(metric: &Metric<u64>) -> String {
+    match metric {
+        Metric::Measured(bytes) => format!("{:.1} MiB", *bytes as f64 / (1024.0 * 1024.0)),
+        Metric::Partial { value, .. } => {
+            format!("{:.1} MiB (partial)", *value as f64 / (1024.0 * 1024.0))
+        }
+        Metric::NotApplicable => "n/a".to_owned(),
+        Metric::Unsupported => "unsupported".to_owned(),
+        Metric::Denied => "denied".to_owned(),
+        Metric::Missing(_) => "missing".to_owned(),
+    }
+}
+
+fn format_feasibility_label(status: FeasibilityStatus) -> &'static str {
+    match status {
+        FeasibilityStatus::MeetsFloor => "meets >=95%",
+        FeasibilityStatus::BelowFloor => "below 95%",
+        FeasibilityStatus::Unavailable => "unavailable",
+    }
+}
+
+fn format_size_label(size: Option<u64>) -> String {
+    size.map_or_else(|| "—".to_owned(), |s| s.to_string())
+}
+
 fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
     let _ = writeln!(md, "## Results (whole run — ADR 0025 3+1 views)\n");
     let _ = writeln!(
         md,
-        "| Family | Product / Arm | Axes | Concurrency | Completion (Wilson 95% CI) | Raw verified/s | Verified | False successes | Wall ms/verified | Dedicated $/1k | Compute $/1k | Status |"
+        "| Family | Host | Workload digest | Size | Lifecycle | Product / Arm | Axes | Settings | Allocator | Concurrency | Completion (Wilson 95% CI) | Feasibility | Raw verified/s | Verified | False successes | Wall ms/verified | Peak sum(PSS) | Cgroup peak | Dedicated $/1k | Compute $/1k | External $/1k | Status |"
     );
     let _ = writeln!(
         md,
-        "|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|---|"
+        "|---|---|---|---:|---|---|---|---|---|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
     );
     for cell in cells {
+        let size_col = format_size_label(cell.workload_size);
+        let lifecycle_col = cell.lifecycle.label();
         let axes = format!(
             "{} x {}",
             cell.compile_axis.label(),
             cell.guarantee_axis.label()
         );
+        let settings_col = cell.settings_profile.as_deref().unwrap_or("—");
+        let alloc_col = cell.allocator.as_deref().unwrap_or("—");
         let label = if cell.product == cell.arm {
             cell.arm.clone()
         } else {
@@ -3337,11 +4505,14 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
                 views.completion_rate,
                 cell.completion_ci95,
             );
+            let feasibility = format_feasibility_label(views.feasibility);
             let rate = format!("{:.2}", views.view1_raw.throughput_verified_per_sec);
             let wall_ms = views
                 .view2_per_verified
                 .wall_ms_per_verified
                 .map_or_else(|| "n/a".to_owned(), |w| format!("{w:.3}"));
+            let pss_col = format_memory_metric_mib(&views.view2_per_verified.peak_sum_pss_bytes);
+            let cgroup_col = format_memory_metric_mib(&views.view2_per_verified.cgroup_peak_bytes);
             let dedicated_cost = views
                 .view3_dedicated_host
                 .usd_per_1k_verified
@@ -3350,27 +4521,55 @@ fn render_report_cells_table(md: &mut String, cells: &[PublishedCellRow]) {
                 .view4_compute_density
                 .usd_per_1k_verified
                 .format_markdown();
+            let ext_cost = if views.external_service_charges.applicable {
+                views
+                    .external_service_charges
+                    .usd_per_1k_verified
+                    .format_markdown()
+            } else {
+                "n/a".to_owned()
+            };
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 cell.family,
+                cell.host_hard_hash,
+                cell.workload_digest,
+                size_col,
+                lifecycle_col,
                 label,
                 axes,
+                settings_col,
+                alloc_col,
                 cell.concurrency,
                 completion,
+                feasibility,
                 rate,
                 views.view1_raw.verified_results,
                 views.view1_raw.false_success_count,
                 wall_ms,
+                pss_col,
+                cgroup_col,
                 dedicated_cost,
                 comp_cost,
+                ext_cost,
                 cell.hold_label
             );
         } else {
             let _ = writeln!(
                 md,
-                "| {} | {} | {} | {} | — | — | — | — | — | — | — | {} |",
-                cell.family, label, axes, cell.concurrency, cell.hold_label
+                "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} | — | — | — | — | — | — | — | — | — | — | — | {} |",
+                cell.family,
+                cell.host_hard_hash,
+                cell.workload_digest,
+                size_col,
+                lifecycle_col,
+                label,
+                axes,
+                settings_col,
+                alloc_col,
+                cell.concurrency,
+                cell.hold_label
             );
         }
     }
@@ -3380,15 +4579,32 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
     let _ = writeln!(md, "\n## Standings and verdicts\n");
     let _ = writeln!(
         md,
-        "| Product | Family | Rival | Axes | Metric | Completion (Wilson 95% CI) | Verdict / Review Status |"
+        "| Product | Family | Host | Workload digest | Size | Lifecycle | Rival | Axes | Settings | Concurrency | Builds / Allocators | Metric | Completion (Wilson 95% CI) | Verdict / Review Status |"
     );
-    let _ = writeln!(md, "|---|---|---|---|---|---|---|");
+    let _ = writeln!(
+        md,
+        "|---|---|---|---|---:|---|---|---|---|---:|---|---|---|---|"
+    );
     for st in standings {
+        let size_col = format_size_label(st.workload_size);
+        let lifecycle_col = st.lifecycle.label();
         let axes = format!(
             "{} x {}",
             st.compile_axis.label(),
             st.guarantee_axis.label()
         );
+        let settings_col = st.settings_profile.as_deref().unwrap_or("—");
+        let cand_desc = format!(
+            "{}/{}",
+            st.candidate_build.as_deref().unwrap_or("—"),
+            st.candidate_allocator.as_deref().unwrap_or("—")
+        );
+        let rival_desc = format!(
+            "{}/{}",
+            st.rival_build.as_deref().unwrap_or("—"),
+            st.rival_allocator.as_deref().unwrap_or("—")
+        );
+        let builds_col = format!("{cand_desc} vs {rival_desc}");
         if let Some(comp) = &st.standing {
             let cand_completion = format_completion_with_ci(
                 comp.candidate_blocks_ok,
@@ -3411,11 +4627,18 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
             };
             let _ = writeln!(
                 md,
-                "| {} | {} | `{}` | {} | `{}` | {} | {} |",
+                "| {} | {} | `{}` | `{}` | {} | {} | `{}` | {} | {} | {} | {} | `{}` | {} | {} |",
                 st.product,
                 st.family,
+                st.host_hard_hash,
+                st.workload_digest,
+                size_col,
+                lifecycle_col,
                 st.rival_arm,
                 axes,
+                settings_col,
+                st.concurrency,
+                builds_col,
                 comp.primary_metric.label(),
                 completion_cell,
                 verdict_str
@@ -3423,10 +4646,149 @@ fn render_report_standings_table(md: &mut String, standings: &[PublishedStanding
         } else {
             let _ = writeln!(
                 md,
-                "| {} | {} | `{}` | {} | — | — | {} |",
-                st.product, st.family, st.rival_arm, axes, st.hold_label
+                "| {} | {} | `{}` | `{}` | {} | {} | `{}` | {} | {} | {} | {} | — | — | {} |",
+                st.product,
+                st.family,
+                st.host_hard_hash,
+                st.workload_digest,
+                size_col,
+                lifecycle_col,
+                st.rival_arm,
+                axes,
+                settings_col,
+                st.concurrency,
+                builds_col,
+                st.hold_label
             );
         }
+    }
+}
+
+fn render_report_dependent_conclusions(md: &mut String, report: &PublishedCompareReport) {
+    if report.best_rival_conclusions.is_empty()
+        && report.pareto_frontier_conclusions.is_empty()
+        && report.excluded_recovery_tools.is_empty()
+    {
+        return;
+    }
+    let _ = writeln!(
+        md,
+        "\n## Dependent rankings and Pareto frontiers (Holm family size `m = {}`)\n",
+        report.holm_family_size
+    );
+    if !report.best_rival_conclusions.is_empty() {
+        render_best_rival_conclusions_table(md, &report.best_rival_conclusions);
+    }
+    if !report.pareto_frontier_conclusions.is_empty() {
+        render_pareto_frontier_table(md, &report.pareto_frontier_conclusions);
+    }
+    if !report.excluded_recovery_tools.is_empty() {
+        render_excluded_recovery_table(md, &report.excluded_recovery_tools);
+    }
+}
+
+fn render_best_rival_conclusions_table(md: &mut String, items: &[BestRivalConclusion]) {
+    let _ = writeln!(md, "### Best-rival conclusions\n");
+    let _ = writeln!(
+        md,
+        "| Family | Host | Workload digest | Size | Lifecycle | Axes | Settings | Concurrency | Metric | Best rival | Status |"
+    );
+    let _ = writeln!(md, "|---|---|---|---:|---|---|---|---:|---|---|---|");
+    for item in items {
+        let size_col = format_size_label(item.workload_size);
+        let axes = format!(
+            "{} x {}",
+            item.compile_axis.label(),
+            item.guarantee_axis.label()
+        );
+        let settings_col = item.settings_profile.as_deref().unwrap_or("—");
+        let (best_col, status_col) = match &item.status {
+            DependentConclusionStatus::Published => (
+                item.best_rival_arm
+                    .as_deref()
+                    .map_or_else(|| "none eligible".to_owned(), |a| format!("`{a}`")),
+                "published".to_owned(),
+            ),
+            DependentConclusionStatus::Deferred { held_arms, .. } => (
+                "—".to_owned(),
+                format!("deferred (held: {})", held_arms.join(", ")),
+            ),
+        };
+        let _ = writeln!(
+            md,
+            "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | `{}` | {} | {} |",
+            item.family,
+            item.host_hard_hash,
+            item.workload_digest,
+            size_col,
+            item.lifecycle.label(),
+            axes,
+            settings_col,
+            item.concurrency,
+            item.primary_metric.label(),
+            best_col,
+            status_col
+        );
+    }
+    let _ = writeln!(md);
+}
+
+fn render_pareto_frontier_table(md: &mut String, items: &[ParetoFrontierConclusion]) {
+    let _ = writeln!(md, "### Feasible Pareto frontiers (>= 95% completion)\n");
+    let _ = writeln!(
+        md,
+        "| Family | Host | Workload digest | Size | Lifecycle | Axes | Settings | Concurrency | Frontier arms | Status |"
+    );
+    let _ = writeln!(md, "|---|---|---|---:|---|---|---|---:|---|---|");
+    for item in items {
+        let size_col = format_size_label(item.workload_size);
+        let axes = format!(
+            "{} x {}",
+            item.compile_axis.label(),
+            item.guarantee_axis.label()
+        );
+        let settings_col = item.settings_profile.as_deref().unwrap_or("—");
+        let (arms_col, status_col) = match &item.status {
+            DependentConclusionStatus::Published => (
+                if item.frontier_arms.is_empty() {
+                    "none feasible".to_owned()
+                } else {
+                    item.frontier_arms.join(", ")
+                },
+                "published".to_owned(),
+            ),
+            DependentConclusionStatus::Deferred { held_arms, .. } => (
+                "—".to_owned(),
+                format!("deferred (held: {})", held_arms.join(", ")),
+            ),
+        };
+        let _ = writeln!(
+            md,
+            "| {} | `{}` | `{}` | {} | {} | {} | {} | {} | {} | {} |",
+            item.family,
+            item.host_hard_hash,
+            item.workload_digest,
+            size_col,
+            item.lifecycle.label(),
+            axes,
+            settings_col,
+            item.concurrency,
+            arms_col,
+            status_col
+        );
+    }
+}
+
+fn render_excluded_recovery_table(md: &mut String, excluded: &[ExcludedRecoveryTool]) {
+    let _ = writeln!(md, "\n### Excluded tools lacking required recovery\n");
+    let _ = writeln!(md, "| Arm | Family | Required recovery | Reason |");
+    let _ = writeln!(md, "|---|---|---|---|");
+    for excl in excluded {
+        let _ = writeln!(
+            md,
+            "| `{}` | {} | `{}` | {} |",
+            excl.arm, excl.family, excl.required, excl.reason
+        );
     }
 }
 
@@ -3509,44 +4871,7 @@ pub fn regenerate_benchmarks_page(repo_root: &Path) -> Result<PathBuf, PublishEr
     );
 
     let _ = writeln!(md, "## Published results and comparison reports\n");
-    if entries.is_empty() {
-        let _ = writeln!(
-            md,
-            "No benchmark results or comparison reports are published yet. The first report publishes after the repository is public and the 14-day maintainer review window closes.\n"
-        );
-    } else {
-        let _ = writeln!(
-            md,
-            "| Version / Commit | Date | Products reached | Machine | Comparison report | Summary |"
-        );
-        let _ = writeln!(md, "|---|---|---|---|---|---|");
-        for item in &entries {
-            let label = item
-                .version
-                .as_deref()
-                .map_or_else(|| format!("`{}`", item.folder_name), |v| format!("`{v}`"));
-            let products = if item.products.is_empty() {
-                "Goodfetch Collie, Goodfetch Foxhound".to_owned()
-            } else {
-                item.products.join(", ")
-            };
-            let machine = format!("{} ({})", item.host.soft.hardware, item.host.hard.os);
-            let report_url = format!(
-                "https://github.com/goodfetch/goodfetch/blob/main/{}",
-                item.compare_report_path
-            );
-            let summary_url = format!(
-                "https://github.com/goodfetch/goodfetch/blob/main/bench/results/{}/summary.json",
-                item.folder_name
-            );
-            let _ = writeln!(
-                md,
-                "| {label} | {} | {products} | {machine} | [Comparison report]({report_url}) | [Summary JSON]({summary_url}) |",
-                item.published_date
-            );
-        }
-        let _ = writeln!(md);
-    }
+    render_benchmarks_entries_table(&mut md, &entries);
 
     let _ = writeln!(md, "## Reproducing a run\n");
     let _ = writeln!(
@@ -3563,6 +4888,57 @@ pub fn regenerate_benchmarks_page(repo_root: &Path) -> Result<PathBuf, PublishEr
     let doc_path = repo_root.join(BENCHMARKS_DOC_REL_PATH);
     write_text_file(&doc_path, &md)?;
     Ok(doc_path)
+}
+
+fn render_benchmarks_entries_table(md: &mut String, entries: &[PublishedSummary]) {
+    if entries.is_empty() {
+        let _ = writeln!(
+            md,
+            "No benchmark results or comparison reports are published yet. The first report publishes after the repository is public and the 14-day maintainer review window closes.\n"
+        );
+        return;
+    }
+    let _ = writeln!(
+        md,
+        "| Version / Commit | Date | Products reached | Machine | Margin convention | Comparison report | Summary |"
+    );
+    let _ = writeln!(md, "|---|---|---|---|---|---|---|");
+    for item in entries {
+        let label = item.version.as_deref().map_or_else(
+            || format!("`{}`", item.folder_name),
+            |v| {
+                if item.folder_name == v {
+                    format!("`{v}`")
+                } else {
+                    format!("`{v}` (`{}`)", item.folder_name)
+                }
+            },
+        );
+        let products = if item.products.is_empty() {
+            "Goodfetch Collie, Goodfetch Foxhound".to_owned()
+        } else {
+            item.products.join(", ")
+        };
+        let machine = format!("{} ({})", item.host.soft.hardware, item.host.hard.os);
+        let convention = format!("`{}`", item.margin_convention.label());
+        let report_url = format!(
+            "https://github.com/goodfetch/goodfetch/blob/main/{}",
+            item.compare_report_path
+        );
+        let summary_url = format!(
+            "https://github.com/goodfetch/goodfetch/blob/main/bench/results/{}/summary.json",
+            item.folder_name
+        );
+        let _ = writeln!(
+            md,
+            "| {label} | {} | {products} | {machine} | {convention} | [Comparison report]({report_url}) | [Summary JSON]({summary_url}) |",
+            item.published_date
+        );
+    }
+    let _ = writeln!(
+        md,
+        "\n> Margin convention note: reports marked `literal_reference_relative` classify against exact reference-relative boundaries `[1 - m, 1 + m]` (reversed for lower-is-better metrics). Historical reports marked `legacy_symmetric_log_delta` remain preserved unmodified under their original symmetric log-ratio `±Δ` convention.\n"
+    );
 }
 
 fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<(), PublishError> {

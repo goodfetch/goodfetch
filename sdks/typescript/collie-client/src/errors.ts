@@ -14,8 +14,8 @@ import {
   type ErrorFields,
   type ErrorGroup,
   type ErrorLimit,
-  type ModelUsage,
-} from "./generated/index.ts";
+} from "./generated/errors.ts";
+import type { ModelUsage } from "./generated/types.ts";
 
 /** The error classes a Connection raises by code: its Product's own. */
 export type ErrorClasses = Readonly<Record<string, ErrorClass>>;

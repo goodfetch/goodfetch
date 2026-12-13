@@ -1,7 +1,9 @@
 //! The `oxylabs` Proxy provider adapter: Oxylabs' Residential Proxies
 //! entry. Its sticky username is
-//! `customer-<account>[-cc-<CC>]-sessid-<session>-sesstime-<minutes>`, the
-//! country upper-cased and the lifetime in whole minutes, at most 1,440
+//! `customer-<account>[-cc-<CC>]-sessid-<session>-sesstime-<minutes>` by
+//! default, or `…-sessid_oneip-<session>…` when `sticky_ip_lock` is enabled
+//! so the Session fails closed if its assigned exit peer goes offline; the
+//! country is upper-cased and the lifetime is in whole minutes, at most 1,440
 //! (24 hours), its longest. Its failures come as `X-Error-Description`
 //! (Oxylabs' response codes).
 
@@ -25,6 +27,7 @@ const LONGEST: Duration = Duration::from_hours(24);
 pub(super) struct Oxylabs {
     offer: Offer,
     customer: String,
+    sticky_ip_lock: bool,
 }
 
 impl Oxylabs {
@@ -38,6 +41,7 @@ impl Oxylabs {
         Ok(Self {
             offer: hosted(configuration, PUBLIC, &[(ProxyKind::Residential, LONGEST)]),
             customer,
+            sticky_ip_lock: configuration.sticky_ip_lock,
         })
     }
 }
@@ -57,8 +61,13 @@ impl ProxyProvider for Oxylabs {
             .as_ref()
             .map(|minutes| format!("-sesstime-{minutes}"))
             .unwrap_or_default();
+        let session_flag = if self.sticky_ip_lock {
+            "sessid_oneip"
+        } else {
+            "sessid"
+        };
         Some(format!(
-            "customer-{}{country}-sessid-{}{lifetime}",
+            "customer-{}{country}-{session_flag}-{}{lifetime}",
             self.customer,
             sticky_session(sticky.session)
         ))

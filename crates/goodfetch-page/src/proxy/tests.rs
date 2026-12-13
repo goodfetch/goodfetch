@@ -20,7 +20,8 @@ use goodfetch_engine::net_error::NetError;
 use goodfetch_test_support::{Outcome, Refusal, Runner, SsrfCase, SsrfTable};
 
 use super::{
-    Answer, Party, SessionProxy, party, proxy_addresses, relay_unavailable, too_long_for_socks5,
+    Answer, Party, SessionProxy, configured_driver, party, proxy_addresses, relay_unavailable,
+    too_long_for_socks5,
 };
 
 /// A Session's proxy at `server`, with `bypass`, and no relay or limits.
@@ -444,4 +445,75 @@ fn every_operator_endpoint_case_of_the_ssrf_table_is_refused_at_the_sessions_ope
         }),
         Err((false, Vec::new(), vec![("zone_id".to_owned(), None, false)]))
     );
+}
+
+/// `configured_driver` accepts `sticky_ip_lock = true` on `oxylabs` and refuses
+/// it with `setting_invalid` on `bright_data`, `apify` and `list` (spec #4615,
+/// ticket #4626).
+///
+/// Covers: setting:proxy.providers, error:setting_invalid
+#[rstest]
+#[case::oxylabs("oxylabs", true)]
+#[case::bright_data("bright_data", false)]
+#[case::apify("apify", false)]
+#[case::list("list", false)]
+fn configured_driver_refuses_sticky_ip_lock_on_unsupported_providers(
+    #[case] name: &str,
+    #[case] accepted: bool,
+) {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use serde_json::{Map, json};
+
+    let entry = if name == "list" {
+        json!({
+            "servers": [{ "server": "http://203.0.113.7:3128", "kind": "datacenter" }],
+            "sticky_ip_lock": true,
+        })
+    } else {
+        json!({
+            "username": "me",
+            "password": "env:PROXY_PASSWORD",
+            "sticky_ip_lock": true,
+        })
+    };
+    let mut config = Map::new();
+    config.insert(
+        "proxy".to_owned(),
+        json!({
+            "providers": {
+                name: entry,
+            }
+        }),
+    );
+    let user_configuration =
+        Values::read(SettingsLayer::UserConfiguration, &config, Product::Collie).unwrap();
+    let settings = resolve(
+        &Layers {
+            user_configuration,
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap();
+
+    let opened = configured_driver(&settings, name);
+
+    if accepted {
+        assert!(opened.is_ok(), "expected {name} to accept sticky_ip_lock");
+    } else {
+        let err = opened.err().expect("expected setting_invalid");
+        assert_eq!(err.code(), "setting_invalid");
+        assert_eq!(
+            err.details().and_then(|d| d.get("key")),
+            Some(&json!("proxy.providers"))
+        );
+        assert!(
+            err.message().contains("sticky_ip_lock"),
+            "expected message to mention sticky_ip_lock, got: {}",
+            err.message()
+        );
+    }
 }

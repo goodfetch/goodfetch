@@ -19,7 +19,7 @@ use serde_json::json;
 
 use super::failure::{ProviderAnswer, ProviderFailure};
 use super::{
-    Chosen, Endpoint, Offer, ProxyDriver, ProxyProvider, Refusal, Sticky, Wanted, apify,
+    Chosen, Endpoint, Offer, OpenError, ProxyDriver, ProxyProvider, Refusal, Sticky, Wanted, apify,
     bright_data, oxylabs, priced,
 };
 
@@ -391,6 +391,24 @@ fn sticky_given(chosen: &Chosen) -> (String, ProxyKind, Option<String>, Option<u
     Wanted { sticky_lifetime: Some(Duration::from_secs(630)), ..wanted(None, Some("us")) },
     ("http://pr.oxylabs.io:7777", ProxyKind::Residential, format!("customer-me-cc-US-sessid-{SESSION_ONE}-sesstime-11"), 630)
 )]
+#[case::oxylabs_sticky_ip_lock_explicit_false(
+    "oxylabs",
+    json!({ "sticky_ip_lock": false }),
+    wanted(None, None),
+    ("http://pr.oxylabs.io:7777", ProxyKind::Residential, format!("customer-me-sessid-{SESSION_ONE}-sesstime-1440"), 86_400)
+)]
+#[case::oxylabs_sticky_ip_lock_by_default(
+    "oxylabs",
+    json!({ "sticky_ip_lock": true }),
+    wanted(None, None),
+    ("http://pr.oxylabs.io:7777", ProxyKind::Residential, format!("customer-me-sessid_oneip-{SESSION_ONE}-sesstime-1440"), 86_400)
+)]
+#[case::oxylabs_sticky_ip_lock_in_a_country_for_a_shorter_lifetime(
+    "oxylabs",
+    json!({ "sticky_ip_lock": true }),
+    Wanted { sticky_lifetime: Some(Duration::from_secs(630)), ..wanted(None, Some("us")) },
+    ("http://pr.oxylabs.io:7777", ProxyKind::Residential, format!("customer-me-cc-US-sessid_oneip-{SESSION_ONE}-sesstime-11"), 630)
+)]
 #[case::apify_by_default(
     "apify",
     json!({}),
@@ -458,6 +476,33 @@ fn an_adapter_whose_username_names_the_account_needs_one(#[case] name: &str) {
         refused.is_some_and(|reason| reason.contains(&format!("proxy.providers.{name}.username"))),
         "{name}"
     );
+}
+
+/// Hard IP-lock (`sticky_ip_lock = true`) is accepted on `oxylabs` and refused
+/// with `OpenError::StickyIpLockNotSupported` on built-in providers that do not
+/// offer it (`bright_data`, `apify`, `list`), while `sticky_ip_lock = false`
+/// stays accepted on every provider (spec #4615, ticket #4626).
+///
+/// Covers: setting:proxy.providers
+#[rstest]
+#[case::oxylabs_locked("oxylabs", true, Ok(()))]
+#[case::oxylabs_unlocked("oxylabs", false, Ok(()))]
+#[case::bright_data_locked("bright_data", true, Err(OpenError::StickyIpLockNotSupported))]
+#[case::bright_data_unlocked("bright_data", false, Ok(()))]
+#[case::apify_locked("apify", true, Err(OpenError::StickyIpLockNotSupported))]
+#[case::apify_unlocked("apify", false, Ok(()))]
+#[case::list_locked("list", true, Err(OpenError::StickyIpLockNotSupported))]
+#[case::list_unlocked("list", false, Ok(()))]
+fn sticky_ip_lock_is_accepted_only_on_oxylabs(
+    #[case] name: &str,
+    #[case] sticky_ip_lock: bool,
+    #[case] expected: Result<(), OpenError>,
+) {
+    let configuration = account(Some("me"), &json!({ "sticky_ip_lock": sticky_ip_lock }));
+
+    let opened = ProxyDriver::open(name, &configuration).map(drop);
+
+    assert_eq!(opened, expected);
 }
 
 /// A provider's answer of `status` with `headers`.

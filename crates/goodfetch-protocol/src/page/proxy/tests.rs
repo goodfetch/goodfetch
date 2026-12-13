@@ -111,3 +111,42 @@ fn proxy_provider_endpoint_and_list_servers_accept_https_scheme(
         "expected list server schema pattern to accept https://, got `{server_pattern}`"
     );
 }
+
+/// `proxy.providers.<name>.sticky_ip_lock` is an optional boolean defaulting
+/// to `false`, parsed by `ProxyProviderConfiguration::read` and exposed in
+/// `PROXY_PROVIDER_SHAPE` (spec #4615, ticket #4626).
+///
+/// Covers: setting:proxy.providers
+#[rstest]
+#[case::omitted(json!({ "username": "me", "password": "env:PROXY_PASSWORD" }), Ok(false))]
+#[case::null(json!({ "username": "me", "password": "env:PROXY_PASSWORD", "sticky_ip_lock": null }), Ok(false))]
+#[case::explicit_false(json!({ "username": "me", "password": "env:PROXY_PASSWORD", "sticky_ip_lock": false }), Ok(false))]
+#[case::explicit_true(json!({ "username": "me", "password": "env:PROXY_PASSWORD", "sticky_ip_lock": true }), Ok(true))]
+#[case::string_refused(json!({ "username": "me", "password": "env:PROXY_PASSWORD", "sticky_ip_lock": "true" }), Err("`sticky_ip_lock`"))]
+#[case::number_refused(json!({ "username": "me", "password": "env:PROXY_PASSWORD", "sticky_ip_lock": 1 }), Err("`sticky_ip_lock`"))]
+fn a_providers_sticky_ip_lock_is_an_optional_boolean_defaulting_to_false(
+    #[case] entry: serde_json::Value,
+    #[case] expected: Result<bool, &str>,
+) {
+    let read = ProxyProviderConfiguration::read(&entry);
+
+    match expected {
+        Ok(expected_lock) => {
+            let config = read.expect("valid sticky_ip_lock entry must parse");
+            assert_eq!(config.sticky_ip_lock, expected_lock);
+            assert!((PROXY_PROVIDER_SHAPE.check)(&entry).is_ok());
+        }
+        Err(expected_fragment) => {
+            let err = read.expect_err("non-boolean sticky_ip_lock must be refused");
+            assert!(
+                err.contains(expected_fragment),
+                "expected `{expected_fragment}` in error `{err}`"
+            );
+            assert!((PROXY_PROVIDER_SHAPE.check)(&entry).is_err());
+        }
+    }
+    let schema = (PROXY_PROVIDER_SHAPE.schema)();
+    let prop = &schema["properties"]["sticky_ip_lock"];
+    assert_eq!(prop["type"], json!("boolean"));
+    assert_eq!(prop["default"], json!(false));
+}

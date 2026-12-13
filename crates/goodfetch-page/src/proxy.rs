@@ -343,8 +343,9 @@ fn wanted(settings: &Resolved) -> Wanted {
 /// # Errors
 ///
 /// `setting_invalid` for a name no built-in provider has, an account its
-/// adapter cannot build on, or `zones` beside a provider other than
-/// `bright_data`, which names no zone.
+/// adapter cannot build on, `zones` beside a provider other than
+/// `bright_data`, which names no zone, or `sticky_ip_lock` beside a provider
+/// other than `oxylabs`, which offers no hard IP-lock.
 fn configured_driver(
     settings: &Resolved,
     name: &str,
@@ -362,6 +363,13 @@ fn configured_driver(
             &PROXY_PROVIDERS,
             format!(
                 "`proxy.providers.{name}.zones` names zones, which only `bright_data` has: leave it out"
+            ),
+        ),
+        OpenError::StickyIpLockNotSupported => invalid(
+            settings,
+            &PROXY_PROVIDERS,
+            format!(
+                "`proxy.providers.{name}.sticky_ip_lock` requests hard IP-lock, which only `oxylabs` offers: leave it out or set it to `false`"
             ),
         ),
         OpenError::Account(reason) => invalid(settings, &PROXY_PROVIDERS, reason),

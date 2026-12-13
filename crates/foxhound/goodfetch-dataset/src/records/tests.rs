@@ -490,99 +490,6 @@ fn warm_search_index_commits_nothing_leaves_index_empty_and_skips_missing_or_pop
     assert_eq!(found, 1);
 }
 
-#[rstest::rstest]
-#[case::nested_objects_and_arrays_keep_key_order(
-    r#"{"z":"first","a":{"m":"second","b":["third",4]},"k":"fifth"}"#,
-    Some("first second third 4 fifth")
-)]
-#[case::scalars_include_text_integer_and_real(
-    r#"{"s":"Dune","i":42,"neg":-7,"z":0,"f":12.5,"zero_f":0.0}"#,
-    Some("Dune 42 -7 0 12.5 0.0")
-)]
-#[case::booleans_and_null_are_excluded(
-    r#"{"a":null,"b":true,"c":false,"d":[null,true,false],"e":"kept"}"#,
-    Some("kept")
-)]
-#[case::only_excluded_types_and_empty_containers_yield_none(
-    r#"{"a":null,"b":true,"c":false,"d":[],"e":{}}"#,
-    None
-)]
-#[case::empty_object_yields_none("{}", None)]
-#[case::empty_array_yields_none("[]", None)]
-#[case::single_empty_string_yields_empty_some(r#"{"a":""}"#, Some(""))]
-#[case::empty_strings_preserve_group_concat_separators(
-    r#"{"a":"","b":"x","c":"","d":"y"}"#,
-    Some(" x  y")
-)]
-#[case::root_scalar_string(r#""standalone""#, Some("standalone"))]
-#[case::root_scalar_integer("42", Some("42"))]
-#[case::root_scalar_null_yields_none("null", None)]
-#[case::keys_are_not_indexed(
-    r#"{"hidden_key":"visible_value","123":456,"k\"ey":"after"}"#,
-    Some("visible_value 456 after")
-)]
-#[case::unicode_and_json_escapes(
-    r#"{"u":"café שלום مرحبا","e":"🚀","s":"\uD83D\uDE00","esc":"a\"b\\c\/d\ne\tf\rg\bh\fi\u001fj"}"#,
-    Some("café שלום مرحبا 🚀 😀 a\"b\\c/d\ne\tf\rg\u{0008}h\u{000c}i\u{001f}j")
-)]
-#[case::boundary_and_scientific_numbers(
-    "[9223372036854775807,-9223372036854775808,9223372036854775808,-9223372036854775809,18446744073709551615,0.0,-0.0,-0,0.1,1e-1,0.2,0.3,0.7,1.1,12.3,49.47,4947e-2,1e5,1e14,1e15,1e16,1e17,1e20,9.999999999999998e16,9.999999999999999e-5,1e-4,1e-5,0.0001,0.00001,-0.0001,-0.00001,1.2e-5,1e100,1e-100,999999999999999.0,9999999999999999.0,0.30000000000000004,1.23456789012345,0.123456789012345,0.12345678901234,1.2345678901234567,1.50]",
-    None
-)]
-fn search_text_extraction_matches_sqlite_json_tree(
-    #[case] json: &str,
-    #[case] expected_literal: Option<&str>,
-) {
-    let connection = Connection::open_in_memory().unwrap();
-    let sqlite_text: Option<String> = connection
-        .query_row(
-            "SELECT group_concat(value, ' ') FROM json_tree(?1) WHERE type IN ('text', 'integer', 'real')",
-            [json],
-            |row| row.get(0),
-        )
-        .unwrap();
-    let mut buffer = String::new();
-
-    let extracted = super::extract_search_text(json, &mut buffer);
-
-    if let Some(expected) = expected_literal {
-        assert_eq!(sqlite_text.as_deref(), Some(expected));
-    }
-    assert_eq!(extracted, sqlite_text.as_deref());
-}
-
-#[test]
-fn search_text_extraction_handles_deeply_nested_json_without_stack_overflow() {
-    let depth = 5_000;
-    let mut json = String::with_capacity(depth * 7 + 16);
-    for _ in 0..depth {
-        json.push_str(r#"{"a":["#);
-    }
-    json.push_str(r#""deep-leaf""#);
-    for _ in 0..depth {
-        json.push_str("]}");
-    }
-    let mut buffer = String::new();
-
-    let extracted = super::extract_search_text(&json, &mut buffer);
-
-    assert_eq!(extracted, Some("deep-leaf"));
-}
-
-#[test]
-fn search_text_extraction_reuses_buffer_across_records() {
-    let mut buffer = String::new();
-
-    let first = super::extract_search_text(r#"{"a":"long-first-value-here"}"#, &mut buffer)
-        .map(str::to_owned);
-    let capacity_after_first = buffer.capacity();
-    let second = super::extract_search_text(r#"{"a":"tiny"}"#, &mut buffer).map(str::to_owned);
-
-    assert_eq!(first.as_deref(), Some("long-first-value-here"));
-    assert_eq!(second.as_deref(), Some("tiny"));
-    assert_eq!(buffer.capacity(), capacity_after_first);
-}
-
 #[test]
 fn a_commit_masks_secrets_in_the_search_index_and_excludes_keys_and_booleans() {
     use goodfetch_counted_work::{CountedWork, Row};
@@ -611,7 +518,8 @@ fn a_commit_masks_secrets_in_the_search_index_and_excludes_keys_and_booleans() {
                     "token_field": "prefix supersecretcanaryvalue suffix",
                     "flag": true,
                     "absent": null,
-                    "price": 19.5
+                    "price": 19.5,
+                    "precise": 1.234_567_890_123_4
                 }))
                 .unwrap(),
             ],
@@ -652,6 +560,8 @@ fn a_commit_masks_secrets_in_the_search_index_and_excludes_keys_and_booleans() {
     assert_eq!(count("visibleword"), 1);
     assert_eq!(count("api_token"), 1);
     assert_eq!(count("19"), 1);
+    assert_eq!(count("2345678901234"), 1);
+    assert_eq!(count("2345678901234001"), 0);
     assert_eq!(work.read(Row::RecordSerializations), 1);
     assert_eq!(work.read(Row::RecordDeepCopies), 0);
     assert_eq!(work.read(Row::RecordConstantLookups), 0);

@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 readme = "README.md"
+# benches/scenarios.rs is a module of the bench targets, not a target.
+autobenches = false
 
 [features]
 # The testing kit's shared types and fake constructors (ADRs 0069, 0087 and
@@ -80,6 +82,8 @@ goodfetch-runtime.workspace = true
 # conformance cases append their entries through (ADR 0069).
 goodfetch-conformance.workspace = true
 goodfetch-test-support.workspace = true
+gungraun.workspace = true
+mimalloc.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 # The secrets the engine's webhook signer signs the test deliveries with.
@@ -100,6 +104,15 @@ loom = { workspace = true, features = ["futures"] }
 
 [lints]
 workspace = true
+
+# ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
+[[bench]]
+name = "instructions"
+harness = false
+
+[[bench]]
+name = "heap"
+harness = false
 
 [package.metadata.cargo-shear]
 # Used only in README.md doctests included via `include_str!`, which cargo-shear does not scan.

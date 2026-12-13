@@ -138,3 +138,31 @@ fn http_rpc_requests_are_read_without_a_copy_decoded_once_and_encoded_once() {
     assert_eq!(encodes_planted - encodes, http_calls);
     assert_eq!(decodes_planted - decodes, http_calls);
 }
+
+/// A local Daemon served over a real Unix domain socket (or loopback TCP on
+/// Windows, ADR 0024) goes through the same `rpc` dispatch: zero deep copies,
+/// one decode per request, and one encode per answer and event.
+#[test]
+fn unix_socket_requests_are_read_without_a_copy_decoded_once_and_encoded_once() {
+    let requests = u64::try_from(TRAFFIC.requests()).unwrap();
+    let (copies, encodes, decodes, sent) = run(Carriage::UnixSocket, Logs::On, None);
+    let (copies_planted, _, _, _) =
+        run(Carriage::UnixSocket, Logs::On, Some(Row::MessageDeepCopies));
+    let (_, encodes_planted, _, _) = run(Carriage::UnixSocket, Logs::On, Some(Row::MessageEncodes));
+    let (_, _, decodes_planted, _) = run(Carriage::UnixSocket, Logs::On, Some(Row::MessageDecodes));
+
+    assert!(sent.event_batches > 0, "{sent:?}");
+    assert_eq!(sent.handler_requests, TRAFFIC.plugin, "{sent:?}");
+    assert_eq!(sent.chunks, TRAFFIC.bodies * BODY_CHUNKS, "{sent:?}");
+    assert!(sent.log_lines > 0, "{sent:?}");
+    assert_eq!(copies, 0);
+    assert_eq!(
+        encodes,
+        u64::try_from(sent.answers_and_events()).unwrap(),
+        "{sent:?}"
+    );
+    assert_eq!(decodes, requests);
+    assert_eq!(copies_planted - copies, calls());
+    assert_eq!(encodes_planted - encodes, calls());
+    assert_eq!(decodes_planted - decodes, calls());
+}

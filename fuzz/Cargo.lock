@@ -1652,7 +1652,7 @@ dependencies = [
  "bit-set",
  "cssparser 0.37.0",
  "foldhash 0.2.0",
- "html5ever 0.39.0",
+ "html5ever",
  "nom 8.0.0",
  "precomputed-hash",
  "selectors 0.38.0",
@@ -2451,7 +2451,7 @@ dependencies = [
  "dom_query",
  "glob",
  "goodfetch-workspace-hack",
- "html5ever 0.39.0",
+ "html5ever",
  "lol_html",
  "moka",
  "regex",
@@ -2499,7 +2499,7 @@ version = "0.0.0"
 dependencies = [
  "encoding_rs",
  "goodfetch-workspace-hack",
- "html5ever 0.39.0",
+ "html5ever",
 ]
 
 [[package]]
@@ -2603,16 +2603,13 @@ dependencies = [
  "goodfetch-counted-work",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
- "htmd",
- "html5ever 0.39.0",
+ "html5ever",
  "icu_calendar",
  "icu_datetime",
  "icu_decimal",
  "icu_locale_core",
  "jiff 0.2.38",
  "lol_html",
- "markup5ever 0.38.0",
- "markup5ever_rcdom",
  "phonenumber",
  "regex",
  "rs-trafilatura",
@@ -2653,7 +2650,7 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
  "h2",
- "html5ever 0.39.0",
+ "html5ever",
  "http",
  "http-body-util",
  "http2",
@@ -3259,17 +3256,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "htmd"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "efd66117e0b1eac329399e316f30b9530afcb7cfbd0df59a007023b6673a6c37"
-dependencies = [
- "html5ever 0.38.0",
- "markup5ever_rcdom",
- "phf 0.13.1",
-]
-
-[[package]]
 name = "html-cleaning"
 version = "0.3.0+goodfetch.1"
 dependencies = [
@@ -3285,22 +3271,12 @@ checksum = "c9356095b4b41197bba32173600e1582792cda618f65d12f68e2e77d273413c5"
 
 [[package]]
 name = "html5ever"
-version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1054432bae2f14e0061e33d23402fbaa67a921d319d56adc6bcf887ddad1cbc2"
-dependencies = [
- "log",
- "markup5ever 0.38.0",
-]
-
-[[package]]
-name = "html5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46a1761807faccc9a19e86944bbf40610014066306f96edcdedc2fb714bcb7b8"
 dependencies = [
  "log",
- "markup5ever 0.39.0",
+ "markup5ever",
 ]
 
 [[package]]
@@ -4505,17 +4481,6 @@ dependencies = [
 
 [[package]]
 name = "markup5ever"
-version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8983d30f2915feeaaab2d6babdd6bc7e9ed1a00b66b5e6d74df19aa9c0e91862"
-dependencies = [
- "log",
- "tendril",
- "web_atoms",
-]
-
-[[package]]
-name = "markup5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7122d987ec5f704ee56f6e5b41a7d93722e9aae27ae07cafa4036c4d3f9757de"
@@ -4523,18 +4488,6 @@ dependencies = [
  "log",
  "tendril",
  "web_atoms",
-]
-
-[[package]]
-name = "markup5ever_rcdom"
-version = "0.38.0+unofficial"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "333171ccdf66e915257740d44e38ea5b1b19ce7b45d33cc35cb6f118fbd981ff"
-dependencies = [
- "html5ever 0.38.0",
- "markup5ever 0.38.0",
- "tendril",
- "xml5ever",
 ]
 
 [[package]]
@@ -7072,7 +7025,6 @@ dependencies = [
  "parking_lot",
  "phf_shared 0.13.1",
  "precomputed-hash",
- "serde",
 ]
 
 [[package]]
@@ -8545,16 +8497,6 @@ checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
  "rustix",
-]
-
-[[package]]
-name = "xml5ever"
-version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3dc9559429edf0cd3f327cc0afd9d6b36fa8cec6d93107b7fbe64f806b5f2d9"
-dependencies = [
- "log",
- "markup5ever 0.38.0",
 ]
 
 [[package]]

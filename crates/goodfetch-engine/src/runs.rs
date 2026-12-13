@@ -2927,7 +2927,15 @@ impl Runs {
             ))
             .await
             .map_err(|_| StartError::Stopped)?;
-        let started = answered.await.map_err(|_| StartError::Stopped)??;
+        let started = match answered.await.map_err(|_| StartError::Stopped)? {
+            Ok(started) => started,
+            Err(error) => {
+                if matches!(error, StartError::Unavailable { .. }) {
+                    self.engine.invalidate_run_state_writability();
+                }
+                return Err(error);
+            }
+        };
         if let (Started::New(run), Some(client)) = (&started, &self.caller) {
             run.keys
                 .secrets()
@@ -3087,7 +3095,11 @@ impl Runs {
             .send(Command::Checkpoint(run_id, location, answer))
             .await
             .map_err(|_| RunError::Stopped)?;
-        answered.await.map_err(|_| RunError::Stopped)?
+        let result = answered.await.map_err(|_| RunError::Stopped)?;
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
+        }
+        result
     }
 
     /// Stops the live Run `run_id` at its next safe point for `reason`, a
@@ -3190,6 +3202,7 @@ impl Runs {
     ///
     /// Dropping the future stops waiting; once queued, the Run still stops.
     pub async fn run_storage_failed(&self, run_id: RunId, folder: PathBuf) {
+        self.engine.invalidate_run_state_writability();
         let (done, rx) = oneshot::channel();
         self.send_now(Command::RunStorage(
             run_id,
@@ -3340,6 +3353,9 @@ impl Runs {
         let result = self.resume_staged(resume, secrets).await;
         if let Some(staged) = staged_checkpoint {
             staged.remove(&self.engine.blocking_threads()).await;
+        }
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
         }
         result
     }
@@ -3946,7 +3962,11 @@ impl Runs {
             .send(Command::Discard(run_id, answer))
             .await
             .map_err(|_| RunError::Stopped)?;
-        answered.await.map_err(|_| RunError::Stopped)?
+        let result = answered.await.map_err(|_| RunError::Stopped)?;
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
+        }
+        result
     }
 
     /// Runs `work`, a person's change, in one transaction of the state of
@@ -3967,18 +3987,32 @@ impl Runs {
     ///
     /// Dropping the future may leave `work` committed and the Exports
     /// still kept.
-    pub async fn edit<T, F>(&self, run_id: RunId, work: F) -> Result<T, RunError>
-    where
-        T: Send + 'static,
-        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
-    {
+    fn invalidate_if_unavailable<T>(&self, result: &Result<T, RunError>) {
+        if matches!(result, Err(RunError::Unavailable { .. })) {
+            self.engine.invalidate_run_state_writability();
+        }
+    }
+
+    async fn begin_edit(&self, run_id: RunId) -> Result<edit::Editing, RunError> {
         let (answer, answered) = oneshot::channel();
         self.commands
             .send(Command::Edit(run_id, answer))
             .await
             .map_err(|_| RunError::Stopped)?;
-        let editing = answered.await.map_err(|_| RunError::Stopped)??;
-        editing.edit(work).await
+        let result = answered.await.map_err(|_| RunError::Stopped)?;
+        self.invalidate_if_unavailable(&result);
+        result
+    }
+
+    pub async fn edit<T, F>(&self, run_id: RunId, work: F) -> Result<T, RunError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let editing = self.begin_edit(run_id).await?;
+        let result = editing.edit(work).await;
+        self.invalidate_if_unavailable(&result);
+        result
     }
 
     /// Runs `work` on the state of the Run `run_id`, `checkpoint_work` on its
@@ -4007,15 +4041,12 @@ impl Runs {
         C: FnOnce(&rusqlite::Connection, &mut T) -> rusqlite::Result<u64> + Send + 'static,
         D: FnOnce(&std::path::Path, &mut T) -> std::io::Result<()> + Send + 'static,
     {
-        let (answer, answered) = oneshot::channel();
-        self.commands
-            .send(Command::Edit(run_id, answer))
-            .await
-            .map_err(|_| RunError::Stopped)?;
-        let editing = answered.await.map_err(|_| RunError::Stopped)??;
-        editing
+        let editing = self.begin_edit(run_id).await?;
+        let result = editing
             .edit_with_checkpoint(work, checkpoint_work, folder_work)
-            .await
+            .await;
+        self.invalidate_if_unavailable(&result);
+        result
     }
 
     /// Runs `work` in one transaction of the ended Run `run_id`'s state,
@@ -4035,13 +4066,10 @@ impl Runs {
         T: Send + 'static,
         F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
     {
-        let (answer, answered) = oneshot::channel();
-        self.commands
-            .send(Command::Edit(run_id, answer))
-            .await
-            .map_err(|_| RunError::Stopped)?;
-        let editing = answered.await.map_err(|_| RunError::Stopped)??;
-        editing.update(work).await
+        let editing = self.begin_edit(run_id).await?;
+        let result = editing.update(work).await;
+        self.invalidate_if_unavailable(&result);
+        result
     }
 
     /// The same Runs, each Run started through them belonging to the

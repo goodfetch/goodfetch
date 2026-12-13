@@ -2296,3 +2296,453 @@ fn a_permit_reserved_on_page_reader_and_origins_watcher_resolves_when_events_end
         "reserved permits must resolve when page_reader ends: ask={ask_resolved:?}, origin={origin_resolved:?}"
     );
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests use deterministic paused clock (ADR 0059)"
+)]
+fn closed_shadow_paused_clock() -> goodfetch_engine::clock::Clock {
+    goodfetch_engine::clock::Clock::paused(std::time::SystemTime::UNIX_EPOCH)
+}
+
+async fn send_cdp_event(writer: &mut tokio::io::DuplexStream, json: &str) {
+    use tokio::io::AsyncWriteExt as _;
+
+    writer
+        .write_all(format!("{json}\0").as_bytes())
+        .await
+        .expect("invariant: duplex write succeeds");
+    writer
+        .flush()
+        .await
+        .expect("invariant: duplex flush succeeds");
+}
+
+fn seed_closed_shadow(
+    reader: &super::PageReader,
+    key: &super::ClosedShadowKey,
+    pairs: std::collections::BTreeSet<(i64, i64)>,
+    at: tokio::time::Instant,
+) {
+    let super::ClosedShadowDecision::Resync(resync) =
+        reader
+            .closed_shadow()
+            .check(key, super::SyncMode::Cached, at)
+    else {
+        panic!("expected Resync when seeding {key:?}");
+    };
+    reader
+        .closed_shadow()
+        .record(key.clone(), pairs, &resync, at);
+}
+
+#[test]
+fn closed_shadow_cache_hits_within_same_generation_and_evicts_on_navigation() {
+    use std::collections::BTreeSet;
+
+    runtime().block_on(async {
+        let cache = super::ClosedShadowCache::default();
+        let now = closed_shadow_paused_clock().now();
+        let key_gen1 = super::ClosedShadowKey {
+            session: "S1".to_owned(),
+            context: 10,
+        };
+        let key_gen2 = super::ClosedShadowKey {
+            session: "S1".to_owned(),
+            context: 11,
+        };
+
+        let super::ClosedShadowDecision::Resync(resync) =
+            cache.check(&key_gen1, super::SyncMode::Cached, now)
+        else {
+            panic!("expected initial Resync");
+        };
+        cache.record(key_gen1.clone(), BTreeSet::from([(10, 20)]), &resync, now);
+
+        assert!(matches!(
+            cache.check(
+                &key_gen1,
+                super::SyncMode::Cached,
+                now + Duration::from_millis(50)
+            ),
+            super::ClosedShadowDecision::Hit(true)
+        ));
+
+        let super::ClosedShadowDecision::Resync(resync) = cache.check(
+            &key_gen2,
+            super::SyncMode::Cached,
+            now + Duration::from_millis(60),
+        ) else {
+            panic!("expected Resync for new generation");
+        };
+        cache.record(
+            key_gen2,
+            BTreeSet::new(),
+            &resync,
+            now + Duration::from_millis(60),
+        );
+        let state = cache.state.lock();
+        assert_eq!(state.entries.len(), 1);
+        assert!(!state.entries.contains_key(&key_gen1));
+    });
+}
+
+#[test]
+fn closed_shadow_cache_bounds_post_miss_resyncs_with_exponential_backoff() {
+    use std::collections::BTreeSet;
+
+    runtime().block_on(async {
+        let cache = super::ClosedShadowCache::default();
+        let t0 = closed_shadow_paused_clock().now();
+        let key = super::ClosedShadowKey {
+            session: "S2".to_owned(),
+            context: 20,
+        };
+
+        let super::ClosedShadowDecision::Resync(resync) =
+            cache.check(&key, super::SyncMode::Cached, t0)
+        else {
+            panic!("expected initial Resync");
+        };
+        cache.record(key.clone(), BTreeSet::new(), &resync, t0);
+
+        assert!(matches!(
+            cache.check(
+                &key,
+                super::SyncMode::AfterMiss,
+                t0 + Duration::from_millis(50)
+            ),
+            super::ClosedShadowDecision::Hit(false)
+        ));
+        assert!(matches!(
+            cache.check(
+                &key,
+                super::SyncMode::AfterMiss,
+                t0 + Duration::from_millis(100)
+            ),
+            super::ClosedShadowDecision::Hit(false)
+        ));
+
+        let t1 = t0 + Duration::from_millis(150);
+        let super::ClosedShadowDecision::Resync(resync) =
+            cache.check(&key, super::SyncMode::AfterMiss, t1)
+        else {
+            panic!("expected first AfterMiss Resync");
+        };
+        assert_eq!(resync.prior_miss_resyncs, 1);
+        cache.record(key.clone(), BTreeSet::new(), &resync, t1);
+
+        assert!(matches!(
+            cache.check(
+                &key,
+                super::SyncMode::AfterMiss,
+                t1 + Duration::from_millis(250)
+            ),
+            super::ClosedShadowDecision::Hit(false)
+        ));
+        let super::ClosedShadowDecision::Resync(resync) = cache.check(
+            &key,
+            super::SyncMode::AfterMiss,
+            t1 + Duration::from_millis(300),
+        ) else {
+            panic!("expected second AfterMiss Resync");
+        };
+        assert_eq!(resync.prior_miss_resyncs, 2);
+    });
+}
+
+#[test]
+fn closed_shadow_cache_backs_off_when_static_closed_root_already_exists() {
+    use std::collections::BTreeSet;
+
+    runtime().block_on(async {
+        let cache = super::ClosedShadowCache::default();
+        let mut now = closed_shadow_paused_clock().now();
+        let key = super::ClosedShadowKey {
+            session: "S-STATIC".to_owned(),
+            context: 30,
+        };
+        let static_pairs = BTreeSet::from([(100, 101)]);
+
+        let super::ClosedShadowDecision::Resync(resync) =
+            cache.check(&key, super::SyncMode::Cached, now)
+        else {
+            panic!("expected initial Resync");
+        };
+        cache.record(key.clone(), static_pairs.clone(), &resync, now);
+
+        for (step, expected_delay_ms) in [(1u32, 150u64), (2, 300), (3, 600), (4, 1200), (5, 2400)]
+        {
+            assert!(matches!(
+                cache.check(
+                    &key,
+                    super::SyncMode::AfterMiss,
+                    now + Duration::from_millis(expected_delay_ms - 1),
+                ),
+                super::ClosedShadowDecision::Hit(true)
+            ));
+            now += Duration::from_millis(expected_delay_ms);
+            let super::ClosedShadowDecision::Resync(resync) =
+                cache.check(&key, super::SyncMode::AfterMiss, now)
+            else {
+                panic!("expected Resync at step {step}");
+            };
+            assert_eq!(resync.prior_miss_resyncs, step);
+            cache.record(key.clone(), static_pairs.clone(), &resync, now);
+        }
+
+        assert!(matches!(
+            cache.check(
+                &key,
+                super::SyncMode::AfterMiss,
+                now + Duration::from_millis(2399)
+            ),
+            super::ClosedShadowDecision::Hit(true)
+        ));
+        now += Duration::from_millis(2400);
+        let super::ClosedShadowDecision::Resync(resync) =
+            cache.check(&key, super::SyncMode::AfterMiss, now)
+        else {
+            panic!("expected Resync at capped 2400 ms");
+        };
+
+        let expanded_pairs = BTreeSet::from([(100, 101), (200, 201)]);
+        cache.record(key.clone(), expanded_pairs, &resync, now);
+        assert!(matches!(
+            cache.check(
+                &key,
+                super::SyncMode::AfterMiss,
+                now + Duration::from_millis(149)
+            ),
+            super::ClosedShadowDecision::Hit(true)
+        ));
+        let super::ClosedShadowDecision::Resync(resync) = cache.check(
+            &key,
+            super::SyncMode::AfterMiss,
+            now + Duration::from_millis(150),
+        ) else {
+            panic!("expected reset 150 ms Resync after pair set changed");
+        };
+        assert_eq!(resync.prior_miss_resyncs, 1);
+    });
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies DOM.documentUpdated, DOM.shadowRootPushed, in-flight Page.frameNavigated, and cross-page isolation in one PageReader session"
+)]
+#[test]
+fn closed_shadow_cache_invalidates_directly_from_page_reader_and_isolates_pages() {
+    use std::collections::BTreeSet;
+
+    use goodfetch_cdp::Connection;
+    use goodfetch_counted_work::{CountedWork, Row};
+    use tokio::io::duplex;
+
+    runtime().block_on(async {
+        let (client_read, mut browser_write) = duplex(16 * 1024);
+        let (_browser_read, client_write) = duplex(16 * 1024);
+        let work = CountedWork::default();
+        let (connection, driver) = Connection::new(client_read, client_write, work.clone(), None);
+
+        let main_session = TargetSession("S1".to_owned());
+        let reader = super::PageReader::new(&connection, &main_session);
+        let other_reader = super::PageReader::new(&connection, &main_session);
+        let mut main_events = reader.events_on(&main_session);
+
+        let t0 = closed_shadow_paused_clock().now();
+        let main_key = super::ClosedShadowKey {
+            session: main_session.0.clone(),
+            context: 1,
+        };
+        seed_closed_shadow(&reader, &main_key, BTreeSet::from([(1, 2)]), t0);
+        seed_closed_shadow(&other_reader, &main_key, BTreeSet::from([(9, 10)]), t0);
+
+        let work_fut = async {
+            let decodes = work.read(Row::CdpEventDecodes);
+            send_cdp_event(
+                &mut browser_write,
+                r#"{"method":"DOM.documentUpdated","params":{},"sessionId":"S1"}"#,
+            )
+            .await;
+            let _ = main_events
+                .next()
+                .await
+                .expect("DOM.documentUpdated delivered");
+            assert_eq!(work.read(Row::CdpEventDecodes), decodes);
+            assert!(matches!(
+                reader.closed_shadow().check(
+                    &main_key,
+                    super::SyncMode::Cached,
+                    t0 + Duration::from_millis(10)
+                ),
+                super::ClosedShadowDecision::Resync(super::ClosedShadowResync {
+                    prior_miss_resyncs: 0,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                other_reader.closed_shadow().check(
+                    &main_key,
+                    super::SyncMode::Cached,
+                    t0 + Duration::from_millis(10)
+                ),
+                super::ClosedShadowDecision::Hit(true)
+            ));
+
+            seed_closed_shadow(&reader, &main_key, BTreeSet::new(), t0);
+            let decodes = work.read(Row::CdpEventDecodes);
+            send_cdp_event(
+                &mut browser_write,
+                r##"{"method":"DOM.shadowRootPushed","params":{"hostId":1,"root":{"nodeId":2,"backendNodeId":3,"nodeType":11,"nodeName":"#document-fragment","localName":"","nodeValue":"","shadowRootType":"closed"}},"sessionId":"S1"}"##,
+            )
+            .await;
+            let _ = main_events
+                .next()
+                .await
+                .expect("DOM.shadowRootPushed delivered");
+            assert_eq!(work.read(Row::CdpEventDecodes), decodes);
+            assert!(matches!(
+                reader.closed_shadow().check(
+                    &main_key,
+                    super::SyncMode::AfterMiss,
+                    t0 + Duration::from_millis(10)
+                ),
+                super::ClosedShadowDecision::Resync(super::ClosedShadowResync {
+                    prior_miss_resyncs: 0,
+                    ..
+                })
+            ));
+
+            let super::ClosedShadowDecision::Resync(resync) =
+                reader
+                    .closed_shadow()
+                    .check(&main_key, super::SyncMode::Cached, t0)
+            else {
+                panic!("expected Resync");
+            };
+            send_cdp_event(
+                &mut browser_write,
+                r#"{"method":"Page.frameNavigated","params":{"frame":{"id":"F1","loaderId":"L1","url":"https://example.test/","domainAndRegistry":"example.test","securityOrigin":"https://example.test","mimeType":"text/html","adFrameStatus":{"adFrameType":"none"},"secureContextType":"Secure","crossOriginIsolatedContextType":"NotIsolated","gatedAPIFeatures":[]},"type":"Navigation"},"sessionId":"S1"}"#,
+            )
+            .await;
+            let _ = main_events
+                .next()
+                .await
+                .expect("Page.frameNavigated delivered");
+            reader.closed_shadow().record(
+                main_key.clone(),
+                BTreeSet::from([(1, 2)]),
+                &resync,
+                t0 + Duration::from_millis(20),
+            );
+            assert!(matches!(
+                reader.closed_shadow().check(
+                    &main_key,
+                    super::SyncMode::Cached,
+                    t0 + Duration::from_millis(20)
+                ),
+                super::ClosedShadowDecision::Resync(super::ClosedShadowResync {
+                    prior_miss_resyncs: 0,
+                    ..
+                })
+            ));
+
+            drop((browser_write, connection));
+        };
+
+        let _ = tokio::join!(driver.run(), reader.reading(None), work_fut);
+    });
+}
+
+#[test]
+fn closed_shadow_cache_invalidates_child_session_on_frame_and_target_detach() {
+    use std::collections::BTreeSet;
+
+    use goodfetch_cdp::Connection;
+    use goodfetch_counted_work::CountedWork;
+    use tokio::io::duplex;
+
+    runtime().block_on(async {
+        let (client_read, mut browser_write) = duplex(16 * 1024);
+        let (_browser_read, client_write) = duplex(16 * 1024);
+        let (connection, driver) =
+            Connection::new(client_read, client_write, CountedWork::default(), None);
+
+        let main_session = TargetSession("S1".to_owned());
+        let child_session = TargetSession("S2".to_owned());
+        let reader = super::PageReader::new(&connection, &main_session);
+        reader.watch_session(&child_session);
+        let mut main_events = reader.events_on(&main_session);
+        let mut child_events = reader.events_on(&child_session);
+
+        let t0 = closed_shadow_paused_clock().now();
+        let main_key = super::ClosedShadowKey {
+            session: main_session.0.clone(),
+            context: 1,
+        };
+        let child_key = super::ClosedShadowKey {
+            session: child_session.0.clone(),
+            context: 2,
+        };
+        seed_closed_shadow(&reader, &main_key, BTreeSet::from([(1, 2)]), t0);
+        seed_closed_shadow(&reader, &child_key, BTreeSet::from([(3, 4)]), t0);
+
+        let work_fut = async {
+            send_cdp_event(
+                &mut browser_write,
+                r#"{"method":"Page.frameDetached","params":{"frameId":"F2","reason":"remove"},"sessionId":"S2"}"#,
+            )
+            .await;
+            let _ = child_events
+                .next()
+                .await
+                .expect("Page.frameDetached delivered");
+            assert!(matches!(
+                reader.closed_shadow().check(
+                    &child_key,
+                    super::SyncMode::Cached,
+                    t0 + Duration::from_millis(30)
+                ),
+                super::ClosedShadowDecision::Resync(super::ClosedShadowResync {
+                    prior_miss_resyncs: 0,
+                    ..
+                })
+            ));
+            assert!(matches!(
+                reader.closed_shadow().check(
+                    &main_key,
+                    super::SyncMode::Cached,
+                    t0 + Duration::from_millis(30)
+                ),
+                super::ClosedShadowDecision::Hit(true)
+            ));
+
+            seed_closed_shadow(&reader, &child_key, BTreeSet::from([(3, 4)]), t0);
+            send_cdp_event(
+                &mut browser_write,
+                r#"{"method":"Target.detachedFromTarget","params":{"sessionId":"S2"},"sessionId":"S1"}"#,
+            )
+            .await;
+            let _ = main_events
+                .next()
+                .await
+                .expect("Target.detachedFromTarget delivered");
+            assert!(matches!(
+                reader.closed_shadow().check(
+                    &child_key,
+                    super::SyncMode::Cached,
+                    t0 + Duration::from_millis(40)
+                ),
+                super::ClosedShadowDecision::Resync(super::ClosedShadowResync {
+                    prior_miss_resyncs: 0,
+                    ..
+                })
+            ));
+
+            drop((browser_write, connection));
+        };
+
+        let _ = tokio::join!(driver.run(), reader.reading(None), work_fut);
+    });
+}

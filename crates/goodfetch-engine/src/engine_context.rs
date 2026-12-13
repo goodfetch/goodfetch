@@ -67,7 +67,7 @@ use crate::saved_identities::SavedIdentityStore;
 use crate::secrets::DriverSlot;
 use crate::settings::{Resolved, Settings};
 use crate::signed_set::TrustRoot;
-use crate::sync::{AtomicBool, Mutex};
+use crate::sync::{AtomicBool, AtomicU64, Mutex};
 use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
 use crate::websub::WebSubRegistry;
@@ -808,6 +808,7 @@ struct Held {
     http_listener_active: AtomicBool,
     code_source_webhook: Mutex<Option<CodeSourceWebhookHandler>>,
     http_listener_origin: OnceLock<String>,
+    run_state_writability_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for EngineContext {
@@ -906,6 +907,7 @@ impl EngineContext {
                 http_listener_active: AtomicBool::new(false),
                 code_source_webhook: Mutex::new(None),
                 http_listener_origin: OnceLock::new(),
+                run_state_writability_epoch: AtomicU64::new(0),
             }),
         }
     }
@@ -952,6 +954,23 @@ impl EngineContext {
     /// The engine's clock, which a call's wait reads.
     pub fn clock(&self) -> Clock {
         self.clock
+    }
+
+    /// Monotonic invalidation epoch for the cached run-state directory
+    /// writability probe (`/readyz` and `daemon.health`).
+    pub(crate) fn run_state_writability_epoch(&self) -> u64 {
+        self.held
+            .run_state_writability_epoch
+            .load(Ordering::Acquire)
+    }
+
+    /// Invalidates the cached run-state directory writability probe so the next
+    /// readiness check re-probes the directory immediately after a write or I/O
+    /// error without waiting for the cache TTL.
+    pub(crate) fn invalidate_run_state_writability(&self) {
+        self.held
+            .run_state_writability_epoch
+            .fetch_add(1, Ordering::Release);
     }
 
     /// The wall time now, as the Audit log and the Usage ledger record it.

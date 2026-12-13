@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+# benches/scenarios.rs is a module of the bench targets, not a target.
+autobenches = false
 
 [dependencies]
 adblock.workspace = true
@@ -35,6 +37,8 @@ zstd.workspace = true
 
 [dev-dependencies]
 goodfetch-test-support.workspace = true
+gungraun.workspace = true
+mimalloc.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 # Its tests read the never-block list's file, as the build does.
@@ -42,6 +46,15 @@ serde.workspace = true
 toml.workspace = true
 ureq.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
+
+# ADR 0071: instruction counts under Callgrind, heap metrics under DHAT.
+[[bench]]
+name = "instructions"
+harness = false
+
+[[bench]]
+name = "heap"
+harness = false
 
 # Its tests start the Proving ground through the test tool manifest, so a
 # change to it runs them (TESTING.md, Commands).

@@ -364,3 +364,94 @@ fn size_manifest_treats_prerelease_root_npm_tarball_as_root_not_target() {
         "platform npm tarball must carry its platform target:\n{manifest}"
     );
 }
+
+#[test]
+fn release_size_manifest_enforces_kennel_oci_and_chromium_ceilings() {
+    let workspace = Workspace::from_fixture("release");
+    let root = workspace.path();
+    write_sized(
+        root,
+        "kennel/aarch64-apple-darwin/goodfetch-kennel",
+        5_900_000,
+    );
+    write_sized(
+        root,
+        "kennel/goodfetch-kennel-0.1.0-aarch64-apple-darwin.zip",
+        3_500_000,
+    );
+    write_sized(
+        root,
+        "packaged/assets/goodfetch-chromium-linux-x64.tar.xz",
+        200 * MB,
+    );
+    for (product, tag, bytes) in [
+        ("collie", "slim", 120 * MB),
+        ("collie", "default", 500 * MB),
+        ("foxhound", "full", 950 * MB),
+        ("collie", "node", 620 * MB),
+        ("foxhound", "python", 630 * MB),
+    ] {
+        workspace.write(
+            &format!("oci/x86_64-unknown-linux-gnu/{product}-{tag}.manifest.json"),
+            format!(
+                r#"{{"schemaVersion":2,"config":{{"size":1024}},"layers":[{{"size":{bytes}}}]}}"#
+            )
+            .as_bytes(),
+        );
+    }
+
+    let manifest = workspace.xtask(&[
+        "release",
+        "size-manifest",
+        "--packaged",
+        "packaged",
+        "--kennel",
+        "kennel",
+        "--oci",
+        "oci",
+        "--include-browser",
+        "--out",
+        "full-size-files.toml",
+    ]);
+    assert_eq!(manifest.code, 0, "{}", manifest.stderr);
+
+    let ok = workspace.xtask(&["size", "ceilings", "--files", "full-size-files.toml"]);
+    assert_eq!(ok.code, 0, "stdout:\n{}\nstderr:\n{}", ok.stdout, ok.stderr);
+    assert!(
+        ok.stdout.contains(
+            "| Kennel | aarch64-apple-darwin | goodfetch-kennel | 5.90 MB | — | — | 6 MB | within |"
+        ),
+        "{}",
+        ok.stdout
+    );
+    assert!(
+        ok.stdout
+            .contains("goodfetch-kennel-0.1.0-aarch64-apple-darwin.zip"),
+        "{}",
+        ok.stdout
+    );
+    assert!(
+        ok.stdout.contains("collie-slim") && ok.stdout.contains("foxhound-full"),
+        "{}",
+        ok.stdout
+    );
+    assert!(
+        ok.stdout.contains("goodfetch-chromium-linux-x64.tar.xz"),
+        "{}",
+        ok.stdout
+    );
+
+    // Growing Kennel executable to 6.1 MB fails closed.
+    write_sized(
+        root,
+        "kennel/aarch64-apple-darwin/goodfetch-kennel",
+        6_100_000,
+    );
+    let over = workspace.xtask(&["size", "ceilings", "--files", "full-size-files.toml"]);
+    assert_eq!(
+        over.code, 1,
+        "6.1 MB Kennel must fail ceilings:\n{}",
+        over.stdout
+    );
+    assert!(over.stdout.contains("over its ceiling"), "{}", over.stdout);
+}

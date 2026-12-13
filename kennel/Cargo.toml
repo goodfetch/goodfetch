@@ -41,6 +41,7 @@ goodfetch-protocol = { path = "../crates/goodfetch-protocol" }
 anyhow = { version = "1.0.104", default-features = false, features = ["std"] }
 dirs = { version = "7.0.0", default-features = false }
 jiff = { version = "0.2.35", default-features = false, features = ["std"] }
+libc = { version = "0.2.191", default-features = false }
 notify = { version = "8.2.1", default-features = false, features = ["macos_fsevent"] }
 rstest = { version = "0.27.0", default-features = false }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }

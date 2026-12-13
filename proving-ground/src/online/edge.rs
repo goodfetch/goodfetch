@@ -20,6 +20,7 @@ pub(super) enum EdgeVendor {
     Cerberus,
     CaddyDefender,
     Crowdsec,
+    Bunkerweb,
 }
 
 impl EdgeVendor {
@@ -33,6 +34,7 @@ impl EdgeVendor {
             Self::Cerberus => Vendor::Cerberus,
             Self::CaddyDefender => Vendor::CaddyDefender,
             Self::Crowdsec => Vendor::Crowdsec,
+            Self::Bunkerweb => Vendor::Bunkerweb,
         }
     }
 
@@ -48,6 +50,7 @@ impl EdgeVendor {
             Self::Cerberus => "x-proving-ground-cerberus",
             Self::CaddyDefender => "x-proving-ground-caddy-defender",
             Self::Crowdsec => "x-proving-ground-crowdsec",
+            Self::Bunkerweb => "x-proving-ground-bunkerweb",
         }
     }
 
@@ -106,6 +109,9 @@ impl EdgeVendor {
                 value,
                 &["appsec_blocked", "ban", "banned", "captcha"],
             ),
+            Self::Bunkerweb => {
+                judge_self_hosted_edge(vendor, value, &["waf_blocked", "bad_behavior"])
+            }
         }
     }
 }

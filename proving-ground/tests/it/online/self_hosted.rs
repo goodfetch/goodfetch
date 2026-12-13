@@ -1047,3 +1047,80 @@ fn tarpit_and_crowdsec_refuse_invalid_config_at_startup(
     let stderr = refused(&arguments, &[("EDGE_SECRET", "edge-key")]);
     assert!(stderr.contains(expected_error), "{stderr}");
 }
+
+#[rstest]
+#[case::passed("passed", "passed", None)]
+#[case::waf_blocked("waf_blocked", "failed", Some("waf_blocked"))]
+#[case::bad_behavior("bad_behavior", "failed", Some("bad_behavior"))]
+#[case::malformed("mystery", "inconclusive", Some("malformed_edge_verdict"))]
+fn bunkerweb_verifies_signed_edge_verdicts_fail_closed_per_trial(
+    #[case] header_value: &str,
+    #[case] expected_outcome: &str,
+    #[case] expected_reason: Option<&str>,
+) {
+    let env = TestEnv::new();
+    let config = "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[bunkerweb]\n";
+    let proving_ground = online(&env, config, ("EDGE_SECRET", "edge-key"));
+
+    let tasks = challenge_tasks(&proving_ground);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].0, "challenges/27");
+    assert!(tasks[0].1.ends_with("/bunkerweb"), "{tasks:?}");
+
+    let page = proving_ground.get(&proving_ground.url(HOST, "/bunkerweb?trial=bw-1"));
+    assert_eq!(page.status, 200);
+    assert!(
+        page.body
+            .contains("action=\"/bunkerweb/verify?trial=bw-1\"")
+    );
+
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/bunkerweb/verify?trial=bw-1"),
+        &[],
+        &[
+            (EDGE_HEADER, "edge-key"),
+            ("x-proving-ground-bunkerweb", header_value),
+        ],
+    );
+    let judged = proving_ground.judge(&submission_with_trial("challenges/27", "bw-1"));
+    assert_eq!(judged["verdict"]["vendor"], "bunkerweb", "{judged}");
+    assert_eq!(judged["verdict"]["outcome"], expected_outcome, "{judged}");
+    assert_eq!(
+        judged["verdict"]["reason"].as_str(),
+        expected_reason,
+        "{judged}"
+    );
+
+    // Unsigned or forged edge secret fails closed to Inconclusive(not_from_edge).
+    proving_ground.post_form_with_headers(
+        &proving_ground.url(HOST, "/bunkerweb/verify?trial=bw-unsigned"),
+        &[],
+        &[("x-proving-ground-bunkerweb", "passed")],
+    );
+    let unsigned = proving_ground.judge(&submission_with_trial("challenges/27", "bw-unsigned"));
+    assert_eq!(unsigned["verdict"]["outcome"], "inconclusive");
+    assert_eq!(unsigned["verdict"]["reason"], "not_from_edge");
+
+    // Reset clears recorded verdicts.
+    reset_observations(&proving_ground, "POST");
+    assert_eq!(
+        proving_ground.judge(&submission_with_trial("challenges/27", "bw-1"))["verdict"],
+        Value::Null
+    );
+}
+
+#[rstest]
+#[case::bunkerweb_without_edge("[bunkerweb]\n", "[edge]")]
+#[case::bunkerweb_min_score(
+    "[edge]\nsecret_env = \"EDGE_SECRET\"\n\n[bunkerweb]\nmin_score = 10\n",
+    "min_score"
+)]
+fn bunkerweb_refuses_invalid_edge_config_at_startup(
+    #[case] config: &str,
+    #[case] expected_error: &str,
+) {
+    let env = TestEnv::new();
+    let arguments = online_arguments(&env, config);
+    let stderr = refused(&arguments, &[("EDGE_SECRET", "edge-key")]);
+    assert!(stderr.contains(expected_error), "{stderr}");
+}

@@ -288,6 +288,10 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
         "http://{}",
         unit_environment("goodfetch-hellpot.service", "HELLPOT_BIND")
     );
+    let bunkerweb = format!(
+        "http://{}",
+        unit_environment("goodfetch-bunkerweb.service", "BUNKERWEB_BIND")
+    );
 
     assert_eq!(
         tunnel["ingress"],
@@ -320,6 +324,12 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
                 "hostname": "challenges.goodfetch.dev",
                 "path": "^/hellpot/trap(/|$)",
                 "service": hellpot,
+                "originRequest": { "httpHostHeader": HOST },
+            },
+            {
+                "hostname": "challenges.goodfetch.dev",
+                "path": "^/bunkerweb(/|$)",
+                "service": bunkerweb,
                 "originRequest": { "httpHostHeader": HOST },
             },
             {
@@ -534,6 +544,7 @@ fn commented_activation_templates_in_online_toml_parse_and_start_on_configured_o
         "iocaine",
         "hellpot",
         "crowdsec",
+        "bunkerweb",
     ] {
         assert!(
             table.contains_key(section),
@@ -1021,6 +1032,174 @@ fn crowdsec_local_lapi_appsec_unit_and_caddy_bouncer_align() {
         assert!(
             workflow_text.contains(pinned),
             "proving-ground-online.yml must pin `{pinned}`"
+        );
+    }
+}
+
+#[test]
+fn dual_arch_amd64_and_arm64_checksums_and_workflow_parameterization_align() {
+    let deploy_sh = read(&deploy_file("deploy.sh"));
+    for var in [
+        "CLOUDFLARED_SHA256",
+        "CLOUDFLARED_SHA256_ARM64",
+        "ANUBIS_SHA256",
+        "ANUBIS_SHA256_ARM64",
+        "CROWDSEC_SHA256",
+        "CROWDSEC_SHA256_ARM64",
+    ] {
+        let digest = shell_assignment(&deploy_sh, var);
+        assert!(
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+            "deploy.sh `{var}` must be 64 lowercase hex digits, got `{digest}`"
+        );
+    }
+    assert_ne!(
+        shell_assignment(&deploy_sh, "CLOUDFLARED_SHA256"),
+        shell_assignment(&deploy_sh, "CLOUDFLARED_SHA256_ARM64"),
+        "amd64 and arm64 cloudflared digests must differ"
+    );
+    assert_ne!(
+        shell_assignment(&deploy_sh, "ANUBIS_SHA256"),
+        shell_assignment(&deploy_sh, "ANUBIS_SHA256_ARM64"),
+        "amd64 and arm64 anubis digests must differ"
+    );
+
+    let env = TestEnv::new();
+    for (input, expected_ok) in [
+        ("amd64", true),
+        ("x86_64", true),
+        ("arm64", true),
+        ("aarch64", true),
+        ("s390x", false),
+    ] {
+        let output = env
+            .process_command("bash")
+            .arg(deploy_file("deploy.sh"))
+            .arg("--check-arch")
+            .arg(input)
+            .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+            .output()
+            .expect("deploy.sh --check-arch executes");
+        assert_eq!(
+            output.status.success(),
+            expected_ok,
+            "deploy.sh --check-arch {input}: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let workflow_text = read(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../.github/workflows/proving-ground-online.yml"),
+    );
+    for required in [
+        "PROVING_GROUND_DEPLOY_ARCH",
+        "aarch64-unknown-linux-gnu",
+        "arm64",
+        "amd64",
+    ] {
+        assert!(
+            workflow_text.contains(required),
+            "proving-ground-online.yml missing multi-arch support `{required}`"
+        );
+    }
+}
+
+#[rstest]
+#[case::one_gib_with_swap("1024", "4096", false)]
+#[case::two_gib_with_swap("2048", "4096", false)]
+#[case::three_gib_with_swap("3072", "4096", false)]
+#[case::four_gib_no_swap("4096", "0", false)]
+#[case::six_gib_no_swap("6144", "0", false)]
+#[case::four_gib_with_swap("4096", "2048", true)]
+#[case::eight_gib_no_swap("8192", "0", true)]
+#[case::twelve_gib_oci_arm64("12288", "0", true)]
+fn bunkerweb_ram_gate_refuses_under_floor_and_allows_compliant_hosts(
+    #[case] ram_mib: &str,
+    #[case] swap_mib: &str,
+    #[case] expected_allowed: bool,
+) {
+    let env = TestEnv::new();
+    let output = env
+        .process_command("bash")
+        .arg(deploy_file("deploy.sh"))
+        .arg("--check-bunkerweb-ram")
+        .arg(ram_mib)
+        .arg(swap_mib)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("deploy.sh --check-bunkerweb-ram executes");
+    assert_eq!(
+        output.status.success(),
+        expected_allowed,
+        "ram={ram_mib}MiB swap={swap_mib}MiB: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn bunkerweb_unit_enforces_rootless_podman_agpl_isolation_and_hard_exclusions() {
+    let unit = read(&deploy_file("goodfetch-bunkerweb.service"));
+    assert_eq!(
+        unit_environment("goodfetch-bunkerweb.service", "BUNKERWEB_BIND"),
+        "127.0.0.1:8930"
+    );
+    for required in [
+        "podman run",
+        "bunkerity/bunkerweb-all-in-one:1.6.19",
+        "127.0.0.1:8930:8080",
+        "USE_MODSECURITY_GLOBAL_CRS=yes",
+        "SERVICE_UI=no",
+        "SERVICE_API=no",
+        "USE_REDIS=no",
+        "User=goodfetch-bunkerweb",
+        "--user 101:101",
+        "EnvironmentFile=/etc/goodfetch-proving-ground/edge.env",
+    ] {
+        assert!(
+            unit.contains(required),
+            "goodfetch-bunkerweb.service missing `{required}`"
+        );
+    }
+
+    let deploy_sh = read(&deploy_file("deploy.sh"));
+    assert!(
+        !deploy_sh.contains("apt-get install nginx") && !deploy_sh.contains("apt install nginx"),
+        "deploy.sh must never install or modify host nginx for BunkerWeb"
+    );
+
+    let readme = read(&deploy_file("README.md"));
+    for required in [
+        "linux-arm64",
+        "VM.Standard.A1.Flex",
+        "bunkerity/bunkerweb-all-in-one:1.6.19",
+        "AGPL-3.0",
+        "8 GiB",
+        "4 GiB",
+        "SafeLine",
+        "Private Captcha",
+        "PolyForm-Noncommercial-1.0.0",
+        "JA4+",
+        "BSD-3 JA4",
+    ] {
+        assert!(
+            readme.contains(required),
+            "proving-ground/deploy/README.md missing required documentation `{required}`"
+        );
+    }
+
+    // Hard exclusions must never appear as enabled vendor sections in online.toml.
+    let uncommented = uncomment_online_templates(&deployed_config());
+    let table: toml::Table = toml::from_str(&uncommented).expect("valid TOML");
+    for excluded in ["safeline", "private_captcha", "ja4_plus", "ja4plus"] {
+        assert!(
+            !table.contains_key(excluded),
+            "online.toml must unconditionally exclude `{excluded}`"
         );
     }
 }

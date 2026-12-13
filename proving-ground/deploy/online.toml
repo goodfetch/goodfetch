@@ -125,3 +125,8 @@ secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
 # CrowdSec v1.8.3 local LAPI + local AppSec via xcaddy bouncer (challenges/26;
 # zero CAPI telemetry; requires [edge]):
 # [crowdsec]
+#
+# Optional RAM-gated isolated BunkerWeb v1.6.19 (AGPL-3.0) rootless Podman AIO
+# container (challenges/27; requires [edge], >= 8 GiB RAM recommended, hard
+# fail-closed floor >= 4 GiB RAM with swap):
+# [bunkerweb]

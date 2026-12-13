@@ -34,6 +34,7 @@ pub(crate) struct Config {
     pub(super) iocaine: Option<TarpitSection>,
     pub(super) hellpot: Option<TarpitSection>,
     pub(super) crowdsec: Option<EdgeSection>,
+    pub(super) bunkerweb: Option<EdgeSection>,
     pub(super) onetrust: Option<OneTrustSection>,
     pub(super) cookiebot: Option<CookiebotSection>,
     pub(super) cookieyes: Option<CookieYesSection>,
@@ -329,6 +330,7 @@ impl Config {
             &config.cerberus,
             &config.caddy_defender,
             &config.crowdsec,
+            &config.bunkerweb,
         ]
         .into_iter()
         .flatten()

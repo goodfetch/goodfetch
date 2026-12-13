@@ -1,0 +1,42 @@
+# Optional RAM-gated isolated BunkerWeb v1.6.19 (AGPL-3.0) rootless Podman
+# AIO unit (#4640; ADR 0018): runs strictly as an unmodified upstream container
+# (`bunkerity/bunkerweb-all-in-one:1.6.19`, UID 101) on loopback
+# (`127.0.0.1:8930`) behind cloudflared, never modifying host nginx or linking
+# AGPL-3.0 code into Goodfetch. Gated on target host RAM (>= 8 GiB recommended;
+# hard fail-closed floor >= 4 GiB with swap).
+[Unit]
+Description=BunkerWeb v1.6.19 isolated rootless Podman AIO for Goodfetch Proving ground
+After=network-online.target goodfetch-proving-ground.service
+Wants=network-online.target
+
+[Service]
+User=goodfetch-bunkerweb
+Group=goodfetch-bunkerweb
+Environment=BUNKERWEB_BIND=127.0.0.1:8930
+EnvironmentFile=/etc/goodfetch-proving-ground/edge.env
+ExecStart=/usr/bin/podman run --rm --name goodfetch-bunkerweb \
+  --user 101:101 \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --network=slirp4netns:allow_host_loopback=true \
+  --publish 127.0.0.1:8930:8080/tcp \
+  -e SERVER_NAME=challenges.test \
+  -e USE_MODSECURITY_GLOBAL_CRS=yes \
+  -e SERVICE_UI=no \
+  -e SERVICE_API=no \
+  -e USE_REDIS=no \
+  -e USE_REVERSE_PROXY=yes \
+  -e REVERSE_PROXY_URL=/ \
+  -e REVERSE_PROXY_HOST=http://host.containers.internal:8920 \
+  -e REVERSE_PROXY_HEADERS=Host:challenges.test,X-Proving-Ground-Edge:${PROVING_GROUND_EDGE_SECRET},X-Proving-Ground-Bunkerweb:passed \
+  docker.io/bunkerity/bunkerweb-all-in-one:1.6.19
+ExecStop=/usr/bin/podman stop -t 10 goodfetch-bunkerweb
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

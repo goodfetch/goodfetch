@@ -202,6 +202,7 @@ pub(crate) enum Vendor {
     Iocaine,
     Hellpot,
     Crowdsec,
+    Bunkerweb,
 }
 
 impl Vendor {
@@ -243,6 +244,7 @@ impl Vendor {
             Self::Iocaine => "iocaine",
             Self::Hellpot => "hellpot",
             Self::Crowdsec => "crowdsec",
+            Self::Bunkerweb => "bunkerweb",
         }
     }
 }
@@ -853,6 +855,7 @@ fn build_edge_checks(config: &Config) -> Result<EdgeChecks> {
         ("cerberus", &config.cerberus),
         ("caddy_defender", &config.caddy_defender),
         ("crowdsec", &config.crowdsec),
+        ("bunkerweb", &config.bunkerweb),
     ] {
         let Some(section) = section else { continue };
         if config.edge.is_none() {
@@ -871,7 +874,8 @@ fn build_edge_checks(config: &Config) -> Result<EdgeChecks> {
             ("coraza", None) => EdgeVendor::Coraza,
             ("cerberus", None) => EdgeVendor::Cerberus,
             ("caddy_defender", None) => EdgeVendor::CaddyDefender,
-            _ => EdgeVendor::Crowdsec,
+            ("crowdsec", None) => EdgeVendor::Crowdsec,
+            _ => EdgeVendor::Bunkerweb,
         };
         if let Some(origin) = &section.origin {
             origins.push((edge.vendor(), origin.clone()));

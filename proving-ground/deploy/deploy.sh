@@ -16,8 +16,10 @@ set -euo pipefail
 
 CLOUDFLARED_VERSION=2026.12.0
 CLOUDFLARED_SHA256=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
+CLOUDFLARED_SHA256_ARM64=113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373
 ANUBIS_VERSION=1.29.0
 ANUBIS_SHA256=c61c51446172c246a561f454be393c5652097151162fe7a383db9ce66ab2f205
+ANUBIS_SHA256_ARM64=59a44bf96d815b681358f9f69f578f14073c93d3aaf2539c8ca53399b85f15ed
 GOAWAY_VERSION=0.7.0
 XCADDY_VERSION=0.4.5
 CORAZA_CADDY_VERSION=v2.6.2
@@ -30,17 +32,59 @@ IOCAINE_VERSION=3.6.0
 HELLPOT_VERSION=0.5.4
 CROWDSEC_VERSION=1.8.3
 CROWDSEC_SHA256=276c7f6eebdc228f2ec5843daabfd0af6183dd7c4603a3033998c17fbb480aa3
+CROWDSEC_SHA256_ARM64=d8f25f44fe4b863de89e9fc587ecc01e74949fbc3c14d312a122e68aafb5ed75
+BUNKERWEB_IMAGE=docker.io/bunkerity/bunkerweb-all-in-one:1.6.19
+BUNKERWEB_MIN_RAM_MIB=4096
+BUNKERWEB_RECOMMENDED_RAM_MIB=8192
 VERCEL_VERSION=65.12.1
 WRANGLER_VERSION=4.20.0
-
-binary=${1:?usage: deploy.sh <the built goodfetch-proving-ground binary>}
-here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-config=$here/online.toml
 
 fail() {
   echo "deploy.sh: $*" >&2
   exit 1
 }
+
+# Normalizes target host architecture (`amd64` / `x86_64` -> `amd64`,
+# `arm64` / `aarch64` -> `arm64`) and refuses unknown architectures fail-closed.
+resolve_arch() {
+  case "${1:-amd64}" in
+    amd64 | x86_64) printf 'amd64\n' ;;
+    arm64 | aarch64) printf 'arm64\n' ;;
+    *) fail "unsupported target architecture \`$1\` (expected amd64 or arm64)" ;;
+  esac
+}
+
+# Enforces BunkerWeb's RAM gate fail-closed (#4640):
+# - Recommended: >= 8 GiB (8192 MiB) RAM (swap optional).
+# - Hard floor: >= 4 GiB (4096 MiB) RAM WITH swap configured (> 0 MiB).
+# - Refuses any host below 4 GiB RAM (1-2 GiB hosts) or below 8 GiB without swap.
+check_bunkerweb_ram() {
+  local ram_mib=${1:?ram_mib required}
+  local swap_mib=${2:?swap_mib required}
+  [[ $ram_mib =~ ^[0-9]+$ && $swap_mib =~ ^[0-9]+$ ]] || fail "invalid RAM/swap MiB values: $ram_mib / $swap_mib"
+  if ((ram_mib < BUNKERWEB_MIN_RAM_MIB)); then
+    fail "BunkerWeb ($BUNKERWEB_IMAGE) refused: host RAM ${ram_mib} MiB is below the 4 GiB (${BUNKERWEB_MIN_RAM_MIB} MiB) hard floor (8 GiB recommended)"
+  fi
+  if ((ram_mib < BUNKERWEB_RECOMMENDED_RAM_MIB && swap_mib == 0)); then
+    fail "BunkerWeb ($BUNKERWEB_IMAGE) refused: host RAM ${ram_mib} MiB is below 8 GiB (${BUNKERWEB_RECOMMENDED_RAM_MIB} MiB) and no swap is configured"
+  fi
+}
+
+case "${1:-}" in
+  --check-arch)
+    resolve_arch "${2:-}" >/dev/null
+    exit 0
+    ;;
+  --check-bunkerweb-ram)
+    check_bunkerweb_ram "${2:-}" "${3:-}"
+    exit 0
+    ;;
+esac
+
+TARGET_ARCH=$(resolve_arch "${PROVING_GROUND_DEPLOY_ARCH:-amd64}")
+binary=${1:?usage: deploy.sh <the built goodfetch-proving-ground binary>}
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+config=$here/online.toml
 
 # Whether online.toml has the section `name`.
 has_section() {
@@ -101,9 +145,13 @@ services=(goodfetch-proving-ground.service goodfetch-cloudflared.service)
   tunnel_id=$(jq -er '.TunnelID' "$etc/tunnel.json") || fail "the tunnel's credentials name no TunnelID"
   printf 'PROVING_GROUND_TUNNEL_ID=%s\n' "$tunnel_id" >"$etc/cloudflared.env"
 )
+cloudflared_sha=$CLOUDFLARED_SHA256
+if [[ $TARGET_ARCH == arm64 ]]; then
+  cloudflared_sha=$CLOUDFLARED_SHA256_ARM64
+fi
 curl -fsSL -o "$work/cloudflared" \
-  "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-amd64"
-echo "$CLOUDFLARED_SHA256  $work/cloudflared" | sha256sum --check --quiet
+  "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-$TARGET_ARCH"
+echo "$cloudflared_sha  $work/cloudflared" | sha256sum --check --quiet
 install -m 755 "$work/cloudflared" "$opt/cloudflared"
 
 # Anubis v1.29.0, signing with the key the copy verifies its cookie with, and
@@ -123,11 +171,15 @@ if has_section anubis || has_section anubis_metarefresh || has_section anubis_pr
     fi
   )
   install -m 644 "$here/anubis-policies.yaml" "$opt/"
+  anubis_sha=$ANUBIS_SHA256
+  if [[ $TARGET_ARCH == arm64 ]]; then
+    anubis_sha=$ANUBIS_SHA256_ARM64
+  fi
   curl -fsSL -o "$work/anubis.tar.gz" \
-    "https://github.com/TecharoHQ/anubis/releases/download/v$ANUBIS_VERSION/anubis-$ANUBIS_VERSION-linux-amd64.tar.gz"
-  echo "$ANUBIS_SHA256  $work/anubis.tar.gz" | sha256sum --check --quiet
+    "https://github.com/TecharoHQ/anubis/releases/download/v$ANUBIS_VERSION/anubis-$ANUBIS_VERSION-linux-$TARGET_ARCH.tar.gz"
+  echo "$anubis_sha  $work/anubis.tar.gz" | sha256sum --check --quiet
   tar -xzf "$work/anubis.tar.gz" -C "$work"
-  install -m 755 "$work/anubis-$ANUBIS_VERSION-linux-amd64/bin/anubis" "$opt/anubis"
+  install -m 755 "$work/anubis-$ANUBIS_VERSION-linux-$TARGET_ARCH/bin/anubis" "$opt/anubis"
   services+=(goodfetch-anubis.service)
 fi
 
@@ -142,9 +194,9 @@ if has_section cap && [[ $cap_mode == loopback ]]; then
   services+=(goodfetch-cap.service)
 fi
 
-# Shared `[edge]` secret file for loopback reverse proxies (`go-away`, `xcaddy`).
+# Shared `[edge]` secret file for loopback reverse proxies (`go-away`, `xcaddy`, `bunkerweb`).
 needs_edge_env=false
-if has_section goaway || has_section coraza || has_section cerberus || has_section caddy_defender || has_section crowdsec; then
+if has_section goaway || has_section coraza || has_section cerberus || has_section caddy_defender || has_section crowdsec || has_section bunkerweb; then
   needs_edge_env=true
 fi
 if [[ $needs_edge_env == true ]]; then
@@ -201,16 +253,29 @@ fi
 
 # CrowdSec v1.8.3 local LAPI + local AppSec (strictly zero CAPI telemetry).
 if has_section crowdsec; then
-  curl -fsSL -o "$work/crowdsec-release.tgz" \
-    "https://github.com/crowdsecurity/crowdsec/releases/download/v$CROWDSEC_VERSION/crowdsec-release.tgz"
-  echo "$CROWDSEC_SHA256  $work/crowdsec-release.tgz" | sha256sum --check --quiet
-  mkdir -p "$work/crowdsec"
-  tar -xzf "$work/crowdsec-release.tgz" -C "$work/crowdsec" --strip-components=1
-  install -m 755 "$work/crowdsec/cmd/crowdsec/crowdsec" "$opt/crowdsec"
-  install -m 755 "$work/crowdsec/cmd/crowdsec-cli/cscli" "$opt/cscli"
+  if [[ $TARGET_ARCH == amd64 ]]; then
+    curl -fsSL -o "$work/crowdsec-release.tgz" \
+      "https://github.com/crowdsecurity/crowdsec/releases/download/v$CROWDSEC_VERSION/crowdsec-release.tgz"
+    echo "$CROWDSEC_SHA256  $work/crowdsec-release.tgz" | sha256sum --check --quiet
+    mkdir -p "$work/crowdsec"
+    tar -xzf "$work/crowdsec-release.tgz" -C "$work/crowdsec" --strip-components=1
+    install -m 755 "$work/crowdsec/cmd/crowdsec/crowdsec" "$opt/crowdsec"
+    install -m 755 "$work/crowdsec/cmd/crowdsec-cli/cscli" "$opt/cscli"
+  else
+    crowdsec_bin=${PROVING_GROUND_CROWDSEC_BIN:-}
+    cscli_bin=${PROVING_GROUND_CSCLI_BIN:-}
+    [[ -n $crowdsec_bin && -x $crowdsec_bin && -n $cscli_bin && -x $cscli_bin ]] || fail "PROVING_GROUND_CROWDSEC_BIN and PROVING_GROUND_CSCLI_BIN are required for arm64 (built from verified crowdsec-v$CROWDSEC_VERSION-vendor.tar.xz sha256=$CROWDSEC_SHA256_ARM64)"
+    install -m 755 "$crowdsec_bin" "$opt/crowdsec"
+    install -m 755 "$cscli_bin" "$opt/cscli"
+  fi
   install -m 644 "$here/crowdsec-config.yaml" "$opt/crowdsec-config.yaml"
   install -m 644 "$here/crowdsec-appsec.yaml" "$opt/crowdsec-appsec.yaml"
   services+=(goodfetch-crowdsec.service)
+fi
+
+# Optional RAM-gated isolated BunkerWeb v1.6.19 (AGPL-3.0) rootless Podman unit.
+if has_section bunkerweb; then
+  services+=(goodfetch-bunkerweb.service)
 fi
 for service in "${services[@]}"; do
   install -m 644 "$here/$service" "$units/"
@@ -251,7 +316,24 @@ if [[ " $* " =~ " goodfetch-crowdsec.service " ]]; then
     )
   fi
 fi
-for optional_unit in goodfetch-anubis.service goodfetch-cap.service goodfetch-goaway.service goodfetch-xcaddy.service goodfetch-iocaine.service goodfetch-hellpot.service goodfetch-crowdsec.service; do
+if [[ " $* " =~ " goodfetch-bunkerweb.service " ]]; then
+  ram_kib=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+  swap_kib=$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)
+  ram_mib=$((ram_kib / 1024))
+  swap_mib=$((swap_kib / 1024))
+  if ((ram_mib < 4096)); then
+    echo "deploy.sh: BunkerWeb refused: host RAM ${ram_mib} MiB is below 4 GiB hard floor (8 GiB recommended)" >&2
+    exit 1
+  fi
+  if ((ram_mib < 8192 && swap_mib == 0)); then
+    echo "deploy.sh: BunkerWeb refused: host RAM ${ram_mib} MiB is below 8 GiB and no swap is configured" >&2
+    exit 1
+  fi
+  id -u goodfetch-bunkerweb >/dev/null 2>&1 || useradd --system --create-home --shell /usr/sbin/nologin goodfetch-bunkerweb
+  command -v podman >/dev/null 2>&1 || { echo "deploy.sh: rootless podman is required for BunkerWeb (never installs host nginx)" >&2; exit 1; }
+  loginctl enable-linger goodfetch-bunkerweb >/dev/null 2>&1 || true
+fi
+for optional_unit in goodfetch-anubis.service goodfetch-cap.service goodfetch-goaway.service goodfetch-xcaddy.service goodfetch-iocaine.service goodfetch-hellpot.service goodfetch-crowdsec.service goodfetch-bunkerweb.service; do
   if [[ ! " $* " =~ " $optional_unit " && -e "/etc/systemd/system/$optional_unit" ]]; then
     systemctl disable --now "$optional_unit"
     rm "/etc/systemd/system/$optional_unit"

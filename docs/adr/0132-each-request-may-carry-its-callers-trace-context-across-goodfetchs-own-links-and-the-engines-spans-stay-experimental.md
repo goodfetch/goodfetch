@@ -50,6 +50,7 @@ Decided with the owner in [Trace context has no place in the protocol envelope, 
   - TypeScript, from `@opentelemetry/api`'s active OpenTelemetry context when that package is installed, an optional peer dependency;
   - Python, from `opentelemetry-api` when it can be imported, with no required dependency, taken on the caller's thread by the sync API;
   - Rust, through a trait of `goodfetch-collie-client` that reads the current OpenTelemetry context, which `goodfetch-collie` and `goodfetch-foxhound` implement behind an `opentelemetry` Cargo feature through `tracing-opentelemetry`. The client crate depends on no OpenTelemetry crate, and the feature sits on the crates through which each Product's SDK embeds its engine, as ADRs 0038 and 0087 allow for a heavy optional dependency.
+  > Amendment (2026-12-13): `crates/goodfetch-engine/Cargo.toml` unconditionally depends on `opentelemetry`, `opentelemetry_sdk`, and `tracing-opentelemetry`, so `goodfetch-collie`'s `opentelemetry = []` Cargo feature is a no-op; only `goodfetch-collie-client` excludes OpenTelemetry crates (`ci/deny/collie-client.toml`).
 - **An SDK handler runs under the Trace context the engine sent,** made current around the user's code, so its spans nest under the engine's.
 - **SDKs open no spans of their own in V1,** so the engine's request span is the user's span's direct child. Adding SDK spans later breaks nothing.
 
@@ -99,6 +100,8 @@ Decided with the owner in [Trace context has no place in the protocol envelope, 
 - **Glossary.** Adds **Trace context**, and **Experimental** also names metrics and the engine's trace output.
 
 > Note (agent decision, on a guarantee, not read by the owner), 2026-11-20, [#2967](https://github.com/goodfetch/goodfetch/issues/2967): `_meta` holds a third optional field, `raw`, a boolean, the mark ADR 0099 gives a call made through the raw `call`; the closed type is `RequestMeta` in `goodfetch-protocol`, and it still refuses any other key. Its runtime alone writes it, as it writes the Trace context: an SDK sets `raw` on a raw call only and refuses a `_meta` a program writes into its params. So `_meta` no longer holds `traceparent` and `tracestate` alone, as the Decision says, and the bundle and the SDK layers keep `RequestMeta` where the note of 2026-10-22 names `TraceContext`, which stays the engine's own type for the Trace context it reads and sends.
+>
+> Amendment (2026-12-13): `RequestMeta` (`crates/goodfetch-protocol/src/jsonrpc.rs`) also carries a fourth optional field `form: Option<crate::catalog::Form>` for per-call naming form overrides in Framework adapters (ADR 0099).
 
 > Note (agent decision, on a guarantee, not read by the owner), 2026-11-22, [#3405](https://github.com/goodfetch/goodfetch/issues/3405): the SDK layers now drop `RequestMeta` too, so that no public type of any SDK names `_meta`: no SDK's runtime read the generated type, each writing `_meta` from its own, and the TypeScript client package's `generated/types` entry exported it. The bundle keeps it as `connection.meta`. `xtask sdk-exports` refuses a public member a manifest's entry exports whose name holds the word `meta`, or a generated type named `RequestMeta`; a generated name that holds the word otherwise, such as the page content `MetaTag`, passes.
 

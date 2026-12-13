@@ -259,6 +259,8 @@ How proven crawlers shape this work. Each was checked against its primary source
   > Note (the grilling session's own, 2026-11-10, same grilling, awaiting the owner's reading): the cell reads the `traps` family and `limits/1` and `limits/3`, not `limits/2`, which no single address can complete. It runs one pass at each tool's own defaults and one pass on the `traps` family alone with every tool at 16 in flight (shown to the owner as corrected). Beside the rules broken it prints wanted pages fetched and requests wasted on a duplicate or a trap.
 
   > Clarified on 2026-12-12 ([#4745](https://github.com/goodfetch/goodfetch/issues/4745)). Observe `traps/1`, `limits/1` and `limits/3` at each tool’s defaults, then `traps/1` separately at 16 in flight. Disclose effective pacing, including caps and site restrictions even at zero delay. A single address cannot complete `limits/2`. Report distinct useful items, site violations, address flagging, all attempts and later refusals separately. Divide duplicate and trap findings by requests the site judged. With none judged, waste is unavailable. These observations set no target or Standing.
+  >
+  > Amendment (2026-12-13, [ADR 0025](0025-benchmark-per-verified-result-on-the-proving-ground.md) 2026-11-30): `just compare` and `just compare-spider` in the historical notes above have been retired and replaced by `just bench compare` in `goodfetch-bench/`.
 
 ### A `STYLE.md` rule, lints and step 7
 

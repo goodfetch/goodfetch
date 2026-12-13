@@ -126,6 +126,9 @@ pub(crate) struct Environment {
     /// Whether `GOODFETCH_LAZYFS` names a LazyFS build, as `just
     /// lazyfs-test` sets it on Linux.
     pub(crate) lazyfs: bool,
+    /// `GOODFETCH_TEST_TOOLS`, when set and non-empty: path to the test tool
+    /// manifest.
+    pub(crate) test_tools: Option<PathBuf>,
     /// `GOODFETCH_COUNTS_CALLGRIND_AT_ONCE`, as given: the cap on the
     /// Callgrind processes a counts benchmark runs at once (#2520).
     pub(crate) callgrind_at_once: Option<OsString>,
@@ -199,6 +202,9 @@ impl Environment {
                 .filter(|token| !token.is_empty())
                 .map(SecretToken),
             lazyfs: variable("GOODFETCH_LAZYFS").is_some(),
+            test_tools: variable("GOODFETCH_TEST_TOOLS")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             callgrind_at_once: variable(CALLGRIND_AT_ONCE_VARIABLE),
             release_size_report: variable("GOODFETCH_RELEASE_SIZE_REPORT")
                 .filter(|value| !value.is_empty())

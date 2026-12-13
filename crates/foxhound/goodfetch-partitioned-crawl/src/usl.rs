@@ -45,10 +45,11 @@ pub struct UslFit {
     pub r_squared: f64,
     /// Root mean squared error between observed and predicted throughput.
     pub rmse: f64,
-    /// Predicted concurrency peak `sqrt((1 - alpha) / beta)` when `beta > 0`.
+    /// Predicted concurrency peak `sqrt((1 - alpha) / beta)` when `beta > 0`
+    /// and finite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_partitions: Option<f64>,
-    /// Predicted throughput at `peak_partitions` when `beta > 0`.
+    /// Predicted throughput at `peak_partitions` when `beta > 0` and finite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_throughput: Option<f64>,
     /// Qualitative scaling classification.
@@ -174,6 +175,9 @@ pub fn fit_usl(observations: &[UslObservation]) -> Result<UslFit, UslFitError> {
     }
 
     let (r_squared, rmse) = goodness_of_fit(observations, scale, lambda_scaled, alpha, beta);
+    if !r_squared.is_finite() || !rmse.is_finite() {
+        return Err(UslFitError::DegenerateDesign);
+    }
     let regime = classify_regime(alpha, beta);
     let (peak_partitions, peak_throughput) = if beta > REGIME_EPSILON {
         let peak_n = if alpha < 1.0 {
@@ -182,7 +186,10 @@ pub fn fit_usl(observations: &[UslObservation]) -> Result<UslFit, UslFitError> {
             1.0
         };
         let peak_x = (lambda_scaled * usl_capacity(peak_n, alpha, beta)) * scale;
-        (Some(peak_n), Some(peak_x))
+        (
+            peak_n.is_finite().then_some(peak_n),
+            peak_x.is_finite().then_some(peak_x),
+        )
     } else {
         (None, None)
     };
@@ -883,5 +890,49 @@ mod tests {
         assert!(fit_extreme.beta.is_finite() && fit_extreme.beta >= 0.0);
         assert!(fit_extreme.r_squared.is_finite() && fit_extreme.r_squared > 0.9);
         assert!(fit_extreme.rmse.is_finite());
+    }
+
+    #[test]
+    fn extreme_retrograde_peak_overflow_stays_finite_and_roundtrips_json() {
+        let cases: &[&[(u32, f64)]] = &[
+            &[(1, 1.0e308), (2, 1.754e308), (100, 0.144e308)],
+            &[(1, 1.0e307), (2, 1.999e307), (4, 3.99e307)],
+            &[(1, 1.0e308), (2, 1.79e308), (4, 1.78e308), (8, 0.9e308)],
+            &[
+                (1, f64::MAX),
+                (2, 0.9 * f64::MAX),
+                (4, 0.5 * f64::MAX),
+                (8, 0.1 * f64::MAX),
+            ],
+        ];
+
+        for &points in cases {
+            let obs: Vec<UslObservation> = points
+                .iter()
+                .map(|&(partitions, throughput_per_sec)| UslObservation {
+                    partitions,
+                    throughput_per_sec,
+                })
+                .collect();
+            let fit = fit_usl(&obs).expect("finite extreme retrograde curve fits");
+            assert!(fit.alpha.is_finite() && fit.alpha >= 0.0, "{fit:?}");
+            assert!(fit.beta.is_finite() && fit.beta >= 0.0, "{fit:?}");
+            assert!(
+                fit.baseline_throughput.is_finite() && fit.baseline_throughput > 0.0,
+                "{fit:?}"
+            );
+            assert!(fit.r_squared.is_finite(), "{fit:?}");
+            assert!(fit.rmse.is_finite(), "{fit:?}");
+            if let Some(peak_n) = fit.peak_partitions {
+                assert!(peak_n.is_finite() && peak_n >= 1.0, "{fit:?}");
+            }
+            if let Some(peak_x) = fit.peak_throughput {
+                assert!(peak_x.is_finite() && peak_x > 0.0, "{fit:?}");
+            }
+            let json = serde_json::to_string(&fit).expect("UslFit serializes to JSON");
+            let roundtripped: super::UslFit =
+                serde_json::from_str(&json).expect("UslFit deserializes from JSON");
+            assert_eq!(roundtripped, fit, "JSON round-trip mismatch: {json}");
+        }
     }
 }

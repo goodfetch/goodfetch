@@ -107,33 +107,88 @@ fn every_secret_the_deployed_configuration_names_comes_from_the_protected_enviro
     }
 }
 
+/// Asserts that starting the online copy with `config` and `secrets` yields at
+/// least one task and that every task's `start_url` uses its vendor section's
+/// configured `origin` when present, falling back to the top-level `origin`.
+fn assert_tasks_start_on_configured_origins(config: &str, secrets: &[(&str, &str)]) {
+    let env = TestEnv::new();
+    let table: toml::Table = toml::from_str(config).expect("the configuration is TOML");
+    let default_origin = table["origin"]
+        .as_str()
+        .expect("the configuration names its public origin");
+    let per_vendor_origins: std::collections::HashMap<String, String> = table
+        .iter()
+        .filter_map(|(section, value)| {
+            let origin = value.as_table()?.get("origin")?.as_str()?;
+            Some((section.clone(), origin.to_owned()))
+        })
+        .collect();
+    let proving_ground = ProvingGround::start_with_env(&online_arguments(&env, config), secrets);
+
+    let tasks = challenge_tasks(&proving_ground);
+
+    assert!(default_origin.starts_with("https://"), "{default_origin}");
+    assert_ne!(tasks, Vec::<(String, String)>::new());
+    for (id, start_url) in tasks {
+        let vendor = start_url
+            .rsplit('/')
+            .next()
+            .expect("a challenge task URL ends with `/<vendor>`");
+        let expected_origin = per_vendor_origins
+            .get(vendor)
+            .map_or(default_origin, String::as_str);
+        assert_eq!(
+            start_url,
+            format!("{expected_origin}/{vendor}"),
+            "{id}: expected start_url on `{expected_origin}`, got `{start_url}`"
+        );
+    }
+}
+
 /// Covers: story:2-38, story:2-48
 #[test]
 fn the_deployed_configuration_starts_every_task_on_the_public_origin() {
-    let env = TestEnv::new();
     let config = deployed_config();
-    let origin =
-        toml::from_str::<toml::Table>(&config).expect("the configuration is TOML")["origin"]
-            .as_str()
-            .expect("the configuration names its public origin")
-            .to_owned();
     let names = secret_names();
     let secrets: Vec<(&str, &str)> = names
         .iter()
         .map(|name| (name.as_str(), "a-secret"))
         .collect();
+
+    assert_tasks_start_on_configured_origins(&config, &secrets);
+}
+
+#[test]
+fn multi_origin_configuration_uses_per_vendor_edge_origin_for_botid_and_top_level_origin_otherwise()
+{
+    let config = format!(
+        "{}\n[edge]\nsecret_env = \"PROVING_GROUND_EDGE_SECRET\"\n\n[botid]\norigin = \"https://botid.goodfetch.dev\"\n",
+        deployed_config()
+    );
+    let mut names = secret_names();
+    names.push("PROVING_GROUND_EDGE_SECRET".to_owned());
+    let secrets: Vec<(&str, &str)> = names
+        .iter()
+        .map(|name| (name.as_str(), "a-secret"))
+        .collect();
+
+    assert_tasks_start_on_configured_origins(&config, &secrets);
+
+    let env = TestEnv::new();
     let proving_ground = ProvingGround::start_with_env(&online_arguments(&env, &config), &secrets);
-
     let tasks = challenge_tasks(&proving_ground);
-
-    assert!(origin.starts_with("https://"), "{origin}");
-    assert_ne!(tasks, Vec::<(String, String)>::new());
-    for (id, start_url) in tasks {
-        assert!(
-            start_url.starts_with(&format!("{origin}/")),
-            "{id}: {start_url}"
-        );
-    }
+    assert!(
+        tasks
+            .iter()
+            .any(|(_, url)| url == "https://botid.goodfetch.dev/botid"),
+        "expected BotID task on its DNS-Only edge origin, got {tasks:?}"
+    );
+    assert!(
+        tasks
+            .iter()
+            .any(|(_, url)| url == "https://challenges.goodfetch.dev/altcha"),
+        "expected non-edge task on the top-level origin, got {tasks:?}"
+    );
 }
 
 /// The value of `argument` in the `ExecStart` of the systemd unit `unit`.
@@ -187,10 +242,55 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
                 "service": copy,
                 "originRequest": { "httpHostHeader": HOST },
             },
+            {
+                "hostname": "cap.goodfetch.dev",
+                "service": "http://127.0.0.1:8924",
+            },
             { "service": "http_status:404" },
         ])
     );
+    let ingress_hosts: Vec<&str> = tunnel["ingress"]
+        .as_array()
+        .expect("`ingress` is a sequence")
+        .iter()
+        .filter_map(|rule| rule.get("hostname")?.as_str())
+        .collect();
+    for dns_only_host in ["botid.goodfetch.dev", "aws.challenges.goodfetch.dev"] {
+        assert!(
+            !ingress_hosts.contains(&dns_only_host),
+            "DNS-Only edge host `{dns_only_host}` must stay outside Cloudflare Tunnel ingress"
+        );
+    }
     assert_eq!(unit_environment("goodfetch-anubis.service", "TARGET"), copy);
+}
+
+#[test]
+fn deploy_manifests_pin_cloudflared_2026_12_0_and_botid_1_5_14() {
+    let deploy_sh = read(&deploy_file("deploy.sh"));
+    assert!(
+        deploy_sh.contains("CLOUDFLARED_VERSION=2026.12.0\n"),
+        "deploy.sh must pin CLOUDFLARED_VERSION=2026.12.0"
+    );
+    assert!(
+        deploy_sh.contains(
+            "CLOUDFLARED_SHA256=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef\n"
+        ),
+        "deploy.sh must pin the verified SHA-256 digest for cloudflared 2026.12.0"
+    );
+
+    let package_json: Value = serde_json::from_str(&read(&deploy_file("botid/package.json")))
+        .expect("botid/package.json is JSON");
+    assert_eq!(package_json["dependencies"]["botid"], json!("1.5.14"));
+
+    let botid_html = read(&deploy_file("botid/botid.html"));
+    assert!(
+        botid_html.contains("https://cdn.jsdelivr.net/npm/botid@1.5.14/dist/client/core/index.mjs"),
+        "botid/botid.html must import botid@1.5.14"
+    );
+    assert!(
+        botid_html.contains("/botid/verify?trial="),
+        "botid/botid.html must preserve ?trial=<id> propagation"
+    );
 }
 
 #[rstest]

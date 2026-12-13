@@ -24,8 +24,35 @@ On the host:
 - `goodfetch-anubis.service` serves Anubis on `127.0.0.1:8923`, in front of
   the copy's `/anubis`.
 - `goodfetch-cloudflared.service` runs the Cloudflare Tunnel that brings
-  `challenges.goodfetch.dev` to them (`cloudflared.yml`). The host opens no
-  inbound port but SSH.
+  `challenges.goodfetch.dev` and `cap.goodfetch.dev` to loopback services
+  (`cloudflared.yml`). The host opens no inbound port but SSH.
+
+## Multi-subdomain DNS and tunnel posture
+
+The `goodfetch.dev` Cloudflare Free zone separates proxied tunnel hostnames from
+DNS-Only edge subdomains so no vendor's proxy interferes with another vendor's
+verdicts:
+
+- **Cloudflare-proxied (orange-cloud via Cloudflare Free Tunnel in `cloudflared.yml`):**
+  - `challenges.goodfetch.dev`: routes `/anubis` and `/.within.website/` through
+    loopback Anubis (`127.0.0.1:8923`) and all other paths to the online copy
+    (`127.0.0.1:8920`) with `Host: challenges.test`.
+  - `cap.goodfetch.dev`: routes through the tunnel to the loopback Cap service
+    (`127.0.0.1:8924`). If `capd` is offloaded to Cloudflare Workers Free under
+    `#4591`, bind `cap.goodfetch.dev` as a Workers Custom Domain on the same
+    zone instead.
+  - **Cloudflare Free Bot Fight Mode MUST be strictly OFF** on the
+    `goodfetch.dev` zone (`Security > Bots`). Keeping it disabled ensures
+    Cloudflare's free bot heuristics never alter or contaminate verdicts for
+    Turnstile, Anubis, Cap, or other hosted targets.
+- **DNS-Only (gray-cloud CNAMEs — never proxied through Cloudflare and excluded from `cloudflared.yml`):**
+  - `botid.goodfetch.dev`: points directly to Vercel so Cloudflare never
+    intercepts Vercel's TLS or edge signals. Its serverless verifier forwards
+    verdicts to the online copy with `x-proving-ground-edge` and its task
+    starts on its per-vendor edge origin (`origin = "https://botid.goodfetch.dev"`).
+  - `aws.challenges.goodfetch.dev` (reserved for future Tier B AWS WAF Bot
+    Control if ever approved): must likewise stay DNS-Only so Cloudflare never
+    sits in front of AWS WAF, forwarding verdicts via `x-proving-ground-edge`.
 
 Every secret goes to a file of mode 600 under `/etc/goodfetch-proving-ground`
 and never to the log. A secret may hold only `A-Z a-z 0-9 . _ ~ + / = -`.
@@ -38,10 +65,14 @@ Anubis and Klaro.
 1. **The host.** Any Ubuntu 24.04 (or later) machine with systemd, `curl` and
    root SSH by key. Put its `known_hosts` line and a deploy key in the
    secrets below.
-2. **The tunnel.** On a machine logged in to the `goodfetch.dev` zone's
-   Cloudflare account (free plan), run
-   `cloudflared tunnel create proving-ground` and
-   `cloudflared tunnel route dns proving-ground challenges.goodfetch.dev`.
+2. **The tunnel and DNS.** On a machine logged in to the `goodfetch.dev` zone's
+   Cloudflare account (free plan):
+   - verify **Cloudflare Free Bot Fight Mode is OFF** on the `goodfetch.dev` zone;
+   - run `cloudflared tunnel create proving-ground`,
+     `cloudflared tunnel route dns proving-ground challenges.goodfetch.dev`, and
+     `cloudflared tunnel route dns proving-ground cap.goodfetch.dev`;
+   - keep `botid.goodfetch.dev` (and any future `aws.challenges.goodfetch.dev`)
+     as **DNS-Only (gray-cloud)** CNAMEs outside the tunnel.
    The credentials file that the first command writes is the
    `PROVING_GROUND_TUNNEL_CREDENTIALS` secret.
 3. **The environment.** In the repository's settings, create the environment

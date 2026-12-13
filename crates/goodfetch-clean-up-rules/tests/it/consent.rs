@@ -69,3 +69,233 @@ fn the_bundle_carries_autoconsents_files_unmodified_and_the_runner() {
     assert!(source.contains(include_str!("../../consent/autoconsent/heuristics.cjs.js")));
     assert!(source.contains(include_str!("../../consent/runner.js")));
 }
+
+/// Regression for R4 Bug 1: when pass 1 already ran heuristics (`heuristicsRan`
+/// is `true`) and emitted the first `settled`, and that same `AutoConsent`
+/// instance later fires `popupFound` -> `optOutResult { result: false }`,
+/// `fallBack()` must still call `settle(generation)` so `pendingFailed` emits a
+/// flushing `settled` instead of stranding `pending_failed_extra` on the live
+/// document. Extra `report` retries with no `pendingFailed` must not emit
+/// spurious `settled` messages, and an in-flight `heuristicLook` must not
+/// settle prematurely.
+/// Covers: story:5-100
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test executes runner.js directly under Node"
+)]
+fn late_cmp_failed_after_heuristics_already_ran_still_emits_settled() {
+    let runner_src = include_str!("../../consent/runner.js");
+    let harness = r#"
+const vm = require("node:vm");
+const fs = require("node:fs");
+const runnerSrc = fs.readFileSync(0, "utf8");
+
+function makeEnv({ asyncHeuristic = false } = {}) {
+  const sent = [];
+  let savedCallback = null;
+  let resolveHeuristicClick = null;
+
+  class Element {}
+  class HTMLElement extends Element {
+    click() {}
+  }
+  class HTMLInputElement extends HTMLElement {}
+  class Node {}
+  class ShadowRoot {}
+  Node.prototype.appendChild = function appendChild(n) { return n; };
+  Node.prototype.insertBefore = function insertBefore(n) { return n; };
+  Element.prototype.append = function append() {};
+  Element.prototype.prepend = function prepend() {};
+  Element.prototype.remove = function remove() {};
+  Object.defineProperty(HTMLElement.prototype, "innerText", {
+    configurable: true,
+    get() { return this._innerText ?? ""; },
+    set(v) { this._innerText = v; },
+  });
+  Object.defineProperty(Node.prototype, "textContent", {
+    configurable: true,
+    get() { return this._textContent ?? ""; },
+    set(v) { this._textContent = v; },
+  });
+
+  const rejectBtn = Object.assign(new HTMLElement(), {
+    isConnected: true,
+    _innerText: "Reject all",
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({ width: 80, height: 30, left: 0, top: 0, right: 80, bottom: 30 }),
+  });
+  const dialogEl = Object.assign(new HTMLElement(), {
+    isConnected: true,
+    _innerText: "We use cookies",
+    matches: (sel) => sel.includes("dialog"),
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({ width: 200, height: 100, left: 0, top: 0, right: 200, bottom: 100 }),
+    querySelectorAll: (sel) => (sel.includes("button") ? [rejectBtn] : []),
+  });
+
+  let promptVisible = asyncHeuristic;
+  const document = {
+    documentElement: null,
+    body: {},
+    addEventListener() {},
+    createElement: () => ({ matches: () => true, querySelector: () => null }),
+    querySelector: () => null,
+    createTreeWalker: (_root, _what, filter) => {
+      let idx = 0;
+      const nodes = promptVisible ? [dialogEl] : [];
+      return {
+        nextNode() {
+          while (idx < nodes.length) {
+            const n = nodes[idx++];
+            filter.acceptNode(n);
+            return n;
+          }
+          return null;
+        },
+      };
+    },
+  };
+
+  class BaseDomActions {
+    elementSelector() { return []; }
+    elementExists() { return false; }
+    setStyle() { return true; }
+  }
+  class FakeAutoConsent {
+    constructor(cb) {
+      savedCallback = cb;
+      this.rules = [];
+      this.domActions = new BaseDomActions();
+    }
+    receiveMessageCallback() {}
+  }
+
+  const sandbox = {
+    Element,
+    HTMLElement,
+    HTMLInputElement,
+    Node,
+    ShadowRoot,
+    NodeFilter: { SHOW_ELEMENT: 1, FILTER_SKIP: 3, FILTER_REJECT: 2 },
+    MutationObserver: class { observe() {} },
+    CSS: { escape: (s) => s },
+    performance: { now: () => 0 },
+    location: { href: "https://consent.test/late-cmp" },
+    innerWidth: 1280,
+    innerHeight: 720,
+    getComputedStyle: () => ({ position: "static" }),
+    document,
+    setTimeout: (fn, ms) => {
+      if (ms === 3000) return 1;
+      return global.setTimeout(fn, 0);
+    },
+    clearTimeout: () => {},
+  };
+  sandbox.window = sandbox;
+  sandbox.top = sandbox;
+  let api = null;
+  sandbox.__bind = (raw) => {
+    const msg = JSON.parse(raw);
+    sent.push(msg);
+    if (msg.kind === "click" && asyncHeuristic) {
+      resolveHeuristicClick = () => api.answer(msg.id, true);
+    }
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(`${runnerSrc}\nrunner`, sandbox)({
+    autoconsent: { default: FakeAutoConsent, evalSnippets: {} },
+    heuristics: {
+      isExcludedPopup: () => false,
+      checkHeuristicPatterns: (t) => ({ patterns: t.includes("cookies") ? ["cookies"] : [] }),
+      classifyButtons: (btns) => {
+        for (const b of btns) b.regexClassification = "reject";
+      },
+    },
+    rules: { v: 1, s: [], r: [] },
+    worlds: {},
+  });
+
+  api = vm.runInContext('globalThis[Symbol.for("goodfetch.consent")]', sandbox);
+  api.start("__bind", true);
+  return {
+    sent,
+    emit: (msg) => savedCallback(msg),
+    finishHeuristicClick: () => {
+      promptVisible = false;
+      dialogEl.isConnected = false;
+      resolveHeuristicClick();
+    },
+  };
+}
+
+(async () => {
+  // Case 1: heuristics already ran & settled pass 1; late CMP fails on same instance.
+  const c1 = makeEnv();
+  await c1.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "started" } });
+  await new Promise((r) => setImmediate(r));
+  const settledAfterPass1 = c1.sent.filter((m) => m.kind === "settled").length;
+  if (settledAfterPass1 !== 1) throw new Error(`expected 1 settled after pass 1, got ${settledAfterPass1}`);
+
+  // Extra report retry with no pendingFailed must NOT emit a 2nd settled.
+  await c1.emit({ type: "report", state: { findCmpAttempts: 3, lifecycle: "started" } });
+  await new Promise((r) => setImmediate(r));
+  if (c1.sent.filter((m) => m.kind === "settled").length !== 1) {
+    throw new Error(`spurious settled on retry without pendingFailed: ${JSON.stringify(c1.sent)}`);
+  }
+
+  // Late CMP renders, popupFound -> optOutResult(false).
+  await c1.emit({ type: "popupFound", cmp: "Onetrust" });
+  await c1.emit({ type: "optOutResult", cmp: "Onetrust", result: false });
+  await new Promise((r) => setImmediate(r));
+
+  const failedIdx = c1.sent.findIndex((m) => m.kind === "outcome" && m.action === "failed");
+  const settledAfterFailed = c1.sent.slice(failedIdx + 1).filter((m) => m.kind === "settled").length;
+  if (failedIdx < 0 || settledAfterFailed !== 1) {
+    throw new Error(`expected settled after late failed outcome, sent=${JSON.stringify(c1.sent)}`);
+  }
+
+  // Case 2: while heuristicLook is still in flight, another report retry must NOT settle early.
+  const c2 = makeEnv({ asyncHeuristic: true });
+  await c2.emit({ type: "report", state: { findCmpAttempts: 2, lifecycle: "started" } });
+  await new Promise((r) => setImmediate(r));
+  await c2.emit({ type: "report", state: { findCmpAttempts: 3, lifecycle: "started" } });
+  await new Promise((r) => setImmediate(r));
+  if (c2.sent.some((m) => m.kind === "settled")) {
+    throw new Error(`settled prematurely while heuristicLook was in flight: ${JSON.stringify(c2.sent)}`);
+  }
+  c2.finishHeuristicClick();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  if (c2.sent.filter((m) => m.kind === "settled").length !== 1) {
+    throw new Error(`expected 1 settled after heuristicLook finished: ${JSON.stringify(c2.sent)}`);
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let mut child = std::process::Command::new("node")
+        .args(["-e", harness])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("node spawns for runner.js integration test");
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(runner_src.as_bytes())
+        .expect("write runner.js to node stdin");
+    let output = child.wait_with_output().expect("node finishes");
+    assert!(
+        output.status.success(),
+        "runner.js test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}

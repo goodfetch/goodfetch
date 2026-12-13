@@ -105,6 +105,7 @@ struct Harness {
     engine: Served,
     connection: Served,
     session_tasks: TaskOwner,
+    on_child: crate::page_children::OnChild,
 }
 
 impl Harness {
@@ -144,7 +145,7 @@ impl Harness {
         let sheets = Arc::new(Sheets::new(&driver, &live.run.identity));
         let accepted_consent = Arc::new(Mutex::new(ConsentAcceptedState::default()));
         let consent = Consent::default();
-        {
+        let on_child = {
             let start_fut = consent.start(
                 cell.subscribe(),
                 (&driver, pointer),
@@ -164,8 +165,7 @@ impl Harness {
                 tokio::select! {
                     biased;
                     started = &mut start_fut => {
-                        started.expect("Consent::start succeeds against scripted browser");
-                        break;
+                        break started.expect("Consent::start succeeds against scripted browser");
                     }
                     command = played.command() => {
                         assert_eq!(command["method"], "Page.addScriptToEvaluateOnNewDocument");
@@ -177,7 +177,7 @@ impl Harness {
                     () = &mut connection => panic!("CDP connection ended during Consent::start"),
                 }
             }
-        }
+        };
         Self {
             page_id,
             session_id,
@@ -191,6 +191,7 @@ impl Harness {
             engine,
             connection,
             session_tasks,
+            on_child,
         }
     }
 
@@ -2542,5 +2543,474 @@ fn spare_live_release_fences_late_consent_outcome_from_second_ordinary() {
             .collect();
         assert_eq!(fresh_entries.len(), 1);
         assert_eq!(fresh_entries[0]["slot"], json!("ordinary"));
+    });
+}
+
+fn session_event(session_id: &str, method: &str, params: Value) -> Value {
+    json!({
+        "method": method,
+        "sessionId": session_id,
+        "params": params,
+    })
+}
+
+fn session_answer(command: &Value, result: Value) -> Value {
+    let mut answer = json!({
+        "id": command["id"],
+        "result": result,
+    });
+    if let Some(session_id) = command.get("sessionId") {
+        answer["sessionId"] = session_id.clone();
+    }
+    answer
+}
+
+async fn attach_and_start_oopif(
+    h: &mut Harness,
+    child_session: &str,
+    frame_id: &str,
+    loader: &str,
+    url: &str,
+    context: i64,
+) {
+    let child = crate::page_children::Child {
+        kind: crate::page_children::ChildKind::Frame,
+        parent: crate::cdp::TargetSession(replay::SESSION.to_owned()),
+        session: crate::cdp::TargetSession(child_session.to_owned()),
+        target: frame_id.to_owned(),
+        url: url.to_owned(),
+        gone: tokio_util::sync::CancellationToken::new(),
+    };
+    {
+        let attach_fut = (h.on_child)(&child);
+        tokio::pin!(attach_fut);
+        loop {
+            tokio::select! {
+                biased;
+                ok = &mut attach_fut => {
+                    assert!(ok);
+                    break;
+                }
+                cmd = h.played.command() => {
+                    let result = if cmd["method"] == "Page.addScriptToEvaluateOnNewDocument" {
+                        json!({ "identifier": "child-1" })
+                    } else {
+                        json!({})
+                    };
+                    h.played.send(&[session_answer(&cmd, result)]).await;
+                }
+                () = &mut h.engine => panic!("engine ended during OOPIF attach"),
+                () = &mut h.connection => panic!("CDP connection ended during OOPIF attach"),
+            }
+        }
+    }
+    let nav = session_event(
+        child_session,
+        "Page.frameNavigated",
+        json!({
+            "frame": {
+                "id": frame_id,
+                "loaderId": loader,
+                "url": url,
+                "domainAndRegistry": "consent.test",
+                "securityOrigin": "https://consent.test",
+                "mimeType": "text/html",
+                "secureContextType": "Secure",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation",
+        }),
+    );
+    h.played.send(&[nav]).await;
+    let create = h.next_command().await;
+    assert_eq!(create["method"], "Page.createIsolatedWorld");
+    h.played
+        .send(&[session_answer(
+            &create,
+            json!({ "executionContextId": context }),
+        )])
+        .await;
+    let bind = h.next_command().await;
+    assert_eq!(bind["method"], "Runtime.addBinding");
+    h.played.send(&[session_answer(&bind, json!({}))]).await;
+    let start_cmd = h.next_command().await;
+    assert_eq!(start_cmd["method"], "Runtime.callFunctionOn");
+    h.played
+        .send(&[session_answer(
+            &start_cmd,
+            json!({ "result": { "type": "string", "value": "started" } }),
+        )])
+        .await;
+}
+
+/// Regression for R4 Bug 2a: when an OOPIF records a witnessed `Failed`
+/// (`pending_failed_extra[oopif_frame]`) and detaches via
+/// `Target.detachedFromTarget` (`ConsentEvent::Detached`), `react` must flush
+/// `pending_failed_extra` for all frames of that detached session BEFORE
+/// `forget_session` so the entry is never orphaned and cannot block a sibling
+/// frame's `Message::Settled` flush.
+#[test]
+fn oopif_detached_session_flushes_pending_failed_and_unblocks_sibling_settled() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+
+        start_main_frame(&mut h, "loader-oopif-detach", WALL_URL, 241).await;
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-oopif-detach",
+        );
+        assert!(h.live.run.navigation_provenance.claim_ordinary(&nav).is_some());
+
+        attach_and_start_oopif(
+            &mut h,
+            "oopif-session-1",
+            "oopif-frame-1",
+            "loader-oopif-1",
+            "https://cmp.consent.test/iframe",
+            242,
+        )
+        .await;
+
+        // Both main frame and OOPIF record witnessed Failed outcomes.
+        h.live.run.navigation_provenance.record_witness(
+            &nav,
+            crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+                frame_id: FRAME.to_owned(),
+            },
+        );
+        h.live.run.navigation_provenance.record_witness(
+            &nav,
+            crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+                frame_id: "oopif-frame-1".to_owned(),
+            },
+        );
+        h.played
+            .send(&[
+                binding_called(
+                    241,
+                    &json!({
+                        "kind": "outcome",
+                        "url": WALL_URL,
+                        "action": "failed",
+                        "rule": "Onetrust",
+                        "verified": false,
+                    }),
+                ),
+                session_event(
+                    "oopif-session-1",
+                    "Runtime.bindingCalled",
+                    json!({
+                        "name": BINDING,
+                        "payload": json!({
+                            "kind": "outcome",
+                            "url": "https://cmp.consent.test/iframe",
+                            "action": "failed",
+                            "rule": "Sourcepoint",
+                            "verified": false,
+                        }).to_string(),
+                        "executionContextId": 242,
+                    }),
+                ),
+                session_event(
+                    "oopif-session-1",
+                    "Runtime.bindingCalled",
+                    json!({
+                        "name": BINDING,
+                        "payload": json!({ "kind": "sheet", "id": 81, "text": "" }).to_string(),
+                        "executionContextId": 242,
+                    }),
+                ),
+            ])
+            .await;
+        // Wait for the OOPIF binding messages to be processed by `listen`.
+        loop {
+            let cmd = h.next_command().await;
+            let is_probe = cmd["method"] == "Runtime.callFunctionOn"
+                && cmd["params"]["arguments"][0]["value"]["id"] == json!(81);
+            h.played
+                .send(&[session_answer(
+                    &cmd,
+                    json!({ "result": { "type": "boolean", "value": true } }),
+                )])
+                .await;
+            if is_probe {
+                break;
+            }
+        }
+
+        // OOPIF detaches (`Target.detachedFromTarget`, then `Page.frameDetached`
+        // on main session), then main frame settles.
+        settle_and_await_verdict(
+            &mut h,
+            "loader-oopif-detach",
+            &[
+                replay::event(
+                    "Target.detachedFromTarget",
+                    json!({ "sessionId": "oopif-session-1" }),
+                ),
+                replay::event(
+                    "Page.frameDetached",
+                    json!({ "frameId": "oopif-frame-1", "reason": "remove" }),
+                ),
+                binding_called(241, &json!({ "kind": "settled" })),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].consent_extra_entries,
+            1,
+            "detaching OOPIF must flush its pending_failed_extra so sibling main frame Settled emits ConsentExtra"
+        );
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        h.finish().await;
+
+        let entries = read_provenance_entries(&env, &run_id);
+        let matches: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| {
+                entry["action"] == json!("consent")
+                    && entry["loader_id"] == json!("loader-oopif-detach")
+                    && entry["answer"] == json!("failed")
+            })
+            .collect();
+        assert_eq!(matches.len(), 1, "{entries:?}");
+        assert_eq!(matches[0]["slot"], json!("consent_extra"));
+    });
+}
+
+/// Regression for R4 Bug 2b: when `Page.frameDetached` arrives on the main
+/// session for an OOPIF BEFORE `Target.detachedFromTarget`, `react` must still
+/// locate and flush `pending_failed_extra[oopif_frame]` so it is not orphaned.
+#[test]
+fn oopif_frame_detached_before_target_detached_flushes_pending_failed() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+
+        start_main_frame(&mut h, "loader-oopif-frame-first", WALL_URL, 251).await;
+        let nav = crate::navigation_provenance::NavigationKey::new(
+            h.page_id.clone(),
+            "loader-oopif-frame-first",
+        );
+        assert!(
+            h.live
+                .run
+                .navigation_provenance
+                .claim_ordinary(&nav)
+                .is_some()
+        );
+
+        settle_and_await_verdict(
+            &mut h,
+            "loader-oopif-frame-first",
+            &[binding_called(251, &json!({ "kind": "settled" }))],
+        )
+        .await;
+
+        attach_and_start_oopif(
+            &mut h,
+            "oopif-session-2",
+            "oopif-frame-2",
+            "loader-oopif-2",
+            "https://cmp.consent.test/iframe2",
+            252,
+        )
+        .await;
+
+        h.live.run.navigation_provenance.record_witness(
+            &nav,
+            crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+                frame_id: "oopif-frame-2".to_owned(),
+            },
+        );
+        h.played
+            .send(&[
+                session_event(
+                    "oopif-session-2",
+                    "Runtime.bindingCalled",
+                    json!({
+                        "name": BINDING,
+                        "payload": json!({
+                            "kind": "outcome",
+                            "url": "https://cmp.consent.test/iframe2",
+                            "action": "failed",
+                            "rule": "Sourcepoint",
+                            "verified": false,
+                        }).to_string(),
+                        "executionContextId": 252,
+                    }),
+                ),
+                session_event(
+                    "oopif-session-2",
+                    "Runtime.bindingCalled",
+                    json!({
+                        "name": BINDING,
+                        "payload": json!({ "kind": "sheet", "id": 82, "text": "" }).to_string(),
+                        "executionContextId": 252,
+                    }),
+                ),
+            ])
+            .await;
+        loop {
+            let cmd = h.next_command().await;
+            let is_probe = cmd["method"] == "Runtime.callFunctionOn"
+                && cmd["params"]["arguments"][0]["value"]["id"] == json!(82);
+            h.played
+                .send(&[session_answer(
+                    &cmd,
+                    json!({ "result": { "type": "boolean", "value": true } }),
+                )])
+                .await;
+            if is_probe {
+                break;
+            }
+        }
+
+        // Send ONLY `Page.frameDetached` on main session BEFORE `Target.detachedFromTarget`.
+        h.played
+            .send(&[
+                replay::event(
+                    "Page.frameDetached",
+                    json!({ "frameId": "oopif-frame-2", "reason": "remove" }),
+                ),
+                binding_called(251, &json!({ "kind": "sheet", "id": 83, "text": "" })),
+            ])
+            .await;
+        await_probe_sheet_answer(&mut h, 83).await;
+
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].consent_extra_entries,
+            1,
+            "FrameDetached on main session for OOPIF must flush pending_failed_extra immediately"
+        );
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        // Subsequent Target.detachedFromTarget must be an idempotent no-op.
+        h.played
+            .send(&[
+                replay::event(
+                    "Target.detachedFromTarget",
+                    json!({ "sessionId": "oopif-session-2" }),
+                ),
+                binding_called(251, &json!({ "kind": "sheet", "id": 84, "text": "" })),
+            ])
+            .await;
+        await_probe_sheet_answer(&mut h, 84).await;
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].consent_extra_entries,
+            1
+        );
+
+        h.finish().await;
+
+        let entries = read_provenance_entries(&env, &run_id);
+        let matches: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| {
+                entry["action"] == json!("consent")
+                    && entry["loader_id"] == json!("loader-oopif-frame-first")
+                    && entry["answer"] == json!("failed")
+            })
+            .collect();
+        assert_eq!(matches.len(), 1, "{entries:?}");
+        assert_eq!(matches[0]["slot"], json!("consent_extra"));
+    });
+}
+
+/// Regression for R4 Bug 2c: navigating a child frame (`!is_main`) to a new
+/// document flushes the replaced document's `pending_failed_extra[frame]`
+/// instead of stranding it.
+#[test]
+fn child_frame_navigation_flushes_replaced_document_pending_failed() {
+    let env = TestEnv::new();
+    runtime().block_on(async {
+        let mut h = Harness::start(&env).await;
+        h.sheets.styled_main();
+        let run_id = h.live.run.identity.id().clone();
+
+        start_main_frame(&mut h, "loader-child-nav", WALL_URL, 261).await;
+        let nav =
+            crate::navigation_provenance::NavigationKey::new(h.page_id.clone(), "loader-child-nav");
+        assert!(
+            h.live
+                .run
+                .navigation_provenance
+                .claim_ordinary(&nav)
+                .is_some()
+        );
+
+        settle_and_await_verdict(
+            &mut h,
+            "loader-child-nav",
+            &[binding_called(261, &json!({ "kind": "settled" }))],
+        )
+        .await;
+
+        start_subframe(
+            &mut h,
+            "child-nav-frame",
+            "loader-sub-1",
+            "https://consent.test/sub-1",
+            262,
+        )
+        .await;
+
+        h.live.run.navigation_provenance.record_witness(
+            &nav,
+            crate::navigation_provenance::RunnerInterventionWitness::DeliveredInput {
+                frame_id: "child-nav-frame".to_owned(),
+            },
+        );
+        h.played
+            .send(&[binding_called(
+                262,
+                &json!({
+                    "kind": "outcome",
+                    "url": "https://consent.test/sub-1",
+                    "action": "failed",
+                    "rule": "Cookiebot",
+                    "verified": false,
+                }),
+            )])
+            .await;
+
+        // Navigate the child frame to a new document without settling `loader-sub-1`.
+        start_subframe(
+            &mut h,
+            "child-nav-frame",
+            "loader-sub-2",
+            "https://consent.test/sub-2",
+            263,
+        )
+        .await;
+
+        assert_eq!(
+            h.live.run.navigation_provenance.snapshot()[&nav].consent_extra_entries,
+            1,
+            "child-frame navigation must flush replaced document's pending_failed_extra"
+        );
+        assert!(h.live.run.navigation_provenance.verify_q4().is_ok());
+
+        h.finish().await;
+
+        let entries = read_provenance_entries(&env, &run_id);
+        let matches: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| {
+                entry["action"] == json!("consent")
+                    && entry["loader_id"] == json!("loader-child-nav")
+                    && entry["answer"] == json!("failed")
+            })
+            .collect();
+        assert_eq!(matches.len(), 1, "{entries:?}");
+        assert_eq!(matches[0]["slot"], json!("consent_extra"));
     });
 }

@@ -156,6 +156,42 @@ impl Frames {
             .cloned()
     }
 
+    /// Every `(frame_id, navigation)` currently tracked under `session`.
+    pub(super) fn navigations_of_session(
+        &self,
+        session: &TargetSession,
+    ) -> Vec<(FrameId, NavigationKey)> {
+        self.owning_navigations
+            .iter()
+            .filter(|((owner, _), _)| owner == session)
+            .map(|((_, frame), nav)| (frame.clone(), nav.clone()))
+            .collect()
+    }
+
+    /// Every owning main-frame navigation key currently tracked for `frame`,
+    /// checking `session` first and also any other session holding `frame`
+    /// (such as an out-of-process iframe whose `Page.frameDetached` arrived on
+    /// its parent target before `Target.detachedFromTarget`).
+    pub(super) fn navigations_of_frame(
+        &self,
+        session: &TargetSession,
+        frame: &FrameId,
+    ) -> Vec<NavigationKey> {
+        let mut navs = Vec::new();
+        if let Some(nav) = self
+            .owning_navigations
+            .get(&(session.clone(), frame.clone()))
+        {
+            navs.push(nav.clone());
+        }
+        for ((owner, id), nav) in &self.owning_navigations {
+            if owner != session && id == frame && !navs.contains(nav) {
+                navs.push(nav.clone());
+            }
+        }
+        navs
+    }
+
     /// The guard's world in `frame`'s current document.
     pub(super) fn context(
         &self,

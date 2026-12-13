@@ -404,8 +404,23 @@ async fn listen(
 async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEvent) {
     match event {
         ConsentEvent::Detached(detached) => {
-            shared.frames.lock().await.forget_session(&detached);
+            let mut to_emit = Vec::new();
+            {
+                let mut frames = shared.frames.lock().await;
+                for (frame, nav) in frames.navigations_of_session(&detached) {
+                    if let Some(flushed) = shared
+                        .navigation_provenance
+                        .flush_pending_failed_for_frame(&nav, &frame)
+                    {
+                        to_emit.push((nav, flushed));
+                    }
+                }
+                frames.forget_session(&detached);
+            }
             shared.sheets.forget_session(&detached);
+            for (nav, flushed) in to_emit {
+                emit_flushed_failed(shared, &nav, &flushed).await;
+            }
         }
         ConsentEvent::Navigated(navigated) => {
             shared
@@ -413,35 +428,50 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
                 .navigated(session, &navigated.frame, &navigated.loader);
             let current_page_id = shared.page_id.borrow().clone();
             let is_main = shared.driver.is_main_frame(session, &navigated.frame) && navigated.main;
-            let (is_new_load, previous_main_nav) = {
+            let (is_new_load, flushed_failed) = {
                 let mut frames = shared.frames.lock().await;
-                let prev = is_main
-                    .then(|| frames.navigation_of(session, &navigated.frame))
-                    .flatten();
+                let prev_nav = frames.navigation_of(session, &navigated.frame);
                 let is_new = frames.navigated(
                     session,
                     &navigated.frame,
                     &navigated.loader,
                     &current_page_id,
                 );
-                (is_new, prev)
+                let flushed = if !is_new {
+                    None
+                } else if is_main {
+                    prev_nav
+                        .filter(|prev| {
+                            prev.loader_id != navigated.loader || prev.page_id != current_page_id
+                        })
+                        .and_then(|prev| {
+                            shared
+                                .navigation_provenance
+                                .flush_pending_failed(&prev)
+                                .map(|flushed| (prev, flushed))
+                        })
+                } else {
+                    prev_nav.and_then(|prev| {
+                        shared
+                            .navigation_provenance
+                            .flush_pending_failed_for_frame(&prev, &navigated.frame)
+                            .map(|flushed| (prev, flushed))
+                    })
+                };
+                (is_new, flushed)
             };
             if !is_new_load {
                 return;
             }
             // A new document in the page's main frame leaves the last one's
             // wall behind, guarded by loader ID so a late `Navigated` for the
-            // same document cannot wipe a detected first pass (#4553). Flush
-            // any pending witnessed `Failed` outcome from the replaced
-            // navigation before moving on.
+            // same document cannot wipe a detected first pass (#4553). Any
+            // pending witnessed `Failed` outcome from the replaced document
+            // (main or child frame) was flushed above before moving on.
+            if let Some((prev_nav, flushed)) = flushed_failed {
+                emit_flushed_failed(shared, &prev_nav, &flushed).await;
+            }
             if is_main {
-                if let Some(prev_nav) = previous_main_nav
-                    && prev_nav.loader_id != navigated.loader
-                    && let Some(flushed) =
-                        shared.navigation_provenance.flush_pending_failed(&prev_nav)
-                {
-                    emit_flushed_failed(shared, &prev_nav, &flushed).await;
-                }
                 shared.walls.navigated(&navigated.loader);
             }
             let started =
@@ -476,16 +506,23 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
             }
         }
         ConsentEvent::FrameDetached { frame } => {
-            let nav = shared.frames.lock().await.navigation_of(session, &frame);
-            if let Some(nav) = nav
-                && let Some(flushed) = shared
-                    .navigation_provenance
-                    .flush_pending_failed_for_frame(&nav, &frame)
+            let mut to_emit = Vec::new();
             {
+                let mut frames = shared.frames.lock().await;
+                for nav in frames.navigations_of_frame(session, &frame) {
+                    if let Some(flushed) = shared
+                        .navigation_provenance
+                        .flush_pending_failed_for_frame(&nav, &frame)
+                    {
+                        to_emit.push((nav, flushed));
+                    }
+                }
+                frames.forget_frame(session, &frame);
+            }
+            shared.sheets.forget_frame(session, &frame);
+            for (nav, flushed) in to_emit {
                 emit_flushed_failed(shared, &nav, &flushed).await;
             }
-            shared.frames.lock().await.forget_frame(session, &frame);
-            shared.sheets.forget_frame(session, &frame);
         }
         ConsentEvent::BindingCalled {
             name,

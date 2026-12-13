@@ -366,10 +366,18 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     const generation = passes;
     let found = false;
     let heuristicsRan = false;
+    let heuristicsRunning = false;
     const fallBack = () => {
-      if (heuristicsRan || generation !== passes) return;
+      if (generation !== passes) return;
+      if (heuristicsRan) {
+        if (!heuristicsRunning) settle(generation);
+        return;
+      }
       heuristicsRan = true;
-      void heuristicPass(generation);
+      heuristicsRunning = true;
+      void heuristicPass(generation, () => {
+        heuristicsRunning = false;
+      });
     };
     const fromAutoconsent = async (message) => {
       if (generation !== passes) return;
@@ -571,10 +579,11 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
     return false;
   };
 
-  const heuristicPass = async (generation) => {
+  const heuristicPass = async (generation, onDone) => {
     try {
       await heuristicLook(generation);
     } finally {
+      onDone();
       settle(generation);
     }
   };

@@ -3937,9 +3937,15 @@ impl Sessions {
                 }
             }
             // Their pages go once the index no longer names them: a page
-            // kept meanwhile is among them.
+            // kept meanwhile is among them. Close owners first to fence
+            // `consent::listen`, then flush any pending provenance and
+            // prune/tombstone each page.
             for (_, open) in &ended {
-                sessions.page_owners.close(&open.pages.end());
+                let ended_pages = open.pages.end();
+                sessions.page_owners.close(&ended_pages);
+                for page_id in &ended_pages {
+                    crate::recovery::flush_and_prune_page_provenance(&open.run, page_id).await;
+                }
                 for spare in open.spares.end() {
                     spare_store::close_spare_parts(&spare);
                     drop(spare);

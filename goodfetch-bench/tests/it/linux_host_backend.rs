@@ -350,7 +350,7 @@ fn linux_warm_cgroup_v2_captures_process_group_child_memory_and_count() {
     );
 
     let exec = session
-        .run_trial("warm-pgroup-1", &warm_fixture_spec(extra))
+        .run_trial(&backend, "warm-pgroup-1", &warm_fixture_spec(extra))
         .expect("run warm trial");
     assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
     assert!(
@@ -453,7 +453,7 @@ fn linux_warm_absent_cgroup_v2_fails_closed_strict_and_emits_partial_dev_isolate
     extra.insert("child_new_pgroup".to_owned(), serde_json::json!(true));
 
     let exec = session
-        .run_trial("warm-dev-fallback-1", &warm_fixture_spec(extra))
+        .run_trial(&backend, "warm-dev-fallback-1", &warm_fixture_spec(extra))
         .expect("run dev-isolated warm trial");
     assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
     assert!(
@@ -515,7 +515,7 @@ fn linux_warm_close_detects_leaked_pgroup_descendant_and_kills_via_cgroup_kill()
     );
 
     let exec = session
-        .run_trial("warm-leak-1", &warm_fixture_spec(extra))
+        .run_trial(&backend, "warm-leak-1", &warm_fixture_spec(extra))
         .expect("run leaking warm trial");
     assert_eq!(exec.termination, RunTermination::Exited { code: Some(0) });
 
@@ -791,4 +791,799 @@ EOF\n",
             .to_string()
             .contains("listen_overflow_detected")
     );
+}
+
+/// Serializes live Linux CPU-0 / `app.slice` PSI integration tests across parallel
+/// `cargo nextest` worker processes so one test's synthetic external CPU burner never
+/// perturbs another test's quiet-host assertion.
+struct LivePsiTestGuard {
+    _file: std::fs::File,
+}
+
+impl LivePsiTestGuard {
+    fn acquire() -> Self {
+        let path = std::env::temp_dir().join("goodfetch-bench-linux-live-psi-it.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .expect("open live PSI IT lockfile");
+        file.lock().expect("lock live PSI IT lockfile");
+        Self { _file: file }
+    }
+}
+
+#[test]
+fn linux_live_probe_mid_block_after_cold_workload_returns_finite_non_negative_psi() {
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let _live_guard = LivePsiTestGuard::acquire();
+
+    let backend = LinuxHostBackend::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("mid-block-cold.pid");
+
+    // Capture a block-start baseline via `probe()`.
+    let _baseline = backend.probe().expect("live Linux block-start probe");
+
+    let spec = CommandSpec {
+        program: fixture_exe(),
+        args: vec![
+            "--pid-file".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            "--alloc-mib".to_owned(),
+            "4".to_owned(),
+            "--cpu-ms".to_owned(),
+            "40".to_owned(),
+            "--hold-ms".to_owned(),
+            "60".to_owned(),
+        ],
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(10),
+        page_cache: PageCacheMode::Warm,
+        pinned_cores: vec![0],
+        sample_interval: Duration::from_millis(15),
+    };
+    let run = backend.run_workload(&spec).expect("run cold workload");
+    assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
+    assert_eq!(run.surviving_children, 0);
+
+    let mid_probe = backend
+        .probe_mid_block(&[])
+        .expect("live Linux probe_mid_block");
+    assert!(mid_probe.cpu_idle_percent.is_some());
+    if let Some(cpu_psi) = mid_probe.cpu_psi_some_avg10 {
+        assert!(cpu_psi.is_finite() && cpu_psi >= 0.0, "got {cpu_psi}");
+    }
+    if let Some(io_psi) = mid_probe.io_psi_some_avg10 {
+        assert!(io_psi.is_finite() && io_psi >= 0.0, "got {io_psi}");
+    }
+    assert!(
+        !mid_probe
+            .active_conflicting_processes
+            .iter()
+            .any(|p| p == "bench_tree_fixture"),
+        "own SUT fixture must never be reported as a conflicting process: {:?}",
+        mid_probe.active_conflicting_processes
+    );
+
+    // Live CCX53 / Linux kernel proof: when rootless systemd-run cgroup v2 is
+    // available, genuine external CPU contention in a DIFFERENT scope MUST NOT
+    // be masked by our prior cold SUT scope (proves live non-masking + unticked
+    // delta_total detection on the real kernel!).
+    if matches!(
+        backend.capabilities().optional.cgroup_v2,
+        OptionalCapabilityState::Available { .. }
+    ) && std::path::Path::new("/proc/pressure/cpu").is_file()
+    {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let ext_unit = format!("goodfetch-it-ext-{}-{stamp}.scope", std::process::id());
+        // Two concurrent CPU-burning processes (parent + child of `bench_tree_fixture`)
+        // pinned to CPU 0 inside an external scope guarantee >= 50% run-queue stall
+        // (~600ms+ in 1.2s -> > 6% 10s impulse) and exit cleanly with zero orphans.
+        let ext_child = Command::new("systemd-run")
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                &format!("--unit={ext_unit}"),
+                "-p",
+                "AllowedCPUs=0",
+                "--",
+            ])
+            .arg(fixture_exe())
+            .args(["--alloc-mib", "1", "--cpu-ms", "1800", "--hold-ms", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = ext_child {
+            std::thread::sleep(Duration::from_millis(1200));
+            let ext_probe = backend
+                .probe_mid_block(&[])
+                .expect("live probe_mid_block under external scope load");
+            let _ = child.wait();
+            let ext_cpu = ext_probe
+                .cpu_psi_some_avg10
+                .expect("live Linux CPU PSI must be readable");
+            assert!(
+                ext_cpu > 2.0,
+                "live probe_mid_block must detect genuine external CPU contention (> 2.0%) without masking, got {ext_cpu:.2}%"
+            );
+        }
+    }
+}
+
+fn setup_scoped_mid_block_fixture(
+    root: &std::path::Path,
+    self_pid: u32,
+    now_ns: u128,
+) -> (PathBuf, PathBuf) {
+    let scope_name = format!(
+        "goodfetch-warm-{self_pid}-1-{}.scope",
+        now_ns - 5_000_000_000
+    );
+    let cg_root = root.join("cgroup");
+    let app_slice = cg_root.join("user.slice/user-1000.slice/user@1000.service/app.slice");
+    let own_warm = app_slice.join(&scope_name);
+    std::fs::create_dir_all(&own_warm).expect("mkdir warm scope");
+    // >4s warm scope with 17x-weighted CPU avg10 (9.18%) AND 2s ticker-skewed IO (avg10=0.00).
+    std::fs::write(
+        own_warm.join("cpu.pressure"),
+        "some avg10=9.18 avg60=4.00 avg300=1.00 total=917600\n",
+    )
+    .expect("write warm cpu.pressure");
+    std::fs::write(
+        own_warm.join("io.pressure"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=34616\n",
+    )
+    .expect("write warm io.pressure");
+
+    // Quiet external slices/cgroups on the host.
+    for rel in [
+        "system.slice",
+        "user.slice/user-1000.slice/session-42.scope",
+        "user.slice/user-1000.slice/user@1000.service/goodfetch.slice",
+        "user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-disk-monitor.service",
+    ] {
+        let dir = cg_root.join(rel);
+        std::fs::create_dir_all(&dir).expect("mkdir external cgroup");
+        std::fs::write(
+            dir.join("cpu.pressure"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=10000\n",
+        )
+        .expect("write ext cpu.pressure");
+        std::fs::write(
+            dir.join("io.pressure"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=10000\n",
+        )
+        .expect("write ext io.pressure");
+    }
+
+    let proc_root = root.join("proc");
+    let sut_dir = proc_root.join("9001");
+    std::fs::create_dir_all(&sut_dir).expect("mkdir sut proc");
+    std::fs::write(sut_dir.join("stat"), "9001 (node) S 1 9001 9001 0 -1 0\n").expect("stat");
+    std::fs::write(
+        sut_dir.join("cgroup"),
+        format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{scope_name}\n"),
+    )
+    .expect("cgroup");
+    std::fs::write(
+        sut_dir.join("cmdline"),
+        b"node\0/repo/node_modules/playwright/cli.js\0",
+    )
+    .expect("cmdline");
+    (cg_root, proc_root)
+}
+
+fn strict_mid_block_gate_context(
+    backend: &LinuxHostBackend,
+) -> (HostIdentity, goodfetch_bench::gate::GateRequest) {
+    use goodfetch_bench::gate::GateRequest;
+    use goodfetch_bench::types::WorkloadKind;
+
+    let identity = backend
+        .build_identity(&IdentityContext {
+            allocator: "mimalloc".to_owned(),
+            build_profile: "release".to_owned(),
+            pgo: PgoDisclosure::Disabled,
+            symbol_ordering: OptimizationFlag::Disabled,
+            pinned_versions: BTreeMap::new(),
+            execution_class: ExecutionClass::StrictExclusive,
+            core_assignment: None,
+            page_cache_mode: PageCacheMode::Cold,
+            network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
+            reproduction_command: "goodfetch-bench compare".to_owned(),
+        })
+        .expect("build identity");
+    let gate_req = GateRequest {
+        execution_class: ExecutionClass::StrictExclusive,
+        workload_kind: WorkloadKind::TimedWall,
+        reserved_quiet_cores: Vec::new(),
+        page_cache: PageCacheMode::Cold,
+        network_shaper: NetworkShaperMode::ProvingGroundUserSpace,
+        logical_cpus: 16,
+        allow_invalidated_artifact: true,
+    };
+    (identity, gate_req)
+}
+
+#[test]
+fn linux_scoped_mid_block_psi_and_conflict_scan_distinguish_sut_from_external_contention() {
+    use goodfetch_bench::gate::{QuietThresholds, evaluate_mid_block_breach};
+    use goodfetch_bench::platform::linux::{
+        MidBlockPsiScopeRequest, scan_proc_conflicts_and_cgroups_in_root,
+        scope_mid_block_psi_in_root,
+    };
+    use goodfetch_bench::types::{ThermalState, TransparentHugePagesState};
+
+    let backend = LinuxHostBackend::new();
+    let (identity, gate_req) = strict_mid_block_gate_context(&backend);
+    let thresholds = QuietThresholds::default();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let self_pid = 8080u32;
+    let self_cg = "/user.slice/user-1000.slice/session-42.scope";
+    let now_ns = 1_700_000_050_000_000_000u128;
+    let (cg_root, proc_root) = setup_scoped_mid_block_fixture(dir.path(), self_pid, now_ns);
+
+    let scan = scan_proc_conflicts_and_cgroups_in_root(&proc_root, self_pid);
+    assert_eq!(scan.active_conflicting_processes, Vec::<String>::new());
+
+    let recent_parents = ["/user.slice/user-1000.slice/user@1000.service/app.slice".to_owned()];
+    let scope_probe = |host_cpu, host_io, prev| {
+        scope_mid_block_psi_in_root(&MidBlockPsiScopeRequest {
+            cgroup_root: &cg_root,
+            self_cgroup: Some(self_cg),
+            self_pid,
+            user_uid: Some(1000),
+            host_cpu_psi: Some(host_cpu),
+            host_io_psi: Some(host_io),
+            recent_sut_parent_cgroups: &recent_parents,
+            external_userland_cgroups: &scan.external_userland_cgroups,
+            own_sut_cgroups: &scan.own_sut_cgroups,
+            own_container_ids: &scan.own_container_ids,
+            completed_sut_scopes: &[],
+            prev_snapshot: prev,
+        })
+    };
+    let sut_scoped = scope_probe(3.10, 4.79, None);
+    let sut_probe = HostProbe {
+        cpu_idle_percent: Some(96.0),
+        cpu_psi_some_avg10: sut_scoped.cpu_psi_some_avg10,
+        memory_psi_some_avg10: Some(0.0),
+        memory_available_percent: Some(80.0),
+        memory_pressure_critical: false,
+        io_psi_some_avg10: sut_scoped.io_psi_some_avg10,
+        disk_busy_percent: Some(1.0),
+        thermal_state: ThermalState::Nominal,
+        reserved_cores_idle_percent: Some(96.0),
+        thp_state: TransparentHugePagesState::Madvise,
+        active_conflicting_processes: scan.active_conflicting_processes.clone(),
+    };
+    evaluate_mid_block_breach(&sut_probe, &gate_req, &thresholds, &identity)
+        .expect("SUT-induced CPU and ticker-skewed I/O PSI must pass mid-block breach check");
+
+    // External contention in `goodfetch.slice` MUST NOT be masked by SUT's 9.18% PSI.
+    let ext_slice = cg_root.join("user.slice/user-1000.slice/user@1000.service/goodfetch.slice");
+    std::fs::write(
+        ext_slice.join("cpu.pressure"),
+        "some avg10=4.50 avg60=2.00 avg300=1.00 total=500000\n",
+    )
+    .expect("write ext cpu spike");
+    std::fs::write(
+        ext_slice.join("io.pressure"),
+        "some avg10=3.40 avg60=1.50 avg300=0.80 total=400000\n",
+    )
+    .expect("write ext io spike");
+    let ext_scoped = scope_probe(5.20, 3.80, Some((&sut_scoped.snapshot, 2.0)));
+    let ext_probe = HostProbe {
+        cpu_psi_some_avg10: ext_scoped.cpu_psi_some_avg10,
+        io_psi_some_avg10: ext_scoped.io_psi_some_avg10,
+        ..sut_probe.clone()
+    };
+    let boxed = evaluate_mid_block_breach(&ext_probe, &gate_req, &thresholds, &identity)
+        .expect_err("external CPU and I/O PSI must trip mid-block InvalidatedHost");
+    assert_eq!(
+        boxed.1.failure_status(),
+        Some(HostFailureStatus::InvalidatedHost)
+    );
+    let msg = boxed.1.to_string();
+    assert!(msg.contains("CPU PSI some avg10"), "missing CPU PSI: {msg}");
+    assert!(
+        msg.contains("disk I/O PSI some avg10"),
+        "missing IO PSI: {msg}"
+    );
+
+    // Peer conflicting build inside the SAME shared `session-42.scope` MUST be detected.
+    let peer_dir = proc_root.join("9050");
+    std::fs::create_dir_all(&peer_dir).expect("mkdir peer proc");
+    std::fs::write(peer_dir.join("stat"), "9050 (cargo) R 1 9050 9050 0 -1 0\n").expect("stat");
+    std::fs::write(peer_dir.join("cgroup"), format!("0::{self_cg}\n")).expect("cgroup");
+    std::fs::write(peer_dir.join("cmdline"), b"/usr/bin/cargo\0build\0").expect("cmdline");
+    let peer_scan = scan_proc_conflicts_and_cgroups_in_root(&proc_root, self_pid);
+    assert_eq!(
+        peer_scan.active_conflicting_processes,
+        vec!["cargo".to_owned()]
+    );
+    let peer_probe = HostProbe {
+        active_conflicting_processes: peer_scan.active_conflicting_processes,
+        ..sut_probe
+    };
+    let peer_err = evaluate_mid_block_breach(&peer_probe, &gate_req, &thresholds, &identity)
+        .expect_err("shared-cgroup peer build must trip mid-block InvalidatedHost");
+    assert!(peer_err.1.to_string().contains("cargo"));
+}
+
+#[test]
+fn linux_live_probe_does_not_flag_idle_sccache_server_daemon() {
+    use goodfetch_bench::platform::linux::{
+        classify_conflicting_process, parse_proc_cmdline, parse_proc_stat_summary,
+    };
+
+    // Inspect live `/proc` for any persistent idle `sccache` daemon (`cmdline.len() == 1`)
+    // and verify directly that `classify_conflicting_process` returns `None`, while also
+    // checking whether any active multi-arg `sccache <compiler>` invocation is running.
+    let mut saw_active_sccache_compile = false;
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid_str) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if pid_str.parse::<u32>().is_err() {
+                continue;
+            }
+            let Ok(cmdline_bytes) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let cmdline = parse_proc_cmdline(&cmdline_bytes);
+            let Some(argv0) = cmdline.first() else {
+                continue;
+            };
+            let base = argv0.rsplit('/').next().unwrap_or(argv0.as_str());
+            if base != "sccache" {
+                continue;
+            }
+            let comm = std::fs::read_to_string(entry.path().join("stat"))
+                .ok()
+                .and_then(|s| parse_proc_stat_summary(&s))
+                .map(|s| s.comm);
+            if cmdline.len() == 1 {
+                assert_eq!(
+                    classify_conflicting_process(&cmdline, comm.as_deref()),
+                    None,
+                    "live idle sccache daemon (pid={pid_str}, cmdline={cmdline:?}) must NOT be flagged"
+                );
+            } else if classify_conflicting_process(&cmdline, comm.as_deref()).is_some() {
+                saw_active_sccache_compile = true;
+            }
+        }
+    }
+
+    let backend = LinuxHostBackend::new();
+    let probe = backend.probe().expect("live Linux probe");
+    if !saw_active_sccache_compile {
+        assert!(
+            !probe
+                .active_conflicting_processes
+                .iter()
+                .any(|p| p == "sccache"),
+            "idle sccache server daemon must not appear in live active_conflicting_processes: {:?}",
+            probe.active_conflicting_processes
+        );
+    }
+}
+
+fn run_cold_true(backend: &LinuxHostBackend) {
+    let spec = CommandSpec {
+        program: PathBuf::from("/bin/true"),
+        args: Vec::new(),
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(5),
+        page_cache: PageCacheMode::Warm,
+        pinned_cores: Vec::new(),
+        sample_interval: Duration::from_millis(50),
+    };
+    let run = backend.run_workload(&spec).expect("run cold /bin/true");
+    assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
+}
+
+fn run_external_cpu_burner_scope(prefix: &str, cpu_ms: u32) {
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let unit = format!("{prefix}-{}-{stamp}.scope", std::process::id());
+    let mut child = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            &format!("--unit={unit}"),
+            "-p",
+            "AllowedCPUs=0",
+            "--",
+        ])
+        .arg(fixture_exe())
+        .args([
+            "--alloc-mib",
+            "1",
+            "--cpu-ms",
+            &cpu_ms.to_string(),
+            "--hold-ms",
+            "0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn external burner scope");
+    let status = child.wait().expect("wait external burner scope");
+    assert!(status.success(), "external burner scope exited {status}");
+}
+
+#[test]
+fn linux_live_mid_block_psi_catches_exited_transient_external_scope() {
+    let _live_guard = LivePsiTestGuard::acquire();
+    let backend = LinuxHostBackend::new();
+    if !matches!(
+        backend.capabilities().optional.cgroup_v2,
+        OptionalCapabilityState::Available { .. }
+    ) || !std::path::Path::new("/proc/pressure/cpu").is_file()
+    {
+        return;
+    }
+
+    // Cold `/bin/true` SUT + transient 2.2s external scope exiting 350ms BEFORE
+    // `probe_mid_block` (so systemd unlinks the external scope before the probe!) MUST breach.
+    let _block_start = backend.probe().expect("block-start probe");
+    run_cold_true(&backend);
+    run_external_cpu_burner_scope("goodfetch-it-transient", 2200);
+    std::thread::sleep(Duration::from_millis(350));
+
+    let after_transient = backend
+        .probe_mid_block(&[])
+        .expect("probe_mid_block after exited transient external scope");
+    let transient_cpu = after_transient
+        .cpu_psi_some_avg10
+        .expect("live CPU PSI must be readable");
+    assert!(
+        transient_cpu > 2.0,
+        "exited transient external scope unlinked >=300ms before probe_mid_block must still breach (>2.0%), got {transient_cpu:.2}%"
+    );
+}
+
+#[test]
+fn linux_live_mid_block_psi_passes_heavy_own_sut_after_exit() {
+    let _live_guard = LivePsiTestGuard::acquire();
+    let backend = LinuxHostBackend::new();
+    if !matches!(
+        backend.capabilities().optional.cgroup_v2,
+        OptionalCapabilityState::Available { .. }
+    ) || !std::path::Path::new("/proc/pressure/cpu").is_file()
+    {
+        return;
+    }
+
+    // First verify the scoped external baseline (using a tiny `/bin/true` SUT so
+    // any decaying host avg10 from an earlier test's exited transient scope is
+    // excluded via ancestor delta accounting rather than skipping the assertion).
+    let _warm_anchor = backend.probe().expect("initial anchor probe");
+    run_cold_true(&backend);
+    let baseline_external = backend
+        .probe_mid_block(&[])
+        .expect("scoped baseline probe before heavy own SUT");
+
+    // Re-anchor strictly before running our heavy own SUT CPU load inside
+    // `goodfetch-bench-*`, exiting >=350ms before `probe_mid_block`.
+    let _block_start = backend.probe().expect("block-start probe before heavy SUT");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("heavy-sut.pid");
+    let heavy_sut_spec = CommandSpec {
+        program: fixture_exe(),
+        args: vec![
+            "--pid-file".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            "--alloc-mib".to_owned(),
+            "4".to_owned(),
+            "--cpu-ms".to_owned(),
+            "1200".to_owned(),
+            "--hold-ms".to_owned(),
+            "0".to_owned(),
+        ],
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(10),
+        page_cache: PageCacheMode::Warm,
+        pinned_cores: vec![0],
+        sample_interval: Duration::from_millis(20),
+    };
+    let sut_run = backend
+        .run_workload(&heavy_sut_spec)
+        .expect("run heavy own SUT");
+    assert_eq!(
+        sut_run.termination,
+        RunTermination::Exited { code: Some(0) }
+    );
+    assert_eq!(sut_run.surviving_children, 0);
+    std::thread::sleep(Duration::from_millis(350));
+
+    let after_sut = backend
+        .probe_mid_block(&[])
+        .expect("probe_mid_block after heavy own SUT");
+    let sut_mid_cpu = after_sut
+        .cpu_psi_some_avg10
+        .expect("live CPU PSI after heavy own SUT");
+    assert!(sut_mid_cpu.is_finite() && sut_mid_cpu >= 0.0);
+    if baseline_external
+        .cpu_psi_some_avg10
+        .is_some_and(|v| v <= 1.0)
+        && after_sut.active_conflicting_processes.is_empty()
+    {
+        assert!(
+            sut_mid_cpu <= 2.0,
+            "heavy own SUT load on a quiet host must not false-trigger mid-block PSI (<= 2.0%), got {sut_mid_cpu:.2}%"
+        );
+    }
+}
+
+#[test]
+fn linux_live_rootless_podman_sut_container_is_recognized_as_own_sut() {
+    use std::process::{Command, Stdio};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    use goodfetch_bench::platform::linux::scan_proc_conflicts_and_cgroups_in_root;
+
+    let _live_guard = LivePsiTestGuard::acquire();
+    let backend = LinuxHostBackend::new();
+    if !matches!(
+        backend.capabilities().optional.cgroup_v2,
+        OptionalCapabilityState::Available { .. }
+    ) {
+        return;
+    }
+    let image = "docker.io/library/debian:trixie-slim";
+    let image_ready = Command::new("podman")
+        .args(["image", "exists", image])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !image_ready {
+        return;
+    }
+
+    let self_pid = std::process::id();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let unit = format!("goodfetch-bench-{self_pid}-podman-it-{stamp}.scope");
+    // Deliberately omit any `goodfetch-` token from `--name` to prove live CCX53
+    // `conmon` (`PPID=1` inside `own_scope`) exclusion works on arbitrary container names.
+    let container_name = format!("sut-podman-live-{self_pid}-{stamp}");
+    let mut child = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            &format!("--unit={unit}"),
+            "--",
+            "podman",
+            "run",
+            "--rm",
+            "--name",
+            &container_name,
+            image,
+            "sleep",
+            "5",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn rootless podman inside own goodfetch-bench scope");
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut matched = false;
+    while Instant::now() < deadline {
+        let scan = scan_proc_conflicts_and_cgroups_in_root(std::path::Path::new("/proc"), self_pid);
+        if let Some(cid) = scan.own_container_ids.iter().next() {
+            let has_own_container_cg = scan
+                .own_sut_cgroups
+                .iter()
+                .any(|cg| cg.contains(cid.as_str()));
+            let leaked_to_external = scan
+                .external_userland_cgroups
+                .iter()
+                .any(|cg| cg.contains(cid.as_str()));
+            if has_own_container_cg {
+                assert!(
+                    !leaked_to_external,
+                    "own rootless Podman container `{cid}` must NOT appear in external_userland_cgroups: {:?}",
+                    scan.external_userland_cgroups
+                );
+                matched = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = Command::new("podman")
+        .args(["rm", "-f", &container_name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = child.wait();
+
+    assert!(
+        matched,
+        "live rootless Podman container launched inside `{unit}` with arbitrary name `{container_name}` must be recognized via `own_container_ids` + `own_sut_cgroups`"
+    );
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "goodfetch-bench integration test counter without loom sync wrapper (STYLE.md)"
+)]
+struct CountingPsiLinuxBackend {
+    inner: LinuxHostBackend,
+    refresh_calls: std::sync::atomic::AtomicUsize,
+    completed_cgroup_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl HostBackend for CountingPsiLinuxBackend {
+    fn capabilities(&self) -> HostCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn probe(&self) -> Result<HostProbe, HostError> {
+        self.inner.probe()
+    }
+
+    fn refresh_mid_block_baseline(&self) {
+        self.refresh_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.refresh_mid_block_baseline();
+    }
+
+    fn record_completed_sut_cgroup(
+        &self,
+        cgroup_dir: &std::path::Path,
+        cpu_total_usec: u64,
+        io_total_usec: u64,
+    ) {
+        self.completed_cgroup_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .record_completed_sut_cgroup(cgroup_dir, cpu_total_usec, io_total_usec);
+    }
+
+    fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+        self.inner.build_identity(ctx)
+    }
+
+    fn prepare_page_cache(
+        &self,
+        executable: &std::path::Path,
+        mode: PageCacheMode,
+    ) -> Result<(), HostError> {
+        self.inner.prepare_page_cache(executable, mode)
+    }
+
+    fn run_workload(&self, spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+        self.inner.run_workload(spec)
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "goodfetch-bench integration test counter without loom sync wrapper (STYLE.md)"
+)]
+#[test]
+fn linux_warm_trial_refreshes_mid_block_baseline_and_records_force_killed_scope_psi() {
+    use std::sync::atomic::Ordering;
+
+    let backend = CountingPsiLinuxBackend {
+        inner: LinuxHostBackend::new(),
+        refresh_calls: std::sync::atomic::AtomicUsize::new(0),
+        completed_cgroup_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    if !matches!(
+        backend.capabilities().optional.cgroup_v2,
+        OptionalCapabilityState::Available { .. }
+    ) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (comp, profile) = load_warm_fixture_competitor(dir.path());
+    let mut session = WarmAdapterSession::start_with_class(
+        &backend,
+        &comp,
+        &profile,
+        &[],
+        PageCacheMode::Unchanged,
+        Duration::from_secs(10),
+        ExecutionClass::StrictExclusive,
+    )
+    .expect("start warm session");
+
+    // A warm trial lasting >= 2.7s MUST call `backend.refresh_mid_block_baseline()`
+    // at least once during its polling loop, and timing out at 2.8s MUST record the
+    // force-killed warm scope's final PSI via `record_completed_sut_cgroup`.
+    let mut extra = BTreeMap::new();
+    extra.insert("child_alloc_mib".to_owned(), serde_json::json!(4));
+    extra.insert("child_cpu_ms".to_owned(), serde_json::json!(20));
+    extra.insert("child_hold_ms".to_owned(), serde_json::json!(6_000));
+    let mut spec = warm_fixture_spec(extra);
+    spec.timeout_ms = 2_800;
+
+    let exec = session
+        .run_trial(&backend, "warm-refresh-timeout-1", &spec)
+        .expect("run timed-out warm trial");
+    assert_eq!(exec.termination, RunTermination::TimedOut);
+    assert!(
+        backend.refresh_calls.load(Ordering::Relaxed) >= 1,
+        "WarmAdapterSession::run_trial must call refresh_mid_block_baseline on >=2.5s trials"
+    );
+    assert!(
+        backend.completed_cgroup_calls.load(Ordering::Relaxed) >= 1,
+        "force-killed warm trial must record its scope PSI via record_completed_sut_cgroup"
+    );
+    let _ = session.close();
+}
+
+#[test]
+fn linux_live_block_start_probe_anchors_baseline_against_settled_pre_block_burst() {
+    let _live_guard = LivePsiTestGuard::acquire();
+    let backend = LinuxHostBackend::new();
+    if !matches!(
+        backend.capabilities().optional.cgroup_v2,
+        OptionalCapabilityState::Available { .. }
+    ) || !std::path::Path::new("/proc/pressure/cpu").is_file()
+    {
+        return;
+    }
+
+    // 1. Capture pre-block snapshot at t0 (simulating `build_identity()` / earlier poll).
+    let _pre_block = backend.probe().expect("pre-block probe at t0");
+
+    // 2. Run a short 700ms external burst and wait until >=2.6s has elapsed since t0 so a
+    //    broken 2-slot fallback would retain t0 as `older_snapshot`.
+    run_external_cpu_burner_scope("goodfetch-it-preblock", 700);
+    std::thread::sleep(Duration::from_millis(3_000));
+
+    // 3. Capture block-start `probe()` once the pre-block burst has settled, then run a quiet
+    //    cold `/bin/true` and call `probe_mid_block` within 400ms (< 2.5s).
+    let block_start_probe = backend.probe().expect("block-start probe at t1");
+    run_cold_true(&backend);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mid_probe = backend
+        .probe_mid_block(&[])
+        .expect("mid-block probe <2.5s after block start");
+    let mid_cpu = mid_probe
+        .cpu_psi_some_avg10
+        .expect("live CPU PSI must be readable");
+    if block_start_probe
+        .cpu_psi_some_avg10
+        .is_some_and(|v| v <= 2.0)
+        && mid_probe.active_conflicting_processes.is_empty()
+    {
+        assert!(
+            mid_cpu <= 2.0,
+            "settled pre-block burst must NOT leak across block-start probe into quiet mid-block (got {mid_cpu:.2}%)"
+        );
+    }
 }

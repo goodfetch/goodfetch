@@ -27,7 +27,7 @@ aes = { version = "0.9", default-features = false, features = ["zeroize"] }
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "zeroize"] }
 ahash = { version = "0.8", features = ["serde"] }
 aho-corasick = { version = "1" }
-anyhow = { version = "1", default-features = false, features = ["std"] }
+anyhow = { version = "1" }
 arrow-array = { version = "60", default-features = false, features = ["ffi"] }
 arrow-data = { version = "60", default-features = false, features = ["ffi"] }
 arrow-schema = { version = "60", default-features = false, features = ["ffi"] }

@@ -32,7 +32,7 @@ pub use nutrition::{
     AcmRawTrialData, AcmReproducibilityBundle, AcmReproducibilitySummary, AcmReviewWindowRecord,
     BenchmarkNutritionLabel, CRAWL4AI_REPOSITORY_URL, Crawl4AiAttribution,
     NUTRITION_LABEL_SCHEMA_VERSION, NutritionHeldArm, NutritionLabelArmSummary,
-    build_crawl4ai_attribution, is_crawl4ai_arm,
+    NutritionW8CellSummary, build_crawl4ai_attribution, is_crawl4ai_arm,
 };
 pub use pareto::{
     InfeasibleArmNote, Level4ParetoScope, Pareto2dPoint, Pareto2dProjection, Pareto6dArmEntry,
@@ -832,10 +832,20 @@ pub fn is_first_party_arm(arm: &str) -> bool {
 #[must_use]
 pub fn product_display_name(product_or_arm: &str) -> Option<&'static str> {
     match product_or_arm.trim().to_ascii_lowercase().as_str() {
-        "collie" | "collie-guard-off" | "goodfetch-collie" | "goodfetch-collie-guard-off" => {
-            Some("Goodfetch Collie")
-        }
-        "foxhound" | "goodfetch-foxhound" => Some("Goodfetch Foxhound"),
+        "collie"
+        | "collie-guard-off"
+        | "collie-stealth-engine"
+        | "collie-stealth-basic"
+        | "collie-stealth-js"
+        | "collie-identified"
+        | "goodfetch-collie"
+        | "goodfetch-collie-guard-off" => Some("Goodfetch Collie"),
+        "foxhound"
+        | "foxhound-stealth-engine"
+        | "foxhound-stealth-basic"
+        | "foxhound-stealth-js"
+        | "foxhound-identified"
+        | "goodfetch-foxhound" => Some("Goodfetch Foxhound"),
         _ => None,
     }
 }
@@ -1624,11 +1634,9 @@ impl ArmProductKind {
     /// Classifies an arm identifier into its canonical [`ArmProductKind`].
     #[must_use]
     pub fn from_arm(arm: &str) -> Self {
-        match arm.trim().to_ascii_lowercase().as_str() {
-            "collie" | "collie-guard-off" | "goodfetch-collie" | "goodfetch-collie-guard-off" => {
-                Self::Collie
-            }
-            "foxhound" | "goodfetch-foxhound" => Self::Foxhound,
+        match product_display_name(arm) {
+            Some("Goodfetch Collie") => Self::Collie,
+            Some("Goodfetch Foxhound") => Self::Foxhound,
             _ => Self::Competitor,
         }
     }
@@ -3013,8 +3021,9 @@ fn validate_active_trials<'a>(
                 });
             }
         }
+        let w8_rung2_inconclusive_publishable = validate_w8_trial_for_publish(trial)?;
         if first_party
-            && (!trial.oracle_ok
+            && ((!trial.oracle_ok && !w8_rung2_inconclusive_publishable)
                 || trial.false_success_count > 0
                 || !trial.witness_eligibility.is_eligible()
                 || trial.surviving_children > 0)
@@ -3054,6 +3063,32 @@ fn validate_active_trials<'a>(
             .insert(trial.key.block);
     }
     Ok(trial_blocks_by_cell)
+}
+
+fn validate_w8_trial_for_publish(trial: &Layer3TrialRecord) -> Result<bool, PublishError> {
+    let Some(w8) = trial.antibot_w8.as_ref() else {
+        return Ok(false);
+    };
+    let context = format!(
+        "{} ({}/{})",
+        trial.key.attempt_id, trial.family, trial.key.arm
+    );
+    if let Some(violation) = crate::antibot_w8::validate_w8_trial_wording(w8, &context)
+        .into_iter()
+        .next()
+    {
+        return Err(PublishError::Adr0150WordingViolation {
+            family: violation.family,
+            matched: violation.matched,
+            location: violation.location,
+        });
+    }
+    Ok(w8.rung2_inconclusive > 0
+        && w8.tasks_refuted == 0
+        && trial.same_work_ok
+        && trial.false_success_count == 0
+        && trial.witness_eligibility.is_eligible()
+        && trial.surviving_children == 0)
 }
 
 fn validate_view_cells(
@@ -5136,5 +5171,154 @@ mod tests {
                 "expected `{bad}` to fail closed"
             );
         }
+    }
+
+    #[test]
+    fn product_display_name_and_kind_cover_all_w8_first_party_arms() {
+        for collie_arm in [
+            "collie",
+            "collie-guard-off",
+            "collie-stealth-engine",
+            "collie-stealth-basic",
+            "collie-stealth-js",
+            "collie-identified",
+        ] {
+            assert!(is_first_party_arm(collie_arm));
+            assert_eq!(product_display_name(collie_arm), Some("Goodfetch Collie"));
+            assert_eq!(ArmProductKind::from_arm(collie_arm), ArmProductKind::Collie);
+        }
+        for foxhound_arm in [
+            "foxhound",
+            "foxhound-stealth-engine",
+            "foxhound-stealth-basic",
+            "foxhound-stealth-js",
+            "foxhound-identified",
+        ] {
+            assert!(is_first_party_arm(foxhound_arm));
+            assert_eq!(
+                product_display_name(foxhound_arm),
+                Some("Goodfetch Foxhound")
+            );
+            assert_eq!(
+                ArmProductKind::from_arm(foxhound_arm),
+                ArmProductKind::Foxhound
+            );
+        }
+        assert_eq!(product_display_name("patchright"), None);
+        assert_eq!(
+            ArmProductKind::from_arm("patchright"),
+            ArmProductKind::Competitor
+        );
+    }
+
+    #[test]
+    fn validate_active_trials_handles_w8_rung2_inconclusive_and_adr0150_wording() {
+        use crate::antibot_w8::{
+            AccessMode, AntibotW8TrialEvidence, BrowserEngine, ChallengeRung, FingerprintMethod,
+            W8AccessDimensions, W8TaskOutcome, W8VerificationOutcome,
+        };
+        use crate::trial_schema::{InvalidationState, PairingKey};
+        use crate::types::{NetworkLatencyProfile, ProcessTreeUsage, WitnessEligibility};
+
+        let make_w8_trial = |outcome: W8VerificationOutcome, reason: &str, oracle_ok: bool| {
+            let dims = W8AccessDimensions::new(
+                FingerprintMethod::Engine,
+                BrowserEngine::Chromium,
+                AccessMode::Stealth,
+                159,
+                None,
+            );
+            let evidence = AntibotW8TrialEvidence::from_task_outcomes(
+                dims,
+                vec![W8TaskOutcome {
+                    task_id: "challenges/1".to_owned(),
+                    rung: ChallengeRung::Rung2Online,
+                    vendor: Some("turnstile".to_owned()),
+                    detector: None,
+                    outcome,
+                    oracle_outcome: Some(outcome.label().to_owned()),
+                    vendor_verdict_outcome: Some(outcome.label().to_owned()),
+                    reason: Some(reason.to_owned()),
+                    findings: Vec::new(),
+                }],
+            );
+            Layer3TrialRecord {
+                schema_version: crate::trial_schema::LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
+                key: PairingKey {
+                    campaign: "c".to_owned(),
+                    product_version: "0.2.0".to_owned(),
+                    commit: "1111111111111111111111111111111111111111".to_owned(),
+                    run_id: "run-1".to_owned(),
+                    host_id: "sha256:host".to_owned(),
+                    workload_digest: "sha256:w8".to_owned(),
+                    workload_size: Some(1),
+                    allocator: None,
+                    settings_profile: None,
+                    compile_axis: CompileAxis::Peak,
+                    guarantee_axis: GuaranteeAxis::Default,
+                    concurrency: 1,
+                    block: 0,
+                    task: "w8-antibot".to_owned(),
+                    arm: "collie-stealth-engine".to_owned(),
+                    attempt_id: "w8-b0".to_owned(),
+                },
+                family: "w8-antibot".to_owned(),
+                product: "collie-stealth-engine".to_owned(),
+                lifecycle: LifecycleKind::Warm,
+                network_profile: NetworkLatencyProfile::None,
+                window_ms: 100.0,
+                wall_ms: 100.0,
+                verified_results: 0,
+                false_success_count: 0,
+                same_work_ok: true,
+                oracle_ok,
+                timed_out: false,
+                failed_reason: None,
+                usage: ProcessTreeUsage::default(),
+                client_usage: None,
+                external_service_charge_usd: None,
+                surviving_children: 0,
+                open_loop: None,
+                latency_histogram: None,
+                invalidation: InvalidationState::Valid,
+                archived: false,
+                archived_at_utc: None,
+                redo_generation: 0,
+                redo_seed: None,
+                redo_reason: None,
+                extraction_f1: None,
+                extraction_rouge_lsum: None,
+                collie_actions: None,
+                delivery_timing: None,
+                witness_eligibility: WitnessEligibility::Eligible,
+                rendered_lifetime: None,
+                action_witness: None,
+                provenance: None,
+                antibot_w8: Some(evidence),
+            }
+        };
+
+        // 1. Inconclusive Rung 2 vendor (zero refutations) is allowed to publish as inconclusive.
+        let inconclusive =
+            make_w8_trial(W8VerificationOutcome::Inconclusive, "out_of_quota", false);
+        assert!(validate_active_trials(&[&inconclusive]).is_ok());
+
+        // 2. Refuted task with oracle_ok=false still fails closed with FailedSameWork.
+        let refuted = make_w8_trial(W8VerificationOutcome::Refuted, "challenge_failed", false);
+        assert!(matches!(
+            validate_active_trials(&[&refuted]),
+            Err(PublishError::FailedSameWork { .. })
+        ));
+
+        // 3. Forbidden ADR 0150 wording inside W8 reason fails closed with Adr0150WordingViolation.
+        let bad_wording = make_w8_trial(
+            W8VerificationOutcome::Inconclusive,
+            "attempts to bypass bot detection",
+            false,
+        );
+        assert!(matches!(
+            validate_active_trials(&[&bad_wording]),
+            Err(PublishError::Adr0150WordingViolation { .. })
+        ));
     }
 }

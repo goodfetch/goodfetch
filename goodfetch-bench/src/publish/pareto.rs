@@ -481,8 +481,13 @@ fn extract_cell_objectives(cell: &CellThreePlusOneViews) -> Pareto6dObjectives {
         Some(f1) if f1.is_finite() => f1.clamp(0.0, 1.0) * cell.completion_rate.clamp(0.0, 1.0),
         _ => cell.completion_rate.clamp(0.0, 1.0),
     };
-    let stealth_score =
-        is_stealth_family(&cell.family).then_some(cell.completion_rate.clamp(0.0, 1.0));
+    let stealth_score = if let Some(w8) = &cell.antibot_w8 {
+        w8.factual_verification_rate
+            .filter(|r| r.is_finite())
+            .map(|r| r.clamp(0.0, 1.0))
+    } else {
+        is_stealth_family(&cell.family).then_some(cell.completion_rate.clamp(0.0, 1.0))
+    };
     let peak_sum_pss_bytes = match cell.view2_per_verified.peak_sum_pss_bytes {
         Metric::Measured(bytes) => Some(bytes),
         _ => None,
@@ -799,6 +804,13 @@ pub(crate) fn build_level4_pareto_scopes(
             if ineligible_rival_cells.contains(&CellEligibilityKey::from_cell(cell)) {
                 reasons.push("correctness_or_witness_failed".to_owned());
             }
+            if cell
+                .antibot_w8
+                .as_ref()
+                .is_some_and(|w8| w8.inconclusive_only)
+            {
+                reasons.push("w8_rung2_inconclusive_only".to_owned());
+            }
 
             if reasons.is_empty() {
                 let objectives = extract_cell_objectives(cell);
@@ -816,9 +828,20 @@ pub(crate) fn build_level4_pareto_scopes(
             .map(|(arm_label, reasons)| InfeasibleArmNote { arm_label, reasons })
             .collect();
 
-        // 3. Fail-honest unavailability when zero verified deliveries or missing required compute price.
-        if !any_verified_delivery || missing_price_for_feasible {
-            let reason = if any_verified_delivery {
+        let all_w8_inconclusive_only = !cells.is_empty()
+            && cells
+                .iter()
+                .all(|c| c.antibot_w8.as_ref().is_some_and(|w8| w8.inconclusive_only));
+
+        // 3. Fail-honest unavailability when all W8 cells are inconclusive-only,
+        //    zero verified deliveries, or missing required compute price.
+        if all_w8_inconclusive_only || !any_verified_delivery || missing_price_for_feasible {
+            let reason = if all_w8_inconclusive_only {
+                format!(
+                    "6D Pareto rank unavailable for `{}`: all participating W8 cells recorded only inconclusive Rung 2 vendor outcomes",
+                    scope.family
+                )
+            } else if any_verified_delivery {
                 format!(
                     "6D Pareto rank unavailable for `{}`: missing required compute Price table unit rate or CPU/RAM telemetry",
                     scope.family
@@ -1130,5 +1153,138 @@ mod tests {
         ));
         assert!(unpriced_scopes[0].hypervolume.is_none());
         assert_eq!(unpriced_scopes[0].frontier_arms, Vec::<String>::new());
+    }
+
+    fn make_w8_summary(
+        rate: Option<f64>,
+        inconclusive_only: bool,
+    ) -> crate::antibot_w8::W8CellSummary {
+        use crate::antibot_w8::{
+            AccessMode, BrowserEngine, ChallengeRung, FingerprintMethod, W8AccessDimensions,
+            W8CellSummary, W8InconclusiveVendorNote,
+        };
+        let dims = W8AccessDimensions::new(
+            FingerprintMethod::Engine,
+            BrowserEngine::Chromium,
+            AccessMode::Stealth,
+            159,
+            None,
+        );
+        W8CellSummary {
+            dimensions: dims,
+            rungs: vec![ChallengeRung::Rung1Local, ChallengeRung::Rung2Online],
+            tasks_verified: u64::from(!inconclusive_only) * 8,
+            tasks_refuted: if inconclusive_only { 0 } else { 2 },
+            tasks_inconclusive: if inconclusive_only { 3 } else { 0 },
+            tasks_unavailable: 0,
+            rung1_verified: u64::from(!inconclusive_only) * 8,
+            rung1_total: u64::from(!inconclusive_only) * 8,
+            rung2_verified: 0,
+            rung2_refuted: if inconclusive_only { 0 } else { 2 },
+            rung2_inconclusive: if inconclusive_only { 3 } else { 0 },
+            rung2_unavailable: 0,
+            factual_verification_rate: rate,
+            inconclusive_only,
+            inconclusive_vendors: if inconclusive_only {
+                vec![W8InconclusiveVendorNote {
+                    vendor: "turnstile".to_owned(),
+                    task_id: "challenges/1".to_owned(),
+                    reason: "out_of_quota".to_owned(),
+                }]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[test]
+    fn w8_pareto_uses_factual_verification_rate_and_marks_inconclusive_only_unavailable() {
+        // 1. When `antibot_w8` is present, stealth_score uses factual_verification_rate
+        //    (clamped to [0, 1]) and NEVER falls back to completion_rate.
+        let mut arm_high_stealth = make_cell("collie", 100, 100, 50.0, 120, Some(0.20), 20.0);
+        arm_high_stealth.family = "w8-antibot".to_owned();
+        arm_high_stealth.antibot_w8 = Some(make_w8_summary(Some(0.95), false));
+
+        let mut arm_lower_stealth = make_cell("patchright", 100, 100, 80.0, 100, Some(0.15), 15.0);
+        arm_lower_stealth.family = "w8-antibot".to_owned();
+        arm_lower_stealth.antibot_w8 = Some(make_w8_summary(Some(0.60), false));
+
+        let mut arm_inconclusive = make_cell("camoufox", 100, 100, 90.0, 90, Some(0.10), 10.0);
+        arm_inconclusive.family = "w8-antibot".to_owned();
+        arm_inconclusive.antibot_w8 = Some(make_w8_summary(None, true));
+
+        // Direct extraction check: inconclusive cell with 100% completion_rate still has stealth_score == None.
+        let inconclusive_obj = extract_cell_objectives(&arm_inconclusive);
+        assert_eq!(
+            inconclusive_obj.stealth_score, None,
+            "W8 cell with factual_verification_rate=None must never fall back to completion_rate"
+        );
+        let lower_obj = extract_cell_objectives(&arm_lower_stealth);
+        assert_eq!(lower_obj.stealth_score, Some(0.60));
+
+        // Mixed scope: inconclusive arm is marked infeasible with `w8_rung2_inconclusive_only`;
+        // collie stays on the frontier because its factual_verification_rate (0.95) beats patchright (0.60).
+        let mixed_scopes = build_level4_pareto_scopes(
+            &[
+                arm_high_stealth,
+                arm_lower_stealth,
+                arm_inconclusive.clone(),
+            ],
+            &BTreeMap::new(),
+            &[],
+            &BTreeSet::new(),
+            ParetoScoringPolicy::Pareto6dHypervolume,
+        )
+        .expect("mixed W8 6D Pareto");
+        assert_eq!(mixed_scopes.len(), 1);
+        let mixed = &mixed_scopes[0];
+        assert_eq!(mixed.status, DependentConclusionStatus::Published);
+        assert!(
+            mixed
+                .reference_box
+                .as_ref()
+                .expect("ref box")
+                .stealth_active
+        );
+        assert!(mixed.frontier_arms.contains(&"collie".to_owned()));
+        assert!(mixed.frontier_arms.contains(&"patchright".to_owned()));
+        assert!(!mixed.frontier_arms.contains(&"camoufox".to_owned()));
+        assert!(mixed.infeasible_arms.iter().any(|n| {
+            n.arm_label == "camoufox"
+                && n.reasons.contains(&"w8_rung2_inconclusive_only".to_owned())
+        }));
+
+        // 2. Scope where ALL cells have `w8.inconclusive_only` MUST be Unavailable
+        //    (even when blocks completed and verified_results > 0 on synthetic rows).
+        let mut arm_inc_2 = arm_inconclusive.clone();
+        arm_inc_2.arm = "collie".to_owned();
+        arm_inc_2.product = "collie".to_owned();
+        let all_inc_scopes = build_level4_pareto_scopes(
+            &[arm_inconclusive, arm_inc_2],
+            &BTreeMap::new(),
+            &[],
+            &BTreeSet::new(),
+            ParetoScoringPolicy::Pareto6dHypervolume,
+        )
+        .expect("all-inconclusive W8 scope");
+        assert_eq!(all_inc_scopes.len(), 1);
+        assert!(
+            matches!(
+                all_inc_scopes[0].status,
+                DependentConclusionStatus::Unavailable { .. }
+            ),
+            "all-inconclusive W8 scope must be Unavailable, got {:?}",
+            all_inc_scopes[0].status
+        );
+        assert!(all_inc_scopes[0].hypervolume.is_none());
+        assert_eq!(all_inc_scopes[0].frontier_arms, Vec::<String>::new());
+        assert_eq!(all_inc_scopes[0].infeasible_arms.len(), 2);
+        for note in &all_inc_scopes[0].infeasible_arms {
+            assert!(
+                note.reasons
+                    .contains(&"w8_rung2_inconclusive_only".to_owned()),
+                "missing w8_rung2_inconclusive_only reason on {note:?}"
+            );
+        }
     }
 }

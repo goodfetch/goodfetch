@@ -6,7 +6,7 @@
 //! Nutrition Label, ACM reproducibility bundle, conditional `Crawl4AI`
 //! attribution) and their paired Markdown report sections.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,12 @@ use super::{
     format_completion_with_ci, format_feasibility_label, format_memory_metric_mib,
     format_size_label, sha256_prefixed,
 };
+use crate::antibot_w8::{
+    W8CellSummary, W8InconclusiveVendorNote, format_w8_factual_summary, is_w8_scenario,
+};
 use crate::calibration::{CalibrationConfig, MarginConvention};
 use crate::compare::{ShippedBinariesMetadata, VerifiedShippedBinary};
+use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use crate::identity::{HostIdentity, HostIdentityHard};
 use crate::stats::ClaimsManifest;
 use crate::trial_schema::Layer3TrialRecord;
@@ -83,6 +87,35 @@ pub struct NutritionLabelArmSummary {
     /// Representative dedicated host rental `$/1,000 verified` (`None` while held).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedicated_host_usd_per_1k_verified: Option<CostValue>,
+}
+
+/// Hold-respecting Level 3 anti-bot `W8` cell disclosure row on the Benchmark Nutrition Label (#4675).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NutritionW8CellSummary {
+    /// Family / scenario name (`w8-antibot`).
+    pub family: String,
+    /// Arm identifier.
+    pub arm: String,
+    /// Display product name (`Goodfetch Collie`, `Goodfetch Foxhound`, or competitor).
+    pub product: String,
+    /// Symmetric adapter lifecycle (`cold` or `warm`).
+    pub lifecycle: LifecycleKind,
+    /// Compile axis (`base` or `peak`).
+    pub compile_axis: CompileAxis,
+    /// Guarantee axis (`default` or `matched`).
+    pub guarantee_axis: GuaranteeAxis,
+    /// Active worker concurrency.
+    pub concurrency: u32,
+    /// Maintainer review hold status.
+    pub hold_status: HoldStatus,
+    /// Exact human-readable hold label.
+    pub hold_label: String,
+    /// Aggregated W8 verification metrics (`None` while held).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<W8CellSummary>,
+    /// ADR 0150-compliant factual summary line (`None` while held).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factual_summary: Option<String>,
 }
 
 /// Structured Benchmark Nutrition Label emitted on every published report
@@ -166,6 +199,12 @@ pub struct BenchmarkNutritionLabel {
     pub deferred_conclusions: usize,
     /// Per-arm nutrition summary rows.
     pub arm_summaries: Vec<NutritionLabelArmSummary>,
+    /// Hold-respecting Level 3 anti-bot `W8` cell disclosures (omitted when no W8 cells exist).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub antibot_w8_cells: Vec<NutritionW8CellSummary>,
+    /// Distinct inconclusive Rung 2 vendors observed across non-held W8 cells.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub antibot_w8_inconclusive_vendors: Vec<W8InconclusiveVendorNote>,
 }
 
 /// Exact commands recorded inside the ACM reproducibility bundle.
@@ -496,6 +535,49 @@ pub(crate) fn build_nutrition_label(inputs: &NutritionLabelInputs<'_>) -> Benchm
         .filter(|c| matches!(c.status, DependentConclusionStatus::Deferred { .. }))
         .count();
 
+    let mut antibot_w8_cells = Vec::new();
+    let mut inconclusive_vendors_set = BTreeSet::new();
+    for cell in inputs.cells {
+        if cell.hold_status.is_held() || cell.views.is_none() {
+            if is_w8_scenario(&cell.family) {
+                antibot_w8_cells.push(NutritionW8CellSummary {
+                    family: cell.family.clone(),
+                    arm: cell.arm.clone(),
+                    product: cell.product.clone(),
+                    lifecycle: cell.lifecycle,
+                    compile_axis: cell.compile_axis,
+                    guarantee_axis: cell.guarantee_axis,
+                    concurrency: cell.concurrency,
+                    hold_status: cell.hold_status,
+                    hold_label: cell.hold_label.clone(),
+                    summary: None,
+                    factual_summary: None,
+                });
+            }
+            continue;
+        }
+        if let Some(w8) = cell.views.as_ref().and_then(|v| v.antibot_w8.as_ref()) {
+            for note in &w8.inconclusive_vendors {
+                inconclusive_vendors_set.insert(note.clone());
+            }
+            antibot_w8_cells.push(NutritionW8CellSummary {
+                family: cell.family.clone(),
+                arm: cell.arm.clone(),
+                product: cell.product.clone(),
+                lifecycle: cell.lifecycle,
+                compile_axis: cell.compile_axis,
+                guarantee_axis: cell.guarantee_axis,
+                concurrency: cell.concurrency,
+                hold_status: cell.hold_status,
+                hold_label: cell.hold_label.clone(),
+                summary: Some(w8.clone()),
+                factual_summary: Some(format_w8_factual_summary(w8)),
+            });
+        }
+    }
+    let antibot_w8_inconclusive_vendors: Vec<W8InconclusiveVendorNote> =
+        inconclusive_vendors_set.into_iter().collect();
+
     BenchmarkNutritionLabel {
         schema_version: NUTRITION_LABEL_SCHEMA_VERSION.to_owned(),
         published_date: inputs.published_date,
@@ -534,6 +616,8 @@ pub(crate) fn build_nutrition_label(inputs: &NutritionLabelInputs<'_>) -> Benchm
         held_arms,
         deferred_conclusions: deferred_best + deferred_pareto,
         arm_summaries,
+        antibot_w8_cells,
+        antibot_w8_inconclusive_vendors,
     }
 }
 
@@ -957,6 +1041,91 @@ pub(crate) fn render_nutrition_label_markdown(md: &mut String, label: &Benchmark
         "| Maintainer review status | {}/{} arms published; held: {}; deferred conclusions: {} |\n",
         label.published_arms, label.total_arms, held_summary, label.deferred_conclusions
     );
+    render_nutrition_w8_markdown(md, label);
+}
+
+fn render_nutrition_w8_markdown(md: &mut String, label: &BenchmarkNutritionLabel) {
+    if label.antibot_w8_cells.is_empty() {
+        return;
+    }
+    let _ = writeln!(md, "### Anti-Bot W8 Access Summary\n");
+    let _ = writeln!(
+        md,
+        "| Cell | Arm | Axes | Fingerprint / Engine / Mode | Browser major (age) | Rung 1 verified | Rung 2 verified / refuted / inconclusive | Unavailable | Factual rate | Status |"
+    );
+    let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|");
+    for row in &label.antibot_w8_cells {
+        let axes = format!(
+            "{} / {} / {} / c{}",
+            row.lifecycle.label(),
+            row.compile_axis.label(),
+            row.guarantee_axis.label(),
+            row.concurrency
+        );
+        let arm_label = if row.product.eq_ignore_ascii_case(&row.arm) {
+            format!("`{}`", row.arm)
+        } else {
+            format!("{} (`{}`)", row.product, row.arm)
+        };
+        if let Some(summary) = &row.summary {
+            let dims = &summary.dimensions;
+            let age_label = dims
+                .build_age
+                .level
+                .map_or_else(|| "ungraded".to_owned(), |l| l.label().to_owned());
+            let control_suffix = dims
+                .control
+                .map_or_else(String::new, |c| format!(" ({})", c.label()));
+            let dims_cell = format!(
+                "`{}` / `{}` / `{}`{}",
+                dims.fingerprint_method.label(),
+                dims.engine.label(),
+                dims.access_mode.label(),
+                control_suffix
+            );
+            let rate_label = summary.factual_verification_rate.map_or_else(
+                || "inconclusive".to_owned(),
+                |r| format!("{:.1}%", r * 100.0),
+            );
+            let _ = writeln!(
+                md,
+                "| `{}` | {} | {} | {} | {} (`{}`) | {}/{} | {} / {} / {} | {} | {} | {} |",
+                row.family,
+                arm_label,
+                axes,
+                dims_cell,
+                dims.browser_major,
+                age_label,
+                summary.rung1_verified,
+                summary.rung1_total,
+                summary.rung2_verified,
+                summary.rung2_refuted,
+                summary.rung2_inconclusive,
+                summary.tasks_unavailable,
+                rate_label,
+                row.hold_label
+            );
+        } else {
+            let _ = writeln!(
+                md,
+                "| `{}` | {} | {} | — | — | — | — | — | — | {} |",
+                row.family, arm_label, axes, row.hold_label
+            );
+        }
+    }
+    let _ = writeln!(md);
+    if !label.antibot_w8_inconclusive_vendors.is_empty() {
+        let vendor_notes: Vec<String> = label
+            .antibot_w8_inconclusive_vendors
+            .iter()
+            .map(|v| format!("`{}` (`{}`, reason: `{}`)", v.vendor, v.task_id, v.reason))
+            .collect();
+        let _ = writeln!(
+            md,
+            "- **Inconclusive Rung 2 vendors (never counted as verified):** {}\n",
+            vendor_notes.join(", ")
+        );
+    }
 }
 
 /// Renders the structured ACM Reproducibility Bundle Markdown section.
@@ -1078,5 +1247,310 @@ mod tests {
         assert!(md_present.contains(CRAWL4AI_REPOSITORY_URL));
         assert!(md_present.contains("0.9.6"));
         assert!(md_present.contains("Apache-2.0"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "unit test builds complete HostIdentity, published + held W8 cells, and asserts JSON + ADR 0150 Markdown rendering"
+    )]
+    fn nutrition_label_w8_summary_respects_holds_and_is_adr0150_clean() {
+        use super::super::ArmProductKind;
+        use super::super::price_table::load_builtin_price_table;
+        use crate::antibot_w8::{
+            AccessMode, BrowserEngine, ChallengeRung, FingerprintMethod, W8AccessDimensions,
+            validate_adr0150_wording,
+        };
+        use crate::calibration::load_builtin_calibration;
+        use crate::identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
+        use crate::trial_schema::InvalidationState;
+        use crate::types::{
+            CoreIsolationMode, HostCapabilities, Metric, NetworkLatencyProfile, NetworkShaperMode,
+            OptionalCapabilities, OptionalCapabilityState, PageCacheMode,
+            TransparentHugePagesState,
+        };
+        use crate::views::{
+            CellThreePlusOneViews, ComputeDensityView, DedicatedHostView,
+            ExternalServiceChargesView, PerVerifiedView, RawView,
+        };
+
+        let unavailable = OptionalCapabilityState::Unavailable {
+            reason: "test".to_owned(),
+        };
+        let host = HostIdentity::from_parts(
+            HostSystemMetadata {
+                hardware: "Hetzner CCX53".to_owned(),
+                os: "Linux".to_owned(),
+                kernel: "6.8.0".to_owned(),
+                arch: "x86_64".to_owned(),
+                cpu_model: "AMD EPYC".to_owned(),
+                cpu_stepping: Some("0".to_owned()),
+                cpu_microcode: Some("0x0".to_owned()),
+                logical_cpus: 32,
+                physical_memory_bytes: Some(64 * 1024 * 1024 * 1024),
+                smt_enabled: Some(true),
+                numa_nodes: Some(1),
+                cpu_governor: Some("performance".to_owned()),
+                turbo_enabled: Some(true),
+                hostname: Some("bench-host".to_owned()),
+                captured_at: Some("2026-12-20T00:00:00Z".to_owned()),
+                transient_notes: BTreeMap::new(),
+            },
+            HostCapabilities {
+                os: "linux".to_owned(),
+                core_isolation: CoreIsolationMode::LinuxCgroupCpuset,
+                can_evict_executable_page_cache: true,
+                can_use_tc_netem: false,
+                supports_uncached_data_reads: true,
+                optional: OptionalCapabilities {
+                    perf_event_paranoid: unavailable.clone(),
+                    cgroup_v2: unavailable.clone(),
+                    tc_netem: unavailable.clone(),
+                    valgrind: unavailable.clone(),
+                    samply: unavailable,
+                },
+            },
+            TransparentHugePagesState::Madvise,
+            HostIdentityBuildParams {
+                allocator: "mimalloc".to_owned(),
+                build_profile: "release".to_owned(),
+                pgo: PgoDisclosure::Disabled,
+                symbol_ordering: OptimizationFlag::Disabled,
+                pinned_versions: BTreeMap::new(),
+                execution_class: ExecutionClass::StrictExclusive,
+                core_assignment: None,
+                page_cache_mode: PageCacheMode::Unchanged,
+                network_shaper_mode: NetworkShaperMode::None,
+                reproduction_command: "goodfetch-bench compare".to_owned(),
+            },
+        );
+        let calibration = load_builtin_calibration();
+        let price_table = load_builtin_price_table().expect("builtin price table");
+        let published_w8 = W8CellSummary {
+            dimensions: W8AccessDimensions::new(
+                FingerprintMethod::Engine,
+                BrowserEngine::Chromium,
+                AccessMode::Stealth,
+                159,
+                None,
+            ),
+            rungs: vec![ChallengeRung::Rung1Local, ChallengeRung::Rung2Online],
+            tasks_verified: 8,
+            tasks_refuted: 0,
+            tasks_inconclusive: 1,
+            tasks_unavailable: 0,
+            rung1_verified: 8,
+            rung1_total: 8,
+            rung2_verified: 0,
+            rung2_refuted: 0,
+            rung2_inconclusive: 1,
+            rung2_unavailable: 0,
+            factual_verification_rate: Some(8.0 / 9.0),
+            inconclusive_only: false,
+            inconclusive_vendors: vec![W8InconclusiveVendorNote {
+                vendor: "turnstile".to_owned(),
+                task_id: "challenges/1".to_owned(),
+                reason: "out_of_quota".to_owned(),
+            }],
+        };
+        let held_w8 = W8CellSummary {
+            dimensions: W8AccessDimensions::new(
+                FingerprintMethod::Engine,
+                BrowserEngine::Firefox,
+                AccessMode::Stealth,
+                162,
+                None,
+            ),
+            rungs: vec![ChallengeRung::Rung2Online],
+            tasks_verified: 0,
+            tasks_refuted: 0,
+            tasks_inconclusive: 1,
+            tasks_unavailable: 0,
+            rung1_verified: 0,
+            rung1_total: 0,
+            rung2_verified: 0,
+            rung2_refuted: 0,
+            rung2_inconclusive: 1,
+            rung2_unavailable: 0,
+            factual_verification_rate: None,
+            inconclusive_only: true,
+            inconclusive_vendors: vec![W8InconclusiveVendorNote {
+                vendor: "recaptcha".to_owned(),
+                task_id: "challenges/2".to_owned(),
+                reason: "unreachable".to_owned(),
+            }],
+        };
+
+        let make_view = |arm: &str, w8: W8CellSummary| CellThreePlusOneViews {
+            campaign: "c".to_owned(),
+            host_hard_hash: host.host_hard_hash.clone(),
+            family: "w8-antibot".to_owned(),
+            product: arm.to_owned(),
+            lifecycle: LifecycleKind::Warm,
+            workload_digest: "sha256:w8".to_owned(),
+            workload_size: Some(8),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Default,
+            settings_profile: None,
+            allocator: None,
+            concurrency: 1,
+            network_profile: NetworkLatencyProfile::None,
+            arm: arm.to_owned(),
+            blocks_total: 12,
+            blocks_completed: 12,
+            completion_rate: 1.0,
+            feasibility: FeasibilityStatus::MeetsFloor,
+            invalidation: InvalidationState::Valid,
+            rate_card_version: price_table.version.clone(),
+            view1_raw: RawView {
+                throughput_verified_per_sec: 12.0,
+                harmonic_mean_rate_per_sec: Some(12.0),
+                true_window_seconds: 10.0,
+                verified_results: 96,
+                false_success_count: 0,
+                latency_quantiles: None,
+            },
+            view2_per_verified: PerVerifiedView {
+                wall_ms_per_verified: Some(80.0),
+                cpu_seconds_per_verified: Some(0.05),
+                ram_gb_seconds_per_verified: Some(0.05),
+                peak_memory_bytes: Metric::Measured(120 * 1024 * 1024),
+                peak_sum_pss_bytes: Metric::Measured(120 * 1024 * 1024),
+                cgroup_peak_bytes: Metric::NotApplicable,
+                max_child_rss_bytes: Metric::NotApplicable,
+                idle_memory_bytes: Metric::NotApplicable,
+            },
+            view3_dedicated_host: DedicatedHostView {
+                dedicated_host_seconds: 10.0,
+                usd_per_1k_verified: CostValue::Usd(0.15),
+            },
+            view4_compute_density: ComputeDensityView {
+                cpu_seconds_per_1k_verified: Some(50.0),
+                ram_gb_seconds_per_1k_verified: Some(50.0),
+                usd_per_1k_verified: CostValue::Usd(0.10),
+            },
+            external_service_charges: ExternalServiceChargesView::not_applicable(),
+            mean_extraction_f1: None,
+            mean_extraction_rouge_lsum: None,
+            antibot_w8: Some(w8),
+        };
+
+        let arm_configs = vec![
+            PublishedArmConfiguration {
+                arm: "collie".to_owned(),
+                product: ArmProductKind::Collie,
+                version: "0.2.0".to_owned(),
+                config_digest: "sha256:collie".to_owned(),
+                manifest_path: None,
+                licenses_path: None,
+                hold_status: HoldStatus::Published,
+                hold_label: HoldStatus::Published.display_label(),
+            },
+            PublishedArmConfiguration {
+                arm: "camoufox".to_owned(),
+                product: ArmProductKind::Competitor,
+                version: "0.4.0".to_owned(),
+                config_digest: "sha256:camoufox".to_owned(),
+                manifest_path: None,
+                licenses_path: None,
+                hold_status: HoldStatus::HeldNotAnnounced,
+                hold_label: HoldStatus::HeldNotAnnounced.display_label(),
+            },
+        ];
+        let cells = vec![
+            PublishedCellRow {
+                campaign: "c".to_owned(),
+                host_hard_hash: host.host_hard_hash.clone(),
+                family: "w8-antibot".to_owned(),
+                product: "Goodfetch Collie".to_owned(),
+                lifecycle: LifecycleKind::Warm,
+                workload_digest: "sha256:w8".to_owned(),
+                workload_size: Some(8),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Default,
+                settings_profile: None,
+                allocator: None,
+                concurrency: 1,
+                arm: "collie".to_owned(),
+                hold_status: HoldStatus::Published,
+                hold_label: HoldStatus::Published.display_label(),
+                views: Some(make_view("collie", published_w8)),
+                completion_ci95: None,
+            },
+            // Even if a held row somehow retains views, hold_status.is_held() must withhold summary & vendors.
+            PublishedCellRow {
+                campaign: "c".to_owned(),
+                host_hard_hash: host.host_hard_hash.clone(),
+                family: "w8-antibot".to_owned(),
+                product: "camoufox".to_owned(),
+                lifecycle: LifecycleKind::Warm,
+                workload_digest: "sha256:w8".to_owned(),
+                workload_size: Some(8),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Default,
+                settings_profile: None,
+                allocator: None,
+                concurrency: 1,
+                arm: "camoufox".to_owned(),
+                hold_status: HoldStatus::HeldNotAnnounced,
+                hold_label: HoldStatus::HeldNotAnnounced.display_label(),
+                views: Some(make_view("camoufox", held_w8)),
+                completion_ci95: None,
+            },
+        ];
+
+        let label = build_nutrition_label(&NutritionLabelInputs {
+            published_date: IsoDate::parse("2026-12-20").expect("date"),
+            target_label: "0.2.0",
+            commit: "1111111111111111111111111111111111111111",
+            products: &["Goodfetch Collie".to_owned()],
+            host: &host,
+            execution_class: ExecutionClass::StrictExclusive,
+            calibration: &calibration,
+            min_blocks: 12,
+            holm_family_size: 1,
+            price_table: &price_table,
+            redo_disclosure: &RedoDisclosure::default(),
+            arm_configs: &arm_configs,
+            cells: &cells,
+            best_rival_conclusions: &[],
+            level4_pareto_6d: &[],
+        });
+
+        assert_eq!(label.antibot_w8_cells.len(), 2);
+        let pub_row = &label.antibot_w8_cells[0];
+        assert_eq!(pub_row.arm, "collie");
+        assert!(pub_row.summary.is_some());
+        assert!(pub_row.factual_summary.is_some());
+
+        let held_row = &label.antibot_w8_cells[1];
+        assert_eq!(held_row.arm, "camoufox");
+        assert!(held_row.summary.is_none());
+        assert!(held_row.factual_summary.is_none());
+
+        // Held cell's `recaptcha` vendor MUST NOT leak into `antibot_w8_inconclusive_vendors`.
+        assert_eq!(label.antibot_w8_inconclusive_vendors.len(), 1);
+        assert_eq!(label.antibot_w8_inconclusive_vendors[0].vendor, "turnstile");
+
+        let mut md = String::new();
+        render_nutrition_label_markdown(&mut md, &label);
+        assert!(md.contains("### Anti-Bot W8 Access Summary"));
+        assert!(md.contains("Goodfetch Collie (`collie`)"));
+        assert!(md.contains("held: not announced"));
+        assert!(md.contains("turnstile"));
+        assert!(!md.contains("recaptcha"));
+        let violations = validate_adr0150_wording(&md, "nutrition_label");
+        assert!(
+            violations.is_empty(),
+            "rendered W8 nutrition markdown violated ADR 0150: {violations:?}\n{md}"
+        );
+
+        // Non-W8 run omits the W8 summary section cleanly.
+        let mut empty_label = label;
+        empty_label.antibot_w8_cells.clear();
+        empty_label.antibot_w8_inconclusive_vendors.clear();
+        let mut md_no_w8 = String::new();
+        render_nutrition_label_markdown(&mut md_no_w8, &empty_label);
+        assert!(!md_no_w8.contains("### Anti-Bot W8 Access Summary"));
     }
 }

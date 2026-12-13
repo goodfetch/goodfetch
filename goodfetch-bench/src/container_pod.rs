@@ -636,8 +636,41 @@ pub fn count_surviving_containers_by_label(
     label_value: &str,
 ) -> Result<u32, ContainerPodError> {
     let filter = format!("label={label_key}={label_value}");
-    let out = Command::new(runtime.binary())
-        .args(["ps", "-a", "--filter", &filter, "--format", "{{.ID}}"])
+    let cids =
+        list_container_ids_checked(runtime, std::ffi::OsStr::new(runtime.binary()), &filter)?;
+    Ok(u32::try_from(cids.len()).unwrap_or(u32::MAX))
+}
+
+/// Counts containers (and on Podman, pods) matching `label_key=label_value`,
+/// then force-removes every matched container (with `--volumes`) and pod/network
+/// so leaked benchmark containers never linger on the host.
+///
+/// Returns the pre-cleanup leaked count so callers still fail the trial or
+/// validation check whenever `leaked > 0`.
+///
+/// # Errors
+///
+/// Returns [`ContainerPodError`] if inspecting containers or pods fails.
+pub fn count_and_cleanup_surviving_containers_by_label(
+    runtime: ContainerRuntime,
+    label_key: &str,
+    label_value: &str,
+) -> Result<u32, ContainerPodError> {
+    count_and_cleanup_surviving_containers_by_label_with_binary(
+        runtime,
+        std::ffi::OsStr::new(runtime.binary()),
+        label_key,
+        label_value,
+    )
+}
+
+fn list_container_ids_checked(
+    runtime: ContainerRuntime,
+    binary: &std::ffi::OsStr,
+    filter: &str,
+) -> Result<Vec<String>, ContainerPodError> {
+    let out = Command::new(binary)
+        .args(["ps", "-a", "--filter", filter, "--format", "{{.ID}}"])
         .output()
         .map_err(|err| ContainerPodError::CommandFailed {
             runtime: runtime.binary().to_owned(),
@@ -651,11 +684,214 @@ pub fn count_surviving_containers_by_label(
             detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         });
     }
-    let count = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .count();
-    Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let cid = line.trim();
+        if !cid.is_empty() && seen.insert(cid.to_owned()) {
+            ids.push(cid.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+fn list_podman_pod_ids_checked(
+    runtime: ContainerRuntime,
+    binary: &std::ffi::OsStr,
+    filter: &str,
+) -> Result<Vec<String>, ContainerPodError> {
+    let out = Command::new(binary)
+        .args(["pod", "ps", "--filter", filter, "--format", "{{.ID}}"])
+        .output()
+        .map_err(|err| ContainerPodError::CommandFailed {
+            runtime: runtime.binary().to_owned(),
+            action: format!("pod ps --filter {filter}"),
+            detail: err.to_string(),
+        })?;
+    if !out.status.success() {
+        return Err(ContainerPodError::CommandFailed {
+            runtime: runtime.binary().to_owned(),
+            action: format!("pod ps --filter {filter}"),
+            detail: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let pid = line.trim();
+        if !pid.is_empty() && seen.insert(pid.to_owned()) {
+            ids.push(pid.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+fn count_and_cleanup_surviving_containers_by_label_with_binary(
+    runtime: ContainerRuntime,
+    binary: &std::ffi::OsStr,
+    label_key: &str,
+    label_value: &str,
+) -> Result<u32, ContainerPodError> {
+    let filter = format!("label={label_key}={label_value}");
+    let mut all_cids = list_container_ids_checked(runtime, binary, &filter)?;
+    let mut seen_cids: BTreeSet<String> = all_cids.iter().cloned().collect();
+
+    match runtime {
+        ContainerRuntime::Podman => {
+            let pod_ids = list_podman_pod_ids_checked(runtime, binary, &filter)?;
+            if !pod_ids.is_empty() {
+                let pod_filters: Vec<String> =
+                    pod_ids.iter().map(|pid| format!("pod={pid}")).collect();
+                for cid in list_container_ids_by_filters(runtime, binary, &pod_filters)? {
+                    if seen_cids.insert(cid.clone()) {
+                        all_cids.push(cid);
+                    }
+                }
+            }
+            let leaked = u32::try_from(all_cids.len().max(pod_ids.len())).unwrap_or(u32::MAX);
+            if leaked == 0 {
+                return Ok(0);
+            }
+            if !all_cids.is_empty() {
+                let _ = Command::new(binary)
+                    .args(["rm", "-f", "--volumes", "-t", "0"])
+                    .args(&all_cids)
+                    .output();
+            }
+            if !pod_ids.is_empty() {
+                let _ = Command::new(binary)
+                    .args(["pod", "rm", "-f", "-t", "0"])
+                    .args(&pod_ids)
+                    .output();
+            }
+            Ok(leaked)
+        }
+        ContainerRuntime::Docker => {
+            let leaked = u32::try_from(all_cids.len()).unwrap_or(u32::MAX);
+            if leaked == 0 {
+                return Ok(0);
+            }
+            let _ = Command::new(binary)
+                .args(["rm", "-f", "--volumes"])
+                .args(&all_cids)
+                .output();
+            if let Ok(net_out) = Command::new(binary)
+                .args(["network", "ls", "--filter", &filter, "--format", "{{.ID}}"])
+                .output()
+                && net_out.status.success()
+            {
+                let net_ids: Vec<String> = String::from_utf8_lossy(&net_out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if !net_ids.is_empty() {
+                    let _ = Command::new(binary)
+                        .args(["network", "rm"])
+                        .args(&net_ids)
+                        .output();
+                }
+            }
+            Ok(leaked)
+        }
+    }
+}
+
+/// RAII teardown guard for containers/pods stamped with
+/// `goodfetch.bench.run=<run_label>`.
+///
+/// Guarantees that leaked containers, pods, and anonymous volumes are
+/// force-removed even when the enclosing validation or comparison scope exits
+/// early via `?`, timeout, or panic. Call [`Self::verify_and_cleanup`] on the
+/// normal path to both remove survivors and observe the leaked count so the
+/// caller still fails closed when `leaked > 0`.
+#[derive(Debug)]
+pub struct ContainerRunLabelGuard {
+    runtime: Option<ContainerRuntime>,
+    binary: Option<std::ffi::OsString>,
+    run_label: String,
+    cleaned: bool,
+}
+
+impl ContainerRunLabelGuard {
+    /// Creates a guard backed by the host's detected OCI runtime (`podman` or `docker`).
+    #[must_use]
+    pub fn new(run_label: impl Into<String>) -> Self {
+        Self {
+            runtime: detect_container_runtime(),
+            binary: None,
+            run_label: run_label.into(),
+            cleaned: false,
+        }
+    }
+
+    /// Creates a guard targeting a specific container runtime executable (used in unit tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_binary(
+        runtime: ContainerRuntime,
+        binary: impl Into<std::ffi::OsString>,
+        run_label: impl Into<String>,
+    ) -> Self {
+        Self {
+            runtime: Some(runtime),
+            binary: Some(binary.into()),
+            run_label: run_label.into(),
+            cleaned: false,
+        }
+    }
+
+    /// Returns the `goodfetch.bench.run` label value guarded by this instance.
+    #[must_use]
+    pub fn run_label(&self) -> &str {
+        &self.run_label
+    }
+
+    /// Counts surviving containers/pods for this run label, force-removes any
+    /// survivors (including anonymous volumes), and disarms the [`Drop`] hook
+    /// so teardown runs exactly once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContainerPodError`] if inspecting the container runtime fails.
+    pub fn verify_and_cleanup(mut self) -> Result<u32, ContainerPodError> {
+        self.cleaned = true;
+        let Some(runtime) = self.runtime else {
+            return Ok(0);
+        };
+        let binary = self
+            .binary
+            .as_deref()
+            .unwrap_or_else(|| std::ffi::OsStr::new(runtime.binary()));
+        count_and_cleanup_surviving_containers_by_label_with_binary(
+            runtime,
+            binary,
+            BENCH_POD_RUN_LABEL,
+            &self.run_label,
+        )
+    }
+}
+
+impl Drop for ContainerRunLabelGuard {
+    fn drop(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        if let Some(runtime) = self.runtime {
+            let binary = self
+                .binary
+                .as_deref()
+                .unwrap_or_else(|| std::ffi::OsStr::new(runtime.binary()));
+            let _ = count_and_cleanup_surviving_containers_by_label_with_binary(
+                runtime,
+                binary,
+                BENCH_POD_RUN_LABEL,
+                &self.run_label,
+            );
+        }
+    }
 }
 
 /// Force-removes a pod (and its containers plus anonymous volumes) and returns
@@ -1677,6 +1913,239 @@ Private_Dirty:      1024 kB
         assert!(
             calls.iter().any(|line| line == "network rm pod-d"),
             "docker teardown must clean up pod network; calls={calls:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn count_and_cleanup_surviving_containers_by_label_podman_counts_and_removes_containers_and_pods()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("podman-label.log");
+        let fake_podman = tmp.path().join("podman");
+        let script = format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import pathlib, sys\n",
+                "log = pathlib.Path({})\n",
+                "args = sys.argv[1:]\n",
+                "with log.open('a', encoding='utf-8') as f:\n",
+                "    f.write(' '.join(args) + '\\n')\n",
+                "lines = log.read_text(encoding='utf-8').splitlines()\n",
+                "c_removed = any(line.startswith('rm -f --volumes -t 0 ') for line in lines)\n",
+                "p_removed = any(line.startswith('pod rm -f -t 0 ') for line in lines)\n",
+                "if args[:2] == ['ps', '-a']:\n",
+                "    if not c_removed:\n",
+                "        if any('pod=pod-leaked' in a for a in args):\n",
+                "            print('cid-1\\ncid-sidecar')\n",
+                "        else:\n",
+                "            print('cid-1')\n",
+                "    sys.exit(0)\n",
+                "if args[:2] == ['pod', 'ps']:\n",
+                "    if not p_removed:\n",
+                "        print('pod-leaked')\n",
+                "    sys.exit(0)\n",
+                "sys.exit(0)\n",
+            ),
+            serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
+        );
+        std::fs::write(&fake_podman, script).expect("write fake podman");
+        std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake podman");
+
+        let leaked = count_and_cleanup_surviving_containers_by_label_with_binary(
+            ContainerRuntime::Podman,
+            fake_podman.as_os_str(),
+            BENCH_POD_RUN_LABEL,
+            "run-leak-1",
+        )
+        .expect("podman label cleanup succeeds");
+        assert_eq!(
+            leaked, 2,
+            "must report all surviving containers (including sidecar in labeled pod)"
+        );
+
+        let calls: Vec<String> = std::fs::read_to_string(&log_path)
+            .expect("read log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let rm_idx = calls
+            .iter()
+            .position(|line| line == "rm -f --volumes -t 0 cid-1 cid-sidecar")
+            .unwrap_or_else(|| panic!("expected container rm with --volumes; calls={calls:?}"));
+        let pod_rm_idx = calls
+            .iter()
+            .position(|line| line == "pod rm -f -t 0 pod-leaked")
+            .unwrap_or_else(|| panic!("expected pod rm; calls={calls:?}"));
+        assert!(rm_idx < pod_rm_idx, "calls={calls:?}");
+
+        // Second check sees 0 survivors and does not issue extra rm calls.
+        let after = count_and_cleanup_surviving_containers_by_label_with_binary(
+            ContainerRuntime::Podman,
+            fake_podman.as_os_str(),
+            BENCH_POD_RUN_LABEL,
+            "run-leak-1",
+        )
+        .expect("second check succeeds");
+        assert_eq!(after, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn count_and_cleanup_surviving_containers_by_label_docker_counts_and_removes_with_volumes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("docker-label.log");
+        let fake_docker = tmp.path().join("docker");
+        let script = format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import pathlib, sys\n",
+                "log = pathlib.Path({})\n",
+                "args = sys.argv[1:]\n",
+                "with log.open('a', encoding='utf-8') as f:\n",
+                "    f.write(' '.join(args) + '\\n')\n",
+                "lines = log.read_text(encoding='utf-8').splitlines()\n",
+                "removed = any(line.startswith('rm -f --volumes ') for line in lines)\n",
+                "if args[:2] == ['ps', '-a']:\n",
+                "    if not removed:\n",
+                "        print('cid-a\\ncid-b')\n",
+                "    sys.exit(0)\n",
+                "if args[:2] == ['network', 'ls']:\n",
+                "    if not any(line.startswith('network rm ') for line in lines):\n",
+                "        print('net-leaked')\n",
+                "    sys.exit(0)\n",
+                "sys.exit(0)\n",
+            ),
+            serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
+        );
+        std::fs::write(&fake_docker, script).expect("write fake docker");
+        std::fs::set_permissions(&fake_docker, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake docker");
+
+        let leaked = count_and_cleanup_surviving_containers_by_label_with_binary(
+            ContainerRuntime::Docker,
+            fake_docker.as_os_str(),
+            BENCH_POD_RUN_LABEL,
+            "run-docker-1",
+        )
+        .expect("docker label cleanup succeeds");
+        assert_eq!(leaked, 2);
+
+        let calls: Vec<String> = std::fs::read_to_string(&log_path)
+            .expect("read log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            calls
+                .iter()
+                .any(|line| line == "rm -f --volumes cid-a cid-b"),
+            "docker cleanup must remove containers with --volumes (no -t 0); calls={calls:?}"
+        );
+        assert!(
+            calls.iter().any(|line| line == "network rm net-leaked"),
+            "docker cleanup must remove labeled networks; calls={calls:?}"
+        );
+
+        let after = count_and_cleanup_surviving_containers_by_label_with_binary(
+            ContainerRuntime::Docker,
+            fake_docker.as_os_str(),
+            BENCH_POD_RUN_LABEL,
+            "run-docker-1",
+        )
+        .expect("second docker check succeeds");
+        assert_eq!(after, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn container_run_label_guard_cleans_up_on_early_return_drop_and_avoids_double_cleanup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("guard-podman.log");
+        let fake_podman = tmp.path().join("podman");
+        let script = format!(
+            concat!(
+                "#!/usr/bin/env python3\n",
+                "import pathlib, sys\n",
+                "log = pathlib.Path({})\n",
+                "args = sys.argv[1:]\n",
+                "with log.open('a', encoding='utf-8') as f:\n",
+                "    f.write(' '.join(args) + '\\n')\n",
+                "if args[:2] == ['ps', '-a']:\n",
+                "    if not any('pod=' in a for a in args):\n",
+                "        print('cid-early')\n",
+                "    sys.exit(0)\n",
+                "if args[:2] == ['pod', 'ps']:\n",
+                "    print('pod-early')\n",
+                "    sys.exit(0)\n",
+                "sys.exit(0)\n",
+            ),
+            serde_json::to_string(&log_path.to_string_lossy().as_ref()).expect("encode log path")
+        );
+        std::fs::write(&fake_podman, script).expect("write fake podman");
+        std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake podman");
+
+        // 1. Early `?` return drops guard without verify_and_cleanup -> Drop MUST clean up.
+        let early_err = (|| -> Result<(), &'static str> {
+            let _guard = ContainerRunLabelGuard::with_binary(
+                ContainerRuntime::Podman,
+                fake_podman.as_os_str(),
+                "run-early-drop",
+            );
+            Err("simulated timeout or proving ground error")?;
+            Ok(())
+        })();
+        assert!(early_err.is_err());
+
+        let drop_calls: Vec<String> = std::fs::read_to_string(&log_path)
+            .expect("read drop log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            drop_calls
+                .iter()
+                .any(|line| line == "rm -f --volumes -t 0 cid-early"),
+            "Drop must force-remove leaked containers; calls={drop_calls:?}"
+        );
+        assert!(
+            drop_calls
+                .iter()
+                .any(|line| line == "pod rm -f -t 0 pod-early"),
+            "Drop must force-remove leaked pods; calls={drop_calls:?}"
+        );
+
+        // 2. Explicit verify_and_cleanup cleans up once, reports leaked > 0, and Drop does NOT repeat.
+        std::fs::write(&log_path, "").expect("reset log");
+        let guard = ContainerRunLabelGuard::with_binary(
+            ContainerRuntime::Podman,
+            fake_podman.as_os_str(),
+            "run-explicit",
+        );
+        assert_eq!(guard.run_label(), "run-explicit");
+        let leaked = guard.verify_and_cleanup().expect("verify_and_cleanup");
+        assert_eq!(leaked, 1);
+
+        let explicit_calls: Vec<String> = std::fs::read_to_string(&log_path)
+            .expect("read explicit log")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let rm_count = explicit_calls
+            .iter()
+            .filter(|line| line.starts_with("rm -f --volumes -t 0 "))
+            .count();
+        assert_eq!(
+            rm_count, 1,
+            "verify_and_cleanup + Drop must clean up exactly once; calls={explicit_calls:?}"
         );
     }
 }

@@ -41,8 +41,7 @@ use crate::competitor::{
     default_registry_dir, default_workspace_root, discover_competitors,
 };
 use crate::container_pod::{
-    BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, count_surviving_containers_by_label,
-    detect_container_runtime, validate_container_pod_evidence,
+    BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, ContainerRunLabelGuard, validate_container_pod_evidence,
 };
 use crate::gate::{
     GateDecision, GateRequest, QuietThresholds, evaluate_block_start_with_topology,
@@ -1145,9 +1144,13 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             // Maintain one persistent warm session per eligible (competitor, allocator)
             // variant across all blocks of this (axis, scenario) cell so warm trials reuse
             // the process instead of restarting on every trial (F5, #4790).
+            // Declare container run-label guards BEFORE warm_sessions so Rust's
+            // reverse drop order closes adapter processes first and then
+            // force-removes any surviving containers/pods on early `?` or panic.
+            let mut warm_container_labels: BTreeMap<String, (String, ContainerRunLabelGuard)> =
+                BTreeMap::new();
             let mut warm_sessions: BTreeMap<String, WarmAdapterSession> = BTreeMap::new();
             let mut warm_start_errors: BTreeMap<String, String> = BTreeMap::new();
-            let mut warm_container_labels: BTreeMap<String, (String, String)> = BTreeMap::new();
             if req.lifecycle == LifecycleKind::Warm {
                 for comp in &eligible {
                     if !comp.manifest.lifecycles.contains(&LifecycleKind::Warm) {
@@ -1180,7 +1183,10 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         ) {
                             warm_container_labels.insert(
                                 session_key.clone(),
-                                (comp.manifest.name.clone(), run_label),
+                                (
+                                    comp.manifest.name.clone(),
+                                    ContainerRunLabelGuard::new(run_label),
+                                ),
                             );
                         }
                         let warm_startup_timeout = if comp.manifest.container.is_some() {
@@ -1448,7 +1454,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             guarantee.label()
                         )
                     };
-                    let cold_container_label = if req.lifecycle == LifecycleKind::Cold
+                    let cold_container_guard = if req.lifecycle == LifecycleKind::Cold
                         || !comp.manifest.lifecycles.contains(&LifecycleKind::Warm)
                     {
                         inject_compare_container_run_label(
@@ -1457,6 +1463,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             pg.address().port(),
                             &attempt_id,
                         )
+                        .map(ContainerRunLabelGuard::new)
                     } else {
                         None
                     };
@@ -1505,12 +1512,12 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &block_invalidation,
                         Some(&effective_profile.allocator),
                     );
-                    if let Some(run_label) = cold_container_label.as_deref() {
+                    if let Some(guard) = cold_container_guard {
                         verify_and_propagate_surviving_containers(
                             std::slice::from_mut(&mut record),
                             &comp.manifest.name,
                             LifecycleKind::Cold,
-                            run_label,
+                            guard,
                         );
                     }
                     new_records.push(record);
@@ -1576,21 +1583,21 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         survivors,
                     );
                 }
-                if let Some((product, run_label)) = warm_container_labels.remove(&session_key) {
+                if let Some((product, guard)) = warm_container_labels.remove(&session_key) {
                     verify_and_propagate_surviving_containers(
                         &mut new_records[cell_records_start..],
                         &product,
                         LifecycleKind::Warm,
-                        &run_label,
+                        guard,
                     );
                 }
             }
-            for (_session_key, (product, run_label)) in warm_container_labels {
+            for (_session_key, (product, guard)) in warm_container_labels {
                 verify_and_propagate_surviving_containers(
                     &mut new_records[cell_records_start..],
                     &product,
                     LifecycleKind::Warm,
-                    &run_label,
+                    guard,
                 );
             }
             if invalidate_mislabeled_lifecycle_records(&mut new_records[cell_records_start..]) {
@@ -2188,12 +2195,10 @@ fn verify_and_propagate_surviving_containers(
     records: &mut [Layer3TrialRecord],
     product: &str,
     lifecycle: LifecycleKind,
-    run_label: &str,
+    guard: ContainerRunLabelGuard,
 ) {
-    let Some(runtime) = detect_container_runtime() else {
-        return;
-    };
-    match count_surviving_containers_by_label(runtime, BENCH_POD_RUN_LABEL, run_label) {
+    let run_label = guard.run_label().to_owned();
+    match guard.verify_and_cleanup() {
         Ok(0) => {}
         Ok(leaked) => {
             let reason = format!(
@@ -6812,6 +6817,87 @@ done\n",
             "container scaffold left 1 surviving container(s)",
         );
         assert_eq!(bad_rec.surviving_children, 3);
+
+        // Guard-backed verification must BOTH force-remove leaked containers/pods AND fail records.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            use crate::container_pod::{ContainerRunLabelGuard, ContainerRuntime};
+
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let log_path = tmp.path().join("compare-podman.log");
+            let fake_podman = tmp.path().join("podman");
+            let script = format!(
+                concat!(
+                    "#!/usr/bin/env python3\n",
+                    "import pathlib, sys\n",
+                    "log = pathlib.Path({})\n",
+                    "args = sys.argv[1:]\n",
+                    "with log.open('a', encoding='utf-8') as f:\n",
+                    "    f.write(' '.join(args) + '\\n')\n",
+                    "if args[:2] == ['ps', '-a']:\n",
+                    "    if not any('pod=' in a for a in args):\n",
+                    "        print('cid-cmp-1')\n",
+                    "    sys.exit(0)\n",
+                    "if args[:2] == ['pod', 'ps']:\n",
+                    "    print('pod-cmp-1')\n",
+                    "    sys.exit(0)\n",
+                    "sys.exit(0)\n",
+                ),
+                serde_json::to_string(&log_path.to_string_lossy().as_ref())
+                    .expect("encode log path")
+            );
+            std::fs::write(&fake_podman, script).expect("write fake podman");
+            std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake podman");
+
+            let mut guarded_rec = bad_rec.clone();
+            guarded_rec.same_work_ok = true;
+            guarded_rec.oracle_ok = true;
+            guarded_rec.verified_results = 5;
+            guarded_rec.surviving_children = 0;
+            guarded_rec.failed_reason = None;
+
+            let guard = ContainerRunLabelGuard::with_binary(
+                ContainerRuntime::Podman,
+                fake_podman.as_os_str(),
+                "compare-firecrawl-local-99-8080-b0",
+            );
+            verify_and_propagate_surviving_containers(
+                std::slice::from_mut(&mut guarded_rec),
+                "firecrawl-local",
+                LifecycleKind::Cold,
+                guard,
+            );
+            assert!(!guarded_rec.same_work_ok);
+            assert!(!guarded_rec.oracle_ok);
+            assert_eq!(guarded_rec.verified_results, 0);
+            assert_eq!(guarded_rec.surviving_children, 1);
+            assert!(
+                guarded_rec
+                    .failed_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("compare-firecrawl-local-99-8080-b0")),
+                "expected run label in failed_reason, got {:?}",
+                guarded_rec.failed_reason
+            );
+            let calls: Vec<String> = std::fs::read_to_string(&log_path)
+                .expect("read log")
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            assert!(
+                calls
+                    .iter()
+                    .any(|line| line == "rm -f --volumes -t 0 cid-cmp-1"),
+                "compare must force-remove leaked containers with --volumes; calls={calls:?}"
+            );
+            assert!(
+                calls.iter().any(|line| line == "pod rm -f -t 0 pod-cmp-1"),
+                "compare must force-remove leaked pods; calls={calls:?}"
+            );
+        }
     }
 
     #[test]

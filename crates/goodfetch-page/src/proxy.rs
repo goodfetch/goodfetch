@@ -376,27 +376,17 @@ fn configured_driver(
     Ok((configuration, driver))
 }
 
-/// Parses and validates an SDK Proxy provider's `server` URL, refusing
-/// `https://` because the Session's loopback relay speaks no TLS to it.
+/// Parses and validates an SDK Proxy provider's `server` URL (`http://`,
+/// `https://`, `socks5://` or `socks5h://`).
 fn parse_sdk_proxy_server(
     name: &str,
     raw: &str,
     handler_failed: &impl Fn(&str) -> CallError,
 ) -> Result<ProxyServer, CallError> {
-    let server = ProxyServer::parse(raw).map_err(|error| {
+    ProxyServer::parse(raw).map_err(|error| {
         tracing::warn!(provider = name, %error, "SDK proxy.acquire returned an invalid server URL");
         handler_failed(&format!("invalid proxy server URL: {error}"))
-    })?;
-    if server.scheme == ProxyScheme::Https {
-        tracing::warn!(
-            provider = name,
-            "SDK proxy.acquire returned an https:// server, which the loopback relay cannot speak TLS to"
-        );
-        return Err(handler_failed(
-            "an SDK Proxy provider's `server` is `http://`, `socks5://` or `socks5h://`: the Session's loopback relay speaks no TLS to it, so its credentials would cross in clear",
-        ));
-    }
-    Ok(server)
+    })
 }
 
 /// How the relay reaches the proxy a Proxy provider chose: SOCKS5 or HTTP

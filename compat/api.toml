@@ -727,3 +727,11 @@ reason = "Exported Web Bot Auth key directories bind the JSON key set body via R
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated/types SigningKeyDirectory"
 reason = "Exported Web Bot Auth key directories bind the JSON key set body via RFC 9530 `Content-Digest` (ADR 0045, issue 4609): `SigningKeyDirectory` gains required `contentDigest`."
+
+[[announced]]
+entry = "collie settings proxy.providers"
+reason = "`proxy.providers.<name>.endpoint` and `list` `servers[].server` accept `https://` alongside `http://`, `socks5://` and `socks5h://` now that the Session loopback proxy relay speaks TLS to `https://` upstreams (issue 4625)."
+
+[[announced]]
+entry = "foxhound settings proxy.providers"
+reason = "`proxy.providers.<name>.endpoint` and `list` `servers[].server` accept `https://` alongside `http://`, `socks5://` and `socks5h://` now that the Session loopback proxy relay speaks TLS to `https://` upstreams (issue 4625)."

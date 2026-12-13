@@ -4,7 +4,7 @@
 use rstest::rstest;
 use serde_json::json;
 
-use super::{PROXY_COUNTRY, ProxyProviderConfiguration};
+use super::{PROXY_COUNTRY, PROXY_PROVIDER_SHAPE, ProxyProviderConfiguration, ProxyScheme};
 
 /// `proxy.country` takes only a code ISO 3166-1 assigns, in either case,
 /// so a code that names no country is refused when the setting is read,
@@ -52,5 +52,62 @@ fn a_providers_zones_name_a_zone_by_proxy_kind(
         read.err()
             .map(|reason| refused.is_some_and(|named| reason.contains(named))),
         refused.map(|_| true)
+    );
+}
+
+/// `proxy.providers.<name>.endpoint` and `list` `servers` accept `https://`
+/// alongside `http://`, `socks5://` and `socks5h://` so Proxy provider
+/// credentials traverse the network inside TLS, while `socks4://` stays
+/// refused (spec #4615, ticket #4625).
+///
+/// Covers: setting:proxy.providers
+#[rstest]
+#[case::https_endpoint("https://pr.oxylabs.io:7777", Some(ProxyScheme::Https))]
+#[case::http_endpoint("http://pr.oxylabs.io:7777", Some(ProxyScheme::Http))]
+#[case::socks5_endpoint("socks5://pr.oxylabs.io:7777", Some(ProxyScheme::Socks5))]
+#[case::socks5h_endpoint("socks5h://pr.oxylabs.io:7777", Some(ProxyScheme::Socks5h))]
+#[case::socks4_endpoint("socks4://pr.oxylabs.io:7777", None)]
+fn proxy_provider_endpoint_and_list_servers_accept_https_scheme(
+    #[case] url: &str,
+    #[case] expected: Option<ProxyScheme>,
+) {
+    let endpoint_entry = json!({
+        "username": "me",
+        "password": "env:PROXY_PASSWORD",
+        "endpoint": url,
+    });
+    let list_entry = json!({
+        "servers": [{ "server": url, "kind": "residential", "country": "US" }],
+    });
+
+    let read_endpoint = ProxyProviderConfiguration::read(&endpoint_entry);
+    let read_list = ProxyProviderConfiguration::read(&list_entry);
+
+    assert_eq!(
+        read_endpoint
+            .ok()
+            .and_then(|config| config.endpoint.map(|server| server.scheme)),
+        expected
+    );
+    assert_eq!(
+        read_list.ok().and_then(|config| config
+            .servers
+            .into_iter()
+            .next()
+            .map(|s| s.server.scheme)),
+        expected
+    );
+    if expected.is_some() {
+        assert!((PROXY_PROVIDER_SHAPE.check)(&endpoint_entry).is_ok());
+        assert!((PROXY_PROVIDER_SHAPE.check)(&list_entry).is_ok());
+    }
+    let schema = (PROXY_PROVIDER_SHAPE.schema)();
+    let server_pattern =
+        schema["properties"]["servers"]["items"]["properties"]["server"]["pattern"]
+            .as_str()
+            .expect("list server schema must carry a scheme pattern");
+    assert!(
+        server_pattern.contains("https?"),
+        "expected list server schema pattern to accept https://, got `{server_pattern}`"
     );
 }

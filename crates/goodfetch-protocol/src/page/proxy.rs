@@ -571,13 +571,6 @@ impl ProxyProviderConfiguration {
             })
             .transpose()?;
         let endpoint = text("endpoint")?.map(ProxyServer::parse).transpose()?;
-        if let Some(endpoint) = endpoint.as_ref()
-            && endpoint.scheme == ProxyScheme::Https
-        {
-            return Err(format!(
-                "a Proxy provider's `endpoint` is `http://`, `socks5://` or `socks5h://`: the Session's loopback relay speaks no TLS to it, so its credentials would cross in clear, found `{endpoint}`"
-            ));
-        }
         let price = text("price")?
             .map(|price| {
                 PriceValue::parse(price).ok_or_else(|| {
@@ -665,11 +658,6 @@ impl ListServer {
             Some(server) => ProxyServer::parse(server)?,
             None => return Err("a `list` server names its `server`, a proxy URL".to_owned()),
         };
-        if server.scheme == ProxyScheme::Https {
-            return Err(format!(
-                "a `list` server is `http://`, `socks5://` or `socks5h://`: its bytes are counted on the Session's loopback relay, which an `https://` proxy's TLS does not pass, found `{server}`"
-            ));
-        }
         let kind = match entry.get("kind").and_then(Value::as_str) {
             Some(kind) => ProxyKind::named(kind).ok_or_else(|| {
                 format!(
@@ -721,7 +709,7 @@ pub const PROXY_PROVIDER_SHAPE: ValueShape = ValueShape {
                         "additionalProperties": false,
                         "required": ["server", "kind"],
                         "properties": {
-                            "server": { "type": "string", "pattern": "^(?i:http|socks5h?)://[^@/?#]+/?$" },
+                            "server": { "type": "string", "pattern": "^(?i:https?|socks5h?)://[^@/?#]+/?$" },
                             "kind": { "enum": PROXY_KINDS },
                             "country": { "type": "string", "pattern": "^[A-Za-z]{2}$" },
                         },
@@ -833,7 +821,7 @@ fn names_no_price(value: &Value) -> bool {
 /// `proxy.providers` (ADRs 0021, 0041 and 0101).
 pub const PROXY_PROVIDERS: Setting = Setting {
     name: "proxy.providers",
-    description: "What each Proxy provider takes, by name, such as `proxy.providers.list`: `username`, the account's; `password`, a Secret reference resolved when a Session opens; `endpoint`, the provider's proxy URL in place of its public one (`http://brd.superproxy.io:33335` for `bright_data`, `http://pr.oxylabs.io:7777` for `oxylabs`, `http://proxy.apify.com:8000` for `apify`), an `http://`, `socks5://` or `socks5h://` URL, never `https://`, which the Session's loopback relay speaks no TLS to; `servers`, for `list` only, the user's own proxies, each a table of `server` (an `http://`, `socks5://` or `socks5h://` URL), `kind` and an optional `country`; `zones`, for `bright_data` only, the name of each proxy kind's zone as its customer named it, such as `{ residential = \"residential_proxy1\" }`, a kind it leaves out being the zone of the kind's own name, and the entry's `password` every zone's; and `price`, the price of a GB (10^9 bytes) through the provider, such as `5 USD`, which a currency Limit on `proxy_bytes` charges: under such a Limit a Session of an unpriced provider, or one priced in another currency, is refused with `setting_invalid`. Empty by default. Set only in an Operator policy and user and project configuration: a Recipe's or a run's value is `setting_locked`, so no Client lowers a price, and so is a project configuration's entry that names a `price`, which only user configuration and an Operator policy set, since a currency Limit trusts it.",
+    description: "What each Proxy provider takes, by name, such as `proxy.providers.list`: `username`, the account's; `password`, a Secret reference resolved when a Session opens; `endpoint`, the provider's proxy URL in place of its public one (`http://brd.superproxy.io:33335` for `bright_data`, `http://pr.oxylabs.io:7777` for `oxylabs`, `http://proxy.apify.com:8000` for `apify`), an `http://`, `https://`, `socks5://` or `socks5h://` URL; `servers`, for `list` only, the user's own proxies, each a table of `server` (an `http://`, `https://`, `socks5://` or `socks5h://` URL), `kind` and an optional `country`; `zones`, for `bright_data` only, the name of each proxy kind's zone as its customer named it, such as `{ residential = \"residential_proxy1\" }`, a kind it leaves out being the zone of the kind's own name, and the entry's `password` every zone's; and `price`, the price of a GB (10^9 bytes) through the provider, such as `5 USD`, which a currency Limit on `proxy_bytes` charges: under such a Limit a Session of an unpriced provider, or one priced in another currency, is refused with `setting_invalid`. Empty by default. Set only in an Operator policy and user and project configuration: a Recipe's or a run's value is `setting_locked`, so no Client lowers a price, and so is a project configuration's entry that names a `price`, which only user configuration and an Operator policy set, since a currency Limit trusts it.",
     kind: ValueKind::Map(&ValueKind::Shape(&PROXY_PROVIDER_SHAPE)),
     default: no_providers,
     clearable: false,

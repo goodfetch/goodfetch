@@ -674,8 +674,8 @@ async fn proxy_relay_strips_hop_by_hop_nominated_and_relay_auth_headers_across_m
 const TLS_PROXY_HOST: &str = "proxy.test";
 
 /// Builds a loopback TLS proxy `ServerConfig` signed by a fresh CA for
-/// [`TLS_PROXY_HOST`] together with that CA's DER bytes.
-fn tls_proxy_identity() -> (Arc<rustls::ServerConfig>, Vec<u8>) {
+/// [`TLS_PROXY_HOST`] together with that CA's DER bytes and PEM text.
+fn tls_proxy_identity_pem() -> (Arc<rustls::ServerConfig>, Vec<u8>, String) {
     use rcgen::{
         BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
         KeyUsagePurpose,
@@ -690,6 +690,7 @@ fn tls_proxy_identity() -> (Arc<rustls::ServerConfig>, Vec<u8>) {
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let ca_der = ca_cert.der().to_vec();
+    let ca_pem = ca_cert.pem();
 
     let leaf_key = KeyPair::generate().unwrap();
     let leaf_params = CertificateParams::new(vec![TLS_PROXY_HOST.to_owned()]).unwrap();
@@ -715,6 +716,13 @@ fn tls_proxy_identity() -> (Arc<rustls::ServerConfig>, Vec<u8>) {
         )
         .unwrap(),
     );
+    (config, ca_der, ca_pem)
+}
+
+/// Builds a loopback TLS proxy `ServerConfig` signed by a fresh CA for
+/// [`TLS_PROXY_HOST`] together with that CA's DER bytes.
+fn tls_proxy_identity() -> (Arc<rustls::ServerConfig>, Vec<u8>) {
+    let (config, ca_der, _) = tls_proxy_identity_pem();
     (config, ca_der)
 }
 
@@ -1215,12 +1223,18 @@ fn usage_calls(env: &TestEnv, calls: &[(&str, Value)]) -> Vec<Value> {
         .with(goodfetch_engine::contribution())
         .with(
             Contribution::new("test")
-                .with_handler(Handler::new(&HTTPS_RELAY_USAGE, https_relay_usage)),
+                .with_handler(Handler::new(&HTTPS_RELAY_USAGE, https_relay_usage))
+                .with_handler(Handler::new(&HTTPS_PROVIDER_PROXY, https_provider_proxy)),
         );
     let engine = Engine::new(identity, &composition).unwrap();
     goodfetch_test_support::runtime().block_on(async {
+        let mut environment = BTreeMap::new();
+        environment.insert(
+            std::ffi::OsString::from("PROXY_PASSWORD"),
+            std::ffi::OsString::from("provider-tls-secret"),
+        );
         let dependencies = Dependencies {
-            environment: BTreeMap::new(),
+            environment,
             keychain: goodfetch_engine::secrets::Keychain::absent(),
             home: Home::new(env.home().to_owned()),
             clock: Clock::paused(env.start_time()),
@@ -1389,4 +1403,405 @@ fn https_upstream_proxy_cuts_off_tunnel_when_proxy_bytes_limit_is_reached() {
         (&json!("limit"), &json!("proxy_bytes")),
         "{answers:?}"
     );
+}
+
+/// Test operation opening either a browser [`SessionProxy`] or an HTTP
+/// fetch-tier [`TransportProxy`] against an `https://` Proxy provider on
+/// loopback and sending one `CONNECT` exchange through its loopback relay.
+const HTTPS_PROVIDER_PROXY: Operation = Operation {
+    name: "test.https_provider_proxy",
+    description: "Exercises SessionProxy or TransportProxy with an https:// Proxy provider.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+};
+
+/// Sends one `CONNECT` request to the loopback relay at `relay_url` (`http://host:port`)
+/// using `credentials`, then writes `upload` and reads the response head and tail.
+async fn connect_via_loopback_relay(
+    relay_url: &str,
+    credentials: (&str, &str),
+    authority: &str,
+    upload: &[u8],
+) -> (String, Vec<u8>) {
+    let addr = relay_url.strip_prefix("http://").unwrap();
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let auth = basic(credentials.0, credentials.1);
+    let request = connect_to(authority, Some(&auth));
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if client.read_exact(&mut byte).await.is_err() {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let mut tail = Vec::new();
+    if head.starts_with("HTTP/1.1 200") {
+        client.write_all(upload).await.unwrap();
+        let _ = client.shutdown().await;
+        let _ = client.read_to_end(&mut tail).await;
+    }
+    (head, tail)
+}
+
+/// Spawns a loopback TLS proxy that accepts one connection, records the raw
+/// `CONNECT` head, answers `200`, reads [`TLS_UPLOAD`], and sends `download_bytes`.
+async fn spawn_tls_capture_proxy(
+    owner: &TaskOwner,
+    server_config: Arc<rustls::ServerConfig>,
+    download_bytes: usize,
+) -> (SocketAddr, Arc<Mutex<Option<String>>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+    let seen_head = Arc::new(Mutex::new(None::<String>));
+    let seen_head_writer = Arc::clone(&seen_head);
+    owner.spawn(async move {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut tls) = acceptor.accept(tcp).await else {
+            return;
+        };
+        let Some(head) = read_http_head(&mut tls).await else {
+            return;
+        };
+        *seen_head_writer.lock().await = Some(head);
+        if tls.write_all(TLS_CONNECT_OK).await.is_err() || tls.flush().await.is_err() {
+            return;
+        }
+        let mut upload = vec![0; TLS_UPLOAD.len()];
+        if tls.read_exact(&mut upload).await.is_err() {
+            return;
+        }
+        let payload = vec![b'y'; download_bytes];
+        let _ = tls.write_all(&payload).await;
+        let _ = tls.flush().await;
+        let _ = tls.shutdown().await;
+    });
+    (addr, seen_head)
+}
+
+/// Builds resolved Collie user configuration targeting `proxy_url` (`oxylabs`
+/// for `"session"`, `list` otherwise), optionally trusting `ca_file`.
+fn https_provider_settings(
+    mode: &str,
+    proxy_url: &str,
+    trust_ca: bool,
+    ca_file: &std::path::Path,
+) -> goodfetch_engine::settings::Resolved {
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_protocol::settings::SettingsLayer;
+
+    let mut config = serde_json::Map::new();
+    config.insert(
+        "network".to_owned(),
+        json!({ "resolve": { TLS_PROXY_HOST: ["127.0.0.1"] } }),
+    );
+    if trust_ca {
+        config.insert(
+            "tls".to_owned(),
+            json!({ "trusted_cas": { TLS_PROXY_HOST: [ca_file.display().to_string()] } }),
+        );
+    }
+    let provider_config = if mode == "session" {
+        json!({
+            "provider": "oxylabs",
+            "providers": {
+                "oxylabs": {
+                    "username": "me",
+                    "password": "env:PROXY_PASSWORD",
+                    "endpoint": proxy_url,
+                }
+            }
+        })
+    } else {
+        json!({
+            "provider": "list",
+            "providers": {
+                "list": {
+                    "servers": [{
+                        "server": proxy_url,
+                        "kind": "datacenter",
+                    }]
+                }
+            }
+        })
+    };
+    config.insert("proxy".to_owned(), provider_config);
+    let user_configuration =
+        Values::read(SettingsLayer::UserConfiguration, &config, Product::Collie).unwrap();
+    resolve(
+        &Layers {
+            user_configuration,
+            ..Layers::default()
+        },
+        Product::Collie,
+        Product::Collie,
+    )
+    .unwrap()
+}
+
+/// Opens either a browser [`crate::proxy::SessionProxy`] or an HTTP fetch-tier
+/// [`crate::proxy::TransportProxy`] from `resolved`, tunnels one `CONNECT`,
+/// and returns `(connect_head, tail, failure_code)`.
+async fn exercise_https_provider_proxy(
+    browser_run: &Arc<crate::browser_run::BrowserRun>,
+    resolved: &goodfetch_engine::settings::Resolved,
+    mode: &str,
+) -> Result<(String, Vec<u8>, Option<String>), CallError> {
+    use goodfetch_protocol::page::SessionId;
+    use secrecy::ExposeSecret as _;
+
+    let session_id = SessionId("run.session-1".to_owned());
+    if mode == "session" {
+        let powers = crate::proxy::RunPowers {
+            identity: browser_run.identity.clone(),
+            secrets: browser_run.keys.secrets().clone(),
+            politeness: browser_run.politeness.clone(),
+            charging: browser_run.charging.clone(),
+            refusals: browser_run.engine.refusals(),
+            plugins: Arc::clone(&browser_run.plugins),
+        };
+        let opening = crate::proxy::Opening {
+            session: &session_id,
+            ordinal: 1,
+            currencies: &[],
+            proxy_kind: None,
+        };
+        let session_proxy = crate::proxy::SessionProxy::open(resolved, &powers, &opening)
+            .await?
+            .expect("SessionProxy must open for https:// oxylabs provider");
+        let relay_url = session_proxy.browser_server();
+        let (user, pass) = session_proxy.credentials().unwrap();
+        let pass = pass.unwrap().expose_secret().to_owned();
+        let (head, tail) =
+            connect_via_loopback_relay(&relay_url, (user, &pass), "site.test:443", TLS_UPLOAD)
+                .await;
+        let failure_code = session_proxy
+            .failure(
+                "https://site.test/",
+                &goodfetch_engine::net_error::NetError::TunnelRefused,
+            )
+            .map(|error| error.code().to_owned());
+        Ok((head, tail, failure_code))
+    } else {
+        let transport_proxy =
+            crate::proxy::TransportProxy::open(browser_run, resolved, session_id, 1, None)
+                .await?
+                .expect("TransportProxy must open for https:// list provider");
+        let route = transport_proxy.route();
+        let (user, pass) = route.credentials.as_ref().unwrap();
+        let (head, tail) = connect_via_loopback_relay(
+            &route.url,
+            (user, pass.expose_secret()),
+            "site.test:443",
+            TLS_UPLOAD,
+        )
+        .await;
+        let failure_code = transport_proxy
+            .failure("https://site.test/", "net::ERR_TUNNEL_CONNECTION_FAILED")
+            .map(|error| error.code().to_owned());
+        Ok((head, tail, failure_code))
+    }
+}
+
+/// Handler for [`HTTPS_PROVIDER_PROXY`].
+async fn https_provider_proxy(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let mode = params["mode"].as_str().unwrap();
+    let trust_ca = params["trust_ca"].as_bool().unwrap();
+    let download_bytes = usize::try_from(params["download_bytes"].as_u64().unwrap()).unwrap();
+    let home = PathBuf::from(params["home"].as_str().unwrap());
+
+    let started = context
+        .runs()
+        .start(Start {
+            run_id: Some(run_id),
+            tags: Tags::default(),
+            kind: RunKind::Collie,
+            needs: Product::Collie,
+            inputs: BTreeMap::new(),
+            ended_by: EndedBy::Finish,
+            initialize: None,
+            policy_version: None,
+            weakened: Vec::new(),
+            binding: None,
+            clean_up_digest: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: None,
+            detached: false,
+        })
+        .await
+        .map_err(goodfetch_engine::run::start_error)?;
+    let Started::New(run) = started else {
+        panic!("the Run began before");
+    };
+    let browser_run = crate::browser_run::BrowserRun::of(&run, context.engine());
+
+    let (server_config, _ca_der, ca_pem) = tls_proxy_identity_pem();
+    let ca_file = home.join("proxy-ca.pem");
+    std::fs::write(&ca_file, ca_pem).unwrap();
+    let proxy_owner = TaskOwner::root(BlockingPolicy::Inline);
+    let (proxy_addr, seen_head) =
+        spawn_tls_capture_proxy(&proxy_owner, server_config, download_bytes).await;
+    let proxy_url = format!("https://{TLS_PROXY_HOST}:{}", proxy_addr.port());
+    let resolved = https_provider_settings(mode, &proxy_url, trust_ca, &ca_file);
+
+    let (connect_head, tail, failure_code) =
+        exercise_https_provider_proxy(&browser_run, &resolved, mode).await?;
+    proxy_owner.cancel();
+    let upstream_head = seen_head.lock().await.clone();
+    let expected_auth = basic(
+        "customer-me-sessid-79f5a6526323bee7-sesstime-1440",
+        "provider-tls-secret",
+    );
+    let upstream_matched_auth = upstream_head
+        .as_deref()
+        .is_some_and(|head| head.contains(&format!("Proxy-Authorization: {expected_auth}\r\n")));
+    Ok(json!({
+        "connect_head": connect_head,
+        "received_bytes": tail.len(),
+        "upstream_head_bytes": upstream_head.as_ref().map(String::len),
+        "upstream_matched_auth": upstream_matched_auth,
+        "failure_code": failure_code,
+    }))
+}
+
+/// A browser [`SessionProxy`] configured with an `https://` hosted provider
+/// (`oxylabs`) opens its loopback relay with TLS built once from `tls.trusted_cas`,
+/// transmits the Oxylabs sticky `Proxy-Authorization` inside TLS, and meters
+/// bytes under `residential` (spec #4615, ticket #4625).
+///
+/// Covers: setting:proxy.providers, setting:tls.trusted_cas
+#[test]
+fn session_proxy_opens_https_hosted_provider_and_meters_usage() {
+    let env = TestEnv::new();
+    let download_bytes = 12_usize;
+    let answers = usage_calls(
+        &env,
+        &[
+            (
+                "test.https_provider_proxy",
+                json!({
+                    "run_id": "https-session-provider",
+                    "mode": "session",
+                    "trust_ca": true,
+                    "download_bytes": download_bytes,
+                    "home": env.home(),
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "https-session-provider" })),
+            ("run.usage", json!({ "run_id": "https-session-provider" })),
+        ],
+    );
+
+    let relayed = &answers[0]["result"];
+    let connect_head = relayed["connect_head"].as_str().unwrap();
+    let upstream_head_bytes = relayed["upstream_head_bytes"].as_u64().unwrap();
+    assert!(connect_head.starts_with("HTTP/1.1 200"), "{answers:?}");
+    assert_eq!(relayed["received_bytes"], json!(download_bytes));
+    assert_eq!(
+        relayed["upstream_matched_auth"],
+        json!(true),
+        "expected Oxylabs sticky credentials inside TLS: {answers:?}"
+    );
+    let expected_bytes = upstream_head_bytes
+        + u64::try_from(TLS_UPLOAD.len() + TLS_CONNECT_OK.len() + download_bytes).unwrap();
+    assert_eq!(
+        (
+            &answers[2]["result"]["proxy_bytes"],
+            &answers[2]["result"]["proxy_bytes_by_kind"],
+        ),
+        (
+            &json!(expected_bytes),
+            &json!([{ "kind": "residential", "bytes": expected_bytes }]),
+        ),
+        "{answers:?}"
+    );
+}
+
+/// An HTTP fetch-tier [`TransportProxy`] configured with an `https://` `list`
+/// provider tunnels and meters bytes when `tls.trusted_cas` trusts the proxy
+/// CA, and fails closed with `502` + `Proxy-Status` and zero upstream bytes
+/// when the CA is untrusted (spec #4615, ticket #4625).
+///
+/// Covers: setting:proxy.providers, setting:tls.trusted_cas
+#[test]
+fn transport_proxy_https_list_provider_tunnels_when_trusted_and_fails_closed_when_untrusted() {
+    let env = TestEnv::new();
+    let download_bytes = 11_usize;
+    let answers = usage_calls(
+        &env,
+        &[
+            (
+                "test.https_provider_proxy",
+                json!({
+                    "run_id": "https-transport-trusted",
+                    "mode": "transport",
+                    "trust_ca": true,
+                    "download_bytes": download_bytes,
+                    "home": env.home(),
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "https-transport-trusted" })),
+            ("run.usage", json!({ "run_id": "https-transport-trusted" })),
+            (
+                "test.https_provider_proxy",
+                json!({
+                    "run_id": "https-transport-untrusted",
+                    "mode": "transport",
+                    "trust_ca": false,
+                    "download_bytes": download_bytes,
+                    "home": env.home(),
+                }),
+            ),
+            (
+                "run.finish",
+                json!({ "run_id": "https-transport-untrusted" }),
+            ),
+        ],
+    );
+
+    let trusted = &answers[0]["result"];
+    let trusted_head = trusted["connect_head"].as_str().unwrap();
+    let trusted_upstream_bytes = trusted["upstream_head_bytes"].as_u64().unwrap();
+    assert!(trusted_head.starts_with("HTTP/1.1 200"), "{answers:?}");
+    assert_eq!(trusted["received_bytes"], json!(download_bytes));
+    let expected_bytes = trusted_upstream_bytes
+        + u64::try_from(TLS_UPLOAD.len() + TLS_CONNECT_OK.len() + download_bytes).unwrap();
+    assert_eq!(
+        (
+            &answers[2]["result"]["proxy_bytes"],
+            &answers[2]["result"]["proxy_bytes_by_kind"],
+        ),
+        (
+            &json!(expected_bytes),
+            &json!([{ "kind": "datacenter", "bytes": expected_bytes }]),
+        ),
+        "{answers:?}"
+    );
+
+    let untrusted = &answers[3]["result"];
+    let untrusted_head = untrusted["connect_head"].as_str().unwrap();
+    assert!(untrusted_head.starts_with("HTTP/1.1 502"), "{answers:?}");
+    assert!(
+        untrusted_head.contains("Proxy-Status:") && untrusted_head.contains("connection_refused"),
+        "{untrusted_head}"
+    );
+    assert_eq!(untrusted["upstream_head_bytes"], Value::Null);
+    assert_eq!(untrusted["failure_code"], json!("proxy_unavailable"));
 }

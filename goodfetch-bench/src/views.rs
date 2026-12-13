@@ -335,7 +335,10 @@ pub fn build_views(
     records: &[Layer3TrialRecord],
     rate_card: &ComputeRateCard,
 ) -> Result<Vec<CellThreePlusOneViews>, MicroError> {
-    let mut active: Vec<&Layer3TrialRecord> = records.iter().filter(|r| r.is_active()).collect();
+    let mut active: Vec<&Layer3TrialRecord> = records
+        .iter()
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
+        .collect();
     active.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
 
     let mut groups: BTreeMap<CellGroupKey<'_>, Vec<&Layer3TrialRecord>> = BTreeMap::new();

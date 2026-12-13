@@ -9,4 +9,5 @@ pub mod action;
 pub mod handled;
 pub mod raw_visit;
 pub mod rendered;
+pub mod site_ledger;
 pub mod snapshot;

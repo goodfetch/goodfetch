@@ -418,7 +418,7 @@ pub fn evaluate_release_gate_input(
     let active_candidates: Vec<&Layer3TrialRecord> = input
         .candidate_trials
         .iter()
-        .filter(|r| r.is_active())
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
         .collect();
     if active_candidates.is_empty() {
         saw_insufficient = true;
@@ -552,7 +552,7 @@ fn check_invalidations_and_correctness(
     let any_raw_invalidated = input
         .candidate_trials
         .iter()
-        .filter(|r| r.is_active())
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
         .any(|r| !r.invalidation.is_valid());
     if any_raw_invalidated && input.declared_views_valid == Some(true) {
         *saw_hard_failure = true;
@@ -915,6 +915,9 @@ fn prepare_previous_trials(
     let mut inline_previous: Vec<&Layer3TrialRecord> = Vec::new();
 
     for rec in &input.candidate_trials {
+        if rec.is_descriptive_site_ledger() {
+            continue;
+        }
         if rec.is_active() && rec.key.arm.ends_with("@previous") {
             inline_previous.push(rec);
             continue;
@@ -938,7 +941,7 @@ fn prepare_previous_trials(
     let external_previous: Vec<&Layer3TrialRecord> = input
         .previous_release_trials
         .iter()
-        .filter(|r| r.is_active())
+        .filter(|r| r.is_active() && !r.is_descriptive_site_ledger())
         .collect();
     let has_previous = !inline_previous.is_empty() || !external_previous.is_empty();
 

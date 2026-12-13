@@ -332,6 +332,14 @@ impl Layer3TrialRecord {
         !self.archived
     }
 
+    /// Returns `true` when the record belongs to a descriptive Proving ground
+    /// site-ledger observation pass (`#2439`, `#4883`) that confers no
+    /// comparative Standing, measured target, or reference timing.
+    #[must_use]
+    pub fn is_descriptive_site_ledger(&self) -> bool {
+        crate::types::is_descriptive_site_ledger_family(&self.family)
+    }
+
     /// Returns `true` when the trial failed, timed out, violated `same_work`,
     /// failed the independent oracle, or leaked surviving child processes.
     ///

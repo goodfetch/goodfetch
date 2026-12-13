@@ -703,6 +703,10 @@ pub struct CompetitiveReport {
     /// probe counts, Collie price table, and non-blocking targets (`#2440`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collie_scenario: Option<collie::CollieScenarioReport>,
+    /// Optional descriptive Proving ground site-ledger observations (`#2439`, `#4883`),
+    /// kept strictly separate from measured targets, reference timing, and Standings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_ledger: Option<crate::witness::site_ledger::SiteLedgerReport>,
     /// Count of raw trial records (including archived `--redo` history).
     pub total_trial_records: usize,
     /// Configured pre-Block-0 warmup iterations per warm arm (#4693).
@@ -719,6 +723,15 @@ impl CompetitiveReport {
         self.collie_scenario
             .as_ref()
             .map(collie::CollieScenarioReport::format_markdown)
+    }
+
+    /// Renders the descriptive Proving ground site-ledger Markdown report when
+    /// attached (`#2439`, `#4883`).
+    #[must_use]
+    pub fn format_site_ledger_markdown(&self) -> Option<String> {
+        self.site_ledger
+            .as_ref()
+            .map(crate::witness::site_ledger::SiteLedgerReport::format_markdown)
     }
 
     /// Returns the verified shipped `Base` and `Peak` executable `BuildInfo`
@@ -1368,6 +1381,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         marginal_callgrind: Vec::new(),
         targets_summary,
         collie_scenario,
+        site_ledger: None,
         total_trial_records: final_records.len(),
         warmup_iterations_configured: req.warmup_iterations,
         warmup_iterations_discarded,
@@ -2420,6 +2434,9 @@ pub fn compute_targets_summary(
         cell: cell.clone(),
         ..TargetsSummary::default()
     };
+    if crate::types::is_descriptive_site_ledger_family(&cell.family) {
+        return summary;
+    }
     let matching_view = |arm: &str| {
         views.iter().find(|view| {
             view.invalidation.is_valid()
@@ -4074,6 +4091,7 @@ done\n",
             marginal_callgrind: Vec::new(),
             targets_summary: summary,
             collie_scenario: None,
+            site_ledger: None,
             total_trial_records: 2,
             warmup_iterations_configured: 0,
             warmup_iterations_discarded: 0,

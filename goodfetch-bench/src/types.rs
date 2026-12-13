@@ -1177,3 +1177,22 @@ impl WitnessEligibility {
         }
     }
 }
+
+/// Returns `true` when `family` names a descriptive Proving ground site-ledger
+/// observation pass (`#2439`, `#4883`) that MUST stay strictly separate from
+/// reference timing (`views`), measured targets (`targets_summary`),
+/// comparative `Standings` (`stats`), and `release-gate` regressions.
+#[must_use]
+pub fn is_descriptive_site_ledger_family(family: &str) -> bool {
+    matches!(
+        family.trim().to_ascii_lowercase().as_str(),
+        "hostile"
+            | "hostile-16"
+            | "site-ledger"
+            | "site-ledger-defaults"
+            | "site-ledger-traps-16"
+            | "site_ledger"
+            | "site_ledger_defaults"
+            | "site_ledger_traps_16"
+    )
+}

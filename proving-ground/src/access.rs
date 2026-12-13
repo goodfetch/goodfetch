@@ -20,7 +20,10 @@
 
 mod consistency;
 mod corpus;
+mod detectors;
 mod versions;
+
+pub(crate) use detectors::REPORT_CHECK as DETECTOR_REPORT_CHECK;
 
 use hyper::{Method, StatusCode};
 use serde::Serialize;
@@ -45,7 +48,7 @@ const LOCAL_HOST: &str = "access.localhost";
 pub(crate) const FAMILY: &str = "access";
 
 /// How many tasks the family has.
-const TASKS: u32 = 5;
+const TASKS: u32 = 10;
 
 const CONSISTENCY_TASK: &str = "access/1";
 const BOT_PROBE_TASK: &str = "access/2";
@@ -276,6 +279,11 @@ pub(crate) fn respond(
             None,
         ),
         Method::GET if let Some(reply) = request_kinds(seed, path) => (reply, None),
+        Method::GET if let Some(asset) = detectors::asset(path) => (script_reply(asset), None),
+        Method::GET if let Some(spec) = detectors::by_page(path) => (
+            detectors::page_reply(page(seed, spec.record_id, &detectors::page_body(spec))),
+            None,
+        ),
         Method::GET => (corpus::page(path).unwrap_or_else(Reply::not_found), None),
         Method::POST if path == "/reports" => match Report::parse(request.body) {
             Some(report) => (Reply::no_content(), Some(Recorded::Report(report))),
@@ -447,7 +455,7 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
         },
         expected,
     };
-    vec![
+    let mut list = vec![
         task(
             1,
             Kind::Extract,
@@ -500,7 +508,17 @@ pub(crate) fn tasks(seed: u64, port: Option<u16>) -> Vec<Task> {
                     .collect(),
             ),
         ),
-    ]
+    ];
+    for spec in &detectors::DETECTORS {
+        list.push(task(
+            spec.ordinal,
+            Kind::Extract,
+            spec.page_path,
+            spec.description,
+            records(&[spec.record_id]),
+        ));
+    }
+    list
 }
 
 /// The version check's expected result now: its Record graded from the
@@ -606,6 +624,9 @@ pub(crate) fn judge(task: &str, answer: Answer, observations: &Observations) -> 
                 expected: None,
                 observed: serde_json::Value::Null,
             });
+        }
+        _ if let Some(spec) = detectors::by_task(task) => {
+            findings.extend(detectors::judge(spec, observations));
         }
         _ => {}
     }

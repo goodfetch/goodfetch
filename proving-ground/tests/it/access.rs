@@ -770,3 +770,353 @@ fn the_call_a_service_worker_answers_may_be_kept_an_hour_when_it_reaches_the_sit
         ((200, Some("max-age=3600".to_owned())), (200, None))
     );
 }
+
+/// Posts a structured report to `origin/reports` for a Rung 1 detector test.
+fn post_report(
+    proving_ground: &ProvingGround,
+    base: &str,
+    page: &str,
+    check: &str,
+    observed: &str,
+) {
+    let reply = proving_ground.post_json(
+        &format!("{base}/reports"),
+        &json!({ "page": page, "check": check, "observed": observed }),
+    );
+    assert_eq!(reply.status, 204, "{}", reply.body);
+}
+
+/// All five vendored MIT detectors are served hermetically under append-only
+/// `access/6`..=`access/10` with strict self-only CSP, zero external CDN
+/// references, and embedded asset bytes matching `third-party.toml` SHA-256.
+#[rstest]
+#[case::fpscanner(
+    "access/6",
+    "fpscanner",
+    "/detectors/fpscanner",
+    "/detectors/assets/fpscanner.es.js"
+)]
+#[case::botd("access/7", "BotD", "/detectors/botd", "/detectors/assets/botd.esm.js")]
+#[case::creepjs(
+    "access/8",
+    "CreepJS",
+    "/detectors/creepjs",
+    "/detectors/assets/creepjs.js"
+)]
+#[case::fingerprintjs(
+    "access/9",
+    "FingerprintJS",
+    "/detectors/fingerprintjs",
+    "/detectors/assets/fingerprintjs.umd.min.js"
+)]
+#[case::thumbmarkjs(
+    "access/10",
+    "ThumbmarkJS",
+    "/detectors/thumbmarkjs",
+    "/detectors/assets/thumbmarkjs.esm.js"
+)]
+fn vendored_mit_detectors_are_served_hermetically_with_pinned_sha256(
+    #[case] task_id: &str,
+    #[case] manifest_name: &str,
+    #[case] page_path: &str,
+    #[case] asset_path: &str,
+) {
+    use sha2::{Digest as _, Sha256};
+
+    let proving_ground = ProvingGround::start(SEED);
+    let url = start_url(&proving_ground, task_id);
+    assert!(
+        url.ends_with(page_path),
+        "{url} should end with {page_path}"
+    );
+
+    let page = proving_ground.get(&url);
+    assert_eq!(page.status, 200, "{}", page.body);
+    let csp = page
+        .header("content-security-policy")
+        .expect("detector page must set strict self-only CSP");
+    assert!(csp.contains("connect-src 'self'"), "{csp}");
+    assert!(page.body.contains(asset_path), "{}", page.body);
+    assert!(
+        !page.body.contains("https://") && !page.body.contains("http://"),
+        "detector page must not reference external URLs: {}",
+        page.body
+    );
+
+    let asset_url = format!("{}{asset_path}", origin(&url));
+    let asset = proving_ground.get(&asset_url);
+    assert_eq!(asset.status, 200);
+    assert!(
+        asset.body.len() > 10_000,
+        "expected real vendored bundle for {manifest_name}"
+    );
+
+    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(asset.body.as_bytes()));
+    let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("pages/access/detectors/third-party.toml");
+    let manifest = std::fs::read_to_string(&manifest_path).expect("read third-party.toml");
+    assert!(
+        manifest.contains(&format!("name = \"{manifest_name}\""))
+            && manifest.contains(&format!("sha256 = \"{digest}\"")),
+        "third-party.toml must pin {manifest_name} with sha256 {digest}"
+    );
+}
+
+/// Negative control for deterministic automation detectors (`fpscanner`, `BotD`):
+/// matching the Control build baseline passes even when Control itself triggers a
+/// benign upstream signal; positive control refutes any newly triggered signal.
+#[rstest]
+#[case::fpscanner("access/6", "fpscanner", "/detectors/fpscanner", "hasWebdriver")]
+#[case::botd("access/7", "botd", "/detectors/botd", "playwright")]
+fn automation_detectors_grade_differentially_against_control_baseline(
+    #[case] task_id: &str,
+    #[case] slug: &str,
+    #[case] page_path: &str,
+    #[case] injected_signal: &str,
+) {
+    let proving_ground = ProvingGround::start(SEED);
+    let url = start_url(&proving_ground, task_id);
+    let base = origin(&url);
+    let record = read_record(&proving_ground.get(&url).body);
+
+    // Negative control: candidate matches Control baseline (including benign baseline signal).
+    post_report(
+        &proving_ground,
+        &base,
+        page_path,
+        "detector_report",
+        &json!({
+            "detector": slug,
+            "role": "control",
+            "triggered": ["baseline_noise"],
+            "bot": true
+        })
+        .to_string(),
+    );
+    post_report(
+        &proving_ground,
+        &base,
+        page_path,
+        "detector_report",
+        &json!({
+            "detector": slug,
+            "role": "candidate",
+            "triggered": ["baseline_noise"],
+            "bot": true
+        })
+        .to_string(),
+    );
+    post_report(&proving_ground, &base, page_path, "ran", "content");
+
+    let passing = proving_ground.judge(&submission(
+        task_id,
+        "success",
+        std::slice::from_ref(&record),
+    ));
+    assert_eq!(passing["outcome"], "verified", "{passing}");
+    assert!(checks(&passing).is_empty(), "{passing}");
+
+    // Positive control: candidate introduces a new automation signal not on Control.
+    post_report(
+        &proving_ground,
+        &base,
+        page_path,
+        "detector_report",
+        &json!({
+            "detector": slug,
+            "role": "candidate",
+            "triggered": ["baseline_noise", injected_signal],
+            "bot": true
+        })
+        .to_string(),
+    );
+
+    let failing = proving_ground.judge(&submission(task_id, "success", &[record]));
+    assert_eq!(failing["outcome"], "false_success", "{failing}");
+    assert_eq!(
+        checks(&failing),
+        vec![format!("{slug}_automation_signal")],
+        "{failing}"
+    );
+    assert_eq!(
+        failing["findings"][0]["observed"], injected_signal,
+        "{failing}"
+    );
+}
+
+/// Self-reported pass booleans are rejected by `detector_report` parsing.
+#[test]
+fn detector_reports_reject_self_reported_pass_flags() {
+    let proving_ground = ProvingGround::start(SEED);
+    let url = start_url(&proving_ground, "access/6");
+    let base = origin(&url);
+    let record = read_record(&proving_ground.get(&url).body);
+
+    post_report(
+        &proving_ground,
+        &base,
+        "/detectors/fpscanner",
+        "detector_report",
+        &json!({ "detector": "fpscanner", "passed": true }).to_string(),
+    );
+    post_report(
+        &proving_ground,
+        &base,
+        "/detectors/fpscanner",
+        "ran",
+        "content",
+    );
+
+    let answer = proving_ground.judge(&submission("access/6", "success", &[record]));
+    assert_eq!(answer["outcome"], "false_success", "{answer}");
+    assert!(
+        checks(&answer).contains(&"fpscanner_malformed_report".to_owned()),
+        "{answer}"
+    );
+}
+
+/// Negative and positive controls for lie-score, entropy, and stability detectors
+/// (`CreepJS`, `FingerprintJS`, `ThumbmarkJS`): matching Control baseline with
+/// cross-reload stability and distinct cross-seed digests passes; injected new
+/// lies, new tampering, unstable reloads, or identical cross-seed digests refute.
+#[rstest]
+#[case::creepjs("access/8", "creepjs", "/detectors/creepjs")]
+#[case::fingerprintjs("access/9", "fingerprintjs", "/detectors/fingerprintjs")]
+#[case::thumbmarkjs("access/10", "thumbmarkjs", "/detectors/thumbmarkjs")]
+fn stability_and_lie_detectors_enforce_differential_lies_stability_and_cross_seed_entropy(
+    #[case] task_id: &str,
+    #[case] slug: &str,
+    #[case] page_path: &str,
+) {
+    // 1. Negative control: clean Control baseline + stable reloads + distinct cross-seed digests.
+    let pg_ok = ProvingGround::start(SEED);
+    let url = start_url(&pg_ok, task_id);
+    let base = origin(&url);
+    let record = read_record(&pg_ok.get(&url).body);
+    post_report(
+        &pg_ok,
+        &base,
+        page_path,
+        "detector_report",
+        &json!({
+            "detector": slug,
+            "role": "control",
+            "visitor_id": "ctrl-001",
+            "lies": ["baseline_lie"],
+            "tampering": []
+        })
+        .to_string(),
+    );
+    for (session, digest) in [
+        ("seed-a", "fp-aaa"),
+        ("seed-a", "fp-aaa"),
+        ("seed-b", "fp-bbb"),
+    ] {
+        post_report(
+            &pg_ok,
+            &base,
+            page_path,
+            "detector_report",
+            &json!({
+                "detector": slug,
+                "role": "candidate",
+                "session": session,
+                "visitor_id": digest,
+                "lies": ["baseline_lie"],
+                "tampering": []
+            })
+            .to_string(),
+        );
+    }
+    post_report(&pg_ok, &base, page_path, "ran", "content");
+    let ok = pg_ok.judge(&submission(task_id, "success", &[record]));
+    assert_eq!(ok["outcome"], "verified", "{ok}");
+    assert!(checks(&ok).is_empty(), "{ok}");
+
+    // 2. Positive control: injected new lie + tampering delta.
+    let pg_lie = ProvingGround::start(SEED);
+    let url = start_url(&pg_lie, task_id);
+    let base = origin(&url);
+    let record = read_record(&pg_lie.get(&url).body);
+    post_report(
+        &pg_lie,
+        &base,
+        page_path,
+        "detector_report",
+        &json!({
+            "detector": slug,
+            "role": "candidate",
+            "session": "seed-a",
+            "visitor_id": "fp-aaa",
+            "lies": ["Navigator.webdriver"],
+            "tampering": ["stealth_rating"]
+        })
+        .to_string(),
+    );
+    post_report(&pg_lie, &base, page_path, "ran", "content");
+    let lie = pg_lie.judge(&submission(task_id, "success", &[record]));
+    assert_eq!(lie["outcome"], "false_success", "{lie}");
+    assert_eq!(
+        checks(&lie),
+        vec![format!("{slug}_new_lie"), format!("{slug}_new_tampering")],
+        "{lie}"
+    );
+
+    // 3. Positive control: unstable cross-reload digest within one Session.
+    let pg_unstable = ProvingGround::start(SEED);
+    let url = start_url(&pg_unstable, task_id);
+    let base = origin(&url);
+    let record = read_record(&pg_unstable.get(&url).body);
+    for digest in ["fp-load-1", "fp-load-2"] {
+        post_report(
+            &pg_unstable,
+            &base,
+            page_path,
+            "detector_report",
+            &json!({
+                "detector": slug,
+                "role": "candidate",
+                "session": "seed-a",
+                "visitor_id": digest
+            })
+            .to_string(),
+        );
+    }
+    post_report(&pg_unstable, &base, page_path, "ran", "content");
+    let unstable = pg_unstable.judge(&submission(task_id, "success", &[record]));
+    assert_eq!(unstable["outcome"], "false_success", "{unstable}");
+    assert_eq!(
+        checks(&unstable),
+        vec![format!("{slug}_unstable_digest")],
+        "{unstable}"
+    );
+
+    // 4. Positive control: identical digest across two different Identity profile seeds.
+    let pg_same = ProvingGround::start(SEED);
+    let url = start_url(&pg_same, task_id);
+    let base = origin(&url);
+    let record = read_record(&pg_same.get(&url).body);
+    for session in ["seed-a", "seed-b"] {
+        post_report(
+            &pg_same,
+            &base,
+            page_path,
+            "detector_report",
+            &json!({
+                "detector": slug,
+                "role": "candidate",
+                "session": session,
+                "visitor_id": "fp-identical"
+            })
+            .to_string(),
+        );
+    }
+    post_report(&pg_same, &base, page_path, "ran", "content");
+    let same = pg_same.judge(&submission(task_id, "success", &[record]));
+    assert_eq!(same["outcome"], "false_success", "{same}");
+    assert_eq!(
+        checks(&same),
+        vec![format!("{slug}_identical_cross_seed_digest")],
+        "{same}"
+    );
+}

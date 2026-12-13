@@ -103,6 +103,7 @@ trial = []
 [submodules.access]
 consistency = ["versions"]
 corpus = []
+detectors = []
 versions = []
 
 [submodules.crawl]

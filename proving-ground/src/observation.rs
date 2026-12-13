@@ -452,18 +452,25 @@ pub(crate) struct Report {
 /// The `check` of a [`Report`] that says only that the page's script ran.
 pub(crate) const RAN: &str = "ran";
 
-/// The longest field of a [`Report`] the site records, in bytes.
+/// The longest `page` or `check` field of a [`Report`] the site records, in bytes.
 const REPORT_FIELD_LIMIT: usize = 256;
+
+/// The longest `observed` field of a [`Report`] the site records, in bytes,
+/// allowing structured JSON detector reports while keeping memory bounded.
+const REPORT_OBSERVED_LIMIT: usize = 16 * 1024;
 
 impl Report {
     /// The report a page's script posted, from its JSON body; `None` when it
-    /// is not one or a field is empty or longer than 256 bytes.
+    /// is not one or a field is empty or exceeds its size limit.
     pub(crate) fn parse(body: &[u8]) -> Option<Self> {
         let report = serde_json::from_slice::<Self>(body).ok()?;
-        [&report.page, &report.check, &report.observed]
-            .iter()
-            .all(|field| !field.is_empty() && field.len() <= REPORT_FIELD_LIMIT)
-            .then_some(report)
+        let valid = !report.page.is_empty()
+            && report.page.len() <= REPORT_FIELD_LIMIT
+            && !report.check.is_empty()
+            && report.check.len() <= REPORT_FIELD_LIMIT
+            && !report.observed.is_empty()
+            && report.observed.len() <= REPORT_OBSERVED_LIMIT;
+        valid.then_some(report)
     }
 }
 

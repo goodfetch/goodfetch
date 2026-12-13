@@ -6802,24 +6802,24 @@ IpExt: 0 99999
 
         // Simulate 100 rapid sequential 20ms (<50ms) warm arms (alternating W1 and W2,
         // each stalling 15ms on `app.slice`) -> 2.0s total elapsed.
-        let mut anc = 0u64;
+        let mut ancestor_total = 0u64;
         let mut w1 = 0u64;
         let mut w2 = 0u64;
         for arm in 1..=100u64 {
             let ts = t0 + Duration::from_millis(arm * 20);
-            anc += 15_000;
+            ancestor_total += 15_000;
             if arm % 2 == 1 {
                 w1 += 15_000;
             } else {
                 w2 += 15_000;
             }
-            state.push_checkpoint_snapshot(ts, make_snap(anc, w1, w2));
+            state.push_checkpoint_snapshot(ts, make_snap(ancestor_total, w1, w2));
         }
 
         let t_after_100 = t0 + Duration::from_millis(101 * 20);
-        anc += 15_000;
+        ancestor_total += 15_000;
         w1 += 15_000;
-        let cur_snap = make_snap(anc, w1, w2);
+        let cur_snap = make_snap(ancestor_total, w1, w2);
         let ring_after_100 = state.select_window_snapshots(t_after_100);
         assert!(
             ring_after_100.len() < SLIDING_RING_MAX_LEN,
@@ -6844,16 +6844,16 @@ IpExt: 0 99999
         state.push_checkpoint_snapshot(t_after_100, cur_snap);
         for arm in 102..=650u64 {
             let ts = t0 + Duration::from_millis(arm * 20);
-            anc += 15_000;
+            ancestor_total += 15_000;
             if arm == 600 {
-                anc += 250_000;
+                ancestor_total += 250_000;
             }
             if arm % 2 == 1 {
                 w1 += 15_000;
             } else {
                 w2 += 15_000;
             }
-            state.push_checkpoint_snapshot(ts, make_snap(anc, w1, w2));
+            state.push_checkpoint_snapshot(ts, make_snap(ancestor_total, w1, w2));
         }
         let t_13s = t0 + Duration::from_secs(13);
         let (_base_ts, _base_snap, base_elapsed) =
@@ -6863,9 +6863,9 @@ IpExt: 0 99999
             "after 650 rapid 20ms warm arms (13s), select_baseline must stay inside [2.5s, 10.0s], got {base_elapsed}s"
         );
         let t_probe = t_13s + Duration::from_millis(20);
-        anc += 15_000;
+        ancestor_total += 15_000;
         w1 += 15_000;
-        let probe_snap = make_snap(anc, w1, w2);
+        let probe_snap = make_snap(ancestor_total, w1, w2);
         let (burst_excess, _) = state
             .select_window(t_probe)
             .expect("window at 13s")

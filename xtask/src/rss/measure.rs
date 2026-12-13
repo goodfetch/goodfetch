@@ -348,32 +348,37 @@ pub(crate) fn probe(
 ) -> Result<Resident> {
     let (program, arguments) = command.split_first().context("the probe needs a command")?;
     let mut child = Command::new(program);
-    child.args(arguments).stderr(Stdio::null());
+    child.args(arguments);
     let Some((scenario, needs)) = scenario else {
-        child.stdin(Stdio::null()).stdout(Stdio::null());
-        return peak::of(&mut child, Phase::Workload, |_, _| Ok(()));
+        return peak::of(&mut child, peak::ChildIo::Null, Phase::Workload, |_, _| {
+            Ok(())
+        });
     };
     // A scenario measures the executable as shipped, with its own data
     // folder and its default logging.
     let home = tempfile::tempdir().context("creating the engine's data folder")?;
     scenario.configure(home.path())?;
     super::scenario::as_shipped(&mut child, home.path(), goodfetch_variables);
-    child.stdin(Stdio::piped()).stdout(Stdio::piped());
     let initial_phase = if scenario.crawl().is_some() {
         Phase::FirstExchange
     } else {
         Phase::Idle
     };
-    peak::of(&mut child, initial_phase, |child, phase_handle| {
-        let site = address.zip(scenario.crawl()).map(|(address, crawl)| Site {
-            address,
-            pages: crawl.pages,
-            concurrency: crawl::CONCURRENCY,
-        });
-        scenario.drive(needs, site.as_ref(), child, &mut |phase| {
-            phase_handle.mark(map_phase(phase));
-        })
-    })
+    peak::of(
+        &mut child,
+        peak::ChildIo::Piped,
+        initial_phase,
+        |child, phase_handle| {
+            let site = address.zip(scenario.crawl()).map(|(address, crawl)| Site {
+                address,
+                pages: crawl.pages,
+                concurrency: crawl::CONCURRENCY,
+            });
+            scenario.drive(needs, site.as_ref(), child, &mut |phase| {
+                phase_handle.mark(map_phase(phase));
+            })
+        },
+    )
 }
 
 #[cfg(test)]

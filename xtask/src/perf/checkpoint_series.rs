@@ -492,6 +492,30 @@ pub(crate) fn read_gate_timings_as_checkpoints(
     Ok(out)
 }
 
+type CheckpointDedupKey = (String, String, CheckpointKind, String);
+
+fn checkpoint_dedup_key(cp: &Checkpoint) -> CheckpointDedupKey {
+    (
+        cp.commit.clone(),
+        cp.recorded_at.clone(),
+        cp.kind,
+        cp.effective_host_hard_hash(),
+    )
+}
+
+/// Extends `checkpoints` with `extra`, deduplicating by the canonical
+/// `(commit, recorded_at, kind, host_hard_hash)` 4-tuple so passing
+/// `--gate-timings` after `perf checkpoint --gate-timings` never double-counts.
+pub(crate) fn extend_deduplicated(checkpoints: &mut Vec<Checkpoint>, extra: Vec<Checkpoint>) {
+    let mut seen: BTreeSet<CheckpointDedupKey> =
+        checkpoints.iter().map(checkpoint_dedup_key).collect();
+    for cp in extra {
+        if seen.insert(checkpoint_dedup_key(&cp)) {
+            checkpoints.push(cp);
+        }
+    }
+}
+
 /// Appends new `GateTiming` checkpoints from `timings_path` into `series_path`,
 /// deduplicating against already-persisted `(commit, recorded_at, kind,
 /// host_hard_hash)` tuples so repeated on-demand ingestion is idempotent.
@@ -506,26 +530,11 @@ pub(crate) fn ingest_gate_timings(
         return Ok(0);
     }
     let existing = read_all(series_path)?;
-    let mut seen: BTreeSet<(String, String, CheckpointKind, String)> = existing
-        .iter()
-        .map(|cp| {
-            (
-                cp.commit.clone(),
-                cp.recorded_at.clone(),
-                cp.kind,
-                cp.effective_host_hard_hash(),
-            )
-        })
-        .collect();
+    let mut seen: BTreeSet<CheckpointDedupKey> =
+        existing.iter().map(checkpoint_dedup_key).collect();
     let mut appended = 0_usize;
     for cp in incoming {
-        let key = (
-            cp.commit.clone(),
-            cp.recorded_at.clone(),
-            cp.kind,
-            cp.effective_host_hard_hash(),
-        );
-        if seen.insert(key) {
+        if seen.insert(checkpoint_dedup_key(&cp)) {
             append(series_path, &cp)?;
             appended += 1;
         }
@@ -838,10 +847,24 @@ fn inactive_scan_report(
     }
 }
 
-fn resolve_detector_binary(options: ScanOptions) -> Result<Option<PathBuf>> {
+fn resolve_detector_binary_with(
+    options: ScanOptions,
+    resolved_otava: Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
     match options.detector {
         DetectorBackend::Builtin => Ok(None),
-        DetectorBackend::Auto => Ok(resolve_otava_bin()),
+        DetectorBackend::Auto => match resolved_otava {
+            Some(bin) => {
+                if options.permutations < MIN_OTAVA_PERMUTATIONS {
+                    bail!(
+                        "Apache Otava {OTAVA_VERSION} requires at least {MIN_OTAVA_PERMUTATIONS} permutations (got {})",
+                        options.permutations
+                    );
+                }
+                Ok(Some(bin))
+            }
+            None => Ok(None),
+        },
         DetectorBackend::Otava => {
             if options.permutations < MIN_OTAVA_PERMUTATIONS {
                 bail!(
@@ -849,13 +872,18 @@ fn resolve_detector_binary(options: ScanOptions) -> Result<Option<PathBuf>> {
                     options.permutations
                 );
             }
-            resolve_otava_bin().map(Some).ok_or_else(|| {
+            resolved_otava.ok_or_else(|| {
                 anyhow::anyhow!(
                     "Apache Otava {OTAVA_VERSION} executable not found on PATH (install `otava` or set {OTAVA_BIN_ENV})"
                 )
             })
+            .map(Some)
         }
     }
+}
+
+fn resolve_detector_binary(options: ScanOptions) -> Result<Option<PathBuf>> {
+    resolve_detector_binary_with(options, resolve_otava_bin())
 }
 
 fn run_builtin_scan(
@@ -923,6 +951,47 @@ fn resolve_otava_bin() -> Option<PathBuf> {
     None
 }
 
+fn deserialize_optional_f64_or_string<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrString {
+        Number(f64),
+        Text(String),
+    }
+
+    match Option::<NumberOrString>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(NumberOrString::Number(value)) => {
+            if value.is_finite() {
+                Ok(Some(value))
+            } else {
+                Err(serde::de::Error::custom(format!(
+                    "expected finite float, got {value}"
+                )))
+            }
+        }
+        Some(NumberOrString::Text(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let value = trimmed.parse::<f64>().map_err(|err| {
+                serde::de::Error::custom(format!("invalid float string `{text}`: {err}"))
+            })?;
+            if value.is_finite() {
+                Ok(Some(value))
+            } else {
+                Err(serde::de::Error::custom(format!(
+                    "expected finite float string, got `{text}`"
+                )))
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct OtavaJsonChange {
     #[serde(default)]
@@ -931,11 +1000,11 @@ struct OtavaJsonChange {
     index: Option<usize>,
     #[serde(default)]
     commit: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_f64_or_string")]
     pvalue: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_f64_or_string")]
     p_value: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_f64_or_string")]
     statistic: Option<f64>,
 }
 
@@ -991,15 +1060,7 @@ fn run_otava_scan(
         }
         let work = tempfile::tempdir().context("creating temporary Apache Otava workspace")?;
         for (slot_idx, (metric, fp, series)) in active_metrics.into_iter().enumerate() {
-            let cps = run_otava_metric(
-                otava_bin,
-                work.path(),
-                host_hash,
-                slot_idx,
-                metric,
-                series,
-                options,
-            )?;
+            let cps = run_otava_metric(otava_bin, work.path(), slot_idx, metric, series, options)?;
             total_tests += 1 + cps.len();
             metrics_out.push(MetricScan {
                 metric: metric.to_owned(),
@@ -1019,10 +1080,23 @@ fn run_otava_scan(
     Ok((metrics_out, total_tests))
 }
 
+fn fallback_otava_timestamp(row_idx: usize) -> String {
+    // 2026-01-01T00:00:00Z + row_idx seconds, always valid RFC 3339 for any series length.
+    const BASE_EPOCH_SECS: i64 = 1_767_225_600;
+    let offset = i64::try_from(row_idx).unwrap_or(i64::MAX - BASE_EPOCH_SECS);
+    Timestamp::from_second(BASE_EPOCH_SECS.saturating_add(offset))
+        .map_or_else(|_| "2026-01-01T00:00:00Z".to_owned(), |ts| ts.to_string())
+}
+
+/// Runs Apache Otava `0.8.1-incubating` on one metric series using its real
+/// `otava analyze` CLI flags (`--output json`, `--p-value <alpha>`) and
+/// `OTAVA_CONFIG` YAML. Otava's CLI does not expose a `--permutations` flag, so
+/// the `>= MIN_OTAVA_PERMUTATIONS` floor is enforced in
+/// [`resolve_detector_binary`] and BH/BY FDR is applied across all returned
+/// per-metric p-values in [`scan_with`].
 fn run_otava_metric(
     otava_bin: &Path,
     work_dir: &Path,
-    host_hash: &str,
     slot_idx: usize,
     metric: &str,
     series: &[SeriesPoint<'_>],
@@ -1034,7 +1108,7 @@ fn run_otava_metric(
     let mut csv = format!("time,commit,{col_name}\n");
     for (row_idx, (ts, commit, value)) in series.iter().enumerate() {
         let time_val = if ts.is_empty() {
-            format!("2026-01-01T00:00:{row_idx:02}Z")
+            fallback_otava_timestamp(row_idx)
         } else {
             (*ts).to_owned()
         };
@@ -1054,17 +1128,10 @@ fn run_otava_metric(
             "goodfetch_series",
             "--output",
             "json",
-            "--pvalue",
+            "--p-value",
             &options.alpha.to_string(),
         ])
         .env("OTAVA_CONFIG", &yaml_path)
-        .env("GOODFETCH_OTAVA_VERSION", OTAVA_VERSION)
-        .env(
-            "GOODFETCH_OTAVA_PERMUTATIONS",
-            options.permutations.to_string(),
-        )
-        .env("GOODFETCH_OTAVA_FDR", options.fdr.label())
-        .env("GOODFETCH_HOST_HARD_HASH", host_hash)
         .output()
         .with_context(|| format!("running Apache Otava `{}`", otava_bin.display()))?;
     if !output.status.success() {
@@ -2039,5 +2106,97 @@ mod tests {
         let rendered = render_report(&report);
         assert!(rendered.contains("gate cost-per-merge:"));
         assert!(rendered.contains("gate t2:"));
+
+        // Combining persisted checkpoints with the same gate-timings file must not double-count.
+        let mut combined = all;
+        let extra = read_gate_timings_as_checkpoints(&timings_path, &host, &fp).unwrap();
+        extend_deduplicated(&mut combined, extra);
+        assert_eq!(combined.len(), 20);
+    }
+
+    #[test]
+    fn otava_json_parses_string_and_numeric_pvalues_and_auto_enforces_permutation_floor() {
+        let series: Vec<(&str, &str, f64)> = (0..16)
+            .map(|i| {
+                let value = if i < 10 { 100.0 } else { 150.0 };
+                let commit = if i == 10 { "c10" } else { "c00" };
+                ("", commit, value)
+            })
+            .collect();
+
+        // Real Apache Otava `otava/report.py --output json` format emits string `"pvalue"`.
+        let real_otava_json = r#"{
+            "goodfetch_series": [
+                {
+                    "time": 1767225610,
+                    "attributes": {"commit": "c10"},
+                    "changes": [
+                        {
+                            "metric": "m_0",
+                            "index": 10,
+                            "forward_change_percent": "50",
+                            "backward_change_percent": "-33",
+                            "magnitude": "0.500000",
+                            "mean_before": "100.000000",
+                            "stddev_before": "0.000000",
+                            "mean_after": "150.000000",
+                            "stddev_after": "0.000000",
+                            "pvalue": "0.000005"
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let parsed = parse_otava_json(real_otava_json, "m_0", &series)
+            .expect("real Apache Otava string pvalue JSON must parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].index, 10);
+        assert!((parsed[0].p_value - 0.000_005).abs() < 1e-12);
+
+        // Numeric JSON pvalue remains accepted as well.
+        let numeric_json = r#"{
+            "goodfetch_series": [
+                {
+                    "attributes": {"commit": "c10"},
+                    "changes": [{"metric": "m_0", "index": 10, "pvalue": 0.00026, "statistic": 42.5}]
+                }
+            ]
+        }"#;
+        let parsed_num = parse_otava_json(numeric_json, "m_0", &series)
+            .expect("numeric pvalue JSON must also parse");
+        assert_eq!(parsed_num.len(), 1);
+        assert!((parsed_num[0].p_value - 0.000_26).abs() < 1e-12);
+
+        // Malformed string pvalue fails cleanly.
+        let bad_json = r#"{
+            "goodfetch_series": [
+                {
+                    "attributes": {"commit": "c10"},
+                    "changes": [{"metric": "m_0", "index": 10, "pvalue": "not-a-number"}]
+                }
+            ]
+        }"#;
+        assert!(parse_otava_json(bad_json, "m_0", &series).is_err());
+
+        // Fallback timestamps remain valid ISO-8601 past 60 rows.
+        assert_eq!(fallback_otava_timestamp(0), "2026-01-01T00:00:00Z");
+        assert_eq!(fallback_otava_timestamp(60), "2026-01-01T00:01:00Z");
+        assert_eq!(fallback_otava_timestamp(65), "2026-01-01T00:01:05Z");
+        assert_eq!(fallback_otava_timestamp(3661), "2026-01-01T01:01:01Z");
+
+        // Auto mode enforces MIN_OTAVA_PERMUTATIONS whenever Otava is selected.
+        let low_opts = ScanOptions {
+            permutations: 100,
+            detector: DetectorBackend::Auto,
+            ..ScanOptions::default()
+        };
+        let err = resolve_detector_binary_with(low_opts, Some(PathBuf::from("/usr/bin/otava")))
+            .expect_err("Auto mode must reject permutations < 3839 when Otava is available");
+        assert!(err.to_string().contains("3839"), "{err}");
+        assert!(
+            resolve_detector_binary_with(low_opts, None)
+                .expect("Auto mode falls back to builtin cleanly when Otava is absent")
+                .is_none()
+        );
     }
 }

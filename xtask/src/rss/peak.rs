@@ -43,9 +43,11 @@
 )]
 
 use std::collections::BTreeSet;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 
-use anyhow::{Context as _, Result, bail};
+#[cfg(unix)]
+use anyhow::Context as _;
+use anyhow::{Result, bail};
 
 /// The resident-memory metric that produced [`Resident::peak_bytes`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,29 +153,54 @@ pub(crate) struct Resident {
 pub(crate) struct SmapsRollupSample {
     pub(crate) pss: u64,
     pub(crate) uss: Option<u64>,
-    pub(crate) anon: Option<u64>,
 }
 
 impl SmapsRollupSample {
     #[cfg(test)]
     pub(crate) const fn pss_only(pss: u64) -> Self {
-        Self {
-            pss,
-            uss: None,
-            anon: None,
-        }
+        Self { pss, uss: None }
     }
 
-    pub(crate) const fn new(pss: u64, uss: Option<u64>, anon: Option<u64>) -> Self {
-        Self { pss, uss, anon }
+    pub(crate) const fn new(pss: u64, uss: Option<u64>) -> Self {
+        Self { pss, uss }
     }
 }
 
 /// Whether Linux rootless `cgroup v2` containment is active for this probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CgroupState {
+    #[cfg(any(target_os = "linux", test))]
     Active,
     Unavailable(String),
+}
+
+impl CgroupState {
+    fn unavailable_reason(&self) -> Option<&str> {
+        match self {
+            #[cfg(any(target_os = "linux", test))]
+            Self::Active => None,
+            Self::Unavailable(reason) => Some(reason.as_str()),
+        }
+    }
+}
+
+/// Standard I/O wiring requested by the probe caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChildIo {
+    Null,
+    Piped,
+}
+
+fn apply_child_io(command: &mut Command, child_io: ChildIo) {
+    command.stderr(Stdio::null());
+    match child_io {
+        ChildIo::Null => {
+            command.stdin(Stdio::null()).stdout(Stdio::null());
+        }
+        ChildIo::Piped => {
+            command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        }
+    }
 }
 
 /// Per-tick sampling errors counted for invalid-sample disclosure.
@@ -185,12 +212,12 @@ pub(crate) struct TickErrors {
 
 /// Parses `/proc/<pid>/smaps_rollup` into byte counts; returns `None` when
 /// `Pss:` is absent (malformed or empty sample).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_smaps_rollup_bytes(raw: &str) -> Option<SmapsRollupSample> {
     let mut pss_kib = None;
     let mut private_clean_kib = 0u64;
     let mut private_dirty_kib = 0u64;
     let mut saw_private = false;
-    let mut anon_kib = None;
 
     for line in raw.lines() {
         let Some((key, rest)) = line.split_once(':') else {
@@ -213,7 +240,6 @@ pub(crate) fn parse_smaps_rollup_bytes(raw: &str) -> Option<SmapsRollupSample> {
                 private_dirty_kib = kib;
                 saw_private = true;
             }
-            "Anonymous" => anon_kib = Some(kib),
             _ => {}
         }
     }
@@ -224,11 +250,11 @@ pub(crate) fn parse_smaps_rollup_bytes(raw: &str) -> Option<SmapsRollupSample> {
             .saturating_add(private_dirty_kib)
             .saturating_mul(1024)
     });
-    let anon_bytes = anon_kib.map(|k| k.saturating_mul(1024));
-    Some(SmapsRollupSample::new(pss_bytes, uss_bytes, anon_bytes))
+    Some(SmapsRollupSample::new(pss_bytes, uss_bytes))
 }
 
 /// Parses a Linux `cgroup v2` relative path (`0::<relpath>`) from `/proc/<pid>/cgroup`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_v2_path(raw: &str) -> Option<String> {
     raw.lines()
         .find_map(|line| line.strip_prefix("0::").map(str::trim))
@@ -237,6 +263,7 @@ pub(crate) fn parse_cgroup_v2_path(raw: &str) -> Option<String> {
 }
 
 /// Parses `inactive_file <bytes>` from Linux `cgroup v2` `memory.stat`.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_cgroup_memory_stat_inactive_file(raw: &str) -> Option<u64> {
     raw.lines().find_map(|line| {
         let mut parts = line.split_whitespace();
@@ -250,6 +277,7 @@ pub(crate) fn parse_cgroup_memory_stat_inactive_file(raw: &str) -> Option<u64> {
 }
 
 /// Computes `cgroup v2` working-set bytes (`memory.current - inactive_file`).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const fn compute_cgroup_working_set_bytes(
     memory_current: u64,
     inactive_file: Option<u64>,
@@ -380,10 +408,10 @@ impl TreeSampleAccumulator {
         };
         match phase {
             Phase::FirstExchange => {
-                self.phases.first_exchange = Some(current);
+                self.phases.first_exchange.get_or_insert(current);
             }
             Phase::FirstDeliveredResult => {
-                self.phases.first_delivered_result = Some(current);
+                self.phases.first_delivered_result.get_or_insert(current);
             }
             Phase::Idle => {
                 self.phases.idle = Some(current);
@@ -399,6 +427,7 @@ impl TreeSampleAccumulator {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn record_cgroup_post_exit(
         &mut self,
         cgroup_peak: Option<u64>,
@@ -425,26 +454,23 @@ impl TreeSampleAccumulator {
 
         let (peak_bytes, metric, working_set_bytes, fallback_metric, fallback_reason) =
             if let Some(pss) = self.peak_sum_pss_bytes {
-                match &self.cgroup_state {
-                    CgroupState::Active => {
-                        let ws = self
-                            .peak_cgroup_working_set_bytes
-                            .or(self.peak_sum_uss_bytes)
-                            .or(Some(pss));
-                        (pss, RssMetric::SumPss, ws, None, None)
-                    }
-                    CgroupState::Unavailable(reason) => {
-                        let ws = self.peak_sum_uss_bytes.or(Some(pss));
-                        (
-                            pss,
-                            RssMetric::SumPss,
-                            ws,
-                            Some(RssMetric::SumPss),
-                            Some(format!(
-                                "rootless cgroup v2 unavailable ({reason}); sampled /proc descendant tree sum_pss without cgroup containment"
-                            )),
-                        )
-                    }
+                if let Some(reason) = self.cgroup_state.unavailable_reason() {
+                    let ws = self.peak_sum_uss_bytes.or(Some(pss));
+                    (
+                        pss,
+                        RssMetric::SumPss,
+                        ws,
+                        Some(RssMetric::SumPss),
+                        Some(format!(
+                            "rootless cgroup v2 unavailable ({reason}); sampled /proc descendant tree sum_pss without cgroup containment"
+                        )),
+                    )
+                } else {
+                    let ws = self
+                        .peak_cgroup_working_set_bytes
+                        .or(self.peak_sum_uss_bytes)
+                        .or(Some(pss));
+                    (pss, RssMetric::SumPss, ws, None, None)
                 }
             } else if let Some(cg_peak) = self.cgroup_peak_bytes {
                 self.invalid_samples = self.invalid_samples.saturating_add(1);
@@ -529,24 +555,27 @@ impl PhaseHandle {
 /// a child such as a keep-alive Daemon never ends by itself.
 pub(crate) fn of(
     command: &mut Command,
+    child_io: ChildIo,
     initial_phase: Phase,
     drive: impl FnOnce(&mut Child, &PhaseHandle) -> Result<()>,
 ) -> Result<Resident> {
     #[cfg(target_os = "linux")]
     {
-        linux::measure_child(command, initial_phase, drive)
+        linux::measure_child(command, child_io, initial_phase, drive)
     }
     #[cfg(target_os = "macos")]
     {
+        apply_child_io(command, child_io);
         macos::measure_child(command, initial_phase, drive)
     }
     #[cfg(target_os = "windows")]
     {
+        apply_child_io(command, child_io);
         windows::measure_child(command, initial_phase, drive)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
-        let _ = (command, initial_phase, drive);
+        let _ = (command, child_io, initial_phase, drive);
         bail!("resident-memory probing is unsupported on this OS")
     }
 }
@@ -572,19 +601,20 @@ fn read_getrusage_max_rss() -> Result<u64> {
 mod linux {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::{File, OpenOptions};
+    use std::io::{PipeReader, PipeWriter, Read as _};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
     use std::path::{Path, PathBuf};
-    use std::process::{Child, Command};
+    use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use anyhow::{Context as _, Result, bail};
 
     use super::{
-        CgroupState, Phase, PhaseHandle, Resident, TickErrors, TreeSampleAccumulator,
-        compute_cgroup_working_set_bytes, parse_cgroup_memory_stat_inactive_file,
+        CgroupState, ChildIo, Phase, PhaseHandle, Resident, TickErrors, TreeSampleAccumulator,
+        apply_child_io, compute_cgroup_working_set_bytes, parse_cgroup_memory_stat_inactive_file,
         parse_cgroup_v2_path, parse_smaps_rollup_bytes, read_getrusage_max_rss,
     };
     use crate::rss::executable;
@@ -596,6 +626,100 @@ mod linux {
     const STEADY_INTERVAL: Duration = Duration::from_millis(5);
 
     static LEAF_COUNTER: AtomicU64 = AtomicU64::new(0);
+    static SYSTEMD_SCOPE_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
+    fn next_leaf_name() -> String {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = LEAF_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("goodfetch-rss-{}-{stamp}-{seq}", std::process::id())
+    }
+
+    pub(super) const fn is_cgroup_attach_fallback_errno(errno: i32) -> bool {
+        matches!(errno, libc::EACCES | libc::EBUSY | libc::EPERM)
+    }
+
+    pub(super) fn read_pre_exec_attach_errno(reader: &mut PipeReader) -> Option<i32> {
+        let mut buf = [0u8; 4];
+        let mut total = 0usize;
+        while total < buf.len() {
+            match reader.read(&mut buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        (total == buf.len()).then(|| i32::from_ne_bytes(buf))
+    }
+
+    fn systemd_user_scope_available() -> bool {
+        *SYSTEMD_SCOPE_AVAILABLE.get_or_init(|| {
+            if !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
+                return false;
+            }
+            Command::new("systemd-run")
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "-p",
+                    "MemoryAccounting=yes",
+                    "--",
+                    "true",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+    }
+
+    pub(super) fn build_systemd_scope_command(
+        command: &Command,
+        unit_name: &str,
+        child_io: ChildIo,
+    ) -> Command {
+        let mut wrapped = Command::new("systemd-run");
+        wrapped.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            &format!("--unit={unit_name}"),
+            "-p",
+            "MemoryAccounting=yes",
+            "--",
+        ]);
+        wrapped.arg(command.get_program());
+        wrapped.args(command.get_args());
+        if let Some(dir) = command.get_current_dir() {
+            wrapped.current_dir(dir);
+        }
+        for (key, value) in command.get_envs() {
+            match value {
+                Some(val) => {
+                    wrapped.env(key, val);
+                }
+                None => {
+                    wrapped.env_remove(key);
+                }
+            }
+        }
+        apply_child_io(&mut wrapped, child_io);
+        wrapped
+    }
+
+    fn discover_scope_cgroup(pid: u32, unit_name: &str) -> Option<PathBuf> {
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        let rel = parse_cgroup_v2_path(&raw)?;
+        if !rel.ends_with(unit_name) {
+            return None;
+        }
+        let full = PathBuf::from(format!("/sys/fs/cgroup{rel}"));
+        full.is_dir().then_some(full)
+    }
 
     struct OwnedCgroup {
         dir: PathBuf,
@@ -603,7 +727,7 @@ mod linux {
     }
 
     impl OwnedCgroup {
-        fn try_create() -> Result<Self, String> {
+        fn try_create(leaf_name: &str) -> Result<Self, String> {
             if !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
                 return Err("cgroup v2 unified hierarchy not mounted".to_owned());
             }
@@ -621,12 +745,6 @@ mod linux {
                 candidates.push(parent.to_path_buf());
             }
 
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-            let seq = LEAF_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let leaf_name = format!("goodfetch-rss-{}-{stamp}-{seq}", std::process::id());
-
             let mut last_reason = String::from("no delegated memory controller found");
             for parent in candidates {
                 let subtree = match std::fs::read_to_string(parent.join("cgroup.subtree_control")) {
@@ -641,7 +759,7 @@ mod linux {
                     last_reason = format!("memory controller not enabled in {}", parent.display());
                     continue;
                 }
-                let leaf = parent.join(&leaf_name);
+                let leaf = parent.join(leaf_name);
                 if let Err(err) = std::fs::create_dir(&leaf) {
                     last_reason = format!("creating {}: {err}", leaf.display());
                     continue;
@@ -693,50 +811,133 @@ mod linux {
         }
     }
 
-    fn attach_cgroup_pre_exec(command: &mut Command, owned_cgroup: &Result<OwnedCgroup, String>) {
-        if let Ok(cg) = owned_cgroup
-            && let Some(procs_file) = &cg.procs_file
-        {
-            let procs_fd = procs_file.as_raw_fd();
-            // SAFETY: `libc::write` on an open fd with a stack byte slice is
-            // async-signal-safe; `procs_file` stays open until after `spawn()`.
-            unsafe {
-                command.pre_exec(move || {
-                    let self_pid = b"0\n";
-                    let written = libc::write(
-                        procs_fd,
-                        self_pid.as_ptr().cast::<libc::c_void>(),
-                        self_pid.len(),
-                    );
-                    if written < 0 {
-                        return Err(std::io::Error::last_os_error());
+    fn attach_cgroup_pre_exec(command: &mut Command, procs_file: &File, err_tx: &PipeWriter) {
+        let procs_fd = procs_file.as_raw_fd();
+        let err_tx_fd = err_tx.as_raw_fd();
+        // SAFETY: `libc::write` and `libc::close` on open fds with stack byte
+        // slices are async-signal-safe; both `procs_file` and `err_tx` stay
+        // open in the parent until after `spawn()`.
+        unsafe {
+            command.pre_exec(move || {
+                let self_pid = b"0\n";
+                let written = libc::write(
+                    procs_fd,
+                    self_pid.as_ptr().cast::<libc::c_void>(),
+                    self_pid.len(),
+                );
+                if written < 0 {
+                    let err = std::io::Error::last_os_error();
+                    let raw = err.raw_os_error().unwrap_or(libc::EIO);
+                    if is_cgroup_attach_fallback_errno(raw) {
+                        let bytes = raw.to_ne_bytes();
+                        let _ = libc::write(
+                            err_tx_fd,
+                            bytes.as_ptr().cast::<libc::c_void>(),
+                            bytes.len(),
+                        );
+                        let _ = libc::close(err_tx_fd);
+                        return Ok(());
                     }
-                    Ok(())
-                });
+                    let _ = libc::close(err_tx_fd);
+                    return Err(err);
+                }
+                let _ = libc::close(err_tx_fd);
+                Ok(())
+            });
+        }
+    }
+
+    struct SpawnedChild {
+        child: Child,
+        owned_cgroup: Option<OwnedCgroup>,
+        scope_unit: Option<Arc<str>>,
+        initial_cgroup_dir: Option<PathBuf>,
+        cgroup_state: CgroupState,
+    }
+
+    fn spawn_measured_child(command: &mut Command, child_io: ChildIo) -> Result<SpawnedChild> {
+        let leaf_name = next_leaf_name();
+        match OwnedCgroup::try_create(&leaf_name) {
+            Ok(mut cg) => {
+                apply_child_io(command, child_io);
+                let (mut err_rx, err_tx) =
+                    std::io::pipe().context("creating cgroup attach status pipe")?;
+                if let Some(procs_file) = &cg.procs_file {
+                    attach_cgroup_pre_exec(command, procs_file, &err_tx);
+                }
+                let child = command.spawn().context("starting the measured command")?;
+                // Drop parent handles once the child has spawned so the status
+                // pipe reaches EOF immediately.
+                drop(cg.procs_file.take());
+                drop(err_tx);
+                if let Some(errno) = read_pre_exec_attach_errno(&mut err_rx) {
+                    let os_err = std::io::Error::from_raw_os_error(errno);
+                    drop(cg);
+                    Ok(SpawnedChild {
+                        child,
+                        owned_cgroup: None,
+                        scope_unit: None,
+                        initial_cgroup_dir: None,
+                        cgroup_state: CgroupState::Unavailable(format!(
+                            "cgroup.procs pre_exec attach failed: {os_err}"
+                        )),
+                    })
+                } else {
+                    let dir = cg.dir.clone();
+                    Ok(SpawnedChild {
+                        child,
+                        owned_cgroup: Some(cg),
+                        scope_unit: None,
+                        initial_cgroup_dir: Some(dir),
+                        cgroup_state: CgroupState::Active,
+                    })
+                }
+            }
+            Err(direct_reason) => {
+                if systemd_user_scope_available() {
+                    let unit_name = format!("{leaf_name}.scope");
+                    let mut wrapped = build_systemd_scope_command(command, &unit_name, child_io);
+                    let child = wrapped
+                        .spawn()
+                        .context("starting the measured command in systemd user scope")?;
+                    Ok(SpawnedChild {
+                        child,
+                        owned_cgroup: None,
+                        scope_unit: Some(Arc::<str>::from(unit_name)),
+                        initial_cgroup_dir: None,
+                        cgroup_state: CgroupState::Active,
+                    })
+                } else {
+                    apply_child_io(command, child_io);
+                    let child = command.spawn().context("starting the measured command")?;
+                    Ok(SpawnedChild {
+                        child,
+                        owned_cgroup: None,
+                        scope_unit: None,
+                        initial_cgroup_dir: None,
+                        cgroup_state: CgroupState::Unavailable(direct_reason),
+                    })
+                }
             }
         }
     }
 
     pub(super) fn measure_child(
         command: &mut Command,
+        child_io: ChildIo,
         initial_phase: Phase,
         drive: impl FnOnce(&mut Child, &PhaseHandle) -> Result<()>,
     ) -> Result<Resident> {
-        let mut owned_cgroup = OwnedCgroup::try_create();
-        attach_cgroup_pre_exec(command, &owned_cgroup);
-
-        let mut child = command.spawn().context("starting the measured command")?;
-        if let Ok(cg) = &mut owned_cgroup {
-            // Drop parent handle to `cgroup.procs` once the child has spawned.
-            drop(cg.procs_file.take());
-        }
+        let SpawnedChild {
+            mut child,
+            owned_cgroup,
+            scope_unit,
+            initial_cgroup_dir,
+            cgroup_state,
+        } = spawn_measured_child(command, child_io)?;
 
         let root_pid = child.id();
-        let cgroup_dir = owned_cgroup.as_ref().ok().map(|cg| cg.dir.clone());
-        let cgroup_state = match &owned_cgroup {
-            Ok(_) => CgroupState::Active,
-            Err(reason) => CgroupState::Unavailable(reason.clone()),
-        };
+        let shared_cgroup_dir = Arc::new(Mutex::new(initial_cgroup_dir));
 
         let acc = Arc::new(Mutex::new({
             let mut a = TreeSampleAccumulator::new(root_pid, cgroup_state);
@@ -748,11 +949,12 @@ mod linux {
 
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let sampler_acc = Arc::clone(&acc);
-        let sampler_cg = cgroup_dir.clone();
+        let sampler_cg = Arc::clone(&shared_cgroup_dir);
+        let sampler_unit = scope_unit.clone();
         let sampler_thread = std::thread::spawn(move || {
             let started = Instant::now();
             loop {
-                sample_once(root_pid, sampler_cg.as_deref(), &sampler_acc);
+                sample_once(root_pid, sampler_unit.as_deref(), &sampler_cg, &sampler_acc);
                 let interval = if started.elapsed() < FAST_WINDOW {
                     FAST_INTERVAL
                 } else {
@@ -766,13 +968,14 @@ mod linux {
         });
 
         let mark_acc = Arc::clone(&acc);
-        let mark_cg = cgroup_dir.clone();
+        let mark_cg = Arc::clone(&shared_cgroup_dir);
+        let mark_unit = scope_unit.clone();
         let phase_handle = PhaseHandle {
             on_mark: Box::new(move |phase| {
                 if let Ok(mut guard) = mark_acc.lock() {
                     guard.set_active_phase(phase);
                 }
-                sample_once(root_pid, mark_cg.as_deref(), &mark_acc);
+                sample_once(root_pid, mark_unit.as_deref(), &mark_cg, &mark_acc);
                 if let Ok(mut guard) = mark_acc.lock() {
                     guard.mark_phase(phase);
                 }
@@ -782,8 +985,12 @@ mod linux {
         let driven = drive(&mut child, &phase_handle);
         drop(phase_handle);
         if driven.is_err() {
-            if let Ok(cg) = &owned_cgroup {
+            if let Some(cg) = &owned_cgroup {
                 cg.kill_all();
+            } else if let Ok(guard) = shared_cgroup_dir.lock()
+                && let Some(dir) = guard.as_ref()
+            {
+                let _ = std::fs::write(dir.join("cgroup.kill"), b"1");
             }
             let _ = child.kill();
         }
@@ -793,8 +1000,12 @@ mod linux {
         let _ = sampler_thread.join();
         let executable_bytes = exec_sampler.finish();
 
-        // Read final cgroup v2 counters while the owned leaf cgroup is still open.
-        if let Some(cg) = &cgroup_dir {
+        // Read final cgroup v2 counters while the leaf/scope cgroup is still open.
+        let final_cgroup_dir = shared_cgroup_dir
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(cg) = &final_cgroup_dir {
             let final_peak = read_cgroup_u64(cg, "memory.peak");
             let final_ws = read_cgroup_working_set(cg);
             if let Ok(mut guard) = acc.lock() {
@@ -819,9 +1030,33 @@ mod linux {
         Ok(acc.finalize(executable_bytes, rusage_fallback))
     }
 
-    fn sample_once(root_pid: u32, cgroup_dir: Option<&Path>, acc: &Mutex<TreeSampleAccumulator>) {
+    fn resolve_live_cgroup_dir(
+        root_pid: u32,
+        scope_unit: Option<&str>,
+        shared_cgroup_dir: &Mutex<Option<PathBuf>>,
+    ) -> Option<PathBuf> {
+        if let Ok(guard) = shared_cgroup_dir.lock()
+            && let Some(dir) = guard.as_ref()
+        {
+            return Some(dir.clone());
+        }
+        let unit_name = scope_unit?;
+        let discovered = discover_scope_cgroup(root_pid, unit_name)?;
+        if let Ok(mut guard) = shared_cgroup_dir.lock() {
+            *guard = Some(discovered.clone());
+        }
+        Some(discovered)
+    }
+
+    fn sample_once(
+        root_pid: u32,
+        scope_unit: Option<&str>,
+        shared_cgroup_dir: &Mutex<Option<PathBuf>>,
+        acc: &Mutex<TreeSampleAccumulator>,
+    ) {
+        let cgroup_dir = resolve_live_cgroup_dir(root_pid, scope_unit, shared_cgroup_dir);
         let mut pid_set = BTreeSet::new();
-        if let Some(cg) = cgroup_dir {
+        if let Some(cg) = cgroup_dir.as_deref() {
             for pid in read_cgroup_pids(cg) {
                 pid_set.insert(pid);
             }
@@ -850,8 +1085,10 @@ mod linux {
             }
         }
 
-        let cgroup_ws = cgroup_dir.and_then(read_cgroup_working_set);
-        let cgroup_peak = cgroup_dir.and_then(|cg| read_cgroup_u64(cg, "memory.peak"));
+        let cgroup_ws = cgroup_dir.as_deref().and_then(read_cgroup_working_set);
+        let cgroup_peak = cgroup_dir
+            .as_deref()
+            .and_then(|cg| read_cgroup_u64(cg, "memory.peak"));
 
         if let Ok(mut guard) = acc.lock() {
             let phase = guard.active_phase;
@@ -1073,7 +1310,7 @@ mod macos {
         let mut per_pid = Vec::with_capacity(pids.len());
         for pid in pids {
             if let Some(fp) = read_pid_phys_footprint(pid) {
-                per_pid.push((pid, SmapsRollupSample::new(fp, Some(fp), None)));
+                per_pid.push((pid, SmapsRollupSample::new(fp, Some(fp))));
             }
         }
         if let Ok(mut guard) = acc.lock() {
@@ -1262,7 +1499,7 @@ mod windows {
         let mut per_pid = Vec::with_capacity(pids.len());
         for pid in pids {
             if let Some(ws) = read_pid_working_set(pid) {
-                per_pid.push((pid, SmapsRollupSample::new(ws, Some(ws), None)));
+                per_pid.push((pid, SmapsRollupSample::new(ws, Some(ws))));
             }
         }
         if let Ok(mut guard) = acc.lock() {
@@ -1355,7 +1592,6 @@ Anonymous:         10240 kB
         let sample = parse_smaps_rollup_bytes(valid).expect("valid smaps_rollup parses");
         assert_eq!(sample.pss, 16_384 * 1024);
         assert_eq!(sample.uss, Some(12_288 * 1024));
-        assert_eq!(sample.anon, Some(10_240 * 1024));
 
         let missing_pss = "Rss: 4096 kB\nAnonymous: 2048 kB\n";
         assert!(
@@ -1493,7 +1729,7 @@ Anonymous:         10240 kB
         );
         partial.record_tick(
             Phase::Workload,
-            &[(100, SmapsRollupSample::new(12 * MIB, Some(10 * MIB), None))],
+            &[(100, SmapsRollupSample::new(12 * MIB, Some(10 * MIB)))],
             None,
             None,
             TickErrors {
@@ -1519,5 +1755,100 @@ Anonymous:         10240 kB
             invalid_reason.contains("permission_denied") && invalid_reason.contains("malformed"),
             "expected denied+malformed disclosure, got {invalid_reason:?}"
         );
+    }
+
+    #[test]
+    fn first_delivered_result_phase_is_not_overwritten_by_later_mark() {
+        let mut acc = TreeSampleAccumulator::new(100, CgroupState::Active);
+
+        acc.record_tick(
+            Phase::FirstDeliveredResult,
+            &[(100, SmapsRollupSample::pss_only(14 * MIB))],
+            Some(15 * MIB),
+            Some(15 * MIB),
+            TickErrors::default(),
+        );
+        acc.mark_phase(Phase::FirstDeliveredResult);
+
+        // Simulate end-of-crawl peak memory followed by a stray second mark.
+        acc.record_tick(
+            Phase::Workload,
+            &[(100, SmapsRollupSample::pss_only(56 * MIB))],
+            Some(58 * MIB),
+            Some(60 * MIB),
+            TickErrors::default(),
+        );
+        acc.mark_phase(Phase::FirstDeliveredResult);
+
+        let resident = acc.finalize(None, None);
+        assert_eq!(
+            resident.phases.first_delivered_result,
+            Some(14 * MIB),
+            "subsequent FirstDeliveredResult mark must not overwrite the first measurement"
+        );
+        assert_eq!(resident.phases.workload_peak, Some(56 * MIB));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pre_exec_attach_fallback_and_systemd_scope_command_preserve_contract() {
+        use std::io::Write as _;
+
+        assert!(linux::is_cgroup_attach_fallback_errno(libc::EACCES));
+        assert!(linux::is_cgroup_attach_fallback_errno(libc::EBUSY));
+        assert!(linux::is_cgroup_attach_fallback_errno(libc::EPERM));
+        assert!(!linux::is_cgroup_attach_fallback_errno(libc::ENOENT));
+
+        let (mut rx, mut tx) = std::io::pipe().expect("invariant: status pipe");
+        tx.write_all(&libc::EACCES.to_ne_bytes())
+            .expect("invariant: write errno");
+        drop(tx);
+        assert_eq!(
+            linux::read_pre_exec_attach_errno(&mut rx),
+            Some(libc::EACCES)
+        );
+
+        let (mut ok_rx, ok_tx) = std::io::pipe().expect("invariant: status pipe");
+        drop(ok_tx);
+        assert_eq!(linux::read_pre_exec_attach_errno(&mut ok_rx), None);
+
+        let mut original = Command::new("/usr/bin/env");
+        original
+            .args(["--", "true"])
+            .current_dir("/tmp")
+            .env("GOODFETCH_TEST_KEEP", "1")
+            .env_remove("GOODFETCH_TEST_DROP");
+        let wrapped =
+            linux::build_systemd_scope_command(&original, "goodfetch-test.scope", ChildIo::Piped);
+        assert_eq!(wrapped.get_program(), "systemd-run");
+        let args: Vec<&str> = wrapped
+            .get_args()
+            .map(|a| a.to_str().expect("utf-8 arg"))
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--unit=goodfetch-test.scope",
+                "-p",
+                "MemoryAccounting=yes",
+                "--",
+                "/usr/bin/env",
+                "--",
+                "true",
+            ]
+        );
+        assert_eq!(
+            wrapped.get_current_dir(),
+            Some(std::path::Path::new("/tmp"))
+        );
+        let envs: Vec<_> = wrapped.get_envs().collect();
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("GOODFETCH_TEST_KEEP"),
+            Some(std::ffi::OsStr::new("1"))
+        )));
+        assert!(envs.contains(&(std::ffi::OsStr::new("GOODFETCH_TEST_DROP"), None)));
     }
 }

@@ -197,14 +197,16 @@ impl Client {
 
     /// Sends the call `id` and reads until its reply, marking
     /// `Phase::FirstDeliveredResult` on the first crawl progress/result
-    /// notification observed before the final reply.
+    /// notification observed before the final reply. Returns `(result,
+    /// saw_first_result)` so callers only emit a fallback mark when the engine
+    /// sent no notifications before replying.
     fn call_observing_notifications(
         &mut self,
         id: &str,
         method: &str,
         params: &Value,
         on_phase: &mut dyn FnMut(Phase),
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         let mut saw_first_result = false;
         loop {
@@ -216,7 +218,7 @@ impl Client {
                 if message.get("error").is_some() {
                     bail!("{method} failed: {message}");
                 }
-                return Ok(message["result"].clone());
+                return Ok((message["result"].clone(), saw_first_result));
             }
             if !saw_first_result && message.get("method").is_some() {
                 saw_first_result = true;
@@ -289,13 +291,15 @@ pub(crate) fn crawl(
             "settings": run_settings,
         }),
     )?;
-    let report = engine.call_observing_notifications(
+    let (report, saw_first_result) = engine.call_observing_notifications(
         "finish",
         "run.finish",
         &json!({ "run_id": "crawl" }),
         on_phase,
     )?;
-    on_phase(Phase::FirstDeliveredResult);
+    if !saw_first_result {
+        on_phase(Phase::FirstDeliveredResult);
+    }
     if report["lifecycle"] != "finished" || report["completeness"] != "complete" {
         bail!("Foxhound's crawl did not finish complete: {report}");
     }

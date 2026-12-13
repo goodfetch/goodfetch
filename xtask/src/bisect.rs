@@ -1339,6 +1339,65 @@ struct FlakeFilterSummary {
     inconclusive_reason: Option<String>,
 }
 
+enum FlakeFilterOutcome {
+    Early(Box<TriageReport>),
+    Proceed(FlakeFilterSummary),
+}
+
+fn evaluate_flake_filter(
+    arguments: &T3TriageArguments,
+    test: &TestId,
+    count: u32,
+    root: &Path,
+    environment: &Environment,
+    phase_env: Option<&PhaseEnv>,
+) -> Result<FlakeFilterOutcome> {
+    let summary = run_flake_filter(arguments, test, root, environment, phase_env)?;
+    if summary.inconclusive > 0 {
+        return Ok(FlakeFilterOutcome::Early(Box::new(inconclusive_report(
+            arguments.runner,
+            test,
+            count,
+            summary.passed,
+            summary.failed,
+            summary.inconclusive,
+            summary.inconclusive_reason,
+        ))));
+    }
+    if summary.passed == count {
+        let has_flake_history =
+            has_same_tree_flake_history(root, arguments.runner, test, environment);
+        return Ok(FlakeFilterOutcome::Early(Box::new(not_reproduced_report(
+            arguments.runner,
+            test,
+            count,
+            summary.passed,
+            summary.failed,
+            has_flake_history,
+        ))));
+    }
+    if summary.passed > 0 {
+        return Ok(FlakeFilterOutcome::Early(Box::new(flaky_report(
+            arguments,
+            test,
+            count,
+            summary.passed,
+            summary.failed,
+            environment,
+        )?)));
+    }
+    if arguments.no_bisect {
+        return Ok(FlakeFilterOutcome::Early(Box::new(no_bisect_report(
+            arguments,
+            test,
+            count,
+            summary.passed,
+            summary.failed,
+        ))));
+    }
+    Ok(FlakeFilterOutcome::Proceed(summary))
+}
+
 fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Result<TriageReport> {
     if let Some(reason) = vitest_unhandled_error_reason(arguments.runner, &arguments.test_id) {
         return Ok(non_replayable_report(
@@ -1355,9 +1414,17 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
         None => None,
     };
 
-    let summary = if arguments.bisect_mode == BisectMode::Facf && !arguments.no_bisect {
-        // In FACF mode, the Bayesian noisy bisector itself evaluates noise
-        // across `good..=bad` rather than short-circuiting on a 5x HEAD filter.
+    let state_path = resolve_t3_state_path(root, arguments, environment);
+    let facf_good_commit = if arguments.bisect_mode == BisectMode::Facf && !arguments.no_bisect {
+        resolve_good_commit(root, arguments, &state_path)?
+    } else {
+        None
+    };
+
+    let summary = if facf_good_commit.is_some() {
+        // In FACF mode with a known-good anchor, the Bayesian noisy bisector
+        // itself evaluates noise across `good..=bad` rather than
+        // short-circuiting on a 5x HEAD filter.
         FlakeFilterSummary {
             passed: 0,
             failed: 0,
@@ -1365,55 +1432,25 @@ fn triage_one(arguments: &T3TriageArguments, environment: &Environment) -> Resul
             inconclusive_reason: None,
         }
     } else {
-        let summary = run_flake_filter(arguments, &test, root, environment, phase_env.as_ref())?;
-        if summary.inconclusive > 0 {
-            return Ok(inconclusive_report(
-                arguments.runner,
-                &test,
-                count,
-                summary.passed,
-                summary.failed,
-                summary.inconclusive,
-                summary.inconclusive_reason,
-            ));
+        match evaluate_flake_filter(
+            arguments,
+            &test,
+            count,
+            root,
+            environment,
+            phase_env.as_ref(),
+        )? {
+            FlakeFilterOutcome::Early(report) => return Ok(*report),
+            FlakeFilterOutcome::Proceed(summary) => summary,
         }
-        if summary.passed == count {
-            let has_flake_history =
-                has_same_tree_flake_history(root, arguments.runner, &test, environment);
-            return Ok(not_reproduced_report(
-                arguments.runner,
-                &test,
-                count,
-                summary.passed,
-                summary.failed,
-                has_flake_history,
-            ));
-        }
-        if summary.passed > 0 {
-            return flaky_report(
-                arguments,
-                &test,
-                count,
-                summary.passed,
-                summary.failed,
-                environment,
-            );
-        }
-        if arguments.no_bisect {
-            return Ok(no_bisect_report(
-                arguments,
-                &test,
-                count,
-                summary.passed,
-                summary.failed,
-            ));
-        }
-        summary
     };
 
     let bad_commit = git::commit(root, &arguments.bad)?;
-    let state_path = resolve_t3_state_path(root, arguments, environment);
-    let good_commit = resolve_good_commit(root, arguments, &state_path)?;
+    let good_commit = match facf_good_commit {
+        Some(commit) => Some(commit),
+        None if arguments.bisect_mode == BisectMode::Facf => None,
+        None => resolve_good_commit(root, arguments, &state_path)?,
+    };
     let Some(good_commit) = good_commit else {
         return Ok(bisect_unavailable_report(
             arguments,
@@ -3511,5 +3548,80 @@ mod tests {
                 panic!("expected culprit 8 after skipping 5..=6, got {other:?}")
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn facf_mode_runs_flake_filter_when_good_commit_is_absent() {
+        let repo = tempfile::tempdir().expect("invariant: tempdir");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .expect("invariant: git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.path().join("README.md"), "init\n").expect("invariant: write");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let records = repo.path().join("records");
+        std::fs::create_dir_all(&records).expect("invariant: records dir");
+        std::fs::write(
+            records.join("t3-state.json"),
+            r#"{"last_green_commit": null}"#,
+        )
+        .expect("invariant: write t3-state.json");
+
+        let mut env = Environment::of(&[]);
+        env.root = repo.path().to_path_buf();
+
+        let make_args = |cmd: &str| super::T3TriageArguments {
+            runner: Runner::Nextest,
+            test_id: "xtask::unit example::test_case".to_owned(),
+            good: None,
+            bad: "HEAD".to_owned(),
+            records: Some(records.clone()),
+            count: std::num::NonZeroU32::new(3).expect("invariant: 3 > 0"),
+            cargo_profile: None,
+            test_command: Some(cmd.to_owned()),
+            phase_env: None,
+            simulation_seed: None,
+            test_seed: None,
+            swarm_t3: false,
+            no_bisect: false,
+            bisect_mode: super::BisectMode::Facf,
+            facf_error_rate: super::DEFAULT_FACF_ERROR_RATE,
+            facf_confidence: super::DEFAULT_FACF_CONFIDENCE,
+            facf_null_confidence: super::DEFAULT_FACF_NULL_CONFIDENCE,
+            facf_max_probes: super::DEFAULT_FACF_MAX_PROBES,
+            profile_dir: None,
+            samply_bin: None,
+            no_samply: true,
+            require_replay_junit: false,
+            severity: super::FailureSeverity::Normal,
+            local_only: true,
+            json: false,
+            github: crate::github::Arguments {
+                repository: "goodfetch/goodfetch".to_owned(),
+                api_url: crate::github::API_URL.to_owned(),
+            },
+        };
+
+        // Case 1: Passing test with null last_green_commit classifies as NotReproduced, not BisectUnavailable.
+        let passed = super::triage_one(&make_args("true"), &env).expect("triage_one pass");
+        assert_eq!(passed.outcome, TriageOutcome::NotReproduced);
+        assert_eq!(passed.passed, 3);
+        assert_eq!(passed.failed, 0);
+
+        // Case 2: Consistently failing test with null last_green_commit records real replay counts before BisectUnavailable.
+        let failed = super::triage_one(&make_args("false"), &env).expect("triage_one fail");
+        assert_eq!(failed.outcome, TriageOutcome::BisectUnavailable);
+        assert_eq!(failed.passed, 0);
+        assert_eq!(failed.failed, 3);
     }
 }

@@ -572,7 +572,7 @@ fn run_drift_scan(
             &host_identity_hard,
             &fingerprint,
         )?;
-        checkpoints.extend(extra);
+        checkpoint_series::extend_deduplicated(&mut checkpoints, extra);
     }
     let report = checkpoint_series::scan_with(&checkpoints, options)?;
     if json {

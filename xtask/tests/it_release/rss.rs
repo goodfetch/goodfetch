@@ -1010,13 +1010,91 @@ fn linux_rootless_cgroup_v2_probe_captures_forked_child_sum_pss_and_distinguishe
         "expected working-set-bytes >= 48 MiB, got {working_set}\n{}",
         outcome.stdout
     );
-    if let Some(cgroup_peak) = probed(&outcome, "cgroup-peak-bytes") {
+    if host_has_delegated_cgroup_v2() {
+        let cgroup_peak = probed(&outcome, "cgroup-peak-bytes").unwrap_or_else(|| {
+            panic!(
+                "delegated cgroup v2 is available on this host, so cgroup-peak-bytes must be present:\n{}",
+                outcome.stdout
+            )
+        });
         assert!(
             cgroup_peak >= child_peak,
             "expected cgroup-peak-bytes ({cgroup_peak}) >= child-peak-bytes ({child_peak})\n{}",
             outcome.stdout
         );
+        assert_eq!(
+            probed_str(&outcome, "fallback-metric"),
+            None,
+            "delegated cgroup v2 probe must not silently fall back:\n{}",
+            outcome.stdout
+        );
+        assert_eq!(
+            probed_str(&outcome, "fallback-reason"),
+            None,
+            "delegated cgroup v2 probe must not report fallback-reason:\n{}",
+            outcome.stdout
+        );
+    } else {
+        assert_eq!(
+            probed_str(&outcome, "fallback-metric"),
+            Some("sum_pss"),
+            "without delegated cgroup v2, probe must disclose fallback-metric=sum_pss:\n{}",
+            outcome.stdout
+        );
+        assert!(
+            probed_str(&outcome, "fallback-reason").is_some(),
+            "without delegated cgroup v2, probe must disclose fallback-reason:\n{}",
+            outcome.stdout
+        );
     }
+}
+
+#[cfg(target_os = "linux")]
+fn host_has_delegated_cgroup_v2() -> bool {
+    if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
+        return false;
+    }
+    if let Ok(raw) = std::fs::read_to_string("/proc/self/cgroup")
+        && let Some(rel) = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("0::").map(str::trim))
+            .filter(|p| !p.is_empty())
+    {
+        let self_dir = std::path::PathBuf::from(format!("/sys/fs/cgroup{rel}"));
+        let mut dirs = vec![self_dir.clone()];
+        if let Some(parent) = self_dir.parent()
+            && parent.starts_with("/sys/fs/cgroup")
+            && parent != std::path::Path::new("/sys/fs/cgroup")
+        {
+            dirs.push(parent.to_path_buf());
+        }
+        for dir in dirs {
+            if std::fs::read_to_string(dir.join("cgroup.subtree_control"))
+                .is_ok_and(|s| s.split_whitespace().any(|c| c == "memory"))
+            {
+                let probe_dir = dir.join(format!("goodfetch-it-probe-{}", std::process::id()));
+                if std::fs::create_dir(&probe_dir).is_ok() {
+                    let _ = std::fs::remove_dir(&probe_dir);
+                    return true;
+                }
+            }
+        }
+    }
+    std::process::Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "-p",
+            "MemoryAccounting=yes",
+            "--",
+            "true",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(unix)]

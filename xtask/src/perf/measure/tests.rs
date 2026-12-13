@@ -108,21 +108,39 @@ fn size_limit_fails_closed_on_nonzero_ceiling_breach_without_symlinks() {
         "#!/bin/sh\nprintf '[{\"name\":\"collie-client\",\"passed\":false,\"size\":90000,\"sizeLimit\":83968}]\\n'\nexit 1\n",
     );
 
+    let (size_base, size_head, _, _) = measure_head_base_aux_reports(
+        &root,
+        &base,
+        &out,
+        crate::perf::bundle::measure_with_node_path,
+    )
+    .expect("ceiling breach collects JSON so compare() enforces head ceilings after cleanup");
+    let head_report = size_head.expect("head size-limit report written");
+    assert!(size_base.is_some(), "base size-limit report written");
+    let failed = crate::perf::bundle::failed_entries(&head_report).expect("read failed entries");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].name, "collie-client");
+    assert_eq!(failed[0].size, 90_000);
+    assert!(
+        std::fs::symlink_metadata(base.join("node_modules")).is_err(),
+        "zero node_modules symlinks may be created even on failure"
+    );
+
+    // Non-zero exit without any breached entry must still fail closed immediately.
+    write_fake_size_limit(
+        &root,
+        "#!/bin/sh\nprintf '[{\"name\":\"collie-client\",\"passed\":true,\"size\":40000,\"sizeLimit\":83968}]\\n'\nexit 1\n",
+    );
     let err = measure_head_base_aux_reports(
         &root,
         &base,
         &out,
         crate::perf::bundle::measure_with_node_path,
     )
-    .expect_err("non-zero size-limit ceiling breach must fail closed");
-    let message = err.to_string();
+    .expect_err("non-zero size-limit exit without breached entries must fail closed");
     assert!(
-        message.contains("collie-client") && message.contains("90000"),
-        "unexpected error message: {message}"
-    );
-    assert!(
-        std::fs::symlink_metadata(base.join("node_modules")).is_err(),
-        "zero node_modules symlinks may be created even on failure"
+        err.to_string().contains("exited non-zero"),
+        "unexpected error message: {err}"
     );
 }
 

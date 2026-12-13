@@ -126,7 +126,7 @@ pub(crate) struct Environment {
     /// Whether `GOODFETCH_LAZYFS` names a LazyFS build, as `just
     /// lazyfs-test` sets it on Linux.
     pub(crate) lazyfs: bool,
-    /// `GOODFETCH_TEST_TOOLS`, when set and non-empty: path to the test tool
+    /// `GOODFETCH_TEST_TOOLS`, when set and non-blank: path to the test tool
     /// manifest.
     pub(crate) test_tools: Option<PathBuf>,
     /// `GOODFETCH_COUNTS_CALLGRIND_AT_ONCE`, as given: the cap on the
@@ -202,9 +202,7 @@ impl Environment {
                 .filter(|token| !token.is_empty())
                 .map(SecretToken),
             lazyfs: variable("GOODFETCH_LAZYFS").is_some(),
-            test_tools: variable("GOODFETCH_TEST_TOOLS")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from),
+            test_tools: trimmed_path(variable("GOODFETCH_TEST_TOOLS")),
             callgrind_at_once: variable(CALLGRIND_AT_ONCE_VARIABLE),
             release_size_report: variable("GOODFETCH_RELEASE_SIZE_REPORT")
                 .filter(|value| !value.is_empty())
@@ -307,6 +305,18 @@ impl Environment {
     }
 }
 
+/// Parses an optional path environment variable, trimming whitespace on UTF-8
+/// values and treating empty or whitespace-only values as unset.
+fn trimmed_path(value: Option<OsString>) -> Option<PathBuf> {
+    value.and_then(|value| match value.into_string() {
+        Ok(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        }
+        Err(os) => (!os.is_empty()).then(|| PathBuf::from(os)),
+    })
+}
+
 /// Whether `name` is a Goodfetch variable.
 fn is_goodfetch(name: &OsStr) -> bool {
     name.to_string_lossy().starts_with("GOODFETCH_")
@@ -354,5 +364,34 @@ pub(crate) fn read_mem_available_gib() -> Option<u64> {
     #[cfg(not(target_os = "linux"))]
     {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tools_env_trims_whitespace_and_treats_blank_as_unset() {
+        for blank in ["", "   ", "\t\n "] {
+            let env = Environment::of(&[(
+                OsString::from("GOODFETCH_TEST_TOOLS"),
+                OsString::from(blank),
+            )]);
+            assert!(
+                env.test_tools.is_none(),
+                "expected blank GOODFETCH_TEST_TOOLS {blank:?} to be treated as unset, got {:?}",
+                env.test_tools
+            );
+        }
+
+        let padded = Environment::of(&[(
+            OsString::from("GOODFETCH_TEST_TOOLS"),
+            OsString::from("  custom/test-tools.json \n"),
+        )]);
+        assert_eq!(
+            padded.test_tools.as_deref(),
+            Some(Path::new("custom/test-tools.json"))
+        );
     }
 }

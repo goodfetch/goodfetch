@@ -5,11 +5,15 @@
 //! `#[ignore = "on-demand benchmark"]` so neither PR merge gates (`T1`/`T2`)
 //! nor `nextest-t3` run them un-isolated, while `xtask nextest-parity` stays
 //! intact.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "xtask is synchronous; the blocking-fs and process bans target async crates (STYLE.md)"
+)]
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 
 use crate::child_cargo;
 use crate::environment::Environment;
@@ -82,6 +86,7 @@ struct Plan {
     required_tools: &'static [Tool],
     test_tools_manifest: PathBuf,
     build_test_tools: bool,
+    report_path: Option<PathBuf>,
     env_vars: Vec<(String, String)>,
 }
 
@@ -102,41 +107,44 @@ impl Plan {
             "GOODFETCH_TEST_TOOLS".to_owned(),
             test_tools_manifest.display().to_string(),
         )];
+        let report_path = command_report_path(command)
+            .map(|report| resolve_path(report, base_dir))
+            .transpose()?;
         let (package, test_target, test_name, required_tools, extra_env) = match command {
             Command::Collie(args) => (
                 "goodfetch-collie",
                 "it",
                 "browser::soak::collie_browser_soak",
                 &[Tool::ProvingGround][..],
-                soak_env_vars(args, base_dir)?,
+                soak_env_vars(args, report_path.as_deref()),
             ),
             Command::Foxhound(args) => (
                 "goodfetch-foxhound",
                 "it",
                 "soak::foxhound_disk_soak",
                 &[Tool::ProvingGround][..],
-                soak_env_vars(args, base_dir)?,
+                soak_env_vars(args, report_path.as_deref()),
             ),
-            Command::Resume1m(args) => (
+            Command::Resume1m(_args) => (
                 "goodfetch-foxhound",
                 "it",
                 "soak::resume_1m_urls_benchmark",
                 &[Tool::ProvingGround][..],
-                benchmark_env_vars(args, base_dir)?,
+                benchmark_env_vars(report_path.as_deref()),
             ),
-            Command::Usl(args) => (
+            Command::Usl(_args) => (
                 "goodfetch-partitioned-crawl",
                 "usl_sweep",
                 "usl_sweep_1_2_4_8_partitions_across_link_skew",
                 &[Tool::Foxhound, Tool::ProvingGround][..],
-                benchmark_env_vars(args, base_dir)?,
+                benchmark_env_vars(report_path.as_deref()),
             ),
-            Command::Recipes(args) => (
+            Command::Recipes(_args) => (
                 "goodfetch-foxhound",
                 "it",
                 "soak::shipped_recipes_benchmark",
                 &[Tool::ProvingGround][..],
-                benchmark_env_vars(args, base_dir)?,
+                benchmark_env_vars(report_path.as_deref()),
             ),
         };
         env_vars.extend(extra_env);
@@ -147,6 +155,7 @@ impl Plan {
             required_tools,
             test_tools_manifest,
             build_test_tools,
+            report_path,
             env_vars,
         })
     }
@@ -176,7 +185,16 @@ fn resolve_path(path: &Path, base_dir: &Path) -> Result<PathBuf> {
         .with_context(|| format!("resolving path {}", path.display()))
 }
 
-fn soak_env_vars(args: &SoakArgs, base_dir: &Path) -> Result<Vec<(String, String)>> {
+fn command_report_path(command: &Command) -> Option<&Path> {
+    match command {
+        Command::Collie(args) | Command::Foxhound(args) => args.report.as_deref(),
+        Command::Resume1m(args) | Command::Usl(args) | Command::Recipes(args) => {
+            args.report.as_deref()
+        }
+    }
+}
+
+fn soak_env_vars(args: &SoakArgs, report_path: Option<&Path>) -> Vec<(String, String)> {
     let mut vars = Vec::new();
     if let Some(secs) = args.duration_secs {
         vars.push(("GOODFETCH_SOAK_DURATION_SECS".to_owned(), secs.to_string()));
@@ -190,26 +208,83 @@ fn soak_env_vars(args: &SoakArgs, base_dir: &Path) -> Result<Vec<(String, String
             warmup.to_string(),
         ));
     }
-    if let Some(report) = &args.report {
-        let resolved = resolve_path(report, base_dir)?;
+    if let Some(report) = report_path {
         vars.push((
             "GOODFETCH_SOAK_REPORT_PATH".to_owned(),
-            resolved.display().to_string(),
+            report.display().to_string(),
         ));
     }
-    Ok(vars)
+    vars
 }
 
-fn benchmark_env_vars(args: &BenchmarkArgs, base_dir: &Path) -> Result<Vec<(String, String)>> {
+fn benchmark_env_vars(report_path: Option<&Path>) -> Vec<(String, String)> {
     let mut vars = Vec::new();
-    if let Some(report) = &args.report {
-        let resolved = resolve_path(report, base_dir)?;
+    if let Some(report) = report_path {
         vars.push((
             "GOODFETCH_BENCH_REPORT_PATH".to_owned(),
-            resolved.display().to_string(),
+            report.display().to_string(),
         ));
     }
-    Ok(vars)
+    vars
+}
+
+fn validate_test_tools_manifest(manifest_path: &Path, required_tools: &[Tool]) -> Result<()> {
+    let manifest = test_tools::ToolManifest::read(manifest_path).with_context(|| {
+        format!(
+            "invalid GOODFETCH_TEST_TOOLS manifest {}",
+            manifest_path.display()
+        )
+    })?;
+    for &tool in required_tools {
+        let executable = manifest.path(tool).with_context(|| {
+            format!(
+                "GOODFETCH_TEST_TOOLS manifest {} is missing required tool",
+                manifest_path.display()
+            )
+        })?;
+        let metadata = std::fs::metadata(executable).with_context(|| {
+            format!(
+                "GOODFETCH_TEST_TOOLS manifest {} points to missing executable {}",
+                manifest_path.display(),
+                executable.display()
+            )
+        })?;
+        if !metadata.is_file() {
+            bail!(
+                "GOODFETCH_TEST_TOOLS manifest {} entry {} is not a file",
+                manifest_path.display(),
+                executable.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                bail!(
+                    "GOODFETCH_TEST_TOOLS manifest {} entry {} is not executable",
+                    manifest_path.display(),
+                    executable.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_report_parent_dir(report_path: &Path) -> Result<()> {
+    if let Some(parent) = report_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "creating parent directory {} for report {}",
+                parent.display(),
+                report_path.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn is_dry_run(command: &Command) -> bool {
@@ -236,6 +311,14 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
         }
         output::line(&format!("{prefix}cargo {}", args.join(" ")));
         return Ok(ExitCode::SUCCESS);
+    }
+
+    if !plan.build_test_tools {
+        validate_test_tools_manifest(&plan.test_tools_manifest, plan.required_tools)?;
+    }
+
+    if let Some(report_path) = &plan.report_path {
+        ensure_report_parent_dir(report_path)?;
     }
 
     if plan.build_test_tools {
@@ -377,21 +460,308 @@ mod tests {
     }
 
     #[test]
-    fn absolute_report_path_is_preserved_and_empty_test_tools_env_is_treated_as_unset() {
+    fn absolute_report_path_is_preserved_and_blank_test_tools_env_is_treated_as_unset() {
         let base = test_base();
         let abs_report = base.join("external/soak-abs.json");
         let cmd = Command::Resume1m(BenchmarkArgs {
             report: Some(abs_report.clone()),
             dry_run: true,
         });
-        let env = Environment::of(&[(OsString::from("GOODFETCH_TEST_TOOLS"), OsString::new())]);
-        assert!(env.test_tools.is_none());
+        for blank in ["", "   ", "\t "] {
+            let env = Environment::of(&[(
+                OsString::from("GOODFETCH_TEST_TOOLS"),
+                OsString::from(blank),
+            )]);
+            assert!(env.test_tools.is_none());
 
-        let plan = Plan::for_command(&cmd, env.test_tools.as_deref(), &base).expect("plan builds");
-        assert!(plan.build_test_tools);
-        assert!(plan.env_vars.contains(&(
-            "GOODFETCH_BENCH_REPORT_PATH".to_owned(),
-            abs_report.display().to_string(),
-        )));
+            let plan =
+                Plan::for_command(&cmd, env.test_tools.as_deref(), &base).expect("plan builds");
+            assert!(plan.build_test_tools);
+            assert_eq!(
+                plan.test_tools_manifest,
+                base.join("target/test-tools.json")
+            );
+            assert!(plan.env_vars.contains(&(
+                "GOODFETCH_BENCH_REPORT_PATH".to_owned(),
+                abs_report.display().to_string(),
+            )));
+        }
+    }
+
+    fn write_stub_file(path: &Path, content: &str, executable: bool) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("creates stub parent dir");
+        }
+        std::fs::write(path, content).expect("writes stub file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = if executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("sets stub permissions");
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+    }
+
+    fn write_manifest(path: &Path, entries: &[(&str, &Path)]) {
+        let mut map = serde_json::Map::new();
+        for (name, tool_path) in entries {
+            map.insert(
+                (*name).to_owned(),
+                serde_json::Value::String(tool_path.display().to_string()),
+            );
+        }
+        let body = serde_json::to_string(&map).expect("serializes manifest");
+        std::fs::write(path, body).expect("writes manifest");
+    }
+
+    fn env_in(root: &Path, cargo: &Path, test_tools: Option<&Path>) -> Environment {
+        let mut env = Environment::of(&[]);
+        env.root = root.to_path_buf();
+        env.cargo = cargo.as_os_str().to_owned();
+        env.test_tools = test_tools.map(Path::to_path_buf);
+        env
+    }
+
+    #[test]
+    fn dry_run_does_not_create_report_parent_dir_or_require_existing_manifest() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let missing_manifest = dir.path().join("does-not-exist/tools.json");
+        let missing_cargo = dir.path().join("no-such-cargo");
+        let env = env_in(dir.path(), &missing_cargo, Some(&missing_manifest));
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: Some(PathBuf::from("target/soak/nested/collie.json")),
+            dry_run: true,
+        });
+
+        let code = run(&cmd, &env).expect("dry-run succeeds");
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(
+            !dir.path().join("target").exists(),
+            "dry-run must not create report parent directories"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_creates_nested_report_parent_dir_before_launching_cargo() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let pg_bin = dir.path().join("bin/goodfetch-proving-ground");
+        write_stub_file(&pg_bin, "#!/bin/sh\nexit 0\n", true);
+        let manifest = dir.path().join("tools.json");
+        write_manifest(&manifest, &[("proving_ground", &pg_bin)]);
+
+        let stub_cargo = dir.path().join("bin/fake-cargo");
+        write_stub_file(
+            &stub_cargo,
+            "#!/bin/sh\nset -e\nreport=\"${GOODFETCH_SOAK_REPORT_PATH:-$GOODFETCH_BENCH_REPORT_PATH}\"\ntest -n \"$report\"\ntest -d \"$(dirname \"$report\")\"\n",
+            true,
+        );
+        let env = env_in(dir.path(), &stub_cargo, Some(&manifest));
+
+        let soak_cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: Some(PathBuf::from("target/soak/nested/collie.json")),
+            dry_run: false,
+        });
+        assert_eq!(
+            run(&soak_cmd, &env).expect("soak run succeeds"),
+            ExitCode::SUCCESS
+        );
+        assert!(dir.path().join("target/soak/nested").is_dir());
+
+        let bench_cmd = Command::Resume1m(BenchmarkArgs {
+            report: Some(PathBuf::from("target/bench/deep/resume.json")),
+            dry_run: false,
+        });
+        assert_eq!(
+            run(&bench_cmd, &env).expect("bench run succeeds"),
+            ExitCode::SUCCESS
+        );
+        assert!(dir.path().join("target/bench/deep").is_dir());
+    }
+
+    #[test]
+    fn run_returns_error_when_report_parent_dir_cannot_be_created() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let pg_bin = dir.path().join("bin/goodfetch-proving-ground");
+        write_stub_file(&pg_bin, "#!/bin/sh\nexit 0\n", true);
+        let manifest = dir.path().join("tools.json");
+        write_manifest(&manifest, &[("proving_ground", &pg_bin)]);
+
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "file").expect("writes blocker file");
+
+        let sentinel_cargo = dir.path().join("bin/should-not-run-cargo");
+        let env = env_in(dir.path(), &sentinel_cargo, Some(&manifest));
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: Some(PathBuf::from("not-a-dir/collie.json")),
+            dry_run: false,
+        });
+
+        let err = run(&cmd, &env).expect_err("uncreatable report parent must fail");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("parent directory"),
+            "expected parent-directory creation error, got: {message}"
+        );
+    }
+
+    fn sentinel_cargo_stub(dir: &Path) -> (PathBuf, PathBuf) {
+        let marker = dir.join("cargo-invoked");
+        let stub = dir.join("bin/sentinel-cargo");
+        #[cfg(unix)]
+        write_stub_file(
+            &stub,
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+            true,
+        );
+        #[cfg(not(unix))]
+        let _ = &stub;
+        (stub, marker)
+    }
+
+    #[test]
+    fn run_fails_fast_when_configured_test_tools_manifest_is_missing_or_invalid() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let (cargo, marker) = sentinel_cargo_stub(dir.path());
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: Some(PathBuf::from("target/soak/should-not-exist/collie.json")),
+            dry_run: false,
+        });
+
+        let missing = dir.path().join("missing-tools.json");
+        let env = env_in(dir.path(), &cargo, Some(&missing));
+        let err = run(&cmd, &env).expect_err("missing GOODFETCH_TEST_TOOLS must fail fast");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("GOODFETCH_TEST_TOOLS"),
+            "expected GOODFETCH_TEST_TOOLS error, got: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "cargo must not run when manifest is missing"
+        );
+        assert!(
+            !dir.path().join("target").exists(),
+            "report parent dir must not be created when manifest validation fails"
+        );
+
+        let invalid = dir.path().join("bad-tools.json");
+        std::fs::write(&invalid, "{ not valid json").expect("writes invalid manifest");
+        let env = env_in(dir.path(), &cargo, Some(&invalid));
+        let err = run(&cmd, &env).expect_err("unparseable GOODFETCH_TEST_TOOLS must fail fast");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("GOODFETCH_TEST_TOOLS"),
+            "expected GOODFETCH_TEST_TOOLS error, got: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "cargo must not run when manifest is invalid"
+        );
+    }
+
+    #[test]
+    fn run_fails_fast_when_configured_test_tools_manifest_misses_required_tool() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let (cargo, marker) = sentinel_cargo_stub(dir.path());
+        let pg_bin = dir.path().join("bin/goodfetch-proving-ground");
+        write_stub_file(&pg_bin, "#!/bin/sh\nexit 0\n", true);
+        let partial_manifest = dir.path().join("partial-tools.json");
+        write_manifest(&partial_manifest, &[("proving_ground", &pg_bin)]);
+
+        let env = env_in(dir.path(), &cargo, Some(&partial_manifest));
+        let cmd = Command::Usl(BenchmarkArgs {
+            report: None,
+            dry_run: false,
+        });
+
+        let err = run(&cmd, &env).expect_err("partial manifest missing foxhound must fail fast");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("foxhound"),
+            "expected error naming missing foxhound tool, got: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "cargo must not run when required tool is missing"
+        );
+    }
+
+    #[test]
+    fn run_fails_fast_when_configured_test_tools_executable_is_missing_or_invalid() {
+        let dir = tempfile::tempdir().expect("creates tempdir");
+        let (cargo, marker) = sentinel_cargo_stub(dir.path());
+        let cmd = Command::Collie(SoakArgs {
+            duration_secs: None,
+            cycles: Some(1),
+            warmup_cycles: None,
+            report: None,
+            dry_run: false,
+        });
+
+        let missing_bin = dir.path().join("bin/nonexistent-proving-ground");
+        let manifest_missing_bin = dir.path().join("missing-bin.json");
+        write_manifest(&manifest_missing_bin, &[("proving_ground", &missing_bin)]);
+        let env = env_in(dir.path(), &cargo, Some(&manifest_missing_bin));
+        let err = run(&cmd, &env).expect_err("manifest pointing to missing binary must fail fast");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("GOODFETCH_TEST_TOOLS") && message.contains("missing executable"),
+            "expected missing executable error, got: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "cargo must not run for missing executable"
+        );
+
+        let dir_as_bin = dir.path().join("bin/dir-entry");
+        std::fs::create_dir_all(&dir_as_bin).expect("creates dir entry");
+        let manifest_dir_bin = dir.path().join("dir-bin.json");
+        write_manifest(&manifest_dir_bin, &[("proving_ground", &dir_as_bin)]);
+        let env = env_in(dir.path(), &cargo, Some(&manifest_dir_bin));
+        let err = run(&cmd, &env).expect_err("manifest pointing to directory must fail fast");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("not a file"),
+            "expected not-a-file error, got: {message}"
+        );
+        assert!(
+            !marker.exists(),
+            "cargo must not run for directory tool entry"
+        );
+
+        #[cfg(unix)]
+        {
+            let non_exec_bin = dir.path().join("bin/non-exec-proving-ground");
+            write_stub_file(&non_exec_bin, "#!/bin/sh\nexit 0\n", false);
+            let manifest_non_exec = dir.path().join("non-exec.json");
+            write_manifest(&manifest_non_exec, &[("proving_ground", &non_exec_bin)]);
+            let env = env_in(dir.path(), &cargo, Some(&manifest_non_exec));
+            let err = run(&cmd, &env)
+                .expect_err("manifest pointing to non-executable file must fail fast");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("not executable"),
+                "expected not-executable error, got: {message}"
+            );
+            assert!(
+                !marker.exists(),
+                "cargo must not run for non-executable file"
+            );
+        }
     }
 }

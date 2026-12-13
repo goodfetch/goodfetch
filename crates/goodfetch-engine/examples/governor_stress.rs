@@ -193,6 +193,17 @@ fn quantile_ms(sorted: &[f64], numerator: usize, denominator: usize) -> f64 {
 }
 
 fn summarize_ms(mut samples: Vec<f64>) -> Value {
+    if samples.is_empty() {
+        return json!({
+            "samples": 0,
+            "min_ms": Value::Null,
+            "p50_ms": Value::Null,
+            "p95_ms": Value::Null,
+            "p99_ms": Value::Null,
+            "max_ms": Value::Null,
+            "mean_ms": Value::Null,
+        });
+    }
     samples.sort_by(f64::total_cmp);
     let count = samples.len();
     let total: f64 = samples.iter().copied().sum();
@@ -323,6 +334,8 @@ async fn run_recovery_phase(
 ) {
     let t_recovery = Instant::now();
     let mut recovered_target = throttled_target;
+    let mut recorded_recovery = false;
+    let mut partial_recovery_ms: Option<f64> = None;
     let recovery_deadline = Instant::now() + Duration::from_secs(10);
     let mut permits = Vec::new();
     while Instant::now() < recovery_deadline {
@@ -346,15 +359,20 @@ async fn run_recovery_phase(
         recovered_target = sample.concurrency.http.target;
         if sample.level == GovernorLevel::Normal && recovered_target > throttled_target {
             stats.max_recovered_http_target = stats.max_recovered_http_target.max(recovered_target);
+            partial_recovery_ms = Some(t_recovery.elapsed().as_secs_f64() * 1_000.0);
             if recovered_target >= (throttled_target + 4).min(HTTP_CEILING) {
                 stats
                     .recovery_ms
                     .push(t_recovery.elapsed().as_secs_f64() * 1_000.0);
+                recorded_recovery = true;
                 break;
             }
         }
     }
     drop(permits);
+    if !recorded_recovery && let Some(elapsed_ms) = partial_recovery_ms {
+        stats.recovery_ms.push(elapsed_ms);
+    }
     assert!(
         recovered_target > throttled_target,
         "governor failed to recover target via additive increase (throttled={throttled_target}, recovered={recovered_target})"

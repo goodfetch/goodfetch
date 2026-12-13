@@ -26,7 +26,9 @@
 mod chromium_bench;
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
+use std::time::Instant;
 
 use chromium_bench::{RpcClient, build_engine, dependencies, start_fixture_server, summarize_ms};
 use goodfetch_engine::transport::{self, Network};
@@ -279,6 +281,7 @@ async fn run_suite(dialer: &transport::InMemoryDialer, url: &str, config: &Confi
     let mut page_reuse_ms = Vec::with_capacity(config.samples);
     let mut session_reuse_ms = Vec::with_capacity(config.samples);
     let mut renderer_crash_ms = Vec::with_capacity(config.samples);
+    #[cfg(target_os = "linux")]
     let mut browser_crash_ms = Vec::with_capacity(config.samples);
     let mut teardown_ms = Vec::with_capacity(config.samples);
 
@@ -322,6 +325,7 @@ async fn run_suite(dialer: &transport::InMemoryDialer, url: &str, config: &Confi
         "renderer_crash_recovery".to_owned(),
         summarize_ms(renderer_crash_ms),
     );
+    #[cfg(target_os = "linux")]
     if !browser_crash_ms.is_empty() {
         phases.insert(
             "browser_crash_recovery".to_owned(),

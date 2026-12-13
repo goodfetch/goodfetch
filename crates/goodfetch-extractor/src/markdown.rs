@@ -236,7 +236,7 @@ fn walk_siblings<'a>(
             }
             render_combined_inline(child, kind, &combined, output, ctx);
         } else {
-            walk_element(child, kind, output, deferred, ctx, trim_leading_spaces);
+            walk_element(child, kind, output, deferred, ctx);
         }
 
         if ctx.parent_tag.is_none_or(TagKind::writes_any_child) && !deferred.is_empty() {
@@ -407,7 +407,6 @@ fn walk_element<'a>(
     output: &mut String,
     deferred: &mut Vec<NodeRef<'a>>,
     ctx: WalkContext,
-    _trim_leading_spaces: bool,
 ) {
     let depth = ctx.depth + 1;
     let at_limit = depth >= MAX_DEPTH;
@@ -471,6 +470,9 @@ fn walk_element<'a>(
 
     if let Some(content) = rendered {
         append_normalized_content(output, &content, ctx.is_pre);
+    }
+    if !local_deferred.is_empty() {
+        walk_flattened(&local_deferred, output, child_ctx, false);
     }
 }
 
@@ -563,11 +565,14 @@ fn render_empty_element(node: NodeRef<'_>, kind: TagKind, ctx: WalkContext) -> O
         TagKind::Br => Some("  \n".to_owned()),
         TagKind::Hr => Some("\n\n* * *\n\n".to_owned()),
         TagKind::Img => render_img(node),
-        TagKind::A => anchor_attrs(node).0.map(|href| {
-            let title = anchor_attrs(node).1.map(|t| process_anchor_title(&t));
-            let link = escape_link_destination(&href);
-            build_inlined_anchor("", link.as_ref(), title.as_deref())
-        }),
+        TagKind::A => {
+            let (href, title) = anchor_attrs(node);
+            href.map(|href| {
+                let title = title.map(|t| process_anchor_title(&t));
+                let link = escape_link_destination(&href);
+                build_inlined_anchor("", link.as_ref(), title.as_deref())
+            })
+        }
         TagKind::Code => {
             if ctx.parent_tag == Some(TagKind::Pre) {
                 Some(format_code_block_content(node, ""))
@@ -898,7 +903,11 @@ fn render_ol<'a>(
             write_text_node(child, &mut item_output, child_ctx, true);
             items.push((item_output, false));
         } else if let Some(kind) = child_kind {
-            walk_element(child, kind, &mut item_output, deferred, child_ctx, true);
+            walk_element(child, kind, &mut item_output, deferred, child_ctx);
+            if !deferred.is_empty() {
+                let drained = std::mem::take(deferred);
+                walk_flattened(&drained, &mut item_output, child_ctx, false);
+            }
             let is_li = kind == TagKind::Li;
             if is_li {
                 li_count += 1;
@@ -1081,12 +1090,7 @@ fn render_table<'a>(
     for child in node.children_it(false) {
         match tag_of(child) {
             Some(TagKind::Caption) => {
-                caption = Some(table_cell_text(
-                    child,
-                    TagKind::Caption,
-                    child_ctx,
-                    deferred,
-                ));
+                caption = Some(table_cell_text(child, TagKind::Caption, child_ctx));
             }
             Some(TagKind::Thead) => {
                 collect_table_rows(child, TagKind::Thead, child_ctx, deferred, &mut head);
@@ -1168,18 +1172,13 @@ fn collect_table_cells<'a>(
     let mut cells = Vec::new();
     for cell in row.children_it(false) {
         if let Some(kind @ (TagKind::Th | TagKind::Td)) = tag_of(cell) {
-            cells.push(table_cell_text(cell, kind, row_ctx, deferred));
+            cells.push(table_cell_text(cell, kind, row_ctx));
         }
     }
     cells
 }
 
-fn table_cell_text<'a>(
-    cell: NodeRef<'a>,
-    kind: TagKind,
-    parent_ctx: WalkContext,
-    _deferred: &mut Vec<NodeRef<'a>>,
-) -> String {
+fn table_cell_text(cell: NodeRef<'_>, kind: TagKind, parent_ctx: WalkContext) -> String {
     let cell_ctx = WalkContext {
         parent_tag: Some(kind),
         depth: parent_ctx.depth + 1,

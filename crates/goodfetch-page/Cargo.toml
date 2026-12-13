@@ -143,8 +143,8 @@ harness = false
 runs = ["goodfetch-proving-ground"]
 
 [package.metadata.cargo-shear]
-# Included via `#[path]` from `examples/counts.rs`, `tests/it/session_counts.rs`, and `examples/`.
-ignored-paths = ["benches/session.rs", "examples/support/chromium_bench.rs"]
+# Included via `#[path]` from `examples/counts.rs` and `tests/it/session_counts.rs`.
+ignored-paths = ["benches/session.rs"]
 
 [lints]
 workspace = true

@@ -221,7 +221,7 @@ bin-dir = "{ bin }{ binary-ext }"
 
 [package.metadata.cargo-shear]
 # Included via `include!()` / `#[path]` or starter templates not linked into the crate graph.
-ignored-paths = ["examples/support/collie_bench.rs", "generated/*.rs", "starters/**/*.rs"]
+ignored-paths = ["generated/*.rs", "starters/**/*.rs"]
 
 [[bin]]
 name = "goodfetch-collie"

@@ -61,7 +61,7 @@ use self::check::{
     TAP_EVENTS, Target,
 };
 use crate::cdp::driver::PageDriver;
-use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, TargetSession, keys};
+use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, SyncMode, TargetSession, keys};
 use crate::errors::{Call, Unanswered};
 use crate::hiding::Hidden;
 use crate::human_input::{PageHumanInput, Point, Viewport};
@@ -718,7 +718,7 @@ async fn attempt(
                 }
             )
         {
-            let after_miss = isolated_probed;
+            let sync_mode = SyncMode::from_probed(isolated_probed);
             isolated_probed = true;
             let Some(isolated) = budget
                 .run_before_deadline(Box::pin(probe_isolated_action(
@@ -727,7 +727,7 @@ async fn attempt(
                     &request,
                     human_scroll,
                     extras,
-                    after_miss,
+                    sync_mode,
                 )))
                 .await
             else {
@@ -1649,11 +1649,11 @@ pub(crate) async fn wait(
         ) || (matches!(seen, Seen::Ready { .. })
             && matches!(step, Step::Hidden | Step::Detached | Step::Count)))
             && let Some(isolated) = {
-                let after_miss = isolated_probed;
+                let sync_mode = SyncMode::from_probed(isolated_probed);
                 isolated_probed = true;
                 tokio::select! {
                     biased;
-                    res = Box::pin(probe_isolated_wait(page, &wait, step, bounds, &seen, after_miss)) => res,
+                    res = Box::pin(probe_isolated_wait(page, &wait, step, bounds, &seen, sync_mode)) => res,
                     () = &mut expired => return Err(wait_deadline_error(&wait, last)),
                 }
             }
@@ -1865,7 +1865,7 @@ async fn probe_isolated_action(
     request: &Request<'_>,
     human_scroll: bool,
     extras: CheckExtras<'_>,
-    after_miss: bool,
+    sync_mode: SyncMode,
 ) -> Option<Seen> {
     let cdp = CdpPage::of(page);
     let target = Target::Locator(
@@ -1884,7 +1884,7 @@ async fn probe_isolated_action(
 
     // 1. Closed author shadow roots in the main frame.
     if let Ok(main_ctx) = turn.main_guard_world().await
-        && sync_main_closed_roots(&cdp, main_ctx, after_miss).await
+        && cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
         && let Ok(Some(seen)) = turn.call_typed::<_, Seen>(&CHECK_SCRIPT, &probe_arg).await
         && !matches!(
             seen,
@@ -1920,7 +1920,9 @@ async fn probe_isolated_action(
                 step: Step::Attached,
                 ..
             })
-        ) && sync_child_closed_roots(&cdp, &child.session, ctx, after_miss).await
+        ) && cdp
+            .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
+            .await
         {
             child_seen = match page
                 .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
@@ -2012,27 +2014,6 @@ async fn call_isolated_wait<A: serde::Serialize + Sync>(
 
 /// Fallback probe for `locator.wait_for` / `locator.count` across closed
 /// author shadow roots and child/OOPIF frames (`#4227`/`#726`).
-async fn sync_main_closed_roots(cdp: &CdpPage, ctx: i64, after_miss: bool) -> bool {
-    if after_miss {
-        cdp.sync_main_closed_shadow_roots_after_miss(ctx).await
-    } else {
-        cdp.sync_main_closed_shadow_roots(ctx).await
-    }
-}
-
-async fn sync_child_closed_roots(
-    cdp: &CdpPage,
-    session: &crate::cdp::TargetSession,
-    ctx: i64,
-    after_miss: bool,
-) -> bool {
-    if after_miss {
-        cdp.sync_closed_shadow_roots_after_miss(session, ctx).await
-    } else {
-        cdp.sync_closed_shadow_roots(session, ctx).await
-    }
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "handles hidden/detached, count summation, and attached/visible isolated probes"
@@ -2043,7 +2024,7 @@ async fn probe_isolated_wait(
     step: Step,
     bounds: (Option<u64>, Option<u64>),
     initial_seen: &Seen,
-    after_miss: bool,
+    sync_mode: SyncMode,
 ) -> Option<Seen> {
     let cdp = CdpPage::of(page);
 
@@ -2056,7 +2037,7 @@ async fn probe_isolated_wait(
             wait.test_id_attribute,
         );
         let main_synced = if let Ok(main_ctx) = cdp.main_guard_world().await {
-            sync_main_closed_roots(&cdp, main_ctx, after_miss).await
+            cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
         } else {
             false
         };
@@ -2084,7 +2065,9 @@ async fn probe_isolated_wait(
             let Ok(ctx) = cdp.guard_world_on((&child.session, &child.frame_id)).await else {
                 continue;
             };
-            let _ = sync_child_closed_roots(&cdp, &child.session, ctx, after_miss).await;
+            let _ = cdp
+                .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
+                .await;
             if let Some(Seen::Ready { count: Some(count) }) =
                 call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &count_arg)
                     .await
@@ -2115,7 +2098,7 @@ async fn probe_isolated_wait(
 
     if matches!(step, Step::Hidden | Step::Detached) {
         if let Ok(main_ctx) = cdp.main_guard_world().await
-            && sync_main_closed_roots(&cdp, main_ctx, after_miss).await
+            && cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
             && let Some(waiting @ Seen::Waiting { .. }) =
                 call_main_isolated_wait(&cdp, main_ctx, &probe_arg).await
         {
@@ -2131,7 +2114,9 @@ async fn probe_isolated_wait(
             {
                 return Some(waiting);
             }
-            if sync_child_closed_roots(&cdp, &child.session, ctx, after_miss).await
+            if cdp
+                .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
+                .await
                 && let Some(waiting @ Seen::Waiting { .. }) =
                     call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &probe_arg)
                         .await
@@ -2156,7 +2141,7 @@ async fn probe_isolated_wait(
     };
 
     if let Ok(main_ctx) = cdp.main_guard_world().await
-        && sync_main_closed_roots(&cdp, main_ctx, after_miss).await
+        && cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
         && let Some(seen) = call_main_isolated_wait(&cdp, main_ctx, &probe_arg).await
         && let Some(ready) = record(seen)
     {
@@ -2175,7 +2160,9 @@ async fn probe_isolated_wait(
                 step: Step::Attached,
                 ..
             })
-        ) && sync_child_closed_roots(&cdp, &child.session, ctx, after_miss).await
+        ) && cdp
+            .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
+            .await
         {
             child_seen =
                 call_isolated_wait(page, &cdp, &child.session, &child.frame_id, ctx, &probe_arg)

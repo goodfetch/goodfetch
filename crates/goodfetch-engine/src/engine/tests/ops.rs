@@ -245,6 +245,145 @@ fn readiness_reprobes_writability_immediately_after_a_write_or_io_error() {
     );
 }
 
+/// `Runs::run_storage_failed`, `Runs::edit_with_checkpoint`, and
+/// `Runs::update_ended` must all invalidate the cached writability probe so
+/// `/readyz` / `daemon.health` re-probes immediately instead of returning a
+/// stale `ready: true` for up to `WRITABILITY_CACHE_TTL` (spec #4662, #4700).
+///
+/// Covers: story:3-102, operation:daemon.health
+#[rstest]
+#[case::run_storage_failed("run_storage_failed")]
+#[case::edit_with_checkpoint("edit_with_checkpoint")]
+#[case::update_ended("update_ended")]
+fn readiness_reprobes_immediately_after_storage_failed_or_edit_unavailable(
+    #[case] kind: &'static str,
+) {
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Reach, Stability, schema_of,
+    };
+    use goodfetch_protocol::run::RunId;
+
+    use crate::{CallContext, CallError, Contribution, Handler};
+
+    static TRIGGER: Operation = Operation {
+        name: "test.trigger_writability_invalidation",
+        description: "Triggers a run-state storage or edit failure.",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: PROTOCOL_VERSION,
+    };
+
+    let env = TestEnv::new();
+    let runs = run_folder(&env, "any").parent().unwrap().to_owned();
+    let runs_for_handler = runs.clone();
+    let contribution = Contribution::new("test").with_handler(Handler::new(
+        &TRIGGER,
+        move |params: Value, context: CallContext| {
+            let runs_dir = runs_for_handler.clone();
+            async move {
+                let kind = params["kind"].as_str().unwrap_or_default();
+                let run_id = RunId::parse(params["run_id"].as_str().unwrap_or_default()).unwrap();
+                match kind {
+                    "run_storage_failed" => {
+                        context.runs().run_storage_failed(run_id, runs_dir).await;
+                    }
+                    "edit_with_checkpoint" => {
+                        let res = context
+                            .runs()
+                            .edit_with_checkpoint(
+                                run_id,
+                                |_| {
+                                    Err::<(), _>(rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                                        Some("simulated storage I/O error".to_owned()),
+                                    ))
+                                },
+                                |_, ()| Ok(0),
+                                |_, ()| Ok(()),
+                            )
+                            .await;
+                        assert!(
+                            matches!(res, Err(crate::runs::RunError::Unavailable { .. })),
+                            "expected RunError::Unavailable from edit_with_checkpoint, got {res:?}"
+                        );
+                    }
+                    "update_ended" => {
+                        let res = context
+                            .runs()
+                            .update_ended(run_id, |_| {
+                                Err::<(), _>(rusqlite::Error::SqliteFailure(
+                                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                                    Some("simulated storage I/O error".to_owned()),
+                                ))
+                            })
+                            .await;
+                        assert!(
+                            matches!(res, Err(crate::runs::RunError::Unavailable { .. })),
+                            "expected RunError::Unavailable from update_ended, got {res:?}"
+                        );
+                    }
+                    other => panic!("unexpected kind {other}"),
+                }
+                Ok::<_, CallError>(json!({}))
+            }
+        },
+    ));
+
+    let (_, (initial, after_error)) = daemon(
+        &engine_with(Product::Collie, Some(contribution)),
+        &env,
+        with_browsers(true, the_pick()),
+        |dialer| {
+            let runs = runs.clone();
+            async move {
+                let mut client = opened(&dialer, cli_hello()).await;
+                let started = call(&mut client, 1, "run.start", json!({ "run_id": "t1" })).await;
+                assert!(started["result"].is_object(), "run.start: {started}");
+                if kind != "run_storage_failed" {
+                    let ended = call(&mut client, 2, "run.finish", json!({ "run_id": "t1" })).await;
+                    assert!(ended["result"].is_object(), "run.finish: {ended}");
+                }
+                // Populate the 5 s writability cache with ready=true.
+                let initial = call(&mut client, 3, "daemon.health", json!({})).await;
+                let triggered = call(
+                    &mut client,
+                    4,
+                    TRIGGER.name,
+                    json!({ "kind": kind, "run_id": "t1" }),
+                )
+                .await;
+                assert!(triggered["result"].is_object(), "trigger: {triggered}");
+                // Break the run-state folder while still at zero elapsed time
+                // (inside WRITABILITY_CACHE_TTL): readiness must re-probe
+                // immediately because the trigger bumped the invalidation epoch.
+                std::fs::remove_dir_all(&runs).unwrap();
+                std::fs::write(&runs, "not a folder").unwrap();
+                let after_error = call(&mut client, 5, "daemon.health", json!({})).await;
+                client.close().await;
+                (initial["result"].clone(), after_error["result"].clone())
+            }
+        },
+    );
+
+    assert_eq!(
+        (initial, after_error),
+        (
+            json!({ "live": true, "ready": true, "unready": [] }),
+            json!({ "live": true, "ready": false, "unready": ["run_state_not_writable"] }),
+        ),
+        "writability cache was not invalidated by {kind}"
+    );
+}
+
 const MB: u64 = 1_000_000;
 
 /// Where a Daemon's storage readiness tests put the filesystems: the

@@ -65,6 +65,7 @@ pub(crate) fn frame_messages(payload: &[u8]) -> usize {
 pub(crate) fn command_round_trips(count: usize) -> usize {
     let runtime = goodfetch_runtime::current_thread()
         .enable_time()
+        .start_paused(true)
         .build()
         .expect("invariant: current-thread bench runtime starts");
     runtime.block_on(async move {
@@ -151,6 +152,7 @@ pub(crate) fn command_round_trips(count: usize) -> usize {
 pub(crate) fn event_fanout(events: usize, subscribers: usize) -> usize {
     let runtime = goodfetch_runtime::current_thread()
         .enable_time()
+        .start_paused(true)
         .build()
         .expect("invariant: current-thread bench runtime starts");
     runtime.block_on(async move {

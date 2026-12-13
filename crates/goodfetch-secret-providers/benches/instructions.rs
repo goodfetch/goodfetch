@@ -11,9 +11,9 @@ use gungraun::prelude::*;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[library_benchmark]
-#[bench::twenty_rounds(20)]
-fn check_provider_configs(repeats: usize) -> usize {
-    black_box(scenarios::check_provider_configs(black_box(repeats)))
+#[bench::twenty_rounds(args = (20), setup = scenarios::provider_fixture)]
+fn check_provider_configs(fixture: scenarios::ProviderFixture) -> usize {
+    black_box(scenarios::check_provider_configs(black_box(&fixture)))
 }
 
 library_benchmark_group!(

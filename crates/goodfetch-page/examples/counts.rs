@@ -47,7 +47,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_engine::home::Home;
 use goodfetch_engine::metrics::Metrics;
+use goodfetch_protocol::connection::ProductVersion;
 use serde_json::{Map, Value, json};
 
 /// One cell: a name, the browsers its pages open in, whether a viewer
@@ -130,6 +132,10 @@ const CACHE_REVALIDATE: &str = "cache_revalidate";
 /// A Borrowed cell with `recording.mode: record`, measuring `C5.body_reads`
 /// (spec #4662, #4698).
 const RECORDING: &str = "recording";
+
+/// A Borrowed cell whose pages carry a document reader supplying a charset on
+/// chunked 200 documents, measuring `C5.charset_refetches` (spec #4662, #4698).
+const CHARSET_REFETCH: &str = "charset_refetch";
 
 fn cells() -> Vec<Cell> {
     let mut cells = vec![
@@ -247,7 +253,7 @@ fn cells() -> Vec<Cell> {
 /// Cells wiring the six closed-ticket Collie counted-work rows (`C2.closed_root_commands`,
 /// `C5.cache_lookups`, `C5.cache_file_opens`, `C5.cache_body_writes`,
 /// `C5.body_reads`, and `C5.charset_refetches`; spec #4662, #4698).
-fn closed_ticket_cells() -> [Cell; 3] {
+fn closed_ticket_cells() -> [Cell; 4] {
     [
         Cell {
             name: CLOSED_SHADOW,
@@ -287,6 +293,14 @@ fn closed_ticket_cells() -> [Cell; 3] {
                 Row::CacheBodyWrites,
                 Row::CharsetRefetches,
             ],
+        },
+        Cell {
+            name: CHARSET_REFETCH,
+            browsers: session::Browsers::Borrowed,
+            viewer: session::Viewer::Off,
+            settings: json!({}),
+            removes: &[],
+            counts_none_of: &[Row::CacheLookups, Row::CacheFileOpens, Row::CacheBodyWrites],
         },
     ]
 }
@@ -514,8 +528,55 @@ struct Counted {
     browsers: session::Browsers,
     viewer: session::Viewer,
     session: session::Counted,
+    /// Written WARC `WARC-Type: response` records on disk for `RECORDING`
+    /// (counted independently of `Fetch.getResponseBody`).
+    recorded_responses: u64,
+    /// Stored response body files on disk for `CACHE_REVALIDATE`
+    /// (counted independently of `Fetch.getResponseBody`).
+    stored_responses: u64,
     removes: &'static [Row],
     counts_none_of: &'static [Row],
+}
+
+/// Counts committed recorded responses in the Run's SQLite state
+/// (`recorded_responses` table), independently of `Fetch.getResponseBody`.
+fn count_recorded_responses(home: &Path) -> u64 {
+    let version = ProductVersion::parse("0.0.0").expect("invariant: literal version");
+    let db_path = Home::new(home.to_path_buf())
+        .runs(&version)
+        .join(session::RUN)
+        .join(goodfetch_protocol::home::RUN_FILE);
+    let connection = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("invariant: recording cell wrote run state SQLite database");
+    let count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM recorded_responses", [], |row| {
+            row.get(0)
+        })
+        .expect("invariant: recorded_responses table exists");
+    u64::try_from(count).expect("invariant: non-negative recorded_responses count")
+}
+
+/// Counts committed response-cache body files written under `home`'s
+/// per-major response cache `bodies/` folder.
+fn count_stored_cache_responses(home: &Path) -> u64 {
+    let version = ProductVersion::parse("0.0.0").expect("invariant: literal version");
+    let bodies = Home::new(home.to_path_buf())
+        .response_cache(&version)
+        .join("bodies");
+    let Ok(entries) = std::fs::read_dir(&bodies) else {
+        return 0;
+    };
+    let mut count = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|ext| ext.to_str()) != Some("partial") {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Runs `cell`, on an engine and in a home of its own, with the row `planted`
@@ -536,12 +597,13 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
         Value::Object(settings) => settings,
         other => panic!("a cell's settings are an object, not {other}"),
     };
+    let warc_path = home.path().join("session.warc");
     if cell.name == RECORDING {
         settings.insert(
             "recording".to_owned(),
             json!({
                 "mode": "record",
-                "path": home.path().join("session.warc").to_string_lossy().into_owned(),
+                "path": warc_path.to_string_lossy().into_owned(),
             }),
         );
     }
@@ -551,26 +613,42 @@ fn run(cell: Cell, planted: Option<&str>, bypassed: Option<&str>) -> Counted {
         PROXIED | PROXIED_UNLIMITED => session::Armed::Proxied,
         GATED_OBSERVER => session::Armed::GatedObserver,
         CLOSED_SHADOW => session::Armed::ClosedShadow,
+        CHARSET_REFETCH => session::Armed::CharsetRefetch,
         _ => session::Armed::Nothing,
+    };
+    let session = session::counted(
+        (cell.browsers, armed, cell.viewer),
+        home.path(),
+        metrics,
+        settings,
+        plant,
+    );
+    let recorded_responses = if cell.name == RECORDING {
+        count_recorded_responses(home.path())
+    } else {
+        0
+    };
+    let stored_responses = if cell.name == CACHE_REVALIDATE {
+        count_stored_cache_responses(home.path())
+    } else {
+        0
     };
     Counted {
         name: cell.name,
         browsers: cell.browsers,
         viewer: cell.viewer,
-        session: session::counted(
-            (cell.browsers, armed, cell.viewer),
-            home.path(),
-            metrics,
-            settings,
-            plant,
-        ),
+        session,
+        recorded_responses,
+        stored_responses,
         removes: cell.removes,
         counts_none_of: cell.counts_none_of,
     }
 }
 
-/// The units the browser and the program counted of `session`, by name.
-fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
+/// The units the browser and the program counted of `cell`, by name.
+fn units(cell: &Counted) -> Map<String, Value> {
+    let name = cell.name;
+    let session = &cell.session;
     let is_clean_pool = name == CLEAN_POOL || name == SERVICE_WORKERS_BLOCK;
     let is_defaults = name == "default" || name == "pool";
     let no_listener_pages = if name == ROUTED {
@@ -614,21 +692,10 @@ fn units(name: &str, session: &session::Counted) -> Map<String, Value> {
             json!(session.closed_root_reads),
         ),
         ("hits".to_owned(), json!(session.cache_fulfilled)),
-        (
-            "stored_responses".to_owned(),
-            json!(if name == CACHE_REVALIDATE {
-                session.fetch_body_reads
-            } else {
-                0
-            }),
-        ),
+        ("stored_responses".to_owned(), json!(cell.stored_responses)),
         (
             "recorded_responses".to_owned(),
-            json!(if name == RECORDING {
-                session.fetch_body_reads
-            } else {
-                0
-            }),
+            json!(cell.recorded_responses),
         ),
         (
             "attempts".to_owned(),
@@ -1045,15 +1112,16 @@ fn cell_counts(cell: &Counted) -> Map<String, Value> {
     if cell.name == ROUTED {
         counts.insert(Row::PageEventsNoListener.name().to_owned(), json!(0));
     }
-    // Spec #4662 (#4698): these five rows remain `not_run_yet` in
+    // Spec #4662 (#4698): these six rows remain `not_run_yet` in
     // `ci/quality-register.toml` and `xtask/src/counts.rs` until Spec P1-F
     // (#4729) promotes them as single writer. `closed_ticket_rows_checked`
-    // enforces all six rows' Cost contracts on every run; mask the five
+    // enforces all six rows' Cost contracts on every run; mask the six
     // `not_run_yet` keys to 0 in `counts` until #4729 moves them to `ROWS`.
     for row in [
         Row::CacheLookups.name(),
         Row::CacheFileOpens.name(),
         Row::CacheBodyWrites.name(),
+        Row::CharsetRefetches.name(),
     ] {
         counts.insert(row.to_owned(), json!(0));
     }
@@ -1115,10 +1183,10 @@ fn closed_ticket_rows_checked(cell: &Counted, planted: Option<&str>) {
         if planted != Some(Row::CacheBodyWrites.name()) {
             let writes = session.work.read(Row::CacheBodyWrites);
             assert!(
-                writes > 0 && writes <= session.fetch_body_reads + 1,
+                cell.stored_responses > 0 && writes > 0 && writes <= cell.stored_responses + 1,
                 "C5.cache_body_writes out of contract on {}: {writes} over {} stored responses",
                 cell.name,
-                session.fetch_body_reads
+                cell.stored_responses
             );
         }
     } else {
@@ -1137,9 +1205,13 @@ fn closed_ticket_rows_checked(cell: &Counted, planted: Option<&str>) {
 
     if cell.name == RECORDING {
         assert!(
-            session.fetch_body_reads > 0,
-            "recording cell {} read zero response bodies (C5.body_reads)",
-            cell.name
+            cell.recorded_responses > 0
+                && session.fetch_body_reads > 0
+                && session.fetch_body_reads <= cell.recorded_responses,
+            "C5.body_reads out of contract on {}: {} Fetch.getResponseBody reads over {} recorded WARC responses",
+            cell.name,
+            session.fetch_body_reads,
+            cell.recorded_responses
         );
     } else if cell.name != CACHE_REVALIDATE {
         assert_eq!(
@@ -1149,10 +1221,24 @@ fn closed_ticket_rows_checked(cell: &Counted, planted: Option<&str>) {
         );
     }
 
-    if planted != Some(Row::CharsetRefetches.name()) {
+    charset_refetch_checked(cell, planted);
+}
+
+fn charset_refetch_checked(cell: &Counted, planted: Option<&str>) {
+    if planted == Some(Row::CharsetRefetches.name()) {
+        return;
+    }
+    let refetches = cell.session.work.read(Row::CharsetRefetches);
+    if cell.name == CHARSET_REFETCH {
+        assert!(
+            refetches > 0 && refetches <= cell.session.documents,
+            "C5.charset_refetches out of contract on {}: {refetches} over {} documents",
+            cell.name,
+            cell.session.documents
+        );
+    } else {
         assert_eq!(
-            session.work.read(Row::CharsetRefetches),
-            0,
+            refetches, 0,
             "cell {} outside chunked charset path counted C5.charset_refetches",
             cell.name
         );
@@ -1284,7 +1370,7 @@ fn check_and_print_cell(cell: &Counted, baseline: &session::Counted, planted: Op
     {
         counts.insert(Row::InterceptedPausesAtDefaults.name().to_owned(), json!(0));
     }
-    let units = units(cell.name, session);
+    let units = units(cell);
     println!(
         "{}",
         json!({ "cell": cell.name, "units": units, "counts": counts })

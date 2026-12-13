@@ -23,7 +23,7 @@ fn expected_exit() -> ExitWith {
 #[binary_benchmark]
 fn reject_missing_launch() -> gungraun::Command {
     gungraun::Command::new(SANDBOX_BIN)
-        .env("GOODFETCH_HOME", "/tmp/goodfetch-sandbox-bench")
+        .env("GOODFETCH_HOME", "home")
         .exit_with(expected_exit())
         .build()
 }

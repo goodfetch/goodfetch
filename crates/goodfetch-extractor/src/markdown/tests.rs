@@ -190,3 +190,23 @@ fn escaping_whitespace_and_nested_table_in_cell_match_expected_markdown() {
          | Outer | Inner Val |\n| --- | --- |\n"
     );
 }
+
+/// Covers: story:6-1
+#[test]
+fn ordered_list_with_table_crossing_max_depth_preserves_cell_text() {
+    // Place `<ol>` right below `MAX_DEPTH` so its direct `<table>` child
+    // crosses `MAX_DEPTH` and pushes flattened descendants into `deferred`.
+    let html = nested(
+        MAX_DEPTH - 2,
+        "<ol><li>first</li><table><tbody><tr><td>deep-table-cell</td></tr></tbody></table></ol>",
+    );
+    let rendered = written(&html);
+    assert!(
+        rendered.contains("first"),
+        "ordered list item missing: {rendered:?}"
+    );
+    assert!(
+        rendered.contains("deep-table-cell"),
+        "deferred table cell text inside <ol> across MAX_DEPTH was dropped: {rendered:?}"
+    );
+}

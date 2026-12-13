@@ -88,7 +88,7 @@ use self::answer::Waiting;
 use self::envelope::{Envelope, error_parts, range_in, text};
 pub use self::event::Event;
 use self::readers::{EVENT_BYTES, Readers, Shared, join, lock};
-pub use self::readers::{Handing, Handout, MoreSessions, Subscription, SubscriptionEnd, TryNext};
+pub use self::readers::{Handing, Handout, MoreSessions, Subscription, SubscriptionEnd};
 use crate::failure::{Failure, PartyText, Refusal};
 use crate::framing::{Framer, FramingError, MAX_FRAME, frame};
 

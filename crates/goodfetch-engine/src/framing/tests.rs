@@ -368,6 +368,26 @@ fn valid_surrogate_pair_in_method_decodes() {
     assert_eq!(call.method(), "hi\u{1F600}");
 }
 
+#[rstest]
+#[case::lone_high_surrogate(br#""\uD800""#)]
+#[case::lone_low_surrogate(br#""\uDC00""#)]
+fn lone_surrogate_in_top_level_scalar_string_is_parse_error(#[case] line: &[u8]) {
+    assert_eq!(
+        decode(line).unwrap_err().failure,
+        ProtocolFailure::ParseError
+    );
+}
+
+#[test]
+fn lone_surrogate_inside_raw_params_keeps_raw_value_parity() {
+    let Ok(Incoming::Notification(call)) =
+        decode(br#"{"jsonrpc":"2.0","method":"test","params":{"s":"\uD800"}}"#)
+    else {
+        panic!("expected notification with raw params preserved");
+    };
+    assert_eq!(call.method(), "test");
+}
+
 mod json_rpc_framing {
     goodfetch_test_support::fuzz_replay!(super::super::fuzz_framing, "fuzz/json_rpc_framing");
 }

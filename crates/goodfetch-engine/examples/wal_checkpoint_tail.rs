@@ -15,7 +15,7 @@
     clippy::cast_precision_loss,
     clippy::disallowed_methods,
     clippy::print_stdout,
-    reason = "on-demand WAL checkpoint-tail benchmark uses wall-clock timing, filesystem metadata reads, local Tokio runtime, and prints its JSON summary to stdout (ADR 0071)"
+    reason = "on-demand WAL checkpoint-tail benchmark uses wall-clock timing, filesystem metadata reads, and prints its JSON summary to stdout (ADR 0071)"
 )]
 
 use std::path::Path;
@@ -108,7 +108,7 @@ fn quantile_us(sorted_us: &[u64], numerator: usize, denominator: usize) -> u64 {
 
 fn main() {
     let config = parse_args();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = goodfetch_runtime::multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()

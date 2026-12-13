@@ -804,6 +804,19 @@ fn parse_shape(line: &str, max_depth: usize) -> Result<Shape<'_>, ScanError> {
             }
             Ok(Shape::Batch)
         }
+        Some(b'"') => {
+            let start = pos;
+            let escaped = scan_string(bytes, &mut pos)?;
+            if escaped {
+                serde_json::from_str::<String>(&line[start..pos])
+                    .map_err(|_| ScanError::Syntax("invalid escaped scalar string"))?;
+            }
+            skip_ws(bytes, &mut pos);
+            if pos != bytes.len() {
+                return Err(ScanError::Syntax("trailing characters"));
+            }
+            Ok(Shape::Scalar)
+        }
         Some(_) => {
             scan_value(bytes, &mut pos, 0, max_depth)?;
             skip_ws(bytes, &mut pos);

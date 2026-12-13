@@ -98,8 +98,9 @@ use goodfetch_engine::{
 };
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_page::page_value::{
-    BrowserPages, EngineFetch, FetchedBody, HandlerPages, HeldPlace, Kept, Observer, OwnFetch,
-    PageValue, PooledSession, ReleaseOptions, SparePageMode,
+    BrowserPages, DocumentReader, EngineFetch, FetchedBody, HandlerPages, HeldPlace, Kept,
+    Observer, OwnFetch, PageValue, PooledSession, ReadDocument, Reader, Reading as DocumentReading,
+    ReleaseOptions, SparePageMode,
 };
 use goodfetch_page::url_pattern::UrlPattern;
 use goodfetch_page::{Launcher, Party};
@@ -1140,9 +1141,9 @@ impl Requests {
     }
 
     /// Response-stage `Fetch.requestPaused` event for `request`, carrying
-    /// `Proxy-Status` when `proxy_auth_armed` is set so the proxy-or-site rule
-    /// parses it on every document response (#2376).
-    fn response_paused(id: &str, request: &Request, proxy_auth_armed: bool) -> Value {
+    /// `Proxy-Status` when `Armed::Proxied` (#2376) or chunked 200 HTML
+    /// headers when `Armed::CharsetRefetch` (#4698).
+    fn response_paused(id: &str, request: &Request, armed: Armed) -> Value {
         let (status, headers) = if request.hidden {
             (
                 200,
@@ -1157,12 +1158,20 @@ impl Requests {
             } else {
                 "text/html"
             };
-            if proxy_auth_armed {
+            if armed == Armed::Proxied {
                 (
                     304,
                     json!([
                         { "name": "Content-Type", "value": content_type },
                         { "name": "Proxy-Status", "value": PROXY_STATUS_HEADER },
+                    ]),
+                )
+            } else if armed == Armed::CharsetRefetch && request.url != CHALLENGE_PAGE {
+                (
+                    200,
+                    json!([
+                        { "name": "Content-Type", "value": content_type },
+                        { "name": "Transfer-Encoding", "value": "chunked" },
                     ]),
                 )
             } else {
@@ -1223,7 +1232,8 @@ impl Requests {
         units: &Units,
     ) -> Vec<Value> {
         let intercept_response = params["interceptResponse"] == json!(true);
-        let proxy_auth_armed = self.armed == Armed::Proxied;
+        let armed = self.armed;
+        let proxy_auth_armed = armed == Armed::Proxied;
         let request = self
             .paused
             .get_mut(id)
@@ -1281,7 +1291,7 @@ impl Requests {
                 request.phase = RequestPhase::Responded;
                 units.proxy_auth_answered.fetch_add(1, Ordering::Relaxed);
                 units.paused.fetch_add(1, Ordering::Relaxed);
-                vec![Self::response_paused(id, request, proxy_auth_armed)]
+                vec![Self::response_paused(id, request, armed)]
             }
             // A document's response pauses too, as does a subresource continued
             // with `interceptResponse: true` (for example, to store in the
@@ -1292,7 +1302,7 @@ impl Requests {
             {
                 request.phase = RequestPhase::Responded;
                 units.paused.fetch_add(1, Ordering::Relaxed);
-                vec![Self::response_paused(id, request, proxy_auth_armed)]
+                vec![Self::response_paused(id, request, armed)]
             }
             "Fetch.continueResponse" if request.hidden => {
                 let url = request.url.clone();
@@ -1338,46 +1348,14 @@ impl Requests {
             "Fetch.continueResponse" if request.kind == "Document" => {
                 let url = request.url.clone();
                 let loader = request.loader.clone();
+                let network_id = request.network_id.clone();
                 let frame_id = request.frame_id.clone();
-                let mut events = navigated(
-                    &url,
-                    &loader,
-                    &request.network_id,
-                    &frame_id,
+                self.finish_visible_document(
+                    (&url, &loader, &network_id, &frame_id),
+                    context_id,
                     proxy_auth_armed,
-                );
-                // The page's subresources, before its `load`: an egress-refused
-                // image, a Filter-list-blocked script, a redirect stand-in
-                // script, a plain image that `browser.block_resources` blocks
-                // when configured, and a cacheable script for Response cache
-                // hits.
-                let subresources = [
-                    (REFUSED, "Image"),
-                    (LIST_BLOCKED, "Script"),
-                    (STAND_IN, "Script"),
-                    (ALLOWED_IMAGE, "Image"),
-                    (CACHED_SUBRESOURCE, "Script"),
-                ];
-                let at = events
-                    .iter()
-                    .position(|event| event["params"]["name"] == "load")
-                    .expect("invariant: a navigation loads");
-                let load = events.split_off(at);
-                for (sub_url, kind) in subresources {
-                    events.extend(self.pause(
-                        sub_url,
-                        kind,
-                        (&url, &loader),
-                        &frame_id,
-                        false,
-                        units,
-                    ));
-                }
-                if let Some(attached) = self.attach_service_worker_if_due(&url, context_id, units) {
-                    events.push(attached);
-                }
-                events.extend(load);
-                events
+                    units,
+                )
             }
             "Fetch.fulfillRequest" => {
                 units.fulfilled.fetch_add(1, Ordering::Relaxed);
@@ -1385,6 +1363,20 @@ impl Requests {
                     units.cache_fulfilled.fetch_add(1, Ordering::Relaxed);
                 } else if request.url == ALLOWED_IMAGE {
                     units.route_fulfilled.fetch_add(1, Ordering::Relaxed);
+                } else if armed == Armed::CharsetRefetch
+                    && request.kind == "Document"
+                    && !request.hidden
+                {
+                    let url = request.url.clone();
+                    let loader = request.loader.clone();
+                    let network_id = request.network_id.clone();
+                    let frame_id = request.frame_id.clone();
+                    return self.finish_visible_document(
+                        (&url, &loader, &network_id, &frame_id),
+                        context_id,
+                        proxy_auth_armed,
+                        units,
+                    );
                 }
                 Vec::new()
             }
@@ -1415,6 +1407,39 @@ impl Requests {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Finishes a visible document navigation (`Fetch.continueResponse` or
+    /// charset-path `Fetch.fulfillRequest`), emitting navigation events and
+    /// subresource pauses before `load`.
+    fn finish_visible_document(
+        &mut self,
+        (url, loader, network_id, frame_id): (&str, &str, &str, &str),
+        context_id: &str,
+        proxy_auth_armed: bool,
+        units: &Units,
+    ) -> Vec<Value> {
+        let mut events = navigated(url, loader, network_id, frame_id, proxy_auth_armed);
+        let subresources = [
+            (REFUSED, "Image"),
+            (LIST_BLOCKED, "Script"),
+            (STAND_IN, "Script"),
+            (ALLOWED_IMAGE, "Image"),
+            (CACHED_SUBRESOURCE, "Script"),
+        ];
+        let at = events
+            .iter()
+            .position(|event| event["params"]["name"] == "load")
+            .expect("invariant: a navigation loads");
+        let load = events.split_off(at);
+        for (sub_url, kind) in subresources {
+            events.extend(self.pause(sub_url, kind, (url, loader), frame_id, false, units));
+        }
+        if let Some(attached) = self.attach_service_worker_if_due(url, context_id, units) {
+            events.push(attached);
+        }
+        events.extend(load);
+        events
     }
 
     /// The events the browser sends once it answered `method` with `params`:
@@ -3020,6 +3045,10 @@ pub(crate) enum Armed {
     /// repeated `locator.aria_snapshot` reads to verify navigation-generation
     /// closed-shadow caching (`C2.closed_root_commands <= 3`, spec #4662, #4698).
     ClosedShadow,
+    /// Equips pages with a [`DocumentReader`] that supplies a charset on chunked
+    /// 200 documents, exercising `sessions/charset_refetch.rs` (`C5.charset_refetches`,
+    /// spec #4662, #4698).
+    CharsetRefetch,
 }
 
 /// What the program hands the viewer once its Session's page opened: the
@@ -3795,21 +3824,49 @@ fn pooled(name: &str) -> PooledSession {
     }
 }
 
+/// Document reader used by B2's `charset_refetch` cell to supply a charset on
+/// chunked 200 documents and trigger `sessions/charset_refetch.rs` (#4698).
+#[derive(Debug)]
+struct CharsetDocReader;
+
+impl DocumentReader for CharsetDocReader {
+    fn read(&self, document: &ReadDocument<'_>, _body: Option<&[u8]>) -> DocumentReading {
+        let is_chunked = document.status == 200
+            && document.headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("transfer-encoding")
+                    && value.to_ascii_lowercase().contains("chunked")
+            });
+        if is_chunked {
+            let charset = if document.url == SHIFT_JIS_PAGE {
+                "shift_jis"
+            } else {
+                "utf-8"
+            };
+            DocumentReading::Charset(charset.to_owned())
+        } else {
+            DocumentReading::AsItCame
+        }
+    }
+}
+
 /// The pages a program opens — with an empty value and no observer by default
-/// (as Collie's), or backed by a [`RecordingGate`] on B2's `gated_observer`
-/// cell (#2381) — and the handle through which the engine opens pool pages
-/// once composed.
+/// (as Collie's), backed by a [`RecordingGate`] on B2's `gated_observer`
+/// cell (#2381), or equipped with [`CharsetDocReader`] on B2's
+/// `charset_refetch` cell (#4698) — and the handle through which the engine
+/// opens pool pages once composed.
 #[derive(Clone, Default)]
 struct PoolPages {
     pages: Arc<OnceLock<Arc<dyn BrowserPages>>>,
     gate: Option<RecordingGate>,
+    charset_reader: bool,
 }
 
 impl PoolPages {
-    fn with_gate(gate: RecordingGate) -> Self {
+    fn configured(gate: Option<RecordingGate>, charset_reader: bool) -> Self {
         Self {
             pages: Arc::new(OnceLock::new()),
-            gate: Some(gate),
+            gate,
+            charset_reader,
         }
     }
 
@@ -3840,6 +3897,15 @@ impl HandlerPages for PoolPages {
         self.gate
             .as_ref()
             .and_then(|gate| gate.observer(run, session, opening))
+    }
+
+    fn reader(
+        &self,
+        _run: &RunId,
+        _session: &SessionId,
+        _opening: goodfetch_page::page_value::PageOpening<'_>,
+    ) -> Option<Reader> {
+        self.charset_reader.then(|| Reader::new(CharsetDocReader))
     }
 
     fn opened(&self, pages: Arc<dyn BrowserPages>) {
@@ -4038,23 +4104,25 @@ pub(crate) fn engine_with_pins(
     launcher: Launcher,
     pins: Vec<PinnedArtifact>,
 ) -> Engine {
-    engine_with_pins_and_gate(metrics, launcher, pins, None)
+    engine_with_pins_and_gate(metrics, launcher, pins, None, false)
 }
 
 /// Like [`engine_with_pins`], optionally equipping pool pages with `gate`
-/// (navigation gate, lease check, and response observer; #2381).
+/// (navigation gate, lease check, and response observer; #2381) or
+/// [`CharsetDocReader`] (#4698).
 fn engine_with_pins_and_gate(
     metrics: Metrics,
     launcher: Launcher,
     pins: Vec<PinnedArtifact>,
     gate: Option<RecordingGate>,
+    charset_reader: bool,
 ) -> Engine {
     let identity = Identity {
         product: Product::Collie,
         product_version: ProductVersion::parse("0.0.0").expect("invariant: a literal version"),
         channel: Channel::CratesIo,
     };
-    let pages = gate.map_or_else(PoolPages::default, PoolPages::with_gate);
+    let pages = PoolPages::configured(gate, charset_reader);
     let composition = Composition::default()
         .with(goodfetch_engine::contribution())
         .with(goodfetch_page::contribution_with(
@@ -4164,7 +4232,13 @@ pub(crate) fn counted(
         let (listener, cdp_url) = devtools_listener().await;
         // The pool reads its loopback CDP endpoint's memory from this process's.
         let launcher = Launcher::cdp_endpoint(&cdp_url, Some(std::process::id()));
-        let engine = engine_with_pins_and_gate(metrics, launcher, pins, gate.clone());
+        let engine = engine_with_pins_and_gate(
+            metrics,
+            launcher,
+            pins,
+            gate.clone(),
+            armed == Armed::CharsetRefetch,
+        );
         let (daemon_listener, dialer) = in_memory_daemon(SOCKET);
         let (live_view_listener, live_view_dialer) = in_memory_daemon("b2-daemon-address");
         let served: std::pin::Pin<Box<dyn Future<Output = ()>>> = match browsers {

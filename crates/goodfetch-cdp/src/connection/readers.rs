@@ -70,17 +70,6 @@ pub enum SubscriptionEnd {
     Disconnected,
 }
 
-/// Result of a non-blocking [`Subscription::try_next`] poll.
-#[derive(Debug)]
-pub enum TryNext {
-    /// One event ready now.
-    Event(Arc<Event>),
-    /// No event buffered right now; the subscription is still live.
-    Empty,
-    /// The subscription has ended (detached, fell behind, or disconnected).
-    Ended,
-}
-
 impl Subscription {
     /// The next event; `None` once it ended: the connection ended, its
     /// session's target detached, or its holder fell behind, by
@@ -110,16 +99,6 @@ impl Subscription {
             });
         }
         self.ended
-    }
-
-    /// The next event ready now, without waiting: updates held byte quota
-    /// and distinguishes an empty live queue from an ended subscription.
-    pub fn try_next(&mut self) -> TryNext {
-        match self.taken() {
-            Ok(event) => TryNext::Event(event),
-            Err(mpsc::error::TryRecvError::Empty) => TryNext::Empty,
-            Err(mpsc::error::TryRecvError::Disconnected) => TryNext::Ended,
-        }
     }
 
     /// The next event it holds now, without waiting: the fuzz target's.

@@ -4,21 +4,30 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::time::SystemTime;
 
+use goodfetch_engine::Contribution;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::secrets::ProviderInputs;
-use goodfetch_engine::settings::{Layers, resolve};
+use goodfetch_engine::settings::{Layers, Resolved, resolve};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_secret_providers::{
     AwsSecretsManager, AzureKeyVault, Bitwarden, GcpSecretManager, OnePassword, Vault, contribution,
 };
 
-pub(crate) fn check_provider_configs(repeats: usize) -> usize {
+pub(crate) struct ProviderFixture {
+    repeats: usize,
+    resolved: Resolved,
+    owner: TaskOwner,
+    env: BTreeMap<OsString, OsString>,
+    _contrib: Contribution,
+}
+
+pub(crate) fn provider_fixture(repeats: usize) -> ProviderFixture {
     let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie)
         .expect("invariant: default settings resolve");
     let owner = TaskOwner::root(BlockingPolicy::Inline);
-    let blocking = owner.blocking_threads();
 
     let mut env = BTreeMap::new();
     env.insert(
@@ -35,20 +44,37 @@ pub(crate) fn check_provider_configs(repeats: usize) -> usize {
         OsString::from("bench-secret-key-placeholder"),
     );
 
+    ProviderFixture {
+        repeats,
+        resolved,
+        owner,
+        env,
+        _contrib: contribution(),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "benchmark scenario uses deterministic paused clock (ADR 0059, ADR 0071)"
+)]
+pub(crate) fn check_provider_configs(fixture: &ProviderFixture) -> usize {
+    let blocking = fixture.owner.blocking_threads();
     let inputs = ProviderInputs {
-        settings: &resolved,
-        environment: &env,
-        clock: Clock::system(),
+        settings: &fixture.resolved,
+        environment: &fixture.env,
+        clock: Clock::paused(SystemTime::UNIX_EPOCH),
         blocking: &blocking,
         endpoint_keys: None,
     };
 
     let mut checked = 0usize;
-    let _contrib = contribution();
-    for _ in 0..repeats {
+    for _ in 0..fixture.repeats {
         let providers: [Box<dyn goodfetch_engine::secrets::SecretProvider>; 6] = [
-            Box::new(OnePassword::configured(inputs.settings, env.clone())),
-            Box::new(Bitwarden::configured(inputs.settings, env.clone())),
+            Box::new(OnePassword::configured(
+                inputs.settings,
+                fixture.env.clone(),
+            )),
+            Box::new(Bitwarden::configured(inputs.settings, fixture.env.clone())),
             Box::new(Vault::configured(&inputs)),
             Box::new(AwsSecretsManager::configured(&inputs)),
             Box::new(GcpSecretManager::configured(&inputs)),

@@ -12,7 +12,7 @@
     clippy::cast_precision_loss,
     clippy::disallowed_methods,
     clippy::print_stdout,
-    reason = "on-demand Response Cache eviction benchmark uses wall-clock timing, local Tokio runtime, and prints its JSON summary to stdout (ADR 0071)"
+    reason = "on-demand Response Cache eviction benchmark uses wall-clock timing and prints its JSON summary to stdout (ADR 0071)"
 )]
 
 use std::sync::Arc;
@@ -238,7 +238,7 @@ async fn run_eviction_benchmark(opts: &Options) -> serde_json::Value {
 
 fn main() {
     let opts = parse_options();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = goodfetch_runtime::multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()

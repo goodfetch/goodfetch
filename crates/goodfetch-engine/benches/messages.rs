@@ -1159,11 +1159,28 @@ pub(crate) fn run(
                     let (listener, endpoint) = Network::Os
                         .listen(&socket_path)
                         .expect("invariant: a temporary folder takes a Unix socket");
+                    let holds = Holds::new();
+                    let client_hold = holds.hold();
                     let sent = tokio::join!(
-                        serve_unix(&engine, listener, endpoint.clone(), dependencies),
+                        serve_unix(&engine, listener, endpoint.clone(), dependencies, holds),
                         async {
+                            // Hold Tokio's paused clock still while waiting on real OS
+                            // Unix-socket I/O (docs/testing/injection-and-determinism.md)
+                            // so Valgrind slowdown or host load cannot auto-advance
+                            // `idle_timeout` or `timeout.hello` early.
+                            let (release, released) = std::sync::mpsc::channel::<()>();
+                            #[expect(
+                                clippy::disallowed_methods,
+                                reason = "holding the paused clock still during real OS UDS I/O follows docs/testing/injection-and-determinism.md"
+                            )]
+                            let clock_hold =
+                                tokio::task::spawn_blocking(move || released.recv().is_err());
                             let (sending, receiving) = connect_unix(&endpoint).await;
-                            drive_client(sending, receiving, traffic, &lines).await
+                            let sent = drive_client(sending, receiving, traffic, &lines).await;
+                            drop(release);
+                            let _ = clock_hold.await;
+                            drop(client_hold);
+                            sent
                         }
                     )
                     .1;
@@ -1253,6 +1270,7 @@ async fn serve_unix(
     listener: transport::DaemonListener,
     endpoint: DaemonEndpoint,
     dependencies: Dependencies,
+    holds: Holds,
 ) {
     let options = DaemonOptions {
         token: TOKEN.to_owned(),
@@ -1260,7 +1278,7 @@ async fn serve_unix(
         pid: 1,
         idle_timeout: Duration::from_secs(1),
         keep_alive: false,
-        holds: Holds::new(),
+        holds,
         succession: Arc::new(Pick),
         drain: Drain {
             asked: None,

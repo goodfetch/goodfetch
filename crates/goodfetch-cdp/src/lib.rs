@@ -28,7 +28,6 @@ pub use connection::fuzz_pipe;
 pub use connection::{
     Answer, AuthPrimingGuard, CommandLog, CommandLogImpl, Connection, Driver, Ended,
     Event as RawEvent, Handing, Handout, MoreSessions, SessionId, Subscription, SubscriptionEnd,
-    TryNext,
 };
 pub use failure::{Failure, PartyText, Refusal};
 pub use framing::{Framer, FramingError, MAX_FRAME};

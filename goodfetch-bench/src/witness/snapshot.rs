@@ -491,6 +491,11 @@ where
 /// Drains every committed handled Record from one pinned `dataset.page`
 /// snapshot (`#4775` + `#4777`), supporting multi-page spans past 1,000 items.
 ///
+/// # Cancel safety
+///
+/// Dropping the future stops paging after the currently awaited page fetch;
+/// no partial state is mutated outside the returned future.
+///
 /// # Errors
 ///
 /// Returns [`SnapshotDrainError`] on any missing, repeated, non-advancing, or
@@ -670,6 +675,14 @@ fn parse_snapshot_record_item(
                 .as_str()
                 .or_else(|| rec["value"]["fields"]["script_marker"].as_str())
                 .map(str::to_owned);
+            let observed_viewport = rec["value"]["rendered_viewport"]
+                .as_str()
+                .or_else(|| rec["value"]["fields"]["rendered_viewport"].as_str())
+                .and_then(parse_rendered_viewport);
+            let rendered_page = observed_viewport.map(|vp| crate::types::RenderedPageEvidence {
+                viewport: Some(vp),
+                ..crate::types::RenderedPageEvidence::default()
+            });
             let bytes = script_marker.as_deref().map_or(0, str::len) as u64;
             Ok(AdapterItem {
                 url,
@@ -679,11 +692,23 @@ fn parse_snapshot_record_item(
                 format: None,
                 fields: None,
                 script_marker,
-                rendered_page: None,
+                rendered_page,
                 bytes,
             })
         }
     }
+}
+
+/// Parses a DOM-stamped `"<width>x<height>"` viewport string (`data-rendered-viewport`).
+#[must_use]
+pub fn parse_rendered_viewport(raw: &str) -> Option<crate::types::ViewportSize> {
+    let (w_str, h_str) = raw.trim().split_once('x')?;
+    let width: u32 = w_str.trim().parse().ok()?;
+    let height: u32 = h_str.trim().parse().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(crate::types::ViewportSize { width, height })
 }
 
 /// Independent consumer-side article delivery verdict (`#4775`).
@@ -886,7 +911,7 @@ fn check_expected_format(item: &AdapterItem, expected_format: Option<ExtractionF
     };
     match item.format.as_deref() {
         Some(actual) => actual == expected.label(),
-        None => true,
+        None => false,
     }
 }
 
@@ -1321,5 +1346,28 @@ mod tests {
             verify_article_delivery(&good_text, &answers, 5, Some(ExtractionFormat::Markdown));
         assert!(!fmt_report.ok);
         assert_eq!(fmt_report.format_mismatches.len(), 5);
+
+        // Omitting `format` (`None`) must also fail closed when a format is requested.
+        let missing_format: Vec<AdapterItem> = good_text
+            .into_iter()
+            .map(|mut item| {
+                item.format = None;
+                item
+            })
+            .collect();
+        let missing_fmt_report = verify_article_delivery(
+            &missing_format,
+            &answers,
+            5,
+            Some(ExtractionFormat::Markdown),
+        );
+        assert!(!missing_fmt_report.ok);
+        assert_eq!(missing_fmt_report.format_mismatches.len(), 5);
+        assert!(
+            missing_fmt_report
+                .format_mismatches
+                .iter()
+                .all(|m| m.contains("got `missing`"))
+        );
     }
 }

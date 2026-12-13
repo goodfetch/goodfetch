@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::adapter::{AdapterItem, AdapterTrialSpec};
 use crate::competitor::LifecycleKind;
+use crate::gate::QuietThresholds;
 use crate::types::{
     BrowserCacheVerifyMode, BrowserLifetimeScope, ExecutionClass, HostProbe, PageCacheMode,
     ProcessStartIdentity, RenderedIdentityEffectiveSettings, RenderedIdentityProfile,
@@ -48,14 +49,6 @@ pub const DEFAULT_RENDERED_VIEWPORT: ViewportSize = ViewportSize {
     width: 1280,
     height: 720,
 };
-
-/// Default quiet-host thresholds mirrored from `gate::QuietThresholds` for
-/// determining whether a measurement may settle default browser layouts.
-const SETTLE_MIN_CPU_IDLE_PERCENT: f64 = 90.0;
-const SETTLE_MAX_CPU_PSI_SOME_AVG10: f64 = 1.0;
-const SETTLE_MAX_MEMORY_PSI_SOME_AVG10: f64 = 1.0;
-const SETTLE_MAX_IO_PSI_SOME_AVG10: f64 = 1.0;
-const SETTLE_MAX_DISK_BUSY_PERCENT: f64 = 5.0;
 
 /// Returns whether page `page` in a `rendered.localhost/sites/<size>/<page>`
 /// tree is a leaf (has zero children in the DOM).
@@ -110,6 +103,51 @@ pub fn parse_linux_proc_stat_start_time(stat: &str) -> Option<u64> {
     // Fields after `)` begin at field 3 (`state`). Field 22 (`starttime`) is
     // index 19 (0-based) within the whitespace-separated tokens after `)`.
     after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Parses fields 14+15 (`utime + stime`, process CPU clock ticks) from a Linux
+/// `/proc/<pid>/stat` line, safely skipping arbitrary spaces or parentheses in
+/// the process `comm` field.
+#[must_use]
+pub fn parse_linux_proc_stat_cpu_ticks(stat: &str) -> Option<u64> {
+    let rparen = stat.rfind(')')?;
+    let after_comm = stat.get(rparen + 1..)?.trim_start();
+    let mut iter = after_comm.split_whitespace();
+    // Fields after `)` start at field 3 (`state`), so field 14 (`utime`) is
+    // index 11 and field 15 (`stime`) is index 12.
+    let utime: u64 = iter.nth(11)?.parse().ok()?;
+    let stime: u64 = iter.next()?.parse().ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+/// Reads cumulative CPU time in seconds for `pid` from Linux `/proc/<pid>/stat`,
+/// returning `None` on non-Linux hosts or if the process has already exited.
+#[must_use]
+#[cfg(target_os = "linux")]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "converting kernel CPU ticks and _SC_CLK_TCK to f64 seconds"
+)]
+pub fn read_process_cpu_seconds(pid: u32) -> Option<f64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let ticks = parse_linux_proc_stat_cpu_ticks(&stat)?;
+    #[expect(
+        unsafe_code,
+        reason = "converting /proc/<pid>/stat ticks to seconds requires libc::sysconf(_SC_CLK_TCK) (STYLE.md)"
+    )]
+    // SAFETY: `sysconf(_SC_CLK_TCK)` is a read-only POSIX query.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    Some(ticks as f64 / hz as f64)
+}
+
+/// Reads cumulative CPU time in seconds for `pid` (Linux-only; returns `None` elsewhere).
+#[must_use]
+#[cfg(not(target_os = "linux"))]
+pub const fn read_process_cpu_seconds(_pid: u32) -> Option<f64> {
+    None
 }
 
 /// Parses read bytes from a Linux `/proc/<pid>/io` snapshot, preferring the
@@ -412,6 +450,7 @@ pub fn evaluate_defaults_settlement(
         reasons.push(format!("trial/block invalidated: {reason}"));
     }
     if let Some(probe) = host_probe {
+        let thresholds = QuietThresholds::default();
         if !probe.active_conflicting_processes.is_empty() {
             reasons.push(format!(
                 "unrelated host activity detected: {}",
@@ -419,41 +458,54 @@ pub fn evaluate_defaults_settlement(
             ));
         }
         if let Some(idle) = probe.cpu_idle_percent
-            && idle < SETTLE_MIN_CPU_IDLE_PERCENT
+            && idle < thresholds.min_cpu_idle_percent
         {
             reasons.push(format!(
-                "unrelated host CPU activity: cpu_idle={idle:.1}% < {SETTLE_MIN_CPU_IDLE_PERCENT:.1}%"
+                "unrelated host CPU activity: cpu_idle={idle:.1}% < {:.1}%",
+                thresholds.min_cpu_idle_percent
             ));
         }
         if let Some(psi) = probe.cpu_psi_some_avg10
-            && psi > SETTLE_MAX_CPU_PSI_SOME_AVG10
+            && psi > thresholds.max_cpu_psi_some_avg10
         {
             reasons.push(format!(
-                "unrelated host CPU contention: cpu_psi_some_avg10={psi:.2}% > {SETTLE_MAX_CPU_PSI_SOME_AVG10:.2}%"
+                "unrelated host CPU contention: cpu_psi_some_avg10={psi:.2}% > {:.2}%",
+                thresholds.max_cpu_psi_some_avg10
             ));
         }
         if let Some(psi) = probe.memory_psi_some_avg10
-            && psi > SETTLE_MAX_MEMORY_PSI_SOME_AVG10
+            && psi > thresholds.max_memory_psi_some_avg10
         {
             reasons.push(format!(
-                "unrelated host memory contention: memory_psi_some_avg10={psi:.2}% > {SETTLE_MAX_MEMORY_PSI_SOME_AVG10:.2}%"
+                "unrelated host memory contention: memory_psi_some_avg10={psi:.2}% > {:.2}%",
+                thresholds.max_memory_psi_some_avg10
+            ));
+        }
+        if let Some(mem_avail) = probe.memory_available_percent
+            && mem_avail < thresholds.min_memory_available_percent
+        {
+            reasons.push(format!(
+                "unrelated host memory exhaustion: memory_available={mem_avail:.1}% < {:.1}%",
+                thresholds.min_memory_available_percent
             ));
         }
         if probe.memory_pressure_critical {
             reasons.push("host reported critical memory pressure".to_owned());
         }
         if let Some(psi) = probe.io_psi_some_avg10
-            && psi > SETTLE_MAX_IO_PSI_SOME_AVG10
+            && psi > thresholds.max_io_psi_some_avg10
         {
             reasons.push(format!(
-                "unrelated host I/O contention: io_psi_some_avg10={psi:.2}% > {SETTLE_MAX_IO_PSI_SOME_AVG10:.2}%"
+                "unrelated host I/O contention: io_psi_some_avg10={psi:.2}% > {:.2}%",
+                thresholds.max_io_psi_some_avg10
             ));
         }
         if let Some(disk) = probe.disk_busy_percent
-            && disk > SETTLE_MAX_DISK_BUSY_PERCENT
+            && disk > thresholds.max_disk_busy_percent
         {
             reasons.push(format!(
-                "unrelated host disk activity: disk_busy={disk:.1}% > {SETTLE_MAX_DISK_BUSY_PERCENT:.1}%"
+                "unrelated host disk activity: disk_busy={disk:.1}% > {:.1}%",
+                thresholds.max_disk_busy_percent
             ));
         }
         if probe.thermal_state.is_throttled() {
@@ -1429,7 +1481,7 @@ mod tests {
                 )
                 .expect("build identity settings"),
             ),
-            lending_isolation: LendingIsolationEvidence::default(),
+            lending_isolation: LendingIsolationEvidence::all_preserved(),
             sandbox: SandboxCondition::Full,
             chrome_version: Some("Google Chrome for Testing 135.0.7049.84".to_owned()),
         }
@@ -1775,6 +1827,35 @@ mod tests {
                 Some(&quiet_probe),
             )
             .can_settle()
+        );
+
+        let mut low_mem_probe = quiet_probe.clone();
+        low_mem_probe.memory_available_percent = Some(10.0);
+        let low_mem_verdict = evaluate_defaults_settlement(
+            ExecutionClass::StrictExclusive,
+            true,
+            None,
+            Some(&low_mem_probe),
+        );
+        assert!(
+            !low_mem_verdict.can_settle(),
+            "memory_available below QuietThresholds::default().min_memory_available_percent must block settlement"
+        );
+
+        // Values within QuietThresholds::default() (cpu_psi 1.5 <= 2.0, io_psi 1.5 <= 2.0, disk_busy 8.0 <= 10.0)
+        // must remain eligible to settle (no drifted local constants).
+        let mut boundary_probe = quiet_probe;
+        boundary_probe.cpu_psi_some_avg10 = Some(1.5);
+        boundary_probe.io_psi_some_avg10 = Some(1.5);
+        boundary_probe.disk_busy_percent = Some(8.0);
+        assert_eq!(
+            evaluate_defaults_settlement(
+                ExecutionClass::StrictExclusive,
+                true,
+                None,
+                Some(&boundary_probe),
+            ),
+            DefaultsSettlementVerdict::EligibleToSettle
         );
     }
 

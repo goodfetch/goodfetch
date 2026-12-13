@@ -142,7 +142,6 @@ validate = [
     "chrome",
     "collie_actions",
     "competitor",
-    "extraction",
     "proving_ground",
     "schema",
     "session",
@@ -151,6 +150,6 @@ validate = [
 ]
 valgrind = ["schema", "types"]
 views = ["competitor", "open_loop", "schema", "trial_schema", "types"]
-witness = ["adapter", "collie_actions", "competitor", "extraction", "schema", "types"]
+witness = ["adapter", "collie_actions", "competitor", "extraction", "gate", "schema", "types"]
 worker_freshness = ["schema"]
 workloads = ["schema"]

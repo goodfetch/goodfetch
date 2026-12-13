@@ -874,7 +874,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         let build_req = crate::witness::rendered::RenderedBuildRequirement {
             build_name: "canonical-chrome".to_owned(),
             resolved_executable: Some(resolved.executable.clone()),
-            required_version: Some(resolved.version_string.clone()),
+            required_version: crate::chrome::ambient_expected_chrome_version(),
             probed_version: Some(resolved.version_string.clone()),
         };
         crate::witness::rendered::verify_required_rendered_build(&build_req).map_err(|detail| {
@@ -1686,16 +1686,37 @@ pub fn collect_unsupported_rivals(
 pub(crate) fn invalidate_mislabeled_lifecycle_records(
     cell_records: &mut [Layer3TrialRecord],
 ) -> bool {
+    let mut any_invalidated = false;
     let mut by_arm_lifecycle: BTreeMap<(String, LifecycleKind), Vec<usize>> = BTreeMap::new();
-    for (idx, rec) in cell_records.iter().enumerate() {
+    for (idx, rec) in cell_records.iter_mut().enumerate() {
         if rec.rendered_lifetime.is_some() {
             by_arm_lifecycle
                 .entry((rec.key.arm.clone(), rec.lifecycle))
                 .or_default()
                 .push(idx);
+        } else if rec.family == "rendered" {
+            any_invalidated = true;
+            let detail = format!(
+                "lifecycle audit failed for `{}` ({}): rendered trial missing `rendered_lifetime` evidence",
+                rec.key.arm,
+                rec.lifecycle.label(),
+            );
+            let breach = InvalidationState::InvalidatedOracle {
+                reason: detail.clone(),
+            };
+            rec.invalidation = rec.invalidation.combine(&breach);
+            rec.same_work_ok = false;
+            rec.oracle_ok = false;
+            rec.verified_results = 0;
+            match &mut rec.failed_reason {
+                Some(existing) => {
+                    existing.push_str("; ");
+                    existing.push_str(&detail);
+                }
+                None => rec.failed_reason = Some(detail),
+            }
         }
     }
-    let mut any_invalidated = false;
     for ((arm, lifecycle), indices) in by_arm_lifecycle {
         let evidence: Vec<&crate::types::RenderedLifetimeEvidence> = indices
             .iter()
@@ -2160,7 +2181,7 @@ fn evaluate_collie_action_witness(
     collie_actions: Option<&collie::CollieActionSummary>,
 ) -> collie::ActionTrialVerdict {
     let expected_mode = expected_guard_mode_for_spec(arm_name, spec);
-    let planned_tasks = resolve_collie_planned_tasks(spec, collie_actions);
+    let planned_tasks = resolve_collie_planned_tasks(spec);
     let enforce_collie_provenance = matches!(
         arm_name,
         collie::COLLIE_GUARD_ON_ARM | collie::COLLIE_GUARD_OFF_ARM
@@ -2176,31 +2197,13 @@ fn evaluate_collie_action_witness(
     crate::witness::action::evaluate_action_trial(&input)
 }
 
-fn resolve_collie_planned_tasks(
-    spec: &AdapterTrialSpec,
-    collie_actions: Option<&collie::CollieActionSummary>,
-) -> Vec<collie::PlannedActionTask> {
+fn resolve_collie_planned_tasks(spec: &AdapterTrialSpec) -> Vec<collie::PlannedActionTask> {
     if let Some(raw_plan) = spec.extra.get("plan")
         && let Ok(plan) =
             serde_json::from_value::<Vec<collie::ActionabilityTaskPlan>>(raw_plan.clone())
         && !plan.is_empty()
     {
         return crate::witness::action::ActionTrialInput::planned_tasks_from_plan(&plan);
-    }
-    if let Some(summary) = collie_actions
-        && !summary.actionability_results.is_empty()
-        && summary.actionability_results.len() as u64 == spec.expected_pages
-    {
-        return summary
-            .actionability_results
-            .iter()
-            .map(|r| collie::PlannedActionTask {
-                task: r.task.clone(),
-                expectation: collie::canonical_actionability_expectation(&r.task)
-                    .unwrap_or(collie::ActionTaskExpectation::ExpectedSuccess),
-                requires_navigation_commitment: r.initiated_navigation == Some(true),
-            })
-            .collect();
     }
     let canonical = collie::collie_actionability_tasks();
     let count = usize::try_from(spec.expected_pages).unwrap_or(canonical.len());
@@ -4357,7 +4360,7 @@ done\n",
                     status: 200,
                     title: Some(ans.title.clone()),
                     main_text: Some(body),
-                    format: None,
+                    format: Some("text".to_owned()),
                     fields: None,
                     script_marker: None,
                     rendered_page: None,
@@ -5275,7 +5278,7 @@ done\n",
                     applied_browser_cache_verify: crate::types::BrowserCacheVerifyMode::Changed,
                     opening_metrics: crate::types::BrowserOpeningMetrics::default(),
                     identity_settings: None,
-                    lending_isolation: crate::types::LendingIsolationEvidence::default(),
+                    lending_isolation: crate::types::LendingIsolationEvidence::all_preserved(),
                     sandbox: crate::types::SandboxCondition::Full,
                     chrome_version: None,
                 }),
@@ -5364,6 +5367,25 @@ done\n",
                 .failed_reason
                 .as_deref()
                 .is_some_and(|r| r.contains("spawned a new engine per job"))
+        );
+
+        // Rendered records lacking `rendered_lifetime` must also fail closed.
+        let mut missing_lt = records[0].clone();
+        missing_lt.invalidation = InvalidationState::Valid;
+        missing_lt.same_work_ok = true;
+        missing_lt.oracle_ok = true;
+        missing_lt.verified_results = 5;
+        missing_lt.failed_reason = None;
+        missing_lt.rendered_lifetime = None;
+        let mut missing_slice = vec![missing_lt];
+        assert!(invalidate_mislabeled_lifecycle_records(&mut missing_slice));
+        assert!(!missing_slice[0].invalidation.is_valid());
+        assert!(!missing_slice[0].same_work_ok);
+        assert!(
+            missing_slice[0]
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("rendered_lifetime"))
         );
     }
 }

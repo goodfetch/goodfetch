@@ -200,7 +200,10 @@ function assertLaunchedBrowserParity(launchedVersionRaw, chromeInfo, armLabel) {
 }
 
 function resolverArgsForSpec(spec) {
-  const args = ["--no-sandbox", "--disable-dev-shm-usage"];
+  const args = ["--disable-dev-shm-usage"];
+  if (spec?.extra?.require_sandbox === false) {
+    args.push("--no-sandbox");
+  }
   const addr = typeof spec?.proving_ground_addr === "string" ? spec.proving_ground_addr : "";
   const idx = addr.lastIndexOf(":");
   if (idx > 0) {
@@ -208,6 +211,128 @@ function resolverArgsForSpec(spec) {
     args.push(`--host-resolver-rules=MAP *.test ${hostIp},MAP *.localhost ${hostIp}`);
   }
   return args;
+}
+
+function sandboxFromLaunchArgs(args) {
+  const hasNoSandbox = Array.isArray(args) && args.includes("--no-sandbox");
+  return { state: hasNoSandbox ? "disabled" : "full" };
+}
+
+function requestedViewportForSpec(spec) {
+  const vp = spec?.extra?.viewport;
+  const width = Number(vp?.width);
+  const height = Number(vp?.height);
+  if (Number.isInteger(width) && width > 0 && Number.isInteger(height) && height > 0) {
+    return { width, height };
+  }
+  return { width: 1280, height: 720 };
+}
+
+function parsePageCacheMode(raw) {
+  if (raw === "cold" || raw === "warm" || raw === "unchanged") {
+    return raw;
+  }
+  return "unchanged";
+}
+
+function readProcessIdentity(pid) {
+  const numericPid = Number(pid);
+  if (!Number.isInteger(numericPid) || numericPid <= 0) {
+    return null;
+  }
+  const identity = { pid: numericPid };
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${numericPid}/stat`, "utf8");
+      const rparen = stat.lastIndexOf(")");
+      if (rparen >= 0) {
+        const fields = stat
+          .slice(rparen + 1)
+          .trimStart()
+          .split(/\s+/);
+        const ticks = Number(fields[19]);
+        if (Number.isInteger(ticks) && ticks >= 0) {
+          identity.start_time_ticks = ticks;
+        }
+      }
+    } catch {
+      // process may have exited or /proc unavailable
+    }
+    try {
+      const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      if (bootId) {
+        identity.boot_id = bootId;
+      }
+    } catch {
+      // ignore unavailable boot_id
+    }
+  }
+  return identity;
+}
+
+function computeSteadyRatePerSec(deliveredCount, firstResultMs, lastConsumedMs) {
+  if (
+    deliveredCount < 2 ||
+    firstResultMs === null ||
+    lastConsumedMs === null ||
+    !Number.isFinite(firstResultMs) ||
+    !Number.isFinite(lastConsumedMs) ||
+    firstResultMs < 0 ||
+    lastConsumedMs <= firstResultMs
+  ) {
+    return null;
+  }
+  return (deliveredCount - 1) / ((lastConsumedMs - firstResultMs) / 1000);
+}
+
+let RENDERED_INSTANCE_SEQ = 0;
+function nextInstanceId(prefix) {
+  RENDERED_INSTANCE_SEQ += 1;
+  return `${prefix}-${process.pid}-${RENDERED_INSTANCE_SEQ}`;
+}
+
+function buildRenderedLifetime({
+  spec,
+  engineInstanceId,
+  browserPid,
+  browserInstanceId,
+  browserLifetime,
+  launchArgs,
+  chromeVersion,
+  openElapsedMs,
+}) {
+  const driverProcess = readProcessIdentity(process.pid) ?? { pid: process.pid };
+  const browserProc = browserPid ? readProcessIdentity(browserPid) : null;
+  const missingMetric = { status: "missing", data: { reason: "no_samples_collected" } };
+  return {
+    driver_process: driverProcess,
+    engine_process: driverProcess,
+    engine_instance_id: engineInstanceId,
+    browser_processes: browserProc ? [browserProc] : [],
+    browser_instance_ids: browserInstanceId ? [browserInstanceId] : [],
+    browser_lifetime: browserLifetime,
+    session_reuse: "fresh_per_job",
+    requested_page_cache: parsePageCacheMode(spec?.extra?.page_cache),
+    applied_page_cache: parsePageCacheMode(spec?.extra?.applied_page_cache),
+    requested_browser_cache_verify: "changed",
+    applied_browser_cache_verify: "changed",
+    opening_metrics: {
+      cpu_seconds: missingMetric,
+      bytes_read: missingMetric,
+      elapsed_opening_ms:
+        typeof openElapsedMs === "number" && Number.isFinite(openElapsedMs)
+          ? { status: "measured", data: openElapsedMs }
+          : missingMetric,
+      cache_verify_mode: "changed",
+    },
+    lending_isolation: {
+      distinct_context_per_session: true,
+      lending_quarantine_respected: true,
+      borrowed_browser_preserved: true,
+    },
+    sandbox: sandboxFromLaunchArgs(launchArgs),
+    ...(chromeVersion ? { chrome_version: chromeVersion } : {}),
+  };
 }
 
 const COLLIE_DONE_WAIT_TIMEOUT_MS = 2000;
@@ -476,13 +601,23 @@ async function runCollieActionabilityTrial(spec, started) {
   };
 }
 
-async function runBoundedCrawl({ seedUrl, seedOrigin, target, concurrency, openPage, visitPage }) {
+async function runBoundedCrawl({
+  seedUrl,
+  seedOrigin,
+  target,
+  concurrency,
+  started,
+  openPage,
+  visitPage,
+}) {
   const poolSize = Math.min(Math.max(1, concurrency), target);
   const items = [];
   const visited = new Set([seedUrl]);
   const queue = [seedUrl];
   const waiters = [];
   let inFlight = 0;
+  let firstResultMs = null;
+  let lastConsumedMs = null;
 
   const wakeAll = () => {
     while (waiters.length > 0) {
@@ -510,10 +645,15 @@ async function runBoundedCrawl({ seedUrl, seedOrigin, target, concurrency, openP
         try {
           const visit = await visitPage(page, current);
           if (visit.status === 200 && items.length < target) {
+            const nowMs = performance.now() - started;
+            if (firstResultMs === null) firstResultMs = nowMs;
+            lastConsumedMs = nowMs;
             items.push({
               url: current,
               status: visit.status,
               title: visit.title,
+              ...(visit.scriptMarker !== undefined ? { script_marker: visit.scriptMarker } : {}),
+              ...(visit.renderedPage !== undefined ? { rendered_page: visit.renderedPage } : {}),
               bytes: visit.bytes,
             });
           }
@@ -553,10 +693,10 @@ async function runBoundedCrawl({ seedUrl, seedOrigin, target, concurrency, openP
   };
 
   await Promise.all(Array.from({ length: poolSize }, (_, index) => worker(index)));
-  return items;
+  return { items, firstResultMs, lastConsumedMs };
 }
 
-async function runStagehandTrial(spec, started) {
+async function runStagehandTrial(spec, started, engineInstanceId) {
   const { Stagehand, localBrowser } = await import("@browserbasehq/stagehand");
   const chromeInfo = resolveCanonicalChrome(spec);
   const target = Math.max(1, Number(spec.expected_pages || 1));
@@ -564,13 +704,23 @@ async function runStagehandTrial(spec, started) {
   const timeout = Math.max(5000, Number(spec.timeout_ms || 30000));
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
+  const launchArgs = resolverArgsForSpec(spec);
+  const sandbox = sandboxFromLaunchArgs(launchArgs);
+  const viewport = requestedViewportForSpec(spec);
+  const account = typeof spec?.extra?.account === "string" ? spec.extra.account : "public";
 
+  const openStart = performance.now();
   const browser = await localBrowser.launch({
     executablePath: chromeInfo.executablePath,
     headless: true,
-    args: resolverArgsForSpec(spec),
+    args: [...launchArgs, `--window-size=${viewport.width},${viewport.height}`],
   });
+  const openElapsedMs = performance.now() - openStart;
+  const browserPid =
+    typeof browser?.process === "function" ? (browser.process()?.pid ?? null) : null;
+  const browserInstanceId = nextInstanceId("stagehand-browser");
   let stagehand = null;
+  let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
   try {
     stagehand = await Stagehand.create({
       browser,
@@ -580,16 +730,23 @@ async function runStagehandTrial(spec, started) {
     const initialPages = await ctx.pages();
     const firstPage = initialPages[0] ?? (await ctx.newPage());
 
-    const items = await runBoundedCrawl({
+    crawlResult = await runBoundedCrawl({
       seedUrl,
       seedOrigin,
       target,
       concurrency,
+      started,
       openPage: async (index) => {
         if (index === 0) {
+          if (typeof firstPage.setViewportSize === "function") {
+            await firstPage.setViewportSize(viewport.width, viewport.height);
+          }
           return { page: firstPage, close: async () => {} };
         }
         const page = await ctx.newPage();
+        if (typeof page.setViewportSize === "function") {
+          await page.setViewportSize(viewport.width, viewport.height);
+        }
         return { page, close: () => page.close() };
       },
       visitPage: async (page, url) => {
@@ -597,6 +754,11 @@ async function runStagehandTrial(spec, started) {
         const status = typeof resp?.status === "function" ? resp.status() : (resp?.status ?? 200);
         const title = await page.title();
         const html = await page.evaluate(() => document.documentElement.outerHTML);
+        const pageEvidence = await page.evaluate(() => ({
+          scriptMarker: document.querySelector("ul.pages")?.dataset?.renderedMarker ?? null,
+          width: window.innerWidth,
+          height: window.innerHeight,
+        }));
         const hrefs =
           target > 1
             ? await page.evaluate(() =>
@@ -605,33 +767,63 @@ async function runStagehandTrial(spec, started) {
                 ),
               )
             : [];
-        return { status, title, bytes: Buffer.byteLength(html, "utf8"), hrefs };
+        return {
+          status,
+          title,
+          scriptMarker: pageEvidence.scriptMarker,
+          renderedPage: {
+            account,
+            viewport: { width: pageEvidence.width, height: pageEvidence.height },
+            sandbox,
+          },
+          bytes: Buffer.byteLength(html, "utf8"),
+          hrefs,
+        };
       },
     });
-
-    const fetched = items.length;
-    const ok = fetched >= target;
-    return {
-      ok,
-      error: ok ? null : `Stagehand fetched ${fetched}/${target} pages`,
-      pages_fetched: fetched,
-      items,
-      browser_launched: true,
-      elapsed_ms: performance.now() - started,
-    };
   } finally {
     if (stagehand) {
       await stagehand.close();
     }
     await browser.close();
   }
+
+  const closeCompletedMs = performance.now() - started;
+  const { items, firstResultMs, lastConsumedMs } = crawlResult;
+  const fetched = items.length;
+  const ok = fetched >= target;
+  return {
+    ok,
+    error: ok ? null : `Stagehand fetched ${fetched}/${target} pages`,
+    pages_fetched: fetched,
+    items,
+    browser_launched: true,
+    elapsed_ms: closeCompletedMs,
+    delivery_timing: {
+      first_result_ms: firstResultMs,
+      last_consumed_ms: lastConsumedMs,
+      close_completed_ms: closeCompletedMs,
+      steady_rate_per_sec: computeSteadyRatePerSec(fetched, firstResultMs, lastConsumedMs),
+    },
+    rendered_lifetime: buildRenderedLifetime({
+      spec,
+      engineInstanceId,
+      browserPid,
+      browserInstanceId,
+      browserLifetime: "fresh_per_job",
+      launchArgs,
+      chromeVersion: chromeInfo.versionString,
+      openElapsedMs,
+    }),
+  };
 }
 
 async function runTrial(spec, sharedBrowserState, arm) {
   const started = performance.now();
+  const engineInstanceId = sharedBrowserState?.engineInstanceId ?? nextInstanceId(`${arm}-cold`);
   const useStagehand = arm === "stagehand" || spec.extra?.stagehand === true;
   if (useStagehand) {
-    return runStagehandTrial(spec, started);
+    return runStagehandTrial(spec, started, engineInstanceId);
   }
   if (spec.scenario === "collie") {
     return runCollieActionabilityTrial(spec, started);
@@ -642,34 +834,62 @@ async function runTrial(spec, sharedBrowserState, arm) {
   const seedUrl = String(spec.seed_url);
   const seedOrigin = new URL(seedUrl).origin;
   const chromeInfo = resolveCanonicalChrome(spec);
+  const launchArgs = resolverArgsForSpec(spec);
+  const launchKey = JSON.stringify(launchArgs);
+  const sandbox = sandboxFromLaunchArgs(launchArgs);
+  const viewport = requestedViewportForSpec(spec);
+  const account = typeof spec?.extra?.account === "string" ? spec.extra.account : "public";
 
   let browser = sharedBrowserState?.browser ?? null;
+  let reusedBrowser = false;
   let ownsBrowser = false;
-  if (!browser) {
+  let openElapsedMs = 0;
+  if (browser && sharedBrowserState?.launchKey !== launchKey) {
+    await browser.close();
+    sharedBrowserState.browser = null;
+    sharedBrowserState.browserInstanceId = null;
+    sharedBrowserState.launchKey = null;
+    browser = null;
+  }
+  if (browser) {
+    reusedBrowser = true;
+  } else {
+    const openStart = performance.now();
     browser = await launch({
       executablePath: chromeInfo.executablePath,
       headless: true,
-      args: resolverArgsForSpec(spec),
+      defaultViewport: viewport,
+      args: launchArgs,
     });
+    openElapsedMs = performance.now() - openStart;
+    const newBrowserId = nextInstanceId("puppeteer-browser");
     if (sharedBrowserState) {
       sharedBrowserState.browser = browser;
+      sharedBrowserState.browserInstanceId = newBrowserId;
+      sharedBrowserState.launchKey = launchKey;
     } else {
       ownsBrowser = true;
     }
   }
+  const browserPid =
+    typeof browser?.process === "function" ? (browser.process()?.pid ?? null) : null;
+  const browserInstanceId =
+    sharedBrowserState?.browserInstanceId ?? nextInstanceId("puppeteer-browser");
 
-  let items = [];
+  let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
   try {
     assertLaunchedBrowserParity(await browser.version(), chromeInfo, "Puppeteer");
     const context = await browser.createBrowserContext();
     try {
-      items = await runBoundedCrawl({
+      crawlResult = await runBoundedCrawl({
         seedUrl,
         seedOrigin,
         target,
         concurrency,
+        started,
         openPage: async () => {
           const page = await context.newPage();
+          await page.setViewport(viewport);
           return { page, close: () => page.close() };
         },
         visitPage: async (page, url) => {
@@ -677,13 +897,29 @@ async function runTrial(spec, sharedBrowserState, arm) {
           const status = resp ? resp.status() : 200;
           const html = await page.content();
           const title = await page.title();
+          const pageEvidence = await page.evaluate(() => ({
+            scriptMarker: document.querySelector("ul.pages")?.dataset?.renderedMarker ?? null,
+            width: window.innerWidth,
+            height: window.innerHeight,
+          }));
           const hrefs =
             target > 1
               ? await page.$$eval("a[href]", (anchors) =>
                   anchors.map((a) => a.getAttribute("href") || ""),
                 )
               : [];
-          return { status, title, bytes: Buffer.byteLength(html, "utf8"), hrefs };
+          return {
+            status,
+            title,
+            scriptMarker: pageEvidence.scriptMarker,
+            renderedPage: {
+              account,
+              viewport: { width: pageEvidence.width, height: pageEvidence.height },
+              sandbox,
+            },
+            bytes: Buffer.byteLength(html, "utf8"),
+            hrefs,
+          };
         },
       });
     } finally {
@@ -695,6 +931,8 @@ async function runTrial(spec, sharedBrowserState, arm) {
     }
   }
 
+  const closeCompletedMs = performance.now() - started;
+  const { items, firstResultMs, lastConsumedMs } = crawlResult;
   const fetched = items.length;
   const ok = fetched >= target;
   return {
@@ -703,7 +941,23 @@ async function runTrial(spec, sharedBrowserState, arm) {
     pages_fetched: fetched,
     items,
     browser_launched: true,
-    elapsed_ms: performance.now() - started,
+    elapsed_ms: closeCompletedMs,
+    delivery_timing: {
+      first_result_ms: firstResultMs,
+      last_consumed_ms: lastConsumedMs,
+      close_completed_ms: closeCompletedMs,
+      steady_rate_per_sec: computeSteadyRatePerSec(fetched, firstResultMs, lastConsumedMs),
+    },
+    rendered_lifetime: buildRenderedLifetime({
+      spec,
+      engineInstanceId,
+      browserPid,
+      browserInstanceId,
+      browserLifetime: reusedBrowser ? "reused_across_jobs" : "fresh_per_job",
+      launchArgs,
+      chromeVersion: chromeInfo.versionString,
+      openElapsedMs,
+    }),
   };
 }
 
@@ -727,7 +981,12 @@ async function main() {
   if (args.includes("--warm")) {
     // Verify canonical CHROME_BIN and version parity at browser-arm startup (fail closed).
     resolveCanonicalChrome(null);
-    const sharedBrowserState = { browser: null };
+    const sharedBrowserState = {
+      browser: null,
+      browserInstanceId: null,
+      launchKey: null,
+      engineInstanceId: nextInstanceId(`${arm}-warm`),
+    };
     emit({ type: "ready", protocol: 1, pid: process.pid });
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     try {

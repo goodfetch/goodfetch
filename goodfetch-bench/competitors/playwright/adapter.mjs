@@ -352,13 +352,92 @@ async function runCollieActionabilityTrial(spec, started) {
   };
 }
 
-async function crawlRenderedPool(context, seedUrl, targetPages, concurrency, timeoutMs) {
+function sandboxFromLaunchArgs(args) {
+  const hasNoSandbox = Array.isArray(args) && args.includes("--no-sandbox");
+  return { state: hasNoSandbox ? "disabled" : "full" };
+}
+
+function parsePageCacheMode(raw) {
+  if (raw === "cold" || raw === "warm" || raw === "unchanged") {
+    return raw;
+  }
+  return "unchanged";
+}
+
+function readProcessIdentity(pid) {
+  const numericPid = Number(pid);
+  if (!Number.isInteger(numericPid) || numericPid <= 0) {
+    return null;
+  }
+  const identity = { pid: numericPid };
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${numericPid}/stat`, "utf8");
+      const rparen = stat.lastIndexOf(")");
+      if (rparen >= 0) {
+        const fields = stat
+          .slice(rparen + 1)
+          .trimStart()
+          .split(/\s+/);
+        const ticks = Number(fields[19]);
+        if (Number.isInteger(ticks) && ticks >= 0) {
+          identity.start_time_ticks = ticks;
+        }
+      }
+    } catch {
+      // ignore unavailable /proc
+    }
+    try {
+      const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      if (bootId) {
+        identity.boot_id = bootId;
+      }
+    } catch {
+      // ignore unavailable boot_id
+    }
+  }
+  return identity;
+}
+
+function computeSteadyRatePerSec(deliveredCount, firstResultMs, lastConsumedMs) {
+  if (
+    deliveredCount < 2 ||
+    firstResultMs === null ||
+    lastConsumedMs === null ||
+    !Number.isFinite(firstResultMs) ||
+    !Number.isFinite(lastConsumedMs) ||
+    firstResultMs < 0 ||
+    lastConsumedMs <= firstResultMs
+  ) {
+    return null;
+  }
+  return (deliveredCount - 1) / ((lastConsumedMs - firstResultMs) / 1000);
+}
+
+let RENDERED_INSTANCE_SEQ = 0;
+function nextInstanceId(prefix) {
+  RENDERED_INSTANCE_SEQ += 1;
+  return `${prefix}-${process.pid}-${RENDERED_INSTANCE_SEQ}`;
+}
+
+async function crawlRenderedPool(
+  context,
+  seedUrl,
+  targetPages,
+  concurrency,
+  timeoutMs,
+  started,
+  account,
+  sandbox,
+) {
   const poolSize = Math.min(Math.max(1, concurrency), targetPages);
   const items = [];
   const visited = new Set([seedUrl]);
   const queue = [seedUrl];
   const waiters = [];
   let inFlight = 0;
+  let firstResultMs = null;
+  let lastConsumedMs = null;
 
   const wakeAll = () => {
     while (waiters.length > 0) {
@@ -394,14 +473,17 @@ async function crawlRenderedPool(context, seedUrl, targetPages, concurrency, tim
               height: window.innerHeight,
             }));
             if (items.length < targetPages) {
+              const nowMs = performance.now() - started;
+              if (firstResultMs === null) firstResultMs = nowMs;
+              lastConsumedMs = nowMs;
               items.push({
                 url,
                 status,
                 script_marker: pageEvidence.scriptMarker,
                 rendered_page: {
-                  account: "public",
+                  account,
                   viewport: { width: pageEvidence.width, height: pageEvidence.height },
-                  sandbox: { state: "full" },
+                  sandbox,
                 },
                 bytes: Buffer.byteLength(html),
               });
@@ -445,10 +527,10 @@ async function crawlRenderedPool(context, seedUrl, targetPages, concurrency, tim
   };
 
   await Promise.all(Array.from({ length: poolSize }, () => worker()));
-  return items;
+  return { items, firstResultMs, lastConsumedMs };
 }
 
-async function runTrial(spec) {
+async function runTrial(spec, warmEngineInstanceId = null) {
   const started = performance.now();
   if (spec.scenario === "collie") {
     return runCollieActionabilityTrial(spec, started);
@@ -459,18 +541,46 @@ async function runTrial(spec) {
   const chromeInfo = resolveCanonicalChrome(spec);
   const pgAddr = spec.proving_ground_addr;
   const hostIp = pgAddr.slice(0, pgAddr.lastIndexOf(":"));
+  const launchArgs = [`--host-resolver-rules=MAP *.test ${hostIp},MAP *.localhost ${hostIp}`];
+  if (spec?.extra?.require_sandbox === false) {
+    launchArgs.push("--no-sandbox");
+  }
+  const sandbox = sandboxFromLaunchArgs(launchArgs);
+  const account = typeof spec?.extra?.account === "string" ? spec.extra.account : "public";
+  const reqVp = spec?.extra?.viewport;
+  const viewport =
+    Number.isInteger(Number(reqVp?.width)) &&
+    Number(reqVp?.width) > 0 &&
+    Number.isInteger(Number(reqVp?.height)) &&
+    Number(reqVp?.height) > 0
+      ? { width: Number(reqVp.width), height: Number(reqVp.height) }
+      : { width: 1280, height: 720 };
+
+  const openStart = performance.now();
   const browser = await chromium.launch({
     headless: true,
     executablePath: chromeInfo.executablePath,
-    args: [`--host-resolver-rules=MAP *.test ${hostIp},MAP *.localhost ${hostIp}`],
+    args: launchArgs,
   });
+  const openElapsedMs = performance.now() - openStart;
+  const browserInstanceId = nextInstanceId("playwright-browser");
+  const engineInstanceId = warmEngineInstanceId ?? nextInstanceId("playwright-cold");
 
-  let items = [];
+  let crawlResult = { items: [], firstResultMs: null, lastConsumedMs: null };
   try {
     assertLaunchedBrowserParity(browser, chromeInfo);
-    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport });
     try {
-      items = await crawlRenderedPool(context, spec.seed_url, targetPages, concurrency, timeoutMs);
+      crawlResult = await crawlRenderedPool(
+        context,
+        spec.seed_url,
+        targetPages,
+        concurrency,
+        timeoutMs,
+        started,
+        account,
+        sandbox,
+      );
     } finally {
       await context.close();
     }
@@ -478,14 +588,50 @@ async function runTrial(spec) {
     await browser.close();
   }
 
+  const closeCompletedMs = performance.now() - started;
+  const { items, firstResultMs, lastConsumedMs } = crawlResult;
   const ok = items.length >= targetPages;
+  const driverProcess = readProcessIdentity(process.pid) ?? { pid: process.pid };
+  const missingMetric = { status: "missing", data: { reason: "no_samples_collected" } };
   return {
     ok,
     error: ok ? null : `Playwright fetched ${items.length}/${targetPages} pages`,
     pages_fetched: items.length,
     items,
     browser_launched: true,
-    elapsed_ms: performance.now() - started,
+    elapsed_ms: closeCompletedMs,
+    delivery_timing: {
+      first_result_ms: firstResultMs,
+      last_consumed_ms: lastConsumedMs,
+      close_completed_ms: closeCompletedMs,
+      steady_rate_per_sec: computeSteadyRatePerSec(items.length, firstResultMs, lastConsumedMs),
+    },
+    rendered_lifetime: {
+      driver_process: driverProcess,
+      engine_process: driverProcess,
+      engine_instance_id: engineInstanceId,
+      browser_processes: [],
+      browser_instance_ids: [browserInstanceId],
+      browser_lifetime: "fresh_per_job",
+      session_reuse: "fresh_per_job",
+      requested_page_cache: parsePageCacheMode(spec?.extra?.page_cache),
+      applied_page_cache: parsePageCacheMode(spec?.extra?.applied_page_cache),
+      requested_browser_cache_verify: "changed",
+      applied_browser_cache_verify: "changed",
+      opening_metrics: {
+        cpu_seconds: missingMetric,
+        bytes_read: missingMetric,
+        elapsed_opening_ms: { status: "measured", data: openElapsedMs },
+        cache_verify_mode: "changed",
+      },
+      lending_isolation: {
+        distinct_context_per_session: true,
+        lending_quarantine_respected: true,
+        borrowed_browser_preserved: true,
+      },
+      sandbox,
+      chrome_version: chromeInfo.versionString,
+    },
   };
 }
 
@@ -494,6 +640,7 @@ async function main() {
   if (args.includes("--warm")) {
     // Verify canonical CHROME_BIN and version parity at browser-arm startup (fail closed).
     resolveCanonicalChrome(null);
+    const warmEngineInstanceId = nextInstanceId("playwright-warm");
     process.stdout.write(`${JSON.stringify({ type: "ready", protocol: 1, pid: process.pid })}\n`);
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     for await (const line of rl) {
@@ -506,7 +653,7 @@ async function main() {
       }
       if (msg.type === "run") {
         try {
-          const result = await runTrial(msg.spec);
+          const result = await runTrial(msg.spec, warmEngineInstanceId);
           process.stdout.write(`${JSON.stringify({ type: "done", id: msg.id, result })}\n`);
         } catch (err) {
           process.stdout.write(

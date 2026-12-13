@@ -172,6 +172,12 @@ void test("playwright drives rendered scenario concurrently with bounded page po
     assert.equal(result.ok, true, `expected ok=true, got: ${result.error}`);
     assert.equal(result.pages_fetched, 9);
     assert.equal(result.browser_launched, true);
+    assert.ok(result.delivery_timing, "rendered trial must emit delivery_timing");
+    assert.equal(typeof result.delivery_timing.first_result_ms, "number");
+    assert.equal(typeof result.delivery_timing.close_completed_ms, "number");
+    assert.ok(result.rendered_lifetime, "rendered trial must emit rendered_lifetime");
+    assert.equal(result.rendered_lifetime.sandbox?.state, "full");
+    assert.equal(result.items[0]?.rendered_page?.sandbox?.state, "full");
     assert.ok(
       srv.getMaxInFlight() >= 3,
       `expected bounded concurrent page pool (concurrency=4), observed maxInFlight=${srv.getMaxInFlight()}`,

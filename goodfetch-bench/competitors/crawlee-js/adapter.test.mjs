@@ -168,6 +168,34 @@ void test("crawlee-js handled scenario extracts all twenty structured fields", a
     assert.equal(fields.paragraph_3, "Third paragraph.");
     assert.equal(fields.paragraph_4, null);
     assert.equal(fields.first_child, null);
+
+    // Extraction mode must emit `format: "text"` alongside `main_text`.
+    const extSpecPath = path.join(tmp, "ext-spec.json");
+    const extOutPath = path.join(tmp, "ext-out.json");
+    fs.writeFileSync(
+      extSpecPath,
+      JSON.stringify({
+        scenario: "extraction",
+        seed_url: `http://127.0.0.1:${port}/sites/1/1`,
+        proving_ground_addr: `127.0.0.1:${port}`,
+        expected_pages: 1,
+        concurrency: 1,
+        compile_axis: "base",
+        guarantee_axis: "matched",
+        profile_name: "base-matched",
+        respect_robots: false,
+        render_js: false,
+        extract_main_content: true,
+        timeout_ms: 15000,
+      }),
+    );
+    await execFileAsync(process.execPath, [ADAPTER, "--spec", extSpecPath, "--out", extOutPath], {
+      timeout: 15000,
+    });
+    const extResult = JSON.parse(fs.readFileSync(extOutPath, "utf8"));
+    assert.equal(extResult.ok, true, extResult.error);
+    assert.equal(extResult.items[0]?.format, "text");
+    assert.match(extResult.items[0]?.main_text ?? "", /Oak Bench/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     await new Promise((done) => server.close(done));

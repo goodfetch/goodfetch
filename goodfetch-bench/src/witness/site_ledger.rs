@@ -1332,17 +1332,6 @@ fn entry_matches_task(entry: &Value, task: &SiteLedgerTaskSpec) -> bool {
         .is_some_and(|host| host.eq_ignore_ascii_case(task.host))
 }
 
-/// Evaluates one controlled Proving ground task from `GET /observations` and
-/// client-delivered identities (`#4883`).
-///
-/// Fails closed when observations are in `benchmark_counters` mode, lack
-/// `requests`/`findings`, report unrecorded entries, or contain unknown finding
-/// kinds.
-///
-/// # Errors
-///
-/// Returns [`MicroError::InvalidArgument`] when the Proving ground observations
-/// cannot be read whole.
 #[derive(Default)]
 struct FindingCounts {
     retry_after_ignored: u64,
@@ -1454,6 +1443,17 @@ fn resolve_flagging(
     }
 }
 
+/// Evaluates one controlled Proving ground task from `GET /observations` and
+/// client-delivered identities (`#4883`).
+///
+/// Fails closed when observations are in `benchmark_counters` mode, lack
+/// `requests`/`findings`, report unrecorded entries, or contain unknown finding
+/// kinds.
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] when the Proving ground observations
+/// cannot be read whole.
 pub fn evaluate_site_ledger_task(
     observations: &Value,
     task: &SiteLedgerTaskSpec,

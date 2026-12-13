@@ -14,6 +14,7 @@
 import { writeFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
+import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 
 import {
@@ -28,13 +29,37 @@ const DATASET_PAGE_MAX_LIMIT = 1_000;
 const HANDLED_MODE_READ = "read";
 const HANDLED_MODE_GETTERS = "getters";
 
-interface HandledArgs {
+interface HandledJobArgs {
   readonly url: string;
   readonly settings: FoxhoundSettings;
   readonly runId: string;
   readonly datasetName: string;
-  readonly outPath: string;
   readonly mode: typeof HANDLED_MODE_READ;
+}
+
+interface HandledArgs extends HandledJobArgs {
+  readonly outPath: string;
+}
+
+type CliMode = { readonly kind: "cold"; readonly args: HandledArgs } | { readonly kind: "warm" };
+
+interface HandledConnectionLike {
+  startCrawl(
+    crawl: Crawl,
+    options: {
+      readonly seeds: readonly ReturnType<typeof seed>[];
+      readonly runId: string;
+      readonly settings: FoxhoundSettings;
+    },
+  ): Promise<{
+    finish(): Promise<{
+      readonly lifecycle: string;
+      readonly completeness: string;
+      readonly requests: { readonly succeeded: number };
+      readonly usage: { readonly browserTime: number };
+    }>;
+  }>;
+  call(method: string, params: Readonly<Record<string, unknown>>): Promise<unknown>;
 }
 
 interface SnapshotPageRecord {
@@ -52,7 +77,7 @@ interface SnapshotPageReply {
 interface AdapterItem {
   readonly url: string;
   readonly status: number;
-  readonly title?: string;
+  readonly title?: string | undefined;
   readonly format: "fields";
   readonly fields: Readonly<Record<string, unknown>>;
   readonly bytes: number;
@@ -179,8 +204,8 @@ export interface DrainedHandledSnapshot {
  */
 export async function drainHandledSnapshot(
   fetchPage: (params: {
-    readonly after?: number;
-    readonly through?: number;
+    readonly after?: number | undefined;
+    readonly through?: number | undefined;
     readonly limit: number;
   }) => Promise<unknown>,
   startedMs: number,
@@ -317,10 +342,23 @@ function computeSteadyRatePerSec(
   return (deliveredCount - 1) / ((lastConsumedMs - firstResultMs) / 1000);
 }
 
-function parseCliArgs(argv: readonly string[]): HandledArgs {
+function validateHandledMode(mode: string): typeof HANDLED_MODE_READ {
+  if (mode === HANDLED_MODE_GETTERS) {
+    throw new Error(
+      "handled `--mode getters` belongs to the separate getter reading tracked in #2859 (blocked on TypeScript getters #724/#1296)",
+    );
+  }
+  if (mode !== HANDLED_MODE_READ) {
+    throw new Error(`unsupported handled mode \`${mode}\` (expected \`${HANDLED_MODE_READ}\`)`);
+  }
+  return HANDLED_MODE_READ;
+}
+
+function parseCliArgs(argv: readonly string[]): CliMode {
   const { values } = parseArgs({
     args: [...argv],
     options: {
+      warm: { type: "boolean", default: false },
       url: { type: "string" },
       settings: { type: "string" },
       run: { type: "string" },
@@ -330,6 +368,9 @@ function parseCliArgs(argv: readonly string[]): HandledArgs {
     },
     strict: true,
   });
+  if (values.warm) {
+    return { kind: "warm" };
+  }
   const { url, settings, run: runId, dataset: datasetName, out: outPath, mode } = values;
   if (
     url === undefined ||
@@ -339,32 +380,65 @@ function parseCliArgs(argv: readonly string[]): HandledArgs {
     outPath === undefined
   ) {
     throw new Error(
-      "usage: node handled.ts --url <url> --settings <json> --run <run id> --dataset <name> --out <out.json> [--mode read]",
+      "usage: node handled.ts --warm | --url <url> --settings <json> --run <run id> --dataset <name> --out <out.json> [--mode read]",
     );
   }
-  if (mode === HANDLED_MODE_GETTERS) {
-    throw new Error(
-      "handled `--mode getters` belongs to the separate getter reading tracked in #2859 (blocked on TypeScript getters #724/#1296)",
-    );
-  }
-  if (mode !== HANDLED_MODE_READ) {
-    throw new Error(`unsupported handled mode \`${mode}\` (expected \`${HANDLED_MODE_READ}\`)`);
-  }
+  const validatedMode = validateHandledMode(mode);
   const parsed: unknown = JSON.parse(settings);
   if (!isRecord(parsed)) {
     throw new Error("--settings takes a JSON object of the Run's settings");
   }
   return {
-    url,
-    settings: parsed,
-    runId,
-    datasetName,
-    outPath,
-    mode: HANDLED_MODE_READ,
+    kind: "cold",
+    args: {
+      url,
+      settings: parsed,
+      runId,
+      datasetName,
+      outPath,
+      mode: validatedMode,
+    },
   };
 }
 
-async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
+function parseWarmJobLine(line: string): HandledJobArgs | "quit" {
+  const raw: unknown = JSON.parse(line);
+  if (!isRecord(raw)) {
+    throw new Error("warm handled job line must be a JSON object");
+  }
+  if (raw["type"] === "quit" || raw["cmd"] === "quit") {
+    return "quit";
+  }
+  const url = raw["url"];
+  const settings = raw["settings"];
+  const runId = raw["runId"];
+  const datasetName = raw["datasetName"];
+  const modeRaw = typeof raw["mode"] === "string" ? raw["mode"] : HANDLED_MODE_READ;
+  if (typeof url !== "string" || url.length === 0) {
+    throw new Error("warm handled job missing non-empty `url`");
+  }
+  if (!isRecord(settings)) {
+    throw new Error("warm handled job missing object `settings`");
+  }
+  if (typeof runId !== "string" || runId.length === 0) {
+    throw new Error("warm handled job missing non-empty `runId`");
+  }
+  if (typeof datasetName !== "string" || datasetName.length === 0) {
+    throw new Error("warm handled job missing non-empty `datasetName`");
+  }
+  return {
+    url,
+    settings,
+    runId,
+    datasetName,
+    mode: validateHandledMode(modeRaw),
+  };
+}
+
+export async function runHandledCrawlOnConnection(
+  foxhound: HandledConnectionLike,
+  args: HandledJobArgs,
+): Promise<HandledTrialOutput> {
   const startedMs = performance.now();
   const crawl = new Crawl();
   const page = crawl.label("page");
@@ -378,7 +452,6 @@ async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
     handlerCalls += 1;
   });
 
-  const foxhound = await Foxhound.connect();
   let drained: DrainedHandledSnapshot | undefined;
   let pagesSucceeded = 0;
   let browserLaunched = false;
@@ -408,8 +481,8 @@ async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
         startedMs,
       );
     }
-  } finally {
-    await foxhound.close();
+  } catch (err: unknown) {
+    failureMessage = err instanceof Error ? err.message : String(err);
   }
 
   const closeCompletedMs = performance.now() - startedMs;
@@ -437,12 +510,68 @@ async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
   };
 }
 
+async function runHandledCrawl(args: HandledArgs): Promise<HandledTrialOutput> {
+  const startedMs = performance.now();
+  const foxhound = await Foxhound.connect();
+  let output: HandledTrialOutput;
+  try {
+    output = await runHandledCrawlOnConnection(foxhound, args);
+  } finally {
+    await foxhound.close();
+  }
+  const closeCompletedMs = performance.now() - startedMs;
+  return {
+    ...output,
+    elapsed_ms: closeCompletedMs,
+    delivery_timing: {
+      ...output.delivery_timing,
+      close_completed_ms: closeCompletedMs,
+    },
+  };
+}
+
+export async function runWarmHandledLoop(
+  foxhound: HandledConnectionLike,
+  lines: AsyncIterable<string>,
+  writeLine: (line: string) => void,
+): Promise<void> {
+  for await (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const parsed = parseWarmJobLine(trimmed);
+    if (parsed === "quit") {
+      break;
+    }
+    const result = await runHandledCrawlOnConnection(foxhound, parsed);
+    writeLine(JSON.stringify(result));
+  }
+}
+
+async function runWarmHandledMain(): Promise<void> {
+  const foxhound = await Foxhound.connect();
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  try {
+    await runWarmHandledLoop(foxhound, rl, (line) => {
+      process.stdout.write(`${line}\n`);
+    });
+  } finally {
+    rl.close();
+    await foxhound.close();
+  }
+}
+
 const isEntrypoint =
   process.argv[1] !== undefined &&
   (process.argv[1].endsWith("/handled.ts") || process.argv[1].endsWith("\\handled.ts"));
 
 if (isEntrypoint) {
-  const args = parseCliArgs(process.argv.slice(2));
-  const result = await runHandledCrawl(args);
-  writeFileSync(args.outPath, `${JSON.stringify(result)}\n`, "utf8");
+  const cli = parseCliArgs(process.argv.slice(2));
+  if (cli.kind === "warm") {
+    await runWarmHandledMain();
+  } else {
+    const result = await runHandledCrawl(cli.args);
+    writeFileSync(cli.args.outPath, `${JSON.stringify(result)}\n`, "utf8");
+  }
 }

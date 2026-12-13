@@ -163,10 +163,6 @@ pub fn total_planned_actions(tasks: &[ActionabilityTaskPlan]) -> u64 {
     tasks.iter().map(|t| t.steps.len() as u64).sum()
 }
 
-fn default_oracle_observation_valid() -> bool {
-    true
-}
-
 /// Outcome of one Proving ground `actionability/<n>` probe page during a trial.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionabilityPageResult {
@@ -190,7 +186,7 @@ pub struct ActionabilityPageResult {
     /// Whether the independent Proving ground oracle observation succeeded and
     /// returned a structurally valid verdict (`false` classifies the task as
     /// [`ActionTaskOutcomeKind::InvalidObservation`], never [`ActionTaskOutcomeKind::ToolFailed`]).
-    #[serde(default = "default_oracle_observation_valid")]
+    #[serde(default)]
     pub oracle_observation_valid: bool,
     /// Diagnostic explanation when `oracle_observation_valid == false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -721,5 +717,30 @@ pub fn verify_collie_same_work(
         ok: true,
         reason: None,
         provenance_unguarded_checked: true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn oracle_observation_valid_defaults_fail_closed_when_omitted() {
+        let raw = json!({
+            "task": "actionability/1",
+            "tool_succeeded": true,
+            "oracle_outcome": "verified",
+            "verified": true,
+            "actions_attempted": 1,
+            "actions_succeeded": 1
+        });
+        let parsed: ActionabilityPageResult =
+            serde_json::from_value(raw).expect("actionability result parses");
+        assert!(
+            !parsed.oracle_observation_valid,
+            "omitted oracle_observation_valid must deserialize fail-closed as false"
+        );
     }
 }

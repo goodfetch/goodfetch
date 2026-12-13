@@ -27,24 +27,16 @@ pub struct ProcessStartIdentity {
 
 impl ProcessStartIdentity {
     /// Returns `true` iff both records identify the exact same live OS process
-    /// instance (same PID, matching `start_time_ticks` when present on both,
-    /// and matching `boot_id` when present on both).
+    /// instance (same PID, identical `start_time_ticks`, and identical `boot_id`).
+    ///
+    /// Asymmetric `Some`/`None` fields return `false` (fail-closed) so an
+    /// unverified record cannot spoof identity parity with a probed process,
+    /// while `None == None` still matches on non-Linux hosts without `/proc`.
     #[must_use]
     pub fn same_instance(&self, other: &Self) -> bool {
-        if self.pid != other.pid {
-            return false;
-        }
-        if let (Some(a), Some(b)) = (self.start_time_ticks, other.start_time_ticks)
-            && a != b
-        {
-            return false;
-        }
-        if let (Some(a), Some(b)) = (&self.boot_id, &other.boot_id)
-            && a != b
-        {
-            return false;
-        }
-        true
+        self.pid == other.pid
+            && self.start_time_ticks == other.start_time_ticks
+            && self.boot_id == other.boot_id
     }
 }
 
@@ -242,7 +234,7 @@ pub struct RenderedIdentityEffectiveSettings {
 }
 
 /// Lending and Session-isolation invariants preserved during a rendered run (`#4778`, `#4748`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LendingIsolationEvidence {
     /// Every distinct Session keeps its own browser context (zero cookie-swapping across concurrent Pages).
     pub distinct_context_per_session: bool,
@@ -252,17 +244,18 @@ pub struct LendingIsolationEvidence {
     pub borrowed_browser_preserved: bool,
 }
 
-impl Default for LendingIsolationEvidence {
-    fn default() -> Self {
+impl LendingIsolationEvidence {
+    /// Explicit constructor when every lending and Session-isolation invariant
+    /// was verified to hold.
+    #[must_use]
+    pub const fn all_preserved() -> Self {
         Self {
             distinct_context_per_session: true,
             lending_quarantine_respected: true,
             borrowed_browser_preserved: true,
         }
     }
-}
 
-impl LendingIsolationEvidence {
     /// Returns `true` only when every lending and isolation invariant holds.
     #[must_use]
     pub const fn is_preserved(&self) -> bool {
@@ -285,8 +278,10 @@ pub struct ViewportSize {
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SandboxCondition {
-    /// Full Chromium renderer sandbox active (`security.browser_sandbox = true`, no `--no-sandbox`).
+    /// Sandbox state was not reported or could not be observed (fail-closed default).
     #[default]
+    Unknown,
+    /// Full Chromium renderer sandbox active (`security.browser_sandbox = true`, no `--no-sandbox`).
     Full,
     /// Reduced confinement explicitly declared.
     Reduced,
@@ -381,4 +376,70 @@ pub struct RenderedLifetimeEvidence {
     /// Probed browser build version string (`<CHROME_BIN> --version`) when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chrome_version: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn rendered_evidence_serde_defaults_fail_closed() {
+        let default_lending = LendingIsolationEvidence::default();
+        assert!(!default_lending.is_preserved());
+        assert!(LendingIsolationEvidence::all_preserved().is_preserved());
+
+        let default_sandbox = SandboxCondition::default();
+        assert_eq!(default_sandbox, SandboxCondition::Unknown);
+        assert!(!default_sandbox.is_full());
+
+        let raw = json!({
+            "driver_process": { "pid": 42 },
+            "engine_instance_id": "eng-1",
+            "requested_page_cache": "unchanged",
+            "applied_page_cache": "unchanged"
+        });
+        let parsed: RenderedLifetimeEvidence =
+            serde_json::from_value(raw).expect("minimal lifetime JSON parses");
+        assert!(!parsed.lending_isolation.is_preserved());
+        assert_eq!(parsed.sandbox, SandboxCondition::Unknown);
+        assert!(!parsed.sandbox.is_full());
+    }
+
+    #[test]
+    fn process_start_identity_same_instance_rejects_asymmetric_fields() {
+        let probed = ProcessStartIdentity {
+            pid: 100,
+            start_time_ticks: Some(12345),
+            boot_id: Some("boot-1".to_owned()),
+        };
+        let missing_ticks = ProcessStartIdentity {
+            pid: 100,
+            start_time_ticks: None,
+            boot_id: Some("boot-1".to_owned()),
+        };
+        let missing_boot = ProcessStartIdentity {
+            pid: 100,
+            start_time_ticks: Some(12345),
+            boot_id: None,
+        };
+        assert!(!probed.same_instance(&missing_ticks));
+        assert!(!missing_ticks.same_instance(&probed));
+        assert!(!probed.same_instance(&missing_boot));
+        assert!(!missing_boot.same_instance(&probed));
+        assert!(probed.same_instance(&probed.clone()));
+
+        let non_linux_a = ProcessStartIdentity {
+            pid: 100,
+            start_time_ticks: None,
+            boot_id: None,
+        };
+        let non_linux_b = ProcessStartIdentity {
+            pid: 100,
+            start_time_ticks: None,
+            boot_id: None,
+        };
+        assert!(non_linux_a.same_instance(&non_linux_b));
+    }
 }

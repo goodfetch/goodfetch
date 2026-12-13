@@ -136,7 +136,11 @@ async function runTrial(spec) {
             status,
             title,
             main_text: mainText,
-            ...(isHandled ? { format: "fields", fields } : {}),
+            ...(isHandled
+              ? { format: "fields", fields }
+              : spec.extract_main_content
+                ? { format: "text" }
+                : {}),
             bytes: Buffer.byteLength(body ?? ""),
           });
         }

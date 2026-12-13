@@ -57,6 +57,7 @@ pub fn is_raw_visit_scenario(scenario: &str) -> bool {
 
 /// Error returned when an independent server-side graph cannot be constructed
 /// for the requested scenario / seed URL, marking the witness ineligible.
+#[non_exhaustive]
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum UnsupportedWitnessError {
     /// Seed URL could not be parsed or had no host.

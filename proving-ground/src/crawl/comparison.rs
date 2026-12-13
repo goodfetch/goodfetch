@@ -68,6 +68,7 @@ for (let child = Number(list.dataset.first); child <= Number(list.dataset.last);
 const item = document.querySelector("article.item");
 if (list && item) {
   list.dataset.renderedMarker = "rendered:" + size + ":" + page + ":" + item.dataset.id;
+  list.dataset.renderedViewport = window.innerWidth + "x" + window.innerHeight;
 }
 "#;
 
@@ -197,5 +198,6 @@ mod tests {
         // Leaf page 5 of 5 has empty child range (first=42 > last=5), yet inline script runs unconditionally.
         assert!(leaf_html.contains("data-first=\"42\" data-last=\"5\""));
         assert!(leaf_html.contains("list.dataset.renderedMarker = \"rendered:\""));
+        assert!(leaf_html.contains("list.dataset.renderedViewport = window.innerWidth"));
     }
 }

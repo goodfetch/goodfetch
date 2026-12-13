@@ -362,16 +362,29 @@ async fn run_spider_trial(spec: &TrialSpec) -> Value {
                         "bytes": bytes,
                     }));
                 } else if is_rendered && status == 200 {
-                    let script_marker = extract_rendered_script_marker(page.get_html_bytes_u8());
+                    let html = page.get_html_bytes_u8();
+                    let script_marker = extract_rendered_script_marker(html);
+                    let observed_viewport = extract_rendered_viewport(html);
+                    let sandbox_disabled = std::env::var("CHROME_ARGS")
+                        .ok()
+                        .is_some_and(|args| args.split_whitespace().any(|a| a == "--no-sandbox"));
+                    let mut rendered_page = serde_json::Map::new();
+                    rendered_page.insert("account".to_owned(), json!("public"));
+                    if let Some((width, height)) = observed_viewport {
+                        rendered_page.insert(
+                            "viewport".to_owned(),
+                            json!({ "width": width, "height": height }),
+                        );
+                    }
+                    rendered_page.insert(
+                        "sandbox".to_owned(),
+                        json!({ "state": if sandbox_disabled { "disabled" } else { "full" } }),
+                    );
                     items.push(json!({
                         "url": url,
                         "status": status,
                         "script_marker": script_marker,
-                        "rendered_page": {
-                            "account": "public",
-                            "viewport": { "width": 1280, "height": 720 },
-                            "sandbox": { "state": "full" },
-                        },
+                        "rendered_page": Value::Object(rendered_page),
                         "bytes": bytes,
                     }));
                 } else {
@@ -475,6 +488,21 @@ fn extract_rendered_script_marker(html: &[u8]) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
+fn extract_rendered_viewport(html: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(html).ok()?;
+    let needle = "data-rendered-viewport=\"";
+    let start = text.find(needle)? + needle.len();
+    let rest = text.get(start..)?;
+    let end = rest.find('"')?;
+    let (w_str, h_str) = rest[..end].split_once('x')?;
+    let width: u32 = w_str.trim().parse().ok()?;
+    let height: u32 = h_str.trim().parse().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
 #[cfg(feature = "handled")]
 const HANDLED_FIELDS: [(&str, &str, Option<&str>); 20] = [
     ("title", "title", None),
@@ -520,19 +548,41 @@ fn collapse_whitespace(text: &str) -> String {
 }
 
 #[cfg(feature = "handled")]
+fn handled_selectors() -> Result<&'static [lol_html::Selector], String> {
+    use std::sync::OnceLock;
+
+    static CACHED: OnceLock<Result<Vec<lol_html::Selector>, String>> = OnceLock::new();
+    let cached = CACHED.get_or_init(|| {
+        HANDLED_FIELDS
+            .iter()
+            .map(|(_, selector_str, _)| {
+                selector_str
+                    .parse::<lol_html::Selector>()
+                    .map_err(|err| format!("parsing selector `{selector_str}`: {err}"))
+            })
+            .collect()
+    });
+    match cached {
+        Ok(selectors) => Ok(selectors.as_slice()),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+#[cfg(feature = "handled")]
 fn extract_handled_fields(
     html: &[u8],
     url: &str,
 ) -> Result<serde_json::Map<String, Value>, String> {
     use std::cell::RefCell;
 
-    use lol_html::{ElementContentHandlers, HtmlRewriter, Selector, Settings};
+    use lol_html::{ElementContentHandlers, HtmlRewriter, Settings};
 
     #[derive(Default)]
     struct FieldState {
         value: Option<String>,
         reading: bool,
     }
+    let selectors = handled_selectors()?;
     let states: RefCell<Vec<FieldState>> = RefCell::new(
         HANDLED_FIELDS
             .iter()
@@ -540,18 +590,16 @@ fn extract_handled_fields(
             .collect(),
     );
     let mut handlers = Vec::with_capacity(HANDLED_FIELDS.len());
-    for (index, (_, selector_str, attribute)) in HANDLED_FIELDS.iter().enumerate() {
-        let selector: Selector = selector_str
-            .parse()
-            .map_err(|err| format!("parsing selector `{selector_str}`: {err}"))?;
+    for (index, (_, _, attribute)) in HANDLED_FIELDS.iter().enumerate() {
         let states_ref = &states;
         let on_element = move |el: &mut lol_html::html_content::Element<'_, '_>| {
             let field = &mut states_ref.borrow_mut()[index];
             field.reading = field.value.is_none();
             if field.reading {
-                field.value = Some(attribute.map_or_else(String::new, |name| {
-                    el.get_attribute(name).unwrap_or_default()
-                }));
+                field.value = match attribute {
+                    Some(name) => el.get_attribute(name),
+                    None => Some(String::new()),
+                };
                 field.reading = attribute.is_none();
             }
             Ok(())
@@ -570,7 +618,7 @@ fn extract_handled_fields(
         } else {
             handler
         };
-        handlers.push((std::borrow::Cow::Owned(selector), handler));
+        handlers.push((std::borrow::Cow::Borrowed(&selectors[index]), handler));
     }
     let mut rewriter = HtmlRewriter::new(
         Settings {
@@ -1099,5 +1147,44 @@ Disallow: /corpus/private
         assert_eq!(fields["paragraph_3"], json!("Third paragraph."));
         assert_eq!(fields["paragraph_4"], Value::Null);
         assert_eq!(fields["paragraph_8"], Value::Null);
+    }
+
+    #[test]
+    fn extract_handled_fields_returns_null_for_missing_html_attributes() {
+        let html = br#"<!doctype html>
+<html>
+<head><title>Missing Attrs</title></head>
+<body>
+<nav><a>Home without href</a></nav>
+<main>
+<article class="item">
+<h1 class="name">No ID Item</h1>
+</article>
+</main>
+</body>
+</html>"#;
+        let fields = extract_handled_fields(html, "http://article.localhost/sites/1/1")
+            .expect("extract handled fields with missing attributes");
+        assert_eq!(
+            fields["id"],
+            Value::Null,
+            "missing data-id attribute must serialize as null, not empty string"
+        );
+        assert_eq!(
+            fields["home"],
+            Value::Null,
+            "missing href attribute must serialize as null, not empty string"
+        );
+        assert_eq!(fields["home_label"], json!("Home without href"));
+        assert_eq!(
+            extract_rendered_viewport(
+                br#"<ul class="pages" data-rendered-viewport="1440x900"></ul>"#
+            ),
+            Some((1440, 900))
+        );
+        assert_eq!(
+            extract_rendered_viewport(br#"<ul class="pages"></ul>"#),
+            None
+        );
     }
 }

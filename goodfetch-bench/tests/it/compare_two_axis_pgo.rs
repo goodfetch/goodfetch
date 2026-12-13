@@ -570,6 +570,39 @@ fn synthetic_collie_trial_with_axes(
     let pages_right = verified_tasks.len() as u64;
     let actions = pages_ran * 10;
 
+    let summary = CollieActionSummary {
+        guard_mode,
+        force: guard_mode.force(),
+        actions_attempted: actions,
+        actions_succeeded: actions,
+        actionability_pages_ran: pages_ran,
+        actionability_pages_right: pages_right,
+        actionability_results: results,
+        provenance_unguarded_actions: provenance_unguarded,
+        provenance_forced_missing_unguarded: 0,
+        cdp_commands,
+    };
+    let planned_tasks: Vec<goodfetch_bench::collie_actions::PlannedActionTask> = verified_tasks
+        .iter()
+        .chain(missed_tasks.iter())
+        .map(|&task| goodfetch_bench::collie_actions::PlannedActionTask {
+            task: task.to_owned(),
+            expectation: goodfetch_bench::collie_actions::canonical_actionability_expectation(task)
+                .unwrap_or(goodfetch_bench::collie_actions::ActionTaskExpectation::ExpectedSuccess),
+            requires_navigation_commitment: false,
+        })
+        .collect();
+    let action_witness = goodfetch_bench::witness::action::evaluate_action_trial(
+        &goodfetch_bench::witness::action::ActionTrialInput {
+            arm: arm.to_owned(),
+            expected_mode: guard_mode,
+            planned_tasks,
+            adapter_ok: true,
+            summary: Some(summary.clone()),
+            enforce_collie_provenance: matches!(arm, COLLIE_GUARD_ON_ARM | COLLIE_GUARD_OFF_ARM),
+        },
+    );
+
     Layer3TrialRecord {
         schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
         key: PairingKey {
@@ -626,22 +659,11 @@ fn synthetic_collie_trial_with_axes(
         redo_reason: None,
         extraction_f1: None,
         extraction_rouge_lsum: None,
-        collie_actions: Some(CollieActionSummary {
-            guard_mode,
-            force: guard_mode.force(),
-            actions_attempted: actions,
-            actions_succeeded: actions,
-            actionability_pages_ran: pages_ran,
-            actionability_pages_right: pages_right,
-            actionability_results: results,
-            provenance_unguarded_actions: provenance_unguarded,
-            provenance_forced_missing_unguarded: 0,
-            cdp_commands,
-        }),
+        collie_actions: Some(summary),
         delivery_timing: None,
         witness_eligibility: goodfetch_bench::types::WitnessEligibility::Eligible,
         rendered_lifetime: None,
-        action_witness: None,
+        action_witness: Some(action_witness),
     }
 }
 
@@ -1580,7 +1602,7 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
                     status: 200,
                     title: Some(title),
                     main_text: Some(main_text),
-                    format: None,
+                    format: Some("text".to_owned()),
                     fields: None,
                     script_marker: None,
                     rendered_page: None,

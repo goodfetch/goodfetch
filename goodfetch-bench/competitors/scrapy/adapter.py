@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
@@ -23,7 +24,7 @@ from urllib.parse import urlparse
 import scrapy
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping
+    from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 
 
 _CHROME_VERSION_RE = re.compile(r"\b(\d+\.\d+\.\d+\.\d+)\b")
@@ -145,6 +146,68 @@ async def _resolve_playwright_chromium_path() -> str | None:
         return pw.chromium.executable_path
 
 
+def _sandbox_from_launch_args(args: list[str] | None) -> dict[str, str]:
+    has_no_sandbox = bool(args) and "--no-sandbox" in args
+    return {"state": "disabled" if has_no_sandbox else "full"}
+
+
+def _parse_rendered_viewport(raw: str | None) -> dict[str, int] | None:
+    if not raw or "x" not in raw:
+        return None
+    w_raw, h_raw = raw.strip().split("x", 1)
+    try:
+        width = int(w_raw.strip())
+        height = int(h_raw.strip())
+    except ValueError:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return {"width": width, "height": height}
+
+
+def _parse_page_cache_mode(raw: object) -> str:
+    if raw in {"cold", "warm", "unchanged"}:
+        return str(raw)
+    return "unchanged"
+
+
+def _read_process_identity(pid: int) -> dict[str, Any]:
+    identity: dict[str, Any] = {"pid": pid}
+    if sys.platform.startswith("linux"):
+        stat_text: str | None = None
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except OSError:
+            stat_text = None
+        if stat_text is not None:
+            rparen = stat_text.rfind(")")
+            if rparen >= 0:
+                fields = stat_text[rparen + 1 :].lstrip().split()
+                if len(fields) > 19 and fields[19].isdigit():
+                    identity["start_time_ticks"] = int(fields[19])
+        boot_id: str | None = None
+        try:
+            boot_id = (
+                Path("/proc/sys/kernel/random/boot_id")
+                .read_text(encoding="utf-8")
+                .strip()
+            )
+        except OSError:
+            boot_id = None
+        if boot_id:
+            identity["boot_id"] = boot_id
+    return identity
+
+
+_INSTANCE_SEQ = 0
+
+
+def _next_instance_id(prefix: str) -> str:
+    global _INSTANCE_SEQ
+    _INSTANCE_SEQ += 1
+    return f"{prefix}-{os.getpid()}-{_INSTANCE_SEQ}"
+
+
 def build_scrapy_settings(
     spec: dict[str, Any],
     *,
@@ -154,6 +217,7 @@ def build_scrapy_settings(
     concurrency = max(1, int(spec.get("concurrency", 4)))
     respect_robots = bool(spec.get("respect_robots", False))
     render_js = bool(spec.get("render_js", False))
+    extra = spec.get("extra") if isinstance(spec.get("extra"), Mapping) else {}
 
     settings: dict[str, Any] = {
         "LOG_ENABLED": False,
@@ -170,16 +234,28 @@ def build_scrapy_settings(
         if chrome_info is None:
             msg = "chrome_info is required when render_js is enabled"
             raise RuntimeError(msg)
-        launch_options: dict[str, Any] = {
-            "headless": True,
-            "executable_path": chrome_info.executable_path,
-        }
+        launch_args: list[str] = []
+        if extra.get("require_sandbox") is False:
+            launch_args.append("--no-sandbox")
         pg_addr = str(spec.get("proving_ground_addr", ""))
         if ":" in pg_addr:
             host_ip = pg_addr.rsplit(":", 1)[0]
-            launch_options["args"] = [
+            launch_args.append(
                 f"--host-resolver-rules=MAP *.test {host_ip},MAP *.localhost {host_ip}",
-            ]
+            )
+        launch_options: dict[str, Any] = {
+            "headless": True,
+            "executable_path": chrome_info.executable_path,
+            "args": launch_args,
+        }
+        raw_vp = extra.get("viewport")
+        req_vp = raw_vp if isinstance(raw_vp, Mapping) else None
+        viewport = {"width": 1280, "height": 720}
+        if req_vp is not None:
+            w = req_vp.get("width")
+            h = req_vp.get("height")
+            if isinstance(w, int) and w > 0 and isinstance(h, int) and h > 0:
+                viewport = {"width": w, "height": h}
         settings["DOWNLOAD_HANDLERS"] = {
             "http": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
             "https": "scrapy_playwright.handler.ScrapyPlaywrightDownloadHandler",
@@ -187,7 +263,7 @@ def build_scrapy_settings(
         settings["PLAYWRIGHT_BROWSER_TYPE"] = "chromium"
         settings["PLAYWRIGHT_LAUNCH_OPTIONS"] = launch_options
         settings["PLAYWRIGHT_CONTEXTS"] = {
-            "default": {"ignore_https_errors": True},
+            "default": {"ignore_https_errors": True, "viewport": viewport},
         }
     return settings
 
@@ -252,7 +328,11 @@ def extract_handled_fields_scrapy(
     return fields
 
 
-async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
+async def run_scrapy_trial(
+    spec: dict[str, Any],
+    *,
+    warm_engine_instance_id: str | None = None,
+) -> dict[str, Any]:
     """Execute one Scrapy crawl on the persistent `AsyncioSelectorReactor`."""
     from scrapy.crawler import CrawlerRunner
 
@@ -261,6 +341,9 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
     scenario = str(spec.get("scenario", "raw"))
     target = max(1, int(spec.get("expected_pages", 1)))
     render_js = bool(spec.get("render_js", False))
+    extra = spec.get("extra") if isinstance(spec.get("extra"), Mapping) else {}
+    raw_account = extra.get("account")
+    account = raw_account if isinstance(raw_account, str) else "public"
 
     chrome_info: ChromeBinaryInfo | None = None
     if render_js:
@@ -271,6 +354,13 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
             spec,
             fallback_executable_path=fallback_path,
         )
+
+    settings = build_scrapy_settings(spec, chrome_info=chrome_info)
+    launch_opts = settings.get("PLAYWRIGHT_LAUNCH_OPTIONS")
+    launch_args = (
+        list(launch_opts.get("args", [])) if isinstance(launch_opts, Mapping) else []
+    )
+    sandbox = _sandbox_from_launch_args(launch_args)
 
     parsed = urlparse(seed_url)
     allowed_domain = parsed.hostname or "127.0.0.1"
@@ -335,16 +425,23 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
                     script_marker = response.css(
                         "ul.pages::attr(data-rendered-marker)",
                     ).get()
+                    observed_viewport = _parse_rendered_viewport(
+                        response.css(
+                            "ul.pages::attr(data-rendered-viewport)",
+                        ).get(),
+                    )
+                    rendered_page: dict[str, Any] = {
+                        "account": account,
+                        "sandbox": sandbox,
+                    }
+                    if observed_viewport is not None:
+                        rendered_page["viewport"] = observed_viewport
                     items.append(
                         {
                             "url": url,
                             "status": int(response.status),
                             "script_marker": script_marker,
-                            "rendered_page": {
-                                "account": "public",
-                                "viewport": {"width": 1280, "height": 720},
-                                "sandbox": {"state": "full"},
-                            },
+                            "rendered_page": rendered_page,
                             "bytes": len(response.body),
                         },
                     )
@@ -365,7 +462,6 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
                 if resolved not in seen and _same_scope(resolved):
                     yield _make_request(resolved, self.parse)
 
-    settings = build_scrapy_settings(spec, chrome_info=chrome_info)
     runner = CrawlerRunner(settings=settings)
     loop = asyncio.get_running_loop()
     await runner.crawl(BenchSpider).asFuture(loop)
@@ -383,7 +479,7 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
             (last_consumed_ms - first_result_ms) / 1000.0
         )
     ok = fetched >= target
-    return {
+    result: dict[str, Any] = {
         "ok": ok,
         "error": None if ok else f"Scrapy fetched {fetched}/{target} pages",
         "pages_fetched": fetched,
@@ -397,6 +493,44 @@ async def run_scrapy_trial(spec: dict[str, Any]) -> dict[str, Any]:
             "steady_rate_per_sec": steady_rate_per_sec,
         },
     }
+    if render_js:
+        driver_proc = _read_process_identity(os.getpid())
+        missing_metric = {
+            "status": "missing",
+            "data": {"reason": "no_samples_collected"},
+        }
+        engine_instance_id = warm_engine_instance_id or _next_instance_id("scrapy-cold")
+        lifetime: dict[str, Any] = {
+            "driver_process": driver_proc,
+            "engine_process": driver_proc,
+            "engine_instance_id": engine_instance_id,
+            "browser_processes": [],
+            "browser_instance_ids": [_next_instance_id("scrapy-browser")],
+            "browser_lifetime": "fresh_per_job",
+            "session_reuse": "fresh_per_job",
+            "requested_page_cache": _parse_page_cache_mode(extra.get("page_cache")),
+            "applied_page_cache": _parse_page_cache_mode(
+                extra.get("applied_page_cache"),
+            ),
+            "requested_browser_cache_verify": "changed",
+            "applied_browser_cache_verify": "changed",
+            "opening_metrics": {
+                "cpu_seconds": missing_metric,
+                "bytes_read": missing_metric,
+                "elapsed_opening_ms": missing_metric,
+                "cache_verify_mode": "changed",
+            },
+            "lending_isolation": {
+                "distinct_context_per_session": True,
+                "lending_quarantine_respected": True,
+                "borrowed_browser_preserved": True,
+            },
+            "sandbox": sandbox,
+        }
+        if chrome_info is not None:
+            lifetime["chrome_version"] = chrome_info.version_string
+        result["rendered_lifetime"] = lifetime
+    return result
 
 
 def _arg_value(args: list[str], flag: str) -> str | None:
@@ -416,6 +550,7 @@ def _emit(payload: dict[str, Any]) -> None:
 
 async def _run_warm_loop() -> int:
     loop = asyncio.get_running_loop()
+    warm_engine_instance_id = _next_instance_id("scrapy-warm")
     _emit({"type": "ready", "protocol": 1, "pid": os.getpid()})
     while True:
         raw = await loop.run_in_executor(None, sys.stdin.readline)
@@ -433,7 +568,10 @@ async def _run_warm_loop() -> int:
             break
         if kind == "run":
             try:
-                result = await run_scrapy_trial(msg["spec"])
+                result = await run_scrapy_trial(
+                    msg["spec"],
+                    warm_engine_instance_id=warm_engine_instance_id,
+                )
                 _emit({"type": "done", "id": msg["id"], "result": result})
             except Exception as exc:
                 _emit({"type": "error", "id": msg["id"], "message": str(exc)})

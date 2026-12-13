@@ -413,6 +413,74 @@ fn inspect_server_received_requests(
     }
 }
 
+#[derive(Default)]
+struct HandledCounterTotals {
+    case_200: u64,
+    error_responses: u64,
+    forbidden_requests: u64,
+    unexpected_host_requests: u64,
+}
+
+fn tally_host_benchmark_snapshot(
+    graph: &ExpectedRawGraph,
+    raw_host: &str,
+    snap: &Value,
+    totals: &mut HandledCounterTotals,
+) {
+    let host = normalize_host(raw_host);
+    let case_requests = snap
+        .get("case_requests")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if !graph.expected_host_200_counts.contains_key(&host) {
+        totals.unexpected_host_requests = totals
+            .unexpected_host_requests
+            .saturating_add(case_requests);
+        return;
+    }
+    let host_case_200 = snap
+        .get("case_200_requests")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            snap.get("statuses")
+                .and_then(Value::as_object)
+                .and_then(|s| s.get("200"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(case_requests)
+        });
+    totals.case_200 = totals.case_200.saturating_add(host_case_200);
+    let host_case_errors = snap
+        .get("case_error_requests")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            snap.get("statuses")
+                .and_then(Value::as_object)
+                .map_or(0, |statuses| {
+                    statuses
+                        .iter()
+                        .filter_map(|(code_str, count_val)| {
+                            let code = code_str.parse::<u16>().ok()?;
+                            (code >= 400).then(|| count_val.as_u64().unwrap_or(0))
+                        })
+                        .sum()
+                })
+        });
+    totals.error_responses = totals.error_responses.saturating_add(host_case_errors);
+    let private_reqs = snap
+        .get("private_requests")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    totals.forbidden_requests = totals.forbidden_requests.saturating_add(private_reqs);
+    if !graph.respect_robots {
+        let robots_reqs = snap
+            .get("robots_requests")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        totals.forbidden_requests = totals.forbidden_requests.saturating_add(robots_reqs);
+    }
+}
+
 fn inspect_server_benchmark_counters(
     graph: &ExpectedRawGraph,
     obs: &Value,
@@ -442,73 +510,49 @@ fn inspect_server_benchmark_counters(
         };
     };
 
-    let mut total_case_200 = 0_u64;
-    let mut error_responses = 0_u64;
-    let mut forbidden_requests = 0_u64;
+    let mut totals = HandledCounterTotals::default();
     for (raw_host, snap) in hosts_obj {
-        let host = normalize_host(raw_host);
-        if !graph.expected_host_200_counts.contains_key(&host) {
-            continue;
-        }
-        let case_requests = snap
-            .get("case_requests")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if let Some(statuses) = snap.get("statuses").and_then(Value::as_object) {
-            let status_200 = statuses.get("200").and_then(Value::as_u64).unwrap_or(0);
-            total_case_200 = total_case_200.saturating_add(status_200.min(case_requests));
-            for (code_str, count_val) in statuses {
-                if let Ok(code) = code_str.parse::<u16>()
-                    && code >= 400
-                {
-                    error_responses =
-                        error_responses.saturating_add(count_val.as_u64().unwrap_or(0));
-                }
-            }
-        }
-        let private_reqs = snap
-            .get("private_requests")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        forbidden_requests = forbidden_requests.saturating_add(private_reqs);
-        if !graph.respect_robots {
-            let robots_reqs = snap
-                .get("robots_requests")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            forbidden_requests = forbidden_requests.saturating_add(robots_reqs);
-        }
+        tally_host_benchmark_snapshot(graph, raw_host, snap, &mut totals);
     }
 
     let max_allowed = graph.expected_pages.saturating_add(AUTO_TIER_SAMPLE_PAGES);
     let mut reasons = Vec::new();
-    if total_case_200 < graph.expected_pages {
+    if totals.case_200 < graph.expected_pages {
         reasons.push(format!(
-            "missed visits: Proving ground served only {total_case_200}/{} case 200 pages",
-            graph.expected_pages
+            "missed visits: Proving ground served only {}/{} case 200 pages",
+            totals.case_200, graph.expected_pages
         ));
-    } else if total_case_200 > max_allowed {
+    } else if totals.case_200 > max_allowed {
         reasons.push(format!(
-            "Proving ground served {total_case_200} case 200 pages exceeding auto-tier allowance ({max_allowed})"
-        ));
-    }
-    if error_responses > 0 {
-        reasons.push(format!(
-            "Proving ground observed {error_responses} 4xx/5xx error response(s)"
+            "Proving ground served {} case 200 pages exceeding auto-tier allowance ({max_allowed})",
+            totals.case_200
         ));
     }
-    if forbidden_requests > 0 {
+    if totals.unexpected_host_requests > 0 {
         reasons.push(format!(
-            "Proving ground observed {forbidden_requests} forbidden request(s)"
+            "Proving ground observed {} unexpected-host case request(s)",
+            totals.unexpected_host_requests
+        ));
+    }
+    if totals.error_responses > 0 {
+        reasons.push(format!(
+            "Proving ground observed {} 4xx/5xx error response(s)",
+            totals.error_responses
+        ));
+    }
+    if totals.forbidden_requests > 0 {
+        reasons.push(format!(
+            "Proving ground observed {} forbidden request(s)",
+            totals.forbidden_requests
         ));
     }
 
     ServerVisitSummary {
         ok: reasons.is_empty(),
         visited_200_identities: None,
-        all_expected_served_by_server: total_case_200 >= graph.expected_pages,
+        all_expected_served_by_server: totals.case_200 >= graph.expected_pages,
         missing_from_server: Vec::new(),
-        forbidden_requests,
+        forbidden_requests: totals.forbidden_requests,
         failure_reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
     }
 }
@@ -1241,5 +1285,86 @@ mod tests {
             "Default auto-tier sample revisits must pass: {verdict:?}"
         );
         assert_eq!(verdict.verified_pages, 5);
+    }
+
+    #[test]
+    fn benchmark_counters_ignores_robots_txt_404_and_rejects_unexpected_hosts() {
+        let answers = synthetic_answers(1_002);
+        let items = valid_items(&answers);
+        let mut spec = handled_spec(1_002, GuaranteeAxis::Default);
+        spec.respect_robots = true;
+
+        // Proving ground records OWN_TARGETS (/robots.txt 404) in `statuses["404"]`
+        // and `robots_requests`, while excluding them from `case_error_requests`.
+        let obs_with_robots_404 = json!({
+            "mode": "benchmark_counters",
+            "hosts": {
+                "article.localhost": {
+                    "case_requests": 1_005,
+                    "case_200_requests": 1_005,
+                    "case_error_requests": 0,
+                    "robots_requests": 1,
+                    "private_requests": 0,
+                    "statuses": { "200": 1_005, "404": 1 }
+                }
+            }
+        });
+        let pass_verdict = verify_handled_trial(
+            &spec,
+            true,
+            1_002,
+            &items,
+            Some(&obs_with_robots_404),
+            Some(&answers),
+            Some(1_002),
+        );
+        assert!(
+            pass_verdict.ok,
+            "Default >=1000-page handled run with /robots.txt 404 and case_error_requests=0 must pass: {pass_verdict:?}"
+        );
+        assert_eq!(pass_verdict.verified_pages, 1_002);
+
+        // Non-zero case_requests on an unexpected host must fail closed.
+        let obs_with_unexpected_host = json!({
+            "mode": "benchmark_counters",
+            "hosts": {
+                "article.localhost": {
+                    "case_requests": 1_002,
+                    "case_200_requests": 1_002,
+                    "case_error_requests": 0,
+                    "robots_requests": 1,
+                    "private_requests": 0,
+                    "statuses": { "200": 1_002, "404": 1 }
+                },
+                "stray.localhost": {
+                    "case_requests": 2,
+                    "case_200_requests": 2,
+                    "case_error_requests": 0,
+                    "robots_requests": 0,
+                    "private_requests": 0,
+                    "statuses": { "200": 2 }
+                }
+            }
+        });
+        let fail_verdict = verify_handled_trial(
+            &spec,
+            true,
+            1_002,
+            &items,
+            Some(&obs_with_unexpected_host),
+            Some(&answers),
+            Some(1_002),
+        );
+        assert!(
+            !fail_verdict.ok,
+            "unexpected host traffic must fail handled benchmark_counters witness"
+        );
+        assert!(
+            fail_verdict
+                .failure_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("unexpected-host")),
+            "expected unexpected-host failure diagnostic, got: {fail_verdict:?}"
+        );
     }
 }

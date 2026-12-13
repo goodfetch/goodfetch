@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { performance } from "node:perf_hooks";
 import test from "node:test";
 
-import { drainHandledSnapshot, HANDLED_FIELDS } from "./handled.ts";
+import { drainHandledSnapshot, HANDLED_FIELDS, runWarmHandledLoop } from "./handled.ts";
 
 void test("HANDLED_FIELDS declares all twenty independently checked article fields", () => {
   const expectedNames = [
@@ -125,4 +125,69 @@ void test("drainHandledSnapshot rejects upper bound drift mid-drain", async () =
       ),
     /upper bound drifted/,
   );
+});
+
+async function* warmHandledInputLines() {
+  yield JSON.stringify({
+    url: "http://article.localhost:18080/sites/1/1",
+    settings: {},
+    runId: "warm-1",
+    datasetName: "pages",
+  });
+  yield JSON.stringify({
+    url: "http://article.localhost:18080/sites/1/1",
+    settings: {},
+    runId: "warm-2",
+    datasetName: "pages",
+  });
+  yield JSON.stringify({ type: "quit" });
+  yield JSON.stringify({
+    url: "http://article.localhost:18080/sites/1/1",
+    settings: {},
+    runId: "must-not-run",
+    datasetName: "pages",
+  });
+}
+
+void test("runWarmHandledLoop executes multiple jobs on one persistent Foxhound connection until quit", async () => {
+  const startedRuns = [];
+  const outputs = [];
+  const fakeFoxhound = {
+    async startCrawl(_crawl, options) {
+      startedRuns.push(options.runId);
+      return {
+        async finish() {
+          return {
+            lifecycle: "finished",
+            completeness: "complete",
+            requests: { succeeded: 1 },
+            usage: { browserTime: 0 },
+          };
+        },
+      };
+    },
+    async call(method, params) {
+      assert.equal(method, "dataset.page");
+      return {
+        through: 1,
+        next: null,
+        records: [
+          {
+            number: 1,
+            url: `http://article.localhost:18080/sites/1/1`,
+            value: { title: `Run ${String(params["run_id"])}` },
+          },
+        ],
+      };
+    },
+  };
+
+  await runWarmHandledLoop(fakeFoxhound, warmHandledInputLines(), (line) => {
+    outputs.push(JSON.parse(line));
+  });
+
+  assert.deepEqual(startedRuns, ["warm-1", "warm-2"]);
+  assert.equal(outputs.length, 2);
+  assert.equal(outputs[0]?.pages_fetched, 1);
+  assert.equal(outputs[1]?.items?.[0]?.title, "Run warm-2");
 });

@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -30,8 +31,6 @@ from lxml import etree
 from lxml import html as lxml_html
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from crawlee.crawlers import HttpCrawlingContext, PlaywrightCrawlingContext
 
 
@@ -278,13 +277,20 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
     seed_url = str(spec["seed_url"])
     target = max(1, int(spec.get("expected_pages", 1)))
     concurrency = max(1, int(spec.get("concurrency", 4)))
+    raw_extra = spec.get("extra")
+    extra = raw_extra if isinstance(raw_extra, Mapping) else {}
+    raw_account = extra.get("account")
+    account = raw_account if isinstance(raw_account, str) else "public"
     pg_addr = str(spec.get("proving_ground_addr", ""))
     launch_args: list[str] = []
+    if extra.get("require_sandbox") is False:
+        launch_args.append("--no-sandbox")
     if ":" in pg_addr:
         host_ip = pg_addr.rsplit(":", 1)[0]
         launch_args.append(
             f"--host-resolver-rules=MAP *.test {host_ip},MAP *.localhost {host_ip}",
         )
+    sandbox = {"state": "disabled" if "--no-sandbox" in launch_args else "full"}
 
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -340,19 +346,25 @@ async def _run_browser_trial(spec: dict[str, Any], started: float) -> dict[str, 
             if first_result_ms is None:
                 first_result_ms = now_ms
             last_consumed_ms = now_ms
+            rendered_page: dict[str, Any] = {
+                "account": account,
+                "sandbox": sandbox,
+            }
+            obs_w = page_evidence.get("width")
+            obs_h = page_evidence.get("height")
+            if (
+                isinstance(obs_w, int)
+                and obs_w > 0
+                and isinstance(obs_h, int)
+                and obs_h > 0
+            ):
+                rendered_page["viewport"] = {"width": obs_w, "height": obs_h}
             items.append(
                 {
                     "url": url,
                     "status": status,
                     "script_marker": page_evidence.get("scriptMarker"),
-                    "rendered_page": {
-                        "account": "public",
-                        "viewport": {
-                            "width": int(page_evidence.get("width", 1280)),
-                            "height": int(page_evidence.get("height", 720)),
-                        },
-                        "sandbox": {"state": "full"},
-                    },
+                    "rendered_page": rendered_page,
                     "bytes": len(html_text.encode("utf-8")),
                 },
             )

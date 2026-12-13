@@ -768,6 +768,9 @@ struct PublishArgs {
     /// Optional explicit predeclared `claims-manifest.json` path (overrides `<run_dir>/claims-manifest.json`).
     #[arg(long)]
     claims_manifest: Option<PathBuf>,
+    /// Optional explicit versioned compute `price-table.toml` path (`#4674`).
+    #[arg(long)]
+    price_table: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -1523,6 +1526,8 @@ fn run_publish_cli(args: PublishArgs) -> ExitCode {
         calibration_config: args.calibration_config,
         claims_manifest: None,
         claims_manifest_path: args.claims_manifest,
+        price_table_path: args.price_table,
+        pareto_scoring_policy: goodfetch_bench::publish::ParetoScoringPolicy::Pareto6dHypervolume,
     };
     match publish_run(&request) {
         Ok(outcome) => {

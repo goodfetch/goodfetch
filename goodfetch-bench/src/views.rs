@@ -32,12 +32,10 @@ use crate::schema::MicroError;
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
 use crate::types::{Metric, MissingReason, NetworkLatencyProfile};
 
-/// Default versioned public compute rate card (`hetzner-ccx53-usd-v1`).
-///
-/// Reflects the owner's Hetzner CCX53 dedicated host (`32 vCPU / 128 GB RAM`,
-/// ~€1.017/hr incl. VAT ≈ $1.10/hr USD) and standard cloud vCPU/RAM unit rates
-/// (aligned with Layer 2 ablation `USD_PER_CPU_SECOND` / `USD_PER_RAM_GB_SECOND`).
-pub const DEFAULT_RATE_CARD_VERSION: &str = "goodfetch-rate-card.v1";
+/// Default versioned public compute Price table identifier (`goodfetch-bench/price-table.toml`).
+pub const DEFAULT_RATE_CARD_VERSION: &str = "goodfetch-price-table.v1";
+
+const BUILTIN_PRICE_TABLE_TOML: &str = include_str!("../price-table.toml");
 
 /// Unconditional completion-rate feasibility floor (`95%`), reported separately
 /// from correctness and comparative superiority (Spec #4749, #4788).
@@ -114,16 +112,32 @@ pub struct ComputeRateCard {
 }
 
 impl ComputeRateCard {
-    /// Default versioned public compute rate card.
+    /// Loads the default versioned public compute Price table embedded from
+    /// `goodfetch-bench/price-table.toml` (never hardcoded in Rust).
     #[must_use]
     pub fn default_public() -> Self {
+        #[derive(Deserialize)]
+        struct RawCompute {
+            dedicated_host_usd_per_hour: Option<f64>,
+            usd_per_cpu_second: Option<f64>,
+            usd_per_ram_gb_second: Option<f64>,
+        }
+        #[derive(Deserialize)]
+        struct RawPriceTable {
+            version: String,
+            effective_date: String,
+            source: String,
+            compute: RawCompute,
+        }
+        let parsed: RawPriceTable = toml::from_str(BUILTIN_PRICE_TABLE_TOML)
+            .expect("invariant: embedded goodfetch-bench/price-table.toml is valid TOML");
         Self {
-            version: DEFAULT_RATE_CARD_VERSION.to_owned(),
-            effective_date: "2026-11-30".to_owned(),
-            source: "Hetzner CCX53 (32 vCPU / 128 GB RAM) + cloud vCPU/RAM reference".to_owned(),
-            dedicated_host_usd_per_hour: Some(1.10),
-            usd_per_cpu_second: Some(0.000_011_5),
-            usd_per_ram_gb_second: Some(0.000_001_3),
+            version: parsed.version,
+            effective_date: parsed.effective_date,
+            source: parsed.source,
+            dedicated_host_usd_per_hour: parsed.compute.dedicated_host_usd_per_hour,
+            usd_per_cpu_second: parsed.compute.usd_per_cpu_second,
+            usd_per_ram_gb_second: parsed.compute.usd_per_ram_gb_second,
         }
     }
 

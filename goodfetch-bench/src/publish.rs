@@ -18,6 +18,32 @@
     reason = "goodfetch-bench publish is a synchronous CLI command reading run folders, running git, and writing published artifacts (STYLE.md)"
 )]
 
+mod four_level;
+mod nutrition;
+mod pareto;
+mod price_table;
+
+pub use four_level::{
+    AxisSymmetry, BenchmarkMappingLevel, FOUR_LEVEL_SCHEMA_VERSION, FourLevelBenchmarkView,
+    Level2CapabilityView, Level3EndToEndView, Level3JobAxisSummary, classify_cell_level,
+};
+pub use nutrition::{
+    ACM_REPRODUCIBILITY_BUNDLE_SCHEMA_VERSION, AcmBuildInfo, AcmCalibrationProof, AcmExactCommands,
+    AcmRawTrialData, AcmReproducibilityBundle, AcmReproducibilitySummary, AcmReviewWindowRecord,
+    BenchmarkNutritionLabel, CRAWL4AI_REPOSITORY_URL, Crawl4AiAttribution,
+    NUTRITION_LABEL_SCHEMA_VERSION, NutritionHeldArm, NutritionLabelArmSummary,
+    build_crawl4ai_attribution, is_crawl4ai_arm,
+};
+pub use pareto::{
+    InfeasibleArmNote, Level4ParetoScope, Pareto2dPoint, Pareto2dProjection, Pareto6dArmEntry,
+    Pareto6dObjectives, Pareto6dReferenceBox, ParetoScoringPolicy, compute_exact_hypervolume_6d,
+    pareto_6d_dominates, validate_pareto_scoring_policy,
+};
+pub use price_table::{
+    ComputePriceTable, ComputeUnitPrices, DEFAULT_PRICE_TABLE_REL_PATH, PRICE_TABLE_SCHEMA_VERSION,
+    load_builtin_price_table, load_price_table_from_path,
+};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -47,7 +73,7 @@ use crate::trial_schema::{
 };
 use crate::types::{ExcludedRecoveryTool, Metric, ProvenanceAudit};
 use crate::views::{
-    CellThreePlusOneViews, FeasibilityStatus, audit_trials_provenance, build_views,
+    CellThreePlusOneViews, ComputeRateCard, FeasibilityStatus, audit_trials_provenance, build_views,
 };
 
 /// Schema version for `bench/results/<id>/summary.json`.
@@ -231,6 +257,12 @@ pub enum PublishError {
         /// Workspace-relative paths reported dirty by `git status --porcelain`.
         dirty_files: Vec<String>,
     },
+
+    /// Linear weighted composite scoring is forbidden for Level 4 multi-objective Pareto reporting.
+    #[error(
+        "linear weighted composite scoring is rejected under ADR 0025 (#4674); use Level 4 6D Pareto frontier with >= 95% validity floor and Hypervolume"
+    )]
+    LinearWeightedScoringRejected,
 
     /// Filesystem I/O failure.
     #[error("I/O error at `{}`: {source}", path.display())]
@@ -1429,6 +1461,11 @@ pub enum DependentConclusionStatus {
         /// Human-readable deferral explanation.
         reason: String,
     },
+    /// Required price-table unit price or verified delivery count is absent; rank is unavailable.
+    Unavailable {
+        /// Human-readable unavailability explanation.
+        reason: String,
+    },
 }
 
 /// Best-rival comparative conclusion for one full cell scope (`#4791`, ADR 0025).
@@ -1934,6 +1971,31 @@ pub struct PublishedSummary {
     pub compare_report_path: String,
     /// Relative path to `release-assets.json` from repo root.
     pub release_assets_path: String,
+    /// Relative path to `nutrition-label.json` from repo root (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nutrition_label_path: Option<String>,
+    /// Relative path to `reproducibility-bundle.json` from repo root (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducibility_bundle_path: Option<String>,
+    // ADR 0025 (#4674): flat JSON schema fields mirror `PublishedSummary` directly so
+    // downstream summary/report consumers keep stable top-level keys without `flatten`.
+    // jscpd:ignore-start
+    /// Versioned compute Price table applied to all cost views (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_table: Option<ComputePriceTable>,
+    /// Structured 4-Level Benchmark Mapping (`Level 1`–`Level 4` 6D Pareto + Hypervolume; `#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub four_level: Option<FourLevelBenchmarkView>,
+    /// Structured Benchmark Nutrition Label (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nutrition_label: Option<BenchmarkNutritionLabel>,
+    /// Compact ACM reproducibility summary referencing `reproducibility-bundle.json` (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducibility_bundle: Option<AcmReproducibilitySummary>,
+    /// Mandatory prominent `Crawl4AI` attribution whenever `crawl4ai` trials appear (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crawl4ai_attribution: Option<Crawl4AiAttribution>,
+    // jscpd:ignore-end
 }
 
 /// Published comparison report JSON (`bench/results/<id>/compare/report.json`).
@@ -1979,6 +2041,25 @@ pub struct PublishedCompareReport {
     pub excluded_recovery_tools: Vec<ExcludedRecoveryTool>,
     /// Digest-linked release assets (raw data, redacted traces, Callgrind outputs).
     pub release_assets: Vec<ReleaseAssetEntry>,
+    // ADR 0025 (#4674): flat JSON schema fields mirror `PublishedSummary` directly so
+    // downstream summary/report consumers keep stable top-level keys without `flatten`.
+    // jscpd:ignore-start
+    /// Versioned compute Price table applied to all cost views (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_table: Option<ComputePriceTable>,
+    /// Structured 4-Level Benchmark Mapping (`Level 1`–`Level 4` 6D Pareto + Hypervolume; `#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub four_level: Option<FourLevelBenchmarkView>,
+    /// Structured Benchmark Nutrition Label (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nutrition_label: Option<BenchmarkNutritionLabel>,
+    /// Compact ACM reproducibility summary referencing `reproducibility-bundle.json` (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducibility_bundle: Option<AcmReproducibilitySummary>,
+    /// Mandatory prominent `Crawl4AI` attribution whenever `crawl4ai` trials appear (`#4674`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crawl4ai_attribution: Option<Crawl4AiAttribution>,
+    // jscpd:ignore-end
 }
 
 /// Redacted trial record entry committed in `compare/trials.json`.
@@ -2026,6 +2107,10 @@ pub struct PublishRequest {
     pub claims_manifest: Option<ClaimsManifest>,
     /// Optional explicit path to `claims-manifest.json` (`#4787`).
     pub claims_manifest_path: Option<PathBuf>,
+    /// Optional explicit path to a versioned compute `price-table.toml` (`#4674`).
+    pub price_table_path: Option<PathBuf>,
+    /// Level 4 multi-objective scoring policy (`Pareto6dHypervolume`; linear weights rejected fail-closed; `#4674`).
+    pub pareto_scoring_policy: ParetoScoringPolicy,
 }
 
 const fn default_warm_lifecycle() -> LifecycleKind {
@@ -2050,6 +2135,8 @@ impl PublishRequest {
             calibration_config: None,
             claims_manifest: None,
             claims_manifest_path: None,
+            price_table_path: None,
+            pareto_scoring_policy: ParetoScoringPolicy::Pareto6dHypervolume,
         }
     }
 }
@@ -2069,6 +2156,10 @@ pub struct PublishOutcome {
     pub summary: PublishedSummary,
     /// Release asset manifest written to `<result_dir>/release-assets.json`.
     pub release_assets: ReleaseAssetManifest,
+    /// Benchmark Nutrition Label written to `<result_dir>/nutrition-label.json` (`#4674`).
+    pub nutrition_label: BenchmarkNutritionLabel,
+    /// Self-contained ACM reproducibility bundle written to `<result_dir>/reproducibility-bundle.json` (`#4674`).
+    pub reproducibility_bundle: AcmReproducibilityBundle,
 }
 
 /// Publishes one benchmark/comparison run folder using the local system `git` binary.
@@ -2098,7 +2189,8 @@ pub fn publish_run_with_git(
     req: &PublishRequest,
     git: &dyn GitInspector,
 ) -> Result<PublishOutcome, PublishError> {
-    // 1. Validate target (--version vs --commit) and completeness floor (B >= MIN_EXPLORATORY_BLOCKS).
+    // 1. Validate target (--version vs --commit), scoring policy, and completeness floor (B >= MIN_EXPLORATORY_BLOCKS).
+    validate_pareto_scoring_policy(req.pareto_scoring_policy)?;
     if req.min_blocks < MIN_EXPLORATORY_BLOCKS {
         return Err(PublishError::InvalidRunData {
             reason: format!(
@@ -2119,15 +2211,18 @@ pub fn publish_run_with_git(
     // 2. Load report.json (host/commit/rate_card metadata) and raw trials.ndjson.
     let (report, trials) = load_run_artifacts(&req.run_dir)?;
 
-    // 3. Enforce calibrated configuration validity fail-closed (#4456), recompute
-    //    every derived view directly from raw trials.ndjson (ignoring pre-baked
-    //    report.views/report.standings), and validate publishability + block floor.
+    // 3. Enforce calibrated configuration validity fail-closed (#4456), load the
+    //    versioned compute Price table (#4674), recompute every derived view
+    //    directly from raw trials.ndjson (ignoring pre-baked report.views/report.standings),
+    //    and validate publishability + block floor.
     let calibration = require_publish_calibration(req)?;
+    let price_table = resolve_publish_price_table(req, &report)?;
+    let effective_rate_card = price_table.to_rate_card();
     let effective_min_blocks = req
         .min_blocks
         .max(usize::try_from(calibration.blocks).unwrap_or(MIN_EXPLORATORY_BLOCKS));
     let recomputed_views =
-        build_views(&trials, &report.rate_card).map_err(|err| PublishError::InvalidRunData {
+        build_views(&trials, &effective_rate_card).map_err(|err| PublishError::InvalidRunData {
             reason: format!("recomputing derived views from raw trials: {err}"),
         })?;
     let redo_disclosure = summarize_redo_disclosure(&trials)?;
@@ -2288,7 +2383,7 @@ pub fn publish_run_with_git(
     }
     let mut stats_cfg = PairedStatsConfig::confirmatory("foxhound")
         .with_execution_class(report.execution_class)
-        .with_rate_card(report.rate_card.clone())
+        .with_rate_card(effective_rate_card)
         .with_rope_delta(calibration.rope_delta);
     stats_cfg.alpha = calibration.alpha;
     let recomputed_standings = compare_campaign_claims(&trials, &claims_manifest, &stats_cfg)
@@ -2350,12 +2445,36 @@ pub fn publish_run_with_git(
         &excluded_recovery_tools,
         &ineligible_rival_cells,
     );
-    let pareto_frontier_conclusions = build_pareto_frontier_conclusions(
+    let level4_pareto_6d = pareto::build_level4_pareto_scopes(
         &recomputed_views,
         &arm_holds,
         &excluded_recovery_tools,
         &ineligible_rival_cells,
-    );
+        req.pareto_scoring_policy,
+    )?;
+    let pareto_frontier_conclusions: Vec<ParetoFrontierConclusion> = level4_pareto_6d
+        .iter()
+        .map(Level4ParetoScope::to_conclusion)
+        .collect();
+    let four_level = four_level::build_four_level_view(&cells, level4_pareto_6d);
+    let crawl4ai_attribution = build_crawl4ai_attribution(&trials, &published_arm_configs);
+    let nutrition_label = nutrition::build_nutrition_label(&nutrition::NutritionLabelInputs {
+        published_date: publish_date,
+        target_label: &folder_name,
+        commit: &report.commit,
+        products: &products,
+        host: &report.host,
+        execution_class: report.execution_class,
+        calibration: &calibration,
+        min_blocks: effective_min_blocks,
+        holm_family_size,
+        price_table: &price_table,
+        redo_disclosure: &redo_disclosure,
+        arm_configs: &published_arm_configs,
+        cells: &cells,
+        best_rival_conclusions: &best_rival_conclusions,
+        level4_pareto_6d: &four_level.level4_pareto_6d,
+    });
 
     // 9. Stage redacted release assets (raw trials with held competitors withheld, traces, Callgrind)
     //    and compute SHA-256 digests.
@@ -2388,6 +2507,48 @@ pub fn publish_run_with_git(
 
     let compare_report_rel = format!("bench/results/{folder_name}/compare/report.md");
     let release_assets_rel = format!("bench/results/{folder_name}/release-assets.json");
+    let nutrition_label_rel = format!("bench/results/{folder_name}/nutrition-label.json");
+    let reproducibility_bundle_rel =
+        format!("bench/results/{folder_name}/reproducibility-bundle.json");
+
+    let trial_summary = build_published_trial_summary(&trials, &arm_holds);
+    let trials_asset = release_assets
+        .assets
+        .iter()
+        .find(|a| a.kind == ReleaseAssetKind::RawTrials)
+        .ok_or_else(|| PublishError::InvalidRunData {
+            reason: "staged release assets missing raw trials archive".to_owned(),
+        })?;
+    let reproducibility_bundle =
+        nutrition::build_acm_reproducibility_bundle(&nutrition::AcmBundleInputs {
+            published_date: publish_date,
+            version: version_str.as_deref(),
+            commit: &report.commit,
+            folder_name: &folder_name,
+            proving_ground_seed: req.proving_ground_seed,
+            host: &report.host,
+            calibration: &calibration,
+            price_table: &price_table,
+            redo_disclosure: &redo_disclosure,
+            claims_manifest: &claims_manifest,
+            arm_configs: &published_arm_configs,
+            trial_summary: &trial_summary,
+            trials_asset,
+        });
+    let bundle_json_text = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&reproducibility_bundle).map_err(|err| {
+            PublishError::InvalidRunData {
+                reason: format!("serializing ACM reproducibility bundle: {err}"),
+            }
+        })?
+    );
+    let bundle_sha256 = sha256_prefixed(bundle_json_text.as_bytes());
+    let reproducibility_summary = nutrition::summarize_acm_bundle(
+        &reproducibility_bundle,
+        &reproducibility_bundle_rel,
+        bundle_sha256,
+    );
 
     let summary = PublishedSummary {
         schema_version: PUBLISHED_SUMMARY_SCHEMA_VERSION.to_owned(),
@@ -2410,6 +2571,13 @@ pub fn publish_run_with_git(
         excluded_recovery_tools: excluded_recovery_tools.clone(),
         compare_report_path: compare_report_rel,
         release_assets_path: release_assets_rel,
+        nutrition_label_path: Some(nutrition_label_rel),
+        reproducibility_bundle_path: Some(reproducibility_bundle_rel),
+        price_table: Some(price_table.clone()),
+        four_level: Some(four_level.clone()),
+        nutrition_label: Some(nutrition_label.clone()),
+        reproducibility_bundle: Some(reproducibility_summary.clone()),
+        crawl4ai_attribution: crawl4ai_attribution.clone(),
     };
 
     let verdicts = PublishedVerdicts {
@@ -2448,15 +2616,24 @@ pub fn publish_run_with_git(
         pareto_frontier_conclusions,
         excluded_recovery_tools,
         release_assets: release_assets.assets.clone(),
+        price_table: Some(price_table),
+        four_level: Some(four_level),
+        nutrition_label: Some(nutrition_label.clone()),
+        reproducibility_bundle: Some(reproducibility_summary),
+        crawl4ai_attribution,
     };
 
-    let trial_summary = build_published_trial_summary(&trials, &arm_holds);
     let report_markdown = render_compare_report_markdown(&compare_report);
 
     write_json_file(&result_dir.join("summary.json"), &summary)?;
     write_json_file(&result_dir.join("verdicts.json"), &verdicts)?;
     write_json_file(&result_dir.join("configurations.json"), &configurations)?;
     write_json_file(&result_dir.join("release-assets.json"), &release_assets)?;
+    write_json_file(&result_dir.join("nutrition-label.json"), &nutrition_label)?;
+    write_text_file(
+        &result_dir.join("reproducibility-bundle.json"),
+        &bundle_json_text,
+    )?;
     write_json_file(&compare_dir.join("report.json"), &compare_report)?;
     write_json_file(&compare_dir.join("trials.json"), &trial_summary)?;
     write_text_file(&compare_dir.join("report.md"), &report_markdown)?;
@@ -2471,6 +2648,8 @@ pub fn publish_run_with_git(
         assets_staging_dir,
         summary,
         release_assets,
+        nutrition_label,
+        reproducibility_bundle,
     })
 }
 
@@ -2547,6 +2726,27 @@ fn require_publish_calibration(req: &PublishRequest) -> Result<CalibrationConfig
         return Ok(load_calibrated_from_path(&repo_cal)?);
     }
     Ok(load_builtin_calibrated()?)
+}
+
+fn resolve_publish_price_table(
+    req: &PublishRequest,
+    report: &CompetitiveReport,
+) -> Result<ComputePriceTable, PublishError> {
+    if let Some(path) = req.price_table_path.as_deref() {
+        return load_price_table_from_path(path);
+    }
+    let run_price_table = req.run_dir.join("price-table.toml");
+    if run_price_table.is_file() {
+        return load_price_table_from_path(&run_price_table);
+    }
+    if report.rate_card != ComputeRateCard::default_public() {
+        return Ok(ComputePriceTable::from_rate_card(&report.rate_card));
+    }
+    let repo_price_table = req.repo_root.join(DEFAULT_PRICE_TABLE_REL_PATH);
+    if repo_price_table.is_file() {
+        return load_price_table_from_path(&repo_price_table);
+    }
+    load_builtin_price_table()
 }
 
 fn resolve_claims_manifest(
@@ -3318,6 +3518,8 @@ fn competitor_lock_packages<'a>(arm: &'a str, resolved_dir: &'a str) -> Vec<&'a 
                 vec!["@browserbasehq/stagehand", "puppeteer", "puppeteer-core"]
             }
             "colly" => vec!["github.com/gocolly/colly/v2"],
+            "playwright-mcp" => vec!["@playwright/mcp", "playwright-mcp"],
+            "playwright-cli" => vec!["@playwright/cli", "playwright-cli"],
             other => vec![other],
         },
     }
@@ -3915,6 +4117,10 @@ fn build_best_rival_conclusions(
     out
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "best-rival scope evaluator keeps hold deferral, feasibility filtering, missing-price unavailability, and completion-ordered ranking cohesive"
+)]
 fn evaluate_best_rival_for_scope(
     scope: &ConclusionScopeKey,
     network_profile: crate::types::NetworkLatencyProfile,
@@ -3955,9 +4161,14 @@ fn evaluate_best_rival_for_scope(
         };
     }
 
-    let mut eligible: Vec<(String, Option<String>, f64)> = Vec::new();
+    let mut eligible: Vec<(String, Option<String>, usize, usize, f64)> = Vec::new();
     let mut ineligible: BTreeSet<String> = BTreeSet::new();
+    let mut feasible_missing_price = false;
+    let mut any_verified_delivery = false;
     for &cell in rival_cells {
+        if cell.view1_raw.verified_results > 0 {
+            any_verified_delivery = true;
+        }
         let label = arm_variant_label(&cell.arm, cell.allocator.as_deref());
         let is_feasible = cell.invalidation.is_valid()
             && cell.feasibility == FeasibilityStatus::MeetsFloor
@@ -3970,24 +4181,78 @@ fn evaluate_best_rival_for_scope(
             continue;
         }
         if let Some(val) = cell_metric_value(cell, primary_metric) {
-            eligible.push((label, cell.allocator.clone(), val));
+            eligible.push((
+                label,
+                cell.allocator.clone(),
+                cell.blocks_completed,
+                cell.blocks_total,
+                val,
+            ));
         } else {
+            if matches!(
+                primary_metric,
+                PrimaryMetric::ComputeDensityUsdPer1k | PrimaryMetric::DedicatedUsdPer1k
+            ) {
+                feasible_missing_price = true;
+            }
             ineligible.insert(label);
         }
     }
 
-    let higher = primary_metric.higher_is_better();
-    eligible.sort_by(|a, b| {
-        let ord = if higher {
-            b.2.total_cmp(&a.2)
+    if matches!(
+        primary_metric,
+        PrimaryMetric::ComputeDensityUsdPer1k | PrimaryMetric::DedicatedUsdPer1k
+    ) && (feasible_missing_price || !any_verified_delivery)
+    {
+        let reason = if any_verified_delivery {
+            format!(
+                "best-rival rank unavailable for `{}` ({}): missing required compute Price table unit rate",
+                scope.family,
+                primary_metric.label()
+            )
         } else {
-            a.2.total_cmp(&b.2)
+            format!(
+                "best-rival rank unavailable for `{}` ({}): zero verified deliveries",
+                scope.family,
+                primary_metric.label()
+            )
         };
-        ord.then_with(|| a.0.cmp(&b.0))
+        return BestRivalConclusion {
+            family: scope.family.clone(),
+            host_hard_hash: scope.host_hard_hash.clone(),
+            lifecycle: scope.lifecycle,
+            workload_digest: scope.workload_digest.clone(),
+            workload_size: scope.workload_size,
+            compile_axis: scope.compile_axis,
+            guarantee_axis: scope.guarantee_axis,
+            settings_profile: scope.settings_profile.clone(),
+            concurrency: scope.concurrency,
+            network_profile,
+            primary_metric,
+            status: DependentConclusionStatus::Unavailable { reason },
+            best_rival_arm: None,
+            best_rival_allocator: None,
+            best_rival_value: None,
+            eligible_rivals: Vec::new(),
+            ineligible_rivals: ineligible.into_iter().collect(),
+        };
+    }
+
+    let higher = primary_metric.higher_is_better();
+    // Enforce ADR 0025 (#4674): a faster arm with worse completion (e.g. 98/100)
+    // cannot outrank a rival with strictly higher verified completion (e.g. 99/100).
+    eligible.sort_by(|a, b| {
+        let completion_ord = (b.2 as u128 * a.3 as u128).cmp(&(a.2 as u128 * b.3 as u128));
+        let metric_ord = if higher {
+            b.4.total_cmp(&a.4)
+        } else {
+            a.4.total_cmp(&b.4)
+        };
+        completion_ord.then(metric_ord).then_with(|| a.0.cmp(&b.0))
     });
     let (best_rival_arm, best_rival_allocator, best_rival_value) = eligible
         .first()
-        .map_or((None, None, None), |(label, alloc, val)| {
+        .map_or((None, None, None), |(label, alloc, _, _, val)| {
             (Some(label.clone()), alloc.clone(), Some(*val))
         });
     BestRivalConclusion {
@@ -4006,195 +4271,12 @@ fn evaluate_best_rival_for_scope(
         best_rival_arm,
         best_rival_allocator,
         best_rival_value,
-        eligible_rivals: eligible.into_iter().map(|(label, _, _)| label).collect(),
+        eligible_rivals: eligible
+            .into_iter()
+            .map(|(label, _, _, _, _)| label)
+            .collect(),
         ineligible_rivals: ineligible.into_iter().collect(),
     }
-}
-
-fn pareto_dominates(a: &CellThreePlusOneViews, b: &CellThreePlusOneViews) -> bool {
-    let tp_a = a.view1_raw.throughput_verified_per_sec;
-    let tp_b = b.view1_raw.throughput_verified_per_sec;
-    if !tp_a.is_finite() || !tp_b.is_finite() {
-        return false;
-    }
-    let cost_a = a
-        .view4_compute_density
-        .usd_per_1k_verified
-        .as_usd()
-        .filter(|v| v.is_finite());
-    let cost_b = b
-        .view4_compute_density
-        .usd_per_1k_verified
-        .as_usd()
-        .filter(|v| v.is_finite());
-    let pss_a = match a.view2_per_verified.peak_sum_pss_bytes {
-        Metric::Measured(v) => Some(v),
-        _ => None,
-    };
-    let pss_b = match b.view2_per_verified.peak_sum_pss_bytes {
-        Metric::Measured(v) => Some(v),
-        _ => None,
-    };
-
-    let mut strictly_better = false;
-
-    if tp_a + 1e-12 < tp_b {
-        return false;
-    }
-    if tp_a > tp_b + 1e-12 {
-        strictly_better = true;
-    }
-
-    match (cost_a, cost_b) {
-        (Some(ca), Some(cb)) => {
-            if ca > cb + 1e-12 {
-                return false;
-            }
-            if ca + 1e-12 < cb {
-                strictly_better = true;
-            }
-        }
-        (None, Some(_)) => return false,
-        _ => {}
-    }
-
-    match (pss_a, pss_b) {
-        (Some(pa), Some(pb)) => {
-            if pa > pb {
-                return false;
-            }
-            if pa < pb {
-                strictly_better = true;
-            }
-        }
-        (None, Some(_)) => return false,
-        _ => {}
-    }
-
-    strictly_better
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "Pareto frontier builder keeps hold deferral, sum(PSS) eligibility, and non-dominated filtering cohesive"
-)]
-fn build_pareto_frontier_conclusions(
-    views: &[CellThreePlusOneViews],
-    arm_holds: &BTreeMap<String, HoldStatus>,
-    excluded_tools: &[ExcludedRecoveryTool],
-    ineligible_rival_cells: &BTreeSet<CellEligibilityKey>,
-) -> Vec<ParetoFrontierConclusion> {
-    let mut cells_by_scope: BTreeMap<
-        (ConclusionScopeKey, crate::types::NetworkLatencyProfile),
-        Vec<&CellThreePlusOneViews>,
-    > = BTreeMap::new();
-    for cell in views {
-        if cell.arm.ends_with("@previous") {
-            continue;
-        }
-        let scope = ConclusionScopeKey::from_cell(cell);
-        cells_by_scope
-            .entry((scope, cell.network_profile))
-            .or_default()
-            .push(cell);
-    }
-
-    let mut out = Vec::new();
-    for ((scope, network_profile), cells) in cells_by_scope {
-        let mut held_arms: BTreeSet<String> = BTreeSet::new();
-        for cell in &cells {
-            if arm_holds.get(&cell.arm).is_some_and(|h| h.is_held()) {
-                held_arms.insert(cell.arm.clone());
-            }
-        }
-        if !held_arms.is_empty() {
-            let held_vec: Vec<String> = held_arms.iter().cloned().collect();
-            let reason = format!(
-                "deferred Pareto frontier for `{}` while arm(s) {} remain under 14-day maintainer review",
-                scope.family,
-                held_vec.join(", ")
-            );
-            out.push(ParetoFrontierConclusion {
-                family: scope.family,
-                host_hard_hash: scope.host_hard_hash,
-                lifecycle: scope.lifecycle,
-                workload_digest: scope.workload_digest,
-                workload_size: scope.workload_size,
-                compile_axis: scope.compile_axis,
-                guarantee_axis: scope.guarantee_axis,
-                settings_profile: scope.settings_profile,
-                concurrency: scope.concurrency,
-                network_profile,
-                status: DependentConclusionStatus::Deferred {
-                    held_arms: held_vec,
-                    reason,
-                },
-                frontier_arms: Vec::new(),
-                infeasible_arms: Vec::new(),
-            });
-            continue;
-        }
-
-        let scope_measures_pss = cells.iter().any(|c| {
-            matches!(
-                c.view2_per_verified.peak_sum_pss_bytes,
-                Metric::Measured(_) | Metric::Partial { .. }
-            )
-        });
-        let mut feasible: Vec<&CellThreePlusOneViews> = Vec::new();
-        let mut infeasible: BTreeSet<String> = BTreeSet::new();
-        for &cell in &cells {
-            let label = arm_variant_label(&cell.arm, cell.allocator.as_deref());
-            let pss_ok = match cell.view2_per_verified.peak_sum_pss_bytes {
-                Metric::Measured(_) => true,
-                Metric::Partial { .. } => false,
-                _ => !scope_measures_pss,
-            };
-            let is_feasible = cell.invalidation.is_valid()
-                && cell.feasibility == FeasibilityStatus::MeetsFloor
-                && cell.view1_raw.verified_results > 0
-                && cell.view1_raw.false_success_count == 0
-                && pss_ok
-                && !is_recovery_excluded(excluded_tools, &cell.arm, &cell.family)
-                && !ineligible_rival_cells.contains(&CellEligibilityKey::from_cell(cell));
-            if is_feasible {
-                feasible.push(cell);
-            } else {
-                infeasible.insert(label);
-            }
-        }
-
-        let mut frontier: BTreeSet<String> = BTreeSet::new();
-        for (idx, &candidate) in feasible.iter().enumerate() {
-            let dominated = feasible
-                .iter()
-                .enumerate()
-                .any(|(other_idx, &other)| other_idx != idx && pareto_dominates(other, candidate));
-            if !dominated {
-                frontier.insert(arm_variant_label(
-                    &candidate.arm,
-                    candidate.allocator.as_deref(),
-                ));
-            }
-        }
-
-        out.push(ParetoFrontierConclusion {
-            family: scope.family,
-            host_hard_hash: scope.host_hard_hash,
-            lifecycle: scope.lifecycle,
-            workload_digest: scope.workload_digest,
-            workload_size: scope.workload_size,
-            compile_axis: scope.compile_axis,
-            guarantee_axis: scope.guarantee_axis,
-            settings_profile: scope.settings_profile,
-            concurrency: scope.concurrency,
-            network_profile,
-            status: DependentConclusionStatus::Published,
-            frontier_arms: frontier.into_iter().collect(),
-            infeasible_arms: infeasible.into_iter().collect(),
-        });
-    }
-    out
 }
 
 fn build_published_trial_summary(
@@ -4367,9 +4449,19 @@ fn sorted_files_in_dir(dir: &Path) -> Result<Vec<PathBuf>, PublishError> {
 fn render_compare_report_markdown(report: &PublishedCompareReport) -> String {
     let mut md = String::new();
     render_report_header(&mut md, report);
+    if let Some(four_level) = &report.four_level {
+        nutrition::render_four_level_markdown(&mut md, four_level);
+    }
     render_report_cells_table(&mut md, &report.cells);
     render_report_standings_table(&mut md, &report.standings);
     render_report_dependent_conclusions(&mut md, report);
+    if let Some(label) = &report.nutrition_label {
+        nutrition::render_nutrition_label_markdown(&mut md, label);
+    }
+    if let Some(bundle) = &report.reproducibility_bundle {
+        nutrition::render_acm_bundle_markdown(&mut md, bundle);
+    }
+    nutrition::render_crawl4ai_attribution_markdown(&mut md, report.crawl4ai_attribution.as_ref());
     render_report_assets_table(&mut md, &report.release_assets);
     md
 }
@@ -4732,6 +4824,9 @@ fn render_best_rival_conclusions_table(md: &mut String, items: &[BestRivalConclu
                 "—".to_owned(),
                 format!("deferred (held: {})", held_arms.join(", ")),
             ),
+            DependentConclusionStatus::Unavailable { reason } => {
+                ("—".to_owned(), format!("unavailable ({reason})"))
+            }
         };
         let _ = writeln!(
             md,
@@ -4780,6 +4875,9 @@ fn render_pareto_frontier_table(md: &mut String, items: &[ParetoFrontierConclusi
                 "—".to_owned(),
                 format!("deferred (held: {})", held_arms.join(", ")),
             ),
+            DependentConclusionStatus::Unavailable { reason } => {
+                ("—".to_owned(), format!("unavailable ({reason})"))
+            }
         };
         let _ = writeln!(
             md,
@@ -4903,6 +5001,10 @@ pub fn regenerate_benchmarks_page(repo_root: &Path) -> Result<PathBuf, PublishEr
         md,
         "Competitor configurations are announced on each competitor's repository and held for 14 days for maintainers' review before figures appear. If you maintain a compared tool or spot a configuration or harness error after publication, [open an issue or pull request]({CORRECTION_ISSUES_URL}) referencing the report's version or commit and the tool's documented configuration. Documented corrections requested by a competitor's maintainer are applied and published as a dated harness correction without starting a new 14-day hold.\n"
     );
+
+    if let Some(attr) = entries.iter().find_map(|e| e.crawl4ai_attribution.as_ref()) {
+        nutrition::render_crawl4ai_attribution_markdown(&mut md, Some(attr));
+    }
 
     let doc_path = repo_root.join(BENCHMARKS_DOC_REL_PATH);
     write_text_file(&doc_path, &md)?;

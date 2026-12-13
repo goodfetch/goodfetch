@@ -3261,4 +3261,960 @@ maintainer_corrected = false
         )));
         assert!(report_md.contains("profile-a") && report_md.contains("profile-b"));
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end IT exercises reversed opposite sizes, missing pair rejection, 94% vs 95% feasibility separate from correctness, and 98/100 vs 99/100 ranking"
+    )]
+    fn recomputes_standings_reversed_opposite_sizes_missing_pair_feasibility_and_98_vs_99_ranking()
+    {
+        let mut fx = TwoScopeFixture::new();
+        for v in ["0.3.0", "0.4.0", "0.5.0"] {
+            fx.git
+                .version_commits
+                .insert(v.to_owned(), VERSION_COMMIT.to_owned());
+        }
+        fx.write_review_state(&fx.spider_digest_v1, "2026-12-01", false);
+        let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+
+        // 1. Two opposite size outcomes (sz=100 candidate ahead; sz=10000 candidate behind)
+        //    in original order vs reversed row order -> identical recomputed standings.
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for b in 0..13u32 {
+            let jitter = f64::from(b % 3) * 0.2;
+            let mut fox_small = TrialBuilder::new("polite", "foxhound", "foxhound", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(100.0 + jitter, 100.0 + jitter)
+                .sum_pss_bytes(40 * 1024 * 1024)
+                .build();
+            fox_small.key.attempt_id = format!("fox-s100-b{b}");
+            let mut crw_small = TrialBuilder::new("polite", "crawlee-js", "crawlee-js", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("3.18.2")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(220.0 + jitter, 220.0 + jitter)
+                .sum_pss_bytes(60 * 1024 * 1024)
+                .build();
+            crw_small.key.attempt_id = format!("crw-s100-b{b}");
+            planned_blocks.push(fox_small.planned_block_join_key());
+            trials.extend([fox_small, crw_small]);
+
+            let mut fox_large = TrialBuilder::new("polite", "foxhound", "foxhound", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .workload_size(10_000)
+                .window_and_wall_ms(320.0 + jitter, 320.0 + jitter)
+                .sum_pss_bytes(90 * 1024 * 1024)
+                .build();
+            fox_large.key.attempt_id = format!("fox-s10k-b{b}");
+            let mut crw_large = TrialBuilder::new("polite", "crawlee-js", "crawlee-js", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("3.18.2")
+                .host_id(&host.host_hard_hash)
+                .workload_size(10_000)
+                .window_and_wall_ms(140.0 + jitter, 140.0 + jitter)
+                .sum_pss_bytes(70 * 1024 * 1024)
+                .build();
+            crw_large.key.attempt_id = format!("crw-s10k-b{b}");
+            planned_blocks.push(fox_large.planned_block_join_key());
+            trials.extend([fox_large, crw_large]);
+        }
+
+        let mk_claim = |id: &str, sz: u64| PreRegisteredClaim {
+            id: Some(id.to_owned()),
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "crawlee-js".to_owned(),
+            family: "polite".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 16,
+            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+            workload_size: Some(sz),
+            workload_digest: Some(format!("workload-polite-sz{sz}")),
+            lifecycle: Some(LifecycleKind::Warm),
+            host_hard_hash: Some(host.host_hard_hash.clone()),
+            settings_profile: None,
+            candidate_allocator: None,
+            rival_allocator: None,
+            candidate_build: None,
+            rival_build: None,
+        };
+        let manifest = ClaimsManifest {
+            claims: vec![
+                mk_claim("small-ahead", 100),
+                mk_claim("large-behind", 10_000),
+            ],
+            planned_blocks,
+        };
+
+        let run_fwd = fx.tmp.path().join("run-fwd");
+        std::fs::create_dir_all(&run_fwd).expect("mkdir fwd");
+        write_run_bundle(&run_fwd, VERSION_COMMIT, host.clone(), &trials, &manifest);
+        let mut req_fwd = PublishRequest::new(run_fwd, fx.repo_root.clone());
+        req_fwd.version = Some("0.2.0".to_owned());
+        req_fwd.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        let out_fwd = publish_run_with_git(&req_fwd, &fx.git).expect("publish fwd");
+
+        let mut reversed_trials = trials.clone();
+        reversed_trials.reverse();
+        let run_rev = fx.tmp.path().join("run-rev");
+        std::fs::create_dir_all(&run_rev).expect("mkdir rev");
+        write_run_bundle(
+            &run_rev,
+            VERSION_COMMIT,
+            host.clone(),
+            &reversed_trials,
+            &manifest,
+        );
+        let mut req_rev = PublishRequest::new(run_rev, fx.repo_root.clone());
+        req_rev.version = Some("0.3.0".to_owned());
+        req_rev.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        let out_rev = publish_run_with_git(&req_rev, &fx.git).expect("publish rev");
+
+        let fwd_small = out_fwd
+            .summary
+            .standings
+            .iter()
+            .find(|s| s.workload_size == Some(100))
+            .and_then(|s| s.standing.as_ref())
+            .expect("fwd small");
+        let fwd_large = out_fwd
+            .summary
+            .standings
+            .iter()
+            .find(|s| s.workload_size == Some(10_000))
+            .and_then(|s| s.standing.as_ref())
+            .expect("fwd large");
+        assert_eq!(fwd_small.verdict, StandingVerdict::Ahead);
+        assert_eq!(fwd_large.verdict, StandingVerdict::Behind);
+        assert_eq!(out_fwd.summary.standings, out_rev.summary.standings);
+
+        // Missing pair must fail closed.
+        let mut missing_pair = reversed_trials;
+        missing_pair.retain(|t| {
+            !(t.key.arm == "crawlee-js" && t.key.block == 3 && t.key.workload_size == Some(100))
+        });
+        let run_missing = fx.tmp.path().join("run-missing-pair");
+        std::fs::create_dir_all(&run_missing).expect("mkdir missing");
+        write_run_bundle(
+            &run_missing,
+            VERSION_COMMIT,
+            host.clone(),
+            &missing_pair,
+            &manifest,
+        );
+        let mut req_missing = PublishRequest::new(run_missing, fx.repo_root.clone());
+        req_missing.version = Some("0.4.0".to_owned());
+        req_missing.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        let err = publish_run_with_git(&req_missing, &fx.git).expect_err("missing pair must fail");
+        assert!(
+            matches!(err, PublishError::InvalidClaimsEvidence { .. }),
+            "got {err:?}"
+        );
+
+        // 2. 94% vs 95% feasibility separate from correctness + faster 98/100 cannot outrank 99/100.
+        let mut feas_trials = Vec::new();
+        let mut feas_blocks = Vec::new();
+        for b in 0..100u32 {
+            // Collie: 98/100 completed, VERY fast (50ms) — must NOT get Ahead over 99/100 rival.
+            let mut cand = TrialBuilder::new("browser", "collie", "collie", b)
+                .campaign("release-0.5.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(50.0, 50.0)
+                .same_work_ok(b < 98)
+                .sum_pss_bytes(40 * 1024 * 1024)
+                .build();
+            cand.key.attempt_id = format!("cand98-b{b}");
+
+            // Crawlee-js: 99/100 completed, slower (150ms) — meets 95% floor and beats faster 98/100 in completion.
+            let mut crw = TrialBuilder::new("browser", "crawlee-js", "crawlee-js", b)
+                .campaign("release-0.5.0")
+                .commit(VERSION_COMMIT)
+                .product_version("3.18.2")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(150.0, 150.0)
+                .same_work_ok(b < 99)
+                .sum_pss_bytes(55 * 1024 * 1024)
+                .build();
+            crw.key.attempt_id = format!("crw99-b{b}");
+
+            // Playwright: 94/100 completed, ultra fast (10ms), 0 false successes (oracle_ok=true) -> BelowFloor!
+            let mut pw = TrialBuilder::new("browser", "playwright", "playwright", b)
+                .campaign("release-0.5.0")
+                .commit(VERSION_COMMIT)
+                .product_version("1.64.1")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(10.0, 10.0)
+                .same_work_ok(b < 94)
+                .sum_pss_bytes(20 * 1024 * 1024)
+                .build();
+            pw.key.attempt_id = format!("pw94-b{b}");
+
+            // Spider: 95/100 completed, fast (30ms) -> MeetsFloor, but 99/100 crawlee-js still outranks 95/100 in best_rival!
+            let mut spi = TrialBuilder::new("browser", "spider", "spider", b)
+                .campaign("release-0.5.0")
+                .commit(VERSION_COMMIT)
+                .product_version("2.53.9")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(30.0, 30.0)
+                .same_work_ok(b < 95)
+                .sum_pss_bytes(35 * 1024 * 1024)
+                .build();
+            spi.key.attempt_id = format!("spi95-b{b}");
+
+            feas_blocks.push(cand.planned_block_join_key());
+            feas_trials.extend([cand, crw]);
+            feas_trials.extend([pw, spi]);
+        }
+        let mk_feas_claim = |id: &str, rival: &str| PreRegisteredClaim {
+            id: Some(id.to_owned()),
+            candidate_arm: "collie".to_owned(),
+            rival_arm: rival.to_owned(),
+            family: "browser".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 16,
+            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+            workload_size: Some(100),
+            workload_digest: Some("workload-browser-sz100".to_owned()),
+            lifecycle: Some(LifecycleKind::Warm),
+            host_hard_hash: Some(host.host_hard_hash.clone()),
+            settings_profile: None,
+            candidate_allocator: None,
+            rival_allocator: None,
+            candidate_build: None,
+            rival_build: None,
+        };
+        let feas_manifest = ClaimsManifest {
+            claims: vec![
+                mk_feas_claim("cand98-vs-crw99", "crawlee-js"),
+                mk_feas_claim("cand98-vs-pw94", "playwright"),
+                mk_feas_claim("cand98-vs-spi95", "spider"),
+            ],
+            planned_blocks: feas_blocks,
+        };
+        let run_feas = fx.tmp.path().join("run-feas");
+        std::fs::create_dir_all(&run_feas).expect("mkdir feas");
+        write_run_bundle(
+            &run_feas,
+            VERSION_COMMIT,
+            host,
+            &feas_trials,
+            &feas_manifest,
+        );
+        let mut req_feas = PublishRequest::new(run_feas, fx.repo_root.clone());
+        req_feas.version = Some("0.5.0".to_owned());
+        req_feas.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        let out_feas = publish_run_with_git(&req_feas, &fx.git).expect("publish feas");
+
+        // Correctness (false_success_count == 0) reported separately from 94% BelowFloor vs 95% MeetsFloor.
+        let pw_cell = out_feas
+            .summary
+            .cells
+            .iter()
+            .find(|c| c.arm == "playwright")
+            .and_then(|c| c.views.as_ref())
+            .expect("pw cell");
+        assert_eq!(
+            pw_cell.feasibility,
+            goodfetch_bench::views::FeasibilityStatus::BelowFloor
+        );
+        assert_eq!(pw_cell.view1_raw.false_success_count, 0);
+        let spi_cell = out_feas
+            .summary
+            .cells
+            .iter()
+            .find(|c| c.arm == "spider")
+            .and_then(|c| c.views.as_ref())
+            .expect("spi cell");
+        assert_eq!(
+            spi_cell.feasibility,
+            goodfetch_bench::views::FeasibilityStatus::MeetsFloor
+        );
+
+        // Faster 98/100 candidate cannot claim Ahead over 99/100 crawlee-js.
+        let st = out_feas
+            .summary
+            .standings
+            .iter()
+            .find(|s| s.rival_arm == "crawlee-js")
+            .and_then(|s| s.standing.as_ref())
+            .expect("standing vs crawlee-js");
+        assert_ne!(st.verdict, StandingVerdict::Ahead);
+
+        // Faster 95/100 spider cannot outrank 99/100 crawlee-js in best_rival, and 94/100 playwright is excluded from Level 4 6D Pareto.
+        assert_eq!(
+            out_feas.summary.best_rival_conclusions[0]
+                .best_rival_arm
+                .as_deref(),
+            Some("crawlee-js")
+        );
+        let l4 = &out_feas
+            .summary
+            .four_level
+            .as_ref()
+            .expect("four_level")
+            .level4_pareto_6d[0];
+        assert!(!l4.frontier_arms.contains(&"playwright".to_owned()));
+        assert!(l4.infeasible_arms.iter().any(|n| {
+            n.arm_label == "playwright"
+                && n.reasons.contains(&"below_95pct_validity_floor".to_owned())
+        }));
+        assert!(l4.frontier_arms.contains(&"crawlee-js".to_owned()));
+        assert!(l4.hypervolume.is_some_and(|hv| hv > 0.0 && hv <= 1.0));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end IT exercises Level 1, Level 2 (Self-Ablation + Cross-Tool Parity), Level 3 (symmetric Default/Matched), Level 4 6D Pareto + HV, and linear-weight rejection"
+    )]
+    fn publishes_four_level_mapping_6d_pareto_hypervolume_and_rejects_linear_weights() {
+        let fx = TwoScopeFixture::new();
+        fx.write_review_state(&fx.spider_digest_v1, "2026-12-01", false);
+        let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for b in 0..12u32 {
+            let jitter = f64::from(b % 3) * 0.5;
+            // Level 1: parse-extract atomic component (foxhound vs crawlee-js).
+            let mut l1_fox = TrialBuilder::new("parse-extract", "foxhound", "foxhound", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(40.0 + jitter, 40.0 + jitter)
+                .sum_pss_bytes(25 * 1024 * 1024)
+                .build();
+            l1_fox.key.attempt_id = format!("l1-fox-b{b}");
+            let mut l1_crw = TrialBuilder::new("parse-extract", "crawlee-js", "crawlee-js", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("3.18.2")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(95.0 + jitter, 95.0 + jitter)
+                .sum_pss_bytes(60 * 1024 * 1024)
+                .build();
+            l1_crw.key.attempt_id = format!("l1-crw-b{b}");
+            planned_blocks.push(l1_fox.planned_block_join_key());
+
+            // Level 2a: Self-Ablation (`ablation:adblock`: collie vs collie-guard-off).
+            let mut l2a_on = TrialBuilder::new("ablation:adblock", "collie", "collie", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .guarantee_axis(GuaranteeAxis::Default)
+                .window_and_wall_ms(60.0 + jitter, 60.0 + jitter)
+                .sum_pss_bytes(35 * 1024 * 1024)
+                .build();
+            l2a_on.key.attempt_id = format!("l2a-on-b{b}");
+            let mut l2a_off =
+                TrialBuilder::new("ablation:adblock", "collie", "collie-guard-off", b)
+                    .campaign("release-0.2.0")
+                    .commit(VERSION_COMMIT)
+                    .product_version("0.2.0")
+                    .host_id(&host.host_hard_hash)
+                    .workload_size(100)
+                    .guarantee_axis(GuaranteeAxis::Default)
+                    .window_and_wall_ms(52.0 + jitter, 52.0 + jitter)
+                    .sum_pss_bytes(32 * 1024 * 1024)
+                    .build();
+            l2a_off.key.attempt_id = format!("l2a-off-b{b}");
+            planned_blocks.push(l2a_on.planned_block_join_key());
+
+            // Level 2b: Cross-Tool Feature Parity (`f-extract`).
+            let mut parity_fox = TrialBuilder::new("f-extract", "foxhound", "foxhound", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(70.0 + jitter, 70.0 + jitter)
+                .sum_pss_bytes(38 * 1024 * 1024)
+                .build();
+            parity_fox.extraction_f1 = Some(0.92);
+            parity_fox.key.attempt_id = format!("l2b-fox-b{b}");
+            let mut parity_crw = TrialBuilder::new("f-extract", "crawlee-js", "crawlee-js", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("3.18.2")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(120.0 + jitter, 120.0 + jitter)
+                .sum_pss_bytes(80 * 1024 * 1024)
+                .build();
+            parity_crw.extraction_f1 = Some(0.88);
+            parity_crw.key.attempt_id = format!("l2b-crw-b{b}");
+            planned_blocks.push(parity_fox.planned_block_join_key());
+
+            // Level 3: symmetric `Default` and `Matched` axes on `polite`.
+            for axis in [GuaranteeAxis::Default, GuaranteeAxis::Matched] {
+                let mut l3_fox = TrialBuilder::new("polite", "foxhound", "foxhound", b)
+                    .campaign("release-0.2.0")
+                    .commit(VERSION_COMMIT)
+                    .product_version("0.2.0")
+                    .host_id(&host.host_hard_hash)
+                    .workload_size(100)
+                    .guarantee_axis(axis)
+                    .window_and_wall_ms(90.0 + jitter, 90.0 + jitter)
+                    .sum_pss_bytes(45 * 1024 * 1024)
+                    .build();
+                l3_fox.key.attempt_id = format!("l3-fox-{}-b{b}", axis.label());
+                let mut l3_crw = TrialBuilder::new("polite", "crawlee-js", "crawlee-js", b)
+                    .campaign("release-0.2.0")
+                    .commit(VERSION_COMMIT)
+                    .product_version("3.18.2")
+                    .host_id(&host.host_hard_hash)
+                    .workload_size(100)
+                    .guarantee_axis(axis)
+                    .window_and_wall_ms(150.0 + jitter, 150.0 + jitter)
+                    .sum_pss_bytes(75 * 1024 * 1024)
+                    .build();
+                l3_crw.key.attempt_id = format!("l3-crw-{}-b{b}", axis.label());
+                planned_blocks.push(l3_fox.planned_block_join_key());
+                trials.extend([l3_fox, l3_crw]);
+            }
+
+            trials.extend([l1_fox, l1_crw]);
+            trials.extend([l2a_on, l2a_off]);
+            trials.extend([parity_fox, parity_crw]);
+        }
+
+        let mk_claim = |id: &str, cand: &str, rival: &str, fam: &str, axis: GuaranteeAxis| {
+            PreRegisteredClaim {
+                id: Some(id.to_owned()),
+                candidate_arm: cand.to_owned(),
+                rival_arm: rival.to_owned(),
+                family: fam.to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: axis,
+                concurrency: 16,
+                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                workload_size: Some(100),
+                workload_digest: Some(format!("workload-{fam}-sz100")),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some(host.host_hard_hash.clone()),
+                settings_profile: None,
+                candidate_allocator: None,
+                rival_allocator: None,
+                candidate_build: None,
+                rival_build: None,
+            }
+        };
+        let manifest = ClaimsManifest {
+            claims: vec![
+                mk_claim(
+                    "l1-parse",
+                    "foxhound",
+                    "crawlee-js",
+                    "parse-extract",
+                    GuaranteeAxis::Matched,
+                ),
+                mk_claim(
+                    "l2-ablation",
+                    "collie",
+                    "collie-guard-off",
+                    "ablation:adblock",
+                    GuaranteeAxis::Default,
+                ),
+                mk_claim(
+                    "l2-extract",
+                    "foxhound",
+                    "crawlee-js",
+                    "f-extract",
+                    GuaranteeAxis::Matched,
+                ),
+                mk_claim(
+                    "l3-default",
+                    "foxhound",
+                    "crawlee-js",
+                    "polite",
+                    GuaranteeAxis::Default,
+                ),
+                mk_claim(
+                    "l3-matched",
+                    "foxhound",
+                    "crawlee-js",
+                    "polite",
+                    GuaranteeAxis::Matched,
+                ),
+            ],
+            planned_blocks,
+        };
+
+        let run_dir = fx.tmp.path().join("run-4level");
+        std::fs::create_dir_all(&run_dir).expect("mkdir 4level");
+        write_run_bundle(&run_dir, VERSION_COMMIT, host, &trials, &manifest);
+
+        // Reject linear weighted composite scoring fail-closed.
+        let mut req_bad = PublishRequest::new(run_dir.clone(), fx.repo_root.clone());
+        req_bad.version = Some("0.2.0".to_owned());
+        req_bad.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        req_bad.pareto_scoring_policy =
+            goodfetch_bench::publish::ParetoScoringPolicy::LinearWeightedComposite;
+        let err = publish_run_with_git(&req_bad, &fx.git).expect_err("linear weights rejected");
+        assert!(matches!(err, PublishError::LinearWeightedScoringRejected));
+
+        let mut req = PublishRequest::new(run_dir, fx.repo_root.clone());
+        req.version = Some("0.2.0".to_owned());
+        req.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        let outcome = publish_run_with_git(&req, &fx.git).expect("publish 4-level");
+
+        let fl = outcome
+            .summary
+            .four_level
+            .as_ref()
+            .expect("four_level view");
+        assert_eq!(fl.level1_atomic_components.len(), 2);
+        assert_eq!(fl.level1_atomic_components[0].family, "parse-extract");
+        assert_eq!(fl.level2_capability_cells.self_ablation.len(), 2);
+        assert_eq!(
+            fl.level2_capability_cells.self_ablation[0].family,
+            "ablation:adblock"
+        );
+        assert_eq!(
+            fl.level2_capability_cells.cross_tool_feature_parity.len(),
+            2
+        );
+        assert_eq!(fl.level3_end_to_end_jobs.default_axis.len(), 2);
+        assert_eq!(fl.level3_end_to_end_jobs.matched_axis.len(), 2);
+        assert_eq!(
+            fl.level3_end_to_end_jobs.job_axes_summary[0].symmetry,
+            goodfetch_bench::publish::AxisSymmetry::Symmetric
+        );
+        assert_ne!(fl.level4_pareto_6d.len(), 0);
+        assert!(fl.level4_pareto_6d.iter().all(|s| s.hypervolume.is_some()));
+
+        let report_md =
+            std::fs::read_to_string(outcome.compare_dir.join("report.md")).expect("read md");
+        assert!(report_md.contains("## 4-Level Benchmark Mapping"));
+        assert!(report_md.contains("### Level 1 — Atomic Component"));
+        assert!(report_md.contains("### Level 2 — Capability / Feature Cell"));
+        assert!(report_md.contains("#### Self-Ablation"));
+        assert!(report_md.contains("#### Cross-Tool Feature Parity"));
+        assert!(
+            report_md.contains("### Level 3 — End-to-End Job-to-be-Done (Default & Matched Axes)")
+        );
+        assert!(report_md.contains("symmetric (Default + Matched)"));
+        assert!(
+            report_md
+                .contains("### Level 4 — 6D Pareto Frontier & Hypervolume (>= 95% Validity Floor)")
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end IT exercises versioned compute Price table loading alongside missing-price unavailable rank propagation"
+    )]
+    fn publishes_with_versioned_price_table_and_missing_price_leaves_rank_unavailable() {
+        let mut fx = TwoScopeFixture::new();
+        fx.git
+            .version_commits
+            .insert("0.3.0".to_owned(), VERSION_COMMIT.to_owned());
+        fx.write_review_state(&fx.spider_digest_v1, "2026-12-01", false);
+        let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+
+        let mut trials = Vec::new();
+        let mut planned_blocks = Vec::new();
+        for b in 0..12u32 {
+            let mut fox = TrialBuilder::new("polite", "foxhound", "foxhound", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(100.0, 100.0)
+                .cpu_seconds(1.0)
+                .ram_gb_seconds(2.0)
+                .sum_pss_bytes(40 * 1024 * 1024)
+                .build();
+            fox.key.attempt_id = format!("fox-pt-b{b}");
+            let mut crw = TrialBuilder::new("polite", "crawlee-js", "crawlee-js", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("3.18.2")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(200.0, 200.0)
+                .cpu_seconds(2.0)
+                .ram_gb_seconds(4.0)
+                .sum_pss_bytes(70 * 1024 * 1024)
+                .build();
+            crw.key.attempt_id = format!("crw-pt-b{b}");
+            planned_blocks.push(fox.planned_block_join_key());
+            trials.extend([fox, crw]);
+        }
+        let manifest = ClaimsManifest {
+            claims: vec![PreRegisteredClaim {
+                id: Some("cost-claim".to_owned()),
+                candidate_arm: "foxhound".to_owned(),
+                rival_arm: "crawlee-js".to_owned(),
+                family: "polite".to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 16,
+                primary_metric: PrimaryMetric::ComputeDensityUsdPer1k,
+                workload_size: Some(100),
+                workload_digest: Some("workload-polite-sz100".to_owned()),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some(host.host_hard_hash.clone()),
+                settings_profile: None,
+                candidate_allocator: None,
+                rival_allocator: None,
+                candidate_build: None,
+                rival_build: None,
+            }],
+            planned_blocks,
+        };
+        let run_dir = fx.tmp.path().join("run-pt");
+        std::fs::create_dir_all(&run_dir).expect("mkdir pt");
+        write_run_bundle(&run_dir, VERSION_COMMIT, host, &trials, &manifest);
+
+        // 1. Explicit custom versioned compute Price table.
+        let priced_path = fx.tmp.path().join("custom-price-table.toml");
+        std::fs::write(
+            &priced_path,
+            r#"
+schema_version = 1
+version = "custom-ccx53.v2"
+effective_date = "2026-12-13"
+currency = "USD"
+source = "Custom test compute Price table"
+[compute]
+dedicated_host_usd_per_hour = 2.00
+usd_per_cpu_second = 0.0001
+usd_per_ram_gb_second = 0.00005
+"#,
+        )
+        .expect("write custom price table");
+
+        let mut req_priced = PublishRequest::new(run_dir.clone(), fx.repo_root.clone());
+        req_priced.version = Some("0.2.0".to_owned());
+        req_priced.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        req_priced.price_table_path = Some(priced_path);
+        let out_priced = publish_run_with_git(&req_priced, &fx.git).expect("publish priced");
+        assert_eq!(
+            out_priced
+                .summary
+                .price_table
+                .as_ref()
+                .expect("price_table")
+                .version,
+            "custom-ccx53.v2"
+        );
+        assert_eq!(
+            out_priced.summary.best_rival_conclusions[0].status,
+            DependentConclusionStatus::Published
+        );
+        assert_eq!(
+            out_priced.summary.best_rival_conclusions[0]
+                .best_rival_arm
+                .as_deref(),
+            Some("crawlee-js")
+        );
+
+        // 2. Price table missing required `usd_per_cpu_second` -> cost rank & Level 4 6D Pareto unavailable.
+        let unpriced_path = fx.tmp.path().join("missing-price-table.toml");
+        std::fs::write(
+            &unpriced_path,
+            r#"
+schema_version = 1
+version = "missing-cpu-price.v1"
+effective_date = "2026-12-13"
+currency = "USD"
+source = "Missing CPU price fixture"
+[compute]
+dedicated_host_usd_per_hour = 2.00
+usd_per_ram_gb_second = 0.00005
+"#,
+        )
+        .expect("write missing price table");
+        let mut req_unpriced = PublishRequest::new(run_dir, fx.repo_root.clone());
+        req_unpriced.version = Some("0.3.0".to_owned());
+        req_unpriced.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        req_unpriced.price_table_path = Some(unpriced_path);
+        let out_unpriced = publish_run_with_git(&req_unpriced, &fx.git).expect("publish unpriced");
+        assert!(matches!(
+            out_unpriced.summary.best_rival_conclusions[0].status,
+            DependentConclusionStatus::Unavailable { .. }
+        ));
+        assert!(
+            out_unpriced.summary.best_rival_conclusions[0]
+                .best_rival_arm
+                .is_none()
+        );
+        let l4 = &out_unpriced
+            .summary
+            .four_level
+            .as_ref()
+            .expect("four_level")
+            .level4_pareto_6d[0];
+        assert!(matches!(
+            l4.status,
+            DependentConclusionStatus::Unavailable { .. }
+        ));
+        assert!(l4.hypervolume.is_none());
+        assert_eq!(l4.frontier_arms, Vec::<String>::new());
+        let st = out_unpriced.summary.standings[0]
+            .standing
+            .as_ref()
+            .expect("standing");
+        assert_eq!(st.verdict, StandingVerdict::Inconclusive);
+        assert!(st.reason.contains("unavailable_rank"));
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end IT verifies Benchmark Nutrition Label, ACM reproducibility bundle, and Crawl4AI attribution presence vs omission"
+    )]
+    fn publishes_nutrition_label_acm_bundle_and_conditional_crawl4ai_attribution() {
+        let mut fx = TwoScopeFixture::new();
+        fx.git
+            .version_commits
+            .insert("0.3.0".to_owned(), VERSION_COMMIT.to_owned());
+        let crawl4ai_manifest = r#"
+name = "crawl4ai"
+display_name = "Crawl4AI"
+ecosystem = "python"
+tier = "full"
+version = "0.9.6"
+lockfile = "uv.lock"
+license = "Apache-2.0"
+"#;
+        let crawl4ai_uv_lock = "[[package]]\nname = \"crawl4ai\"\nversion = \"0.9.6\"\n";
+        let crawl4ai_adapter = "def main(): pass\n";
+        let crawl4ai_digest = compute_config_digest_from_parts(
+            crawl4ai_manifest,
+            &BTreeMap::from([(
+                "adapter.py".to_owned(),
+                crawl4ai_adapter.as_bytes().to_vec(),
+            )]),
+        )
+        .expect("crawl4ai digest");
+
+        fx.git.files.insert(
+            (
+                VERSION_COMMIT.to_owned(),
+                "goodfetch-bench/competitors/crawl4ai/competitor.toml".to_owned(),
+            ),
+            crawl4ai_manifest.to_owned(),
+        );
+        fx.git.files.insert(
+            (
+                VERSION_COMMIT.to_owned(),
+                "goodfetch-bench/competitors/crawl4ai/uv.lock".to_owned(),
+            ),
+            crawl4ai_uv_lock.to_owned(),
+        );
+        fx.git.files.insert(
+            (
+                VERSION_COMMIT.to_owned(),
+                "goodfetch-bench/competitors/crawl4ai/adapter.py".to_owned(),
+            ),
+            crawl4ai_adapter.to_owned(),
+        );
+
+        let reg_toml = format!(
+            r#"
+repository_public_date = "2026-12-01"
+
+[[competitor]]
+name = "crawlee-js"
+config_digest = "{}"
+announced_date = "2026-12-01"
+maintainer_corrected = false
+
+[[competitor]]
+name = "crawl4ai"
+config_digest = "{crawl4ai_digest}"
+announced_date = "2026-12-01"
+maintainer_corrected = false
+"#,
+            fx.crawlee_digest
+        );
+        write_review_windows(&fx.repo_root, &reg_toml);
+
+        let host = sample_host("Hetzner CCX53", ExecutionClass::StrictExclusive);
+
+        // 1. Run WITHOUT crawl4ai -> Nutrition Label + ACM bundle present, Crawl4AI attribution OMITTED.
+        let mut no_c4_trials = Vec::new();
+        let mut no_c4_blocks = Vec::new();
+        for b in 0..12u32 {
+            let mut fox = TrialBuilder::new("polite", "foxhound", "foxhound", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.2.0")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(100.0, 100.0)
+                .sum_pss_bytes(40 * 1024 * 1024)
+                .build();
+            fox.key.attempt_id = format!("fox-noc4-b{b}");
+            let mut crw = TrialBuilder::new("polite", "crawlee-js", "crawlee-js", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("3.18.2")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(180.0, 180.0)
+                .sum_pss_bytes(60 * 1024 * 1024)
+                .build();
+            crw.key.attempt_id = format!("crw-noc4-b{b}");
+            no_c4_blocks.push(fox.planned_block_join_key());
+            no_c4_trials.extend([fox, crw]);
+        }
+        let no_c4_manifest = ClaimsManifest {
+            claims: vec![PreRegisteredClaim {
+                id: Some("noc4".to_owned()),
+                candidate_arm: "foxhound".to_owned(),
+                rival_arm: "crawlee-js".to_owned(),
+                family: "polite".to_owned(),
+                compile_axis: CompileAxis::Peak,
+                guarantee_axis: GuaranteeAxis::Matched,
+                concurrency: 16,
+                primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+                workload_size: Some(100),
+                workload_digest: Some("workload-polite-sz100".to_owned()),
+                lifecycle: Some(LifecycleKind::Warm),
+                host_hard_hash: Some(host.host_hard_hash.clone()),
+                settings_profile: None,
+                candidate_allocator: None,
+                rival_allocator: None,
+                candidate_build: None,
+                rival_build: None,
+            }],
+            planned_blocks: no_c4_blocks,
+        };
+        let run_noc4 = fx.tmp.path().join("run-noc4");
+        std::fs::create_dir_all(&run_noc4).expect("mkdir noc4");
+        write_run_bundle(
+            &run_noc4,
+            VERSION_COMMIT,
+            host.clone(),
+            &no_c4_trials,
+            &no_c4_manifest,
+        );
+        let mut req_noc4 = PublishRequest::new(run_noc4, fx.repo_root.clone());
+        req_noc4.version = Some("0.2.0".to_owned());
+        req_noc4.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        let out_noc4 = publish_run_with_git(&req_noc4, &fx.git).expect("publish noc4");
+
+        assert!(out_noc4.summary.crawl4ai_attribution.is_none());
+        let md_noc4 =
+            std::fs::read_to_string(out_noc4.compare_dir.join("report.md")).expect("read md");
+        assert!(md_noc4.contains("## Benchmark Nutrition Label"));
+        assert!(md_noc4.contains("## ACM Reproducibility Bundle"));
+        assert!(!md_noc4.contains("## Crawl4AI Attribution"));
+        let bench_doc_noc4 =
+            std::fs::read_to_string(fx.repo_root.join(BENCHMARKS_DOC_REL_PATH)).expect("read doc");
+        assert!(!bench_doc_noc4.contains("## Crawl4AI Attribution"));
+
+        // Verify nutrition-label.json and reproducibility-bundle.json artifacts exist and carry required fields.
+        assert!(out_noc4.result_dir.join("nutrition-label.json").is_file());
+        let bundle_raw =
+            std::fs::read_to_string(out_noc4.result_dir.join("reproducibility-bundle.json"))
+                .expect("read reproducibility-bundle.json");
+        let parsed_bundle: goodfetch_bench::publish::AcmReproducibilityBundle =
+            serde_json::from_str(&bundle_raw).expect("parse ACM bundle");
+        assert_ne!(parsed_bundle.exact_commands.reproduction_command, "");
+        assert_ne!(parsed_bundle.exact_commands.publish_command, "");
+        assert_eq!(parsed_bundle.host_identity_hard, host.hard);
+        assert_eq!(parsed_bundle.build_info.allocator, host.hard.allocator);
+        assert!(parsed_bundle.calibration_proofs.config.calibrated);
+        assert_eq!(parsed_bundle.redo_disclosure.total_redo_blocks, 0);
+        assert_eq!(parsed_bundle.raw_trial_data.published_trials.len(), 24);
+
+        // 2. Run WITH crawl4ai -> prominent Crawl4AI attribution section rendered in report.md AND benchmarks.md.
+        let mut with_c4_trials = no_c4_trials;
+        for b in 0..12u32 {
+            let mut c4 = TrialBuilder::new("polite", "crawl4ai", "crawl4ai", b)
+                .campaign("release-0.2.0")
+                .commit(VERSION_COMMIT)
+                .product_version("0.9.6")
+                .host_id(&host.host_hard_hash)
+                .workload_size(100)
+                .window_and_wall_ms(210.0, 210.0)
+                .sum_pss_bytes(110 * 1024 * 1024)
+                .build();
+            c4.key.attempt_id = format!("c4-b{b}");
+            with_c4_trials.push(c4);
+        }
+        let mut with_c4_manifest = no_c4_manifest;
+        with_c4_manifest.claims.push(PreRegisteredClaim {
+            id: Some("vs-crawl4ai".to_owned()),
+            candidate_arm: "foxhound".to_owned(),
+            rival_arm: "crawl4ai".to_owned(),
+            family: "polite".to_owned(),
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            concurrency: 16,
+            primary_metric: PrimaryMetric::ThroughputVerifiedPerSec,
+            workload_size: Some(100),
+            workload_digest: Some("workload-polite-sz100".to_owned()),
+            lifecycle: Some(LifecycleKind::Warm),
+            host_hard_hash: Some(host.host_hard_hash.clone()),
+            settings_profile: None,
+            candidate_allocator: None,
+            rival_allocator: None,
+            candidate_build: None,
+            rival_build: None,
+        });
+        let run_c4 = fx.tmp.path().join("run-with-c4");
+        std::fs::create_dir_all(&run_c4).expect("mkdir c4");
+        write_run_bundle(
+            &run_c4,
+            VERSION_COMMIT,
+            host,
+            &with_c4_trials,
+            &with_c4_manifest,
+        );
+        let mut req_c4 = PublishRequest::new(run_c4, fx.repo_root.clone());
+        req_c4.version = Some("0.3.0".to_owned());
+        req_c4.publish_date = Some(IsoDate::parse("2026-12-20").expect("date"));
+        let out_c4 = publish_run_with_git(&req_c4, &fx.git).expect("publish with crawl4ai");
+
+        let attr = out_c4
+            .summary
+            .crawl4ai_attribution
+            .as_ref()
+            .expect("crawl4ai attribution must be present");
+        assert_eq!(attr.project_name, "Crawl4AI");
+        assert_eq!(attr.pinned_version, "0.9.6");
+        assert_eq!(
+            attr.repository_url,
+            goodfetch_bench::publish::CRAWL4AI_REPOSITORY_URL
+        );
+        let md_c4 =
+            std::fs::read_to_string(out_c4.compare_dir.join("report.md")).expect("read c4 md");
+        assert!(md_c4.contains("## Crawl4AI Attribution"));
+        assert!(md_c4.contains("https://github.com/unclecode/crawl4ai"));
+        assert!(md_c4.contains("Apache-2.0"));
+        let bench_doc_c4 =
+            std::fs::read_to_string(fx.repo_root.join(BENCHMARKS_DOC_REL_PATH)).expect("read doc");
+        assert!(bench_doc_c4.contains("## Crawl4AI Attribution"));
+    }
 }

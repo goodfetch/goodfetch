@@ -123,3 +123,90 @@ fn an_engines_line_that_answers_no_call_of_the_gateways_reaches_the_client() {
         );
     });
 }
+
+#[test]
+fn call_with_id_preserves_client_id_for_cancel_and_forwards_engine_requests_with_same_id() {
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let (client, mut received) = mpsc::channel(4);
+        let (line, engine) = line(&owner, Some(client));
+        let (seen_request_tx, seen_request_rx) = tokio::sync::oneshot::channel();
+        owner.spawn(async move {
+            let (reader, mut writer) = tokio::io::split(engine);
+            let mut lines = BufReader::new(reader).lines();
+            let Ok(Some(raw_request)) = lines.next_line().await else {
+                return;
+            };
+            let request: Value = serde_json::from_str(&raw_request).unwrap();
+            assert_eq!(request["id"], json!(42));
+            assert_eq!(request["method"], json!("run.new_session"));
+
+            // Engine sends a server-to-client request carrying the same numeric
+            // ID; `Line::read` must forward it to `client` rather than matching
+            // it as the response to the in-flight `call_with_id`.
+            let engine_req = json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "human.ask",
+                "params": {},
+            });
+            let _ = writer.write_all(format!("{engine_req}\n").as_bytes()).await;
+            let _ = seen_request_tx.send(());
+
+            // Engine receives verbatim `$/cancel` naming the client's exact ID.
+            let Ok(Some(raw_cancel)) = lines.next_line().await else {
+                return;
+            };
+            let cancel: Value = serde_json::from_str(&raw_cancel).unwrap();
+            assert_eq!(cancel["method"], json!("$/cancel"));
+            assert_eq!(cancel["params"]["id"], json!(42));
+
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "error": {
+                    "code": -32000,
+                    "message": "cancelled",
+                    "data": { "code": "call_cancelled" }
+                }
+            });
+            let _ = writer.write_all(format!("{reply}\n").as_bytes()).await;
+            let _ = lines.next_line().await;
+        });
+
+        let line = std::sync::Arc::new(line);
+        let cancel_line = std::sync::Arc::clone(&line);
+        owner.spawn(async move {
+            let _ = seen_request_rx.await;
+            let cancel = json!({
+                "jsonrpc": "2.0",
+                "method": "$/cancel",
+                "params": { "id": 42 }
+            });
+            let _ = cancel_line.send(&cancel.to_string()).await;
+        });
+
+        let answered = tokio::time::timeout(
+            HANG,
+            line.call_with_id(json!(42), "run.new_session", json!({ "run_id": "r1" })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(answered["id"], json!(42));
+        assert_eq!(answered["error"]["data"]["code"], json!("call_cancelled"));
+        assert_eq!(
+            received.recv().await,
+            Some(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 42,
+                    "method": "human.ask",
+                    "params": {},
+                })
+                .to_string()
+            )
+        );
+    });
+}

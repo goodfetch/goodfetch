@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use serde_json::json;
+use rstest::rstest;
+use serde_json::{Value, json};
 
-use super::parsing::{domain_matches, normalize_domain, state_file_paths_from_params};
 use super::{
     CookieReplayPolicy, RefusalReason, StateFileDomains, extract_domains_from_state_file_text,
+    state_file_paths_from_params,
 };
 
 fn no_files() -> StateFileDomains {
@@ -41,86 +42,67 @@ fn sample_policy() -> CookieReplayPolicy {
     .expect("sample policy parses")
 }
 
-#[test]
-fn default_deny_refuses_unverified_cookie_header_state_file_and_saved_identity() {
+#[rstest]
+#[case::cookie_header(
+    json!({
+        "kind": "cookie_header",
+        "header": "sid=123",
+        "domain": "thirdparty.example",
+    }),
+    "cookie_header",
+    "thirdparty.example"
+)]
+#[case::storage_state(
+    json!({
+        "kind": "state_file",
+        "path": "/tmp/state.json",
+        "format": "storage_state",
+        "domains": ["thirdparty.example"],
+    }),
+    "storage_state",
+    "thirdparty.example"
+)]
+#[case::session_export(
+    json!({
+        "kind": "state_file",
+        "path": "/tmp/export.age",
+        "format": "session_export",
+        "key": "env:EXPORT_KEY",
+    }),
+    "session_export",
+    "<undeclared>"
+)]
+#[case::saved_identity(
+    json!({
+        "kind": "saved_identity",
+        "name": "unknown-login",
+    }),
+    "saved_identity",
+    "saved_identity:unknown-login"
+)]
+fn default_deny_refuses_unverified_cookie_header_state_file_and_saved_identity(
+    #[case] source: Value,
+    #[case] expected_source_kind: &str,
+    #[case] expected_domain: &str,
+) {
     let policy = CookieReplayPolicy::default_deny();
 
-    let cookie_err = policy
+    let err = policy
         .check_start(
             &json!({
                 "settings": {
                     "session": {
-                        "source": {
-                            "kind": "cookie_header",
-                            "header": "sid=123",
-                            "domain": "thirdparty.example",
-                        }
+                        "source": source,
                     }
                 }
             }),
             &no_files(),
         )
         .unwrap_err();
-    assert_eq!(cookie_err.reason, RefusalReason::DomainUnverified);
-    assert_eq!(cookie_err.domain, "thirdparty.example");
 
-    let state_err = policy
-        .check_start(
-            &json!({
-                "settings": {
-                    "session": {
-                        "source": {
-                            "kind": "state_file",
-                            "path": "/tmp/state.json",
-                            "format": "storage_state",
-                            "domains": ["thirdparty.example"],
-                        }
-                    }
-                }
-            }),
-            &no_files(),
-        )
-        .unwrap_err();
-    assert_eq!(state_err.reason, RefusalReason::DomainUnverified);
-    assert_eq!(state_err.source_kind, "storage_state");
-
-    let export_err = policy
-        .check_start(
-            &json!({
-                "settings": {
-                    "session": {
-                        "source": {
-                            "kind": "state_file",
-                            "path": "/tmp/export.age",
-                            "format": "session_export",
-                            "key": "env:EXPORT_KEY",
-                        }
-                    }
-                }
-            }),
-            &no_files(),
-        )
-        .unwrap_err();
-    assert_eq!(export_err.reason, RefusalReason::DomainUnverified);
-    assert_eq!(export_err.source_kind, "session_export");
-
-    let saved_err = policy
-        .check_start(
-            &json!({
-                "settings": {
-                    "session": {
-                        "source": {
-                            "kind": "saved_identity",
-                            "name": "unknown-login",
-                        }
-                    }
-                }
-            }),
-            &no_files(),
-        )
-        .unwrap_err();
-    assert_eq!(saved_err.reason, RefusalReason::DomainUnverified);
-    assert_eq!(saved_err.source_kind, "saved_identity");
+    assert_eq!(err.reason, RefusalReason::DomainUnverified);
+    assert_eq!(err.source_kind, expected_source_kind);
+    assert_eq!(err.domain, expected_domain);
 }
 
 #[test]
@@ -302,17 +284,62 @@ fn revocation_kill_switch_overrides_verification_and_reports_active_sessions() {
     assert_eq!(refused.domain, "sub.owned.example");
 }
 
-#[test]
-fn domain_matching_and_state_file_domain_extraction_handle_subdomains_and_storage_state() {
-    assert!(domain_matches("owned.example", "owned.example"));
-    assert!(domain_matches("a.b.owned.example", "owned.example"));
-    assert!(!domain_matches("notowned.example", "owned.example"));
-    assert_eq!(
-        normalize_domain(".App.Example."),
-        Some("app.example".to_owned())
+#[rstest]
+#[case::exact_verified_domain("owned.example", Some("owned.example"))]
+#[case::nested_subdomain("a.b.owned.example", Some("a.b.owned.example"))]
+#[case::uppercase_and_surrounding_dots(".App.Owned.Example.", Some("app.owned.example"))]
+#[case::suffix_collision_refused("notowned.example", None)]
+#[case::wildcard_refused("*", None)]
+#[case::backslash_at_smuggle_refused(r"thirdparty.example\@owned.example", None)]
+#[case::userinfo_at_refused("user@owned.example", None)]
+#[case::backslash_label_refused(r"a\b.owned.example", None)]
+fn cookie_replay_policy_matches_subdomains_normalizes_and_rejects_invalid_domains(
+    #[case] raw_domain: &str,
+    #[case] expected_admitted: Option<&str>,
+) {
+    let policy = sample_policy();
+    let result = policy.check_start(
+        &json!({
+            "settings": {
+                "session": {
+                    "source": {
+                        "kind": "cookie_header",
+                        "header": "sid=ok",
+                        "domain": raw_domain,
+                    }
+                }
+            }
+        }),
+        &no_files(),
     );
-    assert_eq!(normalize_domain("*"), None);
 
+    if let Some(normalized) = expected_admitted {
+        let tracked = result.expect("verified domain or subdomain is admitted");
+        assert_eq!(tracked.domains, vec![normalized]);
+    } else {
+        let err = result.unwrap_err();
+        assert_eq!(err.reason, RefusalReason::DomainUnverified);
+    }
+}
+
+#[rstest]
+#[case::wildcard("*")]
+#[case::backslash_at(r"thirdparty.example\@verified.example")]
+#[case::userinfo_at("user@verified.example")]
+#[case::backslash_label(r"a\b.example")]
+fn policy_json_rejects_invalid_domains(#[case] invalid_domain: &str) {
+    let parsed = CookieReplayPolicy::from_json_str(
+        &json!({
+            "verified_domains": [invalid_domain],
+        })
+        .to_string(),
+    );
+
+    assert!(parsed.is_err(), "expected invalid domain rejection");
+}
+
+#[test]
+fn state_file_extraction_reads_cookies_and_origins_from_storage_state() {
     let extracted = extract_domains_from_state_file_text(
         &json!({
             "cookies": [{ "name": "sid", "value": "x", "domain": ".shop.example", "path": "/" }],
@@ -321,18 +348,12 @@ fn domain_matching_and_state_file_domain_extraction_handle_subdomains_and_storag
         .to_string(),
     )
     .expect("domains extracted");
+
     assert_eq!(extracted, vec![".shop.example", "account.shop.example"]);
 }
 
 #[test]
-fn url_host_extraction_and_domain_normalization_reject_backslash_at_and_handle_uppercase_scheme() {
-    assert_eq!(
-        normalize_domain(r"thirdparty.example\@verified.example"),
-        None
-    );
-    assert_eq!(normalize_domain("user@verified.example"), None);
-    assert_eq!(normalize_domain(r"a\b.example"), None);
-
+fn state_file_extraction_handles_uppercase_scheme_and_backslash_authority_smuggling() {
     let extracted = extract_domains_from_state_file_text(
         &json!({
             "cookies": [],
@@ -344,6 +365,7 @@ fn url_host_extraction_and_domain_normalization_reject_backslash_at_and_handle_u
         .to_string(),
     )
     .expect("uppercase and backslash-smuggled origins extracted");
+
     assert_eq!(
         extracted,
         vec!["account.thirdparty.example", "thirdparty.example"]
@@ -587,6 +609,84 @@ fn revocation_persists_run_state_and_session_routing_across_new_session() {
     policy.record_session("sess-open".to_owned(), "run-2".to_owned(), Vec::new());
     policy.mark_session_closed("sess-open");
     assert_eq!(policy.run_of_session("sess-open"), Some("run-2"));
+}
+
+#[test]
+fn revoking_domain_added_via_new_session_on_anonymous_run_revokes_owning_run() {
+    let mut policy = sample_policy();
+    let anonymous = policy.check_start(&json!({}), &no_files()).unwrap();
+    policy.record_run("run-anon".to_owned(), anonymous);
+
+    let session_domains = policy
+        .check_new_session(
+            "run-anon",
+            &json!({
+                "run_id": "run-anon",
+                "source": {
+                    "kind": "cookie_header",
+                    "header": "sid=ok",
+                    "domain": "sub.owned.example",
+                }
+            }),
+            &no_files(),
+        )
+        .unwrap();
+    policy.record_session(
+        "sess-auth".to_owned(),
+        "run-anon".to_owned(),
+        session_domains,
+    );
+
+    let impact = policy
+        .revoke_domain("owned.example", "target revocation")
+        .unwrap();
+    assert_eq!(
+        impact.sessions,
+        vec![("sess-auth".to_owned(), "run-anon".to_owned())]
+    );
+    assert_eq!(impact.runs, vec!["run-anon".to_owned()]);
+
+    let resumed = policy
+        .check_resume("run-anon", &json!({ "run_id": "run-anon" }), &no_files())
+        .unwrap_err();
+    assert_eq!(resumed.reason, RefusalReason::DomainRevoked);
+    assert_eq!(resumed.domain, "owned.example");
+}
+
+#[test]
+fn revoking_domain_added_via_default_session_update_revokes_owning_run() {
+    let mut policy = sample_policy();
+    let anonymous = policy.check_start(&json!({}), &no_files()).unwrap();
+    policy.record_run("run-default".to_owned(), anonymous);
+    policy.record_default_session(
+        "sess-default".to_owned(),
+        "run-default".to_owned(),
+        Vec::new(),
+    );
+    policy.record_default_session(
+        "sess-default".to_owned(),
+        "run-default".to_owned(),
+        vec!["owned.example".to_owned()],
+    );
+
+    let impact = policy
+        .revoke_domain("owned.example", "target revocation")
+        .unwrap();
+    assert_eq!(
+        impact.sessions,
+        vec![("sess-default".to_owned(), "run-default".to_owned())]
+    );
+    assert_eq!(impact.runs, vec!["run-default".to_owned()]);
+
+    let resumed = policy
+        .check_resume(
+            "run-default",
+            &json!({ "run_id": "run-default" }),
+            &no_files(),
+        )
+        .unwrap_err();
+    assert_eq!(resumed.reason, RefusalReason::DomainRevoked);
+    assert_eq!(resumed.domain, "owned.example");
 }
 
 #[test]

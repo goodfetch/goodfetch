@@ -347,18 +347,8 @@ impl CookieReplayPolicy {
             self.check_domains("session.source", "saved_identity", &session.domains)?;
         }
         if let Some(cookies) = cookie_domains {
-            let mut normalized = Vec::with_capacity(cookies.len());
-            for raw in cookies {
-                let domain = normalize_domain(raw).ok_or_else(|| PolicyRefusal {
-                    key: "session.source",
-                    source_kind: "saved_identity".to_owned(),
-                    domain: raw.clone(),
-                    reason: RefusalReason::DomainUnverified,
-                })?;
-                normalized.push(domain);
-            }
-            if !normalized.is_empty() {
-                let unique = dedup_sorted(normalized);
+            let unique = normalize_domains("session.source", "saved_identity", cookies)?;
+            if !unique.is_empty() {
                 self.check_domains("session.source", "saved_identity", &unique)?;
             }
         }
@@ -382,17 +372,8 @@ impl CookieReplayPolicy {
         if let Some(sid) = session_id {
             self.check_session_not_revoked(sid, "session.source", "saved_identity")?;
         }
-        let mut normalized = Vec::with_capacity(raw_domains.len());
-        for raw in raw_domains {
-            let domain = normalize_domain(raw).ok_or_else(|| PolicyRefusal {
-                key: "session.source",
-                source_kind: "saved_identity".to_owned(),
-                domain: raw.clone(),
-                reason: RefusalReason::DomainUnverified,
-            })?;
-            normalized.push(domain);
-        }
-        if normalized.is_empty() {
+        let unique = normalize_domains("session.source", "saved_identity", raw_domains)?;
+        if unique.is_empty() {
             return Err(PolicyRefusal {
                 key: "session.source",
                 source_kind: "saved_identity".to_owned(),
@@ -400,7 +381,6 @@ impl CookieReplayPolicy {
                 reason: RefusalReason::DomainUnverified,
             });
         }
-        let unique = dedup_sorted(normalized);
         self.check_domains("session.source", "saved_identity", &unique)?;
         Ok(unique)
     }
@@ -524,25 +504,35 @@ impl CookieReplayPolicy {
     }
 
     /// Records an active Session for session-to-run routing and Cloud
-    /// revocation tracking.
+    /// revocation tracking, propagating any non-empty target domains onto the
+    /// owning Run so revoking a domain added via `run.new_session` also revokes
+    /// and stops the Run.
     pub(crate) fn record_session(
         &mut self,
         session_id: String,
         run_id: String,
         domains: Vec<String>,
     ) {
+        let domains = dedup_sorted(domains);
+        if !domains.is_empty()
+            && let Some(run) = self.runs.get_mut(&run_id)
+        {
+            run.domains.extend(domains.iter().cloned());
+            run.domains = dedup_sorted(std::mem::take(&mut run.domains));
+        }
         self.sessions.insert(
             session_id,
             TrackedSession {
                 run_id,
-                domains: dedup_sorted(domains),
+                domains,
                 active: true,
                 revoked_domain: None,
             },
         );
     }
 
-    /// Records or updates the default Session returned by `run.new_page`.
+    /// Records or updates the default Session returned by `run.new_page`,
+    /// propagating any non-empty target domains onto the owning Run.
     pub(crate) fn record_default_session(
         &mut self,
         session_id: String,
@@ -551,8 +541,14 @@ impl CookieReplayPolicy {
     ) {
         if let Some(session) = self.sessions.get_mut(&session_id) {
             session.active = true;
-            session.domains.extend(domains);
-            session.domains = dedup_sorted(std::mem::take(&mut session.domains));
+            if !domains.is_empty() {
+                session.domains.extend(domains.iter().cloned());
+                session.domains = dedup_sorted(std::mem::take(&mut session.domains));
+                if let Some(run) = self.runs.get_mut(&session.run_id) {
+                    run.domains.extend(domains);
+                    run.domains = dedup_sorted(std::mem::take(&mut run.domains));
+                }
+            }
         } else {
             self.record_session(session_id, run_id, domains);
         }
@@ -817,21 +813,15 @@ impl CookieReplayPolicy {
             Some(StateFileFormat::CdpCookies) => "cdp_cookies",
             None => "state_file",
         };
-        let mut collected = Vec::new();
-        for raw in declared_domains
-            .into_iter()
-            .flatten()
-            .chain(state_file_domains.into_iter().flatten())
-        {
-            let normalized = normalize_domain(raw).ok_or_else(|| PolicyRefusal {
-                key,
-                source_kind: source_kind.to_owned(),
-                domain: raw.clone(),
-                reason: RefusalReason::DomainUnverified,
-            })?;
-            collected.push(normalized);
-        }
-        if collected.is_empty() {
+        let unique = normalize_domains(
+            key,
+            source_kind,
+            declared_domains
+                .into_iter()
+                .flatten()
+                .chain(state_file_domains.into_iter().flatten()),
+        )?;
+        if unique.is_empty() {
             return Err(PolicyRefusal {
                 key,
                 source_kind: source_kind.to_owned(),
@@ -839,7 +829,6 @@ impl CookieReplayPolicy {
                 reason: RefusalReason::DomainUnverified,
             });
         }
-        let unique = dedup_sorted(collected);
         self.check_domains(key, source_kind, &unique)?;
         Ok(unique)
     }
@@ -879,17 +868,7 @@ impl CookieReplayPolicy {
                 reason: RefusalReason::DomainUnverified,
             });
         }
-        let mut normalized = Vec::with_capacity(domains.len());
-        for raw in domains {
-            let domain = normalize_domain(raw).ok_or_else(|| PolicyRefusal {
-                key,
-                source_kind: source_kind.to_owned(),
-                domain: raw.clone(),
-                reason: RefusalReason::DomainUnverified,
-            })?;
-            normalized.push(domain);
-        }
-        let unique = dedup_sorted(normalized);
+        let unique = normalize_domains(key, source_kind, domains)?;
         self.check_domains(key, source_kind, &unique)?;
         Ok(unique)
     }
@@ -929,6 +908,25 @@ impl CookieReplayPolicy {
         }
         Ok(())
     }
+}
+
+fn normalize_domains<'a>(
+    key: &'static str,
+    source_kind: &str,
+    raw_domains: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<String>, PolicyRefusal> {
+    let iter = raw_domains.into_iter();
+    let mut normalized = Vec::with_capacity(iter.size_hint().0);
+    for raw in iter {
+        let domain = normalize_domain(raw).ok_or_else(|| PolicyRefusal {
+            key,
+            source_kind: source_kind.to_owned(),
+            domain: raw.clone(),
+            reason: RefusalReason::DomainUnverified,
+        })?;
+        normalized.push(domain);
+    }
+    Ok(dedup_sorted(normalized))
 }
 
 fn source_kind_name(source: &SessionSource) -> &'static str {

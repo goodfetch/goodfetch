@@ -18,7 +18,7 @@
 )]
 
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::PROTOCOL_VERSION;
@@ -58,11 +58,7 @@ impl Gateway {
         policy: Option<&Value>,
         audit_log: &Path,
     ) -> Self {
-        let policy_path = policy.map(|document| {
-            let path = env.folder().join("cookie-replay-policy.json");
-            std::fs::write(&path, document.to_string()).unwrap();
-            path
-        });
+        let policy_path = write_policy_file(env, policy);
         Self::launch(env, true, policy_path.as_deref(), Some(audit_log), None)
     }
 
@@ -74,11 +70,7 @@ impl Gateway {
         policy: Option<&Value>,
         audit_log: &Path,
     ) -> Self {
-        let policy_path = policy.map(|document| {
-            let path = env.folder().join("cookie-replay-policy.json");
-            std::fs::write(&path, document.to_string()).unwrap();
-            path
-        });
+        let policy_path = write_policy_file(env, policy);
         let browsers = browser_cache(env).unwrap();
         Self::launch(
             env,
@@ -194,8 +186,24 @@ impl Connection {
         self.reply(id)
     }
 
+    /// Sets the read timeout on the underlying WebSocket TCP stream.
+    pub(crate) fn set_read_timeout(&self, timeout: Duration) {
+        self.socket
+            .get_ref()
+            .set_read_timeout(Some(timeout))
+            .unwrap();
+    }
+
+    /// Sends a JSON-RPC notification of `method` with `params`.
+    pub(crate) fn send_notification(&mut self, method: &str, params: &Value) {
+        let notification = json!({"jsonrpc": "2.0", "method": method, "params": params});
+        self.socket
+            .send(Message::text(notification.to_string()))
+            .unwrap();
+    }
+
     /// Sends a request of `method` with `params`, answering its ID.
-    fn send(&mut self, method: &str, params: &Value) -> u64 {
+    pub(crate) fn send(&mut self, method: &str, params: &Value) -> u64 {
         self.next += 1;
         let id = self.next;
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -206,7 +214,7 @@ impl Connection {
     }
 
     /// The reply to the request `id`, skipping notifications.
-    fn reply(&mut self, id: u64) -> Value {
+    pub(crate) fn reply(&mut self, id: u64) -> Value {
         let [reply] = self.replies([id]);
         reply
     }
@@ -243,6 +251,15 @@ fn crawl_of_nothing() -> Value {
     json!({
         "seeds": [{ "url": "ftp://example.invalid/", "label": "start" }],
         "labels": { "start": {} },
+    })
+}
+
+/// Writes an optional Cloud cookie-replay policy JSON document inside `env`.
+fn write_policy_file(env: &TestEnv, policy: Option<&Value>) -> Option<PathBuf> {
+    policy.map(|document| {
+        let path = env.folder().join("cookie-replay-policy.json");
+        std::fs::write(&path, document.to_string()).unwrap();
+        path
     })
 }
 

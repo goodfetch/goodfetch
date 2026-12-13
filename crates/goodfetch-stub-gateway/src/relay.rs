@@ -24,7 +24,6 @@
 mod wire;
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -260,7 +259,7 @@ impl Gateway {
         let Some(client) = self.opened(&mut stream, &outgoing).await else {
             return;
         };
-        let mut links: BTreeMap<u64, Line> = BTreeMap::new();
+        let links: Links = Arc::new(Mutex::new(BTreeMap::new()));
         while let Some(Ok(message)) = stream.next().await {
             let text = match message {
                 Message::Text(text) => text.to_string(),
@@ -290,34 +289,39 @@ impl Gateway {
                     });
                 }
                 (Some(CANCEL), _) => {
-                    for link in links.values() {
+                    let active_links: Vec<Arc<Line>> = links
+                        .lock()
+                        .await
+                        .values()
+                        .filter_map(|cell| cell.get().cloned())
+                        .collect();
+                    for link in active_links {
                         let _ = link.send(&text).await;
                     }
                 }
                 (Some(method), Some(id)) if is_cookie_replay_guarded(method) => {
-                    if let Err(error) = self
-                        .guarded_call(
-                            method,
-                            &request["params"],
-                            &id,
-                            client,
-                            &mut links,
-                            &outgoing,
-                        )
-                        .await
-                    {
-                        let _ = outgoing
-                            .send(failure(
-                                &id,
-                                ProtocolFailure::InternalError,
-                                &error.to_string(),
-                            ))
-                            .await;
-                    }
+                    let (gateway, outgoing, links) =
+                        (Arc::clone(&self), outgoing.clone(), Arc::clone(&links));
+                    let method = method.to_owned();
+                    let params = request["params"].clone();
+                    owner.spawn(async move {
+                        if let Err(error) = gateway
+                            .guarded_call(&method, &params, &id, client, &links, &outgoing)
+                            .await
+                        {
+                            let _ = outgoing
+                                .send(failure(
+                                    &id,
+                                    ProtocolFailure::InternalError,
+                                    &error.to_string(),
+                                ))
+                                .await;
+                        }
+                    });
                 }
                 (_, id) => {
                     let forwarded = self
-                        .forward(&request, &text, client, &mut links, &outgoing)
+                        .forward(&request, &text, client, &links, &outgoing)
                         .await;
                     if let (Err(error), Some(id)) = (forwarded, id) {
                         let _ = outgoing
@@ -428,7 +432,7 @@ impl Gateway {
         request: &Value,
         text: &str,
         client: Client,
-        links: &mut BTreeMap<u64, Line>,
+        links: &Links,
         outgoing: &mpsc::Sender<String>,
     ) -> io::Result<()> {
         let engine = self.engine_for_params(&request["params"], client).await?;
@@ -475,7 +479,7 @@ impl Gateway {
         params: &Value,
         id: &Value,
         client: Client,
-        links: &mut BTreeMap<u64, Line>,
+        links: &Links,
         outgoing: &mpsc::Sender<String>,
     ) -> io::Result<()> {
         if method == SESSION_SAVE_IDENTITY.name {
@@ -504,7 +508,9 @@ impl Gateway {
 
         let engine = self.engine_for_params(params, client).await?;
         let link = link_for(&engine, client, links, outgoing).await?;
-        let answered = link.call(method, params.clone()).await?;
+        let answered = link
+            .call_with_id(id.clone(), method, params.clone())
+            .await?;
         if answered.get("result").is_some()
             && let Err(policy_refusal) = self.commit_guarded_call(&engine, action, &answered).await
         {
@@ -603,7 +609,7 @@ impl Gateway {
         params: &Value,
         id: &Value,
         client: Client,
-        links: &mut BTreeMap<u64, Line>,
+        links: &Links,
         outgoing: &mpsc::Sender<String>,
     ) -> io::Result<()> {
         let session_id = params["session_id"].as_str().unwrap_or_default();
@@ -644,7 +650,7 @@ impl Gateway {
 
         let link = link_for(&engine, client, links, outgoing).await?;
         let answered = link
-            .call(SESSION_SAVE_IDENTITY.name, params.clone())
+            .call_with_id(id.clone(), SESSION_SAVE_IDENTITY.name, params.clone())
             .await?;
         if answered.get("result").is_none() {
             let _ = outgoing.send(replied(Ok(answered), id)).await;
@@ -992,19 +998,43 @@ impl Gateway {
                     clippy::disallowed_methods,
                     reason = "it runs on the tasks module's blocking policy"
                 )]
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                if let Some(parent) = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    && let Err(error) = std::fs::create_dir_all(parent)
+                {
+                    tracing::error!(
+                        path = %parent.display(),
+                        %error,
+                        "failed to create Cloud Audit log directory"
+                    );
+                    return;
                 }
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "it runs on the tasks module's blocking policy"
                 )]
-                if let Ok(mut file) = std::fs::OpenOptions::new()
+                match std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
-                    .open(path)
+                    .open(&path)
                 {
-                    let _ = file.write_all(line.as_bytes());
+                    Ok(mut file) => {
+                        if let Err(error) = file.write_all(line.as_bytes()) {
+                            tracing::error!(
+                                path = %path.display(),
+                                %error,
+                                "failed to write Cloud Audit log entry"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            path = %path.display(),
+                            %error,
+                            "failed to open Cloud Audit log file"
+                        );
+                    }
                 }
             })
             .await;
@@ -1187,18 +1217,31 @@ enum GuardAction {
     None,
 }
 
-async fn link_for<'a>(
+type Links = Arc<Mutex<BTreeMap<u64, Arc<OnceCell<Arc<Line>>>>>>;
+
+async fn link_for(
     engine: &Arc<Engine>,
     client: Client,
-    links: &'a mut BTreeMap<u64, Line>,
+    links: &Links,
     outgoing: &mpsc::Sender<String>,
-) -> io::Result<&'a mut Line> {
-    match links.entry(engine.number()) {
-        Entry::Occupied(link) => Ok(link.into_mut()),
-        Entry::Vacant(slot) => {
-            Ok(slot.insert(engine.link(client.relayed, outgoing.clone()).await?))
-        }
-    }
+) -> io::Result<Arc<Line>> {
+    let cell = {
+        let mut links = links.lock().await;
+        Arc::clone(
+            links
+                .entry(engine.number())
+                .or_insert_with(|| Arc::new(OnceCell::new())),
+        )
+    };
+    let line = cell
+        .get_or_try_init(|| async {
+            engine
+                .link(client.relayed, outgoing.clone())
+                .await
+                .map(Arc::new)
+        })
+        .await?;
+    Ok(Arc::clone(line))
 }
 
 /// What the gateway keeps of a Client's `hello`.

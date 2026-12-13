@@ -958,93 +958,115 @@ fn cloud_virtual_browser_refuses_unverified_recipe_and_catalog_run_starts(
     assert_eq!(entries[0]["method"], json!(method));
 }
 
+#[derive(Clone, Copy)]
+enum PolicyInspectionCase {
+    ProjectSettingsSource,
+    SettingsOverridesPersonalHost,
+    MultiStateFilePoolSmuggle,
+    UppercaseOriginStateFile,
+}
+
+fn build_policy_inspection_request(
+    case: PolicyInspectionCase,
+    env: &TestEnv,
+) -> (&'static str, &'static str, Value) {
+    match case {
+        PolicyInspectionCase::ProjectSettingsSource => (
+            "collie",
+            "run.start",
+            json!({
+                "project": {
+                    "path": "/tmp/goodfetch.toml",
+                    "settings": { "session.source": { "kind": "cookie_header", "header": "sid=proj", "domain": "thirdparty.example" } }
+                }
+            }),
+        ),
+        PolicyInspectionCase::SettingsOverridesPersonalHost => (
+            "collie",
+            "run.start",
+            json!({
+                "project": {
+                    "path": "/tmp/goodfetch.toml",
+                    "settings": { "browser.host": { "address": "127.0.0.1:9444", "mode": "personal" } }
+                },
+                "settings": {
+                    "browser": { "host": { "address": "127.0.0.1:9444", "mode": "hosted" } },
+                    "session": { "source": { "kind": "running_browser", "browser": "chrome", "domains": ["thirdparty.example"] } }
+                }
+            }),
+        ),
+        PolicyInspectionCase::MultiStateFilePoolSmuggle => {
+            let first_state = env.folder().join("first-verified.json");
+            write_storage_state(&first_state, &["verified.example"]);
+            let second_state = env.folder().join("second-smuggled.json");
+            write_storage_state(&second_state, &["verified.example", "thirdparty.example"]);
+            (
+                "foxhound",
+                "crawl.start",
+                json!({
+                    "seeds": [{ "url": "ftp://example.invalid/", "label": "start" }],
+                    "labels": { "start": {} },
+                    "settings": {
+                        "session.pool": {
+                            "sources": [
+                                { "kind": "state_file", "path": first_state.to_string_lossy(), "format": "storage_state", "domains": ["verified.example"] },
+                                { "kind": "state_file", "path": second_state.to_string_lossy(), "format": "storage_state", "domains": ["verified.example"] },
+                            ]
+                        }
+                    }
+                }),
+            )
+        }
+        PolicyInspectionCase::UppercaseOriginStateFile => {
+            let uppercase_origin_state = env.folder().join("uppercase-origin.json");
+            std::fs::write(
+                &uppercase_origin_state,
+                json!({
+                    "cookies": [],
+                    "origins": [{ "origin": "HTTPS://thirdparty.example:8443", "localStorage": [] }],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            (
+                "collie",
+                "run.start",
+                start_with_source(&json!({
+                    "kind": "state_file",
+                    "path": uppercase_origin_state.to_string_lossy(),
+                    "format": "storage_state",
+                    "domains": ["verified.example"],
+                })),
+            )
+        }
+    }
+}
+
 /// Regression tests for `project.settings` resolution, `settings` override of
 /// `project.settings`, `session.pool.sources` in dotted/nested forms, and
 /// multi-`state_file` inspection.
-#[test]
-fn cloud_virtual_browser_inspects_project_settings_and_multi_state_file_pool_sources() {
+#[rstest]
+#[case::project_settings_unverified_source(PolicyInspectionCase::ProjectSettingsSource)]
+#[case::settings_overrides_project_personal_host(
+    PolicyInspectionCase::SettingsOverridesPersonalHost
+)]
+#[case::multi_state_file_pool_smuggled_second_file(PolicyInspectionCase::MultiStateFilePoolSmuggle)]
+#[case::storage_state_uppercase_https_origin(PolicyInspectionCase::UppercaseOriginStateFile)]
+fn cloud_virtual_browser_inspects_project_settings_and_multi_state_file_pool_sources(
+    #[case] case: PolicyInspectionCase,
+) {
     let env = TestEnv::new();
     let audit_log = env.folder().join("cloud-audit.jsonl");
-    let first_state = env.folder().join("first-verified.json");
-    write_storage_state(&first_state, &["verified.example"]);
-    let second_state = env.folder().join("second-smuggled.json");
-    write_storage_state(&second_state, &["verified.example", "thirdparty.example"]);
-    let uppercase_origin_state = env.folder().join("uppercase-origin.json");
-    std::fs::write(
-        &uppercase_origin_state,
-        json!({
-            "cookies": [],
-            "origins": [{ "origin": "HTTPS://thirdparty.example:8443", "localStorage": [] }],
-        })
-        .to_string(),
-    )
-    .unwrap();
-
+    let (product, method, params) = build_policy_inspection_request(case, &env);
     let policy = json!({
         "verified_domains": ["verified.example"],
     });
     let gateway = Gateway::start_with_policy(&env, Some(&policy), &audit_log);
-    let mut collie = gateway.connection("collie");
-    let mut foxhound = gateway.connection("foxhound");
+    let mut client = gateway.connection(product);
 
-    // 1. Unverified session.source supplied in project.settings (with empty settings).
-    let from_project = collie.call(
-        "run.start",
-        &json!({
-            "project": {
-                "path": "/tmp/goodfetch.toml",
-                "settings": { "session.source": { "kind": "cookie_header", "header": "sid=proj", "domain": "thirdparty.example" } }
-            }
-        }),
-    );
-    assert_cookie_replay_refused(&from_project, "domain_unverified", "thirdparty.example");
+    let reply = client.call(method, &params);
 
-    // 2. `project.settings` personal browser.host overridden by `settings` hosted mode.
-    let overridden_host = collie.call(
-        "run.start",
-        &json!({
-            "project": {
-                "path": "/tmp/goodfetch.toml",
-                "settings": { "browser.host": { "address": "127.0.0.1:9444", "mode": "personal" } }
-            },
-            "settings": {
-                "browser": { "host": { "address": "127.0.0.1:9444", "mode": "hosted" } },
-                "session": { "source": { "kind": "running_browser", "browser": "chrome", "domains": ["thirdparty.example"] } }
-            }
-        }),
-    );
-    assert_cookie_replay_refused(&overridden_host, "domain_unverified", "thirdparty.example");
-
-    // 3. Multiple state_file entries in mixed-dotted `session.pool.sources`:
-    //    the second file smuggles an unverified domain and is caught.
-    let pool_smuggled = foxhound.call(
-        "crawl.start",
-        &json!({
-            "seeds": [{ "url": "ftp://example.invalid/", "label": "start" }],
-            "labels": { "start": {} },
-            "settings": {
-                "session.pool": {
-                    "sources": [
-                        { "kind": "state_file", "path": first_state.to_string_lossy(), "format": "storage_state", "domains": ["verified.example"] },
-                        { "kind": "state_file", "path": second_state.to_string_lossy(), "format": "storage_state", "domains": ["verified.example"] },
-                    ]
-                }
-            }
-        }),
-    );
-    assert_cookie_replay_refused(&pool_smuggled, "domain_unverified", "thirdparty.example");
-
-    // 4. Uppercase `HTTPS://` origin inside storageState file is caught.
-    let upper_origin = collie.call(
-        "run.start",
-        &start_with_source(&json!({
-            "kind": "state_file",
-            "path": uppercase_origin_state.to_string_lossy(),
-            "format": "storage_state",
-            "domains": ["verified.example"],
-        })),
-    );
-    assert_cookie_replay_refused(&upper_origin, "domain_unverified", "thirdparty.example");
+    assert_cookie_replay_refused(&reply, "domain_unverified", "thirdparty.example");
 }
 
 /// Regression tests for `session.add_cookies` URL smuggling (`\` authority
@@ -1292,4 +1314,95 @@ fn open_source_collie_engine_has_no_cloud_cookie_replay_restrictions() {
     );
     drop(stdin);
     let _ = child.interrupt_and_wait(std::time::Duration::from_secs(5));
+}
+
+/// While a cookie-replay-guarded RPC (`run.new_session`) is in flight on the
+/// engine, the gateway's WebSocket receive loop must not head-of-line block
+/// concurrent RPCs or `$/cancel` notifications on the same Client connection.
+#[test]
+#[expect(
+    clippy::disallowed_types,
+    reason = "test binds a local loopback listener to hold a cdp_url probe open while checking concurrency"
+)]
+fn concurrent_rpc_and_cancel_complete_while_guarded_call_is_in_flight() {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let staller = std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+            drop(stream);
+        }
+    });
+
+    let env = TestEnv::new();
+    let audit_log = env.folder().join("cloud-audit.jsonl");
+    let policy = json!({
+        "verified_domains": ["verified.example"],
+    });
+    let gateway = Gateway::start_with_policy(&env, Some(&policy), &audit_log);
+    let mut client = gateway.connection("collie");
+
+    let run_id = client.start(
+        "run.start",
+        &json!({
+            "settings": {
+                "timeout": { "launch": 10_000 },
+            }
+        }),
+    );
+
+    // Keep a cancellable subscription in flight on the Run's engine.
+    let sub_id = client.send("events.subscribe", &json!({ "run_id": run_id }));
+
+    // Launch a guarded `run.new_session` that stalls on our held-open TCP port.
+    let sess_id = client.send(
+        "run.new_session",
+        &json!({
+            "run_id": run_id,
+            "source": {
+                "kind": "cdp_url",
+                "url": format!("http://127.0.0.1:{port}"),
+                "domains": ["verified.example"],
+            }
+        }),
+    );
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("engine should connect to stalled cdp_url listener");
+
+    // Bound reads tightly so head-of-line blocking behind the 10 s launch
+    // timeout fails immediately instead of passing after the stall expires.
+    client.set_read_timeout(Duration::from_secs(3));
+
+    // Concurrent RPC on the same Client connection must answer while the
+    // guarded call is still blocked.
+    let usage_id = client.send("run.usage", &json!({ "run_id": run_id }));
+    let usage = client.reply(usage_id);
+    assert!(
+        usage.get("result").is_some(),
+        "concurrent run.usage must not block behind in-flight guarded call: {usage}"
+    );
+
+    // `$/cancel` on the same Client connection must reach the engine and cancel
+    // the in-flight `events.subscribe` while `run.new_session` is still blocked.
+    client.send_notification("$/cancel", &json!({ "id": sub_id }));
+    let cancelled = client.reply(sub_id);
+    assert_eq!(
+        cancelled["error"]["data"]["code"],
+        json!("call_cancelled"),
+        "expected $/cancel to cancel events.subscribe while guarded call is in flight: {cancelled}"
+    );
+
+    // Unblock the stalled TCP listener so `run.new_session` finishes cleanly.
+    let _ = release_tx.send(());
+    client.set_read_timeout(Duration::from_secs(10));
+    let _ = client.reply(sess_id);
+    let _ = staller.join();
 }

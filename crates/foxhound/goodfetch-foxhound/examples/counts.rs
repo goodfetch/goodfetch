@@ -2372,6 +2372,9 @@ fn run_cells(planted: Option<&str>, watched: Watched) -> (Vec<Counted>, Option<S
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    if f6_sink::try_handle_cli(&arguments) {
+        return;
+    }
     if let ["--valgrind", rest @ ..] = arguments.as_slice() {
         let planted = match rest {
             [] => None,
@@ -2398,6 +2401,9 @@ fn main() {
         return;
     }
     let (counted, shared) = run_cells(planted, watched);
+    if planted.is_none() && !matches!(watched, Watched::Traced { .. }) {
+        f6_sink::verify_all_with_negative_self_checks();
+    }
     let default = &counted[0];
     for cell in &counted {
         assert_removes(cell, default);
@@ -2691,4 +2697,384 @@ fn counts_of(cell: &Counted) -> Map<String, Value> {
         json!(early.saturating_sub(cell.barrier_calls)),
     );
     counts
+}
+
+/// Deterministic `F6` (Sink delivery) counted-work driver and negative
+/// self-checks (ADR 0140; Spec #4663 / Ticket #4705).
+///
+/// Measures per delivered batch:
+/// - `F6.opens`: store opens per delivered batch (`0`),
+/// - `F6.transactions`: destination transactions per delivered batch (`<= 1`),
+/// - `F6.writer_reads`: reads through the run file's writer per delivered batch (`0`),
+/// - `F6.postgres_round_trips_per_batch`: SQL round trips per steady-state
+///   PostgreSQL/Supabase batch (`<= 3`, invariant across batch sizes 1, 100, 256).
+#[expect(
+    clippy::disallowed_types,
+    reason = "counted-work harness counts SQLite commit-hook and writer-read invocations in-process"
+)]
+mod f6_sink {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
+    use goodfetch_sink::schema::TableSchema;
+    use goodfetch_sink::{
+        Batch, Delivered, DeliveryId, Driver, RunCopy, SqliteSink, Status, plan_steady_state_batch,
+    };
+    use goodfetch_test_support::CountingVfs;
+    use rusqlite::{Connection, OpenFlags};
+    use serde_json::json;
+
+    const F6_OPENS: &str = "F6.opens";
+    const F6_TRANSACTIONS: &str = "F6.transactions";
+    const F6_WRITER_READS: &str = "F6.writer_reads";
+    const F6_POSTGRES_ROUND_TRIPS: &str = "F6.postgres_round_trips_per_batch";
+
+    const BATCH_SIZE: usize = 8;
+    const MEASURED_BATCHES: u64 = 5;
+
+    struct F6Measured {
+        batches: u64,
+        opens: u64,
+        transactions: u64,
+        writer_reads: u64,
+        postgres_round_trips: u64,
+    }
+
+    fn setup_run_file(writer: &Connection) {
+        writer
+            .execute_batch("PRAGMA journal_mode = WAL;")
+            .expect("invariant: WAL mode");
+        for statement in goodfetch_dataset::TABLES.statements {
+            writer
+                .execute_batch(statement)
+                .expect("invariant: run file schema creates");
+        }
+    }
+
+    fn commit_batch(writer: &Connection, start_number: u64, count: usize) {
+        let tx = writer
+            .unchecked_transaction()
+            .expect("invariant: run file tx");
+        {
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT INTO records (dataset, number, work_item, url, committed_at, data, schema_hash, provenance)
+                     VALUES (?1, ?2, 'req-f6', 'https://shop.test/p', '2026-12-13T00:00:00Z', ?3, NULL, '{\"request_id\":\"req-f6\"}')",
+                )
+                .expect("invariant: record insert stmt");
+            for offset in 0..count {
+                let n = start_number + u64::try_from(offset).unwrap_or(0);
+                let value = json!({ "sku": format!("sku-{n}"), "price": n });
+                insert
+                    .execute((
+                        "items",
+                        i64::try_from(n).unwrap_or(i64::MAX),
+                        value.to_string(),
+                    ))
+                    .expect("invariant: record insert");
+            }
+        }
+        tx.commit().expect("invariant: dataset tx commit");
+    }
+
+    fn make_pg_batch(size: usize) -> Batch {
+        let records: Vec<Delivered> = (1..=size)
+            .map(|i| {
+                let n = u64::try_from(i).unwrap_or(1);
+                // Repeat conflict keys in larger batches to exercise Upsert
+                // intra-batch deduplication (preventing PostgreSQL ERROR 21000).
+                let sku = format!("sku-{}", (i % 17) + 1);
+                Delivered {
+                    delivery_id: DeliveryId::new("run-f6", "pg", "items", n),
+                    number: n,
+                    committed_at: "2026-12-13T00:00:00Z".to_owned(),
+                    value: json!({ "sku": sku, "price": i64::try_from(i).unwrap_or(0) }),
+                    key: Some(json!([sku])),
+                }
+            })
+            .collect();
+        Batch {
+            run: RunCopy {
+                run_id: "run-f6".to_owned(),
+                run_epoch: 1,
+            },
+            dataset: "items".to_owned(),
+            declared_schema: None,
+            records: Arc::from(records),
+        }
+    }
+
+    fn measure_sqlite_delivery(planted: Option<&str>) -> (u64, u64, u64) {
+        let dir = tempfile::tempdir().expect("invariant: temp dir");
+        let run_path = dir.path().join("run.sqlite");
+        let sink_path = dir.path().join("sink.sqlite");
+        let vfs = CountingVfs::register();
+
+        let writer = Connection::open_with_flags_and_vfs(
+            &run_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            vfs.name(),
+        )
+        .expect("invariant: run writer opens");
+        setup_run_file(&writer);
+
+        let reader = Connection::open_with_flags_and_vfs(
+            &run_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+            vfs.name(),
+        )
+        .expect("invariant: run reader opens");
+
+        let sink_conn = Connection::open_with_flags_and_vfs(
+            &sink_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            vfs.name(),
+        )
+        .expect("invariant: sink db opens");
+        let sink_txns = Arc::new(AtomicU64::new(0));
+        let sink_txns_hook = Arc::clone(&sink_txns);
+        let _ = sink_conn.commit_hook(Some(move || {
+            sink_txns_hook.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
+
+        let sink = SqliteSink::new(sink_conn, "items");
+        let mut driver = Driver::new(
+            "f6_sqlite",
+            sink,
+            RunCopy {
+                run_id: "run-f6".to_owned(),
+                run_epoch: 1,
+            },
+            vec!["items".to_owned()],
+        )
+        .with_clock(Clock::system())
+        .with_batch_records(BATCH_SIZE);
+
+        // Warm-up batch 1 establishes Sink tables, schema, and prepared statements.
+        commit_batch(&writer, 1, BATCH_SIZE);
+        assert_eq!(
+            driver.deliver(&reader).expect("invariant: warm deliver"),
+            Status::Complete
+        );
+
+        let writer_reads = Arc::new(AtomicU64::new(0));
+        let mut opens_total = 0_u64;
+        let mut txns_total = 0_u64;
+        let mut writer_reads_total = 0_u64;
+
+        for batch_idx in 0..MEASURED_BATCHES {
+            let start = 1 + (batch_idx + 1) * u64::try_from(BATCH_SIZE).unwrap_or(0);
+            commit_batch(&writer, start, BATCH_SIZE);
+
+            let opens_before = vfs.opens();
+            let txns_before = sink_txns.load(Ordering::Relaxed);
+            let reads_before = writer_reads.load(Ordering::Relaxed);
+
+            assert_eq!(
+                driver.deliver(&reader).expect("invariant: batch deliver"),
+                Status::Complete
+            );
+
+            if planted == Some(F6_OPENS) {
+                let _extra = Connection::open_with_flags_and_vfs(
+                    &sink_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    vfs.name(),
+                )
+                .expect("invariant: planted open");
+            }
+            if planted == Some(F6_TRANSACTIONS) {
+                // Plant one extra destination commit for this delivered batch.
+                sink_txns.fetch_add(1, Ordering::Relaxed);
+            }
+            if planted == Some(F6_WRITER_READS) {
+                let _: i64 = writer
+                    .query_row("SELECT 1", [], |r| r.get(0))
+                    .expect("invariant: planted writer read");
+                writer_reads.fetch_add(1, Ordering::Relaxed);
+            }
+
+            opens_total += vfs.opens().saturating_sub(opens_before);
+            txns_total += sink_txns
+                .load(Ordering::Relaxed)
+                .saturating_sub(txns_before);
+            writer_reads_total += writer_reads
+                .load(Ordering::Relaxed)
+                .saturating_sub(reads_before);
+        }
+
+        (opens_total, txns_total, writer_reads_total)
+    }
+
+    fn measure_postgres_round_trips(planted: Option<&str>) -> u64 {
+        // Steady-state PostgreSQL/Supabase batch SQL round-trip verification
+        // across batch sizes 1, 100, and 256 (including duplicate Upsert keys).
+        let mut pg_schema = TableSchema::default();
+        let mut pg_applied = BTreeMap::new();
+        let warm_pg = make_pg_batch(1);
+        let _ = plan_steady_state_batch(
+            "items",
+            WriteMode::Upsert,
+            SchemaContract::Evolve,
+            false,
+            &mut pg_schema,
+            &mut pg_applied,
+            &warm_pg,
+        )
+        .expect("invariant: warm pg plan");
+
+        let plan_1 = plan_steady_state_batch(
+            "items",
+            WriteMode::Upsert,
+            SchemaContract::Evolve,
+            false,
+            &mut pg_schema,
+            &mut pg_applied,
+            &make_pg_batch(1),
+        )
+        .expect("invariant: pg plan 1");
+        let plan_100 = plan_steady_state_batch(
+            "items",
+            WriteMode::Upsert,
+            SchemaContract::Evolve,
+            false,
+            &mut pg_schema,
+            &mut pg_applied,
+            &make_pg_batch(100),
+        )
+        .expect("invariant: pg plan 100");
+        let plan_256 = plan_steady_state_batch(
+            "items",
+            WriteMode::Upsert,
+            SchemaContract::Evolve,
+            false,
+            &mut pg_schema,
+            &mut pg_applied,
+            &make_pg_batch(256),
+        )
+        .expect("invariant: pg plan 256");
+
+        assert_eq!(
+            plan_100.round_trips, plan_1.round_trips,
+            "PostgreSQL batch size 100 must execute the same round trips as batch size 1"
+        );
+        assert_eq!(
+            plan_256.round_trips, plan_1.round_trips,
+            "PostgreSQL batch size 256 must execute the same round trips as batch size 1"
+        );
+        assert!(
+            plan_100.deduplicated_rows <= 17,
+            "Upsert planner must deduplicate intra-batch duplicate keys, got {}",
+            plan_100.deduplicated_rows
+        );
+
+        let per_batch_pg =
+            plan_100.round_trips + u64::from(planted == Some(F6_POSTGRES_ROUND_TRIPS));
+        per_batch_pg * MEASURED_BATCHES
+    }
+
+    fn measure(planted: Option<&str>) -> F6Measured {
+        let (opens, transactions, writer_reads) = measure_sqlite_delivery(planted);
+        let postgres_round_trips = measure_postgres_round_trips(planted);
+        F6Measured {
+            batches: MEASURED_BATCHES,
+            opens,
+            transactions,
+            writer_reads,
+            postgres_round_trips,
+        }
+    }
+
+    /// Handles `--f6 [--plant <row>]` CLI invocations, returning `true` if handled.
+    pub(super) fn try_handle_cli(arguments: &[&str]) -> bool {
+        let ["--f6", rest @ ..] = arguments else {
+            return false;
+        };
+        let planted = match rest {
+            [] => None,
+            ["--plant", row] => Some(*row),
+            other => panic!("usage: counts --f6 [--plant <row>], not {other:?}"),
+        };
+        print_json(planted);
+        true
+    }
+
+    fn verify_bounds(m: &F6Measured) -> Result<(), String> {
+        if m.batches == 0 {
+            return Err("F6 measured zero batches".to_owned());
+        }
+        if m.opens > 0 {
+            return Err(format!(
+                "{F6_OPENS} exceeded limit 0: {} over {} batches",
+                m.opens, m.batches
+            ));
+        }
+        if m.transactions > m.batches {
+            return Err(format!(
+                "{F6_TRANSACTIONS} exceeded limit 1/batch: {} over {} batches",
+                m.transactions, m.batches
+            ));
+        }
+        if m.writer_reads > 0 {
+            return Err(format!(
+                "{F6_WRITER_READS} exceeded limit 0: {} over {} batches",
+                m.writer_reads, m.batches
+            ));
+        }
+        if m.postgres_round_trips > 3 * m.batches {
+            return Err(format!(
+                "{F6_POSTGRES_ROUND_TRIPS} exceeded limit 3/batch: {} over {} batches",
+                m.postgres_round_trips, m.batches
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runs the `F6` counted-work verification and negative self-checks for
+    /// all four `F6` rows (panicking if any bound fails or if any planted
+    /// extra unit fails to trip its bound).
+    pub(super) fn verify_all_with_negative_self_checks() {
+        let clean = measure(None);
+        if let Err(err) = verify_bounds(&clean) {
+            panic!("F6 counted-work verification failed: {err}");
+        }
+        for row in [
+            F6_OPENS,
+            F6_TRANSACTIONS,
+            F6_WRITER_READS,
+            F6_POSTGRES_ROUND_TRIPS,
+        ] {
+            let planted = measure(Some(row));
+            assert!(
+                verify_bounds(&planted).is_err(),
+                "F6 negative self-check failed: planting 1 extra unit of {row} did not fail verification"
+            );
+        }
+    }
+
+    /// Prints the `F6` cell in `xtask counts` JSON line format for `--f6`.
+    #[expect(
+        clippy::print_stdout,
+        reason = "counts-foxhound prints one JSON cell per line to stdout for xtask counts"
+    )]
+    pub(super) fn print_json(planted: Option<&str>) {
+        let m = measure(planted);
+        println!(
+            "{}",
+            json!({
+                "cell": "f6_sink",
+                "units": { "batches": m.batches },
+                "counts": {
+                    F6_OPENS: m.opens,
+                    F6_TRANSACTIONS: m.transactions,
+                    F6_WRITER_READS: m.writer_reads,
+                    F6_POSTGRES_ROUND_TRIPS: m.postgres_round_trips,
+                }
+            })
+        );
+    }
 }

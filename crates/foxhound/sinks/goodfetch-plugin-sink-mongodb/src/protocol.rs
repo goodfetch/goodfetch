@@ -170,11 +170,11 @@ where
 }
 
 /// Convenience wrapper buffering an `AsyncRead` into [`serve`].
-pub(crate) async fn serve_stdio<R, W>(
-    input: R,
-    output: W,
-    backend: Arc<MongoBackend>,
-) -> io::Result<()>
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if reading `input` or writing `output` fails.
+pub async fn serve_stdio<R, W>(input: R, output: W, backend: Arc<MongoBackend>) -> io::Result<()>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: AsyncWrite + Unpin,

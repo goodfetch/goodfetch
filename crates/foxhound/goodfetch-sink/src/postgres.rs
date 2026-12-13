@@ -1192,6 +1192,84 @@ fn append_on_conflict_clause(sql: &mut String, mode: WriteMode, user_cols: &[(&s
     }
 }
 
+/// Result of planning a steady-state batched PostgreSQL write (used by
+/// benchmarks and `F6.postgres_round_trips_per_batch` counted-work checks).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchSqlPlan {
+    /// Total SQL round trips inside the transaction for this batch (fence +
+    /// batched delivery-log `UNNEST` + batched data `UNNEST`, always `<= 3` in
+    /// steady state regardless of batch size).
+    pub round_trips: u64,
+    /// Number of surviving rows after intra-batch deduplication.
+    pub deduplicated_rows: usize,
+    /// Generated batched `UNNEST` SQL statement for the surviving rows.
+    pub sql: String,
+}
+
+/// Plans the steady-state SQL statements that [`PostgresSink::write_async`]
+/// executes for `batch` (using the exact same schema preparation, intra-batch
+/// conflict-key deduplication, and `UNNEST` SQL builder as live delivery).
+///
+/// # Errors
+///
+/// [`PostgresError::RejectedRecord`] if any Record violates `contract` or
+/// lacks a required key under a keyed `mode`.
+pub fn plan_steady_state_batch(
+    table: &str,
+    mode: WriteMode,
+    contract: SchemaContract,
+    flatten: bool,
+    schema: &mut TableSchema,
+    schema_applied_for: &mut BTreeMap<String, bool>,
+    batch: &Batch,
+) -> Result<BatchSqlPlan, PostgresError> {
+    let (prepared_records, pending_changes) = schema
+        .prepare_batch(schema_applied_for, batch, mode, contract, flatten)
+        .map_err(PostgresError::RejectedRecord)?;
+    let mut round_trips = 1_u64; // check_and_bump_fence
+    if !pending_changes.is_empty() {
+        round_trips += 1;
+        if mode == WriteMode::Replace {
+            round_trips += 1;
+        }
+    }
+    if prepared_records.is_empty() {
+        return Ok(BatchSqlPlan {
+            round_trips,
+            deduplicated_rows: 0,
+            sql: String::new(),
+        });
+    }
+    round_trips += 1; // admit_delivery_log_batch (UNNEST)
+    let admitted: HashSet<String> = prepared_records
+        .iter()
+        .map(|(record, _)| record.delivery_id.as_str().to_owned())
+        .collect();
+    let (rows, close_keys, _) = prepare_pg_rows(mode, &prepared_records, &admitted);
+    if rows.is_empty() {
+        return Ok(BatchSqlPlan {
+            round_trips,
+            deduplicated_rows: 0,
+            sql: String::new(),
+        });
+    }
+    let user_cols: Vec<(&str, ColumnType)> = rows
+        .iter()
+        .flat_map(|p| p.row.columns.keys().map(String::as_str))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|col| (col, schema.column_type(col).unwrap_or(ColumnType::Text)))
+        .collect();
+    let has_history_close = mode == WriteMode::History && !close_keys.is_empty();
+    let sql = build_unnest_insert_sql(&quote_ident(table), mode, &user_cols, has_history_close);
+    round_trips += 1; // insert_rows_batched (UNNEST)
+    Ok(BatchSqlPlan {
+        round_trips,
+        deduplicated_rows: rows.len(),
+        sql,
+    })
+}
+
 /// Translates [`PostgresError`] into the driver's [`Failure`] (ADR 0127).
 pub fn map_postgres_error(error: PostgresError) -> Failure {
     match error {

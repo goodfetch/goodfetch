@@ -41,7 +41,7 @@ use crate::error::{
 };
 
 /// Default collection name when `GOODFETCH_SINK_TARGET` is unset.
-pub(crate) const DEFAULT_TARGET: &str = "records";
+pub const DEFAULT_TARGET: &str = "records";
 /// Default database name when neither URI path nor `GOODFETCH_SINK_DATABASE` sets one.
 const DEFAULT_DATABASE: &str = "goodfetch";
 /// Delivery fence and watermark collection (ADR 0026).
@@ -55,13 +55,13 @@ const WATERMARK_KEY_PREFIX: &str = "d_";
 
 /// Configuration for [`MongoBackend`], holding the connection URI in a
 /// zeroized [`SecretString`].
-pub(crate) struct MongoConfig {
+pub struct MongoConfig {
     /// MongoDB connection URI (`mongodb://...` or `mongodb+srv://...`).
-    pub(crate) uri: SecretString,
+    pub uri: SecretString,
     /// Optional explicit database name overriding the URI's default database.
-    pub(crate) database: Option<String>,
+    pub database: Option<String>,
     /// Target collection name.
-    pub(crate) target: String,
+    pub target: String,
 }
 
 impl fmt::Debug for MongoConfig {
@@ -93,7 +93,7 @@ enum DeliveryStepError {
 /// Stateful MongoDB Sink backend serving `sink.probe`, `sink.deliver`, and
 /// `sink.finish`. Safe to share behind `Arc` so concurrent requests and
 /// `$/cancel` never head-of-line block each other.
-pub(crate) struct MongoBackend {
+pub struct MongoBackend {
     config: MongoConfig,
     connected: OnceCell<Connected>,
 }
@@ -110,7 +110,7 @@ impl fmt::Debug for MongoBackend {
 impl MongoBackend {
     /// Creates a lazily connected [`MongoBackend`].
     #[must_use]
-    pub(crate) fn new(config: MongoConfig) -> Self {
+    pub fn new(config: MongoConfig) -> Self {
         Self {
             config,
             connected: OnceCell::new(),
@@ -1683,6 +1683,28 @@ pub(crate) fn classify_topology(hello_doc: &Document) -> GuaranteeClass {
     } else {
         GuaranteeClass::RecordFenced
     }
+}
+
+/// Validates and converts every Record in `params` into a BSON [`Document`],
+/// returning the count of prepared documents and total serialized BSON bytes
+/// (used by MongoDB Sink benchmarks).
+///
+/// # Errors
+///
+/// Returns the first validation or BSON conversion error message.
+pub fn prepare_batch_documents(params: &SinkPluginDeliverParams) -> Result<(usize, usize), String> {
+    let mut prepared_count = 0_usize;
+    let mut total_bson_bytes = 0_usize;
+    for record in &params.records {
+        let prepared = prepare_record(record, params)?;
+        total_bson_bytes += prepared
+            .document
+            .to_vec()
+            .map_err(|err| format!("BSON serialization failed: {err}"))?
+            .len();
+        prepared_count += 1;
+    }
+    Ok((prepared_count, total_bson_bytes))
 }
 
 struct PreparedRecord {

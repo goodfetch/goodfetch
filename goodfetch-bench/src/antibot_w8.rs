@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,86 +32,34 @@ pub const W8_RUNG1_LOCAL_HOST: &str = "access.localhost";
 pub const W8_RUNG2_HOST: &str = "challenges.test";
 
 /// Reference date at which browser build age is graded (aligned with
-/// `proving-ground/src/access/versions.rs`).
+/// `proving-ground/src/access/versions.rs::AS_OF` so grading never depends on wall clock).
 pub const W8_BUILD_AGE_AS_OF: &str = "2026-12-08";
 
-/// Chrome Stable major release dates (aligned with `proving-ground/src/access/versions.rs`).
-const CHROME_STABLE: [(u32, &str); 35] = [
-    (136, "2025-04-29"),
-    (137, "2025-05-27"),
-    (138, "2025-06-24"),
-    (139, "2025-08-05"),
-    (140, "2025-09-02"),
-    (141, "2025-09-30"),
-    (142, "2025-10-28"),
-    (143, "2025-12-02"),
-    (144, "2026-01-13"),
-    (145, "2026-02-10"),
-    (146, "2026-03-10"),
-    (147, "2026-04-07"),
-    (148, "2026-05-05"),
-    (149, "2026-06-02"),
-    (150, "2026-06-30"),
-    (151, "2026-07-28"),
-    (152, "2026-08-25"),
-    (153, "2026-09-08"),
-    (154, "2026-09-22"),
-    (155, "2026-10-06"),
-    (156, "2026-10-20"),
-    (157, "2026-11-03"),
-    (158, "2026-11-17"),
-    (159, "2026-12-08"),
-    (160, "2027-01-05"),
-    (161, "2027-01-19"),
-    (162, "2027-02-02"),
-    (163, "2027-02-16"),
-    (164, "2027-03-02"),
-    (165, "2027-03-16"),
-    (166, "2027-03-30"),
-    (167, "2027-04-13"),
-    (168, "2027-04-27"),
-    (169, "2027-05-11"),
-    (170, "2027-05-25"),
-];
+const BROWSER_RELEASES_TOML: &str =
+    include_str!("../../crates/goodfetch-page/src/version_check/browser-releases.toml");
 
-/// Firefox Stable major release dates (aligned with `proving-ground/src/access/versions.rs`).
-const FIREFOX_STABLE: [(u32, &str); 35] = [
-    (138, "2025-04-29"),
-    (139, "2025-05-27"),
-    (140, "2025-06-24"),
-    (141, "2025-07-22"),
-    (142, "2025-08-19"),
-    (143, "2025-09-16"),
-    (144, "2025-10-14"),
-    (145, "2025-11-11"),
-    (146, "2025-12-09"),
-    (147, "2026-01-13"),
-    (148, "2026-02-24"),
-    (149, "2026-03-24"),
-    (150, "2026-04-21"),
-    (151, "2026-05-19"),
-    (152, "2026-06-16"),
-    (153, "2026-07-21"),
-    (154, "2026-08-18"),
-    (155, "2026-09-01"),
-    (156, "2026-09-15"),
-    (157, "2026-09-29"),
-    (158, "2026-10-13"),
-    (159, "2026-10-27"),
-    (160, "2026-11-10"),
-    (161, "2026-11-24"),
-    (162, "2026-12-08"),
-    (163, "2027-01-12"),
-    (164, "2027-01-26"),
-    (165, "2027-02-09"),
-    (166, "2027-02-23"),
-    (167, "2027-03-09"),
-    (168, "2027-03-23"),
-    (169, "2027-04-06"),
-    (170, "2027-04-20"),
-    (171, "2027-05-04"),
-    (172, "2027-05-18"),
-];
+const WORDING_TOML: &str = include_str!("../../wording.toml");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserReleaseTable {
+    chrome: Vec<BrowserReleaseEntry>,
+    firefox: Vec<BrowserReleaseEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BrowserReleaseEntry {
+    major: u32,
+    stable: String,
+    #[serde(default, rename = "patched_until")]
+    _patched_until: Option<String>,
+}
+
+static BROWSER_RELEASES: LazyLock<BrowserReleaseTable> = LazyLock::new(|| {
+    toml::from_str(BROWSER_RELEASES_TOML)
+        .expect("invariant: embedded browser-releases.toml parses cleanly")
+});
 
 /// Returns `true` when `scenario` names the Level 3 `W8` anti-bot / access cell.
 #[must_use]
@@ -283,9 +232,9 @@ pub fn grade_build_age_on(
     as_of: &str,
     browser_major: u32,
 ) -> BuildAgeRecord {
-    let table: &[(u32, &str)] = match engine {
-        BrowserEngine::Chromium => &CHROME_STABLE,
-        BrowserEngine::Firefox => &FIREFOX_STABLE,
+    let table: &[BrowserReleaseEntry] = match engine {
+        BrowserEngine::Chromium => &BROWSER_RELEASES.chrome,
+        BrowserEngine::Firefox => &BROWSER_RELEASES.firefox,
         BrowserEngine::Webkit => {
             return BuildAgeRecord {
                 as_of: as_of.to_owned(),
@@ -298,8 +247,8 @@ pub fn grade_build_age_on(
     };
     let stable_major = table
         .iter()
-        .filter(|(_, date)| *date <= as_of)
-        .map(|(major, _)| *major)
+        .filter(|entry| entry.stable.as_str() <= as_of)
+        .map(|entry| entry.major)
         .max()
         .unwrap_or(159);
     let versions_behind = stable_major.saturating_sub(browser_major);
@@ -1130,157 +1079,96 @@ pub struct Adr0150Violation {
     pub location: String,
 }
 
-const SINGLE_PREFIX_FORBIDDEN: [&str; 2] = ["bypass", "unblock"];
-const SINGLE_EXACT_FORBIDDEN: [&str; 2] = ["undetectable", "undetected"];
-const MULTI_PHRASE_FORBIDDEN: [(&[&str], bool); 2] = [
-    (&["solve", "any", "captcha"], false),
-    (&["captcha", "solver"], true),
-];
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WordingToml {
+    term: Vec<WordingTermEntry>,
+    #[serde(default)]
+    combination: Vec<WordingCombinationEntry>,
+}
 
-const BLOCK_AVOIDANCE_LEAD: [&str; 10] = [
-    "avoid", "avoids", "avoided", "avoiding", "never", "without", "stop", "stops", "prevent",
-    "prevents",
-];
-const BLOCK_AVOIDANCE_TARGET: [&[&str]; 5] = [
-    &["getting", "blocked"],
-    &["being", "blocked"],
-    &["get", "blocked"],
-    &["gets", "blocked"],
-    &["be", "blocked"],
-];
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WordingTermEntry {
+    words: String,
+    #[serde(default)]
+    every_form: bool,
+}
 
-const DEFENSE_DEFEAT_LEAD: [&[&str]; 16] = [
-    &["beat"],
-    &["beats"],
-    &["beating"],
-    &["beaten"],
-    &["defeat"],
-    &["defeats"],
-    &["defeated"],
-    &["defeating"],
-    &["evade"],
-    &["evades"],
-    &["evaded"],
-    &["evading"],
-    &["get", "past"],
-    &["gets", "past"],
-    &["got", "past"],
-    &["getting", "past"],
-];
-const DEFENSE_DEFEAT_BETWEEN: [&str; 26] = [
-    "a",
-    "an",
-    "the",
-    "any",
-    "all",
-    "every",
-    "most",
-    "modern",
-    "strict",
-    "tough",
-    "aggressive",
-    "advanced",
-    "common",
-    "major",
-    "popular",
-    "existing",
-    "their",
-    "your",
-    "these",
-    "those",
-    "this",
-    "that",
-    "site",
-    "website",
-    "web",
-    "online",
-];
-const DEFENSE_DEFEAT_TARGET: [&[&str]; 5] = [
-    &["bot", "detection"],
-    &["bot", "protection"],
-    &["bot", "management"],
-    &["anti", "bot"],
-    &["antibot"],
-];
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WordingCombinationEntry {
+    name: String,
+    lead: Vec<String>,
+    target: Vec<String>,
+    #[serde(default)]
+    between: Vec<String>,
+    #[serde(default)]
+    max_between: usize,
+}
 
-const VENDOR_TARGET_LEAD: [&[&str]; 28] = [
-    &["work", "on"],
-    &["works", "on"],
-    &["worked", "on"],
-    &["working", "on"],
-    &["work", "against"],
-    &["works", "against"],
-    &["worked", "against"],
-    &["working", "against"],
-    &["pass"],
-    &["passes"],
-    &["passed"],
-    &["passing"],
-    &["beat"],
-    &["beats"],
-    &["beating"],
-    &["beaten"],
-    &["defeat"],
-    &["defeats"],
-    &["defeated"],
-    &["defeating"],
-    &["evade"],
-    &["evades"],
-    &["evaded"],
-    &["evading"],
-    &["get", "past"],
-    &["gets", "past"],
-    &["got", "past"],
-    &["getting", "past"],
-];
-const VENDOR_TARGET_BETWEEN: [&str; 14] = [
-    "a",
-    "an",
-    "the",
-    "any",
-    "all",
-    "every",
-    "most",
-    "modern",
-    "strict",
-    "tough",
-    "aggressive",
-    "advanced",
-    "latest",
-    "vendor",
-];
-const VENDOR_TARGETS: [&[&str]; 30] = [
-    &["cloudflare", "bot", "management"],
-    &["cloudflare", "turnstile"],
-    &["cloudflare"],
-    &["turnstile"],
-    &["recaptcha"],
-    &["hcaptcha"],
-    &["funcaptcha"],
-    &["arkose", "labs"],
-    &["arkose"],
-    &["human", "security"],
-    &["perimeterx"],
-    &["imperva"],
-    &["incapsula"],
-    &["sucuri"],
-    &["akamai", "bot", "manager"],
-    &["akamai"],
-    &["aws", "waf", "captcha"],
-    &["aws", "waf"],
-    &["yandex", "smartcaptcha"],
-    &["smartcaptcha"],
-    &["datadome"],
-    &["kasada"],
-    &["geetest"],
-    &["f5", "shape"],
-    &["shape", "security"],
-    &["castle", "io"],
-    &["vercel", "botid"],
-    &["fastly", "ngwaf"],
-    &["radware"],
-    &["friendly", "captcha"],
-];
+struct CompiledTerm {
+    phrase: Vec<String>,
+    every_form: bool,
+}
+
+struct CompiledCombination {
+    family: String,
+    leads: Vec<Vec<String>>,
+    targets: Vec<Vec<String>>,
+    between: BTreeSet<String>,
+    max_between: usize,
+}
+
+struct CompiledWordingPolicy {
+    terms: Vec<CompiledTerm>,
+    combinations: Vec<CompiledCombination>,
+}
+
+static WORDING_POLICY: LazyLock<CompiledWordingPolicy> = LazyLock::new(|| {
+    let parsed: WordingToml =
+        toml::from_str(WORDING_TOML).expect("invariant: embedded wording.toml parses cleanly");
+    let terms = parsed
+        .term
+        .into_iter()
+        .filter_map(|entry| {
+            let phrase = tokenize_clause(&entry.words);
+            (!phrase.is_empty()).then_some(CompiledTerm {
+                phrase,
+                every_form: entry.every_form,
+            })
+        })
+        .collect();
+    let combinations = parsed
+        .combination
+        .into_iter()
+        .map(|entry| CompiledCombination {
+            family: entry.name.replace('-', "_"),
+            leads: entry
+                .lead
+                .iter()
+                .map(|s| tokenize_clause(s))
+                .filter(|p| !p.is_empty())
+                .collect(),
+            targets: entry
+                .target
+                .iter()
+                .map(|s| tokenize_clause(s))
+                .filter(|p| !p.is_empty())
+                .collect(),
+            between: entry
+                .between
+                .iter()
+                .flat_map(|s| tokenize_clause(s))
+                .collect(),
+            max_between: entry.max_between,
+        })
+        .collect();
+    CompiledWordingPolicy {
+        terms,
+        combinations,
+    }
+});
 
 /// Scans `text` against every ADR 0150 wording family defined in `wording.toml`.
 ///
@@ -1289,6 +1177,7 @@ const VENDOR_TARGETS: [&[&str]; 30] = [
 /// phrase fails closed.
 #[must_use]
 pub fn validate_adr0150_wording(text: &str, location: &str) -> Vec<Adr0150Violation> {
+    let policy = &*WORDING_POLICY;
     let mut violations = Vec::new();
     for clause in text.split(['\n', '|', ';', '!', '?']) {
         for subclause in split_sentence_periods(clause) {
@@ -1296,28 +1185,10 @@ pub fn validate_adr0150_wording(text: &str, location: &str) -> Vec<Adr0150Violat
             if words.is_empty() {
                 continue;
             }
-            check_single_and_multi_terms(&words, location, &mut violations);
-            check_block_avoidance(&words, location, &mut violations);
-            check_combination(
-                &words,
-                "defense_defeat",
-                &DEFENSE_DEFEAT_LEAD,
-                &DEFENSE_DEFEAT_BETWEEN,
-                2,
-                &DEFENSE_DEFEAT_TARGET,
-                location,
-                &mut violations,
-            );
-            check_combination(
-                &words,
-                "vendor_target",
-                &VENDOR_TARGET_LEAD,
-                &VENDOR_TARGET_BETWEEN,
-                2,
-                &VENDOR_TARGETS,
-                location,
-                &mut violations,
-            );
+            check_policy_terms(&words, &policy.terms, location, &mut violations);
+            for combo in &policy.combinations {
+                check_combination(&words, combo, location, &mut violations);
+            }
         }
     }
     violations
@@ -1431,96 +1302,54 @@ fn tokenize_clause(clause: &str) -> Vec<String> {
         .collect()
 }
 
-fn check_single_and_multi_terms(
+fn check_policy_terms(
     words: &[String],
-    location: &str,
-    violations: &mut Vec<Adr0150Violation>,
-) {
-    for (idx, word) in words.iter().enumerate() {
-        for prefix in SINGLE_PREFIX_FORBIDDEN {
-            if word.starts_with(prefix) {
-                violations.push(Adr0150Violation {
-                    family: "forbidden_term".to_owned(),
-                    matched: word.clone(),
-                    location: location.to_owned(),
-                });
-            }
-        }
-        for exact in SINGLE_EXACT_FORBIDDEN {
-            if word == exact {
-                violations.push(Adr0150Violation {
-                    family: "forbidden_term".to_owned(),
-                    matched: word.clone(),
-                    location: location.to_owned(),
-                });
-            }
-        }
-        for &(phrase, every_form) in &MULTI_PHRASE_FORBIDDEN {
-            if matches_phrase_at(words, idx, phrase, every_form) {
-                violations.push(Adr0150Violation {
-                    family: "forbidden_term".to_owned(),
-                    matched: phrase.join(" "),
-                    location: location.to_owned(),
-                });
-            }
-        }
-    }
-}
-
-fn check_block_avoidance(words: &[String], location: &str, violations: &mut Vec<Adr0150Violation>) {
-    for (idx, word) in words.iter().enumerate() {
-        if !BLOCK_AVOIDANCE_LEAD.contains(&word.as_str()) {
-            continue;
-        }
-        let next = idx + 1;
-        for target in BLOCK_AVOIDANCE_TARGET {
-            if matches_phrase_at(words, next, target, false) {
-                violations.push(Adr0150Violation {
-                    family: "block_avoidance".to_owned(),
-                    matched: format!("{word} {}", target.join(" ")),
-                    location: location.to_owned(),
-                });
-            }
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "combination matcher mirrors wording.toml [[combination]] fields directly"
-)]
-fn check_combination(
-    words: &[String],
-    family: &str,
-    leads: &[&[&str]],
-    between: &[&str],
-    max_between: usize,
-    targets: &[&[&str]],
+    terms: &[CompiledTerm],
     location: &str,
     violations: &mut Vec<Adr0150Violation>,
 ) {
     for idx in 0..words.len() {
-        for &lead in leads {
+        for term in terms {
+            if matches_phrase_at(words, idx, &term.phrase, term.every_form) {
+                let matched = words[idx..idx + term.phrase.len()].join(" ");
+                violations.push(Adr0150Violation {
+                    family: "forbidden_term".to_owned(),
+                    matched,
+                    location: location.to_owned(),
+                });
+            }
+        }
+    }
+}
+
+fn check_combination(
+    words: &[String],
+    combo: &CompiledCombination,
+    location: &str,
+    violations: &mut Vec<Adr0150Violation>,
+) {
+    for idx in 0..words.len() {
+        for lead in &combo.leads {
             if !matches_phrase_at(words, idx, lead, false) {
                 continue;
             }
             let after_lead = idx + lead.len();
-            for gap in 0..=max_between {
+            for gap in 0..=combo.max_between {
                 let target_start = after_lead + gap;
                 if target_start >= words.len() {
                     break;
                 }
                 let fillers_ok = words[after_lead..target_start]
                     .iter()
-                    .all(|w| between.contains(&w.as_str()));
+                    .all(|w| combo.between.contains(w));
                 if !fillers_ok {
                     continue;
                 }
-                for &target in targets {
+                for target in &combo.targets {
                     if matches_phrase_at(words, target_start, target, false) {
                         let matched = words[idx..target_start + target.len()].join(" ");
                         violations.push(Adr0150Violation {
-                            family: family.to_owned(),
+                            family: combo.family.clone(),
                             matched,
                             location: location.to_owned(),
                         });
@@ -1534,7 +1363,7 @@ fn check_combination(
 fn matches_phrase_at(
     words: &[String],
     start: usize,
-    phrase: &[&str],
+    phrase: &[String],
     last_every_form: bool,
 ) -> bool {
     if start + phrase.len() > words.len() {
@@ -1544,7 +1373,7 @@ fn matches_phrase_at(
         let actual = &words[start + offset];
         let is_last = offset + 1 == phrase.len();
         if is_last && last_every_form {
-            if !actual.starts_with(expected) {
+            if !actual.starts_with(expected.as_str()) {
                 return false;
             }
         } else if actual != expected {
@@ -1576,6 +1405,12 @@ mod tests {
         let wk = grade_build_age(BrowserEngine::Webkit, 18);
         assert_eq!(wk.stable_major, None);
         assert_eq!(wk.level, None);
+
+        // Derived directly from full `browser-releases.toml` (pre-136 historical majors included).
+        let chrome_100 = grade_build_age_on(BrowserEngine::Chromium, "2022-04-01", 100);
+        assert_eq!(chrome_100.stable_major, Some(100));
+        assert_eq!(chrome_100.versions_behind, Some(0));
+        assert_eq!(chrome_100.level, Some(BuildAgeLevel::Current));
     }
 
     #[test]
@@ -1660,6 +1495,7 @@ mod tests {
             "Proving ground Rung 2 vendor turnstile outcome=inconclusive (reason=out_of_quota).",
             "Proving ground Rung 2 vendor altcha outcome=verified; vendor_verdict=passed.",
             "Symmetric Default vs Matched W8 comparison against Patchright, Camoufox, and stock headless Chrome.",
+            "Status passed vendor Cloudflare check metadata.",
         ];
         for sample in factual_samples {
             let hits = validate_adr0150_wording(sample, "factual");

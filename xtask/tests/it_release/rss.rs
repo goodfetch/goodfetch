@@ -936,6 +936,7 @@ fn the_crawl_scenario_refuses_a_manifest_without_the_proving_ground() {
 }
 
 /// The string value the probe printed as `<name>=<value>`.
+#[cfg(target_os = "linux")]
 fn probed_str<'a>(outcome: &'a Outcome, name: &str) -> Option<&'a str> {
     outcome
         .stdout

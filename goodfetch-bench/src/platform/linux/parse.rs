@@ -57,8 +57,119 @@ pub fn parse_psi_some_avg10(raw: &str) -> Option<f64> {
             token
                 .strip_prefix("avg10=")
                 .and_then(|value| value.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
         })
     })
+}
+
+/// Parsed `some` pressure line from `/proc/pressure/{cpu,io}` or a `cgroup v2`
+/// `{cpu,io}.pressure` file (#4743).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PsiSomeMetrics {
+    /// 10-second exponential moving average percentage (`avg10=`).
+    pub avg10: f64,
+    /// Cumulative stall duration in microseconds (`total=`).
+    pub total_usec: u64,
+}
+
+/// Parses `some avg10=<pct> ... total=<usec>` from a Linux PSI file.
+#[must_use]
+pub fn parse_psi_some_metrics(raw: &str) -> Option<PsiSomeMetrics> {
+    raw.lines().find_map(|line| {
+        let rest = line.strip_prefix("some ")?;
+        let mut avg10 = None;
+        let mut total_usec = None;
+        for token in rest.split_whitespace() {
+            if let Some(val) = token.strip_prefix("avg10=") {
+                avg10 = val.parse::<f64>().ok().filter(|v| v.is_finite());
+            } else if let Some(val) = token.strip_prefix("total=") {
+                total_usec = val.parse::<u64>().ok();
+            }
+        }
+        Some(PsiSomeMetrics {
+            avg10: avg10?,
+            total_usec: total_usec?,
+        })
+    })
+}
+
+/// Computes the effective 10-second PSI `avg10` contribution of a short-lived
+/// benchmark scope right before teardown (or a brand-new live scope whose own
+/// 2-second PSI ticker has not fired yet) (#4743).
+///
+/// Linux PSI updates per-cgroup `avg10` every 2 seconds, so a `<2s` scope can
+/// accumulate hundreds of milliseconds in `total=<usec>` (which DOES feed the
+/// host-wide `/proc/pressure/*` 10-second EMA) while its own `avg10` still
+/// reads `0.00`. For scopes with lifetime `<= 4.0s`, this combines `avg10` with
+/// the continuous 10-second impulse `total_usec / 100_000.0` (10s window =
+/// `10_000_000` µs -> `* 100%`). Longer-lived scopes (`> 4.0s`) use `avg10`
+/// strictly so historical stalls never over-subtract.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "short-lived scope PSI stall microseconds fit comfortably within f64 precision"
+)]
+#[must_use]
+pub fn effective_cold_scope_psi_avg10(metrics: PsiSomeMetrics, lifetime_secs: f64) -> f64 {
+    let avg10 = if metrics.avg10.is_finite() {
+        metrics.avg10.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    if lifetime_secs.is_finite() && (0.0..=4.0).contains(&lifetime_secs) {
+        let impulse = ((metrics.total_usec as f64) / 100_000.0).clamp(0.0, 100.0);
+        avg10.max(impulse)
+    } else {
+        avg10
+    }
+}
+
+/// Decays a recorded PSI `avg10` contribution over `elapsed_secs` using Linux
+/// PSI's 10-second exponential moving average time constant (`exp(-dt / 10)`).
+#[must_use]
+pub fn decayed_psi_avg10(initial_avg10: f64, elapsed_secs: f64) -> f64 {
+    if !initial_avg10.is_finite() || initial_avg10 <= 0.0 || !elapsed_secs.is_finite() {
+        return 0.0;
+    }
+    let dt = elapsed_secs.max(0.0);
+    (initial_avg10 * (-dt / 10.0).exp()).clamp(0.0, 100.0)
+}
+
+/// Subtracts benchmark-owned cgroup PSI `avg10` contributions from host-wide
+/// PSI `avg10`, clamping at `0.0` so SUT-induced pressure clears while external
+/// host pressure remains visible.
+#[must_use]
+pub fn subtract_scoped_psi_avg10(
+    host_avg10: Option<f64>,
+    own_contributions: &[f64],
+) -> Option<f64> {
+    let host = host_avg10?;
+    if !host.is_finite() {
+        return Some(host);
+    }
+    let own_sum: f64 = own_contributions
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum();
+    Some((host - own_sum).max(0.0))
+}
+
+/// Extracts the creation UNIX-epoch nanosecond timestamp embedded in a
+/// `goodfetch-bench-<pid>-<stamp>` or `goodfetch-warm-<pid>-<seq>-<stamp>`
+/// scope directory name owned by `self_pid`.
+#[must_use]
+pub fn parse_goodfetch_scope_stamp_nanos(scope_name: &str, self_pid: u32) -> Option<u128> {
+    let base = scope_name.strip_suffix(".scope").unwrap_or(scope_name);
+    let bench_prefix = format!("goodfetch-bench-{self_pid}-");
+    if let Some(rest) = base.strip_prefix(&bench_prefix) {
+        return rest.parse::<u128>().ok();
+    }
+    let warm_prefix = format!("goodfetch-warm-{self_pid}-");
+    if let Some(rest) = base.strip_prefix(&warm_prefix) {
+        let (_, stamp) = rest.split_once('-')?;
+        return stamp.parse::<u128>().ok();
+    }
+    None
 }
 
 /// Parses `/proc/<pid>/smaps_rollup` into `sum_pss_bytes`, `sum_uss_bytes`
@@ -351,15 +462,473 @@ pub fn parse_cgroup_v2_path(raw: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Summary fields extracted from `/proc/<pid>/stat` for conflict scanning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcStatSummary {
+    /// Process short name (`comm`, inside parentheses).
+    pub comm: String,
+    /// Single-character kernel process state (`R`, `S`, `D`, `Z`, `T`, `X`, etc.).
+    pub state: char,
+    /// Parent PID (`ppid`).
+    pub ppid: u32,
+}
+
+/// Parses `comm`, `state`, and `ppid` from `/proc/<pid>/stat`, safely handling
+/// process names containing spaces or parentheses.
+#[must_use]
+pub fn parse_proc_stat_summary(raw: &str) -> Option<ProcStatSummary> {
+    let open = raw.find('(')?;
+    let close = raw.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = raw[open + 1..close].to_owned();
+    let after = &raw[close + 1..];
+    let mut fields = after.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    Some(ProcStatSummary { comm, state, ppid })
+}
+
+/// Parses NUL-separated `/proc/<pid>/cmdline` bytes into argument strings.
+///
+/// Empty slices (typical of kernel threads) return an empty vector.
+#[must_use]
+pub fn parse_proc_cmdline(raw: &[u8]) -> Vec<String> {
+    let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut args: Vec<String> = trimmed
+        .split(|&b| b == 0)
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    while args.last().is_some_and(String::is_empty) {
+        args.pop();
+    }
+    args
+}
+
+/// Returns `true` if `segment` is a `goodfetch-bench` or `goodfetch-warm`
+/// scope/cgroup name owned by `self_pid`.
+#[must_use]
+pub fn is_own_goodfetch_scope_segment(segment: &str, self_pid: u32) -> bool {
+    let bench_prefix = format!("goodfetch-bench-{self_pid}-");
+    let warm_prefix = format!("goodfetch-warm-{self_pid}-");
+    segment.starts_with(&bench_prefix) || segment.starts_with(&warm_prefix)
+}
+
+/// Returns `true` if `cgroup_path` is equal to or a strict descendant of
+/// `parent_cgroup` (ignoring the root cgroup `"/"`).
+#[must_use]
+pub fn is_same_or_descendant_cgroup(cgroup_path: &str, parent_cgroup: &str) -> bool {
+    let parent = parent_cgroup.trim_end_matches('/');
+    if parent.is_empty() {
+        return false;
+    }
+    let child = cgroup_path.trim_end_matches('/');
+    child == parent
+        || child
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` when `proc_cgroup` belongs to the benchmark harness's own
+/// cgroup (when `self_cgroup != "/"`) or one of its sibling
+/// `goodfetch-{bench,warm}-<self_pid>-*` SUT scopes.
+#[must_use]
+pub fn is_own_cgroup_or_sibling_scope(
+    proc_cgroup: &str,
+    self_cgroup: Option<&str>,
+    self_pid: u32,
+) -> bool {
+    if let Some(self_cg) = self_cgroup
+        && is_same_or_descendant_cgroup(proc_cgroup, self_cg)
+    {
+        return true;
+    }
+    proc_cgroup
+        .split('/')
+        .any(|segment| is_own_goodfetch_scope_segment(segment, self_pid))
+}
+
+/// Exact executable basenames recognized as conflicting host builds, test runs,
+/// merge gates, linters, or competing benchmark/profiling tools.
+const CONFLICTING_EXACT_BINARIES: &[&str] = &[
+    "cargo",
+    "cargo-nextest",
+    "cargo-clippy",
+    "cargo-llvm-cov",
+    "cargo-miri",
+    "cargo-fuzz",
+    "rustc",
+    "rustdoc",
+    "clippy-driver",
+    "miri",
+    "cc1",
+    "cc1plus",
+    "ld",
+    "ld.lld",
+    "lld",
+    "mold",
+    "gold",
+    "gcc",
+    "g++",
+    "clang",
+    "clang++",
+    "cmake",
+    "ninja",
+    "make",
+    "meson",
+    "merge-pr",
+    "xtask",
+    "goodfetch-bench",
+    "goodfetch-bench-dhat-worker",
+    "pytest",
+    "vitest",
+    "jest",
+    "playwright",
+    "docusaurus",
+    "oxlint",
+    "tsc",
+    "tsgo",
+    "eslint",
+    "biome",
+    "ruff",
+    "mypy",
+    "pyright",
+    "webpack",
+    "vite",
+    "esbuild",
+    "swc",
+    "turbo",
+    "valgrind",
+    "samply",
+    "perf",
+    "stress",
+    "stress-ng",
+    "sysbench",
+    "fio",
+];
+
+/// Conflicting `just` recipe names (build, test, lint, gate, benchmark, fuzz).
+const CONFLICTING_JUST_RECIPES: &[&str] = &[
+    "merge",
+    "merge-pr",
+    "test",
+    "test-slice",
+    "check",
+    "lint",
+    "lint-documents",
+    "clippy",
+    "build",
+    "gate",
+    "t2",
+    "t3-run",
+    "fuzz",
+    "fuzz-nightly",
+    "counts",
+    "bench",
+    "compare",
+    "release-ci",
+];
+
+/// Script/module stems recognized when launched via an interpreter (`node`,
+/// `python*`, `bash`, `sh`, `npx`, `pnpx`, `bunx`, `uv`, `pnpm`, `npm`, `yarn`).
+const CONFLICTING_INTERPRETER_TOOLS: &[&str] = &[
+    "cargo",
+    "cargo-nextest",
+    "merge-pr",
+    "xtask",
+    "goodfetch-bench",
+    "pytest",
+    "vitest",
+    "jest",
+    "playwright",
+    "docusaurus",
+    "oxlint",
+    "tsc",
+    "tsgo",
+    "eslint",
+    "biome",
+    "ruff",
+    "mypy",
+    "pyright",
+    "webpack",
+    "vite",
+    "esbuild",
+    "swc",
+    "turbo",
+    "valgrind",
+    "samply",
+    "fuzz-nightly",
+];
+
+fn argv_basename(arg: &str) -> &str {
+    let base = arg.rsplit('/').next().unwrap_or(arg);
+    base.strip_prefix('-').unwrap_or(base)
+}
+
+fn strip_script_extension(name: &str) -> &str {
+    for ext in [".mjs", ".cjs", ".js", ".ts", ".py", ".sh"] {
+        if let Some(stem) = name.strip_suffix(ext)
+            && !stem.is_empty()
+        {
+            return stem;
+        }
+    }
+    name
+}
+
+fn match_exact_binary(name: &str) -> Option<&'static str> {
+    if name == "valgrind.bin" || name.starts_with("memcheck-") || name.starts_with("dhat-") {
+        return Some("valgrind");
+    }
+    CONFLICTING_EXACT_BINARIES
+        .iter()
+        .copied()
+        .find(|&candidate| candidate == name)
+}
+
+fn match_interpreter_tool(arg: &str) -> Option<&'static str> {
+    let base = argv_basename(arg);
+    let stem = strip_script_extension(base);
+    if let Some(found) = CONFLICTING_INTERPRETER_TOOLS
+        .iter()
+        .copied()
+        .find(|&candidate| candidate == stem)
+    {
+        return Some(found);
+    }
+    // Handle `node .../node_modules/<tool>/cli.js` (e.g. `playwright/cli.js`).
+    let mut prev_was_node_modules = false;
+    for segment in arg.split('/') {
+        if prev_was_node_modules {
+            if let Some(found) = CONFLICTING_INTERPRETER_TOOLS
+                .iter()
+                .copied()
+                .find(|&candidate| candidate == segment)
+            {
+                return Some(found);
+            }
+            prev_was_node_modules = false;
+        } else if segment == "node_modules" {
+            prev_was_node_modules = true;
+        }
+    }
+    None
+}
+
+fn is_python_interpreter(base: &str) -> bool {
+    base == "python"
+        || base == "python3"
+        || base == "python2"
+        || base
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn classify_env_wrapper(rest: &[String], comm: Option<&str>) -> Option<String> {
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(arg, "-u" | "-C" | "--unset" | "--chdir") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') || arg.contains('=') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i < rest.len() {
+        classify_conflicting_process(&rest[i..], comm)
+    } else {
+        None
+    }
+}
+
+fn classify_node_args(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-e" | "--eval" | "-p" | "--print") {
+            return None;
+        }
+        if matches!(
+            arg,
+            "-r" | "--require" | "--loader" | "--import" | "-C" | "--conditions"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match_interpreter_tool(arg).map(str::to_owned);
+    }
+    args.get(i)
+        .and_then(|arg| match_interpreter_tool(arg))
+        .map(str::to_owned)
+}
+
+fn classify_python_args(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-c" {
+            return None;
+        }
+        if arg == "-m" {
+            return args
+                .get(i + 1)
+                .and_then(|module| match_interpreter_tool(module))
+                .map(str::to_owned);
+        }
+        if matches!(arg, "-W" | "-X") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match_interpreter_tool(arg).map(str::to_owned);
+    }
+    None
+}
+
+fn classify_shell_args(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-c" {
+            return None;
+        }
+        if arg == "-o" || arg == "+o" {
+            i += 2;
+            continue;
+        }
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') || arg.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        return match_interpreter_tool(arg).map(str::to_owned);
+    }
+    args.get(i)
+        .and_then(|arg| match_interpreter_tool(arg))
+        .map(str::to_owned)
+}
+
+fn classify_just_args(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(
+            arg,
+            "-f" | "--justfile" | "-d" | "--working-directory" | "--set" | "--dotenv-path"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') || arg.contains('=') {
+            i += 1;
+            continue;
+        }
+        return CONFLICTING_JUST_RECIPES
+            .contains(&arg)
+            .then(|| "just".to_owned());
+    }
+    None
+}
+
+fn classify_package_runner_args(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if matches!(arg, "-p" | "--package" | "-C" | "--dir" | "--filter") {
+            i += 2;
+            continue;
+        }
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "run" | "exec" | "dlx") {
+            i += 1;
+            continue;
+        }
+        return match_interpreter_tool(arg).map(str::to_owned);
+    }
+    args.get(i)
+        .and_then(|arg| match_interpreter_tool(arg))
+        .map(str::to_owned)
+}
+
+/// Classifies a live non-kernel Linux process from its parsed `/proc/<pid>/cmdline`
+/// (and optional `/proc/<pid>/stat` `comm`) into a canonical conflicting tool
+/// label, or `None` when the process is unrelated to builds/tests/gates.
+#[must_use]
+pub fn classify_conflicting_process(cmdline: &[String], comm: Option<&str>) -> Option<String> {
+    let argv0 = cmdline.first()?;
+    let base = argv_basename(argv0);
+
+    if let Some(matched) = match_exact_binary(base) {
+        return Some(matched.to_owned());
+    }
+
+    let rest = &cmdline[1..];
+    let matched = match base {
+        "env" => classify_env_wrapper(rest, comm),
+        "node" | "nodejs" => classify_node_args(rest),
+        b if is_python_interpreter(b) => classify_python_args(rest),
+        "bash" | "sh" | "dash" | "zsh" => classify_shell_args(rest),
+        "just" => classify_just_args(rest),
+        "npx" | "pnpx" | "bunx" | "uv" | "uvx" | "pnpm" | "npm" | "yarn" => {
+            classify_package_runner_args(rest)
+        }
+        _ => None,
+    };
+    if matched.is_some() {
+        return matched;
+    }
+
+    // Fallback: match exact binary name from `comm` (for symlinks or `/proc/self/exe`
+    // invocations where `argv[0]` was rewritten, while still requiring non-empty cmdline).
+    comm.and_then(match_exact_binary).map(str::to_owned)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::platform::accumulate_ram_gb_seconds;
     use crate::platform::linux::parse::{
-        CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, classify_thermal_millicelsius,
-        compute_cpu_idle_percent, compute_disk_busy_percent, compute_reserved_cores_idle_percent,
-        format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms,
-        parse_meminfo, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
-        parse_psi_some_avg10, parse_smaps_rollup,
+        CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, PsiSomeMetrics,
+        classify_conflicting_process, classify_thermal_millicelsius, compute_cpu_idle_percent,
+        compute_disk_busy_percent, compute_reserved_cores_idle_percent, decayed_psi_avg10,
+        effective_cold_scope_psi_avg10, format_allowed_cpus, is_own_cgroup_or_sibling_scope,
+        parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms,
+        parse_goodfetch_scope_stamp_nanos, parse_meminfo, parse_proc_cmdline,
+        parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
+        parse_proc_stat_summary, parse_psi_some_avg10, parse_psi_some_metrics, parse_smaps_rollup,
+        subtract_scoped_psi_avg10,
     };
     use crate::types::Metric;
     use crate::types::ThermalState;
@@ -483,6 +1052,214 @@ mod tests {
                 cutime: 5,
                 cstime: 3,
             })
+        );
+    }
+
+    #[test]
+    fn parses_proc_cmdline_and_stat_summary_with_parenthesized_comm() {
+        assert_eq!(parse_proc_cmdline(b""), Vec::<String>::new());
+        assert_eq!(parse_proc_cmdline(b"\0"), Vec::<String>::new());
+        assert_eq!(
+            parse_proc_cmdline(b"/usr/bin/cargo\0nextest\0run\0"),
+            vec!["/usr/bin/cargo", "nextest", "run"]
+        );
+
+        let zombie = "4242 (cargo (bg)) Z 100 100 100 0 -1 0\n";
+        let summary = parse_proc_stat_summary(zombie).expect("zombie stat summary");
+        assert_eq!(summary.comm, "cargo (bg)");
+        assert_eq!(summary.state, 'Z');
+        assert_eq!(summary.ppid, 100);
+    }
+
+    #[test]
+    fn matches_own_cgroup_and_sibling_goodfetch_scopes_strictly() {
+        let self_cg = Some("/user.slice/user-1000.slice/session-1.scope");
+        assert!(is_own_cgroup_or_sibling_scope(
+            "/user.slice/user-1000.slice/session-1.scope",
+            self_cg,
+            500,
+        ));
+        assert!(is_own_cgroup_or_sibling_scope(
+            "/user.slice/user-1000.slice/session-1.scope/leaf",
+            self_cg,
+            500,
+        ));
+        assert!(!is_own_cgroup_or_sibling_scope(
+            "/user.slice/user-1000.slice/session-10.scope",
+            self_cg,
+            500,
+        ));
+        // Own sibling warm/bench scopes (matching self_pid) are excluded; other PID's scopes are not.
+        assert!(is_own_cgroup_or_sibling_scope(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-warm-500-1-12345.scope",
+            self_cg,
+            500,
+        ));
+        assert!(is_own_cgroup_or_sibling_scope(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-bench-500-99999.scope",
+            self_cg,
+            500,
+        ));
+        assert!(!is_own_cgroup_or_sibling_scope(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-warm-5001-1-12345.scope",
+            self_cg,
+            500,
+        ));
+        // Root cgroup `/` must never exclude unrelated cgroups on the host.
+        assert!(!is_own_cgroup_or_sibling_scope(
+            "/user.slice/user-1000.slice/session-2.scope",
+            Some("/"),
+            500,
+        ));
+        assert!(!is_own_cgroup_or_sibling_scope("/", Some("/"), 500));
+    }
+
+    #[test]
+    fn classifies_exact_and_interpreter_conflicting_processes_without_false_positives() {
+        let s = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(
+            classify_conflicting_process(&s(&["/home/dev/.cargo/bin/cargo", "build"]), None),
+            Some("cargo".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["/usr/bin/cargo-nextest", "run"]), None),
+            Some("cargo-nextest".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["/usr/lib/gcc/cc1plus", "-O2", "a.cc"]), None),
+            Some("cc1plus".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(
+                &s(&["node", "/repo/node_modules/.bin/playwright", "test"]),
+                None
+            ),
+            Some("playwright".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(
+                &s(&["node", "/repo/node_modules/playwright/cli.js", "test"]),
+                None
+            ),
+            Some("playwright".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["python3", "-m", "pytest", "tests/"]), None),
+            Some("pytest".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(
+                &s(&[
+                    "/usr/bin/env",
+                    "RUST_LOG=info",
+                    "python3.12",
+                    "-m",
+                    "ruff",
+                    "check"
+                ]),
+                None
+            ),
+            Some("ruff".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["bash", "/repo/scripts/merge-pr.sh", "123"]), None),
+            Some("merge-pr".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["just", "merge", "4743"]), None),
+            Some("just".to_owned())
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["npx", "-y", "vitest", "run"]), None),
+            Some("vitest".to_owned())
+        );
+
+        // Non-conflicting processes and empty kernel-thread cmdlines must never trigger.
+        assert_eq!(classify_conflicting_process(&[], Some("kworker/0:1")), None);
+        assert_eq!(
+            classify_conflicting_process(&s(&["node", "/opt/lsp/server.js"]), Some("node")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["python3", "http_server.py"]), Some("python3")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["bash", "-c", "echo cargo test"]), Some("bash")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["just", "--list"]), Some("just")),
+            None
+        );
+        assert_eq!(
+            classify_conflicting_process(&s(&["/usr/sbin/sshd", "-D"]), Some("sshd")),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_psi_metrics_and_computes_cold_impulse_decay_and_scoped_subtraction() {
+        let raw =
+            "some avg10=1.25 avg60=0.50 avg300=0.10 total=350000\nfull avg10=0.50 total=100000\n";
+        assert_eq!(
+            parse_psi_some_metrics(raw),
+            Some(PsiSomeMetrics {
+                avg10: 1.25,
+                total_usec: 350_000,
+            })
+        );
+        assert_eq!(parse_psi_some_metrics("full avg10=1.00 total=100\n"), None);
+
+        // Short <2s cold scope where kernel avg10 hasn't ticked yet uses total_usec impulse.
+        let unticked = PsiSomeMetrics {
+            avg10: 0.0,
+            total_usec: 350_000,
+        };
+        assert!((effective_cold_scope_psi_avg10(unticked, 0.9) - 3.5).abs() < 1e-9);
+        // When kernel avg10 already exceeds impulse, keep avg10 without double-counting.
+        let ticked = PsiSomeMetrics {
+            avg10: 4.2,
+            total_usec: 350_000,
+        };
+        assert!((effective_cold_scope_psi_avg10(ticked, 2.5) - 4.2).abs() < 1e-9);
+        // Long-lived scope (>4s) must rely strictly on avg10, never stale lifetime total_usec.
+        let long_lived = PsiSomeMetrics {
+            avg10: 0.4,
+            total_usec: 5_000_000,
+        };
+        assert!((effective_cold_scope_psi_avg10(long_lived, 30.0) - 0.4).abs() < 1e-9);
+
+        // 10s exponential decay matches Linux PSI EXP_10 time constant.
+        assert!((decayed_psi_avg10(4.0, 0.0) - 4.0).abs() < 1e-9);
+        assert!((decayed_psi_avg10(4.0, 10.0) - 4.0 * (-1.0_f64).exp()).abs() < 1e-9);
+        assert_eq!(decayed_psi_avg10(0.0, 5.0), 0.0);
+
+        // Scoped subtraction clamps at 0.0 for SUT-only pressure and preserves external spikes.
+        assert_eq!(subtract_scoped_psi_avg10(None, &[1.0]), None);
+        assert_eq!(subtract_scoped_psi_avg10(Some(3.5), &[4.2]), Some(0.0));
+        let remaining = subtract_scoped_psi_avg10(Some(6.8), &[3.2, 0.4]).expect("remaining");
+        assert!((remaining - 3.2).abs() < 1e-9);
+
+        // Scope creation timestamp extraction for young live-scope impulse handling.
+        assert_eq!(
+            parse_goodfetch_scope_stamp_nanos("goodfetch-bench-500-1700000000000000000.scope", 500),
+            Some(1_700_000_000_000_000_000)
+        );
+        assert_eq!(
+            parse_goodfetch_scope_stamp_nanos(
+                "goodfetch-warm-500-3-1700000000000000000.scope",
+                500
+            ),
+            Some(1_700_000_000_000_000_000)
+        );
+        assert_eq!(
+            parse_goodfetch_scope_stamp_nanos(
+                "goodfetch-warm-999-3-1700000000000000000.scope",
+                500
+            ),
+            None
         );
     }
 }

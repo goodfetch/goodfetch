@@ -792,3 +792,192 @@ EOF\n",
             .contains("listen_overflow_detected")
     );
 }
+
+#[test]
+fn linux_live_probe_mid_block_after_cold_workload_returns_finite_non_negative_psi() {
+    let backend = LinuxHostBackend::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pid_file = dir.path().join("mid-block-cold.pid");
+
+    let spec = CommandSpec {
+        program: fixture_exe(),
+        args: vec![
+            "--pid-file".to_owned(),
+            pid_file.to_string_lossy().into_owned(),
+            "--alloc-mib".to_owned(),
+            "4".to_owned(),
+            "--cpu-ms".to_owned(),
+            "40".to_owned(),
+            "--hold-ms".to_owned(),
+            "60".to_owned(),
+        ],
+        cwd: None,
+        env: BTreeMap::new(),
+        timeout: Duration::from_secs(10),
+        page_cache: PageCacheMode::Warm,
+        pinned_cores: Vec::new(),
+        sample_interval: Duration::from_millis(15),
+    };
+    let run = backend.run_workload(&spec).expect("run cold workload");
+    assert_eq!(run.termination, RunTermination::Exited { code: Some(0) });
+    assert_eq!(run.surviving_children, 0);
+
+    let mid_probe = backend
+        .probe_mid_block(&[])
+        .expect("live Linux probe_mid_block");
+    assert!(mid_probe.cpu_idle_percent.is_some());
+    if let Some(cpu_psi) = mid_probe.cpu_psi_some_avg10 {
+        assert!(cpu_psi.is_finite() && cpu_psi >= 0.0, "got {cpu_psi}");
+    }
+    if let Some(io_psi) = mid_probe.io_psi_some_avg10 {
+        assert!(io_psi.is_finite() && io_psi >= 0.0, "got {io_psi}");
+    }
+}
+
+fn setup_scoped_mid_block_fixture(
+    root: &std::path::Path,
+    self_pid: u32,
+    now_ns: u128,
+) -> (PathBuf, PathBuf) {
+    let scope_name = format!(
+        "goodfetch-warm-{self_pid}-1-{}.scope",
+        now_ns - 1_200_000_000
+    );
+    let cg_root = root.join("cgroup");
+    let own_warm = cg_root
+        .join("user.slice/user-1000.slice/user@1000.service/app.slice")
+        .join(&scope_name);
+    std::fs::create_dir_all(&own_warm).expect("mkdir warm scope");
+    std::fs::write(
+        own_warm.join("cpu.pressure"),
+        "some avg10=2.80 avg60=0.90 avg300=0.30 total=250000\n",
+    )
+    .expect("write warm cpu.pressure");
+    std::fs::write(
+        own_warm.join("io.pressure"),
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=420000\n",
+    )
+    .expect("write warm io.pressure");
+
+    let proc_root = root.join("proc");
+    let sut_dir = proc_root.join("9001");
+    std::fs::create_dir_all(&sut_dir).expect("mkdir sut proc");
+    std::fs::write(sut_dir.join("stat"), "9001 (node) S 1 9001 9001 0 -1 0\n").expect("stat");
+    std::fs::write(
+        sut_dir.join("cgroup"),
+        format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{scope_name}\n"),
+    )
+    .expect("cgroup");
+    std::fs::write(
+        sut_dir.join("cmdline"),
+        b"node\0/repo/node_modules/playwright/cli.js\0",
+    )
+    .expect("cmdline");
+    (cg_root, proc_root)
+}
+
+#[test]
+fn linux_scoped_mid_block_psi_and_conflict_scan_distinguish_sut_from_external_contention() {
+    use goodfetch_bench::gate::{GateRequest, QuietThresholds, evaluate_mid_block_breach};
+    use goodfetch_bench::platform::linux::{
+        ColdScopePsiSample, scan_conflicting_processes_in_root, scope_mid_block_psi_in_root,
+    };
+    use goodfetch_bench::types::{ThermalState, TransparentHugePagesState, WorkloadKind};
+
+    let backend = LinuxHostBackend::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let self_pid = 8080u32;
+    let self_cg = "/user.slice/user-1000.slice/session-42.scope";
+    let now_ns = 1_700_000_050_000_000_000u128;
+    let (cg_root, proc_root) = setup_scoped_mid_block_fixture(dir.path(), self_pid, now_ns);
+
+    let conflicts = scan_conflicting_processes_in_root(&proc_root, self_pid, Some(self_cg));
+    assert!(
+        conflicts.is_empty(),
+        "own warm playwright SUT excluded: {conflicts:?}"
+    );
+
+    let cold_recent = [ColdScopePsiSample {
+        cpu_avg10: 0.40,
+        io_avg10: 0.60,
+        elapsed_secs: 0.0,
+    }];
+    let (sut_cpu, sut_io) = scope_mid_block_psi_in_root(
+        &cg_root,
+        Some(self_cg),
+        self_pid,
+        Some(1000),
+        Some(3.10),
+        Some(4.79),
+        &cold_recent,
+        Some(now_ns),
+    );
+    let identity = backend
+        .build_identity(&IdentityContext {
+            allocator: "mimalloc".to_owned(),
+            build_profile: "release".to_owned(),
+            pgo: PgoDisclosure::Disabled,
+            symbol_ordering: OptimizationFlag::Disabled,
+            pinned_versions: BTreeMap::new(),
+            execution_class: ExecutionClass::StrictExclusive,
+            core_assignment: None,
+            page_cache_mode: PageCacheMode::Cold,
+            network_shaper_mode: NetworkShaperMode::ProvingGroundUserSpace,
+            reproduction_command: "goodfetch-bench compare".to_owned(),
+        })
+        .expect("build identity");
+    let gate_req = GateRequest {
+        execution_class: ExecutionClass::StrictExclusive,
+        workload_kind: WorkloadKind::TimedWall,
+        reserved_quiet_cores: Vec::new(),
+        page_cache: PageCacheMode::Cold,
+        network_shaper: NetworkShaperMode::ProvingGroundUserSpace,
+        logical_cpus: 16,
+        allow_invalidated_artifact: true,
+    };
+    let thresholds = QuietThresholds::default();
+
+    let sut_probe = HostProbe {
+        cpu_idle_percent: Some(96.0),
+        cpu_psi_some_avg10: sut_cpu,
+        memory_psi_some_avg10: Some(0.0),
+        memory_available_percent: Some(80.0),
+        memory_pressure_critical: false,
+        io_psi_some_avg10: sut_io,
+        disk_busy_percent: Some(1.0),
+        thermal_state: ThermalState::Nominal,
+        reserved_cores_idle_percent: Some(96.0),
+        thp_state: TransparentHugePagesState::Madvise,
+        active_conflicting_processes: conflicts,
+    };
+    evaluate_mid_block_breach(&sut_probe, &gate_req, &thresholds, &identity)
+        .expect("SUT-induced CPU and I/O PSI must pass mid-block breach check");
+
+    let (ext_cpu, ext_io) = scope_mid_block_psi_in_root(
+        &cg_root,
+        Some(self_cg),
+        self_pid,
+        Some(1000),
+        Some(6.50),
+        Some(8.00),
+        &cold_recent,
+        Some(now_ns),
+    );
+    let ext_probe = HostProbe {
+        cpu_psi_some_avg10: ext_cpu,
+        io_psi_some_avg10: ext_io,
+        ..sut_probe
+    };
+    let boxed = evaluate_mid_block_breach(&ext_probe, &gate_req, &thresholds, &identity)
+        .expect_err("external CPU and I/O PSI must trip mid-block InvalidatedHost");
+    assert_eq!(
+        boxed.1.failure_status(),
+        Some(HostFailureStatus::InvalidatedHost)
+    );
+    let msg = boxed.1.to_string();
+    assert!(msg.contains("CPU PSI some avg10"), "missing CPU PSI: {msg}");
+    assert!(
+        msg.contains("disk I/O PSI some avg10"),
+        "missing IO PSI: {msg}"
+    );
+}

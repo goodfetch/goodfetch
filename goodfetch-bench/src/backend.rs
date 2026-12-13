@@ -84,6 +84,25 @@ pub trait HostBackend: Send + Sync {
         self.probe()
     }
 
+    /// Captures a mid-block or post-block [`HostProbe`] snapshot where
+    /// OS-supported cgroup-scoped telemetry (Linux CPU and I/O PSI) subtracts
+    /// pressure induced by the harness's own cgroup and SUT scopes while
+    /// preserving external host contention (#4743).
+    ///
+    /// Defaults to [`HostBackend::probe`] when `reserved_cores` is empty and
+    /// [`HostBackend::probe_reserved_cores`] otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostError`] if critical host telemetry cannot be read.
+    fn probe_mid_block(&self, reserved_cores: &[u32]) -> Result<HostProbe, HostError> {
+        if reserved_cores.is_empty() {
+            self.probe()
+        } else {
+            self.probe_reserved_cores(reserved_cores)
+        }
+    }
+
     /// Builds a complete [`HostIdentity`] card from live OS metadata,
     /// capabilities, host probe, and caller run context.
     ///

@@ -8,16 +8,20 @@
 pub mod parse;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::types::{CpuTopology, ListenOverflowCounters, PhysicalCore};
 
 pub use parse::{
-    CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, classify_thermal_millicelsius,
-    compute_cpu_idle_percent, compute_disk_busy_percent, compute_reserved_cores_idle_percent,
-    format_allowed_cpus, parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms,
-    parse_meminfo, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
-    parse_psi_some_avg10, parse_smaps_rollup,
+    CgroupCpuStat, ProcPidCpuTicks, ProcStatCpuTicks, ProcStatSummary, PsiSomeMetrics,
+    classify_conflicting_process, classify_thermal_millicelsius, compute_cpu_idle_percent,
+    compute_disk_busy_percent, compute_reserved_cores_idle_percent, decayed_psi_avg10,
+    effective_cold_scope_psi_avg10, format_allowed_cpus, is_own_cgroup_or_sibling_scope,
+    is_own_goodfetch_scope_segment, is_same_or_descendant_cgroup, parse_cgroup_v2_path,
+    parse_cpu_stat, parse_diskstats_io_ms, parse_goodfetch_scope_stamp_nanos, parse_meminfo,
+    parse_proc_cmdline, parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu,
+    parse_proc_stat_per_cpu, parse_proc_stat_summary, parse_psi_some_avg10, parse_psi_some_metrics,
+    parse_smaps_rollup, subtract_scoped_psi_avg10,
 };
 
 /// Parses `inactive_file <bytes>` from Linux `cgroup v2` `memory.stat`.
@@ -130,6 +134,280 @@ pub fn collect_proc_children_in_root(proc_root: &Path, root_pid: u32) -> Vec<u32
         }
     }
     fallback_out
+}
+
+/// Scans a Linux `/proc`-shaped root directory for live conflicting build, test,
+/// gate, lint, or competing benchmark processes outside the harness's own
+/// process tree, cgroup, and sibling `goodfetch-{bench,warm}-<self_pid>-*`
+/// SUT scopes (#4743).
+///
+/// Skips zombies (`Z`), dead processes (`X`/`x`), kernel threads (empty
+/// `cmdline`), and transient `ENOENT`/`EACCES` races when processes exit
+/// mid-scan. Returns sorted, deduplicated canonical tool names.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous /proc filesystem scan for quiet-host conflict detection (STYLE.md)"
+)]
+#[must_use]
+pub fn scan_conflicting_processes_in_root(
+    proc_root: &Path,
+    self_pid: u32,
+    self_cgroup: Option<&str>,
+) -> Vec<String> {
+    let excluded_pids: BTreeSet<u32> = collect_proc_children_in_root(proc_root, self_pid)
+        .into_iter()
+        .collect();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+
+    let mut conflicts = BTreeSet::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if excluded_pids.contains(&pid) {
+            continue;
+        }
+        let pid_dir = entry.path();
+        let Ok(stat_raw) = std::fs::read_to_string(pid_dir.join("stat")) else {
+            continue;
+        };
+        let Some(summary) = parse_proc_stat_summary(&stat_raw) else {
+            continue;
+        };
+        if matches!(summary.state, 'Z' | 'X' | 'x') {
+            continue;
+        }
+        if let Ok(cg_raw) = std::fs::read_to_string(pid_dir.join("cgroup"))
+            && let Some(proc_cg) = parse_cgroup_v2_path(&cg_raw)
+            && is_own_cgroup_or_sibling_scope(&proc_cg, self_cgroup, self_pid)
+        {
+            continue;
+        }
+        let Ok(cmdline_bytes) = std::fs::read(pid_dir.join("cmdline")) else {
+            continue;
+        };
+        let cmdline = parse_proc_cmdline(&cmdline_bytes);
+        if cmdline.is_empty() {
+            continue;
+        }
+        if let Some(label) = classify_conflicting_process(&cmdline, Some(&summary.comm)) {
+            conflicts.insert(label);
+        }
+    }
+    conflicts.into_iter().collect()
+}
+
+/// Recorded PSI `avg10` contribution of a recently torn-down cold benchmark
+/// scope, paired with how many seconds have elapsed since teardown (#4743).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColdScopePsiSample {
+    /// Effective CPU PSI `some avg10` captured right before scope teardown.
+    pub cpu_avg10: f64,
+    /// Effective I/O PSI `some avg10` captured right before scope teardown.
+    pub io_avg10: f64,
+    /// Seconds elapsed since the cold scope exited.
+    pub elapsed_secs: f64,
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "short-lived scope age in nanoseconds fits cleanly inside f64 seconds"
+)]
+fn read_live_scope_psi_avg10(
+    pressure_path: &Path,
+    scope_name: &str,
+    self_pid: u32,
+    now_unix_nanos: Option<u128>,
+) -> Option<f64> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous cgroup v2 pressure read for mid-block PSI scoping (STYLE.md)"
+    )]
+    let raw = std::fs::read_to_string(pressure_path).ok()?;
+    if let (Some(now_ns), Some(stamp_ns)) = (
+        now_unix_nanos,
+        parse_goodfetch_scope_stamp_nanos(scope_name, self_pid),
+    ) && now_ns >= stamp_ns
+    {
+        let age_secs = (now_ns - stamp_ns) as f64 / 1_000_000_000.0;
+        if age_secs <= 4.0
+            && let Some(metrics) = parse_psi_some_metrics(&raw)
+        {
+            return Some(effective_cold_scope_psi_avg10(metrics, age_secs));
+        }
+    }
+    parse_psi_some_avg10(&raw)
+}
+
+fn cgroup_rel_path(cgroup_root: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(cgroup_root).ok()?;
+    let mut out = String::new();
+    for component in rel.components() {
+        let part = component.as_os_str().to_str()?;
+        out.push('/');
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    Some(out)
+}
+
+fn candidate_scope_parent_dirs(
+    cgroup_root: &Path,
+    self_cgroup: Option<&str>,
+    user_uid: Option<u32>,
+) -> BTreeSet<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    if let Some(self_cg) = self_cgroup {
+        let trimmed = self_cg.trim_matches('/');
+        if !trimmed.is_empty() {
+            // Sibling slice/directory of `self_cgroup` (e.g. when harness already runs in app.slice).
+            let mut segments: Vec<&str> = trimmed.split('/').collect();
+            if segments.len() >= 2 {
+                let parent_rel = segments[..segments.len() - 1].join("/");
+                dirs.insert(cgroup_root.join(parent_rel));
+            }
+            // User systemd app.slice derived from `.../user-<uid>.slice/...`.
+            for (idx, seg) in segments.iter().enumerate() {
+                if let Some(uid_str) = seg
+                    .strip_prefix("user-")
+                    .and_then(|s| s.strip_suffix(".slice"))
+                    && !uid_str.is_empty()
+                    && uid_str.bytes().all(|b| b.is_ascii_digit())
+                {
+                    let mut user_slice = cgroup_root.to_path_buf();
+                    for part in &segments[..=idx] {
+                        user_slice.push(part);
+                    }
+                    dirs.insert(user_slice.join(format!("user@{uid_str}.service/app.slice")));
+                }
+            }
+            // Keep `segments` borrow clean.
+            segments.clear();
+        }
+    }
+    if let Some(uid) = user_uid {
+        dirs.insert(cgroup_root.join(format!(
+            "user.slice/user-{uid}.slice/user@{uid}.service/app.slice"
+        )));
+    }
+    dirs
+}
+
+/// Computes external-only mid-block `(cpu_psi_some_avg10, io_psi_some_avg10)` by
+/// subtracting the benchmark harness's own cgroup (when `self_cgroup != "/"`),
+/// live sibling `goodfetch-{warm,bench}-<self_pid>-*` scopes, and exponentially
+/// decayed recently-exited cold-scope PSI records from host-wide PSI, clamped
+/// `>= 0.0` (#4743).
+///
+/// Any scope directory that is already a descendant of `self_cgroup` is skipped
+/// because Linux `cgroup v2` parent PSI files already aggregate descendants.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous cgroup v2 pressure inspection for mid-block PSI scoping (STYLE.md)"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure testable boundary function receives explicit filesystem root, cgroup identity, host PSI, cold history, and clock"
+)]
+#[must_use]
+pub fn scope_mid_block_psi_in_root(
+    cgroup_root: &Path,
+    self_cgroup: Option<&str>,
+    self_pid: u32,
+    user_uid: Option<u32>,
+    host_cpu_psi: Option<f64>,
+    host_io_psi: Option<f64>,
+    recent_cold_scopes: &[ColdScopePsiSample],
+    now_unix_nanos: Option<u128>,
+) -> (Option<f64>, Option<f64>) {
+    let mut own_cpu = Vec::new();
+    let mut own_io = Vec::new();
+
+    // 1. Own cgroup (only when not root `/`, which would equal host-wide PSI).
+    if let Some(self_cg) = self_cgroup {
+        let trimmed = self_cg.trim_matches('/');
+        if !trimmed.is_empty() {
+            let self_dir = cgroup_root.join(trimmed);
+            if let Ok(raw) = std::fs::read_to_string(self_dir.join("cpu.pressure"))
+                && let Some(avg10) = parse_psi_some_avg10(&raw)
+            {
+                own_cpu.push(avg10);
+            }
+            if let Ok(raw) = std::fs::read_to_string(self_dir.join("io.pressure"))
+                && let Some(avg10) = parse_psi_some_avg10(&raw)
+            {
+                own_io.push(avg10);
+            }
+        }
+    }
+
+    // 2. Live sibling `goodfetch-{warm,bench}-<self_pid>-*` scopes outside `self_cgroup`.
+    let mut visited_scopes = BTreeSet::new();
+    for parent_dir in candidate_scope_parent_dirs(cgroup_root, self_cgroup, user_uid) {
+        let Ok(entries) = std::fs::read_dir(&parent_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let scope_path = entry.path();
+            if !scope_path.is_dir() || !visited_scopes.insert(scope_path.clone()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !is_own_goodfetch_scope_segment(name_str, self_pid) {
+                continue;
+            }
+            if let Some(self_cg) = self_cgroup
+                && let Some(rel) = cgroup_rel_path(cgroup_root, &scope_path)
+                && is_same_or_descendant_cgroup(&rel, self_cg)
+            {
+                continue;
+            }
+            if let Some(avg10) = read_live_scope_psi_avg10(
+                &scope_path.join("cpu.pressure"),
+                name_str,
+                self_pid,
+                now_unix_nanos,
+            ) {
+                own_cpu.push(avg10);
+            }
+            if let Some(avg10) = read_live_scope_psi_avg10(
+                &scope_path.join("io.pressure"),
+                name_str,
+                self_pid,
+                now_unix_nanos,
+            ) {
+                own_io.push(avg10);
+            }
+        }
+    }
+
+    // 3. Exponentially decayed recent cold-scope PSI records.
+    for cold in recent_cold_scopes {
+        let cpu = decayed_psi_avg10(cold.cpu_avg10, cold.elapsed_secs);
+        if cpu > 0.0 {
+            own_cpu.push(cpu);
+        }
+        let io = decayed_psi_avg10(cold.io_avg10, cold.elapsed_secs);
+        if io > 0.0 {
+            own_io.push(io);
+        }
+    }
+
+    (
+        subtract_scoped_psi_avg10(host_cpu_psi, &own_cpu),
+        subtract_scoped_psi_avg10(host_io_psi, &own_io),
+    )
 }
 
 /// Parses a Linux kernel CPU list (such as `"0-3,8,10-11"`) into sorted,
@@ -359,22 +637,25 @@ mod native {
     use std::fs::{File, OpenOptions};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
     use std::sync::mpsc::{self, RecvTimeoutError};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use crate::backend::{HostBackend, IdentityContext};
     use crate::identity::{HostIdentity, HostSystemMetadata, format_utc_now};
     use crate::platform::linux::parse::{
-        CgroupCpuStat, ProcPidCpuTicks, classify_thermal_millicelsius, compute_cpu_idle_percent,
-        compute_disk_busy_percent, compute_reserved_cores_idle_percent, format_allowed_cpus,
+        CgroupCpuStat, ProcPidCpuTicks, PsiSomeMetrics, classify_thermal_millicelsius,
+        compute_cpu_idle_percent, compute_disk_busy_percent, compute_reserved_cores_idle_percent,
+        effective_cold_scope_psi_avg10, format_allowed_cpus, is_same_or_descendant_cgroup,
         parse_cgroup_v2_path, parse_cpu_stat, parse_diskstats_io_ms, parse_meminfo,
         parse_proc_pid_stat_cpu_ticks, parse_proc_stat_cpu, parse_proc_stat_per_cpu,
-        parse_psi_some_avg10, parse_smaps_rollup,
+        parse_psi_some_avg10, parse_psi_some_metrics, parse_smaps_rollup,
     };
     use crate::platform::linux::{
-        LinuxSmapsAggregate, collect_proc_children_in_root, compute_cgroup_working_set_bytes,
-        discover_cpu_topology_in_root, parse_cgroup_memory_stat_inactive_file,
-        parse_netstat_listen_overflows,
+        ColdScopePsiSample, LinuxSmapsAggregate, collect_proc_children_in_root,
+        compute_cgroup_working_set_bytes, discover_cpu_topology_in_root,
+        parse_cgroup_memory_stat_inactive_file, parse_netstat_listen_overflows,
+        scan_conflicting_processes_in_root, scope_mid_block_psi_in_root,
     };
     use crate::platform::{accumulate_ram_gb_seconds, read_through_file};
     use crate::types::{
@@ -384,15 +665,33 @@ mod native {
         RunTermination, TransparentHugePagesState, WorkloadRun,
     };
 
+    /// Maximum age for retained cold-scope PSI impulse records (`exp(-6) ~= 0.0025`).
+    const COLD_SCOPE_PSI_RETENTION: Duration = Duration::from_secs(60);
+
+    #[derive(Clone, Copy, Debug)]
+    struct RecordedColdScopePsi {
+        cpu_avg10: f64,
+        io_avg10: f64,
+        recorded_at: Instant,
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "goodfetch-bench is a standalone synchronous benchmark harness without a loom sync wrapper (STYLE.md)"
+    )]
+    type ColdScopePsiLog = Arc<std::sync::Mutex<Vec<RecordedColdScopePsi>>>;
+
     /// Native Linux [`HostBackend`] backed by rootless user `cgroup v2` scopes,
     /// Linux PSI, `/proc` accounting, and `POSIX_FADV_DONTNEED`.
     #[derive(Clone, Debug, Default)]
-    pub struct LinuxHostBackend;
+    pub struct LinuxHostBackend {
+        recent_cold_scopes: ColdScopePsiLog,
+    }
 
     impl LinuxHostBackend {
         /// Creates a new native Linux host backend.
-        pub const fn new() -> Self {
-            Self
+        pub fn new() -> Self {
+            Self::default()
         }
     }
 
@@ -424,11 +723,15 @@ mod native {
         }
 
         fn probe(&self) -> Result<HostProbe, HostError> {
-            Ok(probe_linux(&[]))
+            Ok(probe_linux(&[], None))
         }
 
         fn probe_reserved_cores(&self, reserved_cores: &[u32]) -> Result<HostProbe, HostError> {
-            Ok(probe_linux(reserved_cores))
+            Ok(probe_linux(reserved_cores, None))
+        }
+
+        fn probe_mid_block(&self, reserved_cores: &[u32]) -> Result<HostProbe, HostError> {
+            Ok(probe_linux(reserved_cores, Some(&self.recent_cold_scopes)))
         }
 
         fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
@@ -493,11 +796,84 @@ mod native {
 
         fn run_workload(&self, spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
             self.prepare_page_cache(&spec.program, spec.page_cache)?;
-            run_in_rootless_cgroup(spec)
+            run_in_rootless_cgroup(spec, &self.recent_cold_scopes)
         }
     }
 
-    fn probe_linux(reserved_cores: &[u32]) -> HostProbe {
+    fn read_self_effective_uid() -> Option<u32> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status.lines().find_map(|line| {
+            let rest = line.strip_prefix("Uid:")?;
+            let mut parts = rest.split_whitespace();
+            let real_uid = parts.next()?.parse::<u32>().ok()?;
+            let eff_uid = parts.next().and_then(|s| s.parse::<u32>().ok());
+            Some(eff_uid.unwrap_or(real_uid))
+        })
+    }
+
+    fn snapshot_recent_cold_scopes(log: &ColdScopePsiLog) -> Vec<ColdScopePsiSample> {
+        let now = Instant::now();
+        let Ok(mut entries) = log.lock() else {
+            return Vec::new();
+        };
+        entries.retain(|entry| {
+            now.saturating_duration_since(entry.recorded_at) <= COLD_SCOPE_PSI_RETENTION
+        });
+        entries
+            .iter()
+            .map(|entry| ColdScopePsiSample {
+                cpu_avg10: entry.cpu_avg10,
+                io_avg10: entry.io_avg10,
+                elapsed_secs: now
+                    .saturating_duration_since(entry.recorded_at)
+                    .as_secs_f64(),
+            })
+            .collect()
+    }
+
+    fn record_cold_scope_psi(
+        log: &ColdScopePsiLog,
+        cgroup_dir: Option<&Path>,
+        cpu_psi: Option<PsiSomeMetrics>,
+        io_psi: Option<PsiSomeMetrics>,
+        lifetime_secs: f64,
+    ) {
+        let Some(cg) = cgroup_dir else {
+            return;
+        };
+        // Skip scopes that live inside `self_cgroup` (when `self_cgroup != "/"`),
+        // because `self_cgroup`'s own PSI files already aggregate its descendants.
+        let self_cgroup = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|raw| parse_cgroup_v2_path(&raw));
+        if let Some(self_cg) = self_cgroup.as_deref()
+            && let Some(rel) = super::cgroup_rel_path(Path::new("/sys/fs/cgroup"), cg)
+            && is_same_or_descendant_cgroup(&rel, self_cg)
+        {
+            return;
+        }
+        let cpu_avg10 = cpu_psi.map_or(0.0, |m| effective_cold_scope_psi_avg10(m, lifetime_secs));
+        let io_avg10 = io_psi.map_or(0.0, |m| effective_cold_scope_psi_avg10(m, lifetime_secs));
+        if cpu_avg10 <= 0.0 && io_avg10 <= 0.0 {
+            return;
+        }
+        let now = Instant::now();
+        if let Ok(mut entries) = log.lock() {
+            entries.retain(|entry| {
+                now.saturating_duration_since(entry.recorded_at) <= COLD_SCOPE_PSI_RETENTION
+            });
+            entries.push(RecordedColdScopePsi {
+                cpu_avg10,
+                io_avg10,
+                recorded_at: now,
+            });
+        }
+    }
+
+    fn probe_linux(
+        reserved_cores: &[u32],
+        mid_block_cold_scopes: Option<&ColdScopePsiLog>,
+    ) -> HostProbe {
         let before_stat = std::fs::read_to_string("/proc/stat").ok();
         let before_disk = read_disk_io_ms();
         let sample_start = Instant::now();
@@ -550,6 +926,35 @@ mod native {
             .map_or(TransparentHugePagesState::Unknown, |s| {
                 TransparentHugePagesState::parse_linux_sysfs(&s)
             });
+        let self_pid = std::process::id();
+        let self_cgroup = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|raw| parse_cgroup_v2_path(&raw));
+        let active_conflicting_processes = scan_conflicting_processes_in_root(
+            Path::new("/proc"),
+            self_pid,
+            self_cgroup.as_deref(),
+        );
+        let (cpu_psi_some_avg10, io_psi_some_avg10) = if let Some(cold_log) = mid_block_cold_scopes
+        {
+            let recent_cold = snapshot_recent_cold_scopes(cold_log);
+            let now_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|d| d.as_nanos());
+            scope_mid_block_psi_in_root(
+                Path::new("/sys/fs/cgroup"),
+                self_cgroup.as_deref(),
+                self_pid,
+                read_self_effective_uid(),
+                cpu_psi_some_avg10,
+                io_psi_some_avg10,
+                &recent_cold,
+                now_ns,
+            )
+        } else {
+            (cpu_psi_some_avg10, io_psi_some_avg10)
+        };
 
         HostProbe {
             cpu_idle_percent,
@@ -562,7 +967,7 @@ mod native {
             thermal_state,
             reserved_cores_idle_percent,
             thp_state,
-            active_conflicting_processes: Vec::new(),
+            active_conflicting_processes,
         }
     }
 
@@ -610,6 +1015,8 @@ mod native {
         smaps_denied: bool,
         smaps_partial_reason: Option<String>,
         max_processes: u32,
+        last_cpu_psi: Option<PsiSomeMetrics>,
+        last_io_psi: Option<PsiSomeMetrics>,
     }
 
     impl SampleAccumulator {
@@ -871,7 +1278,10 @@ mod native {
         })
     }
 
-    fn run_in_rootless_cgroup(spec: &CommandSpec) -> Result<WorkloadRun, HostError> {
+    fn run_in_rootless_cgroup(
+        spec: &CommandSpec,
+        cold_psi_log: &ColdScopePsiLog,
+    ) -> Result<WorkloadRun, HostError> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
@@ -939,7 +1349,14 @@ mod native {
             }
         });
 
-        finalize_linux_run(&mut guard, &mut acc, started, timed_out, wait_result)
+        finalize_linux_run(
+            &mut guard,
+            &mut acc,
+            started,
+            timed_out,
+            wait_result,
+            cold_psi_log,
+        )
     }
 
     fn finalize_linux_run(
@@ -948,13 +1365,22 @@ mod native {
         started: Instant,
         timed_out: bool,
         wait_result: Option<Result<Instant, std::io::Error>>,
+        cold_psi_log: &ColdScopePsiLog,
     ) -> Result<WorkloadRun, HostError> {
         if timed_out {
             let surviving_children = guard.terminate_tree();
             read_final_cgroup_counters(guard, acc);
+            let wall_seconds = started.elapsed().as_secs_f64();
+            record_cold_scope_psi(
+                cold_psi_log,
+                guard.cgroup_dir.as_deref(),
+                acc.last_cpu_psi,
+                acc.last_io_psi,
+                wall_seconds,
+            );
             return Ok(WorkloadRun {
                 termination: RunTermination::TimedOut,
-                usage: std::mem::take(acc).into_usage(started.elapsed().as_secs_f64()),
+                usage: std::mem::take(acc).into_usage(wall_seconds),
                 surviving_children,
             });
         }
@@ -998,14 +1424,28 @@ mod native {
         } else {
             0
         };
+        let wall_seconds = finished_at.saturating_duration_since(started).as_secs_f64();
+        record_cold_scope_psi(
+            cold_psi_log,
+            guard.cgroup_dir.as_deref(),
+            acc.last_cpu_psi,
+            acc.last_io_psi,
+            wall_seconds,
+        );
         Ok(WorkloadRun {
             termination: RunTermination::Exited {
                 code: status.code(),
             },
-            usage: std::mem::take(acc)
-                .into_usage(finished_at.saturating_duration_since(started).as_secs_f64()),
+            usage: std::mem::take(acc).into_usage(wall_seconds),
             surviving_children,
         })
+    }
+
+    fn update_latest_psi(slot: &mut Option<PsiSomeMetrics>, sample: PsiSomeMetrics) {
+        match slot {
+            Some(prev) if sample.total_usec < prev.total_usec => {}
+            _ => *slot = Some(sample),
+        }
     }
 
     fn read_final_cgroup_counters(guard: &ScopeGuard, acc: &mut SampleAccumulator) {
@@ -1023,6 +1463,16 @@ mod native {
             {
                 acc.cgroup_peak_bytes = Some(acc.cgroup_peak_bytes.map_or(peak, |p| p.max(peak)));
                 acc.peak_memory_bytes = Some(acc.peak_memory_bytes.map_or(peak, |p| p.max(peak)));
+            }
+            if let Ok(raw) = std::fs::read_to_string(cg.join("cpu.pressure"))
+                && let Some(metrics) = parse_psi_some_metrics(&raw)
+            {
+                update_latest_psi(&mut acc.last_cpu_psi, metrics);
+            }
+            if let Ok(raw) = std::fs::read_to_string(cg.join("io.pressure"))
+                && let Some(metrics) = parse_psi_some_metrics(&raw)
+            {
+                update_latest_psi(&mut acc.last_io_psi, metrics);
             }
         }
     }
@@ -1893,6 +2343,353 @@ IpExt: 0 99999
         assert_eq!(
             parse_netstat_listen_overflows("IpExt: Foo\nIpExt: 1\n"),
             None
+        );
+    }
+
+    struct SyntheticProc<'a> {
+        pid: u32,
+        parent_pid: u32,
+        comm: &'a str,
+        state: char,
+        cgroup: &'a str,
+        cmdline: Option<&'a [u8]>,
+    }
+
+    fn write_synthetic_proc(root: &Path, proc_spec: &SyntheticProc<'_>) {
+        let dir = root.join(proc_spec.pid.to_string());
+        std::fs::create_dir_all(&dir).expect("mkdir pid");
+        std::fs::write(
+            dir.join("stat"),
+            format!(
+                "{} ({}) {} {} {} {} 0 -1 0\n",
+                proc_spec.pid,
+                proc_spec.comm,
+                proc_spec.state,
+                proc_spec.parent_pid,
+                proc_spec.pid,
+                proc_spec.pid,
+            ),
+        )
+        .expect("write stat");
+        std::fs::write(dir.join("cgroup"), format!("0::{}\n", proc_spec.cgroup))
+            .expect("write cgroup");
+        if let Some(bytes) = proc_spec.cmdline {
+            std::fs::write(dir.join("cmdline"), bytes).expect("write cmdline");
+        }
+    }
+
+    fn populate_excluded_synthetic_procs(root: &Path, self_pid: u32, self_cg: &str) {
+        let excluded = [
+            SyntheticProc {
+                pid: self_pid,
+                parent_pid: 1,
+                comm: "goodfetch-bench",
+                state: 'R',
+                cgroup: self_cg,
+                cmdline: Some(b"/usr/bin/goodfetch-bench\0compare\0"),
+            },
+            SyntheticProc {
+                pid: 101,
+                parent_pid: self_pid,
+                comm: "playwright",
+                state: 'S',
+                cgroup: "/user.slice/user-1000.slice/other.scope",
+                cmdline: Some(b"/usr/bin/playwright\0test\0"),
+            },
+            SyntheticProc {
+                pid: 102,
+                parent_pid: 1,
+                comm: "cargo",
+                state: 'S',
+                cgroup: "/user.slice/user-1000.slice/session-1.scope/child",
+                cmdline: Some(b"/usr/bin/cargo\0test\0"),
+            },
+            SyntheticProc {
+                pid: 103,
+                parent_pid: 1,
+                comm: "node",
+                state: 'S',
+                cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-warm-100-1-999.scope",
+                cmdline: Some(b"node\0/repo/node_modules/playwright/cli.js\0"),
+            },
+            SyntheticProc {
+                pid: 104,
+                parent_pid: 1,
+                comm: "rustc",
+                state: 'S',
+                cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-bench-100-888.scope",
+                cmdline: Some(b"/usr/bin/rustc\0--version\0"),
+            },
+            SyntheticProc {
+                pid: 105,
+                parent_pid: 1,
+                comm: "cargo",
+                state: 'Z',
+                cgroup: "/user.slice/user-1000.slice/session-2.scope",
+                cmdline: Some(b"/usr/bin/cargo\0build\0"),
+            },
+            SyntheticProc {
+                pid: 106,
+                parent_pid: 2,
+                comm: "kworker/0:1",
+                state: 'I',
+                cgroup: "/",
+                cmdline: Some(b""),
+            },
+            SyntheticProc {
+                pid: 107,
+                parent_pid: 1,
+                comm: "cargo",
+                state: 'R',
+                cgroup: "/user.slice/user-1000.slice/session-2.scope",
+                cmdline: None,
+            },
+            SyntheticProc {
+                pid: 108,
+                parent_pid: 1,
+                comm: "sshd",
+                state: 'S',
+                cgroup: "/system.slice/ssh.service",
+                cmdline: Some(b"/usr/sbin/sshd\0-D\0"),
+            },
+        ];
+        for spec in &excluded {
+            write_synthetic_proc(root, spec);
+        }
+    }
+
+    #[test]
+    fn scans_conflicting_processes_excluding_self_descendants_own_cgroup_and_sibling_scopes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let self_pid = 100u32;
+        let self_cg = "/user.slice/user-1000.slice/session-1.scope";
+        populate_excluded_synthetic_procs(dir.path(), self_pid, self_cg);
+
+        let included = [
+            SyntheticProc {
+                pid: 201,
+                parent_pid: 1,
+                comm: "rustc",
+                state: 'R',
+                cgroup: "/user.slice/user-1000.slice/session-2.scope",
+                cmdline: Some(b"/usr/bin/rustc\0src/lib.rs\0"),
+            },
+            SyntheticProc {
+                pid: 202,
+                parent_pid: 1,
+                comm: "rustc",
+                state: 'R',
+                cgroup: "/user.slice/user-1000.slice/session-2.scope",
+                cmdline: Some(b"/usr/bin/rustc\0src/main.rs\0"),
+            },
+            SyntheticProc {
+                pid: 203,
+                parent_pid: 1,
+                comm: "cargo-nextest",
+                state: 'S',
+                cgroup: "/user.slice/user-1000.slice/session-10.scope",
+                cmdline: Some(b"/usr/bin/cargo-nextest\0run\0"),
+            },
+            SyntheticProc {
+                pid: 204,
+                parent_pid: 1,
+                comm: "node",
+                state: 'S',
+                cgroup: "/user.slice/user-1000.slice/user@1000.service/app.slice/goodfetch-warm-999-1-123.scope",
+                cmdline: Some(b"node\0/repo/node_modules/.bin/playwright\0test\0"),
+            },
+        ];
+        for spec in &included {
+            write_synthetic_proc(dir.path(), spec);
+        }
+
+        let found = scan_conflicting_processes_in_root(dir.path(), self_pid, Some(self_cg));
+        assert_eq!(
+            found,
+            vec![
+                "cargo-nextest".to_owned(),
+                "playwright".to_owned(),
+                "rustc".to_owned(),
+            ]
+        );
+
+        // When self_cgroup is `/`, external conflicting processes in `/` are still detected.
+        write_synthetic_proc(
+            dir.path(),
+            &SyntheticProc {
+                pid: 205,
+                parent_pid: 1,
+                comm: "valgrind",
+                state: 'R',
+                cgroup: "/",
+                cmdline: Some(b"/usr/bin/valgrind\0./app\0"),
+            },
+        );
+        let found_root_cg = scan_conflicting_processes_in_root(dir.path(), self_pid, Some("/"));
+        assert!(found_root_cg.contains(&"valgrind".to_owned()));
+        assert!(found_root_cg.contains(&"cargo".to_owned()));
+        assert!(!found_root_cg.contains(&"goodfetch-bench".to_owned()));
+    }
+
+    fn write_psi_pair(dir: &Path, cpu_psi: &str, io_psi: &str) {
+        std::fs::create_dir_all(dir).expect("mkdir cgroup dir");
+        std::fs::write(dir.join("cpu.pressure"), cpu_psi).expect("write cpu.pressure");
+        std::fs::write(dir.join("io.pressure"), io_psi).expect("write io.pressure");
+    }
+
+    #[test]
+    fn scopes_mid_block_cpu_and_io_psi_away_from_own_cgroup_live_warm_and_recent_cold_scopes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let self_pid = 4242u32;
+        let self_cg = "/user.slice/user-1000.slice/session-7.scope";
+        let now_ns = 1_700_000_010_000_000_000u128;
+        let warm_stamp_ns = now_ns - 1_000_000_000;
+
+        write_psi_pair(
+            &dir.path()
+                .join("user.slice/user-1000.slice/session-7.scope"),
+            "some avg10=0.40 avg60=0.10 avg300=0.05 total=99999999\n",
+            "some avg10=0.30 avg60=0.10 avg300=0.05 total=99999999\n",
+        );
+        let app_slice = dir
+            .path()
+            .join("user.slice/user-1000.slice/user@1000.service/app.slice");
+        write_psi_pair(
+            &app_slice.join(format!("goodfetch-warm-{self_pid}-1-{warm_stamp_ns}.scope")),
+            "some avg10=2.60 avg60=0.80 avg300=0.20 total=200000\n",
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=300000\n",
+        );
+        write_psi_pair(
+            &app_slice.join(format!("goodfetch-warm-9999-1-{warm_stamp_ns}.scope")),
+            "some avg10=5.00 avg60=2.00 avg300=1.00 total=500000\n",
+            "some avg10=4.50 avg60=2.00 avg300=1.00 total=450000\n",
+        );
+
+        let recent_cold = [ColdScopePsiSample {
+            cpu_avg10: 0.50,
+            io_avg10: 1.50,
+            elapsed_secs: 0.0,
+        }];
+        let (scoped_cpu, scoped_io) = scope_mid_block_psi_in_root(
+            dir.path(),
+            Some(self_cg),
+            self_pid,
+            Some(1000),
+            Some(3.50),
+            Some(4.79),
+            &recent_cold,
+            Some(now_ns),
+        );
+        assert!(scoped_cpu.expect("scoped cpu") <= 0.01);
+        assert!(scoped_io.expect("scoped io") <= 0.01);
+
+        let (ext_cpu, ext_io) = scope_mid_block_psi_in_root(
+            dir.path(),
+            Some(self_cg),
+            self_pid,
+            Some(1000),
+            Some(7.00),
+            Some(8.30),
+            &recent_cold,
+            Some(now_ns),
+        );
+        assert!((ext_cpu.expect("ext cpu") - 3.50).abs() < 1e-6);
+        assert!((ext_io.expect("ext io") - 3.50).abs() < 1e-6);
+
+        // Root self_cgroup `/` must never subtract `/sys/fs/cgroup/{cpu,io}.pressure`.
+        write_psi_pair(
+            dir.path(),
+            "some avg10=9.00 avg60=9.00 avg300=9.00 total=900000\n",
+            "some avg10=9.00 avg60=9.00 avg300=9.00 total=900000\n",
+        );
+        let (root_cpu, root_io) = scope_mid_block_psi_in_root(
+            dir.path(),
+            Some("/"),
+            self_pid,
+            Some(1000),
+            Some(7.00),
+            Some(8.30),
+            &[],
+            Some(now_ns),
+        );
+        assert!((root_cpu.expect("root cpu") - 4.40).abs() < 1e-6);
+        assert!((root_io.expect("root io") - 5.30).abs() < 1e-6);
+
+        let decayed_cold = [ColdScopePsiSample {
+            cpu_avg10: 0.0,
+            io_avg10: 4.0,
+            elapsed_secs: 20.0,
+        }];
+        let (_, decayed_io) = scope_mid_block_psi_in_root(
+            dir.path(),
+            Some(self_cg),
+            self_pid,
+            Some(1000),
+            Some(0.0),
+            Some(6.50),
+            &decayed_cold,
+            Some(now_ns),
+        );
+        assert!(decayed_io.expect("decayed io") > 2.5);
+    }
+
+    #[test]
+    fn scope_mid_block_psi_does_not_double_count_persistent_leaf_under_self_cgroup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let self_pid = 777u32;
+        let self_cg = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let now_ns = 1_700_000_010_000_000_000u128;
+
+        // `self_cgroup` itself IS `app.slice`, and a persistent leaf scope sits directly under it.
+        // In Linux cgroup v2, `app.slice/{cpu,io}.pressure` already aggregates child scopes.
+        let app_slice = dir
+            .path()
+            .join("user.slice/user-1000.slice/user@1000.service/app.slice");
+        let child_scope = app_slice.join(format!(
+            "goodfetch-bench-{self_pid}-{}",
+            now_ns - 500_000_000
+        ));
+        std::fs::create_dir_all(&child_scope).expect("mkdir child_scope");
+        std::fs::write(
+            app_slice.join("cpu.pressure"),
+            "some avg10=2.00 avg60=1.00 avg300=0.50 total=200000\n",
+        )
+        .expect("write parent cpu");
+        std::fs::write(
+            app_slice.join("io.pressure"),
+            "some avg10=2.00 avg60=1.00 avg300=0.50 total=200000\n",
+        )
+        .expect("write parent io");
+        std::fs::write(
+            child_scope.join("cpu.pressure"),
+            "some avg10=2.00 avg60=1.00 avg300=0.50 total=200000\n",
+        )
+        .expect("write child cpu");
+        std::fs::write(
+            child_scope.join("io.pressure"),
+            "some avg10=2.00 avg60=1.00 avg300=0.50 total=200000\n",
+        )
+        .expect("write child io");
+
+        // Host has 4.50% (2.00% own + 2.50% external). If child_scope were double-counted,
+        // remaining would wrongly drop to 0.50% (<= 2.00%) and miss the external spike!
+        let (cpu, io) = scope_mid_block_psi_in_root(
+            dir.path(),
+            Some(self_cg),
+            self_pid,
+            Some(1000),
+            Some(4.50),
+            Some(4.50),
+            &[],
+            Some(now_ns),
+        );
+        assert!(
+            (cpu.expect("cpu") - 2.50).abs() < 1e-6,
+            "child under self_cgroup must not be double-counted on CPU PSI, got {cpu:?}"
+        );
+        assert!(
+            (io.expect("io") - 2.50).abs() < 1e-6,
+            "child under self_cgroup must not be double-counted on IO PSI, got {io:?}"
         );
     }
 }

@@ -1439,14 +1439,17 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                     let is_mid_or_post =
                         mid_checkpoint == Some(done_in_block) || done_in_block == order.len();
                     if is_mid_or_post {
-                        let probe =
-                            match probe_for_class(backend, execution_class, &req.quiet_cores) {
-                                Ok(probe) => probe,
-                                Err(err) => {
-                                    close_warm_sessions(warm_sessions);
-                                    return Err(MicroError::Host(err));
-                                }
-                            };
+                        let probe = match probe_mid_block_for_class(
+                            backend,
+                            execution_class,
+                            &req.quiet_cores,
+                        ) {
+                            Ok(probe) => probe,
+                            Err(err) => {
+                                close_warm_sessions(warm_sessions);
+                                return Err(MicroError::Host(err));
+                            }
+                        };
                         last_host_probe = Some(probe.clone());
                         if let Err(boxed) = evaluate_mid_block_breach(
                             &probe,
@@ -1721,6 +1724,18 @@ fn probe_for_class(
         backend.probe_reserved_cores(quiet_cores)
     } else {
         backend.probe()
+    }
+}
+
+fn probe_mid_block_for_class(
+    backend: &dyn HostBackend,
+    execution_class: ExecutionClass,
+    quiet_cores: &[u32],
+) -> Result<HostProbe, HostError> {
+    if execution_class == ExecutionClass::DevIsolated {
+        backend.probe_mid_block(quiet_cores)
+    } else {
+        backend.probe_mid_block(&[])
     }
 }
 
@@ -5995,6 +6010,107 @@ done\n",
                 }),
             "reusing identical shipped binary across Base and Peak must fail closed even with declared_shared_binary: {:?}",
             cross_axis_audit.violations
+        );
+    }
+
+    #[test]
+    fn compare_uses_host_wide_probe_at_block_start_and_scoped_probe_mid_block() {
+        struct SplitProbeBackend {
+            host_wide: std::sync::atomic::AtomicUsize,
+            mid_block: std::sync::atomic::AtomicUsize,
+            reserved: std::sync::atomic::AtomicUsize,
+        }
+
+        impl HostBackend for SplitProbeBackend {
+            fn capabilities(&self) -> crate::types::HostCapabilities {
+                MockCompareBackend::new(Vec::new()).capabilities()
+            }
+
+            fn probe(&self) -> Result<crate::types::HostProbe, crate::types::HostError> {
+                self.host_wide
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut p = MockCompareBackend::quiet_probe();
+                p.io_psi_some_avg10 = Some(3.8);
+                p.cpu_psi_some_avg10 = Some(2.9);
+                Ok(p)
+            }
+
+            fn probe_reserved_cores(
+                &self,
+                _reserved_cores: &[u32],
+            ) -> Result<crate::types::HostProbe, crate::types::HostError> {
+                self.reserved
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(MockCompareBackend::quiet_probe())
+            }
+
+            fn probe_mid_block(
+                &self,
+                _reserved_cores: &[u32],
+            ) -> Result<crate::types::HostProbe, crate::types::HostError> {
+                self.mid_block
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut p = MockCompareBackend::quiet_probe();
+                p.io_psi_some_avg10 = Some(0.0);
+                p.cpu_psi_some_avg10 = Some(0.0);
+                Ok(p)
+            }
+
+            fn build_identity(
+                &self,
+                ctx: &IdentityContext,
+            ) -> Result<HostIdentity, crate::types::HostError> {
+                MockCompareBackend::new(Vec::new()).build_identity(ctx)
+            }
+
+            fn prepare_page_cache(
+                &self,
+                _executable: &Path,
+                _mode: PageCacheMode,
+            ) -> Result<(), crate::types::HostError> {
+                Ok(())
+            }
+
+            fn run_workload(
+                &self,
+                spec: &crate::types::CommandSpec,
+            ) -> Result<crate::types::WorkloadRun, crate::types::HostError> {
+                MockCompareBackend::new(Vec::new()).run_workload(spec)
+            }
+        }
+
+        let backend = SplitProbeBackend {
+            host_wide: std::sync::atomic::AtomicUsize::new(0),
+            mid_block: std::sync::atomic::AtomicUsize::new(0),
+            reserved: std::sync::atomic::AtomicUsize::new(0),
+        };
+
+        let block_start =
+            probe_for_class(&backend, ExecutionClass::StrictExclusive, &[]).expect("block start");
+        assert_eq!(block_start.io_psi_some_avg10, Some(3.8));
+        assert_eq!(block_start.cpu_psi_some_avg10, Some(2.9));
+
+        let mid_block = probe_mid_block_for_class(&backend, ExecutionClass::StrictExclusive, &[])
+            .expect("mid block");
+        assert_eq!(mid_block.io_psi_some_avg10, Some(0.0));
+        assert_eq!(mid_block.cpu_psi_some_avg10, Some(0.0));
+
+        let _dev_start =
+            probe_for_class(&backend, ExecutionClass::DevIsolated, &[0, 1]).expect("dev start");
+        let _dev_mid = probe_mid_block_for_class(&backend, ExecutionClass::DevIsolated, &[0, 1])
+            .expect("dev mid");
+
+        assert_eq!(
+            backend.host_wide.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            backend.reserved.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            backend.mid_block.load(std::sync::atomic::Ordering::SeqCst),
+            2
         );
     }
 }

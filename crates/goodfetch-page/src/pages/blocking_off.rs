@@ -209,6 +209,21 @@ impl Pages {
                         consent_observed,
                     })
                 } else {
+                    if let ConsentObserved::Detected {
+                        loader: detected_loader,
+                    } = consent_observed
+                    {
+                        let walls = page.owner.consent_walls();
+                        match detected_loader.as_deref() {
+                            Some(consent_loader) => walls.detected_for(consent_loader),
+                            None => walls.detected(),
+                        }
+                        let (_, limit) = &page.action_timeout;
+                        let _ = walls.verdict(*limit, page.clock).await;
+                    } else if page.owner.consent_walls().pending() {
+                        let (_, limit) = &page.action_timeout;
+                        let _ = page.owner.consent_walls().verdict(*limit, page.clock).await;
+                    }
                     recovery::flush_deferred_provenance(&page.run, page_id, Some(&retry_loader))
                         .await;
                     Ok(ChallengeRetryResult::NotCleared {
@@ -352,6 +367,9 @@ impl Pages {
             consent_observed,
             ..
         } = *retried;
+        if judged.is_err() || block.is_some() {
+            recovery::flush_deferred_provenance(&page.run, page_id, Some(&retry_loader)).await;
+        }
         judged?;
         if let Some(block) = block {
             let received = self

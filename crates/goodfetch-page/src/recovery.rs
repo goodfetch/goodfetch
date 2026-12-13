@@ -367,6 +367,12 @@ impl NavigationRead {
             .is_some_and(|stands| stands != "none")
     }
 
+    /// Updates the navigation's browser `loaderId` when `reclassify_replaced_document`
+    /// advances the judged response to a replacement document load.
+    pub(crate) fn set_loader(&mut self, loader: String) {
+        self.loader = loader;
+    }
+
     /// Takes the decoded document encoding (`document.characterSet`) read
     /// inside the composed read, if requested and available.
     pub(crate) fn take_encoding(&mut self) -> Option<String> {
@@ -610,7 +616,7 @@ async fn by_built_in(
     } else {
         holds_login && detected.ran && detected.read.password
     };
-    let consent_detected = detected.consent_detected();
+    let consent_detected = detected.consent_detected() || judging.owner.consent_walls().pending();
     let key = NavigationKey::new(judging.page_id.clone(), detected.loader);
     let deferred = DeferredOrdinary {
         session_id: judging.session.0.clone(),

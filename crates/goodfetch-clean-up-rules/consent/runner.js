@@ -121,11 +121,17 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   // The invisible style sheet the engine keeps for this document: pre-hiding
   // while a prompt is being looked for, and every rule that hides one.
   const hiding = { prehide: "", pending: "", rules: new Map(), synced: "" };
-  const sync = async () => {
+  let syncing = Promise.resolve();
+  const sync = () => {
     const text = [hiding.prehide, ...hiding.rules.values()].filter(Boolean).join("\n");
-    if (text === hiding.synced) return;
+    if (text === hiding.synced) return syncing;
     hiding.synced = text;
-    await request({ kind: "sheet", text });
+    const sent = request({ kind: "sheet", text });
+    syncing = Promise.all([syncing, sent]).then(
+      () => undefined,
+      () => undefined,
+    );
+    return sent;
   };
   const hide = (key, rule) => {
     hiding.rules.set(key, rule);
@@ -192,6 +198,17 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
   };
   HTMLElement.prototype.click = function click() {
     void trusted(this);
+  };
+  // Drains any fire-and-forget trusted clicks or hiding-sheet syncs begun
+  // during a rule step so binding messages and engine witnesses settle before
+  // reporting an outcome.
+  const settlePending = async () => {
+    for (;;) {
+      const clickDone = clicking;
+      const syncDone = syncing;
+      await Promise.all([clickDone.catch(() => false), syncDone.catch(() => undefined)]);
+      if (clickDone === clicking && syncDone === syncing) return;
+    }
   };
 
   // The `autoconsent-*` elements autoconsent's code writes are never put in
@@ -360,13 +377,19 @@ function runner({ autoconsent, heuristics, rules, worlds }) {
           }
           break;
         case "optOutResult":
-          acting = false;
           if (!message.result) {
+            await settlePending();
+            if (generation !== passes) return;
+            acting = false;
             report({ action: "failed", rule: message.cmp });
             fallBack();
+          } else {
+            acting = false;
           }
           break;
         case "autoconsentDone":
+          await settlePending();
+          if (generation !== passes) return;
           acting = false;
           report({ action: message.isCosmetic ? "hidden" : "refused", rule: message.cmp });
           settle();

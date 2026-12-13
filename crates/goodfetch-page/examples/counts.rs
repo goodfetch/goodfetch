@@ -1332,15 +1332,14 @@ fn provenance_q4_checked(cell: &Counted, planted: Option<&str>) {
         witnessed.len(),
         usize::from(expects_consent_action),
     );
-    verify_records_q4(&summary.by_navigation, |key, _| {
-        witnessed.contains(&key.loader_id)
-    })
-    .unwrap_or_else(|violations| {
-        panic!(
-            "the cell {} violated ADR 0140 Q4 per-navigation Provenance bounds: {violations:?}",
-            cell.name
-        )
-    });
+    verify_records_q4(&summary.by_navigation, |key, _| witnessed.contains(key)).unwrap_or_else(
+        |violations| {
+            panic!(
+                "the cell {} violated ADR 0140 Q4 per-navigation Provenance bounds: {violations:?}",
+                cell.name
+            )
+        },
+    );
     if planted != Some(Row::NavigationProvenanceEntries.name()) {
         let counted = session.work.read(Row::NavigationProvenanceEntries);
         assert_eq!(

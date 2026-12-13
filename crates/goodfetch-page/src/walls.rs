@@ -229,8 +229,7 @@ pub(crate) async fn handle_detected_wall<F, Fut>(
     let policy = WallPolicy::of(settings);
     if !policy.is_allowed(&domain) {
         let mode = policy.on_wall_for(&domain);
-        trace::provenance(
-            &ctx.run.trace,
+        trace::provenance_with(&ctx.run.trace, || {
             json!({
                 "action": "left",
                 "page_id": ctx.page_id,
@@ -242,8 +241,8 @@ pub(crate) async fn handle_detected_wall<F, Fut>(
                     OnWall::Report => "report",
                     OnWall::Ask => "ask",
                 },
-            }),
-        )
+            })
+        })
         .await;
         if mode == OnWall::Ask {
             ctx.owner.put_wall_ask(WallAsk {
@@ -265,8 +264,7 @@ pub(crate) async fn handle_detected_wall<F, Fut>(
     }
 
     let marker = WallMarker { kind, vendor: None };
-    trace::provenance(
-        &ctx.run.trace,
+    trace::provenance_with(&ctx.run.trace, || {
         json!({
             "action": "wall_allowance",
             "page_id": ctx.page_id,
@@ -275,8 +273,8 @@ pub(crate) async fn handle_detected_wall<F, Fut>(
             "domain": domain,
             "wall": marker,
             "actions": actions,
-        }),
-    )
+        })
+    })
     .await;
 
     if ctx.run.walls.mark_audited(&domain) {
@@ -331,8 +329,7 @@ async fn attempt_refetch<F, Fut>(
             .walls
             .try_begin_refetch(&response.url, domain, ctx.session, eligibility)
     {
-        trace::provenance(
-            &ctx.run.trace,
+        trace::provenance_with(&ctx.run.trace, || {
             json!({
                 "action": "refetch_skipped",
                 "page_id": ctx.page_id,
@@ -340,8 +337,8 @@ async fn attempt_refetch<F, Fut>(
                 "url": response.url,
                 "domain": domain,
                 "reason": reason.as_str(),
-            }),
-        )
+            })
+        })
         .await;
         return;
     }
@@ -426,8 +423,7 @@ async fn record_refetched_provenance(
     domain: &str,
     kind: WallKind,
 ) {
-    trace::provenance(
-        &ctx.run.trace,
+    trace::provenance_with(&ctx.run.trace, || {
         json!({
             "action": "refetched_without_site_data",
             "page_id": ctx.page_id,
@@ -435,8 +431,8 @@ async fn record_refetched_provenance(
             "url": url,
             "domain": domain,
             "wall": WallMarker { kind, vendor: None },
-        }),
-    )
+        })
+    })
     .await;
 }
 
@@ -495,8 +491,7 @@ pub(crate) async fn record_refetch_stop(
     cause: &str,
 ) {
     run.walls.mark_stopped(domain);
-    trace::provenance(
-        &run.trace,
+    trace::provenance_with(&run.trace, || {
         json!({
             "action": "refetch_stopped",
             "page_id": page_id,
@@ -504,8 +499,8 @@ pub(crate) async fn record_refetch_stop(
             "url": url,
             "domain": domain,
             "cause": cause,
-        }),
-    )
+        })
+    })
     .await;
     let _ = run
         .engine

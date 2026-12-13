@@ -55,6 +55,7 @@ mod frames;
 pub(crate) mod gpc;
 mod messages;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,7 +83,7 @@ use crate::cdp::{CdpPage, ConsentEvent, ConsentEvents, NotTaken, TargetSession};
 use crate::consent_walls::{Approval, Wall, Walls};
 use crate::gesture_order::PointerAsks;
 use crate::guard::{self, Element, Readiness};
-use crate::hiding::{Part, Sheets};
+use crate::hiding::Sheets;
 use crate::interception::{ConsentHandling, domain_key};
 use crate::navigation_provenance::{
     ConsentOutcomeKind, ConsentVerification, NavigationProvenance, ProvenanceActor,
@@ -207,6 +208,7 @@ impl Consent {
             audit: run.audit,
             accepted_consent: run.accepted_consent,
             navigation_provenance: run.navigation_provenance,
+            in_flight: Arc::new(crate::sync::Mutex::new(InFlightAnswers::default())),
             pending_accept_snapshot: Mutex::new(None),
             runner: Arc::clone(runner),
             frames: Mutex::owned(
@@ -274,6 +276,10 @@ struct Shared {
     accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
     /// Canonical per-navigation C4 Provenance ledger (ADR 0140 Q4; spec #4751).
     navigation_provenance: NavigationProvenance,
+    /// In-flight spawned `answer` tasks per `(session, frame_id)` so
+    /// `Message::Outcome` drains pending fire-and-forget `Sheet`/`Click`/`Eval`
+    /// witnesses before recording Provenance.
+    in_flight: Arc<crate::sync::Mutex<InFlightAnswers>>,
     /// Pre-acceptance cookies and `localStorage` snapshot captured right before
     /// answering `"accept"` to a consent wall, diffed once `Action::Accepted`
     /// arrives (#2380).
@@ -437,6 +443,74 @@ async fn react(shared: &Arc<Shared>, session: &TargetSession, event: ConsentEven
     }
 }
 
+/// Tracks in-flight spawned `answer` tasks per `(TargetSession, FrameId)` so
+/// an inline `Message::Outcome` drains fire-and-forget `Sheet`, `Click`, or
+/// `Eval` witnesses before recording Provenance.
+#[derive(Default)]
+struct InFlightAnswers {
+    by_frame: BTreeMap<(TargetSession, String), (usize, watch::Sender<usize>)>,
+    next_sheet_order: u64,
+}
+
+struct InFlightGuard {
+    in_flight: Arc<crate::sync::Mutex<InFlightAnswers>>,
+    key: (TargetSession, String),
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(mut guard) = self.in_flight.lock_on_drop()
+            && let Some((count, tx)) = guard.by_frame.get_mut(&self.key)
+        {
+            *count = count.saturating_sub(1);
+            let next = *count;
+            let _ = tx.send(next);
+            if next == 0 {
+                guard.by_frame.remove(&self.key);
+            }
+        }
+    }
+}
+
+fn begin_in_flight(shared: &Shared, frame: &Frame, is_sheet: bool) -> (InFlightGuard, Option<u64>) {
+    let key = (frame.session.clone(), frame.id.clone());
+    let mut guard = shared.in_flight.lock();
+    let sheet_order = is_sheet.then(|| {
+        guard.next_sheet_order = guard.next_sheet_order.saturating_add(1);
+        guard.next_sheet_order
+    });
+    if let Some((count, tx)) = guard.by_frame.get_mut(&key) {
+        *count += 1;
+        let _ = tx.send(*count);
+    } else {
+        let (tx, _) = watch::channel(1);
+        guard.by_frame.insert(key.clone(), (1, tx));
+    }
+    drop(guard);
+    (
+        InFlightGuard {
+            in_flight: Arc::clone(&shared.in_flight),
+            key,
+        },
+        sheet_order,
+    )
+}
+
+async fn drain_in_flight(shared: &Shared, frame: &Frame) {
+    let key = (frame.session.clone(), frame.id.clone());
+    let rx = {
+        let guard = shared.in_flight.lock();
+        guard
+            .by_frame
+            .get(&key)
+            .filter(|(count, _)| *count > 0)
+            .map(|(_, tx)| tx.subscribe())
+    };
+    if let Some(mut rx) = rx {
+        let _ = rx.wait_for(|&count| count == 0).await;
+    }
+}
+
 /// Takes the message `payload` the runner sent from the world whose
 /// context is `context` on `session`.
 async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, payload: &str) {
@@ -455,6 +529,10 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             first_pass(shared, &frame, &message).await;
         }
         Message::Outcome(outcome) => {
+            // Wait for any fire-and-forget `Sheet`/`Click`/`Eval` answer task
+            // already spawned for this frame so its witness is recorded before
+            // `recorded()` decides the C4 slot.
+            drain_in_flight(shared, &frame).await;
             if outcome.action == Action::Wall {
                 left_wall(shared, &frame, &outcome).await;
             }
@@ -462,13 +540,15 @@ async fn called(shared: &Arc<Shared>, session: &TargetSession, context: i64, pay
             recorded(shared, &frame, &outcome).await;
         }
         message => {
+            let is_sheet = matches!(message, Message::Sheet { .. });
+            let (guard, sheet_order) = begin_in_flight(shared, &frame, is_sheet);
             let shared = Arc::clone(shared);
             let stopping = shared.identity.owner().child_token();
             shared.identity.clone().spawn(async move {
                 tokio::select! {
                     biased;
                     () = stopping.cancelled() => {}
-                    () = answer(&shared, &frame, message) => {}
+                    () = answer(&shared, &frame, message, sheet_order, guard) => {}
                 }
             });
         }
@@ -555,7 +635,13 @@ async fn begin(shared: &Shared, session: &TargetSession, frame: &str, loader: &s
 }
 
 /// Carries out `message` of the runner in `frame`, and answers it.
-async fn answer(shared: &Shared, frame: &Frame, message: Message) {
+async fn answer(
+    shared: &Shared,
+    frame: &Frame,
+    message: Message,
+    sheet_order: Option<u64>,
+    in_flight: InFlightGuard,
+) {
     let (id, value) = match message {
         Message::Click { id, handle } => {
             let landed = shared.answering && click(shared, frame, handle).await;
@@ -588,13 +674,15 @@ async fn answer(shared: &Shared, frame: &Frame, message: Message) {
             // A sheet for a document that went is never written into the
             // frame's next one.
             if current(shared, frame).await {
-                let final_hide = shared.answering && is_final_hide_sheet(&text);
+                let requested_final_hide = is_final_hide_sheet(&text);
                 match shared
                     .sheets
-                    .set((&frame.session, &frame.id), Part::Consent, text, None)
+                    .set_consent((&frame.session, &frame.id), text, sheet_order)
                     .await
                 {
-                    Ok(()) if final_hide => {
+                    Ok(Some(written_consent))
+                        if shared.answering && is_final_hide_sheet(&written_consent) =>
+                    {
                         shared.navigation_provenance.record_witness(
                             &frame.navigation,
                             RunnerInterventionWitness::EffectiveFinalHide {
@@ -602,7 +690,18 @@ async fn answer(shared: &Shared, frame: &Frame, message: Message) {
                             },
                         );
                     }
-                    Ok(()) => {}
+                    Ok(Some(_)) => {
+                        shared
+                            .navigation_provenance
+                            .revoke_final_hide(&frame.navigation, &frame.id);
+                    }
+                    Ok(None) => {
+                        if !requested_final_hide {
+                            shared
+                                .navigation_provenance
+                                .revoke_final_hide(&frame.navigation, &frame.id);
+                        }
+                    }
                     Err(failure) => {
                         tracing::debug!(%failure, "the Consent prompt runner's hiding sheet was not set");
                     }
@@ -620,6 +719,10 @@ async fn answer(shared: &Shared, frame: &Frame, message: Message) {
         }
         Message::Outcome(_) | Message::Detected | Message::Settled => return,
     };
+    // Witness recording for this message is complete; release the barrier
+    // before sending the JS reply so a queued `Message::Outcome` proceeds
+    // immediately without waiting on the JS round-trip.
+    drop(in_flight);
     let _ = shared
         .driver
         .call_in(
@@ -803,6 +906,9 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
         if let Some(rule) = wall_rule {
             entry["cause"] = json!(goodfetch_protocol::block::BlockCause::ConsentRequired);
             entry["block_rule"] = json!(rule);
+        }
+        if let Some(prefs) = &decision.site_preferences {
+            entry["site_preferences"] = json!(prefs);
         }
         entry
     })

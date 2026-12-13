@@ -16,9 +16,15 @@
 //!   consent evidence and granting no extra C4 allowance,
 //! - optional Site preferences metadata (`#4063`) coordinated on the ordinary
 //!   entry without emitting a duplicate event.
+//!
+//! Size: one concern — the canonical per-navigation C4 Provenance ledger
+//! (`NavigationKey`, witness & outcome types, bounded per-Run `Ledger`,
+//! Q4 verifier, JSONL parser, and CSS/snippet classifiers), kept together so
+//! slot accounting and witness validation share one source of truth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use goodfetch_protocol::page::PageId;
@@ -84,6 +90,15 @@ pub enum RunnerInterventionWitness {
 }
 
 impl RunnerInterventionWitness {
+    /// The frame where this intervention witness occurred.
+    pub fn frame_id(&self) -> &str {
+        match self {
+            Self::DeliveredInput { frame_id }
+            | Self::VendorStateChange { frame_id, .. }
+            | Self::EffectiveFinalHide { frame_id } => frame_id,
+        }
+    }
+
     /// Whether this witness proves a visitor's consent choice (as opposed to
     /// merely hiding a readable notice without answering).
     pub const fn can_prove_visitor_choice(&self) -> bool {
@@ -281,12 +296,15 @@ impl NavigationRecord {
 
     /// Whether the runner's evidence on this navigation proves a visitor's
     /// consent choice. Always `false` when only `EffectiveFinalHide` occurred
-    /// or no `Refused`/`Accepted` outcome was backed by a choice witness.
+    /// or no `Refused`/`Accepted` outcome was backed by a choice witness in
+    /// the same frame.
     pub fn proves_visitor_choice(&self) -> bool {
-        self.witnesses
-            .iter()
-            .any(RunnerInterventionWitness::can_prove_visitor_choice)
-            && self.outcomes.iter().any(|o| o.proves_visitor_choice)
+        self.outcomes.iter().any(|outcome| {
+            outcome.proves_visitor_choice
+                && self.witnesses.iter().any(|witness| {
+                    witness.frame_id() == outcome.frame_id && witness.can_prove_visitor_choice()
+                })
+        })
     }
 
     /// Validates this navigation against ADR 0140 Q4 using `independent_acted`
@@ -340,7 +358,11 @@ impl NavigationRecord {
 
 /// Violation of ADR 0140 Q4's per-navigation Provenance bounds on one
 /// navigation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "Q4 violation on navigation {key}: {reason} (ordinary={ordinary_entries}, consent_extra={consent_extra_entries}, consent_acted={consent_acted})"
+)]
+#[non_exhaustive]
 pub struct Q4Violation {
     /// The offending navigation key.
     pub key: NavigationKey,
@@ -353,22 +375,6 @@ pub struct Q4Violation {
     /// Human-readable reason.
     pub reason: String,
 }
-
-impl fmt::Display for Q4Violation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Q4 violation on navigation {}: {} (ordinary={}, consent_extra={}, consent_acted={})",
-            self.key,
-            self.reason,
-            self.ordinary_entries,
-            self.consent_extra_entries,
-            self.consent_acted
-        )
-    }
-}
-
-impl std::error::Error for Q4Violation {}
 
 /// Outcome of requesting a C4 Provenance emission slot from
 /// [`NavigationProvenance`] for a runner consent outcome.
@@ -386,6 +392,130 @@ pub struct ConsentEmissionDecision {
     /// Snapshot of all ordered outcomes recorded so far on this navigation
     /// (including this one), preserving e.g. `Failed` -> `Hidden`.
     pub ordered_outcomes: Vec<ConsentOutcomeRecord>,
+    /// Optional Site preferences metadata (`#4063`) carried forward when this
+    /// consent outcome claims [`ProvenanceSlot::Ordinary`].
+    pub site_preferences: Option<SitePreferencesNote>,
+}
+
+/// Maximum per-navigation provenance records retained concurrently for a
+/// single open Page before oldest settled navigations are evicted (ADR 0040).
+/// Keeps active and recent navigations alive for late prompts while bounding
+/// memory on long-lived pages.
+const MAX_RECORDS_PER_PAGE: usize = 32;
+
+/// Maximum per-navigation provenance records retained concurrently across an
+/// entire Run before oldest settled navigations are evicted (ADR 0040).
+const MAX_RECORDS_PER_RUN: usize = 4096;
+
+#[derive(Clone, Debug)]
+struct LedgerEntry {
+    last_touched: u64,
+    record: NavigationRecord,
+}
+
+#[derive(Default)]
+struct Ledger {
+    records: BTreeMap<NavigationKey, LedgerEntry>,
+    order: VecDeque<(u64, NavigationKey)>,
+    next_seq: u64,
+}
+
+impl Ledger {
+    fn touch_or_insert(&mut self, key: &NavigationKey) -> &mut NavigationRecord {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        if self.records.contains_key(key) {
+            let entry = self
+                .records
+                .get_mut(key)
+                .expect("invariant: checked key presence");
+            entry.last_touched = seq;
+            return &mut entry.record;
+        }
+        self.records.insert(
+            key.clone(),
+            LedgerEntry {
+                last_touched: seq,
+                record: NavigationRecord::default(),
+            },
+        );
+        self.order.push_back((seq, key.clone()));
+        self.evict_page_excess(&key.page_id, key);
+        self.evict_run_excess(key);
+        &mut self
+            .records
+            .get_mut(key)
+            .expect("invariant: just inserted key")
+            .record
+    }
+
+    fn evict_page_excess(&mut self, page_id: &PageId, keep: &NavigationKey) {
+        let start = NavigationKey::new(page_id.clone(), String::new());
+        let mut count = 0usize;
+        let mut oldest_settled: Option<(u64, NavigationKey)> = None;
+        let mut oldest_any: Option<(u64, NavigationKey)> = None;
+        for (k, entry) in self
+            .records
+            .range((Bound::Included(start), Bound::Unbounded))
+        {
+            if &k.page_id != page_id {
+                break;
+            }
+            count += 1;
+            if k == keep {
+                continue;
+            }
+            if entry.record.pending_ordinary.is_none()
+                && oldest_settled
+                    .as_ref()
+                    .is_none_or(|(seq, _)| entry.last_touched < *seq)
+            {
+                oldest_settled = Some((entry.last_touched, k.clone()));
+            }
+            if oldest_any
+                .as_ref()
+                .is_none_or(|(seq, _)| entry.last_touched < *seq)
+            {
+                oldest_any = Some((entry.last_touched, k.clone()));
+            }
+        }
+        if count > MAX_RECORDS_PER_PAGE
+            && let Some((_, victim)) = oldest_settled.or(oldest_any)
+        {
+            self.records.remove(&victim);
+        }
+    }
+
+    fn evict_run_excess(&mut self, keep: &NavigationKey) {
+        while self.records.len() > MAX_RECORDS_PER_RUN {
+            let Some((_, candidate)) = self.order.pop_front() else {
+                break;
+            };
+            if &candidate == keep || !self.records.contains_key(&candidate) {
+                continue;
+            }
+            self.records.remove(&candidate);
+        }
+        if self.order.len() > self.records.len().saturating_mul(2).max(64) {
+            self.order.retain(|(_, k)| self.records.contains_key(k));
+        }
+    }
+
+    fn prune_page(&mut self, page_id: &PageId) {
+        let start = NavigationKey::new(page_id.clone(), String::new());
+        let victims: Vec<NavigationKey> = self
+            .records
+            .range((Bound::Included(start), Bound::Unbounded))
+            .take_while(|(k, _)| &k.page_id == page_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for victim in victims {
+            self.records.remove(&victim);
+        }
+        if self.order.len() > self.records.len().saturating_mul(2).max(64) {
+            self.order.retain(|(_, k)| self.records.contains_key(k));
+        }
+    }
 }
 
 /// Canonical per-Run owner of C4 Provenance accounting across all navigations
@@ -393,14 +523,14 @@ pub struct ConsentEmissionDecision {
 /// state.
 #[derive(Clone, Default)]
 pub struct NavigationProvenance {
-    records: Arc<Mutex<BTreeMap<NavigationKey, NavigationRecord>>>,
+    ledger: Arc<Mutex<Ledger>>,
 }
 
 impl fmt::Debug for NavigationProvenance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let guard = self.records.lock();
+        let guard = self.ledger.lock();
         f.debug_struct("NavigationProvenance")
-            .field("navigations", &guard.len())
+            .field("navigations", &guard.records.len())
             .finish()
     }
 }
@@ -411,22 +541,42 @@ impl NavigationProvenance {
         Self::default()
     }
 
+    /// Prunes all navigation provenance records belonging to `page_id` once
+    /// the Page closes or is released back to the spare pool.
+    pub fn prune_page(&self, page_id: &PageId) {
+        self.ledger.lock().prune_page(page_id);
+    }
+
     /// Attaches optional Site preferences metadata (`#4063`) onto `key` so the
     /// ordinary navigation entry can carry it without emitting a duplicate C4
     /// event.
     pub fn attach_site_preferences(&self, key: &NavigationKey, note: SitePreferencesNote) {
-        let mut records = self.records.lock();
-        records.entry(key.clone()).or_default().site_preferences = Some(note);
+        self.ledger.lock().touch_or_insert(key).site_preferences = Some(note);
     }
 
     /// Records a qualifying runner intervention witness on `key`.
     pub fn record_witness(&self, key: &NavigationKey, witness: RunnerInterventionWitness) {
-        let mut records = self.records.lock();
-        records
-            .entry(key.clone())
-            .or_default()
+        self.ledger
+            .lock()
+            .touch_or_insert(key)
             .witnesses
             .push(witness);
+    }
+
+    /// Revokes any `EffectiveFinalHide` witness previously recorded for
+    /// `frame_id` on `key` (for example when a subsequent `Message::Sheet`
+    /// clears the frame's hiding stylesheet back to empty `""` or non-hiding
+    /// CSS).
+    pub fn revoke_final_hide(&self, key: &NavigationKey, frame_id: &str) {
+        let mut ledger = self.ledger.lock();
+        if let Some(entry) = ledger.records.get_mut(key) {
+            entry.record.witnesses.retain(|witness| {
+                !matches!(
+                    witness,
+                    RunnerInterventionWitness::EffectiveFinalHide { frame_id: f } if f == frame_id
+                )
+            });
+        }
     }
 
     /// Records a non-runner event (`Person`, `GuardLift`, `OrdinaryFiltering`,
@@ -445,10 +595,9 @@ impl NavigationProvenance {
         if event.actor == ProvenanceActor::Runner {
             return;
         }
-        let mut records = self.records.lock();
-        records
-            .entry(key.clone())
-            .or_default()
+        self.ledger
+            .lock()
+            .touch_or_insert(key)
             .non_runner_events
             .push(event);
     }
@@ -456,20 +605,18 @@ impl NavigationProvenance {
     /// Records a Filter-list retry Provenance entry on `key`, strictly separate
     /// from C4's ordinary and consent bounds.
     pub fn record_filter_list_retry(&self, key: &NavigationKey) {
-        let mut records = self.records.lock();
-        records
-            .entry(key.clone())
-            .or_default()
+        self.ledger
+            .lock()
+            .touch_or_insert(key)
             .filter_list_retry_entries += 1;
     }
 
     /// Records a learned-off `blocking_off` Provenance entry on `key`, strictly
     /// separate from C4's ordinary and consent bounds.
     pub fn record_filter_list_learned(&self, key: &NavigationKey) {
-        let mut records = self.records.lock();
-        records
-            .entry(key.clone())
-            .or_default()
+        self.ledger
+            .lock()
+            .touch_or_insert(key)
             .filter_list_learned_entries += 1;
     }
 
@@ -477,8 +624,8 @@ impl NavigationProvenance {
     /// `consent_verdict` finishes so a passive consent observation (`Left`,
     /// `Wall`, `Failed`) can claim the single ordinary slot.
     pub fn defer_ordinary(&self, key: &NavigationKey, deferred: DeferredOrdinary) {
-        let mut records = self.records.lock();
-        let record = records.entry(key.clone()).or_default();
+        let mut ledger = self.ledger.lock();
+        let record = ledger.touch_or_insert(key);
         if record.ordinary_entries == 0 {
             record.pending_ordinary = Some(deferred);
         }
@@ -488,8 +635,8 @@ impl NavigationProvenance {
     /// already claimed. Returns `Some(site_preferences)` when granted, or
     /// `None` when `ordinary_entries` is already `1`.
     pub fn claim_ordinary(&self, key: &NavigationKey) -> Option<Option<SitePreferencesNote>> {
-        let mut records = self.records.lock();
-        let record = records.entry(key.clone()).or_default();
+        let mut ledger = self.ledger.lock();
+        let record = ledger.touch_or_insert(key);
         record.pending_ordinary = None;
         if record.ordinary_entries == 0 {
             record.ordinary_entries = 1;
@@ -507,8 +654,8 @@ impl NavigationProvenance {
         &self,
         key: &NavigationKey,
     ) -> Option<(DeferredOrdinary, Option<SitePreferencesNote>)> {
-        let mut records = self.records.lock();
-        let record = records.get_mut(key)?;
+        let mut ledger = self.ledger.lock();
+        let record = &mut ledger.records.get_mut(key)?.record;
         let deferred = record.pending_ordinary.take()?;
         if record.ordinary_entries == 0 {
             record.ordinary_entries = 1;
@@ -520,22 +667,26 @@ impl NavigationProvenance {
 
     /// Flushes all deferred built-in detector ordinary entries belonging to
     /// `page_id` (used when `consent_verdict` finishes without an explicit
-    /// loader ID).
+    /// loader ID), scanning only `page_id`'s key range in `BTreeMap`.
     pub fn flush_deferred_for_page(
         &self,
         page_id: &PageId,
     ) -> Vec<(NavigationKey, DeferredOrdinary, Option<SitePreferencesNote>)> {
-        let mut records = self.records.lock();
+        let mut ledger = self.ledger.lock();
+        let start = NavigationKey::new(page_id.clone(), String::new());
         let mut flushed = Vec::new();
-        for (key, record) in records.iter_mut() {
+        for (key, entry) in ledger
+            .records
+            .range_mut((Bound::Included(start), Bound::Unbounded))
+        {
             if &key.page_id != page_id {
-                continue;
+                break;
             }
-            if let Some(deferred) = record.pending_ordinary.take()
-                && record.ordinary_entries == 0
+            if let Some(deferred) = entry.record.pending_ordinary.take()
+                && entry.record.ordinary_entries == 0
             {
-                record.ordinary_entries = 1;
-                flushed.push((key.clone(), deferred, record.site_preferences.clone()));
+                entry.record.ordinary_entries = 1;
+                flushed.push((key.clone(), deferred, entry.record.site_preferences.clone()));
             }
         }
         flushed
@@ -567,13 +718,13 @@ impl NavigationProvenance {
         rule: String,
         verification: ConsentVerification,
     ) -> ConsentEmissionDecision {
-        let mut records = self.records.lock();
-        let record = records.entry(key.clone()).or_default();
+        let mut ledger = self.ledger.lock();
+        let record = ledger.touch_or_insert(key);
         let witnessed_intervention = record.consent_acted();
         let has_choice_witness = record
             .witnesses
             .iter()
-            .any(RunnerInterventionWitness::can_prove_visitor_choice);
+            .any(|witness| witness.frame_id() == frame_id && witness.can_prove_visitor_choice());
         let proves_visitor_choice = matches!(
             outcome,
             ConsentOutcomeKind::Refused | ConsentOutcomeKind::Accepted
@@ -587,7 +738,19 @@ impl NavigationProvenance {
             verification,
             proves_visitor_choice,
         });
-        let slot = if witnessed_intervention {
+        // Intermediate `Failed` outcomes claim the `Ordinary` slot when free
+        // (clearing any deferred built-in verdict) and never consume the
+        // single `ConsentExtra` slot so a subsequent fallback (`Hidden` /
+        // `Refused` / `Accepted`) can emit cleanly with `[Failed, Hidden]`.
+        let slot = if outcome == ConsentOutcomeKind::Failed {
+            if record.ordinary_entries == 0 {
+                record.ordinary_entries = 1;
+                record.pending_ordinary = None;
+                Some(ProvenanceSlot::Ordinary)
+            } else {
+                None
+            }
+        } else if witnessed_intervention {
             if record.consent_extra_entries == 0 {
                 record.consent_extra_entries = 1;
                 Some(ProvenanceSlot::ConsentExtra)
@@ -601,18 +764,27 @@ impl NavigationProvenance {
         } else {
             None
         };
+        let site_preferences = (slot == Some(ProvenanceSlot::Ordinary))
+            .then(|| record.site_preferences.clone())
+            .flatten();
         ConsentEmissionDecision {
             slot,
             witnessed_intervention,
             proves_visitor_choice,
             ordered_outcomes: record.outcomes.clone(),
+            site_preferences,
         }
     }
 
     /// Returns a cloned snapshot of all per-navigation records recorded in this
     /// Run.
     pub fn snapshot(&self) -> BTreeMap<NavigationKey, NavigationRecord> {
-        self.records.lock().clone()
+        self.ledger
+            .lock()
+            .records
+            .iter()
+            .map(|(k, entry)| (k.clone(), entry.record.clone()))
+            .collect()
     }
 
     /// Verifies ADR 0140 Q4 per-navigation bounds across every recorded
@@ -713,7 +885,7 @@ pub fn parse_provenance_entries(entries: &[Value]) -> ParsedProvenanceSummary {
                             .or_default()
                             .non_runner_events
                             .push(NonRunnerEvent {
-                                actor: ProvenanceActor::Person,
+                                actor: parse_non_runner_actor(actor),
                                 kind: entry
                                     .get("answer")
                                     .and_then(Value::as_str)
@@ -761,6 +933,16 @@ pub fn parse_provenance_entries(entries: &[Value]) -> ParsedProvenanceSummary {
     summary
 }
 
+fn parse_non_runner_actor(actor: &str) -> ProvenanceActor {
+    match actor {
+        "guard_lift" => ProvenanceActor::GuardLift,
+        "ordinary_filtering" => ProvenanceActor::OrdinaryFiltering,
+        "decision_provider" => ProvenanceActor::DecisionProvider,
+        "agent_effect" => ProvenanceActor::AgentEffect,
+        _ => ProvenanceActor::Person,
+    }
+}
+
 /// Builds the JSON Provenance payload for a built-in detector verdict,
 /// optionally attaching `#4063` Site preferences metadata without emitting a
 /// duplicate event.
@@ -783,64 +965,62 @@ pub fn build_weakly_checked_entry(
     Value::Object(object)
 }
 
-/// Whether CSS `text` sent in `Message::Sheet` represents an effective final
-/// hiding rule rather than an empty clear (unprehide) or temporary opacity
-/// pre-hide.
+/// Whether CSS `text` sent in `Message::Sheet` contains an effective final
+/// hiding declaration (`display: none` or `visibility: hidden` after stripping
+/// CSS `/* ... */` comments) inside a rule block with a non-empty selector.
 ///
-/// In `runner.js`:
-/// - Pre-hiding sets `{ opacity: 0 !important; z-index: -1 !important; pointer-events: none !important; }`.
-/// - Unprehiding sends an empty string `""`.
-/// - Final hiding sets `display: none` (or `visibility: hidden` or other
-///   non-prehide hiding declarations).
+/// Uses a strict positive allowlist rather than a denylist so non-hiding rules
+/// (e.g. `sourcepoint-top-scroll-unlock`'s `overflow: auto !important`),
+/// temporary opacity pre-hiding (`opacity: 0`), empty declarations, comment-only
+/// blocks, and arbitrary style tweaks never qualify as an effective final hide.
 pub fn is_final_hide_sheet(css: &str) -> bool {
-    let trimmed = css.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let mut saw_block = false;
-    for segment in trimmed.split('}') {
-        let Some((_, body)) = segment.split_once('{') else {
+    let cleaned = strip_css_comments(css);
+    for segment in cleaned.split('}') {
+        let Some((selector, body)) = segment.split_once('{') else {
             continue;
         };
-        let body = body.trim();
-        if body.is_empty() {
+        if selector.trim().is_empty() {
             continue;
         }
-        saw_block = true;
-        if !is_temporary_prehide_declarations(body) {
-            return true;
+        for decl in body.split(';') {
+            let Some((prop, val)) = decl.split_once(':') else {
+                continue;
+            };
+            let prop = prop.trim().to_ascii_lowercase();
+            let val_lower = val.trim().to_ascii_lowercase();
+            let val_core = val_lower
+                .split_once('!')
+                .map_or(val_lower.as_str(), |(before, _)| before)
+                .trim();
+            if matches!(
+                (prop.as_str(), val_core),
+                ("display", "none") | ("visibility", "hidden")
+            ) {
+                return true;
+            }
         }
     }
-    // Any non-empty CSS without braces cannot be a valid hiding rule.
-    let _ = saw_block;
     false
 }
 
-/// Whether every CSS declaration in `body` belongs exclusively to temporary
-/// opacity pre-hiding (`opacity: 0`, `z-index: -1`, `pointer-events: none`).
-fn is_temporary_prehide_declarations(body: &str) -> bool {
-    let mut has_opacity_zero = false;
-    for decl in body.split(';') {
-        let decl = decl.trim();
-        if decl.is_empty() {
-            continue;
-        }
-        let Some((prop, val)) = decl.split_once(':') else {
-            return false;
-        };
-        let prop = prop.trim().to_ascii_lowercase();
-        let val = val
-            .trim()
-            .trim_end_matches("!important")
-            .trim()
-            .to_ascii_lowercase();
-        match (prop.as_str(), val.as_str()) {
-            ("opacity", "0" | "0.0") => has_opacity_zero = true,
-            ("z-index", "-1") | ("pointer-events", "none") => {}
-            _ => return false,
+/// Strips CSS `/* ... */` comments from `css`, dropping any unclosed trailing
+/// comment so commented-out declarations cannot masquerade as active rules.
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(start) = rest.find("/*") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 2..];
+        if let Some(end) = after_start.find("*/") {
+            out.push(' ');
+            rest = &after_start[end + 2..];
+        } else {
+            rest = "";
+            break;
         }
     }
-    has_opacity_zero
+    out.push_str(rest);
+    out
 }
 
 /// Whether an autoconsent main-world `eval` `snippet` actually mutates vendor

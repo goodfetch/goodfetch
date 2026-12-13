@@ -110,13 +110,28 @@ fn counterexample_moving_extra_entry_to_no_consent_nav_fails_at_same_aggregate_t
 
 #[test]
 fn qualifying_vs_non_qualifying_witnesses_and_sheet_and_snippet_classifiers() {
-    // Final hide CSS vs temporary opacity pre-hide / empty sheet.
+    // Final hide CSS vs temporary opacity pre-hide, scroll-unlock, comments,
+    // empty declarations, and non-hiding styles (strict positive allowlist).
     assert!(!is_final_hide_sheet(""));
     assert!(!is_final_hide_sheet("   \n  "));
     assert!(!is_final_hide_sheet(
         "#banner { opacity: 0 !important; z-index: -1 !important; pointer-events: none !important; }"
     ));
     assert!(!is_final_hide_sheet("#banner { opacity: 0; }"));
+    assert!(!is_final_hide_sheet(
+        "html.sp-message-open body { overflow: auto !important; position: static !important; }"
+    ));
+    assert!(!is_final_hide_sheet(
+        "#b { /* display: none !important; */ }"
+    ));
+    assert!(!is_final_hide_sheet("#b { /* comment */ }"));
+    assert!(!is_final_hide_sheet("#b { ; }"));
+    assert!(!is_final_hide_sheet(
+        "#b { /* pre */ opacity: 0 !important; }"
+    ));
+    assert!(!is_final_hide_sheet("#b { color: red; }"));
+    assert!(!is_final_hide_sheet("{ display: none !important; }"));
+    assert!(!is_final_hide_sheet("#b { /* unclosed display: none; }"));
     assert!(is_final_hide_sheet(
         "#notice { display: none !important; z-index: -1 !important; pointer-events: none !important; }"
     ));
@@ -125,6 +140,9 @@ fn qualifying_vs_non_qualifying_witnesses_and_sheet_and_snippet_classifiers() {
     ));
     assert!(is_final_hide_sheet(
         "#notice { visibility: hidden !important; }"
+    ));
+    assert!(is_final_hide_sheet(
+        "#notice { /* c */ display /* c */ : /* c */ none ! important; }"
     ));
 
     // Vendor state-changing main-world snippets vs read-only detection snippets.
@@ -428,4 +446,342 @@ fn parse_provenance_entries_separates_retries_and_catches_misplaced_entry() {
     let err = verify_records_q4(&parsed.by_navigation, |k, _| k.loader_id == "l1")
         .expect_err("extra entry on l2 without independent witness must fail");
     assert_eq!(err[0].key.loader_id, "l2");
+}
+
+#[test]
+fn bounded_ledger_evicts_settled_records_and_prunes_closed_pages() {
+    let ledger = NavigationProvenance::new();
+    let page_a = PageId("page-a".to_owned());
+    let page_b = PageId("page-b".to_owned());
+
+    for i in 0..(MAX_RECORDS_PER_PAGE + 10) {
+        let nav = NavigationKey::new(page_a.clone(), format!("loader-{i:03}"));
+        assert!(ledger.claim_ordinary(&nav).is_some());
+    }
+    let b_nav = NavigationKey::new(page_b.clone(), "loader-b1");
+    ledger.defer_ordinary(
+        &b_nav,
+        DeferredOrdinary {
+            session_id: "s1".to_owned(),
+            url: "https://example.test/b".to_owned(),
+            verdict: "passed",
+        },
+    );
+
+    let snap = ledger.snapshot();
+    let page_a_count = snap.keys().filter(|k| k.page_id == page_a).count();
+    assert_eq!(
+        page_a_count, MAX_RECORDS_PER_PAGE,
+        "per-page ledger must stay bounded at MAX_RECORDS_PER_PAGE"
+    );
+    assert!(
+        snap.contains_key(&NavigationKey::new(
+            page_a.clone(),
+            format!("loader-{:03}", MAX_RECORDS_PER_PAGE + 9)
+        )),
+        "most recent navigation on page_a must be retained for late prompts"
+    );
+
+    // Range-scoped flush_deferred_for_page flushes only page_b.
+    assert_eq!(ledger.flush_deferred_for_page(&page_a).len(), 0);
+    let flushed_b = ledger.flush_deferred_for_page(&page_b);
+    assert_eq!(flushed_b.len(), 1);
+    assert_eq!(flushed_b[0].0, b_nav);
+
+    // Pruning page_a removes only page_a records and leaves page_b intact.
+    ledger.prune_page(&page_a);
+    let after_prune = ledger.snapshot();
+    assert!(after_prune.keys().all(|k| k.page_id != page_a));
+    assert!(after_prune.contains_key(&b_nav));
+}
+
+#[test]
+fn frame_scoped_choice_witness_failed_then_hidden_and_passive_site_prefs() {
+    let ledger = NavigationProvenance::new();
+
+    // 1. Choice witness in frame-a must NOT prove visitor choice for an unwitnessed
+    //    Refused outcome in frame-b.
+    let cross = key("p1", "l-cross");
+    ledger.record_witness(
+        &cross,
+        RunnerInterventionWitness::DeliveredInput {
+            frame_id: "frame-a".to_owned(),
+        },
+    );
+    let cross_decision = ledger.record_consent_outcome(
+        &cross,
+        "frame-b".to_owned(),
+        "https://frame-b.test/".to_owned(),
+        ConsentOutcomeKind::Refused,
+        "Onetrust".to_owned(),
+        ConsentVerification::Verified,
+    );
+    assert!(
+        !cross_decision.proves_visitor_choice,
+        "DeliveredInput in frame-a must not bleed proves_visitor_choice into frame-b"
+    );
+    assert!(!ledger.snapshot()[&cross].proves_visitor_choice());
+
+    // 2. Landed click -> Action::Failed -> EffectiveFinalHide -> Action::Hidden
+    //    must record Hidden in ConsentExtra (never drop Hidden) both when
+    //    Ordinary was deferred (0) and when Ordinary was already claimed (1).
+    for (loader, pre_claim_ordinary) in [("l-fall-0", false), ("l-fall-1", true)] {
+        let nav = key("p1", loader);
+        if pre_claim_ordinary {
+            assert!(ledger.claim_ordinary(&nav).is_some());
+        } else {
+            ledger.defer_ordinary(
+                &nav,
+                DeferredOrdinary {
+                    session_id: "s1".to_owned(),
+                    url: "https://example.test/".to_owned(),
+                    verdict: "passed",
+                },
+            );
+        }
+        ledger.record_witness(
+            &nav,
+            RunnerInterventionWitness::DeliveredInput {
+                frame_id: "main".to_owned(),
+            },
+        );
+        let d_failed = ledger.record_consent_outcome(
+            &nav,
+            "main".to_owned(),
+            "https://example.test/".to_owned(),
+            ConsentOutcomeKind::Failed,
+            "Onetrust".to_owned(),
+            ConsentVerification::Unverified,
+        );
+        assert_eq!(
+            d_failed.slot,
+            if pre_claim_ordinary {
+                None
+            } else {
+                Some(ProvenanceSlot::Ordinary)
+            },
+            "Failed must not burn ConsentExtra slot (pre_claim_ordinary={pre_claim_ordinary})"
+        );
+        ledger.record_witness(
+            &nav,
+            RunnerInterventionWitness::EffectiveFinalHide {
+                frame_id: "main".to_owned(),
+            },
+        );
+        let d_hidden = ledger.record_consent_outcome(
+            &nav,
+            "main".to_owned(),
+            "https://example.test/".to_owned(),
+            ConsentOutcomeKind::Hidden,
+            "heuristic".to_owned(),
+            ConsentVerification::Unknown,
+        );
+        assert_eq!(
+            d_hidden.slot,
+            Some(ProvenanceSlot::ConsentExtra),
+            "Hidden fallback must claim ConsentExtra rather than being dropped"
+        );
+        assert_eq!(d_hidden.ordered_outcomes.len(), 2);
+        assert_eq!(
+            d_hidden.ordered_outcomes[0].outcome,
+            ConsentOutcomeKind::Failed
+        );
+        assert_eq!(
+            d_hidden.ordered_outcomes[1].outcome,
+            ConsentOutcomeKind::Hidden
+        );
+        assert!(ledger.verify_q4().is_ok());
+    }
+
+    // 3. Passive Ordinary consent decision forwards attached site_preferences.
+    // 4. revoke_final_hide removes EffectiveFinalHide only for the target frame.
+}
+
+#[test]
+fn passive_ordinary_forwards_site_prefs_and_revoke_final_hide_clears_witness() {
+    let ledger = NavigationProvenance::new();
+    let passive = key("p1", "l-passive-prefs");
+    let note = SitePreferencesNote {
+        purpose: Some("ai-input".to_owned()),
+        content_usage: Some("ai=n".to_owned()),
+        tdm_reservation: Some("1".to_owned()),
+    };
+    ledger.attach_site_preferences(&passive, note.clone());
+    let d_passive = ledger.record_consent_outcome(
+        &passive,
+        "main".to_owned(),
+        "https://example.test/".to_owned(),
+        ConsentOutcomeKind::Left,
+        "Onetrust".to_owned(),
+        ConsentVerification::Unknown,
+    );
+    assert_eq!(d_passive.slot, Some(ProvenanceSlot::Ordinary));
+    assert_eq!(d_passive.site_preferences, Some(note));
+
+    let revoked = key("p1", "l-revoke");
+    ledger.record_witness(
+        &revoked,
+        RunnerInterventionWitness::EffectiveFinalHide {
+            frame_id: "main".to_owned(),
+        },
+    );
+    ledger.revoke_final_hide(&revoked, "main");
+    assert!(!ledger.snapshot()[&revoked].consent_acted());
+}
+
+#[test]
+fn parse_provenance_entries_preserves_distinct_non_runner_actors() {
+    let entries = vec![
+        json!({ "action": "consent", "page_id": "p1", "loader_id": "l1", "actor": "person", "answer": "accepted_by_person" }),
+        json!({ "action": "consent", "page_id": "p1", "loader_id": "l1", "actor": "guard_lift", "answer": "guard_lift" }),
+        json!({ "action": "consent", "page_id": "p1", "loader_id": "l1", "actor": "ordinary_filtering", "answer": "filter" }),
+        json!({ "action": "consent", "page_id": "p1", "loader_id": "l1", "actor": "decision_provider", "answer": "decide" }),
+        json!({ "action": "consent", "page_id": "p1", "loader_id": "l1", "actor": "agent_effect", "answer": "effect" }),
+    ];
+    let parsed = parse_provenance_entries(&entries);
+    let actors: Vec<ProvenanceActor> = parsed.by_navigation[&key("p1", "l1")]
+        .non_runner_events
+        .iter()
+        .map(|e| e.actor)
+        .collect();
+    assert_eq!(
+        actors,
+        vec![
+            ProvenanceActor::Person,
+            ProvenanceActor::GuardLift,
+            ProvenanceActor::OrdinaryFiltering,
+            ProvenanceActor::DecisionProvider,
+            ProvenanceActor::AgentEffect,
+        ]
+    );
+}
+
+#[test]
+fn vendor_state_changing_snippets_stay_in_sync_with_snippets_toml() {
+    const SNIPPETS_TOML: &str =
+        include_str!("../../../goodfetch-clean-up-rules/consent/snippets.toml");
+    // Every `World::Main` snippet in `snippets.toml` that is strictly read-only
+    // (detection, readiness, or status checks). Adding a new `World::Main`
+    // snippet to `snippets.toml` MUST either classify it as mutating in
+    // `is_vendor_state_changing_snippet` or explicitly list it here.
+    const READ_ONLY_MAIN_SNIPPETS: &[&str] = &[
+        "EVAL_AYLO_COOKIE_MANAGER_READY",
+        "EVAL_BAHN_TEST",
+        "EVAL_BIGCOMMERCE_CONSENT_MANAGER_DETECT",
+        "EVAL_CONSENTMANAGER_1",
+        "EVAL_CONSENTMANAGER_2",
+        "EVAL_CONSENTMANAGER_5",
+        "EVAL_COOKIEALERT_2",
+        "EVAL_COOKIEBOT_1",
+        "EVAL_COOKIEBOT_2",
+        "EVAL_COOKIEBOT_4",
+        "EVAL_COOKIEBOT_5",
+        "EVAL_COOKIE_LAW_INFO_DETECT",
+        "EVAL_DIDOMI_TEST",
+        "EVAL_FIDES_DETECT_POPUP",
+        "EVAL_GDPR_LEGAL_COOKIE_DETECT_CMP",
+        "EVAL_GDPR_LEGAL_COOKIE_TEST",
+        "EVAL_KLARO_1",
+        "EVAL_KLARO_OPEN_POPUP",
+        "EVAL_ONETRUST_1",
+        "EVAL_OSANO_DETECT",
+        "EVAL_TEALIUM_0",
+        "EVAL_TEALIUM_3",
+        "EVAL_TEALIUM_DONOTSELL_CHECK",
+        "EVAL_TESTCMP_0",
+        "EVAL_TESTCMP_COSMETIC_0",
+        "EVAL_TRUSTARC_FRAME_GTM",
+        "EVAL_TRUSTARC_FRAME_TEST",
+        "EVAL_TRUSTARC_TOP",
+        "EVAL_USERCENTRICS_API_0",
+        "EVAL_USERCENTRICS_API_1",
+        "EVAL_USERCENTRICS_API_4",
+        "EVAL_USERCENTRICS_API_5",
+        "EVAL_USERCENTRICS_API_6",
+    ];
+
+    let mut main_snippets = std::collections::BTreeSet::new();
+    let mut non_main_snippets = std::collections::BTreeSet::new();
+    for line in SNIPPETS_TOML.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((name, world)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let world = world.trim().trim_matches('"');
+        if world == "main" {
+            main_snippets.insert(name);
+        } else {
+            non_main_snippets.insert(name);
+        }
+    }
+
+    let read_only_set: std::collections::BTreeSet<&str> =
+        READ_ONLY_MAIN_SNIPPETS.iter().copied().collect();
+    for snippet in &non_main_snippets {
+        assert!(
+            !is_vendor_state_changing_snippet(snippet),
+            "non-main snippet {snippet} must not be classified as vendor state-changing"
+        );
+    }
+    for snippet in &read_only_set {
+        assert!(
+            main_snippets.contains(snippet),
+            "read-only list contains stale snippet {snippet} not marked main in snippets.toml"
+        );
+        assert!(
+            !is_vendor_state_changing_snippet(snippet),
+            "snippet {snippet} cannot be both read-only and state-changing"
+        );
+    }
+    for snippet in &main_snippets {
+        assert!(
+            is_vendor_state_changing_snippet(snippet) || read_only_set.contains(snippet),
+            "new main-world snippet {snippet} in snippets.toml must be classified as state-changing or read-only"
+        );
+    }
+}
+
+#[test]
+fn trace_provenance_with_skips_closure_when_provenance_log_is_off() {
+    let env = goodfetch_test_support::TestEnv::new();
+    let rt = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .expect("invariant: runtime builds");
+    rt.block_on(async {
+        let owner = Arc::new(goodfetch_engine::tasks::TaskOwner::root(
+            goodfetch_engine::tasks::BlockingPolicy::Inline,
+        ));
+        let work = goodfetch_counted_work::CountedWork::default();
+        let mask =
+            goodfetch_engine::mask::Masks::new().for_run(goodfetch_engine::mask::Redaction::On);
+        let trace = goodfetch_engine::run_trace::RunTrace::new(
+            owner,
+            env.folder(),
+            mask,
+            work.clone(),
+            false,
+        );
+        assert!(!trace.logs_provenance());
+        let mut invoked = false;
+        crate::trace::provenance_with(&trace, || {
+            invoked = true;
+            json!({ "action": "should_never_build" })
+        })
+        .await;
+        assert!(
+            !invoked,
+            "lazy provenance_with closure must never run when provenance.log is off"
+        );
+        assert_eq!(
+            work.read(goodfetch_counted_work::Row::RunTraceFormattingOff),
+            0
+        );
+        assert_eq!(work.read(goodfetch_counted_work::Row::RunTraceFileOpens), 0);
+        assert_eq!(work.read(goodfetch_counted_work::Row::RunTraceSpawns), 0);
+    });
 }

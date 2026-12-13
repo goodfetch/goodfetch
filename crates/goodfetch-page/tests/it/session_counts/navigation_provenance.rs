@@ -53,9 +53,7 @@ use goodfetch_engine::{
 };
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_page::navigation_provenance::{
-    DeferredOrdinary, NavigationKey, NavigationProvenance, NonRunnerEvent, ProvenanceActor,
-    SitePreferencesNote, build_weakly_checked_entry, is_final_hide_sheet, parse_provenance_entries,
-    verify_records_q4,
+    NavigationKey, parse_provenance_entries, verify_records_q4,
 };
 use goodfetch_page::{Launcher, Party};
 use goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED;
@@ -65,7 +63,6 @@ use goodfetch_protocol::catalog::{
     schema_of,
 };
 use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
-use goodfetch_protocol::foxhound::settings::PROVENANCE_LOG;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_protocol::page::{PageId, PageResponse};
 use goodfetch_protocol::run::{RunId, RunKind, Tags};
@@ -73,7 +70,7 @@ use goodfetch_recording_gate::RecordingGate;
 use goodfetch_test_client::{Hello, HomeLayout};
 use goodfetch_test_support::CertifiedFakeCdp;
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::session_counts::session::{
     Client, Page, RUN, Wire, answered_with, dependencies, devtools_listener,
@@ -382,11 +379,17 @@ fn has_subframe(url: &str) -> bool {
     url == URL_MULTIFRAME_DETECT || url == URL_MULTIFRAME_ORDERED
 }
 
+/// Independent fake-browser witness predicate for final-hide CSS (intentionally
+/// decoupled from production `is_final_hide_sheet`).
+fn literal_final_hide_css(text: &str) -> bool {
+    text.contains("display: none") || text.contains("visibility: hidden")
+}
+
 /// Scripted CDP browser server backing all Q4 end-to-end tests.
 async fn run_q4_browser(
     mut wire: Wire,
     witnesses: Arc<Mutex<BrowserWitnesses>>,
-    mut late_trigger: Option<mpsc::Receiver<()>>,
+    mut late_trigger: Option<(mpsc::Receiver<()>, oneshot::Sender<()>)>,
 ) {
     let mut fake = CertifiedFakeCdp::new();
     let mut page = Page::blank();
@@ -407,9 +410,18 @@ async fn run_q4_browser(
     let mut sheet_to_loader: BTreeMap<String, String> = BTreeMap::new();
     let mut accepted_wall_cookie_ready = false;
     let mut pending_late_prompt: Option<(String, u64, String)> = None;
+    let mut late_done_tx = late_trigger.as_mut().map(|(_, tx)| {
+        let (placeholder, _) = oneshot::channel();
+        std::mem::replace(tx, placeholder)
+    });
+    let mut late_rx = late_trigger.map(|(rx, _)| rx);
+    let mut detect_main_ctx: Option<(String, u64)> = None;
+    let mut detect_subframe_started = false;
+    let mut ordered_main_ctx: Option<(String, u64)> = None;
+    let mut ordered_subframe_failed = false;
 
     loop {
-        let next_raw = match late_trigger.as_mut() {
+        let next_raw = match late_rx.as_mut() {
             Some(rx) => tokio::select! {
                 raw = wire.next() => raw,
                 Some(()) = rx.recv() => {
@@ -476,12 +488,12 @@ async fn run_q4_browser(
                     .get(sheet_id)
                     .cloned()
                     .unwrap_or_else(|| current_loader.clone());
-                if current_url == URL_FAILED_SHEET_WALL && is_final_hide_sheet(text) {
+                if current_url == URL_FAILED_SHEET_WALL && literal_final_hide_css(text) {
                     custom_result = Some(Err(json!({
                         "code": -32000,
                         "message": "Could not set style sheet text",
                     })));
-                } else if is_final_hide_sheet(text) && text.contains("#notice") {
+                } else if literal_final_hide_css(text) && text.contains("#notice") {
                     witnesses
                         .lock()
                         .expect("invariant: witnesses lock")
@@ -715,7 +727,76 @@ async fn run_q4_browser(
                         {
                             pending_late_prompt = Some((sid.to_owned(), ctx, meta.url.clone()));
                         }
-                        start_reports(sid, ctx, meta, answering)
+                        if !answering && meta.url == URL_MULTIFRAME_DETECT {
+                            let mut reports = Vec::new();
+                            if meta.is_subframe {
+                                detect_subframe_started = true;
+                                reports.push(binding_event(
+                                    sid,
+                                    ctx,
+                                    &json!({
+                                        "kind": "outcome",
+                                        "url": meta.url,
+                                        "action": "left",
+                                        "rule": "iframe-detect",
+                                    }),
+                                ));
+                                reports.push(binding_event(
+                                    sid,
+                                    ctx,
+                                    &json!({ "kind": "settled" }),
+                                ));
+                                if let Some((main_sid, main_ctx)) = &detect_main_ctx {
+                                    reports.push(binding_event(
+                                        main_sid,
+                                        *main_ctx,
+                                        &json!({ "kind": "settled" }),
+                                    ));
+                                }
+                            } else {
+                                detect_main_ctx = Some((sid.to_owned(), ctx));
+                                reports.push(binding_event(
+                                    sid,
+                                    ctx,
+                                    &json!({ "kind": "detected" }),
+                                ));
+                                reports.push(binding_event(
+                                    sid,
+                                    ctx,
+                                    &json!({
+                                        "kind": "outcome",
+                                        "url": meta.url,
+                                        "action": "left",
+                                        "rule": "main-detect",
+                                    }),
+                                ));
+                                if detect_subframe_started {
+                                    reports.push(binding_event(
+                                        sid,
+                                        ctx,
+                                        &json!({ "kind": "settled" }),
+                                    ));
+                                }
+                            }
+                            reports
+                        } else if answering
+                            && meta.url == URL_MULTIFRAME_ORDERED
+                            && !meta.is_subframe
+                        {
+                            ordered_main_ctx = Some((sid.to_owned(), ctx));
+                            let mut reports =
+                                vec![binding_event(sid, ctx, &json!({ "kind": "detected" }))];
+                            if ordered_subframe_failed {
+                                reports.push(binding_event(
+                                    sid,
+                                    ctx,
+                                    &json!({ "kind": "sheet", "id": 21, "text": FINAL_HIDE_CSS }),
+                                ));
+                            }
+                            reports
+                        } else {
+                            start_reports(sid, ctx, meta, answering)
+                        }
                     } else {
                         Vec::new()
                     };
@@ -734,7 +815,38 @@ async fn run_q4_browser(
                         {
                             accepted_wall_cookie_ready = true;
                         }
-                        answer_reports(sid, ctx, meta, req_id, req_val)
+                        if req_id == 100 {
+                            if let Some(tx) = late_done_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            Vec::new()
+                        } else if meta.url == URL_MULTIFRAME_ORDERED && req_id == 10 {
+                            ordered_subframe_failed = true;
+                            let mut reports = vec![
+                                binding_event(
+                                    sid,
+                                    ctx,
+                                    &json!({
+                                        "kind": "outcome",
+                                        "url": format!("{}#subframe", meta.url),
+                                        "action": "failed",
+                                        "rule": "subframe-click",
+                                        "verified": false,
+                                    }),
+                                ),
+                                binding_event(sid, ctx, &json!({ "kind": "settled" })),
+                            ];
+                            if let Some((main_sid, main_ctx)) = &ordered_main_ctx {
+                                reports.push(binding_event(
+                                    main_sid,
+                                    *main_ctx,
+                                    &json!({ "kind": "sheet", "id": 21, "text": FINAL_HIDE_CSS }),
+                                ));
+                            }
+                            reports
+                        } else {
+                            answer_reports(sid, ctx, meta, req_id, req_val)
+                        }
                     } else {
                         Vec::new()
                     };
@@ -1106,16 +1218,23 @@ fn answer_reports(
     req_val: &Value,
 ) -> Vec<Value> {
     if req_id == 99 {
-        return vec![binding_event(
-            sid,
-            ctx,
-            &json!({
-                "kind": "outcome",
-                "url": meta.url,
-                "action": "hidden",
-                "rule": "late-notice",
-            }),
-        )];
+        return vec![
+            binding_event(
+                sid,
+                ctx,
+                &json!({
+                    "kind": "outcome",
+                    "url": meta.url,
+                    "action": "hidden",
+                    "rule": "late-notice",
+                }),
+            ),
+            binding_event(
+                sid,
+                ctx,
+                &json!({ "kind": "wall", "id": 100, "reason": "covers" }),
+            ),
+        ];
     }
 
     match (meta.url.as_str(), req_id) {
@@ -1368,16 +1487,17 @@ fn write_user_configuration(home: &Path, body: &str) {
 }
 
 async fn wait_needs_you_domain(client: &mut Client, domain: &str) -> Value {
-    let mut last = Value::Null;
-    for _ in 0..150 {
-        let listed = client.call("needs_you.list", &json!({})).await;
-        if listed.to_string().contains(domain) {
-            return listed;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let listed = client.call("needs_you.list", &json!({})).await;
+            if listed.to_string().contains(domain) {
+                return listed;
+            }
+            tokio::task::yield_now().await;
         }
-        last = listed;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    last
+    })
+    .await
+    .expect("needs_you.list must expose the recorded consent wall domain")
 }
 
 fn base_settings() -> Map<String, Value> {
@@ -1904,7 +2024,6 @@ fn qualifying_and_non_qualifying_witnesses_and_passive_multiframe_over_cdp() {
                 .await;
             let r = client.answer(id).await;
             assert_eq!(r["result"]["response"]["status"], json!(200), "{r}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
             let _ = client.call("run.finish", &json!({ "run_id": RUN })).await;
             drop(client);
             pid
@@ -2019,7 +2138,6 @@ fn multiframe_page_reuse_ordered_outcomes_non_runner_actors_and_site_prefs_over_
                 .await;
             let r1 = client.answer(id1).await;
             assert_eq!(r1["result"]["response"]["status"], json!(200), "{r1}");
-            tokio::time::sleep(Duration::from_millis(50)).await;
 
             // Navigation 2: reuse the SAME Page for a plain document (no prompt).
             let id2 = client
@@ -2094,17 +2212,19 @@ fn multiframe_page_reuse_ordered_outcomes_non_runner_actors_and_site_prefs_over_
         json!(false),
         "EffectiveFinalHide outcome must record proves_visitor_choice == false"
     );
-    if let Some(ordered) = hidden_entry.get("outcomes").and_then(Value::as_array) {
-        let kinds: Vec<&str> = ordered
-            .iter()
-            .filter_map(|o| o["outcome"].as_str())
-            .collect();
-        assert_eq!(
-            kinds,
-            vec!["failed", "hidden"],
-            "ordered outcomes must preserve Failed -> Hidden"
-        );
-    }
+    let ordered = hidden_entry
+        .get("outcomes")
+        .and_then(Value::as_array)
+        .expect("synchronized multi-frame nav must record ordered outcomes");
+    let kinds: Vec<&str> = ordered
+        .iter()
+        .filter_map(|o| o["outcome"].as_str())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["failed", "hidden"],
+        "ordered outcomes must unconditionally preserve Failed -> Hidden"
+    );
 
     // Separate C7.runner_registrations (1 per opened Page) from per-frame START executions (>=3).
     assert_eq!(metrics.counted_work().read(Row::RunnerRegistrations), 1);
@@ -2114,81 +2234,6 @@ fn multiframe_page_reuse_ordered_outcomes_non_runner_actors_and_site_prefs_over_
         "START runs per frame and reused document (main + subframe + reused main, got {})",
         w.start_executions
     );
-
-    // Non-runner actors (Person, GuardLift, OrdinaryFiltering, DecisionProvider,
-    // AgentEffect) stay strictly separate from runner allowance, and #4063
-    // SitePreferencesNote coordinates onto the ordinary entry without duplicating a C4 event.
-    let ledger = NavigationProvenance::new();
-    let coord_key = NavigationKey::new(PageId("page-coord".to_owned()), "loader-coord");
-    for (actor, kind) in [
-        (ProvenanceActor::Person, "accepted_by_person"),
-        (ProvenanceActor::GuardLift, "guard_lift"),
-        (ProvenanceActor::OrdinaryFiltering, "page_blocking"),
-        (ProvenanceActor::DecisionProvider, "decision_provider"),
-        (ProvenanceActor::AgentEffect, "agent_effect"),
-    ] {
-        ledger.record_non_runner(
-            &coord_key,
-            NonRunnerEvent {
-                actor,
-                kind: kind.to_owned(),
-                detail: None,
-            },
-        );
-    }
-    ledger.attach_site_preferences(
-        &coord_key,
-        SitePreferencesNote {
-            purpose: Some("ai-input".to_owned()),
-            content_usage: Some("ai=n".to_owned()),
-            tdm_reservation: Some("1".to_owned()),
-        },
-    );
-    let prefs = ledger
-        .claim_ordinary(&coord_key)
-        .expect("single ordinary slot granted");
-    assert!(ledger.claim_ordinary(&coord_key).is_none());
-    let ordinary_entry = build_weakly_checked_entry(
-        &coord_key,
-        &DeferredOrdinary {
-            session_id: "session-1".to_owned(),
-            url: URL_PLAIN.to_owned(),
-            verdict: "passed",
-        },
-        prefs.as_ref(),
-    );
-    assert_eq!(
-        ordinary_entry["site_preferences"]["purpose"],
-        json!("ai-input")
-    );
-    assert_eq!(
-        ordinary_entry["site_preferences"]["content_usage"],
-        json!("ai=n")
-    );
-    assert_eq!(
-        ordinary_entry["site_preferences"]["tdm_reservation"],
-        json!("1")
-    );
-    let parsed_coord = parse_provenance_entries(&[
-        ordinary_entry,
-        json!({
-            "action": "consent",
-            "page_id": "page-coord",
-            "loader_id": "loader-coord",
-            "actor": "person",
-            "answer": "accepted_by_person",
-        }),
-        json!({
-            "action": "page_blocking",
-            "page_id": "page-coord",
-            "loader_id": "loader-coord",
-            "actor": "ordinary_filtering",
-        }),
-    ]);
-    assert_eq!(parsed_coord.total_c4_entries, 1);
-    assert_eq!(parsed_coord.total_non_runner_entries, 2);
-    verify_records_q4(&parsed_coord.by_navigation, |_, _| false)
-        .expect("non-runner actors and site preferences keep C4 at 1 ordinary entry");
 }
 
 /// Proves disabled trace (`provenance.log: false`) alongside an accepted
@@ -2208,6 +2253,7 @@ fn disabled_trace_late_prompt_coincident_retry_and_audit_needs_you_intact_over_c
     let metrics = Metrics::none();
     let witnesses = Arc::new(Mutex::new(BrowserWitnesses::default()));
     let (late_tx, late_rx) = mpsc::channel::<()>(1);
+    let (late_done_tx, late_done_rx) = oneshot::channel::<()>();
     let runtime = goodfetch_runtime::current_thread()
         .enable_all()
         .build()
@@ -2219,7 +2265,7 @@ fn disabled_trace_late_prompt_coincident_retry_and_audit_needs_you_intact_over_c
             let bw = Arc::clone(&witnesses);
             let browser = async move {
                 if let Some(wire) = Wire::accept(&listener).await {
-                    run_q4_browser(wire, bw, Some(late_rx)).await;
+                    run_q4_browser(wire, bw, Some((late_rx, late_done_tx))).await;
                 }
             };
 
@@ -2237,7 +2283,10 @@ fn disabled_trace_late_prompt_coincident_retry_and_audit_needs_you_intact_over_c
                             RunKind::Crawl,
                             Arc::new(|_, _, _| Box::pin(async {})),
                             Driving {
-                                provenance_log: Some(&PROVENANCE_LOG),
+                                provenance_log: Some(
+                                    goodfetch_engine::settings::setting("provenance.log")
+                                        .expect("invariant: provenance.log setting is registered"),
+                                ),
                                 ..Driving::default()
                             },
                         )
@@ -2378,12 +2427,10 @@ fn disabled_trace_late_prompt_coincident_retry_and_audit_needs_you_intact_over_c
                     .send(())
                     .await
                     .expect("browser receives late prompt trigger");
-                for _ in 0..150 {
-                    if c4_entries() - b3 >= 2 {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
+                tokio::time::timeout(Duration::from_secs(5), late_done_rx)
+                    .await
+                    .expect("late prompt must complete within timeout")
+                    .expect("browser signals late prompt completion");
                 let d3_after_late = c4_entries() - b3;
 
                 let audit = client.call("audit.export", &json!({})).await;

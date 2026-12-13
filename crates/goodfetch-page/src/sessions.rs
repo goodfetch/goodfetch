@@ -3481,6 +3481,7 @@ impl Sessions {
         // so any subsequent call on the old Page ID immediately raises `closed`.
         let _ = self.index.remove_page(page_id);
         let _ = self.page_owners.take(page_id);
+        open.run.navigation_provenance.prune_page(page_id);
         spare::park_spare_page(&open, &page, page_id, options);
     }
 

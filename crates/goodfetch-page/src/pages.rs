@@ -2300,8 +2300,8 @@ impl Pages {
         let judging = arrival::judging(page, page_id, destination, self.blocks.as_ref());
         let DetectedNavigation {
             mut block,
-            consent_observed,
-            read,
+            mut consent_observed,
+            mut read,
         } = self
             .detect_navigation(
                 page,
@@ -2312,6 +2312,7 @@ impl Pages {
             )
             .await?;
         if block.is_none() {
+            let initial_request_id = response.request_id.clone();
             block = self
                 .reclassify_replaced_document(
                     page,
@@ -2321,6 +2322,13 @@ impl Pages {
                     read.markers(),
                 )
                 .await;
+            if response.request_id != initial_request_id {
+                let replacement_loader = PageEvents::loader_of(&response.request_id).to_owned();
+                read.set_loader(replacement_loader.clone());
+                if let ConsentObserved::Detected { loader } = &mut consent_observed {
+                    *loader = Some(replacement_loader);
+                }
+            }
         }
         let touched = page.owner.interception().lists_blocked() > blocked_before;
         let navigated = if let Some(block) = block {
@@ -3147,7 +3155,7 @@ impl Pages {
         }
         let consent_observed = if read.consent_detected() {
             ConsentObserved::Detected {
-                loader: loader.map(str::to_owned),
+                loader: resolved_loader.map(str::to_owned),
             }
         } else {
             ConsentObserved::None
@@ -3702,14 +3710,6 @@ async fn record_page_blocking(
         0
     };
     let loader_id = PageEvents::loader_of(&response.request_id);
-    page.run.navigation_provenance.record_non_runner(
-        &crate::navigation_provenance::NavigationKey::new(page_id.clone(), loader_id),
-        crate::navigation_provenance::NonRunnerEvent {
-            actor: crate::navigation_provenance::ProvenanceActor::OrdinaryFiltering,
-            kind: "page_blocking".to_owned(),
-            detail: None,
-        },
-    );
     trace::provenance_with(&page.run.trace, || {
         serde_json::json!({
             "action": "page_blocking",

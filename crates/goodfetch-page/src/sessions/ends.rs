@@ -95,6 +95,7 @@ impl Sessions {
                 }
                 self.index.remove_page(&page_id);
                 drop(state);
+                run.navigation_provenance.prune_page(&page_id);
                 self.close_page_owners(&[page_id]);
             }
             // A crashed page releases what is left, its admission and its

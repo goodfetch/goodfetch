@@ -867,6 +867,7 @@ impl Sessions {
             );
         }
         let _ = self.index.remove_page(page_id);
+        page.run.navigation_provenance.prune_page(page_id);
         self.close_page_owners(std::slice::from_ref(page_id));
         let sessions = self.clone();
         let span = page.run.identity.span().clone();

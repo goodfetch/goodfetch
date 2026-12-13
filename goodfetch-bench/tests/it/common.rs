@@ -6,12 +6,16 @@
 //! `Layer3TrialRecord` builder so integration tests never duplicate test doubles.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use goodfetch_bench::calibration::{CalibrationConfig, load_builtin_calibration};
 use goodfetch_bench::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind};
 use goodfetch_bench::identity::{HostIdentity, HostIdentityBuildParams, HostSystemMetadata};
-use goodfetch_bench::publish::{GitInspector, PublishError, PublishVersion};
+use goodfetch_bench::publish::{
+    GitInspector, PublishError, PublishVersion, REVIEW_WINDOWS_REL_PATH,
+    compute_config_digest_from_parts,
+};
 use goodfetch_bench::stats::{ClaimsManifest, PreRegisteredClaim, StandingComparison};
 use goodfetch_bench::trial_schema::{
     InvalidationState, LAYER3_TRIAL_SCHEMA_VERSION, Layer3TrialRecord, PairingKey,
@@ -342,6 +346,52 @@ pub(crate) fn manifest_from_fixture_standings(
     }
 }
 
+pub(crate) fn write_review_windows(
+    repo_root: &Path,
+    git: &FakeGitInspector,
+    commit: &str,
+    competitors: &[&str],
+    announced_date: &str,
+) {
+    let mut toml = format!("repository_public_date = \"{announced_date}\"\n");
+    for name in competitors {
+        let dir = format!("goodfetch-bench/competitors/{name}");
+        let manifest_path = format!("{dir}/competitor.toml");
+        let manifest = git
+            .file_at_commit(repo_root, commit, &manifest_path)
+            .expect("read manifest")
+            .expect("manifest exists");
+        let mut extras = BTreeMap::new();
+        for path in git
+            .list_dir_at_commit(repo_root, commit, &dir)
+            .expect("list competitor dir")
+        {
+            if path == manifest_path
+                || path.ends_with("Cargo.lock")
+                || path.ends_with("pnpm-lock.yaml")
+                || path.ends_with("uv.lock")
+            {
+                continue;
+            }
+            if let Some(rel) = path.strip_prefix(&format!("{dir}/"))
+                && let Some(contents) = git
+                    .file_at_commit(repo_root, commit, &path)
+                    .expect("read extra")
+            {
+                extras.insert(rel.to_owned(), contents.into_bytes());
+            }
+        }
+        let digest = compute_config_digest_from_parts(&manifest, &extras).expect("config digest");
+        let _ = write!(
+            toml,
+            "\n[[competitor]]\nname = \"{name}\"\nconfig_digest = \"{digest}\"\nannounced_date = \"{announced_date}\"\n"
+        );
+    }
+    let path = repo_root.join(REVIEW_WINDOWS_REL_PATH);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(path, toml).expect("write review-windows.toml");
+}
+
 /// Fluent builder for synthetic [`Layer3TrialRecord`] fixtures with valid
 /// shipped-musl [`TrialProvenance`] by default.
 pub(crate) struct TrialBuilder {
@@ -499,6 +549,32 @@ impl TrialBuilder {
 
     pub(crate) fn ram_gb_seconds(mut self, ram_gb_s: f64) -> Self {
         self.record.usage.ram_gb_seconds = Metric::Measured(ram_gb_s);
+        self
+    }
+
+    pub(crate) fn run_id(mut self, run_id: &str) -> Self {
+        run_id.clone_into(&mut self.record.key.run_id);
+        self
+    }
+
+    pub(crate) fn concurrency(mut self, concurrency: u32) -> Self {
+        self.record.key.concurrency = concurrency;
+        self
+    }
+
+    pub(crate) fn compile_axis(mut self, axis: CompileAxis) -> Self {
+        self.record.key.compile_axis = axis;
+        self.record.provenance = Some(valid_trial_provenance(&self.record.key.arm, axis));
+        self
+    }
+
+    pub(crate) fn guarantee_axis(mut self, axis: GuaranteeAxis) -> Self {
+        self.record.key.guarantee_axis = axis;
+        self
+    }
+
+    pub(crate) fn provenance(mut self, provenance: Option<TrialProvenance>) -> Self {
+        self.record.provenance = provenance;
         self
     }
 

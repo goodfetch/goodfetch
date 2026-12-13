@@ -884,6 +884,12 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             ));
         }
     }
+    let (network_shaper, net_caps) = resolve_and_validate_wan_shaping(
+        execution_class,
+        req.network_profile,
+        req.netem,
+        &backend.capabilities(),
+    )?;
     let shipped_binaries = verify_requested_shipped_binaries(
         req.base_bin.as_deref(),
         req.peak_bin.as_deref(),
@@ -978,12 +984,6 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         }
     }
 
-    let (network_shaper, net_caps) = resolve_and_validate_wan_shaping(
-        execution_class,
-        req.network_profile,
-        req.netem,
-        &backend.capabilities(),
-    )?;
     let session = open_host_session(
         &HostSessionParams {
             lock_label: "compare",

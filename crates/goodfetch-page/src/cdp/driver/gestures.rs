@@ -28,6 +28,17 @@ use super::navigation::{Navigation, RequestedEnd};
 use super::page_reader::PageReader;
 use crate::errors::{self, Call};
 
+/// How a gesture-initiated navigation settled (#4783).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GestureSettled {
+    /// No navigation was requested, or the requested navigation ended without
+    /// replacing the current document (same-document navigation, download,
+    /// dismissed `beforeunload`, aborted/stopped load).
+    SameDocument,
+    /// A cross-document navigation committed a new document.
+    Committed,
+}
+
 /// The main frame's events from just before a gesture's input on.
 pub(crate) struct GestureWatch {
     /// The page's reader, which hands them on.
@@ -172,9 +183,9 @@ impl PageDriver {
         &self,
         mut watch: GestureWatch,
         operation: &'static str,
-    ) -> Result<(), CallError> {
+    ) -> Result<GestureSettled, CallError> {
         let Some(url) = watch.navigation.requested().map(str::to_owned) else {
-            return Ok(());
+            return Ok(GestureSettled::SameDocument);
         };
         let call = Call::Action { operation };
         let mut cross_started = self.cross_document_started.subscribe();
@@ -228,8 +239,11 @@ impl PageDriver {
             match end {
                 RequestedEnd::Crashed => Err(errors::renderer_crashed().non_retryable()),
                 RequestedEnd::Interrupted => Err(errors::interrupted(&url)),
-                RequestedEnd::EndedWithoutDocument => Ok(()),
-                RequestedEnd::Committed => self.finish_gesture_barrier(&mut watch, &call).await,
+                RequestedEnd::EndedWithoutDocument => Ok(GestureSettled::SameDocument),
+                RequestedEnd::Committed => self
+                    .finish_gesture_barrier(&mut watch, &call)
+                    .await
+                    .map(|()| GestureSettled::Committed),
                 RequestedEnd::AbortedOrStopped => {
                     self.finish_gesture_barrier(&mut watch, &call).await?;
                     let superseded = *self.started.borrow() > watch.navigation_generation;
@@ -241,7 +255,8 @@ impl PageDriver {
                             Err(errors::renderer_crashed().non_retryable())
                         }
                         Some(RequestedEnd::Interrupted) => Err(errors::interrupted(&url)),
-                        _ => Ok(()),
+                        Some(RequestedEnd::Committed) => Ok(GestureSettled::Committed),
+                        _ => Ok(GestureSettled::SameDocument),
                     }
                 }
             }

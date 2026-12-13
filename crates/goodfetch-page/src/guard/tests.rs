@@ -901,6 +901,7 @@ fn check_argument_serializes_exact_wire_json() {
                 "pointerup",
                 "mouseup",
                 "click",
+                "auxclick",
                 "dblclick",
                 "contextmenu",
             ],
@@ -975,6 +976,7 @@ fn check_argument_serializes_exact_wire_json() {
                 "pointerup",
                 "mouseup",
                 "click",
+                "auxclick",
                 "dblclick",
                 "contextmenu",
             ],
@@ -2222,4 +2224,337 @@ fn click_events_includes_auxclick() {
         "CLICK_EVENTS must include auxclick: {:?}",
         super::check::CLICK_EVENTS
     );
+}
+
+/// When `during_epilogue` yields early because a cross-document navigation
+/// started while `disarm()` was held, and `settle_gesture` ends on the SAME
+/// document (e.g. aborted/stopped load or download), `guard::act` disarms the
+/// armed guard bundle so subsequent non-guard input is never cancelled; when a
+/// new document commits instead, no extra `disarm()` is sent (#4783).
+#[test]
+fn during_epilogue_disarms_bundle_on_same_doc_end_and_skips_on_commit() {
+    let runtime = goodfetch_test_support::runtime();
+    for committed in [false, true] {
+        runtime.block_on(async {
+            let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+            let env = TestEnv::new();
+            let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+            let (driver, mut played, mut connection) = played_page();
+            let page_id = PageId("page-1".to_owned());
+            let session_id = SessionId("s-1".to_owned());
+            let cell = Arc::new(watch::Sender::new(page_id.clone()));
+            let parts = page_owner_tests::parts(
+                (&cell, &driver, &live),
+                &Dialogs::default(),
+                (
+                    started(cell.subscribe(), &driver, &live),
+                    hold_serving(&cell.subscribe(), &session_side()),
+                ),
+            );
+            let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+            let owner = PageOwner::start(
+                (&session_tasks, session_tasks.child()),
+                &tracing::Span::none(),
+                (parts, GestureOrder::new().0),
+                CallError::new(
+                    &CLOSED,
+                    "the page is closed",
+                    &json!({ "page_id": page_id }),
+                ),
+                &Metrics::default(),
+            );
+            let request =
+                click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+
+            let mut saw_barrier = false;
+            let mut post_barrier_disarms = 0usize;
+            let outcome = {
+                let action = act(&driver, request, &clock);
+                tokio::pin!(action);
+                loop {
+                    tokio::select! {
+                        biased;
+                        res = &mut action => break res,
+                        () = &mut engine => panic!("engine ended early"),
+                        () = &mut connection => panic!("connection ended early"),
+                        command = played.command() => {
+                            let method = command["method"].as_str().unwrap_or_default();
+                            match method {
+                                "Page.createIsolatedWorld" => {
+                                    played
+                                        .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                        .await;
+                                }
+                                "Runtime.evaluate" => {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                        )])
+                                        .await;
+                                }
+                                "Runtime.callFunctionOn" => {
+                                    let func = command["params"]["functionDeclaration"]
+                                        .as_str()
+                                        .unwrap_or_default();
+                                    if func.contains("this.check(") {
+                                        let value = json!({
+                                            "state": "armed", "x": 50.0, "y": 50.0,
+                                            "width": 1280.0, "height": 720.0, "forced": false,
+                                        });
+                                        played
+                                            .send(&[replay::answer(
+                                                &command,
+                                                json!({ "result": { "type": "object", "value": value } }),
+                                            )])
+                                            .await;
+                                    } else if func.contains("this.disarm()") {
+                                        if saw_barrier {
+                                            post_barrier_disarms += 1;
+                                            assert_eq!(
+                                                command["params"]["objectId"].as_str(),
+                                                Some("guard-1")
+                                            );
+                                            played
+                                                .send(&[replay::answer(
+                                                    &command,
+                                                    json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                                )])
+                                                .await;
+                                        } else {
+                                            // Hold the first `disarm()` and start a cross-doc nav so
+                                            // `during_epilogue` yields `None`, then finish as either
+                                            // committed or aborted/stopped on the same document.
+                                            let terminal = if committed {
+                                                replay::event(
+                                                    "Page.frameNavigated",
+                                                    json!({
+                                                        "frame": {
+                                                            "id": replay::FRAME,
+                                                            "loaderId": "loader-1",
+                                                            "url": "https://site.test/next",
+                                                            "domainAndRegistry": "site.test",
+                                                            "securityOrigin": "https://site.test",
+                                                            "mimeType": "text/html",
+                                                            "secureContextType": "Secure",
+                                                            "crossOriginIsolatedContextType": "NotIsolated",
+                                                            "gatedAPIFeatures": [],
+                                                        },
+                                                        "type": "Navigation",
+                                                    }),
+                                                )
+                                            } else {
+                                                replay::event(
+                                                    "Page.frameStoppedLoading",
+                                                    json!({ "frameId": replay::FRAME }),
+                                                )
+                                            };
+                                            played
+                                                .send(&[
+                                                    replay::event(
+                                                        "Page.frameRequestedNavigation",
+                                                        json!({
+                                                            "frameId": replay::FRAME,
+                                                            "reason": "anchorClick",
+                                                            "url": "https://site.test/next",
+                                                            "disposition": "currentTab",
+                                                        }),
+                                                    ),
+                                                    replay::event(
+                                                        "Page.frameStartedNavigating",
+                                                        json!({
+                                                            "frameId": replay::FRAME,
+                                                            "url": "https://site.test/next",
+                                                            "loaderId": "loader-1",
+                                                            "navigationType": "differentDocument",
+                                                        }),
+                                                    ),
+                                                    terminal,
+                                                ])
+                                                .await;
+                                        }
+                                    } else {
+                                        played.send(&[replay::answer(&command, json!({}))]).await;
+                                    }
+                                }
+                                "Runtime.getIsolateId" => {
+                                    saw_barrier = true;
+                                    played
+                                        .send(&[replay::answer(&command, json!({ "id": "iso-1" }))])
+                                        .await;
+                                }
+                                _ => {
+                                    played.send(&[replay::answer(&command, json!({}))]).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            assert!(outcome.is_ok(), "committed={committed}: {outcome:?}");
+            assert!(saw_barrier, "committed={committed}: expected getIsolateId barrier");
+            let expected_disarms = usize::from(!committed);
+            assert_eq!(
+                post_barrier_disarms, expected_disarms,
+                "committed={committed}: expected {expected_disarms} post-settlement disarm(s)"
+            );
+            session_tasks.cancel();
+            session_tasks.stop().await;
+            drop((owner, live, driver, played));
+            tokio::join!(engine, connection);
+        });
+    }
+}
+
+/// Dropping a `locator.drag_to` future mid-Phase 2 (while the left button is
+/// held after dragging partway toward the target) queues a best-effort
+/// `mouseReleased` at the last drag coordinate with zero `CdpPendingOrphans`
+/// (#4783).
+#[test]
+fn drag_to_dropped_mid_phase2_releases_held_pointer_without_pending_orphans() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH);
+        let env = TestEnv::new();
+        let (live, mut engine): (LiveRun, Served) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-1".to_owned());
+        let session_id = SessionId("s-1".to_owned());
+        let cell = Arc::new(watch::Sender::new(page_id.clone()));
+        let parts = page_owner_tests::parts(
+            (&cell, &driver, &live),
+            &Dialogs::default(),
+            (
+                started(cell.subscribe(), &driver, &live),
+                hold_serving(&cell.subscribe(), &session_side()),
+            ),
+        );
+        let session_tasks = TaskOwner::root(BlockingPolicy::Inline);
+        let owner = PageOwner::start(
+            (&session_tasks, session_tasks.child()),
+            &tracing::Span::none(),
+            (parts, GestureOrder::new().0),
+            CallError::new(
+                &CLOSED,
+                "the page is closed",
+                &json!({ "page_id": page_id }),
+            ),
+            &Metrics::default(),
+        );
+        let mut request =
+            click_request(Duration::from_secs(5), &live, &owner, &page_id, &session_id);
+        request.action = Action::DragTo(goodfetch_protocol::page::Locator {
+            page_id: page_id.clone(),
+            selector: "#drop-zone".to_owned(),
+            by: None,
+            steps: Vec::new(),
+        });
+
+        let mut last_drag_pos: Option<(f64, f64)> = None;
+        let mut drag_steps_seen = 0usize;
+        let mut cancelled = false;
+        let released_at = {
+            let mut action = Some(Box::pin(act(&driver, request, &clock)));
+            loop {
+                tokio::select! {
+                    biased;
+                    res = async {
+                        match action.as_mut() {
+                            Some(fut) => fut.await,
+                            None => std::future::pending().await,
+                        }
+                    } => panic!("expected drag cancellation mid-Phase 2, got {res:?}"),
+                    () = &mut engine => panic!("engine ended early"),
+                    () = &mut connection => panic!("connection ended early"),
+                    command = played.command() => {
+                        let method = command["method"].as_str().unwrap_or_default();
+                        match method {
+                            "Page.createIsolatedWorld" => {
+                                played
+                                    .send(&[replay::answer(&command, json!({ "executionContextId": 1 }))])
+                                    .await;
+                            }
+                            "Runtime.evaluate" => {
+                                played
+                                    .send(&[replay::answer(
+                                        &command,
+                                        json!({ "result": { "type": "object", "objectId": "guard-1" } }),
+                                    )])
+                                    .await;
+                            }
+                            "Runtime.callFunctionOn" => {
+                                let func = command["params"]["functionDeclaration"]
+                                    .as_str()
+                                    .unwrap_or_default();
+                                if func.contains("this.check(") {
+                                    let arg = &command["params"]["arguments"][0]["value"];
+                                    let (x, y) = if arg["action"] == "drag_target" {
+                                        (250.0, 150.0)
+                                    } else {
+                                        (50.0, 50.0)
+                                    };
+                                    let value = json!({
+                                        "state": "armed", "x": x, "y": y,
+                                        "width": 1280.0, "height": 720.0, "forced": false,
+                                    });
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": value } }),
+                                        )])
+                                        .await;
+                                } else if func.contains("this.disarm()") {
+                                    played
+                                        .send(&[replay::answer(
+                                            &command,
+                                            json!({ "result": { "type": "object", "value": { "state": "landed" } } }),
+                                        )])
+                                        .await;
+                                } else {
+                                    played.send(&[replay::answer(&command, json!({}))]).await;
+                                }
+                            }
+                            "Input.dispatchMouseEvent" => {
+                                let kind = command["params"]["type"].as_str().unwrap();
+                                let buttons = command["params"]["buttons"].as_i64().unwrap_or(0);
+                                let x = command["params"]["x"].as_f64().unwrap();
+                                let y = command["params"]["y"].as_f64().unwrap();
+                                if kind == "mouseMoved" && buttons == 1 {
+                                    drag_steps_seen += 1;
+                                    if drag_steps_seen == 2 {
+                                        last_drag_pos = Some((x, y));
+                                        played.send(&[replay::answer(&command, json!({}))]).await;
+                                    } else if drag_steps_seen == 3 {
+                                        // Cancel the drag future while step 3 is in flight,
+                                        // without answering step 3 first; HeldPointer must
+                                        // send best-effort mouseReleased at step 2's coords.
+                                        cancelled = true;
+                                        action = None;
+                                        played.send(&[replay::answer(&command, json!({}))]).await;
+                                    } else {
+                                        played.send(&[replay::answer(&command, json!({}))]).await;
+                                    }
+                                } else if kind == "mouseReleased" && cancelled {
+                                    break (x, y);
+                                } else {
+                                    played.send(&[replay::answer(&command, json!({}))]).await;
+                                }
+                            }
+                            _ => {
+                                played.send(&[replay::answer(&command, json!({}))]).await;
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        assert!(cancelled);
+        assert_eq!(Some(released_at), last_drag_pos);
+        let work = driver.work().clone();
+        session_tasks.cancel();
+        session_tasks.stop().await;
+        drop((owner, live, driver, played));
+        tokio::join!(engine, connection);
+        assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+    });
 }

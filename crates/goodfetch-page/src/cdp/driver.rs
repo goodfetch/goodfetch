@@ -88,7 +88,7 @@ use crate::sync::{AsyncMutex as Mutex, Mutex as SyncMutex};
 
 pub(crate) use self::carry::{CookieOp, Origins};
 pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};
-pub(crate) use self::gestures::GestureWatch;
+pub(crate) use self::gestures::{GestureSettled, GestureWatch};
 use self::hidden_pages::HiddenPages;
 pub(crate) use self::navigation::{Arrived, ArrivedDocument, browser_id, hop_id};
 pub(crate) use self::page_reader::{ClosedShadowDecision, ClosedShadowResync, SyncMode};
@@ -4033,6 +4033,33 @@ impl PageDriver {
     /// cancel-safe drop cleanup (releasing a held button or key mid-dwell).
     pub(crate) fn send_best_effort<C: Command>(&self, params: &C) -> bool {
         self.browser.send_best_effort(Some(&self.session), params)
+    }
+
+    /// Queues a zero-argument `Runtime.callFunctionOn` on `object_id` on
+    /// `session` (or the page's own target when `None`) without waiting for a
+    /// reply, for cancel-safe / post-settlement best-effort cleanup (#4783).
+    pub(crate) fn call_handle_no_args_best_effort(
+        &self,
+        session: Option<&TargetSession>,
+        object_id: &str,
+        function: &str,
+    ) -> bool {
+        let cmd =
+            world::call_handle_no_args_typed::<serde::de::IgnoredAny>(object_id, function, false);
+        self.browser
+            .send_best_effort(Some(session.unwrap_or(&self.session)), &cmd)
+    }
+
+    /// Queues `Runtime.callFunctionOn` in `context` on `session` without
+    /// waiting for a reply, for best-effort cleanup on a child frame (#4783).
+    pub(crate) fn call_in_best_effort(
+        &self,
+        session: &TargetSession,
+        context: runtime::ExecutionContextId,
+        function: &str,
+    ) -> bool {
+        let cmd = world::call_typed::<_, serde::de::IgnoredAny>(function, &(), context);
+        self.browser.send_best_effort(Some(session), &cmd)
     }
 
     /// Sets a browser cookie on this page's Session via CDP `Network.setCookie`,

@@ -8,7 +8,7 @@ use goodfetch_cdp::SessionId;
 use goodfetch_test_support::runtime;
 use serde_json::json;
 
-use super::GestureWatch;
+use super::{GestureSettled, GestureWatch};
 use crate::cdp::driver::navigation::Navigation;
 use crate::cdp::driver::page_reader::PageReader;
 use crate::cdp::driver::replay::{self, FRAME, Played, SESSION};
@@ -264,7 +264,7 @@ async fn run_settle_scenario<F, Fut>(
     initial_events: Vec<serde_json::Value>,
     supersede_via_engine: bool,
     play_browser: F,
-) -> Result<(), goodfetch_engine::CallError>
+) -> Result<GestureSettled, goodfetch_engine::CallError>
 where
     F: FnOnce(Played) -> Fut,
     Fut: Future<Output = ()>,
@@ -307,7 +307,7 @@ fn settle_gesture_succeeds_on_commit_and_known_ends_without_document() {
             b.hold().await;
         })
         .await;
-        assert!(none.is_ok(), "no navigation must succeed: {none:?}");
+        assert_eq!(none.ok(), Some(GestureSettled::SameDocument));
 
         let committed = run_settle_scenario(
             Duration::ZERO,
@@ -328,7 +328,7 @@ fn settle_gesture_succeeds_on_commit_and_known_ends_without_document() {
             },
         )
         .await;
-        assert!(committed.is_ok(), "committed nav must succeed: {committed:?}");
+        assert_eq!(committed.ok(), Some(GestureSettled::Committed));
 
         let same_doc = run_settle_scenario(
             Duration::ZERO,
@@ -345,7 +345,7 @@ fn settle_gesture_succeeds_on_commit_and_known_ends_without_document() {
             },
         )
         .await;
-        assert!(same_doc.is_ok(), "same-doc must succeed: {same_doc:?}");
+        assert_eq!(same_doc.ok(), Some(GestureSettled::SameDocument));
 
         let download = run_settle_scenario(
             Duration::ZERO,

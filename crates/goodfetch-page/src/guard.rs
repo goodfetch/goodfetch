@@ -64,14 +64,14 @@ use self::check::{
     CALL_CHECK, CHECK, CLICK_EVENTS, CheckExtras, DISARM, GUARD_BUNDLE, HOVER_EVENTS, Seen, Step,
     TAP_EVENTS, Target, TargetIdentity,
 };
-use crate::cdp::driver::{GestureWatch, PageDriver};
+use crate::cdp::driver::{GestureSettled, GestureWatch, PageDriver};
 use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, SyncMode, TargetSession, keys};
 use crate::errors::{Call, Unanswered};
 use crate::hiding::Hidden;
 use crate::human_input::{PageHumanInput, Point, Viewport};
 use crate::locator::{self, LocatorRef};
 use crate::page_owner::PageOwner;
-use crate::page_reads::Turn;
+use crate::page_reads::{ActiveGuardTarget, Turn};
 use crate::placeholders::{BoundSecret, PendingCodePause, ResolvedSecret};
 
 tokio::task_local! {
@@ -443,6 +443,143 @@ enum DisarmOutcome {
     Missing,
 }
 
+/// Cancel-safe guard that queues a best-effort `mouseReleased` if an action
+/// future is dropped, timed out, or fails while the primary pointer button is
+/// depressed, without leaving a pending CDP entry.
+pub(super) struct HeldPointer {
+    cdp: CdpPage,
+    at: Point,
+    armed: bool,
+}
+
+impl HeldPointer {
+    pub(super) fn arm(cdp: CdpPage, at: Point) -> Self {
+        Self {
+            cdp,
+            at,
+            armed: true,
+        }
+    }
+
+    pub(super) fn move_to(&mut self, at: Point) {
+        self.at = at;
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(super) fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    pub(super) fn position(&self) -> Point {
+        self.at
+    }
+}
+
+impl Drop for HeldPointer {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cdp.pointer_up_best_effort(self.at.x, self.at.y);
+        }
+    }
+}
+
+/// Kept guard target (`objectId` bundle or child-frame context) whose
+/// `hook.active` listener remained armed when `during_epilogue` yielded early
+/// on a started cross-document navigation (#4783).
+///
+/// Dropping it while still armed queues a best-effort `disarm()` without
+/// waiting for a reply (zero `CdpPendingOrphans`); [`Self::disarm_now`] awaits
+/// `disarm()` once a non-replacing navigation ends on the same document;
+/// [`Self::forget`] suppresses disarm once a new document committed or the
+/// renderer crashed.
+pub(super) struct PendingDisarm {
+    page: PageDriver,
+    target: Option<ActiveGuardTarget>,
+}
+
+impl PendingDisarm {
+    pub(super) fn new(page: PageDriver, target: ActiveGuardTarget) -> Self {
+        Self {
+            page,
+            target: Some(target),
+        }
+    }
+
+    /// Suppresses disarm once a new document committed or the renderer crashed.
+    pub(super) fn forget(&mut self) {
+        self.target = None;
+    }
+
+    /// Awaits `disarm()` on the same document so subsequent non-guard input is
+    /// never cancelled after a non-replacing navigation (download, HTTP 204,
+    /// `window.stop()`).
+    async fn disarm_now(mut self) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        match target {
+            ActiveGuardTarget::Bundle {
+                session: None,
+                object_id,
+            } => {
+                let _ = CdpPage::of(&self.page)
+                    .call_on_handle_no_args::<serde::de::IgnoredAny>(&object_id, CALL_DISARM, false)
+                    .await;
+            }
+            ActiveGuardTarget::Bundle {
+                session: Some(session),
+                object_id,
+            } => {
+                let _ = self
+                    .page
+                    .call_handle_no_args_in_typed::<serde::de::IgnoredAny>(
+                        &session,
+                        &object_id,
+                        CALL_DISARM,
+                        false,
+                    )
+                    .await;
+            }
+            ActiveGuardTarget::Context { session, context } => {
+                let _ = self
+                    .page
+                    .call_in_typed::<_, serde::de::IgnoredAny>(&session, context, DISARM, &())
+                    .await;
+            }
+        }
+    }
+}
+
+impl Drop for PendingDisarm {
+    fn drop(&mut self) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        match target {
+            ActiveGuardTarget::Bundle { session, object_id } => {
+                self.page.call_handle_no_args_best_effort(
+                    session.as_ref(),
+                    &object_id,
+                    CALL_DISARM,
+                );
+            }
+            ActiveGuardTarget::Context { session, context } => {
+                self.page.call_in_best_effort(&session, context, DISARM);
+            }
+        }
+    }
+}
+
+/// Post-action navigation watch plus any armed guard target to disarm if the
+/// navigation settles on the same document or fails without crashing (#4783).
+pub(super) struct PendingSettle {
+    pub(super) watch: Box<GestureWatch>,
+    pub(super) disarm: Option<PendingDisarm>,
+}
+
 /// Resolved post-dispatch gesture outcome after checking navigation/crash
 /// signals when the guard witness disappeared (#4783).
 enum ResolvedOutcome {
@@ -738,8 +875,27 @@ pub(crate) async fn act(
             };
         }
     };
-    if let Some(watch) = settle {
-        Box::pin(counted_page.settle_gesture(*watch, operation)).await?;
+    if let Some(PendingSettle { watch, mut disarm }) = settle {
+        match Box::pin(counted_page.settle_gesture(*watch, operation)).await {
+            Ok(GestureSettled::Committed) => {
+                if let Some(disarm) = disarm.as_mut() {
+                    disarm.forget();
+                }
+            }
+            Ok(GestureSettled::SameDocument) => {
+                if let Some(disarm) = disarm.take() {
+                    disarm.disarm_now().await;
+                }
+            }
+            Err(error) => {
+                if error.code() == goodfetch_protocol::page::PAGE_CRASHED.name
+                    && let Some(disarm) = disarm.as_mut()
+                {
+                    disarm.forget();
+                }
+                return Err(error);
+            }
+        }
     }
     Ok(acted)
 }
@@ -756,7 +912,7 @@ async fn attempt(
     request: Request<'_>,
     clock: &Clock,
     dispatched: &AtomicBool,
-) -> Result<(Acted, Option<Box<GestureWatch>>), CallError> {
+) -> Result<(Acted, Option<PendingSettle>), CallError> {
     let left = request.window.left();
     let progress = request.window.progress.clone();
     let mut budget = ActionBudget::new(*clock, left, progress.as_ref());
@@ -976,10 +1132,10 @@ async fn attempt(
                     }
                 };
                 match outcome {
-                    PointerOutcome::Landed(watch) => {
+                    PointerOutcome::Landed(settle) => {
                         drop(turn);
                         let settle = if request.handle.is_none() {
-                            watch
+                            settle
                         } else {
                             None
                         };
@@ -1036,7 +1192,13 @@ async fn attempt(
                     }
                     FocusedOutcome::Settle(watch) => {
                         drop(turn);
-                        return Ok((Acted::default(), Some(watch)));
+                        return Ok((
+                            Acted::default(),
+                            Some(PendingSettle {
+                                watch,
+                                disarm: None,
+                            }),
+                        ));
                     }
                 }
             }
@@ -1421,7 +1583,7 @@ async fn perform_fill(
 
 /// What a pointer action produced before settling any navigation it started.
 enum PointerOutcome {
-    Landed(Option<Box<GestureWatch>>),
+    Landed(Option<PendingSettle>),
     Suppressed(String),
     Uncertain(String),
 }
@@ -1429,14 +1591,23 @@ enum PointerOutcome {
 /// Maps a resolved gesture outcome onto a [`PointerOutcome`], keeping `watch`
 /// only when it landed and may have started a navigation.
 fn pointer_outcome(
-    landed: DisarmOutcome,
+    (landed, mut pending_disarm): (DisarmOutcome, Option<PendingDisarm>),
     watch: GestureWatch,
     settle: bool,
 ) -> Result<PointerOutcome, CallError> {
-    match resolve_landed(landed, &watch)? {
-        ResolvedOutcome::Landed => Ok(PointerOutcome::Landed(settle.then(|| Box::new(watch)))),
-        ResolvedOutcome::Suppressed(observed) => Ok(PointerOutcome::Suppressed(observed)),
-        ResolvedOutcome::Uncertain(observed) => Ok(PointerOutcome::Uncertain(observed)),
+    match resolve_landed(landed, &watch) {
+        Ok(ResolvedOutcome::Landed) => Ok(PointerOutcome::Landed(settle.then(|| PendingSettle {
+            watch: Box::new(watch),
+            disarm: pending_disarm,
+        }))),
+        Ok(ResolvedOutcome::Suppressed(observed)) => Ok(PointerOutcome::Suppressed(observed)),
+        Ok(ResolvedOutcome::Uncertain(observed)) => Ok(PointerOutcome::Uncertain(observed)),
+        Err(error) => {
+            if let Some(disarm) = pending_disarm.as_mut() {
+                disarm.forget();
+            }
+            Err(error)
+        }
     }
 }
 
@@ -1488,7 +1659,7 @@ async fn perform_pointer(
                     dispatch_click(page, turn, (target.x, target.y), *opts, timing.0, &call);
                 Box::pin(watch.during(clicked)).await?;
             }
-            let outcome = finish_pointer(&mut watch, turn, forced).await?;
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, true)
         }
         Action::Check(_) => {
@@ -1505,7 +1676,7 @@ async fn perform_pointer(
                 &call,
             );
             Box::pin(watch.during(clicked)).await?;
-            let outcome = finish_pointer(&mut watch, turn, forced).await?;
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, true)
         }
         Action::Tap => {
@@ -1529,7 +1700,7 @@ async fn perform_pointer(
             let tapped =
                 cdp.touch_tap_with_contact((target.x, target.y), contact, turn.devices(), &call);
             Box::pin(watch.during(tapped)).await?;
-            let outcome = finish_pointer(&mut watch, turn, forced).await?;
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, true)
         }
         Action::Hover => {
@@ -1540,7 +1711,7 @@ async fn perform_pointer(
             let cdp = CdpPage::of(page);
             let hovered = cdp.mouse_move(((target.x, target.y), 1), turn.devices(), &call);
             Box::pin(watch.during(hovered)).await?;
-            let outcome = finish_pointer(&mut watch, turn, forced).await?;
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, false)
         }
         Action::PressAndHold(hold) => {
@@ -1555,7 +1726,7 @@ async fn perform_pointer(
                 timing,
             );
             Box::pin(watch.during(action)).await?;
-            let outcome = finish_pointer(&mut watch, turn, forced).await?;
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
             pointer_outcome(outcome, watch, true)
         }
         _ => Err(mismatched(&"armed")),
@@ -1564,22 +1735,28 @@ async fn perform_pointer(
 
 /// Runs the post-input epilogue (`settled` for forced gestures, `landed` for
 /// guarded gestures) under [`GestureWatch::during_epilogue`], yielding early
-/// with [`DisarmOutcome::Missing`] if a requested cross-document navigation
-/// has already started and Chromium is holding renderer commands (#4783).
+/// with [`DisarmOutcome::Missing`] plus a [`PendingDisarm`] handle if a
+/// requested cross-document navigation has already started and Chromium is
+/// holding renderer commands (#4783).
 async fn finish_pointer(
+    page: &PageDriver,
     watch: &mut GestureWatch,
     turn: &mut Turn,
     forced: bool,
-) -> Result<DisarmOutcome, CallError> {
+) -> Result<(DisarmOutcome, Option<PendingDisarm>), CallError> {
     if forced {
         if let Some(res) = Box::pin(watch.during_epilogue(settled(turn))).await {
             res?;
         }
-        Ok(DisarmOutcome::Landed)
+        Ok((DisarmOutcome::Landed, None))
     } else {
         match Box::pin(watch.during_epilogue(landed(turn))).await {
-            Some(res) => res,
-            None => Ok(DisarmOutcome::Missing),
+            Some(res) => Ok((res?, None)),
+            None => Ok((
+                DisarmOutcome::Missing,
+                turn.active_guard_target()
+                    .map(|target| PendingDisarm::new(page.clone(), target)),
+            )),
         }
     }
 }

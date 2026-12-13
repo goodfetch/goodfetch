@@ -10,6 +10,7 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 
+use super::HeldPointer;
 use crate::cdp::{CdpPage, KeyPress, keys};
 use crate::errors::Unanswered;
 use crate::human_input::{KeyKind, Keystroke, PageHumanInput, Point, Viewport};
@@ -26,41 +27,6 @@ const HUMAN_HOLD_CAP: Duration = Duration::from_secs(9);
 
 /// Verifies the focused field holds the exact requested value after typing.
 const VERIFY_FILL: &str = include_str!("verify_fill.js");
-
-/// Cancel-safe guard that queues a best-effort `mouseReleased` if an action
-/// future is dropped, timed out, or fails while the primary pointer button is
-/// depressed, without leaving a pending CDP entry.
-struct HeldPointer {
-    cdp: CdpPage,
-    at: Point,
-    armed: bool,
-}
-
-impl HeldPointer {
-    fn arm(cdp: CdpPage, at: Point) -> Self {
-        Self {
-            cdp,
-            at,
-            armed: true,
-        }
-    }
-
-    fn move_to(&mut self, at: Point) {
-        self.at = at;
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for HeldPointer {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cdp.pointer_up_best_effort(self.at.x, self.at.y);
-        }
-    }
-}
 
 /// Cancel-safe guard that queues best-effort `keyUp` events if a typing future
 /// is dropped, timed out, or fails while a key is depressed, without leaving a

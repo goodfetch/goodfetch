@@ -1,0 +1,23 @@
+# Cloudflare Workers Free (workerd, $0) offload for capd@4.0.23 (#4637; ADR 0076).
+# Keeps Bun and DuckDB (~100-250 MB RAM) off the Proving ground VPS.
+# Bind `cap.goodfetch.dev` as a Workers Custom Domain on the goodfetch.dev zone.
+name = "goodfetch-proving-ground-cap"
+main = "worker.mjs"
+compatibility_date = "2026-10-01"
+compatibility_flags = ["nodejs_compat"]
+
+routes = [
+  { pattern = "cap.goodfetch.dev", custom_domain = true }
+]
+
+[vars]
+CAP_SITE_KEY = "proving-ground-cap"
+CAP_CHALLENGE_COUNT = "50"
+CAP_CHALLENGE_DIFFICULTY = "4"
+
+# Cloudflare D1 Free tier (5 GB storage, 5M reads/day, $0) backs capd state.
+# Fill `database_id` during owner provisioning (#4642).
+[[d1_databases]]
+binding = "CAP_DB"
+database_name = "goodfetch-proving-ground-cap"
+database_id = "00000000-0000-0000-0000-000000000000"

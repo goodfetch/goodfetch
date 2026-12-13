@@ -67,3 +67,29 @@ secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
 # [friendly_captcha]
 # site_key = "FCM..."
 # secret_env = "PROVING_GROUND_FRIENDLY_CAPTCHA_SECRET"
+#
+# --- Rung 2 $0 self-hosted stack activation templates (#4628 / #4637) ---
+#
+# ALTCHA v3.8.0 HIS v2 behavioral challenge (challenges/17):
+# [altcha_his]
+# secret_env = "PROVING_GROUND_ALTCHA_KEY"
+# # min_samples = 5
+# # min_duration_ms = 150
+# # max_score = 0.5
+#
+# Cap (@cap.js/widget@0.1.65 + capd@4.0.23 on Cloudflare Workers Free by default):
+# [cap]
+# site_key = "proving-ground-cap"
+# secret_env = "PROVING_GROUND_CAP_SECRET"
+# siteverify = "https://cap.goodfetch.dev/proving-ground-cap/siteverify"
+# api_endpoint = "https://cap.goodfetch.dev/proving-ground-cap/"
+# mode = "workers" # or "loopback" for self-hosted parity on 127.0.0.1:8924
+#
+# Anubis v1.29.0 challenge-mode routes (challenges/18 metarefresh, challenges/19 preact):
+# [anubis_metarefresh]
+# secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
+# # algorithm = "ed25519" # set to ed25519 with an Ed25519 public key
+#
+# [anubis_preact]
+# secret_env = "PROVING_GROUND_ANUBIS_HS512_SECRET"
+# # algorithm = "ed25519" # set to ed25519 with an Ed25519 public key

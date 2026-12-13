@@ -278,7 +278,7 @@ fn the_tunnel_brings_the_public_host_to_the_copy_and_anubiss_paths_through_anubi
         json!([
             {
                 "hostname": "challenges.goodfetch.dev",
-                "path": "^/(anubis|\\.within\\.website/)",
+                "path": "^/(anubis(_metarefresh|_preact)?|\\.within\\.website/)",
                 "service": anubis,
                 "originRequest": { "httpHostHeader": HOST },
             },
@@ -483,6 +483,10 @@ fn commented_activation_templates_in_online_toml_parse_and_start_on_configured_o
         "castle",
         "ai_labyrinth",
         "friendly_captcha",
+        "altcha_his",
+        "cap",
+        "anubis_metarefresh",
+        "anubis_preact",
     ] {
         assert!(
             table.contains_key(section),
@@ -508,6 +512,8 @@ fn every_activation_template_secret_is_wired_in_workflow_and_allowlisted() {
     let uncommented = uncomment_online_templates(&deployed_config());
     let mut names = secret_names_in(&uncommented);
     names.extend([
+        "CLOUDFLARE_API_TOKEN".to_owned(),
+        "CLOUDFLARE_ACCOUNT_ID".to_owned(),
         "VERCEL_TOKEN".to_owned(),
         "VERCEL_ORG_ID".to_owned(),
         "VERCEL_PROJECT_ID".to_owned(),
@@ -598,4 +604,138 @@ origin = "https://aws.challenges.goodfetch.dev"
             "https://aws.challenges.goodfetch.dev/aws_waf".to_owned(),
         )]
     );
+}
+
+const CAP_WORKER_TEST_SCRIPT: &str = r#"
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const [workerPath] = process.argv.slice(1);
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "capd/workerd") {
+      return { shortCircuit: true, url: "capd-stub:workerd" };
+    }
+    return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url === "capd-stub:workerd") {
+      return {
+        shortCircuit: true,
+        format: "module",
+        source: `
+          export function createCapWorker() {
+            return {
+              async verifyToken(token) {
+                return token === "valid-cap-token"
+                  ? { success: true }
+                  : { success: false, "error-codes": ["invalid-input-response"] };
+              },
+              async fetch() {
+                return new Response(JSON.stringify({ challenge: true }), { status: 200 });
+              },
+            };
+          }
+        `,
+      };
+    }
+    return nextLoad(url, context);
+  },
+});
+
+const { default: worker } = await import(pathToFileURL(workerPath).href);
+const baseEnv = { CAP_SITE_KEY: "proving-ground-cap", PROVING_GROUND_CAP_SECRET: "cap-sec-1" };
+const post = (body, env = baseEnv) =>
+  worker.fetch(
+    new Request("https://cap.goodfetch.dev/proving-ground-cap/siteverify", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+    env,
+    {},
+  );
+
+const ok = await post({ secret: "cap-sec-1", response: "valid-cap-token" });
+assert.equal(ok.status, 200);
+assert.deepEqual(await ok.json(), { success: true });
+
+const badSecret = await post({ secret: "wrong", response: "valid-cap-token" });
+assert.equal(badSecret.status, 403);
+assert.deepEqual(await badSecret.json(), { success: false, "error-codes": ["invalid-input-secret"] });
+
+const badToken = await post({ secret: "cap-sec-1", response: "forged-token" });
+assert.equal(badToken.status, 200);
+assert.deepEqual(await badToken.json(), { success: false, "error-codes": ["invalid-input-response"] });
+
+const missingEnv = await post({}, { CAP_SITE_KEY: "proving-ground-cap" });
+assert.equal(missingEnv.status, 500);
+"#;
+
+#[test]
+fn cap_workers_bundle_pins_capd_4_0_23_and_verifies_siteverify_fail_closed() {
+    let package_json: Value = serde_json::from_str(&read(&deploy_file("cap/package.json")))
+        .expect("cap/package.json is JSON");
+    assert_eq!(
+        package_json["dependencies"]["capd"].as_str(),
+        Some("4.0.23")
+    );
+    let wrangler = read(&deploy_file("cap/wrangler.toml"));
+    assert!(
+        wrangler.contains("cap.goodfetch.dev"),
+        "cap/wrangler.toml must bind cap.goodfetch.dev custom domain"
+    );
+    assert!(
+        wrangler.contains("main = \"worker.mjs\""),
+        "cap/wrangler.toml must point at worker.mjs"
+    );
+
+    let env = TestEnv::new();
+    let worker_mjs = deploy_file("cap/worker.mjs");
+    let output = env
+        .process_command("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(CAP_WORKER_TEST_SCRIPT)
+        .arg(&worker_mjs)
+        .env("PATH", std::env::var_os("PATH").expect("PATH is set"))
+        .output()
+        .expect("node executes cap worker unit test");
+    assert!(
+        output.status.success(),
+        "cap worker test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn anubis_v1_29_0_pin_and_policy_routes_align_with_systemd_unit() {
+    let deploy_sh = read(&deploy_file("deploy.sh"));
+    assert_eq!(shell_assignment(&deploy_sh, "ANUBIS_VERSION"), "1.29.0");
+    let sha256 = shell_assignment(&deploy_sh, "ANUBIS_SHA256");
+    assert!(
+        sha256.len() == 64
+            && sha256
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "ANUBIS_SHA256 must be 64 lowercase hex digits, got `{sha256}`"
+    );
+    assert_eq!(
+        unit_environment("goodfetch-anubis.service", "POLICY_FNAME"),
+        "/opt/goodfetch-proving-ground/anubis-policies.yaml"
+    );
+    let policies = read(&deploy_file("anubis-policies.yaml"));
+    for required in [
+        "^/anubis($|\\?)",
+        "^/anubis_metarefresh($|\\?)",
+        "^/anubis_preact($|\\?)",
+        "algorithm: metarefresh",
+        "algorithm: preact",
+    ] {
+        assert!(
+            policies.contains(required),
+            "anubis-policies.yaml missing `{required}`"
+        );
+    }
 }

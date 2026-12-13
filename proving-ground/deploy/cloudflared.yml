@@ -15,7 +15,7 @@
 no-autoupdate: true
 ingress:
   - hostname: challenges.goodfetch.dev
-    path: ^/(anubis|\.within\.website/)
+    path: ^/(anubis(_metarefresh|_preact)?|\.within\.website/)
     service: http://127.0.0.1:8923
     originRequest:
       httpHostHeader: challenges.test

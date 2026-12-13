@@ -1,0 +1,12 @@
+{
+  "name": "goodfetch-proving-ground-cap",
+  "private": true,
+  "description": "Cloudflare Workers Free (workerd) offload bundle for capd@4.0.23 (Apache-2.0) serving cap.goodfetch.dev (#4637).",
+  "type": "module",
+  "dependencies": {
+    "capd": "4.0.23"
+  },
+  "devDependencies": {
+    "wrangler": "4.20.0"
+  }
+}

@@ -9,6 +9,7 @@
 
 mod consent;
 mod deploy;
+mod self_hosted;
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::SocketAddr;

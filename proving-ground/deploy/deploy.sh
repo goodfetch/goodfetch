@@ -16,9 +16,10 @@ set -euo pipefail
 
 CLOUDFLARED_VERSION=2026.12.0
 CLOUDFLARED_SHA256=55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef
-ANUBIS_VERSION=1.28.2
-ANUBIS_SHA256=69fa671d5438e4f54a50128228cf8c901611fea0ef5b25ad33f8514d8d24fe13
+ANUBIS_VERSION=1.29.0
+ANUBIS_SHA256=c61c51446172c246a561f454be393c5652097151162fe7a383db9ce66ab2f205
 VERCEL_VERSION=65.12.1
+WRANGLER_VERSION=4.20.0
 
 binary=${1:?usage: deploy.sh <the built goodfetch-proving-ground binary>}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -34,12 +35,17 @@ has_section() {
   grep -qx "\[$1\]" "$config"
 }
 
+# The `key` value of online.toml's section `name`, if it names one.
+section_value() {
+  awk -v section="[$1]" -v key="$2" '
+    /^\[/ { inside = ($0 == section) }
+    inside && $1 == key { gsub(/"/, "", $3); print $3 }
+  ' "$config"
+}
+
 # The `secret_env` of online.toml's section `name`, if it names one.
 section_secret() {
-  awk -v section="[$1]" '
-    /^\[/ { inside = ($0 == section) }
-    inside && $1 == "secret_env" { gsub(/"/, "", $3); print $3 }
-  ' "$config"
+  section_value "$1" secret_env
 }
 
 # The value of the secret `name`, refused when empty or when it holds a
@@ -88,19 +94,40 @@ curl -fsSL -o "$work/cloudflared" \
 echo "$CLOUDFLARED_SHA256  $work/cloudflared" | sha256sum --check --quiet
 install -m 755 "$work/cloudflared" "$opt/cloudflared"
 
-# Anubis, signing with the key the copy verifies its cookie with.
-if has_section anubis; then
-  anubis_key=$(secret "$(section_secret anubis)")
+# Anubis v1.29.0, signing with the key the copy verifies its cookie with, and
+# loading path-routed PoW / metarefresh / preact challenge policies.
+if has_section anubis || has_section anubis_metarefresh || has_section anubis_preact; then
+  anubis_section=anubis
+  has_section anubis || anubis_section=anubis_metarefresh
+  has_section "$anubis_section" || anubis_section=anubis_preact
+  anubis_key=$(secret "$(section_secret "$anubis_section")")
+  anubis_alg=$(section_value "$anubis_section" algorithm)
   (
     umask 077
-    printf 'HS512_SECRET=%s\n' "$anubis_key" >"$etc/anubis.env"
+    if [[ $anubis_alg == ed25519 || $anubis_alg == eddsa ]]; then
+      printf 'ED25519_PRIVATE_KEY_HEX=%s\n' "$anubis_key" >"$etc/anubis.env"
+    else
+      printf 'HS512_SECRET=%s\n' "$anubis_key" >"$etc/anubis.env"
+    fi
   )
+  install -m 644 "$here/anubis-policies.yaml" "$opt/"
   curl -fsSL -o "$work/anubis.tar.gz" \
     "https://github.com/TecharoHQ/anubis/releases/download/v$ANUBIS_VERSION/anubis-$ANUBIS_VERSION-linux-amd64.tar.gz"
   echo "$ANUBIS_SHA256  $work/anubis.tar.gz" | sha256sum --check --quiet
   tar -xzf "$work/anubis.tar.gz" -C "$work"
   install -m 755 "$work/anubis-$ANUBIS_VERSION-linux-amd64/bin/anubis" "$opt/anubis"
   services+=(goodfetch-anubis.service)
+fi
+
+# Optional loopback Cap parity service when `[cap]` sets `mode = "loopback"`.
+cap_mode=$(section_value cap mode || true)
+if has_section cap && [[ $cap_mode == loopback ]]; then
+  cap_secret=$(secret "$(section_secret cap)")
+  (
+    umask 077
+    printf 'PROVING_GROUND_CAP_SECRET=%s\n' "$cap_secret" >"$etc/cap.env"
+  )
+  services+=(goodfetch-cap.service)
 fi
 for service in "${services[@]}"; do
   install -m 644 "$here/$service" "$units/"
@@ -145,6 +172,17 @@ systemctl status --no-pager "$@" >&2
 echo "the copy does not answer /$vendor" >&2
 exit 1
 REMOTE
+
+# Cap (`capd@4.0.23`) on Cloudflare Workers Free (`workerd`, $0) by default.
+if has_section cap && [[ $cap_mode != loopback ]]; then
+  : "${CLOUDFLARE_API_TOKEN:?} ${CLOUDFLARE_ACCOUNT_ID:?}"
+  cap_secret=$(secret "$(section_secret cap)")
+  (
+    cd "$here/cap"
+    npx --yes "wrangler@$WRANGLER_VERSION" deploy
+    printf '%s' "$cap_secret" | npx --yes "wrangler@$WRANGLER_VERSION" secret put PROVING_GROUND_CAP_SECRET
+  )
+fi
 
 # BotID's host on Vercel.
 if has_section botid; then

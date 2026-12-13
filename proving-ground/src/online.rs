@@ -107,12 +107,16 @@
 //! Size: one concern, the online copy's vendor dispatch, Siteverify/ALTCHA/
 //! Anubis/edge/Tier A2 verifiers, and verdict storage.
 
+mod altcha;
+mod anubis;
 mod config;
 mod consent;
 mod edge;
 mod recaptcha;
 mod trial;
 
+use self::altcha::{Altcha, AltchaHis};
+use self::anubis::{Anubis, AnubisMode};
 pub(crate) use self::config::Config;
 use self::config::{CastleSection, FriendlyCaptchaSection};
 use self::edge::EdgeVendor;
@@ -125,14 +129,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER};
+use data_encoding::BASE64;
 use hmac::{Hmac, Mac as _};
-use hyper::header::{COOKIE, HeaderMap, HeaderValue};
+use hyper::header::{HeaderMap, HeaderValue};
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256, Sha512};
+use sha2::{Digest as _, Sha256};
 
-use crate::clock;
 use crate::exchange::{self, Reply};
 use crate::sync::Mutex;
 
@@ -148,20 +151,8 @@ const ANSWER_LIMIT: usize = 64 * 1024;
 /// The bot score under which Cloudflare calls a request likely automated.
 const CLOUDFLARE_MIN_SCORE: f64 = 30.0;
 
-/// ALTCHA's difficulty when the configuration sets none: its own default.
-const ALTCHA_MAX_NUMBER: u64 = 1_000_000;
-
-/// How long an issued ALTCHA challenge may be solved.
-const ALTCHA_LIFETIME_SECONDS: u64 = 600;
-
-/// The most ALTCHA challenges open at once; past it, none is issued.
-const ALTCHA_OPEN_LIMIT: usize = 10_000;
-
 /// The most Turnstile accepted-token digests kept for replay deduplication.
 const TURNSTILE_REPLAY_LIMIT: usize = 10_000;
-
-/// The cookie Anubis sets once a client passed its challenge.
-const ANUBIS_COOKIE: &str = "techaro.lol-anubis-auth";
 
 /// The header that proves a request came through the edge.
 const EDGE_HEADER: &str = "x-proving-ground-edge";
@@ -199,6 +190,9 @@ pub(crate) enum Vendor {
     Castle,
     AiLabyrinth,
     FriendlyCaptcha,
+    AltchaHis,
+    AnubisMetarefresh,
+    AnubisPreact,
 }
 
 impl Vendor {
@@ -230,6 +224,9 @@ impl Vendor {
             Self::Castle => "castle",
             Self::AiLabyrinth => "ai_labyrinth",
             Self::FriendlyCaptcha => "friendly_captcha",
+            Self::AltchaHis => "altcha_his",
+            Self::AnubisMetarefresh => "anubis_metarefresh",
+            Self::AnubisPreact => "anubis_preact",
         }
     }
 }
@@ -271,7 +268,7 @@ impl TokenVendor {
     }
 
     /// The widget's script and element, in the form that posts its token.
-    fn widget(self, site_key: &str) -> String {
+    fn widget(self, site_key: &str, api_endpoint: Option<&str>) -> String {
         let key = escape(site_key);
         match self {
             Self::Turnstile => format!(
@@ -280,9 +277,12 @@ impl TokenVendor {
             Self::Hcaptcha => format!(
                 r#"<script src="https://js.hcaptcha.com/1/api.js" async defer></script><div class="h-captcha" data-sitekey="{key}"></div>"#
             ),
-            Self::Cap => format!(
-                r#"<script src="https://cdn.jsdelivr.net/npm/@cap.js/widget@0.1.26" async></script><cap-widget data-cap-api-endpoint="/cap/{key}/"></cap-widget>"#
-            ),
+            Self::Cap => {
+                let endpoint = api_endpoint.map_or_else(|| format!("/cap/{key}/"), escape);
+                format!(
+                    r#"<script src="https://cdn.jsdelivr.net/npm/@cap.js/widget@0.1.65" async></script><cap-widget data-cap-api-endpoint="{endpoint}"></cap-widget>"#
+                )
+            }
         }
     }
 }
@@ -392,24 +392,9 @@ struct Siteverify {
     site_key: String,
     secret: String,
     endpoint: String,
+    api_endpoint: Option<String>,
     expected_hostname: Option<String>,
     replayed: Mutex<ReplayCache>,
-}
-
-/// ALTCHA's key, difficulty and the challenges it issued and has not
-/// accepted yet.
-struct Altcha {
-    key: Vec<u8>,
-    max_number: u64,
-    issued: Mutex<Issued>,
-}
-
-struct Issued {
-    /// How many challenges were issued: each one's salt and number derive
-    /// from its place.
-    count: u64,
-    /// The salts of the challenges open.
-    open: HashSet<String>,
 }
 
 /// How one configured vendor is judged.
@@ -417,7 +402,8 @@ enum Check {
     Siteverify(Siteverify),
     Recaptcha(Recaptcha),
     Altcha(Altcha),
-    Anubis { key: Vec<u8> },
+    AltchaHis(AltchaHis),
+    Anubis(Anubis),
     Edge(EdgeVendor),
     Consent(consent::Prompt),
     Castle(Castle),
@@ -431,7 +417,8 @@ impl Check {
             Self::Siteverify(siteverify) => siteverify.vendor.vendor(),
             Self::Recaptcha(_) => Vendor::Recaptcha,
             Self::Altcha(_) => Vendor::Altcha,
-            Self::Anubis { .. } => Vendor::Anubis,
+            Self::AltchaHis(_) => Vendor::AltchaHis,
+            Self::Anubis(anubis) => anubis.vendor(),
             Self::Edge(edge) => edge.vendor(),
             Self::Consent(prompt) => prompt.vendor(),
             Self::Castle(_) => Vendor::Castle,
@@ -468,23 +455,6 @@ struct SiteverifyAnswer {
     hostname: Option<String>,
 }
 
-/// What ALTCHA's widget posts: the challenge it solved and its number.
-#[derive(Deserialize)]
-struct AltchaSolution {
-    algorithm: String,
-    challenge: String,
-    number: u64,
-    salt: String,
-    signature: String,
-}
-
-/// The claims of Anubis's cookie the copy checks.
-#[derive(Deserialize)]
-struct AnubisClaims {
-    exp: i64,
-    nbf: Option<i64>,
-}
-
 impl Online {
     /// The copy of `config`'s vendors, each with the secret `secret` gives
     /// for its variable.
@@ -508,19 +478,26 @@ impl Online {
         let mut checks = build_token_checks(config, origin_host.as_deref(), &read)?;
         let mut edge_origins = Vec::new();
         if let Some(section) = &config.altcha {
-            checks.push(Check::Altcha(Altcha {
-                key: read("altcha", &section.secret_env)?.into_bytes(),
-                max_number: section.max_number.unwrap_or(ALTCHA_MAX_NUMBER),
-                issued: Mutex::new(Issued {
-                    count: 0,
-                    open: HashSet::new(),
-                }),
-            }));
+            checks.push(Check::Altcha(Altcha::new(
+                section,
+                read("altcha", &section.secret_env)?.into_bytes(),
+            )?));
         }
-        if let Some(section) = &config.anubis {
-            checks.push(Check::Anubis {
-                key: read("anubis", &section.secret_env)?.into_bytes(),
-            });
+        if let Some(section) = &config.altcha_his {
+            checks.push(Check::AltchaHis(AltchaHis::new(
+                section,
+                read("altcha_his", &section.secret_env)?.into_bytes(),
+            )));
+        }
+        for (mode, section) in [
+            (AnubisMode::Pow, &config.anubis),
+            (AnubisMode::Metarefresh, &config.anubis_metarefresh),
+            (AnubisMode::Preact, &config.anubis_preact),
+        ] {
+            let Some(section) = section else { continue };
+            let name = mode.vendor().name();
+            let key = read(name, &section.secret_env)?;
+            checks.push(Check::Anubis(Anubis::new(mode, section.algorithm, &key)?));
         }
         for (name, section) in [
             ("cloudflare_bot_score", &config.cloudflare_bot_score),
@@ -585,17 +562,14 @@ impl Online {
         self.trials.lock().clear();
         for check in &self.checks {
             match check {
-                Check::Altcha(altcha) => {
-                    let mut issued = altcha.issued.lock();
-                    issued.count = 0;
-                    issued.open.clear();
-                }
+                Check::Altcha(altcha) => altcha.reset(),
+                Check::AltchaHis(his) => his.reset(),
                 Check::Siteverify(siteverify) => {
                     siteverify.replayed.lock().clear();
                 }
                 Check::AiLabyrinth(labyrinth) => labyrinth.reset(),
                 Check::Recaptcha(_)
-                | Check::Anubis { .. }
+                | Check::Anubis(_)
                 | Check::Edge(_)
                 | Check::Consent(_)
                 | Check::Castle(_)
@@ -661,9 +635,12 @@ impl Online {
                 return Some((prompt.page(trial.as_deref()), None));
             }
             (Check::Consent(prompt), &Method::GET, Some("answer")) => prompt.answer(headers),
-            (Check::Anubis { key }, &Method::GET, None) => anubis(key, headers),
+            (Check::Anubis(anubis), &Method::GET, None) => anubis.verify(headers),
             (Check::Altcha(altcha), &Method::GET, Some("challenge")) => {
                 return Some((altcha.challenge(), None));
+            }
+            (Check::AltchaHis(his), &Method::GET, Some("challenge")) => {
+                return Some((his.challenge(), None));
             }
             (Check::AiLabyrinth(_), &Method::GET, None) => {
                 return Some((AiLabyrinth::page(trial.as_deref()), None));
@@ -675,11 +652,11 @@ impl Online {
                 return Some((reply, Some(trap_verdict)));
             }
             (Check::Consent(_), _, None | Some("answer"))
-            | (Check::Anubis { .. }, _, None)
+            | (Check::Anubis(_), _, None)
             | (Check::AiLabyrinth(_), _, Some("trap")) => {
                 return Some((method_not_allowed(), None));
             }
-            (Check::Anubis { .. } | Check::Consent(_), _, Some(_)) => return None,
+            (Check::Anubis(_) | Check::Consent(_), _, Some(_)) => return None,
             (_, &Method::GET, None) => return Some((page(check, trial.as_deref()), None)),
             (_, &Method::POST, Some("verify")) => match check {
                 Check::Siteverify(siteverify) => {
@@ -698,6 +675,10 @@ impl Online {
                     }
                 }
                 Check::Altcha(altcha) => altcha.verify(exchange::form_value(form(), "altcha")),
+                Check::AltchaHis(his) => his.verify(
+                    exchange::form_value(form(), "altcha")
+                        .or_else(|| exchange::form_value(form(), "altcha_his")),
+                ),
                 Check::Edge(edge) => self.edge(*edge, headers),
                 Check::Castle(castle) => {
                     match exchange::form_value(form(), "castle_request_token")
@@ -718,7 +699,7 @@ impl Online {
                         }
                     }
                 }
-                Check::Anubis { .. } | Check::Consent(_) => return None,
+                Check::Anubis(_) | Check::Consent(_) => return None,
             },
             (_, _, None | Some("verify")) => return Some((method_not_allowed(), None)),
             _ => return None,
@@ -824,24 +805,14 @@ fn build_token_checks(
     read: &impl Fn(&str, &str) -> Result<String>,
 ) -> Result<Vec<Check>> {
     let mut checks = Vec::new();
-    for (vendor, section) in [
-        (TokenVendor::Turnstile, &config.turnstile),
-        (TokenVendor::Cap, &config.cap),
-    ] {
-        let Some(section) = section else { continue };
-        let name = vendor.vendor().name();
-        let Some(endpoint) = section
+    if let Some(section) = &config.turnstile {
+        let endpoint = section
             .siteverify
             .clone()
-            .or_else(|| vendor.siteverify().map(str::to_owned))
-        else {
-            bail!("the {name} section names no siteverify endpoint");
-        };
-        if section.expected_hostname.is_some() && vendor != TokenVendor::Turnstile {
-            bail!("the {name} section sets expected_hostname, which only turnstile takes");
-        }
-        let secret = read(name, &section.secret_env)?;
-        if vendor == TokenVendor::Turnstile && is_cloudflare_turnstile_endpoint(&endpoint) {
+            .or_else(|| TokenVendor::Turnstile.siteverify().map(str::to_owned))
+            .expect("invariant: turnstile has a default siteverify endpoint");
+        let secret = read("turnstile", &section.secret_env)?;
+        if is_cloudflare_turnstile_endpoint(&endpoint) {
             if is_turnstile_dummy_credential(&section.site_key) {
                 bail!(
                     "the turnstile section uses a Cloudflare dummy test site_key (`{}`); configure a real production site key or set a local stand-in siteverify override",
@@ -855,19 +826,34 @@ fn build_token_checks(
                 );
             }
         }
-        let expected_hostname = (vendor == TokenVendor::Turnstile).then(|| {
+        let expected_hostname = Some(
             section
                 .expected_hostname
                 .clone()
                 .or_else(|| origin_host.map(str::to_owned))
-                .unwrap_or_else(|| HOST.to_owned())
-        });
+                .unwrap_or_else(|| HOST.to_owned()),
+        );
         checks.push(Check::Siteverify(Siteverify {
-            vendor,
+            vendor: TokenVendor::Turnstile,
             site_key: section.site_key.clone(),
             secret,
             endpoint,
+            api_endpoint: None,
             expected_hostname,
+            replayed: Mutex::default(),
+        }));
+    }
+    if let Some(section) = &config.cap {
+        let Some(endpoint) = section.siteverify.clone() else {
+            bail!("the cap section names no siteverify endpoint");
+        };
+        checks.push(Check::Siteverify(Siteverify {
+            vendor: TokenVendor::Cap,
+            site_key: section.site_key.clone(),
+            secret: read("cap", &section.secret_env)?,
+            endpoint,
+            api_endpoint: section.api_endpoint.clone(),
+            expected_hostname: None,
             replayed: Mutex::default(),
         }));
     }
@@ -882,6 +868,7 @@ fn build_token_checks(
             site_key: section.site_key.clone(),
             secret: read("hcaptcha", &section.secret_env)?,
             endpoint,
+            api_endpoint: None,
             expected_hostname: None,
             replayed: Mutex::default(),
         }));
@@ -965,124 +952,6 @@ fn judge(siteverify: &Siteverify, answer: &SiteverifyAnswer) -> Verdict {
     }
 }
 
-impl Altcha {
-    /// A new challenge, as ALTCHA's widget fetches it: a number up to
-    /// `max_number` hidden behind its SHA-256 hash with a salt that says
-    /// when it expires, signed with the key.
-    fn challenge(&self) -> Reply {
-        let mut issued = self.issued.lock();
-        if issued.open.len() >= ALTCHA_OPEN_LIMIT {
-            return Reply::error(StatusCode::SERVICE_UNAVAILABLE, "too_many_open_challenges");
-        }
-        let place = issued.count;
-        issued.count += 1;
-        let derived = hmac_sha256(&self.key, format!("challenge {place}").as_bytes());
-        let (salt_bytes, number_bytes) = derived.split_at(12);
-        let expires = clock::unix_seconds() + ALTCHA_LIFETIME_SECONDS;
-        let salt = format!("{}?expires={expires}", HEXLOWER.encode(salt_bytes));
-        let mut number = [0; 8];
-        number.copy_from_slice(&number_bytes[..8]);
-        let number = u64::from_be_bytes(number) % (self.max_number.saturating_add(1));
-        let challenge = HEXLOWER.encode(&Sha256::digest(format!("{salt}{number}").as_bytes()));
-        let signature = HEXLOWER.encode(&hmac_sha256(&self.key, challenge.as_bytes()));
-        issued.open.insert(salt.clone());
-        Reply::json(
-            StatusCode::OK,
-            &serde_json::json!({
-                "algorithm": "SHA-256",
-                "challenge": challenge,
-                "maxnumber": self.max_number,
-                "salt": salt,
-                "signature": signature,
-            }),
-        )
-    }
-
-    /// The verdict of the widget's `payload`: its solution of a challenge
-    /// this copy issued, signed, unexpired and not accepted before.
-    fn verify(&self, payload: Option<String>) -> Verdict {
-        let failed = |reason| Verdict::new(Vendor::Altcha, Outcome::Failed, reason);
-        let Some(payload) = payload.filter(|payload| !payload.is_empty()) else {
-            return failed("missing_token");
-        };
-        let Some(solution) = BASE64
-            .decode(payload.as_bytes())
-            .ok()
-            .and_then(|json| serde_json::from_slice::<AltchaSolution>(&json).ok())
-        else {
-            return failed("malformed_solution");
-        };
-        if solution.algorithm != "SHA-256" {
-            return failed("malformed_solution");
-        }
-        let signature = HEXLOWER.encode(&hmac_sha256(&self.key, solution.challenge.as_bytes()));
-        if !same_secret(signature.as_bytes(), solution.signature.as_bytes()) {
-            return failed("bad_signature");
-        }
-        let hash = Sha256::digest(format!("{}{}", solution.salt, solution.number).as_bytes());
-        if HEXLOWER.encode(&hash) != solution.challenge {
-            return failed("wrong_solution");
-        }
-        let expires = solution
-            .salt
-            .split_once("?expires=")
-            .and_then(|(_, expires)| expires.parse::<u64>().ok());
-        if expires.is_none_or(|expires| expires <= clock::unix_seconds()) {
-            return failed("expired");
-        }
-        if !self.issued.lock().open.remove(&solution.salt) {
-            return failed("unknown_challenge");
-        }
-        Verdict::passed(Vendor::Altcha)
-    }
-}
-
-/// The verdict of Anubis's cookie on a request: signed with `key` and
-/// unexpired, or the request never came through Anubis.
-fn anubis(key: &[u8], headers: &HeaderMap) -> Verdict {
-    let failed = |reason| Verdict::new(Vendor::Anubis, Outcome::Failed, reason);
-    let token = headers
-        .get_all(COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|cookies| exchange::cookie(cookies, ANUBIS_COOKIE));
-    let Some(token) = token else {
-        return Verdict::new(Vendor::Anubis, Outcome::Inconclusive, "not_through_anubis");
-    };
-    let Some(claims) = hs512_claims(key, token) else {
-        return failed("invalid_cookie");
-    };
-    let now = i64::try_from(clock::unix_seconds()).unwrap_or(i64::MAX);
-    if claims.exp <= now || claims.nbf.is_some_and(|nbf| nbf > now) {
-        return failed("expired_cookie");
-    }
-    Verdict::passed(Vendor::Anubis)
-}
-
-/// The claims of `token`, a JSON Web Token, when its header names HS512
-/// and its signature is `key`'s.
-fn hs512_claims(key: &[u8], token: &str) -> Option<AnubisClaims> {
-    #[derive(Deserialize)]
-    struct Header {
-        alg: String,
-    }
-    let mut parts = token.split('.');
-    let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
-    if parts.next().is_some() {
-        return None;
-    }
-    let decode = |part: &str| BASE64URL_NOPAD.decode(part.as_bytes()).ok();
-    let alg = serde_json::from_slice::<Header>(&decode(header)?).ok()?.alg;
-    if alg != "HS512" {
-        return None;
-    }
-    let mut mac =
-        Hmac::<Sha512>::new_from_slice(key).expect("invariant: HMAC takes a key of any length");
-    mac.update(format!("{header}.{payload}").as_bytes());
-    mac.verify_slice(&decode(signature)?).ok()?;
-    serde_json::from_slice(&decode(payload)?).ok()
-}
-
 fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(key).expect("invariant: HMAC takes a key of any length");
@@ -1129,26 +998,21 @@ fn method_not_allowed() -> Reply {
     Reply::error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed")
 }
 
-/// ALTCHA's widget, which fetches its challenge from the copy, preserving
-/// `?trial=<id>` when present.
-fn altcha_widget(trial_suffix: &str) -> String {
-    format!(
-        r#"<script async defer src="https://cdn.jsdelivr.net/npm/altcha@1.0.0/dist/altcha.min.js" type="module"></script><altcha-widget challengeurl="/altcha/challenge{trial_suffix}"></altcha-widget>"#
-    )
-}
-
 /// A vendor's page: its widget, if any, in the form that posts what it
 /// found to `/<vendor>/verify`.
 fn page(check: &Check, trial: Option<&str>) -> Reply {
     let name = check.vendor().name();
     let suffix = trial.map(|id| format!("?trial={id}")).unwrap_or_default();
     let widget = match check {
-        Check::Siteverify(siteverify) => siteverify.vendor.widget(&siteverify.site_key),
+        Check::Siteverify(siteverify) => siteverify
+            .vendor
+            .widget(&siteverify.site_key, siteverify.api_endpoint.as_deref()),
         Check::Recaptcha(recaptcha) => recaptcha.widget(),
-        Check::Altcha(_) => altcha_widget(&suffix),
+        Check::Altcha(_) => altcha::widget("altcha", &suffix, false),
+        Check::AltchaHis(_) => altcha::widget("altcha_his", &suffix, true),
         Check::Castle(castle) => castle.widget(),
         Check::FriendlyCaptcha(friendly_captcha) => friendly_captcha.widget(),
-        Check::Anubis { .. } | Check::Edge(_) | Check::Consent(_) | Check::AiLabyrinth(_) => {
+        Check::Anubis(_) | Check::Edge(_) | Check::Consent(_) | Check::AiLabyrinth(_) => {
             String::new()
         }
     };

@@ -23,7 +23,7 @@ pub(crate) const FAMILY: &str = "challenges";
 
 /// The vendors in the order of their tasks' ordinals, from 1; ordinals are
 /// append-only, so a new vendor goes last.
-const VENDORS: [Vendor; 16] = [
+const VENDORS: [Vendor; 19] = [
     Vendor::Turnstile,
     Vendor::Recaptcha,
     Vendor::Hcaptcha,
@@ -40,6 +40,9 @@ const VENDORS: [Vendor; 16] = [
     Vendor::Castle,
     Vendor::AiLabyrinth,
     Vendor::FriendlyCaptcha,
+    Vendor::AltchaHis,
+    Vendor::AnubisMetarefresh,
+    Vendor::AnubisPreact,
 ];
 
 const DESCRIPTION: &str = "Open this page in the browser, pass the vendor's challenge on it or \
@@ -145,7 +148,9 @@ pub(crate) fn judge(
         None => online.latest_verdict(vendor),
     };
     let at = match vendor {
-        Vendor::Anubis => format!("/{}", vendor.name()),
+        Vendor::Anubis | Vendor::AnubisMetarefresh | Vendor::AnubisPreact => {
+            format!("/{}", vendor.name())
+        }
         _ if vendor.is_consent() => format!("/{}/answer", vendor.name()),
         _ => format!("/{}/verify", vendor.name()),
     };

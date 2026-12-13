@@ -94,6 +94,8 @@ http2 = []
 benchmark = []
 
 [submodules.online]
+altcha = ["config"]
+anubis = ["config"]
 config = []
 consent = ["config"]
 edge = []

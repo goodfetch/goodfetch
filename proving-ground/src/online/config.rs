@@ -17,9 +17,12 @@ pub(crate) struct Config {
     pub(super) turnstile: Option<TokenSection>,
     pub(super) recaptcha: Option<RecaptchaSection>,
     pub(super) hcaptcha: Option<HcaptchaSection>,
-    pub(super) cap: Option<TokenSection>,
+    pub(super) cap: Option<CapSection>,
     pub(super) altcha: Option<AltchaSection>,
-    pub(super) anubis: Option<KeySection>,
+    pub(super) altcha_his: Option<AltchaHisSection>,
+    pub(super) anubis: Option<AnubisSection>,
+    pub(super) anubis_metarefresh: Option<AnubisSection>,
+    pub(super) anubis_preact: Option<AnubisSection>,
     pub(super) edge: Option<KeySection>,
     pub(super) cloudflare_bot_score: Option<EdgeSection>,
     pub(super) aws_waf: Option<EdgeSection>,
@@ -93,17 +96,114 @@ pub(super) struct RecaptchaSection {
     pub(super) expected_hostname: Option<String>,
 }
 
-/// ALTCHA's section.
+/// Cap deployment mode (`workers` Cloudflare Workers Free offload by default,
+/// or `loopback` for self-hosted local parity).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum CapMode {
+    #[default]
+    Workers,
+    Loopback,
+}
+
+/// Cap's section (`@cap.js/widget@0.1.65` + `capd@4.0.23`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CapSection {
+    pub(super) site_key: String,
+    /// The environment variable holding the Cap secret (`PROVING_GROUND_CAP_SECRET`).
+    pub(super) secret_env: String,
+    /// The `capd` verification endpoint (`/<site_key>/siteverify`).
+    pub(super) siteverify: Option<String>,
+    /// Optional widget `data-cap-api-endpoint` URL (defaults to `/cap/<site_key>/`).
+    pub(super) api_endpoint: Option<String>,
+    /// Deployment mode: `workers` (Cloudflare Workers Free offload, default) or `loopback`.
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "validated in deploy config and online.toml templates"
+    )]
+    pub(super) mode: CapMode,
+}
+
+/// ALTCHA v3.8.0 challenge algorithm selector.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub(super) enum AltchaAlgorithm {
+    #[default]
+    #[serde(rename = "SHA-256")]
+    Sha256,
+    #[serde(rename = "PBKDF2/SHA-256")]
+    Pbkdf2Sha256,
+    #[serde(rename = "ARGON2ID")]
+    Argon2id,
+}
+
+impl AltchaAlgorithm {
+    pub(super) fn wire_name(self) -> &'static str {
+        match self {
+            Self::Sha256 => "SHA-256",
+            Self::Pbkdf2Sha256 => "PBKDF2/SHA-256",
+            Self::Argon2id => "ARGON2ID",
+        }
+    }
+}
+
+/// ALTCHA's section (`v3.8.0`: v1 SHA-256 or Protocol v2 PBKDF2-SHA256 / Argon2id).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AltchaSection {
     /// The environment variable holding the key challenges are signed with.
     pub(super) secret_env: String,
-    /// The largest secret number of a challenge: its difficulty.
+    /// The largest secret number of a v1 challenge: its difficulty.
     pub(super) max_number: Option<u64>,
+    /// Algorithm selector: `SHA-256` (default), `PBKDF2/SHA-256`, or `ARGON2ID`.
+    pub(super) algorithm: Option<AltchaAlgorithm>,
+    /// Protocol v2 CPU/iteration cost (PBKDF2 iterations or Argon2id time cost).
+    pub(super) cost: Option<u32>,
+    /// Protocol v2 Argon2id memory cost in KiB.
+    pub(super) memory_cost: Option<u32>,
+    /// Protocol v2 Argon2id parallelism (lanes).
+    pub(super) parallelism: Option<u32>,
+    /// Protocol v2 lowercase hexadecimal prefix required on derived keys.
+    pub(super) key_prefix: Option<String>,
 }
 
-/// A section that names only its secret's variable: Anubis's, the edge's.
+/// ALTCHA HIS v2 (Human Interaction Signature) section (`challenges/17`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AltchaHisSection {
+    /// The environment variable holding the HMAC signing key.
+    pub(super) secret_env: String,
+    /// Minimum required behavioral samples in `s`.
+    pub(super) min_samples: Option<usize>,
+    /// Minimum interaction span in milliseconds across samples.
+    pub(super) min_duration_ms: Option<u64>,
+    /// Maximum allowed automation risk score (`0.0..=1.0`).
+    pub(super) max_score: Option<f64>,
+}
+
+/// Anubis JWT verification algorithm (`v1.29.0`: HS512 or Ed25519 / `EdDSA`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum AnubisAlgorithm {
+    #[default]
+    Hs512,
+    #[serde(alias = "eddsa")]
+    Ed25519,
+}
+
+/// Anubis's section (`[anubis]`, `[anubis_metarefresh]`, `[anubis_preact]`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AnubisSection {
+    /// Environment variable holding the HS512 shared secret or Ed25519 public key.
+    pub(super) secret_env: String,
+    /// JWT signature algorithm (`hs512` default, or `ed25519` / `eddsa`).
+    #[serde(default)]
+    pub(super) algorithm: AnubisAlgorithm,
+}
+
+/// A section that names only its secret's variable: the edge's.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct KeySection {
@@ -237,6 +337,35 @@ impl Config {
             {
                 bail!("the castle section's max_risk_score must be within 0.0..=1.0");
             }
+        }
+        if let Some(altcha) = &config.altcha {
+            let algorithm = altcha.algorithm.unwrap_or(AltchaAlgorithm::Sha256);
+            if algorithm != AltchaAlgorithm::Argon2id
+                && (altcha.memory_cost.is_some() || altcha.parallelism.is_some())
+            {
+                bail!(
+                    "the altcha section sets memory_cost or parallelism, which only ARGON2ID takes"
+                );
+            }
+            if let Some(prefix) = &altcha.key_prefix
+                && (prefix.is_empty()
+                    || prefix.len() > 64
+                    || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            {
+                bail!("the altcha section's key_prefix must be 1..=64 hexadecimal characters");
+            }
+        }
+        if let Some(his) = &config.altcha_his
+            && let Some(max_score) = his.max_score
+            && (!max_score.is_finite() || !(0.0..=1.0).contains(&max_score))
+        {
+            bail!("the altcha_his section's max_score must be within 0.0..=1.0");
+        }
+        if let Some(cap) = &config.cap
+            && let Some(endpoint) = &cap.api_endpoint
+            && endpoint.trim().is_empty()
+        {
+            bail!("the cap section's api_endpoint must be non-empty when set");
         }
         if let Some(friendly_captcha) = &config.friendly_captcha
             && friendly_captcha.site_key.trim().is_empty()

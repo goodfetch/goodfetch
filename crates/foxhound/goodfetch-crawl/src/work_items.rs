@@ -64,8 +64,8 @@ pub(crate) use admission::{
     admit_keyed, admit_seeds, read_sitemap, read_syndication, read_syndication_unchanged,
 };
 pub(crate) use handoff::{
-    distinct_domains, export_domains, install_domain_handoff, remove_drained_domain,
-    remove_drained_domain_preserving_held,
+    InstalledHandoff, distinct_domains, export_domains, install_domain_handoff,
+    remove_drained_domain, remove_drained_domain_preserving_held,
 };
 pub(crate) use validation::{CheckedSeed, check_headers, check_seeds, is_http_token_byte};
 

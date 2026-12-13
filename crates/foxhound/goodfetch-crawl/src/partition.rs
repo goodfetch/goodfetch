@@ -60,6 +60,24 @@ pub const ARCHIVED_DOMAIN_STATE_AREA: &str = "__goodfetch_archived";
 /// sentinel rows such as [`ARCHIVED_DOMAIN_STATE_AREA`].
 pub const PARTITION_SENTINEL_DOMAIN_KEY: &str = "__goodfetch_partition";
 
+fn has_sqlite_table(connection: &Connection, table: &str) -> rusqlite::Result<bool> {
+    Ok(connection
+        .prepare_cached("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?
+        .query_row([table], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+fn has_work_items_fallback_columns(connection: &Connection) -> rusqlite::Result<bool> {
+    let count: i64 = connection
+        .prepare_cached(
+            "SELECT COUNT(*) FROM pragma_table_info('work_items')
+             WHERE name IN ('url', 'method', 'body', 'label')",
+        )?
+        .query_row([], |row| row.get(0))?;
+    Ok(count == 4)
+}
+
 /// Checks whether the `partition_domain_state` table exists in `connection`
 /// (added by `goodfetch-partitioned-crawl` for per-domain state attachments).
 ///
@@ -67,13 +85,7 @@ pub const PARTITION_SENTINEL_DOMAIN_KEY: &str = "__goodfetch_partition";
 ///
 /// SQLite errors while querying `sqlite_master`.
 pub(crate) fn has_partition_domain_state_table(connection: &Connection) -> rusqlite::Result<bool> {
-    Ok(connection
-        .prepare_cached(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'partition_domain_state'",
-        )?
-        .query_row([], |_| Ok(()))
-        .optional()?
-        .is_some())
+    has_sqlite_table(connection, "partition_domain_state")
 }
 
 /// Reads every domain key durably fenced as `held_incoming` or `draining_out`
@@ -256,6 +268,194 @@ pub fn distinct_handoff_visited_domains(connection: &Connection) -> rusqlite::Re
         )?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect()
+}
+
+struct PendingWorkItemRow {
+    id: String,
+    url: String,
+    method: String,
+    body: Option<Vec<u8>>,
+    label: String,
+    visited_identity: Option<String>,
+}
+
+#[derive(Default)]
+struct OfflineFragments {
+    run: bool,
+    labels: BTreeMap<String, bool>,
+}
+
+impl OfflineFragments {
+    fn read(connection: &Connection) -> rusqlite::Result<Self> {
+        let mut fragments = Self::default();
+        if !has_sqlite_table(connection, "url_fragments")? {
+            return Ok(fragments);
+        }
+        let rows: Vec<(String, bool)> = connection
+            .prepare_cached("SELECT scope, keeps FROM url_fragments")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (scope, keeps) in rows {
+            if scope == "run" {
+                fragments.run = keeps;
+            } else if let Some(label) = scope.strip_prefix("label:") {
+                fragments.labels.insert(label.to_owned(), keeps);
+            }
+        }
+        Ok(fragments)
+    }
+
+    fn keeps(&self, label: &str) -> bool {
+        self.labels.get(label).copied().unwrap_or(self.run)
+    }
+}
+
+fn resolve_keeps_fragment(
+    connection: &Connection,
+    keeps_fragment: Option<&dyn Fn(&str) -> bool>,
+    loaded_fragments: &mut Option<OfflineFragments>,
+    label: &str,
+) -> rusqlite::Result<bool> {
+    if let Some(f) = keeps_fragment {
+        return Ok(f(label));
+    }
+    let frags = if let Some(frags) = loaded_fragments.as_ref() {
+        frags
+    } else {
+        loaded_fragments.insert(OfflineFragments::read(connection)?)
+    };
+    Ok(frags.keeps(label))
+}
+
+fn find_seen_pending_ids(
+    connection: &Connection,
+    domain_key: &str,
+    seen: &BTreeSet<&str>,
+    keeps_fragment: Option<&dyn Fn(&str) -> bool>,
+) -> rusqlite::Result<Vec<String>> {
+    let mut purged_ids = Vec::new();
+    if !has_work_items_fallback_columns(connection)? {
+        let rows: Vec<(String, Option<String>)> = connection
+            .prepare_cached(
+                "SELECT w.id,
+                        (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
+                 FROM work_items AS w
+                 WHERE w.domain_key = ?1 AND w.status = 'pending'",
+            )?
+            .query_map([domain_key], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, visited_identity) in rows {
+            if visited_identity
+                .as_deref()
+                .is_some_and(|identity| seen.contains(identity))
+            {
+                purged_ids.push(id);
+            }
+        }
+        return Ok(purged_ids);
+    }
+
+    let pending_rows: Vec<PendingWorkItemRow> = connection
+        .prepare_cached(
+            "SELECT w.id, w.url, w.method, w.body, w.label,
+                    (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
+             FROM work_items AS w
+             WHERE w.domain_key = ?1 AND w.status = 'pending'",
+        )?
+        .query_map([domain_key], |row| {
+            Ok(PendingWorkItemRow {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                method: row.get(2)?,
+                body: row.get(3)?,
+                label: row.get(4)?,
+                visited_identity: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut loaded_fragments: Option<OfflineFragments> = None;
+    for row in pending_rows {
+        let matched = if let Some(identity) = row.visited_identity {
+            seen.contains(identity.as_str())
+        } else if let Ok(parsed_url) = goodfetch_frontier::Url::parse(&row.url) {
+            let method = HttpMethod::parse(&row.method).unwrap_or_else(|_| HttpMethod::get());
+            let keep_frag = resolve_keeps_fragment(
+                connection,
+                keeps_fragment,
+                &mut loaded_fragments,
+                &row.label,
+            )?;
+            let computed = goodfetch_frontier::canonical_identity(
+                &parsed_url,
+                goodfetch_frontier::Declared {
+                    method: &method,
+                    body: row.body.as_deref(),
+                    key: None,
+                    keeps_fragment: keep_frag,
+                },
+            );
+            seen.contains(computed.as_str())
+        } else {
+            false
+        };
+        if matched {
+            purged_ids.push(row.id);
+        }
+    }
+    Ok(purged_ids)
+}
+
+/// Purges any pre-existing `pending` rows in `work_items` (along with their
+/// `visited` and `payloads` rows) for `domain_key` whose Frontier identity
+/// appears in `seen_fingerprints`, returning the deleted work-item IDs
+/// (#4512).
+///
+/// Must run BEFORE inserting `seen_fingerprints` into `visited` under
+/// `handoff:<domain_key>` so any stale pending `(identity, work_item_id)` row
+/// is replaced cleanly by `(identity, 'handoff:<domain_key>')` and preserved
+/// across 2nd-hop handoffs.
+///
+/// When `keeps_fragment` is `None` (offline ended-Partition install), reads
+/// `url_fragments` lazily if a pending row lacks a `visited` entry and the
+/// table exists. Tolerates minimal offline schemas where `work_items`,
+/// `payloads`, or fallback columns (`url`/`method`/`body`/`label`) are absent.
+///
+/// # Errors
+///
+/// SQLite errors while querying or deleting rows.
+pub fn purge_seen_pending_work_items(
+    connection: &Connection,
+    domain_key: &str,
+    seen_fingerprints: &[String],
+    keeps_fragment: Option<&dyn Fn(&str) -> bool>,
+) -> rusqlite::Result<Vec<String>> {
+    if seen_fingerprints.is_empty() || !has_sqlite_table(connection, "work_items")? {
+        return Ok(Vec::new());
+    }
+    let seen: BTreeSet<&str> = seen_fingerprints.iter().map(String::as_str).collect();
+    let purged_ids = find_seen_pending_ids(connection, domain_key, &seen, keeps_fragment)?;
+    if purged_ids.is_empty() {
+        return Ok(purged_ids);
+    }
+
+    let mut del_visited =
+        connection.prepare_cached("DELETE FROM visited WHERE crawl_request = ?1")?;
+    for id in &purged_ids {
+        del_visited.execute([id.as_str()])?;
+    }
+    if has_sqlite_table(connection, "payloads")? {
+        let mut del_payload =
+            connection.prepare_cached("DELETE FROM payloads WHERE request = ?1")?;
+        for id in &purged_ids {
+            del_payload.execute([id.as_str()])?;
+        }
+    }
+    let mut del_work_item = connection.prepare_cached("DELETE FROM work_items WHERE id = ?1")?;
+    for id in &purged_ids {
+        del_work_item.execute([id.as_str()])?;
+    }
+    Ok(purged_ids)
 }
 
 /// One pending crawl work item exported from a Partition during a fenced

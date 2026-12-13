@@ -1799,25 +1799,14 @@ async fn handle_partition_command(
             false
         }
         PartitionCommand::InstallHandoff { snapshot, answer } => {
-            admission.fence_key(&snapshot.domain_key);
-            handoffs.held_incoming.insert(snapshot.domain_key.clone());
-            match state.install_domain_handoff(*snapshot).await {
-                Ok((added, changed)) => {
-                    let count = added.len();
-                    state.changed(changed);
-                    let committed = state.commits();
-                    for waiting in state.added(added, committed) {
-                        admission.enqueue(waiting);
-                    }
-                    show_counted(run, state, in_flight, []).await;
-                    let _ = answer.send(Ok(count));
-                    false
-                }
-                Err(error) => {
-                    let _ = answer.send(Err(error));
-                    false
-                }
-            }
+            install_handoff_command(
+                run,
+                (admission, state, handoffs),
+                in_flight,
+                *snapshot,
+                answer,
+            )
+            .await
         }
         PartitionCommand::Unfence { domains, answer } => {
             for d in &domains {
@@ -1867,6 +1856,42 @@ async fn handle_partition_command(
                 .await
         }
     }
+}
+
+async fn install_handoff_command(
+    run: &CrawlRun,
+    (admission, state, handoffs): (&mut Admission, &mut RunState, &mut PartitionHandoffs),
+    in_flight: &SharedInFlight,
+    snapshot: crate::partition::DomainHandoffSnapshot,
+    answer: oneshot::Sender<Result<usize, StateError>>,
+) -> bool {
+    let domain_key = snapshot.domain_key.clone();
+    admission.fence_key(&domain_key);
+    handoffs.held_incoming.insert(domain_key.clone());
+    match state.install_domain_handoff(snapshot).await {
+        Ok(installed) => {
+            let committed = state.commits();
+            if !installed.purged_ids.is_empty() {
+                for id in &installed.purged_ids {
+                    admission.withdraw(&domain_key, id);
+                }
+                let purged_count = i64::try_from(installed.purged_ids.len()).unwrap_or(i64::MAX);
+                state.gone(installed.purged_ids.into_iter().map(|id| (id, committed)));
+                state.apply_purged_pending(purged_count);
+            }
+            let count = installed.added.len();
+            state.changed(installed.changed);
+            for waiting in state.added(installed.added, committed) {
+                admission.enqueue(waiting);
+            }
+            show_counted(run, state, in_flight, []).await;
+            let _ = answer.send(Ok(count));
+        }
+        Err(error) => {
+            let _ = answer.send(Err(error));
+        }
+    }
+    false
 }
 
 async fn admit_forwarded_command(

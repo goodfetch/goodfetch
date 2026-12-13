@@ -293,6 +293,53 @@ fn remove_domain_pending_and_counts(
     })
 }
 
+/// Result of installing a handed-off domain snapshot into this Partition's
+/// run file (#4512).
+pub(crate) struct InstalledHandoff {
+    /// Newly added pending work items to enqueue into `Admission` and `Kept`.
+    pub(crate) added: Vec<Leased>,
+    /// Request-count changes from newly installed work items.
+    pub(crate) changed: Changed,
+    /// Pre-existing pending work-item IDs purged because their identities were
+    /// already present in `snapshot.seen_fingerprints`.
+    pub(crate) purged_ids: Vec<String>,
+}
+
+fn install_handoff_domain_state(
+    connection: &Connection,
+    snapshot: &crate::partition::DomainHandoffSnapshot,
+) -> rusqlite::Result<()> {
+    if !has_partition_domain_state_table(connection)? {
+        return Ok(());
+    }
+    // Persist durable `held_incoming` sentinel in the same SQLite
+    // transaction as the snapshot install so receiver crash + `run.resume`
+    // before `activate_domain` keeps the domain fenced (#4502).
+    connection
+        .prepare_cached(
+            "INSERT INTO partition_domain_state (domain_key, area, state_json)
+             VALUES (?1, ?2, 'true')
+             ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+        )?
+        .execute((
+            snapshot.domain_key.as_str(),
+            HELD_INCOMING_DOMAIN_STATE_AREA,
+        ))?;
+    if !snapshot.domain_state.is_empty() {
+        let mut stmt = connection.prepare_cached(
+            "INSERT INTO partition_domain_state (domain_key, area, state_json)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
+        )?;
+        for (area, val) in &snapshot.domain_state {
+            let encoded =
+                serde_json::to_string(val).expect("invariant: domain state value encodes as JSON");
+            stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
+        }
+    }
+    Ok(())
+}
+
 /// Installs one handed-off domain's seen fingerprints, pending work items, and
 /// per-domain state into the receiving Partition's run file (ADR 0054).
 pub(crate) fn install_domain_handoff(
@@ -300,7 +347,14 @@ pub(crate) fn install_domain_handoff(
     positions: &mut Positions,
     invariants: &Invariants,
     snapshot: &crate::partition::DomainHandoffSnapshot,
-) -> rusqlite::Result<(Vec<Leased>, Changed)> {
+) -> rusqlite::Result<InstalledHandoff> {
+    let keeps_fragment = |label: &str| invariants.keeps_fragment(label);
+    let purged_ids = crate::partition::purge_seen_pending_work_items(
+        connection,
+        &snapshot.domain_key,
+        &snapshot.seen_fingerprints,
+        Some(&keeps_fragment),
+    )?;
     if !snapshot.seen_fingerprints.is_empty() {
         crate::partition::ensure_handoff_visit_index(connection)?;
         let tag = crate::partition::handoff_visit_tag(&snapshot.domain_key);
@@ -315,33 +369,7 @@ pub(crate) fn install_domain_handoff(
         }
     }
 
-    if has_partition_domain_state_table(connection)? {
-        // Persist durable `held_incoming` sentinel in the same SQLite
-        // transaction as the snapshot install so receiver crash + `run.resume`
-        // before `activate_domain` keeps the domain fenced (#4502).
-        connection
-            .prepare_cached(
-                "INSERT INTO partition_domain_state (domain_key, area, state_json)
-                 VALUES (?1, ?2, 'true')
-                 ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
-            )?
-            .execute((
-                snapshot.domain_key.as_str(),
-                HELD_INCOMING_DOMAIN_STATE_AREA,
-            ))?;
-        if !snapshot.domain_state.is_empty() {
-            let mut stmt = connection.prepare_cached(
-                "INSERT INTO partition_domain_state (domain_key, area, state_json)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT (domain_key, area) DO UPDATE SET state_json = excluded.state_json",
-            )?;
-            for (area, val) in &snapshot.domain_state {
-                let encoded = serde_json::to_string(val)
-                    .expect("invariant: domain state value encodes as JSON");
-                stmt.execute((snapshot.domain_key.as_str(), area.as_str(), encoded))?;
-            }
-        }
-    }
+    install_handoff_domain_state(connection, snapshot)?;
 
     let mut visited_ids = Vec::new();
     for item in &snapshot.pending {
@@ -398,5 +426,9 @@ pub(crate) fn install_domain_handoff(
     let added = leasable_added(connection, &changed.adds(positions))?;
     let changed = changed.with_sitemaps(connection)?;
     invariants.mark_held_incoming(std::slice::from_ref(&snapshot.domain_key));
-    Ok((added, changed))
+    Ok(InstalledHandoff {
+        added,
+        changed,
+        purged_ids,
+    })
 }

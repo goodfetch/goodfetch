@@ -1328,7 +1328,7 @@ impl Stored {
     pub(super) async fn install_domain_handoff(
         &self,
         snapshot: crate::partition::DomainHandoffSnapshot,
-    ) -> Result<Given, StateError> {
+    ) -> Result<work_items::InstalledHandoff, StateError> {
         let keys = self.keys.clone();
         let invariants = self.invariants.clone();
         Ok(self

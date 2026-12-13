@@ -183,3 +183,99 @@ fn serve_rejects_zero_workers() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn serve_refuses_allow_reset_peer_on_online_copy() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"))
+        .args([
+            "serve",
+            "--seed",
+            "4741",
+            "--copy",
+            "online",
+            "--address",
+            goodfetch_test_support::LOOPBACK_PORT_0,
+            "--network-profile",
+            goodfetch_test_support::UNSHAPED,
+            "--allow-reset-peer",
+            "10.201.1.1",
+        ])
+        .env_clear()
+        .output()
+        .expect("the Proving ground starts");
+
+    assert!(
+        !output.status.success(),
+        "expected --copy online --allow-reset-peer to fail, stdout={:?}, stderr={:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the online copy takes no --allow-reset-peer"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn serve_refuses_invalid_allow_reset_peer_addresses() {
+    for bad_ip in ["0.0.0.0", "::", "224.0.0.1", "255.255.255.255"] {
+        let mut args = goodfetch_test_support::serve_arguments(
+            4741,
+            goodfetch_test_support::LOOPBACK_PORT_0,
+            goodfetch_test_support::UNSHAPED,
+        )
+        .to_vec();
+        args.extend(["--allow-reset-peer".to_owned(), bad_ip.to_owned()]);
+
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_goodfetch-proving-ground"))
+            .args(&args)
+            .env_clear()
+            .output()
+            .expect("the Proving ground starts");
+
+        assert!(
+            !output.status.success(),
+            "expected --allow-reset-peer {bad_ip} to fail, stdout={:?}, stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn serve_accepts_allow_reset_peer_on_local_copy_and_keeps_loopback_reset() {
+    let mut args = goodfetch_test_support::serve_arguments(
+        4741,
+        goodfetch_test_support::LOOPBACK_PORT_0,
+        goodfetch_test_support::UNSHAPED,
+    )
+    .to_vec();
+    args.extend(["--allow-reset-peer".to_owned(), "10.201.1.1".to_owned()]);
+
+    let proving_ground = ProvingGround::start_with(&args);
+    let answer = proving_ground.get(&proving_ground.url("catalog.test", "/catalog/1"));
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(
+        proving_ground.observations()["requests"]
+            .as_array()
+            .map(Vec::len),
+        Some(1)
+    );
+
+    let reset = crate::clients::raw(
+        proving_ground.address(),
+        format!(
+            "POST /observations/reset HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            proving_ground.address()
+        )
+        .as_bytes(),
+    );
+    assert_eq!(reset.status(), 204);
+    assert_eq!(
+        proving_ground.observations()["requests"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+}

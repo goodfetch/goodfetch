@@ -286,6 +286,8 @@ The `protection/1` answer adds `pages`, each page of the tier-move site with the
 
 Passing `--benchmark-observations` to `serve` switches to lock-free per-host atomic request, status, and byte counters plus a streaming 256-bit rolling digest that stays exact beyond 200,000 requests without global observation mutexes or wire-level tap parsing (accepted TCP streams always enable `TCP_NODELAY`, and `--workers <N>` bounds the server's Tokio worker threads). In this mode `GET /observations` omits `requests` and tags `"mode": "benchmark_counters"` so `ReceivedRequests::read`, conformance suites, `validate`, and `POST /oracle` (`409` `oracle_requires_full_observations`) fail closed instead of treating omitted arrays as empty traffic.
 
+`POST /observations/reset` (and `DELETE /observations`) resets per-attempt observations and mutable site state (`204 No Content`) for loopback peers, refusing any other peer with `403` (`observations_reset_refused`). Under `--copy local`, `--allow-reset-peer <ip>` additionally authorizes one unicast peer IP (such as the host-side `veth` IP in symmetric `veth`/`IFB` shaping); `--copy online` refuses `--allow-reset-peer` and remains loopback-only.
+
 ## Network fixtures
 
 Each listens on its own port of the site's address (loopback when the site binds every address), reported in `serve`'s first line, so proxies, rebinding and SSRF refusals are tested for real, never mocked (ADRs 0059 and 0067). `GET /network-fixtures` on the control host serves the same `proxies`, `proxy_credentials`, `dns`, `target` and `udp` for a harness that knows only the Proving ground's address, such as `goodfetch-conformance`'s page suite:

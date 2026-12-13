@@ -96,7 +96,7 @@ use crate::network::{Loss, Network, Profile};
 use crate::observation::ObservationMode;
 use crate::online::Online;
 use crate::server::{Server, StopSignal};
-use crate::site::Site;
+use crate::site::{AllowedResetPeer, CopyState, Site};
 use crate::task::TaskList;
 
 fn main() -> Result<()> {
@@ -128,6 +128,7 @@ fn run(serve: &Serve) -> Result<()> {
         ref online_config,
         workers,
         benchmark_observations,
+        allow_reset_peer,
     } = *serve;
     let observation_mode = if benchmark_observations {
         ObservationMode::BenchmarkCounters
@@ -144,18 +145,23 @@ fn run(serve: &Serve) -> Result<()> {
         Some(folder) => BrowserBuilds::read(folder)?,
         None => BrowserBuilds::default(),
     };
-    let online = match (copy, online_config) {
-        (Copy::Online, Some(path)) => Some(online(path)?),
-        (Copy::Online, None) => bail!("the online copy needs --online-config"),
-        (Copy::Local, Some(_)) => bail!("the local copy takes no --online-config"),
-        (Copy::Local, None) => None,
+    let copy_state = match (copy, online_config, allow_reset_peer) {
+        (Copy::Online, _, Some(_)) => bail!("the online copy takes no --allow-reset-peer"),
+        (Copy::Online, Some(path), None) => CopyState::Online(Box::new(online(path)?)),
+        (Copy::Online, None, None) => bail!("the online copy needs --online-config"),
+        (Copy::Local, Some(_), _) => bail!("the local copy takes no --online-config"),
+        (Copy::Local, None, peer) => CopyState::Local {
+            allowed_reset_peer: peer
+                .map(|ip| AllowedResetPeer::new(ip).map_err(anyhow::Error::msg))
+                .transpose()?,
+        },
     };
     runtime.block_on(shape_and_serve(
         seed,
         address,
         (network_profile, loss, shaper),
         builds,
-        online,
+        copy_state,
         observation_mode,
     ))
 }
@@ -187,7 +193,7 @@ async fn shape_and_serve(
     address: SocketAddr,
     (network_profile, loss, shaper): (NetworkProfile, Loss, Shaper),
     builds: BrowserBuilds,
-    online: Option<Online>,
+    copy_state: CopyState,
     observation_mode: ObservationMode,
 ) -> Result<()> {
     let stop_signal = StopSignal::listen()?;
@@ -199,7 +205,7 @@ async fn shape_and_serve(
     let (network, server) = match (profile, shaper) {
         (None, _) => (
             Network::unshaped(),
-            Server::bind(address, None, seed, builds, online, observation_mode).await?,
+            Server::bind(address, None, seed, builds, copy_state, observation_mode).await?,
         ),
         (Some(profile), Shaper::Proxy) => {
             let network = Network::proxy(profile, seed, address).await?;
@@ -207,12 +213,20 @@ async fn shape_and_serve(
             let behind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
             (
                 network,
-                Server::bind(behind, reached_on, seed, builds, online, observation_mode).await?,
+                Server::bind(
+                    behind,
+                    reached_on,
+                    seed,
+                    builds,
+                    copy_state,
+                    observation_mode,
+                )
+                .await?,
             )
         }
         (Some(profile), Shaper::Netem) => {
             let server =
-                Server::bind(address, None, seed, builds, online, observation_mode).await?;
+                Server::bind(address, None, seed, builds, copy_state, observation_mode).await?;
             (
                 Network::netem(profile, server.address().port()).await?,
                 server,

@@ -1,6 +1,6 @@
 ## Accessibility, localization and visual regression
 
-Decided in [ADR 0073](../adr/0073-accessibility-meets-wcag-2-2-aa-the-console-ships-ready-to-translate-and-screenshots-compare-in-one-pinned-image.md). The runners are those of [Browser tests and the docs site](browser-tests-and-the-docs-site.md). Two product decisions in it await the owner's confirmation: V1 ships in English, ready to translate, and the docs publish an accessibility statement.
+Decided in [ADR 0073](../adr/0073-accessibility-meets-wcag-2-2-aa-the-console-ships-ready-to-translate-and-screenshots-compare-in-one-pinned-image.md), as [ADR 0137](../adr/0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md) amends it (no Product carries a Console). The runners are those of [Browser tests and the docs site](browser-tests-and-the-docs-site.md). Two product decisions in it await the owner's confirmation: V1 ships in English, ready to translate, and the docs publish an accessibility statement.
 
 ### Accessibility
 

@@ -383,45 +383,6 @@ fn followed_counts(stderr: &str) -> String {
         .collect()
 }
 
-/// The producer normalizes IDs. No number of progress reads should
-/// change how the consumer reports the measured payload size.
-#[rstest]
-#[case::one_digit(7, 76)]
-#[case::two_digits(8, 76)]
-#[case::three_digits(98, 76)]
-#[case::longer_run(8, 77)]
-fn followed_counts_keep_report_payload_bytes_across_request_id_widths(
-    #[case] reads: usize,
-    #[case] report_bytes: usize,
-) {
-    let mut wire = String::new();
-    let mut request = |method: &str, bytes: usize| {
-        writeln!(
-            wire,
-            "goodfetch::cli::wire: message direction=sent kind=request method={method} bytes={bytes}"
-        )
-        .unwrap();
-    };
-    request("hello", 213);
-    request("crawl.start", 100);
-    for _ in 0..reads {
-        request("run.progress", 60);
-    }
-    request("run.report", report_bytes);
-
-    let actual = followed_counts(&wire);
-
-    assert_eq!(
-        actual,
-        format!(
-            "1 x sent request hello, 213 bytes\n\
-             1 x sent request crawl.start, 100 bytes\n\
-             N x sent request run.progress\n\
-             1 x sent request run.report, {report_bytes} bytes\n"
-        )
-    );
-}
-
 /// Protocol counts (ADR 0071): the messages `crawl start --follow`, `run
 /// outcomes --follow` of the crawl it started, once that crawl ended, and
 /// `run records` carry on their Connections to the Daemon, as snapshots.

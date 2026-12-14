@@ -142,6 +142,27 @@ fn sync_module_wrapping_raw_locks_and_clean_production_code_pass() {
     PROD,
     "// Never call PoisonError::into_inner or std::sync::Mutex directly.\nfn clean() {}\n"
 )]
+#[case::simulation_crate("crates/goodfetch-simulation/src/helper.rs", "use std::sync::Mutex;\n")]
+#[case::stub_gateway_crate(
+    "crates/goodfetch-stub-gateway/src/helper.rs",
+    "use std::sync::Mutex;\n"
+)]
+#[case::memory_site_crate(
+    "crates/foxhound/goodfetch-memory-site/src/helper.rs",
+    "use std::sync::Mutex;\n"
+)]
+#[case::cfg_all_test_mod(
+    PROD,
+    "#[cfg(all(test, unix))]\nmod unix_tests {\n    use std::sync::Mutex;\n}\n"
+)]
+#[case::cfg_test_fn_and_impl(
+    PROD,
+    "struct S;\nimpl S {\n    #[cfg(test)]\n    fn t() -> std::sync::Mutex<u32> { std::sync::Mutex::new(0) }\n}\n#[cfg(all(test, not(loom)))]\nfn helper() -> std::sync::Mutex<u32> { std::sync::Mutex::new(0) }\n"
+)]
+#[case::non_poison_into_inner_in_sync(
+    SYNC,
+    "fn unwrap_cell(c: std::cell::Cell<u32>) -> u32 { c.into_inner() }\nfn unwrap_buf(b: std::io::BufWriter<Vec<u8>>) -> Result<Vec<u8>, ()> { b.into_inner().map_err(|_| ()) }\nfn unwrap_local() -> u32 { let c = std::cell::RefCell::new(7); c.into_inner() }\n"
+)]
 fn non_production_code_and_comments_pass(#[case] path: &str, #[case] source: &str) {
     let workspace = workspace(&[(path, source)]);
 
@@ -149,4 +170,51 @@ fn non_production_code_and_comments_pass(#[case] path: &str, #[case] source: &st
 
     assert_eq!(outcome.findings(), Vec::new());
     assert_eq!(outcome.code, 0);
+}
+
+#[test]
+fn out_of_line_cfg_test_module_is_skipped() {
+    let lib = "#[cfg(all(test, unix))]\nmod lock_helper;\n";
+    let helper = "use std::sync::Mutex;\nfn helper() -> Mutex<u32> { Mutex::new(0) }\n";
+    let workspace = workspace(&[
+        ("crates/goodfetch-future/src/lib.rs", lib),
+        ("crates/goodfetch-future/src/lock_helper.rs", helper),
+    ]);
+
+    let outcome = workspace.xtask(&["interrupted-locks"]);
+
+    assert_eq!(outcome.findings(), Vec::new());
+    assert_eq!(outcome.code, 0);
+}
+
+#[rstest]
+#[case::if_let_err(
+    "fn lock<T>(m: &std::sync::Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {\n    if let Err(e) = m.lock() { return Some(e.into_inner()); }\n    None\n}\n",
+    2
+)]
+#[case::unwrap_err_chain(
+    "fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {\n    m.lock().unwrap_err().into_inner()\n}\n",
+    2
+)]
+#[case::unwrap_err_binding(
+    "fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {\n    let err = m.lock().unwrap_err();\n    err.into_inner()\n}\n",
+    3
+)]
+#[case::saved_recovery_closure(
+    "fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {\n    let recover = |e| e.into_inner();\n    m.lock().unwrap_or_else(recover)\n}\n",
+    3
+)]
+fn additional_poison_recovery_forms_inside_sync_fail(#[case] source: &str, #[case] line: usize) {
+    let workspace = workspace(&[(SYNC, source)]);
+
+    let outcome = workspace.xtask(&["interrupted-locks"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "interrupted-lock-poison-recovery",
+            &format!("{SYNC}:{line}")
+        )]
+    );
+    assert_eq!(outcome.code, 1);
 }

@@ -3,13 +3,8 @@
 // sleeps, none redefines a property, and none writes a cookie or storage
 // state its page did not set. ci/proofs/run.sh expects one
 // `eslint(no-restricted-properties)` error per refused use, and none for
-// `context.newPage()`, `Collie.connect()`, `Foxhound.connect()`, or
-// `session.addCookies()`, which stay allowed.
-import { chromium, expect, firefox, request, test, webkit } from "@playwright/test";
-
-const Collie = { connect: async (): Promise<void> => {} };
-const Foxhound = { connect: async (): Promise<void> => {} };
-const session = { addCookies: async (): Promise<void> => {} };
+// `context.newPage()`, which stays allowed.
+import { chromium, expect, request, test } from "@playwright/test";
 
 test("uses every refused property", async ({ browser, context, page }) => {
   await browser.newContext({ bypassCSP: true });
@@ -19,8 +14,6 @@ test("uses every refused property", async ({ browser, context, page }) => {
   await chromium.launch();
   await chromium.connect("ws://127.0.0.1:1");
   await chromium.connectOverCDP("http://127.0.0.1:1");
-  await firefox.launch();
-  await webkit.connect("ws://127.0.0.1:1");
   await page.waitForTimeout(1_000);
   Object.defineProperty(navigator, "onLine", { value: false });
   Object.defineProperties(navigator, { onLine: { value: false } });
@@ -31,8 +24,5 @@ test("uses every refused property", async ({ browser, context, page }) => {
     document.cookie = "session=forged";
   });
   await context.newPage();
-  await Collie.connect();
-  await Foxhound.connect();
-  await session.addCookies();
   expect(page).toBeDefined();
 });

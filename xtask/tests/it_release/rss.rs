@@ -360,9 +360,17 @@ fn mixed_linux_trials_check_and_record_pss_while_disclosing_the_kernel_peak(
     );
     assert!(summary.contains("metric=`sum_pss`"), "{summary}");
     assert!(summary.contains("max-cgroup-peak=96.00 MiB"), "{summary}");
+    assert!(
+        summary.contains("trials-without-pss=1 (not compared)"),
+        "{summary}"
+    );
     let junit = workspace.read_text("target/junit/rss.xml");
     assert!(
         junit.contains(r#"name="metric" value="sum_pss""#),
+        "{junit}"
+    );
+    assert!(
+        junit.contains(r#"name="trials-without-pss" value="1""#),
         "{junit}"
     );
     assert!(
@@ -407,6 +415,11 @@ fn mixed_linux_trials_keep_the_fallback_for_a_different_ceiling(
         )]
     );
     assert!(outcome.stdout.contains("fallback=`cgroup_memory_peak`"));
+    assert!(
+        !outcome.stdout.contains("trials-without-pss"),
+        "every trial of a group without PSS is compared: {}",
+        outcome.stdout
+    );
 }
 
 #[rstest]

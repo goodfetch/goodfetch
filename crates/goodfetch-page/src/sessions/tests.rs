@@ -199,6 +199,12 @@ const SOURCE_IDENTITY_AND_BORROWED_EGRESS_REOPEN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const BORROWED_BROWSER_REOPEN_CONFLICT: Operation = Operation {
+    name: "test.borrowed_browser_reopen_conflict",
+    description: "Verifies reopened Borrowed Sessions enforce borrowed_browsers ownership and acquire/release external_driver.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -719,6 +725,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &SOURCE_IDENTITY_AND_BORROWED_EGRESS_REOPEN,
                     source_identity_and_borrowed_egress_reopen,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_BROWSER_REOPEN_CONFLICT,
+                    borrowed_browser_reopen_conflict,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -3949,4 +3959,252 @@ fn source_identity_metadata_and_borrowed_local_address_survive_reopen() {
         json!("local_address_unavailable"),
         "{reply}"
     );
+}
+
+async fn borrowed_browser_reopen_conflict(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let base_id = params["run_id"].as_str().unwrap();
+    let borrowed_resolved = |url: &str, exclusive: bool| ResolvedSource {
+        opened: super::OpenedSource::Borrowed(super::BorrowedTarget {
+            cdp_url: CdpUrl {
+                url: url.to_owned(),
+                headers: BTreeMap::new(),
+                origin: CdpUrlOrigin {
+                    layer: SettingsLayer::Run,
+                    acting_for_model: false,
+                },
+                exclusive,
+            },
+            running_browser_key: None,
+            source_kind: "cdp_url",
+        }),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: None,
+        source_layer: Some(SettingsLayer::Run),
+    };
+    let headless_false_settings = |extra: Value| {
+        let mut settings = json!({ "browser": { "headless": false } });
+        if let (Some(dst), Some(src)) = (settings.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(settings).unwrap(),
+            ..Opening::default()
+        }
+    };
+
+    let shared_url = "ws://127.0.0.1:1/devtools/browser/reopen-shared";
+    let shared_key = format!("cdp_url:{shared_url}");
+    let exclusive_url = "ws://127.0.0.1:1/devtools/browser/reopen-exclusive";
+    let failed_url = "ws://127.0.0.1:1/devtools/browser/reopen-failed-local";
+    let failed_key = format!("cdp_url:{failed_url}");
+
+    // Record sessions on 4 Runs, then reopen them into one shared `Sessions` table.
+    let run1_id = RunId::parse(&format!("{base_id}-r1")).unwrap();
+    let (s1_cfg, _) = context
+        .engine()
+        .settings()
+        .open(headless_false_settings(json!({})))
+        .await
+        .unwrap();
+    let run1 = started_under(&run1_id, &context, Some(s1_cfg)).await?;
+    let browser1 = browser_run(&run1, &context);
+
+    let run2_id = RunId::parse(&format!("{base_id}-r2")).unwrap();
+    let (s2_cfg, _) = context
+        .engine()
+        .settings()
+        .open(headless_false_settings(json!({})))
+        .await
+        .unwrap();
+    let run2 = started_under(&run2_id, &context, Some(s2_cfg)).await?;
+    let browser2 = browser_run(&run2, &context);
+
+    let run3_id = RunId::parse(&format!("{base_id}-r3")).unwrap();
+    let (s3_cfg, _) = context
+        .engine()
+        .settings()
+        .open(headless_false_settings(json!({})))
+        .await
+        .unwrap();
+    let run3 = started_under(&run3_id, &context, Some(s3_cfg)).await?;
+    let browser3 = browser_run(&run3, &context);
+
+    let run4_id = RunId::parse(&format!("{base_id}-r4")).unwrap();
+    let (s4_cfg, _) = context
+        .engine()
+        .settings()
+        .open(headless_false_settings(json!({
+            "egress": { "local_addresses": ["127.0.0.1"] }
+        })))
+        .await
+        .unwrap();
+    let run4 = started_under(&run4_id, &context, Some(s4_cfg)).await?;
+    let browser4 = browser_run(&run4, &context);
+
+    let recorder = table();
+    recorder
+        .record(
+            &browser1,
+            super::SessionRow::opened(1, super::IdentitySeed(11)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(shared_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser2,
+            super::SessionRow::opened(1, super::IdentitySeed(12)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(shared_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser3,
+            super::SessionRow::opened(1, super::IdentitySeed(13)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(exclusive_url, true),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser4,
+            super::SessionRow::opened(1, super::IdentitySeed(14)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(failed_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    drop(recorder);
+
+    let reopened = table();
+    reopened.reach(&browser1, &context).await?;
+    reopened.reach(&browser2, &context).await?;
+    reopened.reach(&browser3, &context).await?;
+    reopened.reach(&browser4, &context).await?;
+
+    let s1 = super::session_id(&run1_id, 1);
+    let s2 = super::session_id(&run2_id, 1);
+    let s3 = super::session_id(&run3_id, 1);
+    let s4 = super::session_id(&run4_id, 1);
+
+    let open1 = reopened.index.session(&s1).expect("s1 reopened");
+    let open2 = reopened.index.session(&s2).expect("s2 reopened");
+    let open3 = reopened.index.session(&s3).expect("s3 reopened");
+    let open4 = reopened.index.session(&s4).expect("s4 reopened");
+
+    let s1_reopen_err = open1.reopen_failed.as_ref().map(|e| e.code().to_owned());
+    let s1_key = open1.borrowed_browser_key.get().cloned();
+    let s1_ext_driver = open1.external_driver.get().is_some();
+
+    let s2_reopen_err = open2.reopen_failed.as_ref().map(|e| e.code().to_owned());
+    let s2_key = open2.borrowed_browser_key.get().cloned();
+    let s2_ext_driver = open2.external_driver.get().is_some();
+    let s2_get_err = reopened
+        .get_cookies(&s2, &context)
+        .await
+        .err()
+        .map(|e| e.code().to_owned());
+
+    let s3_reopen_err = open3.reopen_failed.as_ref().map(|e| e.code().to_owned());
+    let s3_key = open3.borrowed_browser_key.get().cloned();
+    let s3_ext_driver = open3.external_driver.get().is_some();
+
+    let s4_reopen_err = open4.reopen_failed.as_ref().map(|e| e.code().to_owned());
+    let s4_key = open4.borrowed_browser_key.get().cloned();
+    let s4_ext_driver = open4.external_driver.get().is_some();
+
+    let (shared_owner, shared_count, failed_claimed) = {
+        let state = reopened.state.lock().await;
+        let shared = state.borrowed_browsers.get(&shared_key);
+        let owner = shared.map(|(owner, _)| owner.as_str().to_owned());
+        let count = shared.map(|(_, count)| *count);
+        let failed = state.borrowed_browsers.contains_key(&failed_key);
+        (owner, count, failed)
+    };
+
+    drop(open1);
+    drop(open2);
+    drop(open3);
+    drop(open4);
+    drop(reopened);
+    let_go(&run1).await;
+    let_go(&run2).await;
+    let_go(&run3).await;
+    let_go(&run4).await;
+
+    Ok(json!({
+        "s1_reopen_err": s1_reopen_err,
+        "s1_key": s1_key,
+        "s1_ext_driver": s1_ext_driver,
+        "s2_reopen_err": s2_reopen_err,
+        "s2_key": s2_key,
+        "s2_ext_driver": s2_ext_driver,
+        "s2_get_err": s2_get_err,
+        "s3_reopen_err": s3_reopen_err,
+        "s3_key": s3_key,
+        "s3_ext_driver": s3_ext_driver,
+        "s4_reopen_err": s4_reopen_err,
+        "s4_key": s4_key,
+        "s4_ext_driver": s4_ext_driver,
+        "shared_owner": shared_owner,
+        "shared_count": shared_count,
+        "failed_claimed": failed_claimed,
+        "expected_shared_key": shared_key,
+        "expected_r1": run1_id.as_str(),
+    }))
+}
+
+#[test]
+fn borrowed_browser_reopen_enforces_conflict_and_external_driver() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.borrowed_browser_reopen_conflict",
+        json!({ "run_id": "borrowed-reopen-conflict" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["s1_reopen_err"], Value::Null, "{reply}");
+    assert_eq!(r["s1_key"], r["expected_shared_key"], "{reply}");
+    assert_eq!(r["s1_ext_driver"], json!(true), "{reply}");
+
+    assert_eq!(r["s2_reopen_err"], json!("browser_borrowed"), "{reply}");
+    assert_eq!(r["s2_key"], Value::Null, "{reply}");
+    assert_eq!(r["s2_ext_driver"], json!(false), "{reply}");
+    assert_eq!(r["s2_get_err"], json!("browser_borrowed"), "{reply}");
+
+    assert_eq!(r["s3_reopen_err"], Value::Null, "{reply}");
+    assert_eq!(
+        r["s3_key"],
+        json!("cdp_url:ws://127.0.0.1:1/devtools/browser/reopen-exclusive"),
+        "{reply}"
+    );
+    assert_eq!(r["s3_ext_driver"], json!(false), "{reply}");
+
+    assert_eq!(
+        r["s4_reopen_err"],
+        json!("local_address_unavailable"),
+        "{reply}"
+    );
+    assert_eq!(r["s4_key"], Value::Null, "{reply}");
+    assert_eq!(r["s4_ext_driver"], json!(false), "{reply}");
+
+    assert_eq!(r["shared_owner"], r["expected_r1"], "{reply}");
+    assert_eq!(r["shared_count"], json!(1), "{reply}");
+    assert_eq!(r["failed_claimed"], json!(false), "{reply}");
 }

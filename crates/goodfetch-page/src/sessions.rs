@@ -5010,16 +5010,19 @@ impl Sessions {
         if state.runs.contains_key(run.identity.id()) {
             return Ok(());
         }
-        for open in reopened {
-            if let Some(key) = open.borrowed_browser_key.get().map(String::as_str) {
-                if let Some((owner, count)) = state.borrowed_browsers.get_mut(key) {
-                    if owner == run.identity.id() {
-                        *count += 1;
+        for mut open in reopened {
+            if open.reopen_failed.is_none()
+                && let Some(target) = open.recorded_source_base.borrowed.as_ref()
+            {
+                match state.claim_borrowed_browser(run.identity.id(), target) {
+                    Ok(Some(key)) => {
+                        let _ = open.borrowed_browser_key.set(key);
                     }
-                } else {
-                    state
-                        .borrowed_browsers
-                        .insert(key.to_owned(), (run.identity.id().clone(), 1));
+                    Ok(None) => {}
+                    Err(error) => {
+                        open.reopen_failed = Some(error);
+                        drop(open.external_driver.take());
+                    }
                 }
             }
             let session = session_id(run.identity.id(), open.position);
@@ -6464,6 +6467,26 @@ async fn reopened_session(
         Ok(check) => (check.map(Arc::new), reopen_failed),
         Err(error) => (None, reopen_failed.or(Some(error))),
     };
+    let external_driver = std::sync::OnceLock::new();
+    let reopen_failed = if reopen_failed.is_none()
+        && borrowed
+            .as_ref()
+            .is_some_and(|target| !target.cdp_url.exclusive)
+    {
+        match run
+            .send_window
+            .begin_external_driver("borrowed_browser")
+            .await
+        {
+            Ok(guard) => {
+                let _ = external_driver.set(guard);
+                None
+            }
+            Err(error) => Some(error),
+        }
+    } else {
+        reopen_failed
+    };
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         pages,
@@ -6493,7 +6516,7 @@ async fn reopened_session(
         run_index: context.engine().run_index().clone(),
         is_profile_directory: reopened_source.is_profile_directory,
         borrowed_source: borrowed.as_ref().map(|target| target.source_kind),
-        borrowed_browser_key: once_lock_opt(borrowed.as_ref().and_then(borrowed_browser_key)),
+        borrowed_browser_key: std::sync::OnceLock::new(),
         browser_family,
         access_mode,
         identity_seed: seed,
@@ -6502,7 +6525,7 @@ async fn reopened_session(
         effective_timezone,
         machine_binding: reopened_source.machine_binding,
         was_lent,
-        external_driver: std::sync::OnceLock::new(),
+        external_driver,
         accepted_consent: Arc::new(Mutex::new(reopened_source.accepted_consent)),
         window,
         reimport_source,

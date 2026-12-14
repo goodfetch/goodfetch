@@ -1365,7 +1365,11 @@ def error_of_reply(
     retryable = details.pop("retryable", None)
     fields = _fields_of_data(details)
     if isinstance(code, str) and code in classes:
-        return classes[code](text, **fields)
+        failure = classes[code](text, **fields)
+        # Input may have reached the site, so the engine can clear the catalog flag.
+        if retryable is False:
+            failure.retryable = False
+        return failure
     wire = error.get("code")
     group: ErrorGroup = "internal"
     if isinstance(wire, int) and not isinstance(wire, bool):

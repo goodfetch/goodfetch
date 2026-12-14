@@ -18,6 +18,7 @@ from typing import cast
 import anyio
 import pytest
 import trio.testing
+from collie_calls import locator_on
 from collie_tracer import start_and_finish
 from connection_library import finish_one_run
 from goodfetch_collie import (
@@ -30,6 +31,7 @@ from goodfetch_collie import (
     EngineInfo,
     GoodfetchError,
     NotInProductError,
+    PageCrashedError,
     Product,
     ProtocolVersionUnsupportedError,
     SettingInvalidError,
@@ -118,6 +120,25 @@ def test_extends_the_connection_both_products_share_with_each_of_its_members(
     carried = {name for name in listed if hasattr(product, name)}
 
     assert (issubclass(product, base), declared, carried) == (True, listed, listed)
+
+
+@three_ways
+async def test_page_crash_after_a_click_stays_non_retryable(way: Way) -> None:
+    """The click may have reached the site before the renderer crashed."""
+    collie, played = await collie_on(way, "page/crash-after-click.json")
+    run = await collie.start()
+    page = await run.new_page()
+
+    error = await failure(locator_on(way, page, "#buy").click())
+
+    await run.finish()
+    await collie.close()
+    assert isinstance(error, PageCrashedError)
+    assert error.code == "page_crashed"
+    assert error.group == "unavailable"
+    assert error.retryable is False
+    assert error.operation == "locator.click"
+    assert played.done() == Finished()
 
 
 @pytest.mark.covers("story:11-54", "story:11-179")

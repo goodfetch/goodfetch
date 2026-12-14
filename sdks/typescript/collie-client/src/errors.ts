@@ -113,9 +113,15 @@ export function errorOfReply(error: unknown, classes: ErrorClasses): GoodfetchEr
   const data = isRecord(reply["data"]) ? reply["data"] : {};
   const { code, retryable } = data;
   const fields = fieldsOfData(data);
-  const known = typeof code === "string" ? classes[code] : undefined;
+  const known =
+    typeof code === "string" && Object.hasOwn(classes, code) ? classes[code] : undefined;
   if (known !== undefined) {
-    return new known(message, fields);
+    const failure = new known(message, fields);
+    // The engine can clear the catalog flag after input may have reached the site.
+    if (retryable === false && failure.retryable) {
+      Object.defineProperty(failure, "retryable", { value: false });
+    }
+    return failure;
   }
   // A group's wire class, or a code JSON-RPC predefines, which a failure of
   // the protocol itself takes, such as `-32602` for invalid params (ADR 0079).

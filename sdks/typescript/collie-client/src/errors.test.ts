@@ -83,6 +83,17 @@ const refusal = {
 };
 
 describe("errorOfReply", () => {
+  test("keeps a new code that is also an inherited property of the class table", () => {
+    const error = errorOfReply(
+      { code: -32003, message: "failed", data: { code: "constructor", retryable: false } },
+      collieErrorClasses,
+    );
+
+    expect(error).toBeInstanceOf(PageError);
+    expect(error.code).toBe("constructor");
+    expect(isCollieError(error)).toBe(false);
+  });
+
   // ADR 0079: the codes JSON-RPC 2.0 predefines map to groups, invalid
   // params and method not found to `program`, the others to `internal`.
   test.for([

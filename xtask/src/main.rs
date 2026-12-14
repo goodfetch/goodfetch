@@ -516,8 +516,11 @@ enum Command {
     /// Fails when `ci/runtimes.toml`, the SDKs' runtime matrix, misses a
     /// runtime ADR 0069 lists or places one in a suite the ADR does not run
     /// it in, or when a job step names no set of it or installs none of its
-    /// runtimes.
-    Runtimes,
+    /// runtimes. `xtask runtimes export` reads the matrix for `ci/host/runtimes.sh`.
+    Runtimes {
+        #[command(subcommand)]
+        command: Option<runtimes::Command>,
+    },
     /// Each Product's Size budget (ADRs 0057 and 0087): measures built files
     /// and writes one table of their sizes.
     Size {
@@ -960,7 +963,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Seccomp { command } => seccomp::run(command, root),
         Command::SemverChecks => semver_checks::run(root, cargo),
         Command::Screenshots { command } => screenshots::run(command, environment),
-        Command::Runtimes => Ok(check::report(&runtimes::check(root)?)),
+        Command::Runtimes { command } => runtimes::run(command.as_ref(), root),
         Command::Size { mode } => size::run(&mode, environment),
         Command::Soak { command } => soak::run(&command, environment),
         Command::StaticPie { target, files } => {

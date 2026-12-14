@@ -13,8 +13,8 @@
 //!   Linux cells the oldest and newest Node and CPython lines, Bun, Deno and
 //!   the free-threaded builds; Windows and macOS the same without the
 //!   free-threaded builds; the nightly-only job the free-threaded builds.
-//! - Each runtime and each set sits on one line, which `ci/runtimes.sh`
-//!   reads with sed.
+//! - `xtask runtimes export` (used by `ci/host/runtimes.sh`) reads the matrix
+//!   via TOML parsing, so runtimes and sets may span multiple lines.
 //! - Each workflow step that runs `.github/actions/host-tools` names a set,
 //!   and the action installs each Node, Bun and Deno runtime from its pin.
 #![expect(
@@ -24,12 +24,98 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::process::ExitCode;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
+use clap::Subcommand;
 use serde::Deserialize;
 
-use crate::check::Finding;
-use crate::workflow;
+use crate::check::{self, Finding};
+use crate::{output, workflow};
+
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// Reads `ci/runtimes.toml` via TOML parsing for `ci/host/runtimes.sh`.
+    Export {
+        #[command(subcommand)]
+        query: ExportQuery,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ExportQuery {
+    /// Prints each runtime ID of `set`, one per line, in declared order.
+    Ids { set: String },
+    /// Prints the pinned version of `id`, or nothing when unpinned.
+    Version { id: String },
+    /// Prints `<id>=<version>` for each pinned runtime of `set`.
+    Outputs { set: String },
+}
+
+pub(crate) fn run(command: Option<&Command>, root: &Path) -> Result<ExitCode> {
+    match command {
+        None => Ok(check::report(&check(root)?)),
+        Some(Command::Export { query }) => {
+            export(root, query)?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn export(root: &Path, query: &ExportQuery) -> Result<()> {
+    let text =
+        std::fs::read_to_string(root.join(FILE)).with_context(|| format!("reading {FILE}"))?;
+    let file: toml::Table = toml::from_str(&text).with_context(|| format!("parsing {FILE}"))?;
+    match query {
+        ExportQuery::Ids { set } => {
+            for id in export_set_ids(&file, set)? {
+                output::line(id);
+            }
+        }
+        ExportQuery::Version { id } => {
+            if let Some(version) = export_runtime_version(&file, id) {
+                output::line(version);
+            }
+        }
+        ExportQuery::Outputs { set } => {
+            for id in export_set_ids(&file, set)? {
+                if let Some(version) = export_runtime_version(&file, id) {
+                    output::line(&format!("{id}={version}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn export_set_ids<'a>(file: &'a toml::Table, set: &str) -> Result<Vec<&'a str>> {
+    let Some(items) = file
+        .get("sets")
+        .and_then(toml::Value::as_table)
+        .and_then(|sets| sets.get(set))
+        .and_then(toml::Value::as_array)
+    else {
+        bail!("{FILE} has no set {set}");
+    };
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.as_str() else {
+            bail!("{FILE} set {set} contains a non-string entry");
+        };
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
+fn export_runtime_version<'a>(file: &'a toml::Table, id: &str) -> Option<&'a str> {
+    file.get("runtimes")
+        .and_then(toml::Value::as_table)
+        .and_then(|runtimes| runtimes.get(id))
+        .and_then(toml::Value::as_table)
+        .and_then(|runtime| runtime.get("version"))
+        .and_then(toml::Value::as_str)
+        .filter(|version| !version.is_empty())
+}
 
 const KIND: &str = "runtime-matrix";
 const FILE: &str = "ci/runtimes.toml";
@@ -169,9 +255,6 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             continue;
         };
         let mut problems = Vec::new();
-        if !on_one_line(&text, &[id.clone(), format!("\"{id}\"")], "{", "}") {
-            problems.push("does not sit on one line, `<id> = { … }`".to_owned());
-        }
         let mut lts = false;
         match value.clone().try_into::<Pin>() {
             Err(error) => problems.push(format!("is no pin: {}", error.message())),
@@ -200,7 +283,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     }
 
     findings.extend(missing(&runtimes, node_floor, cpython_floor));
-    findings.extend(sets(&text, &file, &runtimes));
+    findings.extend(sets(&file, &runtimes));
     findings.extend(jobs(root)?);
     findings.extend(action(root, &runtimes)?);
     Ok(findings)
@@ -367,7 +450,7 @@ fn expected(set: Set, runtimes: &[Runtime]) -> BTreeSet<&str> {
         .collect()
 }
 
-fn sets(text: &str, file: &toml::Table, runtimes: &[Runtime]) -> Vec<Finding> {
+fn sets(file: &toml::Table, runtimes: &[Runtime]) -> Vec<Finding> {
     let mut findings = Vec::new();
     let empty = toml::Table::new();
     let declared = match file.get("sets") {
@@ -390,9 +473,6 @@ fn sets(text: &str, file: &toml::Table, runtimes: &[Runtime]) -> Vec<Finding> {
             continue;
         };
         let mut problems = Vec::new();
-        if !on_one_line(text, &[key.to_owned()], "[", "]") {
-            problems.push("does not sit on one line, `<set> = [ … ]`".to_owned());
-        }
         let ids: Vec<&str> = match value.as_array() {
             Some(items) => items.iter().filter_map(toml::Value::as_str).collect(),
             None => Vec::new(),
@@ -439,18 +519,6 @@ fn sets(text: &str, file: &toml::Table, runtimes: &[Runtime]) -> Vec<Finding> {
         }
     }
     findings
-}
-
-/// Whether a line of `text` starts with one of `keys` and ` = ` and holds the
-/// whole value from `open` to `close`.
-fn on_one_line(text: &str, keys: &[String], open: &str, close: &str) -> bool {
-    text.lines().any(|line| {
-        keys.iter().any(|key| {
-            line.strip_prefix(key.as_str())
-                .and_then(|rest| rest.strip_prefix(" = "))
-                .is_some_and(|value| value.starts_with(open) && value.trim_end().ends_with(close))
-        })
-    })
 }
 
 /// The workflow steps that run host-tools with a value that is no set.

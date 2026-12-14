@@ -227,6 +227,12 @@ const BORROWED_HTTP_DISCOVERY_REOPEN_OPS: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const BORROWED_HTTP_DISCOVERY_REOPEN_CONCURRENT_RACE: Operation = Operation {
+    name: "test.borrowed_http_discovery_reopen_concurrent_race",
+    description: "Verifies concurrent ops on a reopened HTTP-discovery cdp_url Session serialize claim/lockout without leaking borrowed_browsers, ExternalDriverGuard, or SQLite effects when Run 1 releases mid-flight.",
+    ..STOPPED_OPEN
+};
+
 const REIMPORT_SOURCE_ADDITIVE_MERGE: Operation = Operation {
     name: "test.reimport_source_additive_merge",
     description: "Verifies reimport_source merges off-origin localStorage additively by key instead of wiping pre-existing keys.",
@@ -769,6 +775,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &BORROWED_HTTP_DISCOVERY_REOPEN_OPS,
                     borrowed_http_discovery_reopen_ops,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_HTTP_DISCOVERY_REOPEN_CONCURRENT_RACE,
+                    borrowed_http_discovery_reopen_concurrent_race,
                 ))
                 .with_handler(Handler::new(
                     &REIMPORT_SOURCE_ADDITIVE_MERGE,
@@ -5288,6 +5298,226 @@ fn borrowed_http_discovery_reopen_claims_on_cookie_ops_and_locks_out_on_conflict
         json!([["e3", "sent", "borrowed_browser"]]),
         "{checked}"
     );
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test binds loopback /json/version HTTP discovery listener (ADR 0060)"
+)]
+async fn borrowed_http_discovery_reopen_concurrent_race(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    let run1_id = RunId::parse(params["run1_id"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2_id"].as_str().unwrap()).unwrap();
+    let run3_id = RunId::parse(params["run3_id"].as_str().unwrap()).unwrap();
+    let run1 = context
+        .runs()
+        .live(run1_id.clone())
+        .await
+        .expect("run1 live");
+    let run2 = context
+        .runs()
+        .live(run2_id.clone())
+        .await
+        .expect("run2 live");
+    let run3 = context
+        .runs()
+        .live(run3_id.clone())
+        .await
+        .expect("run3 live");
+    let (browser1, browser2, browser3) = (
+        browser_run(&run1, &context),
+        browser_run(&run2, &context),
+        browser_run(&run3, &context),
+    );
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(|cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+            if let Some(id) = cmd.id
+                && cmd.method == "Storage.getCookies"
+            {
+                return CdpPipeAction::Respond {
+                    messages: vec![json!({ "id": id, "result": { "cookies": [] } })],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    )
+    .expect("CertifiedFakeCdpWs starts");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind discovery listener");
+    let http_url = format!("http://{}", listener.local_addr().unwrap());
+    let discovery = tokio::spawn(serve_http_discovery(
+        listener,
+        fake.url().to_owned(),
+        stop.clone(),
+    ));
+    let recorder = table();
+    recorder
+        .record(
+            &browser1,
+            super::SessionRow::opened(1, super::IdentitySeed(41)),
+            (&super::Values::default(), None),
+            &borrowed_resolved_for(fake.url(), false),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser2,
+            super::SessionRow::opened(1, super::IdentitySeed(42)),
+            (&super::Values::default(), None),
+            &borrowed_resolved_for(&http_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser3,
+            super::SessionRow::opened(1, super::IdentitySeed(43)),
+            (&super::Values::default(), None),
+            &borrowed_resolved_for(&http_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    drop(recorder);
+    let reopened = table();
+    reopened.reach(&browser1, &context).await?;
+    reopened.reach(&browser2, &context).await?;
+    reopened.reach(&browser3, &context).await?;
+    let s1 = super::session_id(&run1_id, 1);
+    let s2 = super::session_id(&run2_id, 1);
+    let s3 = super::session_id(&run3_id, 1);
+    let s2_open = reopened.index.session(&s2).expect("s2 indexed");
+    // Open the seat before holding `state` so I/O is finished and the
+    // current_thread FIFO ordering across `t1`, `releaser`, and `t2` is exact.
+    s2_open.seat.open().await.expect("seat open");
+    let state_guard = reopened.state.lock().await;
+    let (r_t1, ctx_t1, s2_t1) = (reopened.clone(), context.clone(), s2.clone());
+    let t1 = tokio::spawn(async move { r_t1.get_cookies(&s2_t1, &ctx_t1).await });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let (r_rel, s1_rel, run1_rel) = (reopened.clone(), s1.clone(), run1_id.clone());
+    let releaser = tokio::spawn(async move {
+        let mut st = r_rel.state.lock().await;
+        if let Some(open1) = r_rel.index.session(&s1_rel)
+            && let Some(key) = open1.take_borrowed_browser_key()
+        {
+            st.release_borrowed_browser(&run1_rel, &key);
+        }
+    });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let (r_t2, ctx_t2, s2_t2) = (reopened.clone(), context.clone(), s2.clone());
+    let t2 = tokio::spawn(async move { r_t2.get_cookies(&s2_t2, &ctx_t2).await });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    drop(state_guard);
+    let (res1, _, res2) = tokio::join!(t1, releaser, t2);
+    let t1_err = res1.unwrap().err().map(|e| e.code().to_owned());
+    let t2_err = res2.unwrap().err().map(|e| e.code().to_owned());
+    let s2_reopen_failed = s2_open.reopen_failed.get().map(|e| e.code().to_owned());
+    let s2_has_key = s2_open.borrowed_browser_key.lock().is_some();
+    let s2_has_ext_driver = s2_open.external_driver.initialized();
+    let r2_effects_after = read_effect_journal_rows(&run2).await?;
+    let s3_get_ok = reopened.get_cookies(&s3, &context).await.is_ok();
+    drop(reopened);
+    stop.cancel();
+    let _ = discovery.await;
+    fake.shutdown();
+    Ok(json!({
+        "t1_err": t1_err,
+        "t2_err": t2_err,
+        "s2_reopen_failed": s2_reopen_failed,
+        "s2_has_key": s2_has_key,
+        "s2_has_ext_driver": s2_has_ext_driver,
+        "r2_effects_after": r2_effects_after,
+        "s3_get_ok": s3_get_ok,
+    }))
+}
+
+#[test]
+fn borrowed_http_discovery_reopen_concurrent_ops_do_not_leak_claim_or_effects() {
+    let env = TestEnv::new();
+    let [start1, start2, start3, eff2, checked, fin1, fin2, fin3] = calls_on(
+        &env,
+        [
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-http-race-r1",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-http-race-r2",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-http-race-r3",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "effect.open",
+                json!({ "run_id": "borrowed-http-race-r2", "key": "e2" }),
+            ),
+            (
+                "test.borrowed_http_discovery_reopen_concurrent_race",
+                json!({
+                    "run1_id": "borrowed-http-race-r1",
+                    "run2_id": "borrowed-http-race-r2",
+                    "run3_id": "borrowed-http-race-r3",
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "borrowed-http-race-r1" })),
+            ("run.finish", json!({ "run_id": "borrowed-http-race-r2" })),
+            ("run.finish", json!({ "run_id": "borrowed-http-race-r3" })),
+        ],
+        false,
+    );
+    assert_eq!(start1["error"], Value::Null, "{start1}");
+    assert_eq!(start2["error"], Value::Null, "{start2}");
+    assert_eq!(start3["error"], Value::Null, "{start3}");
+    assert_eq!(eff2["result"]["answer"], json!("perform"), "{eff2}");
+    assert_eq!(checked["error"], Value::Null, "{checked}");
+    assert_eq!(fin1["error"], Value::Null, "{fin1}");
+    assert_eq!(fin2["error"], Value::Null, "{fin2}");
+    assert_eq!(fin3["error"], Value::Null, "{fin3}");
+
+    let r = &checked["result"];
+    assert_eq!(r["t1_err"], json!("browser_borrowed"), "{checked}");
+    assert_eq!(r["t2_err"], json!("browser_borrowed"), "{checked}");
+    assert_eq!(
+        r["s2_reopen_failed"],
+        json!("browser_borrowed"),
+        "{checked}"
+    );
+    assert_eq!(r["s2_has_key"], json!(false), "{checked}");
+    assert_eq!(r["s2_has_ext_driver"], json!(false), "{checked}");
+    assert_eq!(
+        r["r2_effects_after"],
+        json!([["e2", "open", null]]),
+        "{checked}"
+    );
+    assert_eq!(r["s3_get_ok"], json!(true), "{checked}");
 }
 
 async fn reimport_source_additive_merge(

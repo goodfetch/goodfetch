@@ -1,0 +1,15 @@
+---
+source: crates/goodfetch-collie/tests/it/plugin_test.rs
+expression: output.to_string()
+---
+exit: 3
+----- stdout -----
+{
+  "error": {
+    "code": "invalid_params",
+    "group": "program",
+    "message": "invalid hello",
+    "retryable": false
+  }
+}
+----- stderr -----

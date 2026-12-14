@@ -197,10 +197,7 @@ impl Failure {
         match self {
             Self::Refused { error, .. } => {
                 tracing::error!(code = error.data.code.as_str(), "{}", self.text());
-                ExitCode::from(exit_codes::of_error(
-                    &error.data.code,
-                    exit_codes::group(error),
-                ))
+                ExitCode::from(exit_codes::of_error(&error.data.code, error.group()))
             }
             Self::DaemonRefused(error) => {
                 tracing::error!(code = error.data.code.as_str(), "{}", self.text());

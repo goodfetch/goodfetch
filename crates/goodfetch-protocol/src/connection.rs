@@ -30,7 +30,7 @@ use crate::catalog::{
     SharedType, SharedTypeValue,
 };
 use crate::inline_value::{open_schema, open_value_type};
-use crate::jsonrpc::RequestId;
+use crate::jsonrpc::{ErrorObject, RequestId};
 use crate::log::LogLevel;
 use crate::open_value::UnknownValue;
 use crate::settings::SettingLimit;
@@ -1005,6 +1005,20 @@ pub struct CallCancelledDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub person: Option<String>,
+}
+
+/// The wire failure of a call cancelled directly, with no parent value closed
+/// and no person identified (ADR 0113).
+#[must_use]
+pub fn cancelled_call(by: CancelledBy, message: &str) -> ErrorObject {
+    let details = serde_json::to_value(CallCancelledDetails {
+        by,
+        closed: None,
+        person: None,
+    })
+    .and_then(serde_json::from_value)
+    .expect("invariant: call_cancelled's details serialize as an object");
+    ErrorObject::from_definition(&CALL_CANCELLED, message.to_owned(), details)
 }
 
 /// A call on a value its program already closed (ADR 0078), raised by the

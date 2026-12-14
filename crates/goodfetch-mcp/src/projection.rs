@@ -7,9 +7,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use goodfetch_protocol::catalog::{ErrorGroup, Operation, OperationClass};
+use goodfetch_protocol::catalog::{Operation, OperationClass};
 use goodfetch_protocol::cli::CommandError;
-use goodfetch_protocol::jsonrpc::{ErrorObject, ProtocolFailure};
+use goodfetch_protocol::jsonrpc::ErrorObject;
 pub use goodfetch_protocol::mcp_projection::{
     MAX_DESCRIPTION_CHARS, MAX_TOOL_NAME_CHARS, ProjectionViolation, description_for,
     is_live_view_grant, is_open_world, is_valid_tool_name, tool_name, validate_operation,
@@ -105,41 +105,12 @@ pub fn project_operation(operation: &'static Operation) -> ProjectedTool {
     }
 }
 
-/// Determines the [`ErrorGroup`] of a JSON-RPC [`ErrorObject`] using the same
-/// rule as the CLI (ADR 0069, ADR 0079).
-#[must_use]
-pub fn error_group(error: &ErrorObject) -> ErrorGroup {
-    ErrorGroup::ALL
-        .into_iter()
-        .find(|group| group.json_rpc_class() == error.code)
-        .or_else(|| {
-            ProtocolFailure::ALL
-                .into_iter()
-                .find(|failure| failure.name() == error.data.code)
-                .map(ProtocolFailure::group)
-        })
-        .unwrap_or(ErrorGroup::Internal)
-}
-
-/// Converts a JSON-RPC [`ErrorObject`] into the CLI's [`CommandError`] object.
-#[must_use]
-pub fn command_error(error: &ErrorObject, operation: Option<&str>) -> CommandError {
-    CommandError {
-        code: error.data.code.clone(),
-        group: error_group(error),
-        retryable: error.data.retryable,
-        message: error.message.clone(),
-        operation: operation.map(str::to_owned),
-        details: error.data.details.clone(),
-    }
-}
-
 /// Formats an engine [`ErrorObject`] as an MCP [`CallToolResult`] with
 /// `isError: true`, `structuredContent` carrying the CLI's [`CommandError`],
 /// and `fix` first in the text block when present (ADR 0070, #1359).
 #[must_use]
 pub fn error_tool_result(error: &ErrorObject, operation: Option<&str>) -> CallToolResult {
-    let command_err = command_error(error, operation);
+    let command_err = CommandError::from_rpc(error.clone(), operation);
     let structured =
         serde_json::to_value(&command_err).expect("invariant: CommandError serializes");
     let json_text = serde_json::to_string(&structured).expect("invariant: JSON value serializes");

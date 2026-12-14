@@ -1,0 +1,19 @@
+---
+source: crates/goodfetch-collie/tests/it/plugin_test.rs
+expression: output.to_string()
+---
+exit: 3
+----- stdout -----
+{
+  "error": {
+    "cause": {
+      "message": "missing version"
+    },
+    "code": "future_failure",
+    "fix": "check the manifest",
+    "group": "program",
+    "message": "invalid hello",
+    "retryable": true
+  }
+}
+----- stderr -----

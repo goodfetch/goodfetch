@@ -1286,7 +1286,7 @@ impl Call {
                 ExitCode::from(self.exit_of(result))
             }
             Err(Failed::Error(error)) if opened => {
-                let exit = exit_codes::of_error(&error.data.code, exit_codes::group(&error));
+                let exit = exit_codes::of_error(&error.data.code, error.group());
                 output::failed_after(&output::command_failed(error, Some(failing)), json, human);
                 ExitCode::from(exit)
             }

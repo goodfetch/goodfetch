@@ -335,6 +335,13 @@ pub(super) async fn deliver_op(
         .await
         .map_err(failed)?;
 
+    let failed_delivery = |run_id, sink| SinkDeliver {
+        run_id,
+        sink,
+        delivered: 0,
+        dead_letters: initial_dead_letters,
+        status: SinkStatus::Failed,
+    };
     let (driver, masks, scope_owner) = match open_deliver_driver(
         &sink_name,
         &entry,
@@ -350,13 +357,7 @@ pub(super) async fn deliver_op(
         Err(super::OpenError::Refused(error)) => return Err(error),
         Err(super::OpenError::Failed(cause)) => {
             tracing::warn!(sink = %sink_name, run_id = %params.run_id, %cause, "`sink.deliver` could not open destination");
-            return Ok(SinkDeliver {
-                run_id: params.run_id,
-                sink: sink_name,
-                delivered: 0,
-                dead_letters: initial_dead_letters,
-                status: SinkStatus::Failed,
-            });
+            return Ok(failed_delivery(params.run_id, sink_name));
         }
     };
 
@@ -390,13 +391,7 @@ pub(super) async fn deliver_op(
     .await;
     scope_owner.stop().await;
     let Some(pass) = pass else {
-        return Ok(SinkDeliver {
-            run_id: params.run_id,
-            sink: sink_name,
-            delivered: 0,
-            dead_letters: initial_dead_letters,
-            status: SinkStatus::Failed,
-        });
+        return Ok(failed_delivery(params.run_id, sink_name));
     };
 
     // Replacement writes stay staged until a successful swap. Other

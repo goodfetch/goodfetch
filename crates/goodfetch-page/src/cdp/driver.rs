@@ -405,6 +405,13 @@ enum BrowserOwnership {
     Shared,
 }
 
+/// Which Chromium build a connected browser runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowserBuild {
+    Full,
+    HeadlessShell,
+}
+
 /// Immutable per-browser state shared by every [`Browser`] handle and
 /// referenced weakly by [`WeakBrowser`].
 pub(crate) struct BrowserShared {
@@ -436,6 +443,9 @@ pub(crate) struct BrowserShared {
     /// child targets or service workers and treats `Target.setAutoAttach`
     /// globally without target filtering.
     local_cdp: bool,
+    /// Which Chromium build this browser runs: `chrome-headless-shell`
+    /// defaults downloads to `deny` with events disabled (#3298).
+    build: BrowserBuild,
     /// Its own state, its owner's: its service workers, its popups, its
     /// hidden pages.
     state: Arc<BrowserState>,
@@ -605,6 +615,7 @@ impl Browser {
             ownership: BrowserOwnership::Exclusive,
             default_context: false,
             local_cdp: false,
+            build: BrowserBuild::Full,
             state: Arc::default(),
             root_fell_behind: CancellationToken::new(),
             deadlines: Arc::new(Deadlines {
@@ -1109,10 +1120,9 @@ impl Browser {
 
     /// Builds the `Emulation.setUserAgentOverride` params carrying the
     /// headless window identity (when present) and `browser.locale` as
-    /// `acceptLanguage`. On headful Chromium and `chrome-headless-shell`
-    /// (`identity: None`), returns an empty `userAgent` (leaving Chromium's UA
-    /// intact) whenever `locale` is set or `force_all` restores after a Lent
-    /// page's attach ends.
+    /// `acceptLanguage`. On headful Chromium (`identity: None`), returns an
+    /// empty `userAgent` (leaving Chromium's UA intact) whenever `locale` is
+    /// set or `force_all` restores after a Lent page's attach ends.
     fn identity_locale_command(
         &self,
         emulation: &SessionEmulation,
@@ -1310,6 +1320,28 @@ impl Browser {
             self.send(None, &params, call).await?;
         }
         Ok(())
+    }
+
+    /// Enables download events without saving files on `chrome-headless-shell`
+    /// (`Browser.setDownloadBehavior(deny, eventsEnabled: true)`), which
+    /// otherwise suppresses `Page.downloadWillBegin` on PDF navigations (#3298).
+    async fn enable_shell_download_events(
+        &self,
+        context_id: Option<browser::BrowserContextID>,
+        call: &Call,
+    ) -> Result<(), CallError> {
+        self.send(
+            None,
+            &browser::SetDownloadBehaviorParams {
+                behavior: browser::SetDownloadBehaviorBehavior::Deny,
+                browser_context_id: context_id,
+                download_path: None,
+                events_enabled: Some(true),
+            },
+            call,
+        )
+        .await
+        .map(drop)
     }
 
     /// Resets any permission overrides an attached library may have changed
@@ -2213,6 +2245,7 @@ impl BorrowedBrowser {
             ownership,
             default_context: self.is_borrowed(),
             local_cdp: !self.is_borrowed(),
+            build: BrowserBuild::Full,
             state: Arc::clone(&self.state),
             root_fell_behind: CancellationToken::new(),
             deadlines: Deadlines::of(&self.run.identity),
@@ -2800,6 +2833,11 @@ impl Connect for LocalBrowser {
                     ownership: BrowserOwnership::Exclusive,
                     default_context: self.profile.is_some(),
                     local_cdp: false,
+                    build: if launched.headless_shell {
+                        BrowserBuild::HeadlessShell
+                    } else {
+                        BrowserBuild::Full
+                    },
                     state: Arc::clone(&self.state),
                     root_fell_behind: CancellationToken::new(),
                     deadlines: Deadlines::of(&self.run.identity),
@@ -2819,7 +2857,12 @@ impl Connect for LocalBrowser {
                         )
                         .await?;
                 }
-                if launched.headless {
+                if launched.headless_shell {
+                    browser.set_identity(identity::for_headless_shell(
+                        &version.user_agent,
+                        &version.product,
+                    ));
+                } else if launched.headless {
                     let identity =
                         identity::read(&browser, &version.user_agent, &version.product).await?;
                     browser.set_identity(identity);
@@ -3159,6 +3202,9 @@ impl<B: Connect> SessionDriver<B> {
                         browser
                             .grant_permissions(&default, &emulation, &opening)
                             .await?;
+                        if browser.build == BrowserBuild::HeadlessShell {
+                            browser.enable_shell_download_events(None, &opening).await?;
+                        }
                     }
                     browser.state.emulations.remember(&default, emulation);
                     return Ok(default);
@@ -3192,6 +3238,18 @@ impl<B: Connect> SessionDriver<B> {
                 if let Err(error) = browser
                     .grant_permissions(&created.browser_context_id, &self.emulation, &opening)
                     .await
+                {
+                    guard.dispose_now().await;
+                    return Err(error);
+                }
+                if browser.build == BrowserBuild::HeadlessShell
+                    && !self.browser.borrowed()
+                    && let Err(error) = browser
+                        .enable_shell_download_events(
+                            Some(created.browser_context_id.clone()),
+                            &opening,
+                        )
+                        .await
                 {
                     guard.dispose_now().await;
                     return Err(error);

@@ -132,6 +132,22 @@ fn accept_language_from_host_lang_matches_chromium_default(
     assert_eq!(super::accept_language_from_host_lang(lang), expected);
 }
 
+#[rstest]
+#[case::french_utf8(Some("fr_FR.UTF-8"), "fr-FR,fr,en-US,en")]
+#[case::german_modifier(Some("de_DE.UTF-8@euro"), "de-DE,de,en-US,en")]
+#[case::english_us(Some("en_US.UTF-8"), "en-US,en")]
+#[case::english_gb(Some("en_GB.UTF-8"), "en-GB,en,en-US")]
+#[case::c_utf8(Some("C.UTF-8"), "en-US,en")]
+#[case::unset(None, "en-US,en")]
+fn accept_language_list_for_host_omits_q_weights(
+    #[case] lang: Option<&str>,
+    #[case] expected: &str,
+) {
+    let list = DocumentRequest::accept_language_list_for_host(lang);
+    assert_eq!(list, expected);
+    assert!(!list.contains(';'));
+}
+
 /// Covers: story:5-121, setting:browser.locale
 #[test]
 fn with_accept_language_replaces_only_accept_language_in_both_header_sets() {

@@ -526,6 +526,11 @@ pub(crate) struct Launch<'a> {
     /// Process-level `--user-agent` passed so shared and service workers read
     /// a consistent `navigator.userAgent` with no `HeadlessChrome` (#4001).
     pub(crate) user_agent: Option<&'a str>,
+    /// Process-level `--accept-lang` passed for `chrome-headless-shell`, which
+    /// ignores `LANG` and otherwise omits `Accept-Language`. Must carry plain
+    /// comma-separated BCP-47 tags with no `;q=` weights (Chromium adds HTTP
+    /// weights itself and splits this switch into `navigator.languages`; #3297).
+    pub(crate) accept_language: Option<&'a str>,
     /// `network.resolve`: host names, each with its addresses.
     pub(crate) resolve: &'a HostMapping,
     /// The size of `/dev/shm` in bytes, where one was measured.
@@ -628,6 +633,18 @@ fn append_base_switches(arguments: &mut Vec<String>, in_place_profile: bool, mod
     ));
 }
 
+/// Strips HTTP `Accept-Language` quality parameters (`;q=...`) so Chromium's
+/// `--accept-lang` switch receives only plain comma-separated BCP-47 tags.
+fn strip_accept_language_weights(raw: &str) -> String {
+    raw.split(',')
+        .filter_map(|part| {
+            let tag = part.split(';').next().unwrap_or_default().trim();
+            (!tag.is_empty()).then_some(tag)
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// The command line of the browser `launch` describes.
 pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
     let mut arguments = vec![
@@ -650,6 +667,13 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
         .filter(|user_agent| !user_agent.trim().is_empty())
     {
         arguments.push(format!("--user-agent={user_agent}"));
+    }
+    if let Some(accept_language) = launch
+        .accept_language
+        .map(strip_accept_language_weights)
+        .filter(|accept_language| !accept_language.is_empty())
+    {
+        arguments.push(format!("--accept-lang={accept_language}"));
     }
     append_base_switches(&mut arguments, in_place_profile, launch.mode);
     arguments.push(
@@ -715,6 +739,7 @@ pub(crate) fn wpt_base_arguments() -> Vec<String> {
         headless: false,
         headless_shell: false,
         user_agent: None,
+        accept_language: None,
         resolve: &resolve,
         shared_memory: None,
         proxy_script: None,

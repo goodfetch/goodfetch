@@ -20,9 +20,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::request_signing::{new_key, public_key};
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_page::document_request::DocumentRequest;
-use goodfetch_test_support::{
-    ObservedRequest, ProvingGround, TestEnv, skipped_without_gui_session,
-};
+use goodfetch_test_support::{ObservedRequest, ProvingGround, TestEnv};
 use rstest::rstest;
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
@@ -93,11 +91,6 @@ fn reads_nothing() -> impl FnMut(&mut Inside<'_>, &Value) -> Value {
 #[case::a_plain_http_site("access.test")]
 #[case::a_site_in_a_secure_context("access.localhost")]
 fn a_standard_sessions_http_tier_sends_its_browsers_document_request(#[case] host: &str) {
-    if skipped_without_gui_session(
-        "the `http` tier sends the full build's identity, where the headless shell shows `HeadlessChrome`",
-    ) {
-        return;
-    }
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
@@ -140,11 +133,6 @@ fn a_standard_sessions_http_tier_sends_its_browsers_document_request(#[case] hos
 #[test]
 fn a_standard_sessions_http_tier_sends_its_browsers_document_request_over_tls_http2() {
     const HOST: &str = "fetch-edge.test";
-    if skipped_without_gui_session(
-        "the `http` tier sends the full build's identity, where the headless shell shows `HeadlessChrome`",
-    ) {
-        return;
-    }
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     env.user_configuration(&format!(
@@ -402,11 +390,6 @@ fn a_requests_own_headers_stay_over_the_sessions() {
 fn a_page_request_on_the_http_tier_matches_one_from_a_browser_page(#[case] host: &str) {
     // `{"ok":true}` in Base64.
     const POST_BODY: &str = "eyJvayI6dHJ1ZX0=";
-    if skipped_without_gui_session(
-        "the `http` tier sends the full build's identity, where the headless shell shows `HeadlessChrome`",
-    ) {
-        return;
-    }
 
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -959,11 +942,6 @@ fn identified_http_crawl_with_missing_signing_secret_fails_with_secret_error() {
 fn a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_request(
     #[case] host: &str,
 ) {
-    if skipped_without_gui_session(
-        "the `http` tier sends the full build's identity, where the headless shell shows `HeadlessChrome`",
-    ) {
-        return;
-    }
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let default_source = browser_source(

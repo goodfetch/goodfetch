@@ -301,7 +301,6 @@ pub(crate) struct TreeSampleAccumulator {
     root_pid: u32,
     cgroup_state: CgroupState,
     active_phase: Phase,
-    latest_sum_pss_bytes: Option<u64>,
     peak_sum_pss_bytes: Option<u64>,
     peak_sum_uss_bytes: Option<u64>,
     peak_cgroup_working_set_bytes: Option<u64>,
@@ -319,7 +318,6 @@ impl TreeSampleAccumulator {
             root_pid,
             cgroup_state,
             active_phase: Phase::Workload,
-            latest_sum_pss_bytes: None,
             peak_sum_pss_bytes: None,
             peak_sum_uss_bytes: None,
             peak_cgroup_working_set_bytes: None,
@@ -336,14 +334,19 @@ impl TreeSampleAccumulator {
         self.active_phase = phase;
     }
 
+    /// A marker and its sample must be recorded together. A periodic tick
+    /// can otherwise supply the wrong reading, even from a different phase.
     pub(crate) fn record_tick(
         &mut self,
-        phase: Phase,
+        marker: Option<Phase>,
         per_pid: &[(u32, SmapsRollupSample)],
         cgroup_working_set: Option<u64>,
         cgroup_peak: Option<u64>,
         errors: TickErrors,
     ) {
+        if let Some(phase) = marker {
+            self.active_phase = phase;
+        }
         if errors.permission_denied > 0 {
             self.invalid_samples = self
                 .invalid_samples
@@ -389,7 +392,6 @@ impl TreeSampleAccumulator {
             }
         }
 
-        self.latest_sum_pss_bytes = Some(simultaneous_pss);
         self.peak_sum_pss_bytes = Some(
             self.peak_sum_pss_bytes
                 .map_or(simultaneous_pss, |prev| prev.max(simultaneous_pss)),
@@ -400,37 +402,24 @@ impl TreeSampleAccumulator {
                     .map_or(unique_set_total, |prev| prev.max(unique_set_total)),
             );
         }
-        if phase == Phase::Workload {
+        if self.active_phase == Phase::Workload {
             self.phases.workload_peak = Some(
                 self.phases
                     .workload_peak
                     .map_or(simultaneous_pss, |prev| prev.max(simultaneous_pss)),
             );
         }
-    }
-
-    pub(crate) fn mark_phase(&mut self, phase: Phase) {
-        let Some(current) = self.latest_sum_pss_bytes else {
-            return;
-        };
-        match phase {
-            Phase::FirstExchange => {
-                self.phases.first_exchange.get_or_insert(current);
+        match marker {
+            Some(Phase::FirstExchange) => {
+                self.phases.first_exchange.get_or_insert(simultaneous_pss);
             }
-            Phase::FirstDeliveredResult => {
-                self.phases.first_delivered_result.get_or_insert(current);
+            Some(Phase::FirstDeliveredResult) => {
+                self.phases
+                    .first_delivered_result
+                    .get_or_insert(simultaneous_pss);
             }
-            Phase::Idle => {
-                self.phases.idle = Some(current);
-            }
-            Phase::Workload => {
-                self.active_phase = Phase::Workload;
-                self.phases.workload_peak = Some(
-                    self.phases
-                        .workload_peak
-                        .map_or(current, |prev| prev.max(current)),
-                );
-            }
+            Some(Phase::Idle) => self.phases.idle = Some(simultaneous_pss),
+            Some(Phase::Workload) | None => {}
         }
     }
 
@@ -1103,6 +1092,7 @@ mod linux {
                     skip_root_if_systemd_run,
                     &shared_cgroup_dir,
                     &acc,
+                    None,
                 );
                 let interval = if started.elapsed() < FAST_WINDOW {
                     FAST_INTERVAL
@@ -1170,19 +1160,14 @@ mod linux {
         let mark_unit = scope_unit.clone();
         let phase_handle = PhaseHandle {
             on_mark: Box::new(move |phase| {
-                if let Ok(mut guard) = mark_acc.lock() {
-                    guard.set_active_phase(phase);
-                }
                 sample_once(
                     root_pid,
                     mark_unit.as_deref(),
                     skip_root_if_systemd_run,
                     &mark_cg,
                     &mark_acc,
+                    Some(phase),
                 );
-                if let Ok(mut guard) = mark_acc.lock() {
-                    guard.mark_phase(phase);
-                }
             }),
         };
 
@@ -1247,6 +1232,7 @@ mod linux {
         skip_root_if_systemd_run: bool,
         shared_cgroup_dir: &Mutex<Option<PathBuf>>,
         acc: &Mutex<TreeSampleAccumulator>,
+        marker: Option<Phase>,
     ) {
         let cgroup_dir = resolve_live_cgroup_dir(root_pid, scope_unit, shared_cgroup_dir);
         let mut pid_set = BTreeSet::new();
@@ -1288,8 +1274,7 @@ mod linux {
             .and_then(|cg| read_cgroup_u64(cg, "memory.peak"));
 
         if let Ok(mut guard) = acc.lock() {
-            let phase = guard.active_phase;
-            guard.record_tick(phase, &per_pid, cgroup_ws, cgroup_peak, errors);
+            guard.record_tick(marker, &per_pid, cgroup_ws, cgroup_peak, errors);
         }
     }
 
@@ -1450,7 +1435,7 @@ mod macos {
         let sampler_acc = Arc::clone(&acc);
         let sampler_thread = std::thread::spawn(move || {
             loop {
-                sample_once(root_pid, &sampler_acc);
+                sample_once(root_pid, &sampler_acc, None);
                 match stop_rx.recv_timeout(INTERVAL) {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1460,15 +1445,7 @@ mod macos {
 
         let mark_acc = Arc::clone(&acc);
         let phase_handle = PhaseHandle {
-            on_mark: Box::new(move |phase| {
-                if let Ok(mut guard) = mark_acc.lock() {
-                    guard.set_active_phase(phase);
-                }
-                sample_once(root_pid, &mark_acc);
-                if let Ok(mut guard) = mark_acc.lock() {
-                    guard.mark_phase(phase);
-                }
-            }),
+            on_mark: Box::new(move |phase| sample_once(root_pid, &mark_acc, Some(phase))),
         };
 
         let driven = drive(&mut child, &phase_handle);
@@ -1502,7 +1479,7 @@ mod macos {
         Ok(resident)
     }
 
-    fn sample_once(root_pid: u32, acc: &Mutex<TreeSampleAccumulator>) {
+    fn sample_once(root_pid: u32, acc: &Mutex<TreeSampleAccumulator>, marker: Option<Phase>) {
         let pids = collect_descendants(root_pid);
         let mut per_pid = Vec::with_capacity(pids.len());
         for pid in pids {
@@ -1511,8 +1488,7 @@ mod macos {
             }
         }
         if let Ok(mut guard) = acc.lock() {
-            let phase = guard.active_phase;
-            guard.record_tick(phase, &per_pid, None, None, TickErrors::default());
+            guard.record_tick(marker, &per_pid, None, None, TickErrors::default());
         }
     }
 
@@ -1620,7 +1596,7 @@ mod windows {
         let sampler_acc = Arc::clone(&acc);
         let sampler_thread = std::thread::spawn(move || {
             loop {
-                sample_once(root_pid, &sampler_acc);
+                sample_once(root_pid, &sampler_acc, None);
                 match stop_rx.recv_timeout(INTERVAL) {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1630,15 +1606,7 @@ mod windows {
 
         let mark_acc = Arc::clone(&acc);
         let phase_handle = PhaseHandle {
-            on_mark: Box::new(move |phase| {
-                if let Ok(mut guard) = mark_acc.lock() {
-                    guard.set_active_phase(phase);
-                }
-                sample_once(root_pid, &mark_acc);
-                if let Ok(mut guard) = mark_acc.lock() {
-                    guard.mark_phase(phase);
-                }
-            }),
+            on_mark: Box::new(move |phase| sample_once(root_pid, &mark_acc, Some(phase))),
         };
 
         let driven = drive(&mut child, &phase_handle);
@@ -1691,7 +1659,7 @@ mod windows {
         Ok(u64::try_from(counters.PeakWorkingSetSize).expect("invariant: a usize fits a u64"))
     }
 
-    fn sample_once(root_pid: u32, acc: &Mutex<TreeSampleAccumulator>) {
+    fn sample_once(root_pid: u32, acc: &Mutex<TreeSampleAccumulator>, marker: Option<Phase>) {
         let pids = collect_descendants(root_pid);
         let mut per_pid = Vec::with_capacity(pids.len());
         for pid in pids {
@@ -1700,8 +1668,7 @@ mod windows {
             }
         }
         if let Ok(mut guard) = acc.lock() {
-            let phase = guard.active_phase;
-            guard.record_tick(phase, &per_pid, None, None, TickErrors::default());
+            guard.record_tick(marker, &per_pid, None, None, TickErrors::default());
         }
     }
 
@@ -1823,37 +1790,34 @@ Anonymous:         10240 kB
 
         // First protocol exchange: root alone holds 8 MiB.
         acc.record_tick(
-            Phase::FirstExchange,
+            Some(Phase::FirstExchange),
             &[(100, SmapsRollupSample::pss_only(8 * MIB))],
             Some(9 * MIB),
             Some(9 * MIB),
             TickErrors::default(),
         );
-        acc.mark_phase(Phase::FirstExchange);
 
         // Idle checkpoint: root settles at 10 MiB.
         acc.record_tick(
-            Phase::Idle,
+            Some(Phase::Idle),
             &[(100, SmapsRollupSample::pss_only(10 * MIB))],
             Some(11 * MIB),
             Some(11 * MIB),
             TickErrors::default(),
         );
-        acc.mark_phase(Phase::Idle);
 
         // First delivered result: root holds 14 MiB.
         acc.record_tick(
-            Phase::FirstDeliveredResult,
+            Some(Phase::FirstDeliveredResult),
             &[(100, SmapsRollupSample::pss_only(14 * MIB))],
             Some(15 * MIB),
             Some(15 * MIB),
             TickErrors::default(),
         );
-        acc.mark_phase(Phase::FirstDeliveredResult);
 
         // Workload burst: root (16 MiB) + short-lived forked child 201 (40 MiB) simultaneously = 56 MiB.
         acc.record_tick(
-            Phase::Workload,
+            Some(Phase::Workload),
             &[
                 (100, SmapsRollupSample::pss_only(16 * MIB)),
                 (201, SmapsRollupSample::pss_only(40 * MIB)),
@@ -1863,21 +1827,24 @@ Anonymous:         10240 kB
             TickErrors::default(),
         );
 
-        // Short-lived child 201 exits; root drops back to 16 MiB.
+        // A periodic tick after the child exits still belongs to the workload.
         acc.record_tick(
-            Phase::Workload,
+            None,
             &[(100, SmapsRollupSample::pss_only(16 * MIB))],
             Some(18 * MIB),
             Some(60 * MIB),
             TickErrors::default(),
         );
 
+        // A final burst between ticks is visible only in the kernel high-water mark.
+        acc.record_cgroup_post_exit(Some(96 * MIB), None);
+
         let resident = acc.finalize(None, None);
         assert_eq!(resident.metric, RssMetric::SumPss);
         assert_eq!(resident.peak_bytes, 56 * MIB);
         assert_eq!(resident.working_set_bytes, Some(58 * MIB));
-        assert_eq!(resident.cgroup_peak_bytes, Some(60 * MIB));
-        // Short-lived child seen and distinguished from group maximum (40 MiB < 56 MiB < 60 MiB).
+        assert_eq!(resident.cgroup_peak_bytes, Some(96 * MIB));
+        // The child's own peak remains distinct from both whole-tree readings.
         assert_eq!(resident.descendants_observed, 1);
         assert_eq!(resident.child_peak_bytes, Some(40 * MIB));
         assert!(resident.child_peak_bytes.unwrap() < resident.peak_bytes);
@@ -1925,7 +1892,7 @@ Anonymous:         10240 kB
             CgroupState::Unavailable("no memory controller in subtree_control".to_owned()),
         );
         partial.record_tick(
-            Phase::Workload,
+            Some(Phase::Workload),
             &[(100, SmapsRollupSample::new(12 * MIB, Some(10 * MIB)))],
             None,
             None,
@@ -1955,27 +1922,59 @@ Anonymous:         10240 kB
     }
 
     #[test]
+    fn a_phase_without_a_live_reading_never_borrows_a_previous_ticks_sample() {
+        let mut acc = TreeSampleAccumulator::new(100, CgroupState::Active);
+        acc.record_tick(
+            Some(Phase::FirstExchange),
+            &[(100, SmapsRollupSample::pss_only(8 * MIB))],
+            None,
+            Some(9 * MIB),
+            TickErrors::default(),
+        );
+
+        acc.record_tick(
+            Some(Phase::Idle),
+            &[],
+            None,
+            Some(96 * MIB),
+            TickErrors::default(),
+        );
+
+        let resident = acc.finalize(None, None);
+        assert_eq!(resident.phases.first_exchange, Some(8 * MIB));
+        assert_eq!(resident.phases.idle, None);
+        assert_eq!(resident.peak_bytes, 8 * MIB);
+        assert_eq!(resident.cgroup_peak_bytes, Some(96 * MIB));
+    }
+
+    #[test]
     fn first_delivered_result_phase_is_not_overwritten_by_later_mark() {
         let mut acc = TreeSampleAccumulator::new(100, CgroupState::Active);
 
         acc.record_tick(
-            Phase::FirstDeliveredResult,
+            Some(Phase::FirstDeliveredResult),
             &[(100, SmapsRollupSample::pss_only(14 * MIB))],
             Some(15 * MIB),
             Some(15 * MIB),
             TickErrors::default(),
         );
-        acc.mark_phase(Phase::FirstDeliveredResult);
 
         // Simulate end-of-crawl peak memory followed by a stray second mark.
         acc.record_tick(
-            Phase::Workload,
+            Some(Phase::Workload),
             &[(100, SmapsRollupSample::pss_only(56 * MIB))],
             Some(58 * MIB),
             Some(60 * MIB),
             TickErrors::default(),
         );
-        acc.mark_phase(Phase::FirstDeliveredResult);
+
+        acc.record_tick(
+            Some(Phase::FirstDeliveredResult),
+            &[(100, SmapsRollupSample::pss_only(56 * MIB))],
+            Some(58 * MIB),
+            Some(60 * MIB),
+            TickErrors::default(),
+        );
 
         let resident = acc.finalize(None, None);
         assert_eq!(
@@ -2066,7 +2065,7 @@ Anonymous:         10240 kB
     fn accumulator_downgrades_active_cgroup_when_cgroup_peak_is_absent() {
         let mut acc = TreeSampleAccumulator::new(100, CgroupState::Active);
         acc.record_tick(
-            Phase::Workload,
+            Some(Phase::Workload),
             &[(100, SmapsRollupSample::new(8 * MIB, Some(6 * MIB)))],
             None,
             None,
@@ -2088,7 +2087,7 @@ Anonymous:         10240 kB
 
         let mut custom = TreeSampleAccumulator::new(100, CgroupState::Active);
         custom.record_tick(
-            Phase::Workload,
+            Some(Phase::Workload),
             &[(100, SmapsRollupSample::new(8 * MIB, Some(6 * MIB)))],
             None,
             None,

@@ -103,3 +103,5 @@ Decided in [ADR 0071](../adr/0071-performance-budgets-are-counted-per-change-and
 | Paired Rust wall microbenchmarks (`tango-bench`), Performance targets, `Goodfetch Chromium` vs `Control build` (`D6`), and `goodfetch-bench` comparisons | On demand on a quiet host under the exclusive host lock; never a per-PR merge gate |
 | Drift check against the last release | On-demand test-health check |
 | Performance series | Persisted on demand per `HostIdentityHard` SHA-256 (zero server crons), checked by Apache Otava and `FACF` noisy bisection; the rented reference host is declined while there is no revenue (ADR 0076). |
+
+On Linux, `xtask rss check` compares the highest simultaneous tree PSS with the ceiling when PSS is available. The summary and JUnit report also show the highest cgroup `memory.peak` across trials of the same Product, platform and scenario (`max-cgroup-peak` and `max-cgroup-peak-bytes`). This keeps a short burst visible even when another trial sets the PSS peak. The existing `cgroup-peak` field describes the trial that supplied the primary reading. The report identifies any fallback when live samples are unavailable.

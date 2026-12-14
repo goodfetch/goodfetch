@@ -265,6 +265,56 @@ fn the_check_writes_each_peak_as_a_junit_test_case_with_its_figures() {
     "#);
 }
 
+#[rstest]
+#[case::cgroup_peak_first(false, Some(20 * MIB))]
+#[case::pss_peak_first(true, Some(20 * MIB))]
+#[case::no_cgroup_reading_on_the_pss_peak(false, None)]
+fn the_check_gates_on_tree_pss_and_reports_the_highest_cgroup_peak_across_runs(
+    #[case] reverse: bool,
+    #[case] cgroup_at_pss_peak: Option<u64>,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(CEILINGS, b"[collie.linux-x64]\nidle-attached-engine = 16\n");
+    let trial = |pss, cgroup: Option<u64>| {
+        let record = serde_json::json!({
+            "product": "collie",
+            "platform": "linux-x64",
+            "scenario": "idle-attached-engine",
+            "metric": "sum_pss",
+            "bytes": pss,
+            "cgroup_peak_bytes": cgroup,
+        });
+        format!("{record}\n")
+    };
+    let mut peaks = [
+        trial(8 * MIB, Some(96 * MIB)),
+        trial(16 * MIB, cgroup_at_pss_peak),
+    ];
+    if reverse {
+        peaks.reverse();
+    }
+    write_peaks(&workspace, &peaks);
+
+    let outcome = check(&workspace);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let summary = outcome.stdout;
+    assert!(
+        summary.contains("| 16.00 MiB | 16.00 MiB | under |"),
+        "{summary}"
+    );
+    assert!(summary.contains("max-cgroup-peak=96.00 MiB"), "{summary}");
+    let junit = workspace.read_text("target/junit/rss.xml");
+    assert!(
+        junit.contains(r#"name="peak-bytes" value="16777216""#),
+        "{junit}"
+    );
+    assert!(
+        junit.contains(r#"name="max-cgroup-peak-bytes" value="100663296""#),
+        "{junit}"
+    );
+}
+
 /// Collie's 20 runs on macOS arm64, the highest 3,500,000 bytes and not the
 /// last.
 const COLLIE_RUNS: [u64; 20] = [
@@ -339,15 +389,43 @@ fn propose_refuses_fewer_than_twenty_runs() {
     assert_eq!(outcome.code, 1, "{}", outcome.stderr);
 }
 
-/// The Linux reader samples live mappings. Keep the allocation in the
-/// same process for the whole sampling window, including after the last
-/// page has been touched.
+/// The probe samples live mappings when the child accepts hello and before
+/// closing its input. The stand-in holds each allocation until that EOF.
 #[cfg(target_os = "linux")]
-fn allocating(bytes: u64) -> Vec<String> {
-    let script = format!(
-        "import time\nblock = bytearray({bytes})\nfor i in range(0, len(block), 4096): block[i] = 1\ntime.sleep(0.3)"
+fn probe_linux_tree(bytes: u64, child_bytes: Option<u64>) -> Outcome {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("allocation.rs", include_bytes!("rss/allocation.rs"));
+    let built = workspace
+        .command("rustc")
+        .args(["--edition=2024", "-Dwarnings", "allocation.rs"])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
     );
-    vec!["python3".into(), "-S".into(), "-c".into(), script]
+    let executable = workspace.path().join("allocation");
+    let root = bytes.to_string();
+    let descendant = child_bytes.map(|size| size.to_string());
+    let mut arguments = vec![
+        "rss",
+        "probe",
+        "--scenario",
+        "idle-attached-engine",
+        "--needs",
+        "collie",
+        "--",
+        executable.to_str().unwrap(),
+        &root,
+    ];
+    arguments.extend(descendant.as_deref());
+    xtask_with_systemd_user_env(&workspace, &arguments)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_allocation(bytes: u64) -> Outcome {
+    probe_linux_tree(bytes, None)
 }
 
 /// A child that holds `bytes` of memory, touched, before it exits: `dd`
@@ -375,6 +453,7 @@ fn allocating(bytes: u64) -> Vec<String> {
     ]
 }
 
+#[cfg(not(target_os = "linux"))]
 fn probe_allocation(bytes: u64) -> Outcome {
     let workspace = Workspace::from_fixture("empty");
     let command = allocating(bytes);
@@ -400,6 +479,25 @@ fn the_peak_reader_returns_a_known_allocations_order_of_magnitude(
         (at_least..under).contains(&peak),
         "{peak} bytes, outside {at_least}..{under}"
     );
+    #[cfg(target_os = "linux")]
+    assert!(
+        probed(&outcome, "first-exchange-bytes").is_some_and(|bytes| bytes >= allocated),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plain_probe_measures_the_command_as_workload_without_a_protocol_exchange() {
+    let workspace = Workspace::from_fixture("empty");
+
+    let outcome = workspace.xtask(&["rss", "probe", "--", "cat"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let peak = probed(&outcome, "peak-bytes").unwrap();
+    assert_eq!(probed(&outcome, "workload-peak-bytes"), Some(peak));
+    assert_eq!(probed(&outcome, "first-exchange-bytes"), None);
 }
 
 /// The figure the probe printed as `<name>=<n>`.
@@ -964,29 +1062,13 @@ fn xtask_with_systemd_user_env(workspace: &Workspace, args: &[&str]) -> Outcome 
 }
 
 /// On Linux, `xtask rss probe` runs the child tree inside a rootless `cgroup v2`
-/// leaf, captures a forked short-lived child's memory in simultaneous `sum(PSS)`
+/// leaf, captures a descendant's memory in simultaneous `sum(PSS)`
 /// plus working-set bytes, and distinguishes the child's individual peak from
 /// the whole-group maximum (#4727).
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_rootless_cgroup_v2_probe_captures_forked_child_sum_pss_and_distinguishes_group_max() {
-    let workspace = Workspace::from_fixture("empty");
-    let script = concat!(
-        "import os, time\n",
-        "parent = bytearray(20 * 1024 * 1024)\n",
-        "for i in range(0, len(parent), 4096): parent[i] = 1\n",
-        "pid = os.fork()\n",
-        "if pid == 0:\n",
-        "    child = bytearray(48 * 1024 * 1024)\n",
-        "    for i in range(0, len(child), 4096): child[i] = 2\n",
-        "    time.sleep(0.25)\n",
-        "    os._exit(0)\n",
-        "os.waitpid(pid, 0)\n",
-        "time.sleep(0.05)\n",
-    );
-
-    let outcome =
-        xtask_with_systemd_user_env(&workspace, &["rss", "probe", "--", "python3", "-c", script]);
+    let outcome = probe_linux_tree(20 * MIB, Some(48 * MIB));
 
     assert_eq!(
         outcome.code, 0,
@@ -1020,7 +1102,13 @@ fn linux_rootless_cgroup_v2_probe_captures_forked_child_sum_pss_and_distinguishe
         "expected forked child peak >= 40 MiB, got {child_peak}\n{}",
         outcome.stdout
     );
-    // Simultaneous parent (~20 MiB) + forked child (~48 MiB) must exceed single-process child peak.
+    // Both allocations are live at the first exchange and stay live through idle.
+    assert!(
+        probed(&outcome, "first-exchange-bytes").is_some_and(|bytes| bytes >= 64 * MIB)
+            && probed(&outcome, "idle-bytes").is_some_and(|bytes| bytes >= 64 * MIB),
+        "{}",
+        outcome.stdout
+    );
     assert!(
         peak >= 64 * MIB && peak > child_peak,
         "expected simultaneous group peak >= 64 MiB and > child peak ({child_peak}), got {peak}\n{}",

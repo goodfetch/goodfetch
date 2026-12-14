@@ -35,7 +35,10 @@ pub(crate) struct Row {
     pub(crate) ceiling: Option<u64>,
     pub(crate) metric: Option<String>,
     pub(crate) working_set_bytes: Option<u64>,
+    /// Kernel high-water mark of the run that supplied the primary peak.
     pub(crate) cgroup_peak_bytes: Option<u64>,
+    /// Highest kernel reading across all runs, independent of the ceiling.
+    pub(crate) max_cgroup_peak_bytes: Option<u64>,
     pub(crate) child_peak_bytes: Option<u64>,
     pub(crate) first_exchange_bytes: Option<u64>,
     pub(crate) first_delivered_result_bytes: Option<u64>,
@@ -59,6 +62,7 @@ impl Row {
     fn has_disclosures(&self) -> bool {
         self.metric.is_some()
             || self.working_set_bytes.is_some()
+            || self.max_cgroup_peak_bytes.is_some()
             || self.fallback_metric.is_some()
             || self.fallback_reason.is_some()
             || self.invalid_samples.is_some_and(|n| n > 0)
@@ -66,24 +70,21 @@ impl Row {
     }
 }
 
-/// A row per Product, platform and scenario, holding the highest of its
-/// peaks alongside that peak's additive metric and disclosure metadata.
+/// A row per Product, platform and scenario. A short burst between PSS
+/// samples can set the kernel high-water mark on a different run.
 pub(crate) fn rows(peaks: &[Peak], ceilings: Option<&Ceilings>) -> Vec<Row> {
-    let mut highest: BTreeMap<ceilings::Key, &Peak> = BTreeMap::new();
+    let mut highest = BTreeMap::new();
     for peak in peaks {
         let key = (peak.product, peak.platform, peak.scenario);
-        highest
-            .entry(key)
-            .and_modify(|existing| {
-                if peak.bytes > existing.bytes {
-                    *existing = peak;
-                }
-            })
-            .or_insert(peak);
+        let (primary, max_cgroup) = highest.entry(key).or_insert((peak, None));
+        if peak.bytes > primary.bytes {
+            *primary = peak;
+        }
+        *max_cgroup = (*max_cgroup).max(peak.cgroup_peak_bytes);
     }
     highest
         .into_iter()
-        .map(|(key, peak)| Row {
+        .map(|(key, (peak, max_cgroup_peak_bytes))| Row {
             product: key.0,
             platform: key.1,
             scenario: key.2,
@@ -92,6 +93,7 @@ pub(crate) fn rows(peaks: &[Peak], ceilings: Option<&Ceilings>) -> Vec<Row> {
             metric: peak.metric.clone(),
             working_set_bytes: peak.working_set_bytes,
             cgroup_peak_bytes: peak.cgroup_peak_bytes,
+            max_cgroup_peak_bytes,
             child_peak_bytes: peak.child_peak_bytes,
             first_exchange_bytes: peak.first_exchange_bytes,
             first_delivered_result_bytes: peak.first_delivered_result_bytes,
@@ -162,6 +164,12 @@ pub(crate) fn summary(rows: &[Row], has_ceilings: bool, ceilings_file: &Path) ->
             }
             if let Some(cg_peak) = row.cgroup_peak_bytes {
                 parts.push(format!("cgroup-peak={}", mebibytes(cg_peak)));
+            }
+            if let Some(maximum) = row.max_cgroup_peak_bytes {
+                parts.push(format!(
+                    "max-cgroup-peak={} across runs",
+                    mebibytes(maximum)
+                ));
             }
             if let Some(child_peak) = row.child_peak_bytes {
                 parts.push(format!("child-peak={}", mebibytes(child_peak)));
@@ -267,6 +275,7 @@ fn write_junit_properties(xml: &mut String, row: &Row) {
     for (name, value) in [
         ("working-set-bytes", row.working_set_bytes),
         ("cgroup-peak-bytes", row.cgroup_peak_bytes),
+        ("max-cgroup-peak-bytes", row.max_cgroup_peak_bytes),
         ("child-peak-bytes", row.child_peak_bytes),
         ("first-exchange-bytes", row.first_exchange_bytes),
         (

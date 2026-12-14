@@ -1458,3 +1458,307 @@ fn block_precedes_page_check_for_429_rate_limit_challenge_unsolved_and_logged_ou
         assert!(ended.is_ok(), "engine exited with error: {ended:?}");
     });
 }
+
+/// Recipe/model bound Session (`requires_human_approval=true`) resumed via
+/// `run.resume` navigating to an unlisted domain raises an `approval_requested`
+/// Human pause (NOT immediate `domain_not_allowed`), approves via
+/// `needs_you.answer_approval`, widens `source_domains`, and persists the
+/// widened domain across a 2nd engine restart (#4748, #4784).
+#[test]
+fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists() {
+    use std::time::Duration;
+
+    use goodfetch_engine::{Channel, Composition, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+    use goodfetch_recording_gate::RecordingGate;
+    use goodfetch_test_client::Hello;
+    use goodfetch_test_support::{ProvingGround, browser_cache};
+
+    use crate::handler_page::{
+        NoBlocks, dependencies as pg_dependencies, pins, proving_ground_settings,
+    };
+
+    type DualPhaseWork = Box<
+        dyn FnOnce(
+            RpcClient,
+            RpcClient,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
+    >;
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 4787).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let profile_dir = tempfile::tempdir().expect("temp profile dir");
+    let profile_path = profile_dir.path().display().to_string();
+
+    let base_settings = serde_json::Map::from_iter([(
+        "session".to_owned(),
+        json!({ "recovery": { "human_pause": false } }),
+    )]);
+    let settings = proving_ground_settings(&proving_ground, base_settings);
+    let allowed_url = proving_ground.url("1.navigation.test", "/");
+    let unlisted_url = proving_ground.url("1.access.test", "/");
+    let run_id = "run-resume-approval-widening";
+    let manifest = json!({
+        "version": "0.1",
+        "name": "bound-approval-resume",
+        "product": "collie",
+        "entry": { "program": "index.js" },
+        "runtime": { "language": "node", "version": "24" },
+    });
+
+    let run_dual_phase = |work: DualPhaseWork| {
+        let gate = RecordingGate::new();
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_page::contribution_with(
+                (pins(), Launcher::Executable),
+                gate,
+                Arc::new(NoBlocks),
+            ));
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.0.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let eng = Engine::new(identity, &composition)
+            .unwrap()
+            .with_metrics(Metrics::none());
+        let rt = live_runtime();
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let deps = pg_dependencies(env.home(), &cache, Clock::system());
+            let driver = async {
+                let connect_cli = || async {
+                    let (read, write) = dialer
+                        .connect()
+                        .await
+                        .expect("invariant: the engine listens")
+                        .split();
+                    let mut rpc = RpcClient {
+                        reader: BufReader::new(read),
+                        writer: write,
+                        next_id: 1,
+                    };
+                    let hello = rpc
+                        .call(
+                            HELLO,
+                            serde_json::to_value(
+                                Hello::needing(Product::Collie)
+                                    .surface(Surface::Cli)
+                                    .params(),
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                    assert!(hello.get("result").is_some(), "hello: {hello}");
+                    rpc
+                };
+                let recipe_rpc = connect_cli().await;
+                let person_rpc = connect_cli().await;
+                tokio::time::timeout(Duration::from_secs(90), work(recipe_rpc, person_rpc))
+                    .await
+                    .expect("real browser approval phase timed out");
+            };
+            let (ended, ()) =
+                tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+            assert!(ended.is_ok(), "engine exited with error: {ended:?}");
+        });
+    };
+
+    async fn approve_next_pending(person: &mut RpcClient, expected_kind: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let listed = person.call("needs_you.list", json!({})).await;
+            assert!(listed.get("result").is_some(), "needs_you.list: {listed}");
+            if let Some(item) = listed["result"]["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|i| i["kind"] == json!(expected_kind)))
+                .cloned()
+            {
+                let id = item["id"].as_str().unwrap().to_owned();
+                let answered = person
+                    .call(
+                        "needs_you.answer_approval",
+                        json!({ "id": id, "approve": true }),
+                    )
+                    .await;
+                assert_eq!(
+                    answered["result"]["accepted"],
+                    json!(true),
+                    "needs_you.answer_approval: {answered}"
+                );
+                return item;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for `{expected_kind}` in needs_you.list; last={listed}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let sid_holder = Arc::new(Mutex::new(String::new()));
+
+    // Phase 1: Start Recipe run, open profile_directory Session bound to `navigation.test`
+    // (approving open), confirm allowed URL succeeds, pause cleanly.
+    {
+        let settings_p1 = settings.clone();
+        let manifest_p1 = manifest.clone();
+        let profile_path_p1 = profile_path.clone();
+        let allowed_p1 = allowed_url.clone();
+        let sid_out = Arc::clone(&sid_holder);
+        run_dual_phase(Box::new(move |mut recipe, mut person| {
+            Box::pin(async move {
+                let started = recipe
+                    .call(
+                        "run.start",
+                        json!({
+                            "run_id": run_id,
+                            "recipe": manifest_p1,
+                            "settings": settings_p1,
+                        }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "run.start: {started}");
+
+                let (opened, open_approval) = tokio::join!(
+                    recipe.call(
+                        "run.new_session",
+                        json!({
+                            "run_id": run_id,
+                            "source": {
+                                "kind": "profile_directory",
+                                "path": profile_path_p1,
+                                "browser": "chromium",
+                                "domains": ["navigation.test"],
+                            }
+                        }),
+                    ),
+                    approve_next_pending(&mut person, "approval_requested"),
+                );
+                assert_eq!(open_approval["kind"], json!("approval_requested"));
+                assert!(opened.get("result").is_some(), "run.new_session: {opened}");
+                let sid = opened["result"]["session_id"].as_str().unwrap().to_owned();
+                *sid_out.lock().unwrap() = sid.clone();
+
+                let pid = recipe
+                    .call("session.new_page", json!({ "session_id": sid }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let went = recipe
+                    .call("page.goto", json!({ "page_id": pid, "url": allowed_p1 }))
+                    .await;
+                assert_eq!(went["result"]["response"]["status"], json!(200), "{went}");
+
+                let paused = recipe.call("run.pause", json!({ "run_id": run_id })).await;
+                assert!(paused.get("result").is_some(), "run.pause: {paused}");
+                recipe.close().await;
+                person.close().await;
+            })
+        }));
+    }
+
+    let sid = sid_holder.lock().unwrap().clone();
+
+    // Phase 2: Fresh engine resumes, opens page on reopened Session, navigates to unlisted
+    // `1.access.test` -> must raise `approval_requested` Human pause (NOT immediate
+    // `domain_not_allowed`), approve, widen `source_domains`, and persist across restart.
+    {
+        let settings_p2 = settings.clone();
+        let unlisted_p2 = unlisted_url.clone();
+        let sid_p2 = sid.clone();
+        run_dual_phase(Box::new(move |mut recipe, mut person| {
+            Box::pin(async move {
+                let resumed = recipe
+                    .call(
+                        "run.resume",
+                        json!({ "run_id": run_id, "settings": settings_p2 }),
+                    )
+                    .await;
+                assert!(resumed.get("result").is_some(), "run.resume p2: {resumed}");
+
+                let page = recipe
+                    .call("session.new_page", json!({ "session_id": sid_p2 }))
+                    .await;
+                assert!(page.get("result").is_some(), "session.new_page p2: {page}");
+                let pid = page["result"]["page_id"].as_str().unwrap().to_owned();
+
+                let (went, nav_approval) = tokio::join!(
+                    recipe.call("page.goto", json!({ "page_id": pid, "url": unlisted_p2 })),
+                    approve_next_pending(&mut person, "approval_requested"),
+                );
+                assert_eq!(
+                    nav_approval["kind"],
+                    json!("approval_requested"),
+                    "resumed Recipe bound Session must raise approval_requested: {nav_approval}"
+                );
+                assert_eq!(
+                    nav_approval["details"]["domain"],
+                    json!("access.test"),
+                    "approval must name unlisted domain: {nav_approval}"
+                );
+                assert_eq!(
+                    went["result"]["response"]["status"],
+                    json!(200),
+                    "approved unlisted navigation must succeed instead of domain_not_allowed: {went}"
+                );
+
+                let paused = recipe.call("run.pause", json!({ "run_id": run_id })).await;
+                assert!(paused.get("result").is_some(), "run.pause p2: {paused}");
+                recipe.close().await;
+                person.close().await;
+            })
+        }));
+    }
+
+    // Phase 3: 2nd fresh engine resumes; previously approved `access.test` must now be
+    // persisted in `page_sessions.source` and succeed without another approval pause.
+    {
+        let settings_p3 = settings;
+        let unlisted_p3 = unlisted_url;
+        let sid_p3 = sid;
+        run_dual_phase(Box::new(move |mut recipe, mut person| {
+            Box::pin(async move {
+                let resumed = recipe
+                    .call(
+                        "run.resume",
+                        json!({ "run_id": run_id, "settings": settings_p3 }),
+                    )
+                    .await;
+                assert!(resumed.get("result").is_some(), "run.resume p3: {resumed}");
+
+                let page = recipe
+                    .call("session.new_page", json!({ "session_id": sid_p3 }))
+                    .await;
+                assert!(page.get("result").is_some(), "session.new_page p3: {page}");
+                let pid = page["result"]["page_id"].as_str().unwrap().to_owned();
+
+                // No concurrent approver: must succeed directly because `access.test` persisted.
+                let went = recipe
+                    .call("page.goto", json!({ "page_id": pid, "url": unlisted_p3 }))
+                    .await;
+                assert_eq!(
+                    went["result"]["response"]["status"],
+                    json!(200),
+                    "widened domain must persist across 2nd restart without re-prompting: {went}"
+                );
+
+                let listed = person.call("needs_you.list", json!({})).await;
+                assert_eq!(
+                    listed["result"]["items"].as_array().map(Vec::len),
+                    Some(0),
+                    "no pending approval should exist after widened domain persisted: {listed}"
+                );
+
+                let finished = recipe.call("run.finish", json!({ "run_id": run_id })).await;
+                assert!(finished.get("result").is_some(), "run.finish: {finished}");
+                recipe.close().await;
+                person.close().await;
+            })
+        }));
+    }
+}

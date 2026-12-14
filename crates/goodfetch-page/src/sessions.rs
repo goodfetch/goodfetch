@@ -2907,6 +2907,9 @@ impl Sessions {
                 },
             ));
         }
+        if let Some(failed) = &open.reopen_failed {
+            return Err(failed.clone());
+        }
         let is_recipe_run = open.run.identity.is_recipe_run();
         if context.surface().acts_for_model() || is_recipe_run {
             let domains: Vec<String> = open
@@ -3166,6 +3169,9 @@ impl Sessions {
         let open = self.session(session_id, context).await?;
         open.lend_teardown.wait().await;
         open.life.call().await?;
+        if let Some(failed) = &open.reopen_failed {
+            return Err(failed.clone());
+        }
         open.check_usable(session_id)?;
         open.seat.get_cookies().await
     }
@@ -3180,6 +3186,9 @@ impl Sessions {
         let open = self.session(session_id, context).await?;
         open.lend_teardown.wait().await;
         open.life.call().await?;
+        if let Some(failed) = &open.reopen_failed {
+            return Err(failed.clone());
+        }
         open.check_usable(session_id)?;
         open.seat.add_cookies(cookies).await?;
         let persist = PersistContext::without_input(
@@ -3202,6 +3211,9 @@ impl Sessions {
         let open = self.session(session_id, context).await?;
         open.lend_teardown.wait().await;
         open.life.call().await?;
+        if let Some(failed) = &open.reopen_failed {
+            return Err(failed.clone());
+        }
         open.check_usable(session_id)?;
         open.seat.clear_cookies(clear_all, should_delete).await?;
         let persist = PersistContext::without_input(
@@ -3231,6 +3243,9 @@ impl Sessions {
         let open = self.session(session_id, context).await?;
         open.lend_teardown.wait().await;
         open.life.call().await?;
+        if let Some(failed) = &open.reopen_failed {
+            return Err(failed.clone());
+        }
         open.check_usable(session_id)?;
         let Some((source, layer)) = open.reimport_source.clone() else {
             return Ok(false);
@@ -4929,7 +4944,13 @@ impl Sessions {
             let settings = recorded_settings(&entry.settings, run, context)?;
             reopened.push(
                 reopened_session(
-                    (run, &pool, &runs.human_input, &evicting_spares),
+                    (
+                        run,
+                        &pool,
+                        &runs.human_input,
+                        &evicting_spares,
+                        &self.approvals,
+                    ),
                     entry.position,
                     entry.seed,
                     settings,
@@ -6063,11 +6084,12 @@ async fn accepted_consent_domains_from_audit(
     reason = "reopening carries each persisted row field plus the Run's audit consent domains"
 )]
 async fn reopened_session(
-    (run, pool, human_cell, evicting_spares): (
+    (run, pool, human_cell, evicting_spares, approvals): (
         &Arc<BrowserRun>,
         &Pool,
         &OnceCell<human_input::Plan>,
         &EvictingSpares,
+        &Approvals,
     ),
     position: u32,
     seed: IdentitySeed,
@@ -6182,7 +6204,7 @@ async fn reopened_session(
         settings.clone(),
         reopened_source.source_domains.clone(),
         reopened_source.saved_identity_name.as_deref(),
-        None,
+        Some((approvals, context)),
         (proxy.as_deref(), fingerprint.as_ref(), &emulation),
     ));
     let (browser_placement, window, mode) =

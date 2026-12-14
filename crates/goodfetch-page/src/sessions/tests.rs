@@ -181,6 +181,12 @@ const RUN_STOP_FLUSHES_OPEN_PAGE_PROVENANCE: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const REOPEN_FAILED_ENFORCED: Operation = Operation {
+    name: "test.reopen_failed_enforced",
+    description: "Verifies reopen_failed refuses get/add/clear_cookies, reimport_source, and save_identity without launching open.seat.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -688,6 +694,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &RUN_STOP_FLUSHES_OPEN_PAGE_PROVENANCE,
                     run_stop_flushes_open_page_provenance,
+                ))
+                .with_handler(Handler::new(
+                    &REOPEN_FAILED_ENFORCED,
+                    reopen_failed_enforced,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -3259,4 +3269,158 @@ fn audit_consent_domains_scopes_entries_per_session_with_legacy_fallback() {
         "session-scoped consent acceptance must not poison sibling sessions"
     );
     assert!(for_s2.contains("legacy.example"));
+}
+
+async fn reopen_failed_enforced(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let run = started(&run_id, &context).await?;
+    let browser = browser_run(&run, &context);
+    let bad_settings = json!({
+        "session.page_check": {
+            "login_page": {
+                "kind": "url_pattern",
+                "pattern": "(?<=lookbehind)"
+            }
+        }
+    })
+    .to_string();
+    // Insert two recorded open Sessions whose `Declared::of` fails on reopen:
+    // 1) Normal savable Session (position 1)
+    // 2) Borrowed Session (position 2, static `session_not_savable` must still win on save_identity)
+    let borrowed_source = super::encode_session_source_blob(
+        &super::RecordedSourceBase {
+            borrowed: Some(super::BorrowedTarget {
+                cdp_url: CdpUrl {
+                    url: "ws://127.0.0.1:1/devtools/browser/reopen-fail".to_owned(),
+                    headers: BTreeMap::new(),
+                    origin: CdpUrlOrigin {
+                        layer: SettingsLayer::Run,
+                        acting_for_model: false,
+                    },
+                    exclusive: true,
+                },
+                running_browser_key: None,
+                source_kind: "cdp_url",
+            }),
+            ..super::RecordedSourceBase::default()
+        },
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        true,
+        &crate::consent_walls::ConsentAcceptedState::default(),
+        None,
+    );
+    let sealed_borrowed = browser
+        .keys
+        .seal(&super::SOURCE, "2", borrowed_source.as_bytes())
+        .await
+        .expect("seal borrowed source");
+    let bad_s1 = bad_settings.clone();
+    let bad_s2 = bad_settings;
+    browser
+        .state
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (1, 0, 0, ?1, 1, NULL, NULL)",
+                rusqlite::params![bad_s1],
+            )?;
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (2, 0, 0, ?1, 2, ?2, NULL)",
+                rusqlite::params![bad_s2, sealed_borrowed],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert failed-reopen rows");
+
+    let sessions = table();
+    sessions.reach(&browser, &context).await?;
+    let s1 = super::session_id(&run_id, 1);
+    let s2 = super::session_id(&run_id, 2);
+
+    let err_code = |res: Result<Value, CallError>| res.err().map(|e| e.code().to_owned());
+    let get_s1 = err_code(
+        sessions
+            .get_cookies(&s1, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let add_s1 = err_code(
+        sessions
+            .add_cookies(&s1, Vec::new(), &context)
+            .await
+            .map(|()| json!(true)),
+    );
+    let clear_s1 = err_code(
+        sessions
+            .clear_cookies(&s1, true, |_| true, &context)
+            .await
+            .map(|()| json!(true)),
+    );
+    let reimport_s1 = err_code(
+        sessions
+            .reimport_source(&s1, &context)
+            .await
+            .map(|b| json!(b)),
+    );
+    let save_s1 = err_code(
+        sessions
+            .save_identity(&s1, "should-not-save", &context)
+            .await
+            .map(|_| json!(true)),
+    );
+    let get_s2 = err_code(
+        sessions
+            .get_cookies(&s2, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let save_s2 = err_code(
+        sessions
+            .save_identity(&s2, "should-not-save-borrowed", &context)
+            .await
+            .map(|_| json!(true)),
+    );
+    let s1_seated = sessions
+        .index
+        .session(&s1)
+        .and_then(|open| open.seat.browser(1))
+        .is_some();
+
+    let_go(&run).await;
+    Ok(json!({
+        "get_s1": get_s1,
+        "add_s1": add_s1,
+        "clear_s1": clear_s1,
+        "reimport_s1": reimport_s1,
+        "save_s1": save_s1,
+        "get_s2": get_s2,
+        "save_s2": save_s2,
+        "s1_seated": s1_seated,
+    }))
+}
+
+#[test]
+fn reopen_failed_blocks_non_page_session_ops_without_launching_seat() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.reopen_failed_enforced",
+        json!({ "run_id": "reopen-failed-enforced" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["get_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["add_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["clear_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["reimport_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["save_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["get_s2"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["save_s2"], json!("session_not_savable"), "{reply}");
+    assert_eq!(r["s1_seated"], json!(false), "{reply}");
 }

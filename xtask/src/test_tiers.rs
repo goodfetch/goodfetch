@@ -1,15 +1,19 @@
-//! Cost-tier classification completeness check for Rust `tests/it/` integration
-//! binaries and non-unit Vitest suites (spec `#4187`, `#4207`; spec `#4339` / N6).
+//! Cost-tier classification completeness check for Rust integration test
+//! binaries (`cargo metadata` `kind == "test"`) and non-unit Vitest suites
+//! (spec `#4187`, `#4207`; spec `#4339` / N6).
 //!
-//! Every top-level `mod <name>;` declared in a workspace crate's
-//! `tests/it/main.rs` must belong to exactly one of the four declarative cost
-//! tier profiles in `.config/nextest.toml` (`hermetic`, `browser`, `container`,
-//! `heavy`), the three suite profiles (`t2`, `smoke`, `t3`) must be present,
-//! every non-unit Vitest test across the workspace must carry exactly one
-//! canonical cost tag (`hermetic`, `browser`, `container`, `registry`)
-//! registered under `strictTags: true` in `vitest.config.ts`, and every
-//! workspace library crate carrying Rust doctests must be listed in
-//! `doctest_crates=(...)` in `ci/just/test.just`.
+//! Every `cargo metadata` `kind == "test"` target across the workspace — each
+//! top-level `mod <name>;` declared in a `tests/<target>/main.rs` binary and
+//! every standalone test binary — must belong to exactly one of the four
+//! declarative cost tier profiles in `.config/nextest.toml` (`hermetic`,
+//! `browser`, `container`, `heavy`), `[profile.hermetic]` must remain disjoint
+//! from the `podman-containers` and `browser-fleet` test groups, the three
+//! suite profiles (`t2`, `smoke`, `t3`) must be present, every non-unit Vitest
+//! test across the workspace must carry exactly one canonical cost tag
+//! (`hermetic`, `browser`, `container`, `registry`) registered under
+//! `strictTags: true` in `vitest.config.ts`, and every workspace library crate
+//! carrying Rust doctests must be listed in `doctest_crates=(...)` in
+//! `ci/just/test.just`.
 //!
 //! Size: one concern, `xtask test-tiers` workspace soundness verification
 //! (nextest cost-tier/suite parity, Vitest cost-tag completeness, and scoped
@@ -463,11 +467,12 @@ impl ItTarget {
     }
 }
 
-/// Discovers every workspace package integration test binary — both multi-module
-/// `tests/<target>/main.rs` binaries (returning each declared top-level `mod`)
-/// and standalone `tests/<target>.rs` binaries (returning the whole binary so
-/// top-level `#[test]` items cannot be silently dropped by module filters) —
-/// keyed by nextest `binary_id` (`<package>::<target>`).
+/// Discovers every workspace `cargo metadata` `kind == "test"` integration
+/// test binary — both multi-module `tests/<target>/main.rs` binaries
+/// (returning each declared top-level `mod`, or the whole binary if it has no
+/// external `mod` declarations) and every other `kind == "test"` binary
+/// (standalone `tests/*.rs` or explicit `[[test]]` targets anywhere in the
+/// workspace) — keyed by nextest `binary_id` (`<package>::<target>`).
 fn discover_workspace_it_modules(packages: &[metadata::Package]) -> Result<BTreeSet<ItTarget>> {
     let mut targets = BTreeSet::new();
     for package in packages {
@@ -486,25 +491,21 @@ fn discover_workspace_it_modules(packages: &[metadata::Package]) -> Result<BTree
                     .and_then(Path::parent)
                     .and_then(Path::file_name)
                     .is_some_and(|dir| dir == "tests");
-            let is_standalone_test = src.extension().is_some_and(|ext| ext == "rs")
-                && src
-                    .parent()
-                    .and_then(Path::file_name)
-                    .is_some_and(|dir| dir == "tests");
-            if !is_it_main && !is_standalone_test {
-                continue;
-            }
             let binary_id = format!("{}::{}", package.name, target.name);
             if is_it_main {
                 let source = std::fs::read_to_string(src)
                     .with_context(|| format!("reading {}", src.display()))?;
                 let modules = parse_mod_declarations(&source)
                     .with_context(|| format!("parsing {}", src.display()))?;
-                for module in modules {
-                    targets.insert(ItTarget::Module {
-                        binary_id: binary_id.clone(),
-                        module,
-                    });
+                if modules.is_empty() {
+                    targets.insert(ItTarget::StandaloneBinary { binary_id });
+                } else {
+                    for module in modules {
+                        targets.insert(ItTarget::Module {
+                            binary_id: binary_id.clone(),
+                            module,
+                        });
+                    }
                 }
             } else {
                 targets.insert(ItTarget::StandaloneBinary { binary_id });
@@ -673,10 +674,11 @@ fn scan_dir_for_doctests(root: &Path, dir: &Path) -> Result<Option<(String, &'st
 
 /// Returns the first doctest trigger found in a Rust source file, if any.
 pub(crate) fn source_doctest_trigger(source: &str) -> Option<&'static str> {
-    if has_cfg_doctest_attr(source) {
+    let attrs = inspect_doctest_attrs(source);
+    if attrs.has_cfg_doctest {
         return Some("#[cfg(doctest)]");
     }
-    if has_doc_include_str(source) {
+    if attrs.has_doc_include_str {
         return Some("#[doc = include_str!(...)]");
     }
     for block in extract_doc_blocks(source) {
@@ -687,77 +689,177 @@ pub(crate) fn source_doctest_trigger(source: &str) -> Option<&'static str> {
     None
 }
 
-/// Detects `#[cfg(doctest)]` or `#[cfg(... doctest ...)]` outside line comments.
-fn has_cfg_doctest_attr(source: &str) -> bool {
-    let mut compact = String::with_capacity(source.len());
-    for line in source.lines() {
-        let code = line.split("//").next().unwrap_or("");
-        for ch in code.chars() {
-            if !ch.is_whitespace() {
-                compact.push(ch);
-            }
+#[derive(Default)]
+struct DoctestAttrs {
+    has_cfg_doctest: bool,
+    has_doc_include_str: bool,
+}
+
+/// Inspects a Rust source file for `#[cfg(... doctest ...)]` and
+/// `#[doc = include_str!(...)]` attributes via `syn::parse_file` AST traversal
+/// (plus `proc_macro2::TokenStream` scanning inside macro invocations and as a
+/// comment/string-safe fallback for incomplete snippets).
+fn inspect_doctest_attrs(source: &str) -> DoctestAttrs {
+    struct Visitor {
+        found: DoctestAttrs,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Visitor {
+        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+            check_syn_meta(&attr.meta, &mut self.found);
+        }
+
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            scan_token_stream_for_doctest_attrs(mac.tokens.clone(), &mut self.found);
         }
     }
-    let mut rest = compact.as_str();
-    while let Some(idx) = rest.find("#[cfg(").or_else(|| rest.find("#![cfg(")) {
-        let after_start = if rest[idx..].starts_with("#![cfg(") {
-            &rest[idx + 7..]
-        } else {
-            &rest[idx + 6..]
+
+    if let Ok(file) = syn::parse_file(source) {
+        let mut visitor = Visitor {
+            found: DoctestAttrs::default(),
         };
-        let mut depth: usize = 1;
-        let mut end = after_start.len();
-        for (offset, ch) in after_start.char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        end = offset;
-                        break;
-                    }
-                }
-                _ => {}
+        syn::visit::visit_file(&mut visitor, &file);
+        return visitor.found;
+    }
+
+    let mut found = DoctestAttrs::default();
+    if let Ok(stream) = source.parse::<proc_macro2::TokenStream>() {
+        scan_token_stream_for_doctest_attrs(stream, &mut found);
+    }
+    found
+}
+
+fn check_syn_meta(meta: &syn::Meta, found: &mut DoctestAttrs) {
+    match meta {
+        syn::Meta::List(list) if list.path.is_ident("cfg") => {
+            let matches_cfg = list.parse_args::<syn::Meta>().map_or_else(
+                |_| token_stream_has_ident(list.tokens.clone(), "doctest"),
+                |inner| cfg_meta_mentions_doctest(&inner, false),
+            );
+            if matches_cfg {
+                found.has_cfg_doctest = true;
             }
         }
-        let inner = &after_start[..end];
-        if contains_ident_token(inner, "doctest") {
-            return true;
+        syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
+            if let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) {
+                let mut iter = nested.iter();
+                if let Some(predicate) = iter.next()
+                    && cfg_meta_mentions_doctest(predicate, false)
+                {
+                    found.has_cfg_doctest = true;
+                }
+                for attr_meta in iter {
+                    check_syn_meta(attr_meta, found);
+                }
+            }
         }
-        rest = &after_start[end..];
+        syn::Meta::NameValue(nv)
+            if nv.path.is_ident("doc") && expr_mentions_include_str(&nv.value) =>
+        {
+            found.has_doc_include_str = true;
+        }
+        _ => {}
+    }
+}
+
+fn cfg_meta_mentions_doctest(meta: &syn::Meta, negated: bool) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("doctest") && !negated,
+        syn::Meta::List(list) => {
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return !negated && token_stream_has_ident(list.tokens.clone(), "doctest");
+            };
+            let next_negated = if list.path.is_ident("not") {
+                !negated
+            } else {
+                negated
+            };
+            nested
+                .iter()
+                .any(|item| cfg_meta_mentions_doctest(item, next_negated))
+        }
+        syn::Meta::NameValue(_) => false,
+    }
+}
+
+fn expr_mentions_include_str(expr: &syn::Expr) -> bool {
+    let syn::Expr::Macro(expr_mac) = expr else {
+        return false;
+    };
+    if expr_mac
+        .mac
+        .path
+        .segments
+        .last()
+        .is_some_and(|seg| seg.ident == "include_str")
+    {
+        return true;
+    }
+    token_stream_has_include_str_macro(expr_mac.mac.tokens.clone())
+}
+
+fn scan_token_stream_for_doctest_attrs(stream: proc_macro2::TokenStream, found: &mut DoctestAttrs) {
+    let tokens: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
+    for (idx, token) in tokens.iter().enumerate() {
+        if let proc_macro2::TokenTree::Punct(p) = token
+            && p.as_char() == '#'
+        {
+            let mut next = idx + 1;
+            if let Some(proc_macro2::TokenTree::Punct(bang)) = tokens.get(next)
+                && bang.as_char() == '!'
+            {
+                next += 1;
+            }
+            if let Some(proc_macro2::TokenTree::Group(group)) = tokens.get(next)
+                && group.delimiter() == proc_macro2::Delimiter::Bracket
+                && let Ok(meta) = syn::parse2::<syn::Meta>(group.stream())
+            {
+                check_syn_meta(&meta, found);
+            }
+        }
+        if let proc_macro2::TokenTree::Group(group) = token {
+            scan_token_stream_for_doctest_attrs(group.stream(), found);
+        }
+    }
+}
+
+fn token_stream_has_ident(stream: proc_macro2::TokenStream, target: &str) -> bool {
+    for token in stream {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) if ident == target => return true,
+            proc_macro2::TokenTree::Group(group)
+                if token_stream_has_ident(group.stream(), target) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
     }
     false
 }
 
-/// Detects `#[doc = include_str!(...)]` or `#![doc = include_str!(...)]`.
-fn has_doc_include_str(source: &str) -> bool {
-    let mut compact = String::with_capacity(source.len());
-    for line in source.lines() {
-        let code = line.split("//").next().unwrap_or("");
-        for ch in code.chars() {
-            if !ch.is_whitespace() {
-                compact.push(ch);
+fn token_stream_has_include_str_macro(stream: proc_macro2::TokenStream) -> bool {
+    let tokens: Vec<proc_macro2::TokenTree> = stream.into_iter().collect();
+    for (idx, token) in tokens.iter().enumerate() {
+        match token {
+            proc_macro2::TokenTree::Ident(ident) if ident == "include_str" => {
+                if let Some(proc_macro2::TokenTree::Punct(bang)) = tokens.get(idx + 1)
+                    && bang.as_char() == '!'
+                    && matches!(tokens.get(idx + 2), Some(proc_macro2::TokenTree::Group(_)))
+                {
+                    return true;
+                }
             }
+            proc_macro2::TokenTree::Group(group)
+                if token_stream_has_include_str_macro(group.stream()) =>
+            {
+                return true;
+            }
+            _ => {}
         }
-    }
-    compact.contains("#[doc=include_str!(") || compact.contains("#![doc=include_str!(")
-}
-
-fn contains_ident_token(haystack: &str, needle: &str) -> bool {
-    let bytes = haystack.as_bytes();
-    let nlen = needle.len();
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(needle) {
-        let abs = start + pos;
-        let before_ok =
-            abs == 0 || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
-        let after = abs + nlen;
-        let after_ok =
-            after == bytes.len() || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
-        if before_ok && after_ok {
-            return true;
-        }
-        start = abs + 1;
     }
     false
 }
@@ -1003,15 +1105,7 @@ pub(crate) fn check_workspace_with_smoke(
         .unwrap_or(&empty);
 
     let mut findings = Vec::new();
-    for suite in REQUIRED_SUITE_PROFILES {
-        if profile_default_filter(profiles, suite).is_none() {
-            findings.push(Finding::new(
-                "missing-suite-profile",
-                format!("{NEXTEST_CONFIG}#profile.{suite}"),
-                format!("profile `{suite}` must define `default-filter` in {NEXTEST_CONFIG}"),
-            ));
-        }
-    }
+    check_required_suite_profiles(profiles, &mut findings);
 
     let mut assigned: BTreeMap<ItTarget, CostTier> = BTreeMap::new();
     let mut hermetic_raw: BTreeSet<ItTarget> = BTreeSet::new();
@@ -1060,7 +1154,7 @@ pub(crate) fn check_workspace_with_smoke(
                         tier.name()
                     ),
                     ItTarget::StandaloneBinary { binary_id } => format!(
-                        "listed in profile `{}` but no standalone tests/*.rs binary `{binary_id}` exists in the workspace",
+                        "listed in profile `{}` but no standalone test binary `{binary_id}` exists in the workspace",
                         tier.name()
                     ),
                 };
@@ -1082,12 +1176,322 @@ pub(crate) fn check_workspace_with_smoke(
         }
     }
 
+    check_hermetic_non_hermetic_group_disjointness(profiles, &hermetic_raw, &mut findings);
     check_t2_hermetic_parity(profiles, &hermetic_raw, &mut findings);
     if let Some(expected_smoke) = smoke_journey_ids {
         check_smoke_profile_parity(profiles, expected_smoke, &mut findings);
     }
 
     Ok(findings)
+}
+
+fn check_required_suite_profiles(profiles: &Table, findings: &mut Vec<Finding>) {
+    for suite in REQUIRED_SUITE_PROFILES {
+        if profile_default_filter(profiles, suite).is_none() {
+            findings.push(Finding::new(
+                "missing-suite-profile",
+                format!("{NEXTEST_CONFIG}#profile.{suite}"),
+                format!("profile `{suite}` must define `default-filter` in {NEXTEST_CONFIG}"),
+            ));
+        }
+    }
+}
+
+/// Non-hermetic nextest `test-group` names that must remain disjoint from
+/// `[profile.hermetic]` (and therefore `[profile.t2]`).
+const NON_HERMETIC_TEST_GROUPS: [&str; 2] = ["podman-containers", "browser-fleet"];
+
+/// Parsed target selector from a nextest `[[profile.*.overrides]]` filter.
+#[derive(Debug, PartialEq, Eq)]
+enum OverrideSelector {
+    Binary { binary_id: String },
+    BinaryModule { binary_id: String, module: String },
+    Package { package: String },
+    PackageModule { package: String, module: String },
+    AnyBinaryModule { module: String },
+}
+
+impl OverrideSelector {
+    fn overlaps(&self, target: &ItTarget) -> bool {
+        match (self, target) {
+            (
+                Self::Binary { binary_id: a },
+                ItTarget::StandaloneBinary { binary_id: b } | ItTarget::Module { binary_id: b, .. },
+            )
+            | (
+                Self::BinaryModule { binary_id: a, .. },
+                ItTarget::StandaloneBinary { binary_id: b },
+            ) => a == b,
+            (
+                Self::BinaryModule {
+                    binary_id: a,
+                    module: ma,
+                },
+                ItTarget::Module {
+                    binary_id: b,
+                    module: mb,
+                },
+            ) => a == b && ma == mb,
+            (
+                Self::Package { package } | Self::PackageModule { package, .. },
+                ItTarget::StandaloneBinary { binary_id },
+            )
+            | (Self::Package { package }, ItTarget::Module { binary_id, .. }) => {
+                binary_id_matches_package(binary_id, package)
+            }
+            (
+                Self::PackageModule {
+                    package,
+                    module: ma,
+                },
+                ItTarget::Module {
+                    binary_id,
+                    module: mb,
+                },
+            ) => binary_id_matches_package(binary_id, package) && ma == mb,
+            (Self::AnyBinaryModule { module: ma }, ItTarget::Module { module: mb, .. }) => ma == mb,
+            (Self::AnyBinaryModule { .. }, ItTarget::StandaloneBinary { .. }) => false,
+        }
+    }
+}
+
+fn binary_id_matches_package(binary_id: &str, package: &str) -> bool {
+    binary_id
+        .strip_prefix(package)
+        .is_some_and(|rest| rest.starts_with("::"))
+}
+
+/// Verifies that `hermetic ∩ (podman-containers ∪ browser-fleet) = ∅` across
+/// overrides inherited by or attached to `[profile.hermetic]` / `[profile.t2]`.
+fn check_hermetic_non_hermetic_group_disjointness(
+    profiles: &Table,
+    hermetic_set: &BTreeSet<ItTarget>,
+    findings: &mut Vec<Finding>,
+) {
+    let mut reported: BTreeSet<(String, &'static str)> = BTreeSet::new();
+    for profile_name in ["default", "hermetic", "t2"] {
+        let Some(overrides) = profiles
+            .get(profile_name)
+            .and_then(Value::as_table)
+            .and_then(|profile| profile.get("overrides"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for entry in overrides {
+            let Some(table) = entry.as_table() else {
+                continue;
+            };
+            let Some(group_raw) = table.get("test-group").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(&group) = NON_HERMETIC_TEST_GROUPS
+                .iter()
+                .find(|candidate| **candidate == group_raw)
+            else {
+                continue;
+            };
+            let Some(filter) = table.get("filter").and_then(Value::as_str) else {
+                findings.push(Finding::new(
+                    "invalid-override-filter",
+                    format!("{NEXTEST_CONFIG}#profile.{profile_name}.overrides.{group}"),
+                    format!("override for test-group `{group}` is missing a string `filter`"),
+                ));
+                continue;
+            };
+            let selectors = match parse_override_filter(filter) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    findings.push(Finding::new(
+                        "invalid-override-filter",
+                        format!("{NEXTEST_CONFIG}#profile.{profile_name}.overrides.{group}"),
+                        format!("{error:#}"),
+                    ));
+                    continue;
+                }
+            };
+            for target in hermetic_set {
+                if selectors.iter().any(|sel| sel.overlaps(target)) {
+                    let subject = target.subject();
+                    if reported.insert((subject.clone(), group)) {
+                        findings.push(Finding::new(
+                            "hermetic-non-hermetic-group-overlap",
+                            subject,
+                            format!(
+                                "classified in [profile.hermetic] but assigned to non-hermetic test-group `{group}` in {NEXTEST_CONFIG}; move it out of [profile.hermetic]/[profile.t2] into the matching non-hermetic tier"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_override_filter(expr: &str) -> Result<Vec<OverrideSelector>> {
+    let trimmed = expr.trim();
+    if trimmed == "none()" {
+        return Ok(Vec::new());
+    }
+    let mut selectors = Vec::new();
+    for raw_clause in split_top_level(trimmed, b'|')? {
+        selectors.extend(parse_override_clause(raw_clause.trim())?);
+    }
+    Ok(selectors)
+}
+
+fn parse_override_clause(raw_clause: &str) -> Result<Vec<OverrideSelector>> {
+    let clause = strip_outer_parens(raw_clause.trim());
+    let mut binary_id: Option<String> = None;
+    let mut package: Option<String> = None;
+    let mut modules: Option<Vec<String>> = None;
+
+    for raw_factor in split_top_level(clause, b'&')? {
+        let factor = strip_outer_parens(raw_factor.trim());
+        if factor.starts_with("binary_id(") && factor.ends_with(')') {
+            binary_id = Some(parse_binary_id_loose(factor)?);
+        } else if factor.starts_with("package(") && factor.ends_with(')') {
+            package = Some(parse_package_selector(factor)?);
+        } else if factor.starts_with("kind(") && factor.ends_with(')') {
+            // `kind(test)` constrains test kind only; module/binary factors follow.
+        } else {
+            let parsed = parse_override_test_modules(factor)?;
+            modules.get_or_insert_with(Vec::new).extend(parsed);
+        }
+    }
+
+    match (binary_id, package, modules) {
+        (Some(binary_id), None, Some(mods)) => Ok(mods
+            .into_iter()
+            .map(|module| OverrideSelector::BinaryModule {
+                binary_id: binary_id.clone(),
+                module,
+            })
+            .collect()),
+        (Some(binary_id), None, None) => Ok(vec![OverrideSelector::Binary { binary_id }]),
+        (None, Some(package), Some(mods)) => Ok(mods
+            .into_iter()
+            .map(|module| OverrideSelector::PackageModule {
+                package: package.clone(),
+                module,
+            })
+            .collect()),
+        (None, Some(package), None) => Ok(vec![OverrideSelector::Package { package }]),
+        (None, None, Some(mods)) => Ok(mods
+            .into_iter()
+            .map(|module| OverrideSelector::AnyBinaryModule { module })
+            .collect()),
+        _ => bail!("unsupported non-hermetic test-group override filter `{raw_clause}`"),
+    }
+}
+
+fn parse_binary_id_loose(part: &str) -> Result<String> {
+    let inner = part
+        .strip_prefix("binary_id(")
+        .and_then(|s| s.strip_suffix(')'))
+        .with_context(|| format!("expected `binary_id(<pkg>::<target>)`, got `{part}`"))?
+        .trim();
+    let normalized = inner.strip_prefix('=').unwrap_or(inner).trim();
+    let Some((pkg, target)) = normalized.split_once("::") else {
+        bail!("expected `<pkg>::<target>` binary_id, got `{inner}`");
+    };
+    if pkg.is_empty() || target.is_empty() {
+        bail!("empty package or target name in `{part}`");
+    }
+    Ok(normalized.to_owned())
+}
+
+fn parse_package_selector(part: &str) -> Result<String> {
+    let inner = part
+        .strip_prefix("package(")
+        .and_then(|s| s.strip_suffix(')'))
+        .with_context(|| format!("expected `package(<pkg>)`, got `{part}`"))?
+        .trim();
+    let normalized = inner.strip_prefix('=').unwrap_or(inner).trim();
+    if normalized.is_empty() {
+        bail!("empty package name in `{part}`");
+    }
+    Ok(normalized.to_owned())
+}
+
+fn parse_override_test_modules(expr: &str) -> Result<Vec<String>> {
+    let mut modules = Vec::new();
+    for raw_part in split_top_level(expr, b'|')? {
+        let part = strip_outer_parens(raw_part.trim());
+        let inner = part
+            .strip_prefix("test(")
+            .and_then(|s| s.strip_suffix(')'))
+            .with_context(|| format!("expected `test(...)` in override filter, got `{part}`"))?
+            .trim();
+        if let Some(regex) = inner.strip_prefix('/').and_then(|s| s.strip_suffix('/')) {
+            let anchored = regex
+                .strip_prefix('^')
+                .with_context(|| format!("expected anchored `^` regex in `{part}`"))?;
+            if let Some(rest) = anchored.strip_prefix('(') {
+                let close = rest
+                    .find(')')
+                    .with_context(|| format!("unclosed group in `{part}`"))?;
+                for branch in rest[..close].split('|') {
+                    let module = branch.split("::").next().unwrap_or("").trim();
+                    if !is_ident(module) {
+                        bail!("invalid module identifier `{module}` in `{part}`");
+                    }
+                    modules.push(module.to_owned());
+                }
+            } else {
+                let Some((module, _)) = anchored.split_once("::") else {
+                    bail!("expected `<module>::` prefix in `{part}`");
+                };
+                if !is_ident(module) {
+                    bail!("invalid module identifier `{module}` in `{part}`");
+                }
+                modules.push(module.to_owned());
+            }
+        } else if let Some(exact) = inner.strip_prefix('=') {
+            let Some((module, _)) = exact.split_once("::") else {
+                bail!("expected `=<module>::...` in `{part}`");
+            };
+            if !is_ident(module) {
+                bail!("invalid module identifier `{module}` in `{part}`");
+            }
+            modules.push(module.to_owned());
+        } else {
+            bail!("unsupported test selector `{part}` in non-hermetic test-group override");
+        }
+    }
+    Ok(modules)
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    while s.starts_with('(') && s.ends_with(')') {
+        let bytes = s.as_bytes();
+        let mut depth: usize = 0;
+        let mut in_regex = false;
+        let mut wraps_whole = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'/' if !in_regex => in_regex = true,
+                b'/' if in_regex => in_regex = false,
+                b'\\' if in_regex => i += 1,
+                b'(' if !in_regex => depth += 1,
+                b')' if !in_regex => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_whole = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if !wraps_whole || depth != 0 {
+            break;
+        }
+        s = s[1..s.len() - 1].trim();
+    }
+    s
 }
 
 /// Verifies that `[profile.t2]`'s `tests/` targets match `[profile.hermetic]`
@@ -1275,6 +1679,10 @@ fn parse_tier_clause(clause: &str) -> Result<Vec<ItTarget>> {
 }
 
 fn split_top_level_or(expr: &str) -> Result<Vec<&str>> {
+    split_top_level(expr, b'|')
+}
+
+fn split_top_level(expr: &str, sep: u8) -> Result<Vec<&str>> {
     let mut parts = Vec::new();
     let mut depth: usize = 0;
     let mut in_regex = false;
@@ -1294,7 +1702,7 @@ fn split_top_level_or(expr: &str) -> Result<Vec<&str>> {
                     .checked_sub(1)
                     .context("unmatched `)` in cost-tier filter")?;
             }
-            b'|' if !in_regex && depth == 0 => {
+            byte if byte == sep && !in_regex && depth == 0 => {
                 parts.push(&expr[start..i]);
                 start = i + 1;
             }
@@ -2205,6 +2613,256 @@ _test-doctests *packages:
         assert_eq!(
             source_doctest_trigger("//// ```\n//// let x = 1;\n//// ```\n"),
             None
+        );
+    }
+
+    #[test]
+    fn doctest_attr_detection_is_comment_and_string_literal_safe() {
+        // `//` inside a string literal on the same line must not hide attributes.
+        assert_eq!(
+            source_doctest_trigger(
+                r#"const URL: &str = "https://example.com"; #[cfg(doctest)] fn hidden() {}"#,
+            ),
+            Some("#[cfg(doctest)]")
+        );
+        assert_eq!(
+            source_doctest_trigger(
+                r#"const URL: &str = "https://example.com"; #[doc = include_str!("README.md")] pub fn documented() {}"#,
+            ),
+            Some("#[doc = include_str!(...)]")
+        );
+        assert_eq!(
+            source_doctest_trigger("#[cfg(all(doctest, unix))]\nfn unix_doctest() {}\n"),
+            Some("#[cfg(doctest)]")
+        );
+        // `cfg(not(doctest))` excludes doctests rather than adding them.
+        assert_eq!(
+            source_doctest_trigger("#[cfg(not(doctest))]\npub fn runtime_only() {}\n"),
+            None
+        );
+        // Attributes inside line comments, block comments, or string literals must be ignored.
+        assert_eq!(
+            source_doctest_trigger(
+                r##"
+// #[cfg(doctest)]
+/* #[cfg(doctest)] #[doc = include_str!("README.md")] */
+const SAMPLE: &str = "#[cfg(doctest)] #[doc = include_str!(\"README.md\")]";
+pub fn plain() {}
+"##,
+            ),
+            None
+        );
+        // Attributes inside macro bodies are still discovered.
+        assert_eq!(
+            source_doctest_trigger(
+                r"
+cfg_if::cfg_if! {
+    #[cfg(doctest)]
+    fn macro_hidden() {}
+}
+",
+            ),
+            Some("#[cfg(doctest)]")
+        );
+    }
+
+    #[test]
+    fn hermetic_disjointness_passes_when_non_hermetic_groups_target_non_hermetic_tiers() {
+        let clean = format!(
+            "{}\n{}",
+            valid_nextest_toml(),
+            r#"
+[[profile.default.overrides]]
+filter = """
+(binary_id(crate-b::it) & test(/^pg::/))
+| (binary_id(crate-b::it) & test(/^soak::sub_container::/))
+"""
+test-group = "podman-containers"
+
+[[profile.default.overrides]]
+filter = "binary_id(crate-b::it) & (test(/^chrome::case_one$/) | test(/^chrome::case_two_/))"
+test-group = "browser-fleet"
+"#
+        );
+        let clean_findings = check_workspace(&clean, &sample_modules()).unwrap();
+        assert!(
+            clean_findings.is_empty(),
+            "unexpected findings: {:?}",
+            clean_findings
+                .iter()
+                .map(|f| (f.kind, &f.subject, &f.message))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn hermetic_disjointness_rejects_podman_browser_fleet_and_malformed_overrides() {
+        // Hermetic module inside `podman-containers` fails.
+        let container_overlap = format!(
+            "{}\n{}",
+            valid_nextest_toml(),
+            r#"
+[[profile.default.overrides]]
+filter = "(binary_id(crate-a::it) & test(/^alpha::/))"
+test-group = "podman-containers"
+"#
+        );
+        let container_findings = check_workspace(&container_overlap, &sample_modules()).unwrap();
+        assert_eq!(container_findings.len(), 1);
+        assert_eq!(
+            container_findings[0].kind,
+            "hermetic-non-hermetic-group-overlap"
+        );
+        assert_eq!(container_findings[0].subject, "crate-a::it::alpha");
+
+        // Hermetic module inside compound `browser-fleet` filter fails.
+        let browser_overlap = format!(
+            "{}\n{}",
+            valid_nextest_toml(),
+            r#"
+[[profile.default.overrides]]
+filter = "binary_id(crate-a::it) & (test(/^beta::chromium_case$/) | test(/^chrome::other_/))"
+test-group = "browser-fleet"
+"#
+        );
+        let browser_findings = check_workspace(&browser_overlap, &sample_modules()).unwrap();
+        assert_eq!(browser_findings.len(), 1);
+        assert_eq!(
+            browser_findings[0].kind,
+            "hermetic-non-hermetic-group-overlap"
+        );
+        assert_eq!(browser_findings[0].subject, "crate-a::it::beta");
+
+        // Standalone hermetic binary inside `podman-containers` fails.
+        let mut with_solo = sample_modules();
+        with_solo.insert(ItTarget::StandaloneBinary {
+            binary_id: "crate-s::it".to_owned(),
+        });
+        let solo_overlap = format!(
+            "{}\n{}",
+            valid_nextest_toml()
+                .replace(
+                    r#"[profile.hermetic]
+default-filter = "(binary_id(crate-a::it) & test(/^(alpha|beta)::/))""#,
+                    r#"[profile.hermetic]
+default-filter = "binary_id(crate-s::it) | (binary_id(crate-a::it) & test(/^(alpha|beta)::/))""#,
+                )
+                .replace(
+                    r#"[profile.t2]
+default-filter = "kind(lib) | (binary_id(crate-a::it) & test(/^(alpha|beta)::/))""#,
+                    r#"[profile.t2]
+default-filter = "kind(lib) | binary_id(crate-s::it) | (binary_id(crate-a::it) & test(/^(alpha|beta)::/))""#,
+                ),
+            r#"
+[[profile.default.overrides]]
+filter = "binary_id(crate-s::it)"
+test-group = "podman-containers"
+"#
+        );
+        let solo_findings = check_workspace(&solo_overlap, &with_solo).unwrap();
+        assert_eq!(solo_findings.len(), 1);
+        assert_eq!(solo_findings[0].kind, "hermetic-non-hermetic-group-overlap");
+        assert_eq!(solo_findings[0].subject, "crate-s::it");
+
+        // Unparsable non-hermetic group override filter fails closed.
+        let malformed = format!(
+            "{}\n{}",
+            valid_nextest_toml(),
+            r#"
+[[profile.default.overrides]]
+filter = "test(/unanchored/)"
+test-group = "podman-containers"
+"#
+        );
+        let malformed_findings = check_workspace(&malformed, &sample_modules()).unwrap();
+        assert_eq!(malformed_findings.len(), 1);
+        assert_eq!(malformed_findings[0].kind, "invalid-override-filter");
+    }
+
+    #[test]
+    fn discover_workspace_it_modules_covers_all_cargo_metadata_test_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let it_main = root.join("proving-ground/tests/it/main.rs");
+        std::fs::create_dir_all(it_main.parent().unwrap()).unwrap();
+        std::fs::write(&it_main, "mod dns;\nmod common;\npub mod routes;\n").unwrap();
+
+        let inline_main = root.join("tools/tests/inline_only/main.rs");
+        std::fs::create_dir_all(inline_main.parent().unwrap()).unwrap();
+        std::fs::write(&inline_main, "#[test]\nfn inline_case() {}\n").unwrap();
+
+        let standalone = root.join("crates/goodfetch-sandbox/tests/it.rs");
+        std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        std::fs::write(&standalone, "#[test]\nfn seccomp_probe() {}\n").unwrap();
+
+        let custom_path = root.join("bench/integration/custom_suite.rs");
+        std::fs::create_dir_all(custom_path.parent().unwrap()).unwrap();
+        std::fs::write(&custom_path, "#[test]\nfn bench_case() {}\n").unwrap();
+
+        let lib_src = root.join("bench/src/lib.rs");
+        std::fs::create_dir_all(lib_src.parent().unwrap()).unwrap();
+        std::fs::write(&lib_src, "").unwrap();
+
+        let packages_json = serde_json::json!([
+            {
+                "name": "goodfetch-proving-ground",
+                "manifest_path": root.join("proving-ground/Cargo.toml"),
+                "dependencies": [],
+                "targets": [
+                    { "name": "it", "kind": ["test"], "src_path": it_main }
+                ]
+            },
+            {
+                "name": "goodfetch-sandbox",
+                "manifest_path": root.join("crates/goodfetch-sandbox/Cargo.toml"),
+                "dependencies": [],
+                "targets": [
+                    { "name": "it", "kind": ["test"], "src_path": standalone }
+                ]
+            },
+            {
+                "name": "goodfetch-bench",
+                "manifest_path": root.join("bench/Cargo.toml"),
+                "dependencies": [],
+                "targets": [
+                    { "name": "goodfetch_bench", "kind": ["lib"], "src_path": lib_src },
+                    { "name": "custom_suite", "kind": ["test"], "src_path": custom_path }
+                ]
+            },
+            {
+                "name": "goodfetch-tools",
+                "manifest_path": root.join("tools/Cargo.toml"),
+                "dependencies": [],
+                "targets": [
+                    { "name": "inline_only", "kind": ["test"], "src_path": inline_main }
+                ]
+            }
+        ]);
+        let packages: Vec<metadata::Package> = serde_json::from_value(packages_json).unwrap();
+        let discovered = discover_workspace_it_modules(&packages).unwrap();
+
+        assert_eq!(
+            discovered,
+            BTreeSet::from([
+                ItTarget::StandaloneBinary {
+                    binary_id: "goodfetch-bench::custom_suite".to_owned(),
+                },
+                ItTarget::Module {
+                    binary_id: "goodfetch-proving-ground::it".to_owned(),
+                    module: "dns".to_owned(),
+                },
+                ItTarget::Module {
+                    binary_id: "goodfetch-proving-ground::it".to_owned(),
+                    module: "routes".to_owned(),
+                },
+                ItTarget::StandaloneBinary {
+                    binary_id: "goodfetch-sandbox::it".to_owned(),
+                },
+                ItTarget::StandaloneBinary {
+                    binary_id: "goodfetch-tools::inline_only".to_owned(),
+                },
+            ])
         );
     }
 

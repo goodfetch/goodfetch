@@ -29,7 +29,7 @@ use crate::{git, github, output};
 pub(crate) const PINS_FILE: &str = "ci/advisories.toml";
 
 /// Declarative inventory of every audited lockfile, from the repository root.
-pub(crate) const LOCKFILES_FILE: &str = "ci/lockfiles.toml";
+pub(crate) const LOCKFILES_FILE: &str = "ci/deny/lockfiles.toml";
 
 /// Default maximum age (in days) before a pinned advisory snapshot is stale.
 const DEFAULT_MAX_AGE_DAYS: u32 = 30;

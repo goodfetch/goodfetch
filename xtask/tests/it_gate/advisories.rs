@@ -469,7 +469,7 @@ fn setup_inventory_workspace(snapshot_date: &str, audit_ignore: &str) -> Workspa
         .as_bytes(),
     );
     workspace.write(
-        "ci/lockfiles.toml",
+        "ci/deny/lockfiles.toml",
         b"exclude_prefixes = [\"ci/proofs/\"]\n\n\
           [[lockfile]]\necosystem = \"rust\"\npath = \"Cargo.lock\"\n\n\
           [[lockfile]]\necosystem = \"npm\"\npath = \"pnpm-lock.yaml\"\n\n\

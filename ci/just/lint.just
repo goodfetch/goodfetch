@@ -156,7 +156,7 @@ notices *arguments:
     {{ _xtask }} notices {{ arguments }}
 
 # The security advisories of every Cargo, pnpm and uv lockfile declared in
-# `ci/lockfiles.toml` (verified against all tracked non-fixture lockfiles),
+# `ci/deny/lockfiles.toml` (verified against all tracked non-fixture lockfiles),
 # against the advisory snapshot `ci/advisories.toml` pins (ADR 0064), offline.
 audit:
     {{ if xtask_bin != "" { "GOODFETCH_XTASK_BIN=" + quote(xtask_bin) + " " } else { "" } }}ci/audit.sh all

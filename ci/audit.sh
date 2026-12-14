@@ -17,7 +17,7 @@
 #   ci/audit.sh npm [<pnpm-lock.yaml>]           OSV-Scanner, over OSV's pinned npm database
 #   ci/audit.sh python [<uv.lock>]               OSV-Scanner, over OSV's pinned PyPI database
 #   ci/audit.sh each <ecosystem>[=<lockfile>]...  the above over several lockfiles at once
-#   ci/audit.sh all [--fail-stale]               verifies `ci/lockfiles.toml` + snapshot age + audits every listed lockfile (`just audit`)
+#   ci/audit.sh all [--fail-stale]               verifies `ci/deny/lockfiles.toml` + snapshot age + audits every listed lockfile (`just audit`)
 #   ci/audit.sh live rust [<workspace Cargo.toml>]      cargo-deny's advisories and cargo-audit, over RustSec's newest
 #   ci/audit.sh live npm [<pnpm workspace folder>]      pnpm audit (the npm registry's advisories)
 #   ci/audit.sh live python [<requirements file>]       pip-audit (the PyPI and OSV advisories)
@@ -242,7 +242,7 @@ discover_competitor_targets() {
   done
 }
 
-# Audits every lockfile declared in `ci/lockfiles.toml` after verifying the
+# Audits every lockfile declared in `ci/deny/lockfiles.toml` after verifying the
 # inventory against all tracked non-fixture lockfiles, `.cargo/audit.toml` sync,
 # and the pinned snapshot age (failing on >30d age when `--fail-stale` or
 # `GOODFETCH_ADVISORIES_FAIL_STALE=1` is set).
@@ -282,7 +282,7 @@ case ${1:-} in
     ;;
   all-with-competitors)
     shift
-    if [[ -f "$repository/ci/lockfiles.toml" ]]; then
+    if [[ -f "$repository/ci/deny/lockfiles.toml" ]]; then
       all_lockfiles
     else
       mapfile -t comp_targets < <(discover_competitor_targets)

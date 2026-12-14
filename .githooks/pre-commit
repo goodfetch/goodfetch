@@ -1,4 +1,39 @@
 #!/usr/bin/env bash
-# Opt in with `just hooks`: refuses a commit whose files are not formatted.
+# Opt in with `just hooks`: format-checks only staged files and exits fast
+# when no formatted file type is staged.
 set -euo pipefail
-exec just fmt-check
+
+rs_files=()
+oxfmt_files=()
+py_files=()
+
+while IFS= read -r -d '' path; do
+  [[ -f $path ]] || continue
+  case $path in
+    rnd/* | vendor/*) continue ;;
+    *.rs)
+      case $path in
+        */fixtures/* | */generated/*) continue ;;
+        *) rs_files+=("$path") ;;
+      esac
+      ;;
+    *.ts | *.tsx | *.mts | *.cts | *.js | *.jsx | *.mjs | *.cjs | *.json | *.jsonc | *.css | *.md)
+      oxfmt_files+=("$path")
+      ;;
+    *.py)
+      py_files+=("$path")
+      ;;
+  esac
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+
+status=0
+if ((${#rs_files[@]} > 0)); then
+  rustfmt --edition 2024 --check "${rs_files[@]}" || status=1
+fi
+if ((${#oxfmt_files[@]} > 0)); then
+  pnpm exec oxfmt --check --no-error-on-unmatched-pattern "${oxfmt_files[@]}" || status=1
+fi
+if ((${#py_files[@]} > 0)); then
+  uv run ruff format --check "${py_files[@]}" || status=1
+fi
+exit "$status"

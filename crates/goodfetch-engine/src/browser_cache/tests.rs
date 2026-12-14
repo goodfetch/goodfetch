@@ -442,6 +442,93 @@ fn used_at(folder: &Path) -> jiff::Timestamp {
     entry["used_at"].as_str().unwrap().parse().unwrap()
 }
 
+/// Launches of one build hold its entry's shared lock together, so one
+/// records its use while another is still writing its own.
+#[test]
+fn a_launch_leaves_the_entry_another_launch_is_still_writing_alone() {
+    use std::io::Write as _;
+
+    let env = TestEnv::new();
+    let cache = cache_in(&env);
+    let id = browser("141.0.7390.54-linux64");
+    let folder = lay_out(&cache, &id, days_before(&env, 3));
+    let staged = folder.join(".entry.json.new");
+    let mut other_launch = fs::File::create_new(&staged).unwrap();
+    other_launch.write_all(b"unfinished").unwrap();
+
+    let held = goodfetch_test_support::runtime()
+        .block_on(cache.find_prepared(&id, now(&env)))
+        .unwrap();
+
+    other_launch.write_all(b" entry").unwrap();
+    assert!(held.is_some());
+    assert_eq!(
+        fs::read_to_string(&staged).ok().as_deref(),
+        Some("unfinished entry")
+    );
+    assert_eq!(used_at(&folder), now(&env));
+}
+
+/// The new name of an entry survives a power cut only once its folder is
+/// synced (ADR 0002), so a sync that fails is the launch's to report.
+#[cfg(unix)]
+#[test]
+fn a_recorded_use_whose_folder_cannot_be_synced_is_reported_and_the_launch_goes_on() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = TestEnv::new();
+    let cache = cache_in(&env);
+    let id = browser("141.0.7390.54-linux64");
+    let folder = lay_out(&cache, &id, days_before(&env, 3));
+    // Without its read permission a folder takes a new file and a rename,
+    // and cannot be opened to be synced.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
+    if fs::File::open(&folder).is_ok() {
+        // No permission stops root.
+        return;
+    }
+
+    let (found, logs) = goodfetch_test_support::logged(|| {
+        goodfetch_test_support::runtime().block_on(cache.find_prepared(&id, now(&env)))
+    });
+    make_writable(&folder);
+
+    let logs = String::from_utf8(logs).unwrap();
+    let entry = folder.display().to_string();
+    let warnings = logs
+        .lines()
+        .filter(|line| line.contains(" WARN ") && line.contains(&entry))
+        .count();
+    assert!(found.unwrap().is_some());
+    assert_eq!((used_at(&folder), warnings), (now(&env), 1));
+}
+
+/// A cache one user prepares serves others, such as an image's build and
+/// the user its containers run as (ADR 0098): the entry keeps the mode the
+/// umask gives any file of the cache.
+#[cfg(unix)]
+#[test]
+fn an_entry_stays_readable_by_the_users_who_could_read_it_once_a_launch_records_its_use() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let env = TestEnv::new();
+    let cache = cache_in(&env);
+    let id = browser("141.0.7390.54-linux64");
+    let folder = lay_out(&cache, &id, days_before(&env, 3));
+    let mode = || {
+        let entry = fs::metadata(folder.join("entry.json")).unwrap();
+        entry.permissions().mode() & 0o777
+    };
+    let laid_out = mode();
+
+    let held = goodfetch_test_support::runtime()
+        .block_on(cache.find_prepared(&id, now(&env)))
+        .unwrap();
+
+    assert!(held.is_some());
+    assert_eq!((used_at(&folder), mode()), (now(&env), laid_out));
+}
+
 /// A launch records its build's use in a cache it can write, and none in
 /// [`CacheMode::ReadOnly`].
 ///

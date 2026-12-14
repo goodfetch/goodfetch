@@ -27,7 +27,11 @@ const HERMETIC_CSP: &str =
 const RUNNER_SCRIPT: &str = include_str!("../../pages/access/detector-runner.js");
 const FPSCANNER_ASSET: &str = include_str!("../../pages/access/detectors/vendor/fpscanner.es.js");
 const BOTD_ASSET: &str = include_str!("../../pages/access/detectors/vendor/botd.esm.js");
-const CREEPJS_ASSET: &str = include_str!("../../pages/access/detectors/vendor/creepjs.js");
+const CREEPJS_ASSET: &str = concat!(
+    include_str!("../../pages/access/detectors/vendor/creepjs.js.aa"),
+    include_str!("../../pages/access/detectors/vendor/creepjs.js.ab"),
+    include_str!("../../pages/access/detectors/vendor/creepjs.js.ac"),
+);
 const FINGERPRINTJS_ASSET: &str =
     include_str!("../../pages/access/detectors/vendor/fingerprintjs.umd.min.js");
 const THUMBMARKJS_ASSET: &str =

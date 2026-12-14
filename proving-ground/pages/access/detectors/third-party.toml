@@ -30,10 +30,13 @@ source = "https://registry.npmjs.org/@fingerprintjs/fingerprintjs/-/fingerprintj
 sha256 = "d0f995ec254a44b9e297155f082028024fc236bf8dd1d601388440cd8bef8538"
 use = "unmodified"
 
-# `vendor/creepjs.js` and `vendor/LICENSE.creepjs` from
+# `creepjs.js` and `vendor/LICENSE.creepjs` from
 # `abrahamjuliot/creepjs` commit `10aa6724cd33a1015db1574211890518cd04f0cc`
 # (2026-06-11, archive sha256
 # `e6e177d2d8487169a7a0d03674f12c8657fff13ad5616cc092ce7e2d66e476ab`).
+# To keep each file under 256 KiB (ADR 0062), run
+# `split -l 3300 creepjs.js vendor/creepjs.js.` on the pinned bundle.
+# The digest covers `cat vendor/creepjs.js.{aa,ab,ac}`, the exact bytes served.
 [[input]]
 name = "CreepJS"
 version = "10aa6724cd33a1015db1574211890518cd04f0cc"

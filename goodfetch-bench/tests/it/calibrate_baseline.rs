@@ -18,9 +18,11 @@ use goodfetch_bench::baseline::{
     BASELINE_0_REPORT_SCHEMA_VERSION, BASELINE_0_SMOKE_REPRODUCTION_COMMAND, Baseline0Request,
     EDIVISIVE_CHECKPOINT_SCHEMA_VERSION, EDivisiveCheckpoint, EDivisiveCheckpointKind,
     baseline_0_layer1_families, baseline_0_required_families,
-    build_baseline_0_layer3_compare_request, detect_ci_image_digest, emit_edivisive_checkpoint,
-    extract_checkpoint_metrics, extract_reproduction_command, parse_smoke_reproduction_command,
-    run_baseline_0_self_checks, run_baseline_0_with_backend,
+    build_baseline_0_layer3_compare_requests, build_baseline_0_release_gate_input,
+    detect_ci_image_digest, emit_edivisive_checkpoint,
+    execute_baseline_0_layer3_profiles_with_backend, extract_checkpoint_metrics,
+    extract_reproduction_command, parse_smoke_reproduction_command, run_baseline_0_self_checks,
+    run_baseline_0_with_backend,
 };
 use goodfetch_bench::bricks::{all_bricks, resolve_target};
 use goodfetch_bench::calibrate::{
@@ -1205,6 +1207,45 @@ fn calibrate_aa_refuses_calibrated_true_and_write_config_when_self_checks_fail()
     assert!(!dev_cfg.exists());
 }
 
+fn assert_split_layer3_covers_required_families(
+    req: &Baseline0Request,
+    plan: &goodfetch_bench::baseline::Baseline0CampaignPlan,
+    dir: &Path,
+) {
+    let required = baseline_0_required_families();
+    assert_eq!(
+        required.get("collie").map(Vec::as_slice),
+        Some(["browser".to_owned()].as_slice())
+    );
+    let split =
+        build_baseline_0_layer3_compare_requests(req, plan, NetworkLatencyProfile::Rtt0, dir);
+    assert!(
+        !split.foxhound.scenarios.is_empty() && !split.collie.scenarios.is_empty(),
+        "Baseline-0 Layer 3 split compare requests must pass explicit scenarios for both Foxhound and Collie"
+    );
+    assert_eq!(
+        split.foxhound.exclude_competitors,
+        vec!["collie".to_owned()]
+    );
+    assert_eq!(
+        split.collie.exclude_competitors,
+        vec!["foxhound".to_owned()]
+    );
+    for (product, families) in &required {
+        let product_scenarios = if product == "collie" {
+            &split.collie.scenarios
+        } else {
+            &split.foxhound.scenarios
+        };
+        for family in families {
+            assert!(
+                product_scenarios.contains(family),
+                "required scenario `{family}` for `{product}` must be present in its split scenarios {product_scenarios:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn baseline_0_layer1_families_smoke_command_and_innovation_brief_contract() {
     let backend = MockHostBackend::quiet_linux(true);
@@ -1261,30 +1302,7 @@ fn baseline_0_layer1_families_smoke_command_and_innovation_brief_contract() {
     );
 
     // 2. Collie's required "browser" scenario and Foxhound's "raw" scenario are scheduled.
-    let required = baseline_0_required_families();
-    assert_eq!(
-        required.get("collie").map(Vec::as_slice),
-        Some(["browser".to_owned()].as_slice())
-    );
-    let cmp_req = build_baseline_0_layer3_compare_request(
-        &req,
-        &report.plan,
-        NetworkLatencyProfile::Rtt0,
-        dir.path().join("layer3-rtt0.ndjson"),
-    );
-    assert!(
-        !cmp_req.scenarios.is_empty(),
-        "Baseline-0 Layer 3 compare request must pass explicit scenarios instead of empty default"
-    );
-    for (product, families) in &required {
-        for family in families {
-            assert!(
-                cmp_req.scenarios.contains(family),
-                "required scenario `{family}` for `{product}` must be present in scheduled scenarios {:?}",
-                cmp_req.scenarios
-            );
-        }
-    }
+    assert_split_layer3_covers_required_families(&req, &report.plan, dir.path());
 
     // 3. Unit-mixing roi_score must be absent from Innovation Brief outputs.
     let brief_json =
@@ -2043,4 +2061,747 @@ fn calibrate_aa_clears_stale_worker_out_between_probes() {
         2,
         "first probe must succeed and second probe must fail closed before launching more probes"
     );
+}
+
+#[cfg(unix)]
+mod baseline_0_split_shipped_binaries {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpStream};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    use super::*;
+    use goodfetch_bench::adapter::{AdapterItem, AdapterTrialOutput, AdapterTrialSpec};
+    use goodfetch_bench::baseline::plan_baseline_0_campaign;
+    use goodfetch_bench::calibration::save_calibration_to_path;
+    use goodfetch_bench::chrome::resolve_canonical_chrome;
+    use goodfetch_bench::compare::ShippedBinaryBuildInfo;
+    use goodfetch_bench::competitor::LifecycleKind;
+    use goodfetch_bench::lock::HostLockManager;
+    use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_input};
+    use goodfetch_bench::session::resolve_git_head_sha;
+    use goodfetch_bench::types::SHIPPED_LINUX_MUSL_TARGET;
+    use goodfetch_bench::views::audit_trials_provenance;
+
+    fn write_distinct_musl_stub(
+        dir: &Path,
+        name: &str,
+        tag: &str,
+        head: &str,
+        peak: bool,
+    ) -> PathBuf {
+        let info = ShippedBinaryBuildInfo {
+            allocator: if peak { "mimalloc" } else { "system" }.to_owned(),
+            profile: "release".to_owned(),
+            pgo_corpus_sha256: peak.then(|| "a".repeat(64)),
+            symbol_ordering: peak,
+            target_triple: SHIPPED_LINUX_MUSL_TARGET.to_owned(),
+            commit_sha: head.to_owned(),
+            tree_dirty: false,
+        };
+        let payload = serde_json::to_string(&info).expect("serialize ShippedBinaryBuildInfo");
+        let path = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\n# {tag}\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+            payload.replace('\'', "'\\''")
+        );
+        std::fs::write(&path, script).expect("write musl stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod musl stub");
+        path
+    }
+
+    fn write_core_split_registry(registry: &Path) {
+        let write_manifest = |slug: &str, display: &str, scenarios_toml: &str| {
+            let dir = registry.join(slug);
+            std::fs::create_dir_all(&dir).expect("mkdir competitor");
+            std::fs::write(dir.join("lock.txt"), "lock").expect("write lockfile");
+            let stub_exec = dir.join("stub-runner.sh");
+            std::fs::write(&stub_exec, "#!/bin/sh\nexit 0\n").expect("write stub-runner.sh");
+            std::fs::set_permissions(&stub_exec, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub-runner.sh");
+            let manifest = format!(
+                r#"name = "{slug}"
+display_name = "{display}"
+ecosystem = "rust"
+tier = "core"
+version = "1.0.0"
+lockfile = "{{dir}}/lock.txt"
+license = "MIT OR Apache-2.0"
+lifecycles = ["cold"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["{{dir}}/stub-runner.sh", "--arm", "{slug}"]
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+
+[profiles.peak_default]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "held-out"
+symbol_ordering = true
+
+[profiles.peak_matched]
+allocator = "mimalloc"
+row_class = "main"
+pgo = "held-out"
+symbol_ordering = true
+
+{scenarios_toml}
+"#
+            );
+            std::fs::write(dir.join("competitor.toml"), manifest).expect("write competitor.toml");
+        };
+
+        let http_scenarios = r#"[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.extraction]
+supported = true
+guarantees = ["no-browser-on-http", "extracts-main-content"]
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "HTTP crawler does not run single-page browser benchmark.""#;
+
+        let collie_scenarios = r#"[scenarios.extraction]
+supported = true
+guarantees = ["extracts-main-content"]
+
+[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Browser product does not run raw HTTP crawl."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Browser product does not run polite HTTP crawl.""#;
+
+        let playwright_scenarios = r#"[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Browser tool does not run raw HTTP crawl."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Browser tool does not run polite HTTP crawl."
+
+[scenarios.extraction]
+supported = false
+not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
+
+        write_manifest("foxhound", "Foxhound", http_scenarios);
+        write_manifest("crawlee-js", "Crawlee JS", http_scenarios);
+        write_manifest("collie", "Collie", collie_scenarios);
+        write_manifest("playwright", "Playwright", playwright_scenarios);
+    }
+
+    fn http_get_body(addr: SocketAddr, host: &str, path: &str) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect to Proving ground");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).expect("write HTTP GET");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read HTTP response");
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, body.to_owned())
+    }
+
+    fn strip_html_tags(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut in_tag = false;
+        for ch in input.chars() {
+            match ch {
+                '<' => {
+                    in_tag = true;
+                    out.push(' ');
+                }
+                '>' => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out.replace("&amp;", "&")
+            .replace("&nbsp;", " ")
+            .replace("&mdash;", "\u{2014}")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn extract_between<'a>(haystack: &'a str, open: &str, close: &str) -> Option<&'a str> {
+        let start = haystack.find(open)?;
+        let after_open = &haystack[start..];
+        let tag_end = after_open.find('>')?;
+        let content = &after_open[tag_end + 1..];
+        let end = content.find(close)?;
+        Some(&content[..end])
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedDispatch {
+        arm: String,
+        scenario: String,
+        compile_axis: CompileAxis,
+        shipped_bin: Option<String>,
+    }
+
+    struct LiveBaseline0Layer3Backend {
+        lock_path: PathBuf,
+        dispatches: Mutex<Vec<RecordedDispatch>>,
+    }
+
+    impl LiveBaseline0Layer3Backend {
+        fn new(lock_path: PathBuf) -> Self {
+            Self {
+                lock_path,
+                dispatches: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    fn fetch_scenario_items(spec: &AdapterTrialSpec) -> (Vec<AdapterItem>, bool) {
+        let pg_addr: SocketAddr = spec
+            .proving_ground_addr
+            .parse()
+            .expect("parse proving_ground_addr");
+        let port = pg_addr.port();
+        let mut items = Vec::new();
+        let mut browser_launched = false;
+
+        match spec.scenario.as_str() {
+            "raw" => {
+                let host = format!("realistic.localhost:{port}");
+                if spec.expected_pages >= 7 {
+                    let moved = format!("/sites/{}/moved/7", spec.expected_pages);
+                    let _ = http_get_body(pg_addr, &host, &moved);
+                }
+                for idx in 1..=spec.expected_pages {
+                    let path = format!("/sites/{}/{idx}", spec.expected_pages);
+                    let (status, body) = http_get_body(pg_addr, &host, &path);
+                    items.push(AdapterItem {
+                        url: format!("http://{host}{path}"),
+                        status,
+                        title: None,
+                        main_text: None,
+                        format: None,
+                        fields: None,
+                        script_marker: None,
+                        rendered_page: None,
+                        bytes: body.len() as u64,
+                    });
+                }
+            }
+            "polite" => {
+                let seed_host = format!("polite-1.localhost:{port}");
+                let _ = http_get_body(pg_addr, &seed_host, "/robots.txt");
+                for idx in 1..=spec.expected_pages {
+                    let domain = (idx - 1) % 1_000 + 1;
+                    let host = format!("polite-{domain}.localhost:{port}");
+                    let path = format!("/sites/{}/{idx}", spec.expected_pages);
+                    let (status, body) = http_get_body(pg_addr, &host, &path);
+                    items.push(AdapterItem {
+                        url: format!("http://{host}{path}"),
+                        status,
+                        title: None,
+                        main_text: None,
+                        format: None,
+                        fields: None,
+                        script_marker: None,
+                        rendered_page: None,
+                        bytes: body.len() as u64,
+                    });
+                }
+            }
+            "extraction" => {
+                let host = format!("article.localhost:{port}");
+                for idx in 1..=spec.expected_pages {
+                    let path = format!("/sites/{}/{idx}", spec.expected_pages);
+                    let (status, body) = http_get_body(pg_addr, &host, &path);
+                    let title = extract_between(&body, "<title", "</title>").map(strip_html_tags);
+                    let main_text =
+                        extract_between(&body, "<article", "</article>").map(strip_html_tags);
+                    items.push(AdapterItem {
+                        url: format!("http://{host}{path}"),
+                        status,
+                        title,
+                        main_text,
+                        format: Some("text".to_owned()),
+                        fields: None,
+                        script_marker: None,
+                        rendered_page: None,
+                        bytes: body.len() as u64,
+                    });
+                }
+            }
+            "browser" => {
+                browser_launched = true;
+                let host = format!("page-load.test:{port}");
+                let (status, body) = http_get_body(pg_addr, &host, "/plain");
+                items.push(AdapterItem {
+                    url: format!("http://{host}/plain"),
+                    status,
+                    title: None,
+                    main_text: None,
+                    format: None,
+                    fields: None,
+                    script_marker: None,
+                    rendered_page: None,
+                    bytes: body.len() as u64,
+                });
+            }
+            other => panic!("unexpected scenario `{other}` in baseline-0 split IT"),
+        }
+        (items, browser_launched)
+    }
+
+    impl HostBackend for LiveBaseline0Layer3Backend {
+        fn capabilities(&self) -> HostCapabilities {
+            MockHostBackend::quiet_linux(false).capabilities()
+        }
+
+        fn probe(&self) -> Result<HostProbe, HostError> {
+            MockHostBackend::quiet_linux(false).probe()
+        }
+
+        fn probe_reserved_cores(&self, _reserved_cores: &[u32]) -> Result<HostProbe, HostError> {
+            self.probe()
+        }
+
+        fn build_identity(&self, ctx: &IdentityContext) -> Result<HostIdentity, HostError> {
+            MockHostBackend::quiet_linux(false).build_identity(ctx)
+        }
+
+        fn prepare_page_cache(
+            &self,
+            _executable: &Path,
+            _mode: PageCacheMode,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn run_workload(&self, cmd: &CommandSpec) -> Result<WorkloadRun, HostError> {
+            let lock_probe = HostLockManager::acquire(&self.lock_path, "contention-probe")
+                .expect_err("outer baseline-0-layer3 HostLockGuard must stay held across cells");
+            match lock_probe {
+                HostError::HostLockHeld { holder, .. } => assert!(
+                    holder.contains("owner=baseline-0-layer3"),
+                    "expected continuous outer `baseline-0-layer3` lock across Foxhound/Collie cells, got holder `{holder}`"
+                ),
+                other => panic!("expected HostLockHeld during Layer 3 workload, got {other:?}"),
+            }
+
+            let arg_value = |flag: &str| {
+                cmd.args
+                    .iter()
+                    .position(|a| a == flag)
+                    .and_then(|idx| cmd.args.get(idx + 1))
+                    .cloned()
+                    .unwrap_or_else(|| panic!("missing `{flag}` in {:?}", cmd.args))
+            };
+            let arm = arg_value("--arm");
+            let spec_path = arg_value("--spec");
+            let out_path = arg_value("--out");
+            let spec: AdapterTrialSpec =
+                serde_json::from_str(&std::fs::read_to_string(&spec_path).expect("read spec"))
+                    .expect("parse AdapterTrialSpec");
+
+            let shipped_bin = spec
+                .extra
+                .get("shipped_bin")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            self.dispatches
+                .lock()
+                .expect("invariant: lock not poisoned")
+                .push(RecordedDispatch {
+                    arm: arm.clone(),
+                    scenario: spec.scenario.clone(),
+                    compile_axis: spec.compile_axis,
+                    shipped_bin,
+                });
+
+            let (items, browser_launched) = fetch_scenario_items(&spec);
+            let out = AdapterTrialOutput {
+                ok: true,
+                pages_fetched: items.len() as u64,
+                browser_launched,
+                elapsed_ms: 12.0,
+                items,
+                error: None,
+                collie_actions: None,
+                handler_calls: None,
+                handled_mode: None,
+                delivery_timing: None,
+                rendered_lifetime: None,
+                container_pod: None,
+            };
+            std::fs::write(
+                &out_path,
+                serde_json::to_vec(&out).expect("serialize AdapterTrialOutput"),
+            )
+            .expect("write adapter out.json");
+
+            let wall = if matches!(arm.as_str(), "foxhound" | "collie") {
+                0.025
+            } else {
+                0.045
+            };
+            let mem_bytes: u32 = 64_000_000;
+            let mem = u64::from(mem_bytes);
+            Ok(WorkloadRun {
+                termination: RunTermination::Exited { code: Some(0) },
+                usage: ProcessTreeUsage {
+                    wall_seconds: wall,
+                    cpu: Metric::Measured(CpuUsage {
+                        user_seconds: wall * 0.6,
+                        system_seconds: wall * 0.1,
+                    }),
+                    peak_memory_bytes: Metric::Measured(mem),
+                    ram_gb_seconds: Metric::Measured(
+                        (f64::from(mem_bytes) / 1_073_741_824.0) * wall,
+                    ),
+                    memory_samples: 3,
+                    memory_sample: MemorySample {
+                        sum_pss_bytes: Metric::Measured(mem),
+                        sum_uss_bytes: Metric::Measured(mem),
+                        rss_anon_bytes: Metric::Measured(mem),
+                        ..MemorySample::not_applicable()
+                    },
+                    processes_observed: 1,
+                },
+                surviving_children: 0,
+            })
+        }
+    }
+
+    #[test]
+    fn baseline_0_live_strict_run_fails_closed_upfront_when_split_shipped_binary_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = MockHostBackend::quiet_linux(true);
+        let ws_root = default_workspace_root();
+        let head = resolve_git_head_sha(&ws_root);
+
+        let cal = crate::common::calibrated_config(12);
+        let cal_path = dir.path().join("calibrated.toml");
+        save_calibration_to_path(&cal_path, &cal).expect("save calibrated.toml");
+
+        let fh_base = write_distinct_musl_stub(dir.path(), "fh-base", "fh-base", &head, false);
+        let fh_peak = write_distinct_musl_stub(dir.path(), "fh-peak", "fh-peak", &head, true);
+        let co_base = write_distinct_musl_stub(dir.path(), "co-base", "co-base", &head, false);
+
+        // Omitting `--collie-peak-bin` must fail closed BEFORE opening host session or launching any worker.
+        let err = run_baseline_0_with_backend(
+            &Baseline0Request {
+                calibration_config: Some(cal_path),
+                dry_run: false,
+                allow_dev_slot: false,
+                foxhound_base_bin: Some(fh_base),
+                foxhound_peak_bin: Some(fh_peak),
+                collie_base_bin: Some(co_base),
+                collie_peak_bin: None,
+                workspace_root: Some(ws_root),
+                lock_path: Some(dir.path().join("b0-missing-collie-peak.lock")),
+                ..Baseline0Request::default()
+            },
+            &backend,
+        )
+        .expect_err("strict live baseline-0 without --collie-peak-bin must fail closed upfront");
+        assert!(
+            err.to_string().contains("--collie-peak-bin"),
+            "expected missing --collie-peak-bin diagnostic, got: {err}"
+        );
+        assert!(
+            backend
+                .recorded_args
+                .lock()
+                .expect("invariant: lock not poisoned")
+                .is_empty(),
+            "upfront binary check must fail before invoking any Layer 1/2/3 worker"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end strict-exclusive Baseline 0 Layer 3 IT verifies split Foxhound + Collie execution, per-product shipped_bin routing, provenance audit, release-gate, and self-checks"
+    )]
+    fn baseline_0_strict_exclusive_layer3_runs_split_foxhound_and_collie_cells_cleanly() {
+        if resolve_canonical_chrome(None, None).is_err() {
+            crate::skip_or_fail_missing_tool(
+                "baseline-0 split Layer 3 strict-exclusive IT",
+                "no cached Chromium found",
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        write_core_split_registry(&registry);
+
+        let ws_root = default_workspace_root();
+        let head = resolve_git_head_sha(&ws_root);
+        let fh_base = write_distinct_musl_stub(
+            dir.path(),
+            "goodfetch-foxhound-base",
+            "fh-base",
+            &head,
+            false,
+        );
+        let fh_peak = write_distinct_musl_stub(
+            dir.path(),
+            "goodfetch-foxhound-peak",
+            "fh-peak",
+            &head,
+            true,
+        );
+        let co_base =
+            write_distinct_musl_stub(dir.path(), "goodfetch-collie-base", "co-base", &head, false);
+        let co_peak =
+            write_distinct_musl_stub(dir.path(), "goodfetch-collie-peak", "co-peak", &head, true);
+
+        let lock_path = dir.path().join("b0-layer3-split.lock");
+        let cal = crate::common::calibrated_config(12);
+        let req = Baseline0Request {
+            dry_run: false,
+            allow_dev_slot: false,
+            allow_userspace_shaper: true,
+            lifecycle: LifecycleKind::Cold,
+            foxhound_base_bin: Some(fh_base.clone()),
+            foxhound_peak_bin: Some(fh_peak.clone()),
+            collie_base_bin: Some(co_base.clone()),
+            collie_peak_bin: Some(co_peak.clone()),
+            registry_dir: Some(registry),
+            workspace_root: Some(ws_root),
+            lock_path: Some(lock_path.clone()),
+            ..Baseline0Request::default()
+        };
+        let mut plan = plan_baseline_0_campaign(&cal, &req);
+        plan.layer3_network_profiles = vec![NetworkLatencyProfile::None];
+
+        let backend = LiveBaseline0Layer3Backend::new(lock_path.clone());
+        let (trials, claims_manifest) =
+            execute_baseline_0_layer3_profiles_with_backend(&req, &backend, &plan)
+                .expect("strict-exclusive split Baseline 0 Layer 3 must execute without deadlock");
+        // Verify outer lock is released cleanly once Layer 3 returns.
+        drop(
+            HostLockManager::acquire(&lock_path, "post-run-check")
+                .expect("outer baseline-0-layer3 lock must be released after completion"),
+        );
+
+        let fh_base_canon = std::fs::canonicalize(&fh_base).expect("canonical fh_base");
+        let fh_peak_canon = std::fs::canonicalize(&fh_peak).expect("canonical fh_peak");
+        let co_base_canon = std::fs::canonicalize(&co_base).expect("canonical co_base");
+        let co_peak_canon = std::fs::canonicalize(&co_peak).expect("canonical co_peak");
+
+        // Verify per-product shipped_bin routing and disjoint scenario execution.
+        let dispatches = backend
+            .dispatches
+            .lock()
+            .expect("invariant: lock not poisoned")
+            .clone();
+        let mut seen_scenarios_by_arm: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for d in &dispatches {
+            seen_scenarios_by_arm
+                .entry(d.arm.clone())
+                .or_default()
+                .insert(d.scenario.clone());
+            match (d.arm.as_str(), d.compile_axis) {
+                ("foxhound", CompileAxis::Base) => assert_eq!(
+                    d.shipped_bin.as_deref(),
+                    Some(fh_base_canon.to_string_lossy().as_ref())
+                ),
+                ("foxhound", CompileAxis::Peak) => assert_eq!(
+                    d.shipped_bin.as_deref(),
+                    Some(fh_peak_canon.to_string_lossy().as_ref())
+                ),
+                ("collie", CompileAxis::Base) => assert_eq!(
+                    d.shipped_bin.as_deref(),
+                    Some(co_base_canon.to_string_lossy().as_ref())
+                ),
+                ("collie", CompileAxis::Peak) => assert_eq!(
+                    d.shipped_bin.as_deref(),
+                    Some(co_peak_canon.to_string_lossy().as_ref())
+                ),
+                _ => assert_eq!(d.shipped_bin, None, "rivals must not receive shipped_bin"),
+            }
+        }
+        assert_eq!(
+            seen_scenarios_by_arm.get("foxhound"),
+            Some(&BTreeSet::from([
+                "raw".to_owned(),
+                "polite".to_owned(),
+                "extraction".to_owned()
+            ]))
+        );
+        assert_eq!(
+            seen_scenarios_by_arm.get("collie"),
+            Some(&BTreeSet::from(["browser".to_owned()]))
+        );
+
+        // Verify every trial passed same_work + oracle and carries clean shipped musl provenance.
+        assert_ne!(trials.len(), 0, "split Layer 3 must record trials");
+        for rec in &trials {
+            assert!(
+                rec.same_work_ok && rec.oracle_ok,
+                "trial `{}/{}` failed verification: {:?}",
+                rec.product,
+                rec.family,
+                rec.failed_reason
+            );
+            if matches!(rec.product.as_str(), "foxhound" | "collie") {
+                let prov = rec.provenance.as_ref().expect("first-party provenance");
+                assert!(!prov.used_linked_fallback);
+                assert_eq!(
+                    prov.binary_target_triple.as_deref(),
+                    Some(SHIPPED_LINUX_MUSL_TARGET)
+                );
+            }
+        }
+
+        let audit = audit_trials_provenance(&trials, ExecutionClass::StrictExclusive);
+        assert!(
+            audit.claim_eligible && audit.publishable && audit.violations.is_empty(),
+            "split Foxhound+Collie Layer 3 provenance audit must pass cleanly: {:?}",
+            audit.violations
+        );
+
+        let manifest = claims_manifest.expect("unified ClaimsManifest must be present");
+        assert!(
+            manifest
+                .claims
+                .iter()
+                .any(|c| c.candidate_arm == "foxhound" && c.family == "raw"),
+            "merged manifest must include Foxhound raw claim"
+        );
+        assert!(
+            manifest
+                .claims
+                .iter()
+                .any(|c| c.candidate_arm == "collie" && c.family == "browser"),
+            "merged manifest must include Collie browser claim"
+        );
+
+        let gate_input = build_baseline_0_release_gate_input(
+            "0.0.0",
+            baseline_0_required_families(),
+            trials.clone(),
+            Some(manifest),
+            ComputeRateCard::default_public(),
+            cal,
+        );
+        let decision = evaluate_release_gate_input(&gate_input, ReleaseGateMode::Release);
+        assert_eq!(
+            decision.decision,
+            ReleaseGateDecisionKind::Pass,
+            "strict-exclusive split Baseline 0 must pass release-gate, blocking={:?}",
+            decision.blocking_reasons
+        );
+        let baseline_est = decision
+            .baseline_established
+            .as_ref()
+            .expect("baseline_established must be populated");
+        assert!(baseline_est.products.contains(&"foxhound".to_owned()));
+        assert!(baseline_est.products.contains(&"collie".to_owned()));
+
+        let self_check =
+            run_baseline_0_self_checks(&trials, &decision, ExecutionClass::StrictExclusive);
+        assert!(
+            self_check.passed,
+            "Baseline 0 self-checks must pass on live split Layer 3 output: {:?}",
+            self_check.failures
+        );
+    }
+
+    #[test]
+    fn baseline_0_layer3_fails_closed_when_external_host_lock_is_already_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        write_core_split_registry(&registry);
+
+        let ws_root = default_workspace_root();
+        let head = resolve_git_head_sha(&ws_root);
+        let fh_base = write_distinct_musl_stub(
+            dir.path(),
+            "goodfetch-foxhound-base",
+            "fh-base",
+            &head,
+            false,
+        );
+        let fh_peak = write_distinct_musl_stub(
+            dir.path(),
+            "goodfetch-foxhound-peak",
+            "fh-peak",
+            &head,
+            true,
+        );
+        let co_base =
+            write_distinct_musl_stub(dir.path(), "goodfetch-collie-base", "co-base", &head, false);
+        let co_peak =
+            write_distinct_musl_stub(dir.path(), "goodfetch-collie-peak", "co-peak", &head, true);
+
+        let lock_path = dir.path().join("b0-layer3-contended.lock");
+        let _external_guard =
+            HostLockManager::acquire(&lock_path, "external-holder").expect("acquire external lock");
+
+        let cal = crate::common::calibrated_config(12);
+        let req = Baseline0Request {
+            dry_run: false,
+            allow_dev_slot: false,
+            allow_userspace_shaper: true,
+            lifecycle: LifecycleKind::Cold,
+            foxhound_base_bin: Some(fh_base),
+            foxhound_peak_bin: Some(fh_peak),
+            collie_base_bin: Some(co_base),
+            collie_peak_bin: Some(co_peak),
+            registry_dir: Some(registry),
+            workspace_root: Some(ws_root),
+            lock_path: Some(lock_path.clone()),
+            ..Baseline0Request::default()
+        };
+        let mut plan = plan_baseline_0_campaign(&cal, &req);
+        plan.layer3_network_profiles = vec![NetworkLatencyProfile::None];
+
+        let backend = LiveBaseline0Layer3Backend::new(lock_path);
+        let err = execute_baseline_0_layer3_profiles_with_backend(&req, &backend, &plan)
+            .expect_err("externally held host lock must fail closed before dispatching any cell");
+        assert!(
+            matches!(err, MicroError::Host(HostError::HostLockHeld { .. })),
+            "expected MicroError::Host(HostLockHeld), got {err:?}"
+        );
+        assert!(
+            backend
+                .dispatches
+                .lock()
+                .expect("invariant: lock not poisoned")
+                .is_empty(),
+            "external lock contention must fail before launching any Layer 3 workload"
+        );
+    }
 }

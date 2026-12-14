@@ -29,8 +29,9 @@ use crate::calibration::{
     load_builtin_calibration, load_calibration_from_path, save_calibration_to_path,
 };
 use crate::compare::{
-    CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED,
+    CampaignTier, CompareRequest, DEFAULT_COMPARE_SEED, ShippedBinariesMetadata,
     run_competitive_campaign_with_backend_locked, selected_axis_pairs,
+    verify_requested_shipped_binaries,
 };
 use crate::competitor::{CompileAxis, GuaranteeAxis, LifecycleKind, default_workspace_root};
 use crate::extraction::{
@@ -49,8 +50,8 @@ use crate::release_gate::{
 use crate::runner::{MicroRunRequest, WorkerRebuildPolicy, run_micro_with_backend_locked};
 use crate::schema::{MeasurementMode, MicroError, TrialArtifact};
 use crate::session::{
-    HostSessionParams, format_utc_now, native_backend, open_host_session, resolve_git_head_sha,
-    write_pretty_json,
+    HostSessionParams, acquire_host_lock, format_utc_now, native_backend, open_host_session,
+    resolve_git_head_sha, write_pretty_json,
 };
 use crate::stats::ClaimsManifest;
 use crate::trial_schema::{
@@ -331,10 +332,20 @@ pub struct Baseline0Request {
     pub brief_out: Option<PathBuf>,
     /// Optional full Baseline 0 JSON report output path.
     pub json_out: Option<PathBuf>,
-    /// Optional shipped `Base` executable verified via `--build-info-json` (`#4790`).
-    pub base_bin: Option<PathBuf>,
-    /// Optional shipped `Peak` executable verified via `--build-info-json` (`#4790`).
-    pub peak_bin: Option<PathBuf>,
+    /// Optional shipped Foxhound `Base` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    pub foxhound_base_bin: Option<PathBuf>,
+    /// Optional shipped Foxhound `Peak` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    pub foxhound_peak_bin: Option<PathBuf>,
+    /// Optional shipped Collie `Base` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    pub collie_base_bin: Option<PathBuf>,
+    /// Optional shipped Collie `Peak` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    pub collie_peak_bin: Option<PathBuf>,
+    /// Optional competitor registry directory override for Layer 3 dispatch.
+    pub registry_dir: Option<PathBuf>,
+    /// Optional workspace root override for git HEAD and Layer 3 dispatch.
+    pub workspace_root: Option<PathBuf>,
+    /// Optional explicit `goodfetch-proving-ground` binary override for Layer 3 dispatch.
+    pub proving_ground_bin: Option<PathBuf>,
     /// Layer 3 adapter lifecycle (`cold` or `warm`, `#4790`).
     pub lifecycle: LifecycleKind,
     /// Optional `#4178` A/A calibration result verified for strict `0/299` zero false positives (`#4791`).
@@ -361,8 +372,13 @@ impl Default for Baseline0Request {
             checkpoint_out: None,
             brief_out: None,
             json_out: None,
-            base_bin: None,
-            peak_bin: None,
+            foxhound_base_bin: None,
+            foxhound_peak_bin: None,
+            collie_base_bin: None,
+            collie_peak_bin: None,
+            registry_dir: None,
+            workspace_root: None,
+            proving_ground_bin: None,
             lifecycle: LifecycleKind::Warm,
             aa_evidence: None,
             planned_claims: None,
@@ -624,7 +640,29 @@ pub fn run_baseline_0_with_backend(
         }
     }
 
-    let session = open_host_session(
+    let workspace_root = req
+        .workspace_root
+        .clone()
+        .unwrap_or_else(default_workspace_root);
+    let commit = req
+        .commit
+        .clone()
+        .unwrap_or_else(|| resolve_git_head_sha(&workspace_root));
+
+    // Verify split Foxhound + Collie shipped binaries BEFORE opening the timed
+    // session or running Layers 1-2 so missing/dirty/reused executables fail
+    // closed immediately (`#4179`).
+    let verified_shipped_binaries = if req.dry_run {
+        None
+    } else {
+        Some(verify_baseline_0_shipped_binaries(
+            req,
+            &commit,
+            execution_class.publishable(),
+        )?)
+    };
+
+    let mut session = open_host_session(
         &HostSessionParams {
             lock_label: "baseline-0",
             execution_class,
@@ -640,12 +678,9 @@ pub fn run_baseline_0_with_backend(
         },
         backend,
     )?;
-
-    let workspace_root = default_workspace_root();
-    let commit = req
-        .commit
-        .clone()
-        .unwrap_or_else(|| resolve_git_head_sha(&workspace_root));
+    if let Some(verified) = &verified_shipped_binaries {
+        verified.record_into_host(&mut session.host_identity);
+    }
 
     let outputs = if req.dry_run {
         let mut dry_plan = plan.clone();
@@ -1326,8 +1361,9 @@ fn execute_live_baseline_0_layers(
         true,
     )?);
 
-    // Layer 3: --tier core across 0 / 20 / 100 / 300 ms profiles.
-    let (layer3_trials, layer3_claims_manifest) = execute_live_layer3_profiles(req, backend, plan)?;
+    // Layer 3: --tier core split by product (Foxhound vs Collie) across 0 / 20 / 100 / 300 ms profiles.
+    let (layer3_trials, layer3_claims_manifest) =
+        execute_live_layer3_profiles(req, backend, plan, true)?;
 
     Ok(LiveLayerOutputs {
         layer1_micro,
@@ -1339,54 +1375,230 @@ fn execute_live_baseline_0_layers(
     })
 }
 
-/// Builds the Layer 3 [`CompareRequest`] for one Baseline 0 network profile,
-/// explicitly passing [`Baseline0CampaignPlan::layer3_scenarios`] so required
-/// Collie `"browser"` and Foxhound `"raw"` scenarios are always scheduled.
+/// Verified shipped `Base`/`Peak` executables for both Foxhound and Collie
+/// products in a Baseline 0 campaign (`#4179`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Baseline0ShippedBinaries {
+    /// Verified shipped Foxhound `Base`/`Peak` binaries.
+    pub foxhound: ShippedBinariesMetadata,
+    /// Verified shipped Collie `Base`/`Peak` binaries.
+    pub collie: ShippedBinariesMetadata,
+}
+
+impl Baseline0ShippedBinaries {
+    /// Records verified per-product shipped binary versions into
+    /// `host.soft.pinned_versions`.
+    pub fn record_into_host(&self, host: &mut HostIdentity) {
+        for (key, entry) in [
+            ("shipped-foxhound-base-bin", self.foxhound.base.as_ref()),
+            ("shipped-foxhound-peak-bin", self.foxhound.peak.as_ref()),
+            ("shipped-collie-base-bin", self.collie.base.as_ref()),
+            ("shipped-collie-peak-bin", self.collie.peak.as_ref()),
+        ] {
+            if let Some(verified) = entry {
+                let pgo_label = verified
+                    .build_info
+                    .pgo_corpus_sha256
+                    .as_deref()
+                    .unwrap_or("none");
+                host.soft.pinned_versions.insert(
+                    key.to_owned(),
+                    format!(
+                        "{} (profile={}, allocator={}, pgo={pgo_label}, dirty={})",
+                        verified.build_info.commit_sha,
+                        verified.build_info.profile,
+                        verified.build_info.allocator,
+                        verified.build_info.tree_dirty
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Verifies the split Foxhound and Collie `--*-base-bin`/`--*-peak-bin`
+/// executables before a live Baseline 0 campaign executes (`#4179`).
+///
+/// In `publishable` (`strict-exclusive`) mode, all four shipped Linux musl
+/// executables are mandatory, must pass [`verify_requested_shipped_binaries`],
+/// and Foxhound and Collie executables must not reuse the same path or
+/// SHA-256 content digest.
+///
+/// # Errors
+///
+/// Returns [`MicroError::InvalidArgument`] if a required binary is missing,
+/// fails `--build-info-json` verification, or reuses an executable across
+/// axes or products.
+pub fn verify_baseline_0_shipped_binaries(
+    req: &Baseline0Request,
+    expected_head: &str,
+    publishable: bool,
+) -> Result<Baseline0ShippedBinaries, MicroError> {
+    if publishable {
+        for (flag, path) in [
+            ("--foxhound-base-bin", req.foxhound_base_bin.as_deref()),
+            ("--foxhound-peak-bin", req.foxhound_peak_bin.as_deref()),
+            ("--collie-base-bin", req.collie_base_bin.as_deref()),
+            ("--collie-peak-bin", req.collie_peak_bin.as_deref()),
+        ] {
+            if path.is_none() {
+                return Err(MicroError::InvalidArgument(format!(
+                    "publishable baseline-0 refuses linked fallback: supply a verified shipped Linux musl executable via `{flag}` (or opt into `--allow-dev-slot` for exploratory evidence)"
+                )));
+            }
+        }
+    }
+    let foxhound = verify_requested_shipped_binaries(
+        req.foxhound_base_bin.as_deref(),
+        req.foxhound_peak_bin.as_deref(),
+        expected_head,
+        publishable,
+    )?;
+    let collie = verify_requested_shipped_binaries(
+        req.collie_base_bin.as_deref(),
+        req.collie_peak_bin.as_deref(),
+        expected_head,
+        publishable,
+    )?;
+    if publishable {
+        let foxhound_bins = [
+            ("--foxhound-base-bin", foxhound.base.as_ref()),
+            ("--foxhound-peak-bin", foxhound.peak.as_ref()),
+        ];
+        let collie_bins = [
+            ("--collie-base-bin", collie.base.as_ref()),
+            ("--collie-peak-bin", collie.peak.as_ref()),
+        ];
+        for (fh_flag, fh_opt) in foxhound_bins {
+            let Some(fh) = fh_opt else { continue };
+            for (co_flag, co_opt) in collie_bins {
+                let Some(co) = co_opt else { continue };
+                if fh.path == co.path || (!fh.sha256.is_empty() && fh.sha256 == co.sha256) {
+                    return Err(MicroError::InvalidArgument(format!(
+                        "publishable baseline-0 refuses cross-product binary reuse: `{fh_flag}` (`{}`, {}) and `{co_flag}` (`{}`, {}) share the same executable or content digest",
+                        fh.path.display(),
+                        fh.sha256,
+                        co.path.display(),
+                        co.sha256
+                    )));
+                }
+            }
+        }
+    }
+    Ok(Baseline0ShippedBinaries { foxhound, collie })
+}
+
+/// Split Foxhound and Collie Layer 3 [`CompareRequest`] pair built for one
+/// Baseline 0 network profile so each first-party product receives its own
+/// verified shipped `--base-bin`/`--peak-bin` executables without deadlocking
+/// under `strict-exclusive` (`#4179`).
+#[derive(Clone, Debug)]
+pub struct Baseline0Layer3CompareRequests {
+    /// Foxhound Layer 3 request (`raw`, `polite`, `extraction`; excludes `collie`).
+    pub foxhound: CompareRequest,
+    /// Collie Layer 3 request (`browser`; excludes `foxhound`).
+    pub collie: CompareRequest,
+}
+
+fn is_collie_only_baseline_scenario(scenario: &str) -> bool {
+    matches!(scenario, "browser" | "collie")
+}
+
+/// Builds the split Foxhound and Collie Layer 3 [`CompareRequest`] pair for
+/// one Baseline 0 network profile, partitioning
+/// [`Baseline0CampaignPlan::layer3_scenarios`] cleanly without scenario
+/// duplication and excluding the sibling first-party product so each call runs
+/// under its own verified `--base-bin`/`--peak-bin` (`#4179`).
 #[must_use]
-pub fn build_baseline_0_layer3_compare_request(
+pub fn build_baseline_0_layer3_compare_requests(
     req: &Baseline0Request,
     plan: &Baseline0CampaignPlan,
     profile: NetworkLatencyProfile,
-    ndjson_out: PathBuf,
-) -> CompareRequest {
-    CompareRequest {
-        campaign: format!("baseline-0-{}", profile.proving_ground_arg()),
-        tier: plan.layer3_tier,
-        competitors: Vec::new(),
-        scenarios: plan.layer3_scenarios.clone(),
-        blocks: plan.layer3_blocks,
-        warmup_iterations: crate::compare::DEFAULT_COMPARE_WARMUP_ITERATIONS,
-        pages: 10,
-        concurrency: 4,
-        lifecycle: req.lifecycle,
-        include_base_default: false,
-        allow_dev_slot: req.allow_dev_slot,
-        quiet_cores: Vec::new(),
-        allow_invalidated_artifact: false,
-        network_profile: profile,
-        netem: !req.allow_userspace_shaper,
-        seed: DEFAULT_COMPARE_SEED,
-        trial_timeout: Duration::from_secs(60),
-        redo_ledger: None,
-        redo_reason: None,
-        collie_ablation: None,
-        online_config: None,
-        base_bin: req.base_bin.clone(),
-        peak_bin: req.peak_bin.clone(),
-        registry_dir: None,
-        workspace_root: None,
-        proving_ground_bin: None,
-        lock_path: req.lock_path.clone(),
-        ndjson_out: Some(ndjson_out),
-        json_out: None,
-        reproduction_command: format!(
-            "just bench compare --tier core --network-profile {} {}",
-            profile.proving_ground_arg(),
-            if req.allow_userspace_shaper {
-                ""
-            } else {
-                "--netem"
-            }
+    ndjson_dir: &Path,
+) -> Baseline0Layer3CompareRequests {
+    let foxhound_scenarios: Vec<String> = plan
+        .layer3_scenarios
+        .iter()
+        .filter(|s| !is_collie_only_baseline_scenario(s))
+        .cloned()
+        .collect();
+    let collie_scenarios: Vec<String> = plan
+        .layer3_scenarios
+        .iter()
+        .filter(|s| is_collie_only_baseline_scenario(s))
+        .cloned()
+        .collect();
+
+    let build_product_req = |product_slug: &str,
+                             excluded_sibling: &str,
+                             scenarios: Vec<String>,
+                             base_bin: Option<PathBuf>,
+                             peak_bin: Option<PathBuf>| {
+        let netem_flag = if req.allow_userspace_shaper {
+            ""
+        } else {
+            " --netem"
+        };
+        let scenario_flags = scenarios
+            .iter()
+            .map(|s| format!("--scenario {s}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        CompareRequest {
+            campaign: format!("baseline-0-{}", profile.proving_ground_arg()),
+            tier: plan.layer3_tier,
+            competitors: Vec::new(),
+            exclude_competitors: vec![excluded_sibling.to_owned()],
+            scenarios,
+            blocks: plan.layer3_blocks,
+            warmup_iterations: crate::compare::DEFAULT_COMPARE_WARMUP_ITERATIONS,
+            pages: 10,
+            concurrency: 4,
+            lifecycle: req.lifecycle,
+            include_base_default: false,
+            allow_dev_slot: req.allow_dev_slot,
+            quiet_cores: Vec::new(),
+            allow_invalidated_artifact: false,
+            network_profile: profile,
+            netem: !req.allow_userspace_shaper,
+            seed: DEFAULT_COMPARE_SEED,
+            trial_timeout: Duration::from_secs(60),
+            redo_ledger: None,
+            redo_reason: None,
+            collie_ablation: None,
+            online_config: None,
+            base_bin,
+            peak_bin,
+            registry_dir: req.registry_dir.clone(),
+            workspace_root: req.workspace_root.clone(),
+            proving_ground_bin: req.proving_ground_bin.clone(),
+            lock_path: req.lock_path.clone(),
+            ndjson_out: Some(ndjson_dir.join(format!(
+                "layer3-{product_slug}-{}.ndjson",
+                profile.proving_ground_arg()
+            ))),
+            json_out: None,
+            reproduction_command: format!(
+                "just bench compare --tier core {scenario_flags} --network-profile {}{netem_flag}",
+                profile.proving_ground_arg()
+            ),
+        }
+    };
+
+    Baseline0Layer3CompareRequests {
+        foxhound: build_product_req(
+            "foxhound",
+            "collie",
+            foxhound_scenarios,
+            req.foxhound_base_bin.clone(),
+            req.foxhound_peak_bin.clone(),
+        ),
+        collie: build_product_req(
+            "collie",
+            "foxhound",
+            collie_scenarios,
+            req.collie_base_bin.clone(),
+            req.collie_peak_bin.clone(),
         ),
     }
 }
@@ -1454,14 +1666,43 @@ pub fn build_baseline_0_release_gate_input(
     }
 }
 
+/// Executes Baseline 0 Layer 3 comparative runs across every planned network
+/// profile by dispatching split Foxhound and Collie [`CompareRequest`]s under
+/// their respective verified shipped binaries (`#4179`), returning the merged
+/// trial records and unified [`ClaimsManifest`].
+///
+/// # Errors
+///
+/// Returns [`MicroError`] on shipped-binary verification failure, host gate
+/// breach, or Proving ground / NDJSON I/O failure.
+pub fn execute_baseline_0_layer3_profiles_with_backend(
+    req: &Baseline0Request,
+    backend: &dyn HostBackend,
+    plan: &Baseline0CampaignPlan,
+) -> Result<(Vec<Layer3TrialRecord>, Option<ClaimsManifest>), MicroError> {
+    let workspace_root = req
+        .workspace_root
+        .clone()
+        .unwrap_or_else(default_workspace_root);
+    let commit = req
+        .commit
+        .clone()
+        .unwrap_or_else(|| resolve_git_head_sha(&workspace_root));
+    let publishable = !req.allow_dev_slot;
+    verify_baseline_0_shipped_binaries(req, &commit, publishable)?;
+    let _host_lock = acquire_host_lock(req.lock_path.as_deref(), "baseline-0-layer3")?;
+    execute_live_layer3_profiles(req, backend, plan, true)
+}
+
 #[expect(
     clippy::disallowed_methods,
-    reason = "reads per-profile Layer 3 NDJSON ledger from a dedicated TempDir synchronously"
+    reason = "reads per-profile Layer 3 NDJSON ledgers from a dedicated TempDir synchronously"
 )]
 fn execute_live_layer3_profiles(
     req: &Baseline0Request,
     backend: &dyn HostBackend,
     plan: &Baseline0CampaignPlan,
+    lock_already_held: bool,
 ) -> Result<(Vec<Layer3TrialRecord>, Option<ClaimsManifest>), MicroError> {
     let temp_dir = tempfile::tempdir().map_err(|source| MicroError::Io {
         context: "creating temporary directory for Baseline 0 Layer 3 NDJSON ledgers".to_owned(),
@@ -1470,30 +1711,37 @@ fn execute_live_layer3_profiles(
     let mut all_trials = Vec::new();
     let mut profile_manifests = Vec::new();
     for &profile in &plan.layer3_network_profiles {
-        let tmp_ndjson = temp_dir
-            .path()
-            .join(format!("layer3-{}.ndjson", profile.proving_ground_arg()));
-        let cmp_req =
-            build_baseline_0_layer3_compare_request(req, plan, profile, tmp_ndjson.clone());
-        let report = run_competitive_campaign_with_backend_locked(&cmp_req, backend, true)?;
-        if let Some(manifest) = report.claims_manifest {
-            profile_manifests.push(manifest);
+        let split = build_baseline_0_layer3_compare_requests(req, plan, profile, temp_dir.path());
+        for cmp_req in [split.foxhound, split.collie] {
+            if cmp_req.scenarios.is_empty() {
+                continue;
+            }
+            let tmp_ndjson = cmp_req.ndjson_out.clone().ok_or_else(|| {
+                MicroError::InvalidArgument(
+                    "Baseline 0 Layer 3 CompareRequest missing ndjson_out path".to_owned(),
+                )
+            })?;
+            let report =
+                run_competitive_campaign_with_backend_locked(&cmp_req, backend, lock_already_held)?;
+            if let Some(manifest) = report.claims_manifest {
+                profile_manifests.push(manifest);
+            }
+            let raw = std::fs::read_to_string(&tmp_ndjson).map_err(|source| MicroError::Io {
+                context: format!(
+                    "reading Layer 3 NDJSON ledger `{}` for profile `{}`",
+                    tmp_ndjson.display(),
+                    profile.proving_ground_arg()
+                ),
+                source,
+            })?;
+            let mut parsed = parse_ndjson(&raw).map_err(|err| {
+                MicroError::InvalidArgument(format!(
+                    "parsing Layer 3 NDJSON ledger `{}`: {err}",
+                    tmp_ndjson.display()
+                ))
+            })?;
+            all_trials.append(&mut parsed);
         }
-        let raw = std::fs::read_to_string(&tmp_ndjson).map_err(|source| MicroError::Io {
-            context: format!(
-                "reading Layer 3 NDJSON ledger `{}` for profile `{}`",
-                tmp_ndjson.display(),
-                profile.proving_ground_arg()
-            ),
-            source,
-        })?;
-        let mut parsed = parse_ndjson(&raw).map_err(|err| {
-            MicroError::InvalidArgument(format!(
-                "parsing Layer 3 NDJSON ledger `{}`: {err}",
-                tmp_ndjson.display()
-            ))
-        })?;
-        all_trials.append(&mut parsed);
     }
 
     Ok((
@@ -1948,4 +2196,181 @@ fn sha256_bytes(input: &[u8]) -> [u8; 32] {
         out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests create temporary executable stubs in a TempDir to exercise shipped-binary verification"
+)]
+mod tests {
+    use super::*;
+    use crate::compare::ShippedBinaryBuildInfo;
+
+    #[cfg(unix)]
+    fn write_musl_stub(dir: &Path, name: &str, tag: &str, head: &str, peak: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let info = ShippedBinaryBuildInfo {
+            allocator: if peak { "mimalloc" } else { "system" }.to_owned(),
+            profile: "release".to_owned(),
+            pgo_corpus_sha256: peak.then(|| "a".repeat(64)),
+            symbol_ordering: peak,
+            target_triple: SHIPPED_LINUX_MUSL_TARGET.to_owned(),
+            commit_sha: head.to_owned(),
+            tree_dirty: false,
+        };
+        let payload = serde_json::to_string(&info).expect("serialize ShippedBinaryBuildInfo");
+        let path = dir.join(name);
+        let script = format!(
+            "#!/bin/sh\n# {tag}\nif [ \"$1\" = \"--build-info-json\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nexit 1\n",
+            payload.replace('\'', "'\\''")
+        );
+        std::fs::write(&path, script).expect("write musl stub");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod musl stub");
+        path
+    }
+
+    #[test]
+    fn split_layer3_compare_requests_partition_scenarios_and_exclude_sibling_product() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cal = load_builtin_calibration();
+        let req = Baseline0Request {
+            foxhound_base_bin: Some(PathBuf::from("/opt/goodfetch/foxhound-base")),
+            foxhound_peak_bin: Some(PathBuf::from("/opt/goodfetch/foxhound-peak")),
+            collie_base_bin: Some(PathBuf::from("/opt/goodfetch/collie-base")),
+            collie_peak_bin: Some(PathBuf::from("/opt/goodfetch/collie-peak")),
+            lifecycle: LifecycleKind::Cold,
+            ..Baseline0Request::default()
+        };
+        let plan = plan_baseline_0_campaign(&cal, &req);
+        let split = build_baseline_0_layer3_compare_requests(
+            &req,
+            &plan,
+            NetworkLatencyProfile::Rtt20,
+            dir.path(),
+        );
+
+        assert_eq!(split.foxhound.tier, CampaignTier::Core);
+        assert_eq!(split.foxhound.competitors, Vec::<String>::new());
+        assert_eq!(
+            split.foxhound.exclude_competitors,
+            vec!["collie".to_owned()]
+        );
+        assert_eq!(
+            split.foxhound.scenarios,
+            vec![
+                "raw".to_owned(),
+                "polite".to_owned(),
+                "extraction".to_owned()
+            ]
+        );
+        assert_eq!(split.foxhound.base_bin, req.foxhound_base_bin);
+        assert_eq!(split.foxhound.peak_bin, req.foxhound_peak_bin);
+
+        assert_eq!(split.collie.tier, CampaignTier::Core);
+        assert_eq!(split.collie.competitors, Vec::<String>::new());
+        assert_eq!(
+            split.collie.exclude_competitors,
+            vec!["foxhound".to_owned()]
+        );
+        assert_eq!(split.collie.scenarios, vec!["browser".to_owned()]);
+        assert_eq!(split.collie.base_bin, req.collie_base_bin);
+        assert_eq!(split.collie.peak_bin, req.collie_peak_bin);
+
+        assert_ne!(
+            split.foxhound.ndjson_out, split.collie.ndjson_out,
+            "Foxhound and Collie Layer 3 NDJSON ledgers must write to distinct files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_baseline_0_shipped_binaries_requires_four_distinct_musl_binaries_when_publishable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let fh_base = write_musl_stub(dir.path(), "foxhound-base", "fh-base", head, false);
+        let fh_peak = write_musl_stub(dir.path(), "foxhound-peak", "fh-peak", head, true);
+        let co_base = write_musl_stub(dir.path(), "collie-base", "co-base", head, false);
+        let co_peak = write_musl_stub(dir.path(), "collie-peak", "co-peak", head, true);
+
+        let valid = Baseline0Request {
+            foxhound_base_bin: Some(fh_base.clone()),
+            foxhound_peak_bin: Some(fh_peak.clone()),
+            collie_base_bin: Some(co_base.clone()),
+            collie_peak_bin: Some(co_peak.clone()),
+            ..Baseline0Request::default()
+        };
+        let verified = verify_baseline_0_shipped_binaries(&valid, head, true)
+            .expect("four distinct valid musl binaries must pass publishable check");
+        assert!(verified.foxhound.base.is_some());
+        assert!(verified.foxhound.peak.is_some());
+        assert!(verified.collie.base.is_some());
+        assert!(verified.collie.peak.is_some());
+
+        // Cross-product binary reuse (passing Foxhound Base as Collie Base) fails closed.
+        let mut reused_product = valid;
+        reused_product.collie_base_bin = Some(fh_base);
+        let reuse_err = verify_baseline_0_shipped_binaries(&reused_product, head, true)
+            .expect_err("cross-product binary reuse must fail closed")
+            .to_string();
+        assert!(
+            reuse_err.contains("cross-product binary reuse"),
+            "expected cross-product binary reuse diagnostic, got: {reuse_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::foxhound_base("--foxhound-base-bin", |r: &mut Baseline0Request| r.foxhound_base_bin = None)]
+    #[case::foxhound_peak("--foxhound-peak-bin", |r: &mut Baseline0Request| r.foxhound_peak_bin = None)]
+    #[case::collie_base("--collie-base-bin", |r: &mut Baseline0Request| r.collie_base_bin = None)]
+    #[case::collie_peak("--collie-peak-bin", |r: &mut Baseline0Request| r.collie_peak_bin = None)]
+    fn verify_baseline_0_shipped_binaries_fails_closed_when_split_flag_missing(
+        #[case] missing_flag: &str,
+        #[case] clear_flag: fn(&mut Baseline0Request),
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let mut req = Baseline0Request {
+            foxhound_base_bin: Some(write_musl_stub(
+                dir.path(),
+                "foxhound-base",
+                "fh-base",
+                head,
+                false,
+            )),
+            foxhound_peak_bin: Some(write_musl_stub(
+                dir.path(),
+                "foxhound-peak",
+                "fh-peak",
+                head,
+                true,
+            )),
+            collie_base_bin: Some(write_musl_stub(
+                dir.path(),
+                "collie-base",
+                "co-base",
+                head,
+                false,
+            )),
+            collie_peak_bin: Some(write_musl_stub(
+                dir.path(),
+                "collie-peak",
+                "co-peak",
+                head,
+                true,
+            )),
+            ..Baseline0Request::default()
+        };
+        clear_flag(&mut req);
+        let err = verify_baseline_0_shipped_binaries(&req, head, true)
+            .expect_err("missing shipped binary must fail closed in publishable mode")
+            .to_string();
+        assert!(
+            err.contains(missing_flag),
+            "expected `{missing_flag}` in diagnostic, got: {err}"
+        );
+    }
 }

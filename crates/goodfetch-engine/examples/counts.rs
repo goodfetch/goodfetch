@@ -347,8 +347,8 @@ fn run_messages(
     if cell.carriage == Carriage::HttpRpc {
         assert_eq!(
             sent.outgoing,
-            TRAFFIC.small + TRAFFIC.large + 2 * TRAFFIC.plugin + 2,
-            "every POST /v1/rpc request answered"
+            TRAFFIC.http_rpc_requests(),
+            "every HTTP RPC request answered"
         );
         assert!(sent.events >= 2, "GET /v1/events streamed the Run's events");
         return sent;
@@ -438,7 +438,7 @@ fn run(cell: &'static Cell, planted: Option<&str>, fast: bool) -> Counted {
             .as_ref(),
     );
     let (incoming_messages, requests) = if cell.carriage == Carriage::HttpRpc {
-        let count_http = count(TRAFFIC.small + TRAFFIC.large + 2);
+        let count_http = count(TRAFFIC.http_rpc_requests());
         (count_http, count_http)
     } else {
         (count(TRAFFIC.incoming()), count(TRAFFIC.requests()))

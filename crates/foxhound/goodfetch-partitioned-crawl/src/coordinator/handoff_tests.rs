@@ -58,15 +58,16 @@ use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{ArchivedPartition, PartitionedCrawlRecord};
 use crate::sync::Mutex;
 
-type ExtFn = Box<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>;
-type RpcFn = Box<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>;
+/// Runs when the caller polls its request, so a script can act while the
+/// caller waits for this answer.
+type Answer = Arc<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>;
 
 pub(super) struct ScriptedPeer {
     member: String,
     eligible: Vec<MemberRoute>,
-    on_extension: ExtFn,
-    on_lead_extension: ExtFn,
-    on_rpc: RpcFn,
+    on_extension: Answer,
+    on_lead_extension: Answer,
+    on_rpc: Answer,
 }
 
 impl ScriptedPeer {
@@ -92,9 +93,9 @@ impl ScriptedPeer {
         Self {
             member: member.to_owned(),
             eligible: Vec::new(),
-            on_extension: Box::new(on_extension),
-            on_lead_extension: Box::new(on_lead_extension),
-            on_rpc: Box::new(on_rpc),
+            on_extension: Arc::new(on_extension),
+            on_lead_extension: Arc::new(on_lead_extension),
+            on_rpc: Arc::new(on_rpc),
         }
     }
 
@@ -169,8 +170,8 @@ impl GroupPeer for ScriptedPeer {
         extension_method: String,
         payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        let result = (self.on_lead_extension)(&extension_method, &payload);
-        Box::pin(async move { result })
+        let answer = Arc::clone(&self.on_lead_extension);
+        Box::pin(async move { answer(&extension_method, &payload) })
     }
 
     fn call_member_extension(
@@ -180,8 +181,8 @@ impl GroupPeer for ScriptedPeer {
         extension_method: String,
         payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        let result = (self.on_extension)(&extension_method, &payload);
-        Box::pin(async move { result })
+        let answer = Arc::clone(&self.on_extension);
+        Box::pin(async move { answer(&extension_method, &payload) })
     }
 
     fn call_member_rpc(
@@ -191,8 +192,8 @@ impl GroupPeer for ScriptedPeer {
         method: String,
         params: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
-        let result = (self.on_rpc)(&method, &params);
-        Box::pin(async move { result })
+        let answer = Arc::clone(&self.on_rpc);
+        Box::pin(async move { answer(&method, &params) })
     }
 }
 

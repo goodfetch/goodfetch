@@ -150,7 +150,19 @@ struct ForwarderHandleState {
     recovering: bool,
     closed: bool,
     failure: Option<ForwarderFailure>,
+    rejected: RejectedLinks,
     overflow_inbox: VecDeque<ForwardedItem>,
+}
+
+/// Links refused after admission closed. The worker never held them, so they
+/// are counted apart from its own outcome.
+#[derive(Debug, Default)]
+struct RejectedLinks {
+    count: usize,
+    domains: BTreeSet<String>,
+    /// One task reports the running total, so the Lead, which keeps the
+    /// latest report, never ends on an older one.
+    publishing: bool,
 }
 
 #[derive(Debug)]
@@ -257,7 +269,7 @@ impl ForwarderHandle {
                 Some(self.overflow_error(guard.queued_items, domains.clone()))
             }
             Some(ForwarderFailure::Recorded(record)) => Some(record.clone()),
-            None => None,
+            None => self.rejected_record(&guard.rejected),
         }
     }
 
@@ -306,56 +318,75 @@ impl ForwarderHandle {
         }
     }
 
-    fn report_rejected_batch(&self, record: ForwardingIncompleteRecord) {
+    fn rejected_record(&self, rejected: &RejectedLinks) -> Option<ForwardingIncompleteRecord> {
+        let count = rejected.count;
+        (count > 0).then(|| {
+            self.build_incomplete_record(
+                ForwardingIncompleteReason::ForwarderClosed,
+                format!("forwarder closed before {count} link(s) could be queued"),
+                count,
+                rejected.domains.clone(),
+            )
+        })
+    }
+
+    /// Counts `items` as refused. Returns whether the caller has to start the
+    /// task that reports the total: a running one picks the new total up.
+    fn note_rejected(guard: &mut ForwarderHandleState, items: &[ForwardedItem]) -> bool {
+        let rejected = &mut guard.rejected;
+        rejected.count = rejected.count.saturating_add(items.len());
+        rejected
+            .domains
+            .extend(items.iter().map(|item| item.domain_key.clone()));
+        !std::mem::replace(&mut rejected.publishing, true)
+    }
+
+    /// The total to report after `published` links, or `None` once the Lead
+    /// has the latest one and this task can end.
+    fn next_rejected_total(&self, published: &mut usize) -> Option<ForwardingIncompleteRecord> {
+        let mut guard = self.state.lock();
+        if guard.rejected.count == *published {
+            guard.rejected.publishing = false;
+            return None;
+        }
+        *published = guard.rejected.count;
+        self.rejected_record(&guard.rejected)
+    }
+
+    fn publish_rejected(self: &Arc<Self>) {
         let Some(reporter) = &self.late_reporter else {
             return;
         };
         if reporter.starter.is_cancelled() {
+            // `publishing` stays set: no report can start from here on, and
+            // `terminal_error` still counts every refused link.
             tracing::warn!(crawl_id = %self.crawl_id, "forwarding failed after engine shutdown");
             return;
         }
-        let crawl_id = self.crawl_id.clone();
+        let handle = Arc::clone(self);
         let state = reporter.state.upgrade();
         let peer = reporter.peer.upgrade();
         // `forward` also runs on blocking threads outside the runtime.
         let _entered = reporter.runtime.enter();
         reporter.starter.spawn(async move {
-            report_terminal(&crawl_id, peer.as_ref(), state.as_ref(), record).await;
+            let mut published = 0;
+            while let Some(record) = handle.next_rejected_total(&mut published) {
+                report_terminal(&handle.crawl_id, peer.as_ref(), state.as_ref(), record).await;
+            }
         });
     }
 
-    fn rejected_batch(
-        &self,
-        guard: &mut ForwarderHandleState,
-        items: &[ForwardedItem],
-    ) -> Option<ForwardingIncompleteRecord> {
-        if guard.failure.is_some() {
-            return None;
-        }
-        let record = self.build_incomplete_record(
-            ForwardingIncompleteReason::ForwarderClosed,
-            format!(
-                "forwarder closed before {} link(s) could be queued",
-                items.len()
-            ),
-            items.len(),
-            items.iter().map(|item| item.domain_key.clone()).collect(),
-        );
-        guard.failure = Some(ForwarderFailure::Recorded(record.clone()));
-        Some(record)
-    }
-
-    fn try_begin_enqueue(&self, items: &[ForwardedItem]) -> bool {
-        let newly_recorded = {
+    fn try_begin_enqueue(self: &Arc<Self>, items: &[ForwardedItem]) -> bool {
+        let start_report = {
             let mut guard = self.state.lock();
             if !guard.closed {
                 guard.queued_items = guard.queued_items.saturating_add(items.len());
                 return true;
             }
-            self.rejected_batch(&mut guard, items)
+            Self::note_rejected(&mut guard, items)
         };
-        if let Some(record) = newly_recorded {
-            self.report_rejected_batch(record);
+        if start_report {
+            self.publish_rejected();
         }
         false
     }
@@ -393,7 +424,7 @@ impl ForwarderHandle {
         )
     }
 
-    fn push_overflow_inbox(&self, items: Vec<ForwardedItem>) {
+    fn push_overflow_inbox(self: &Arc<Self>, items: Vec<ForwardedItem>) {
         let mut guard = self.state.lock();
         if guard.closed {
             drop(guard);
@@ -424,17 +455,17 @@ impl ForwarderHandle {
         self.overflow_notify.notify_one();
     }
 
-    fn fail_closed_post_exit(&self, items: &[ForwardedItem]) {
-        let newly_recorded = {
+    fn fail_closed_post_exit(self: &Arc<Self>, items: &[ForwardedItem]) {
+        let start_report = {
             let mut guard = self.state.lock();
             guard.closed = true;
             // Undo only this producer's provisional admission. The worker may
             // still be draining earlier sends or writing a replacement outbox.
             guard.queued_items = guard.queued_items.saturating_sub(items.len());
-            self.rejected_batch(&mut guard, items)
+            Self::note_rejected(&mut guard, items)
         };
-        if let Some(record) = newly_recorded {
-            self.report_rejected_batch(record);
+        if start_report {
+            self.publish_rejected();
         }
     }
 
@@ -467,8 +498,8 @@ impl ForwarderHandle {
         let mut guard = self.state.lock();
         guard.recovering = false;
         guard.queued_items = 0;
-        // A rejected sender reports ForwarderClosed separately. The worker
-        // publishes the outcome for the links it accepted.
+        // Refused links are counted and reported apart, as ForwarderClosed.
+        // The worker publishes the outcome for the links it accepted.
         guard.failure = Some(ForwarderFailure::Recorded(record.clone()));
     }
 
@@ -3509,13 +3540,14 @@ mod tests {
         }
         let reason = ForwardingIncompleteReason::ForwarderClosed;
         assert_eq!(handle.pending_count(), 0);
-        assert_incomplete(&handle.terminal_error().unwrap(), reason, 3, "beta.test");
-        router.forward(forwarded_items(2, "ignored.test", 1));
+        assert_incomplete(&handle.terminal_error().unwrap(), reason, 3, &["beta.test"]);
+        router.forward(forwarded_items(2, "later.test", 1));
         runtime.block_on(async {
             owner.wait().await;
             assert_eq!(handle.pending_count(), 0);
-            assert_incomplete(&handle.terminal_error().unwrap(), reason, 3, "beta.test");
-            assert_single_report(&fixture.reports, reason, 3, "beta.test");
+            let domains = ["beta.test", "later.test"];
+            assert_incomplete(&handle.terminal_error().unwrap(), reason, 5, &domains);
+            assert_single_report(&fixture.reports, reason, 5, &domains);
             fixture.store_owner.stop().await;
         });
     }
@@ -3632,28 +3664,38 @@ mod tests {
         actual: &ForwardingIncompleteRecord,
         reason: ForwardingIncompleteReason,
         count: u64,
-        domain: &str,
+        domains: &[&str],
     ) {
         assert_eq!(actual.code, PARTITION_FORWARD_INCOMPLETE.name);
         assert_eq!(actual.reason, reason);
         assert_eq!(actual.source_partition, 0);
         assert_eq!(actual.source_run_id.as_str(), "stop-p0");
         assert_eq!(actual.undelivered_count, count);
-        assert_eq!(actual.domains, [domain]);
+        assert_eq!(actual.domains, domains);
+    }
+
+    /// Every record the Lead received, in order.
+    fn reported(reports: &Mutex<Vec<Value>>) -> Vec<ForwardingIncompleteRecord> {
+        let reports = reports.lock();
+        reports
+            .iter()
+            .map(|report| {
+                let report: ReportIncompleteForwardRequest =
+                    serde_json::from_value(report.clone()).unwrap();
+                assert_eq!(report.crawl_id.as_str(), "stop");
+                report.record
+            })
+            .collect()
     }
 
     fn assert_single_report(
         reports: &Mutex<Vec<Value>>,
         reason: ForwardingIncompleteReason,
         count: u64,
-        domain: &str,
+        domains: &[&str],
     ) {
-        let reports = reports.lock();
-        assert_eq!(reports.len(), 1);
-        let report: ReportIncompleteForwardRequest =
-            serde_json::from_value(reports[0].clone()).unwrap();
-        assert_eq!(report.crawl_id.as_str(), "stop");
-        assert_incomplete(&report.record, reason, count, domain);
+        let [report] = reported(reports).try_into().unwrap();
+        assert_incomplete(&report, reason, count, domains);
     }
 
     #[rstest::rstest]
@@ -3695,7 +3737,8 @@ mod tests {
         router.forward(forwarded_items(2, "beta.test", 1));
         router.forward(forwarded_items(4, "gamma.test", 1));
         let reason = ForwardingIncompleteReason::ForwarderClosed;
-        assert_incomplete(&handle.terminal_error().unwrap(), reason, 2, "beta.test");
+        let domains = ["beta.test", "gamma.test"];
+        assert_incomplete(&handle.terminal_error().unwrap(), reason, 6, &domains);
         assert_eq!(handle.pending_count(), 0);
         runtime.block_on(async {
             owner.wait().await;
@@ -3707,10 +3750,10 @@ mod tests {
                 assert_eq!(actual, fixture.original);
                 assert_eq!(failures.len(), stored_reports);
                 for failure in failures {
-                    assert_incomplete(&failure, reason, 2, "beta.test");
+                    assert_incomplete(&failure, reason, 6, &domains);
                 }
             }
-            assert_single_report(&fixture.reports, reason, 2, "beta.test");
+            assert_single_report(&fixture.reports, reason, 6, &domains);
             fixture.store_owner.stop().await;
         });
         drop(fixture.peer);
@@ -3798,8 +3841,11 @@ mod tests {
             assert_eq!(during_write, (1, None));
             assert_recovered_links(&env, &fixture.store_owner, 1).await;
             let reason = ForwardingIncompleteReason::ForwarderClosed;
-            assert_incomplete(&handle.terminal_error().unwrap(), reason, 2, "late.test");
-            assert_single_report(&fixture.reports, reason, 2, "late.test");
+            let refused = handle.terminal_error().unwrap();
+            assert_incomplete(&refused, reason, 5, &["late.test", "later.test"]);
+            // The producer runs on its own thread, so the first report may
+            // leave before its second batch. The last one has the total.
+            assert_eq!(reported(&fixture.reports).last(), Some(&refused));
             fixture.store_owner.stop().await;
         });
     }
@@ -3948,24 +3994,25 @@ mod tests {
         assert_recovered_links(&env, &fixture.store_owner, 2).await;
         fixture.store_owner.stop().await;
         let reason = ForwardingIncompleteReason::OutboxSpillFailed;
-        assert_incomplete(&handle.terminal_error().unwrap(), reason, 3, "beta.test");
-        assert_single_report(&fixture.reports, reason, 3, "beta.test");
+        assert_incomplete(&handle.terminal_error().unwrap(), reason, 3, &["beta.test"]);
+        assert_single_report(&fixture.reports, reason, 3, &["beta.test"]);
     }
 
-    /// Runs a successor to its exit. It keeps every link on disk and loads
-    /// one batch at a time, so a link behind the first batch is still
-    /// spilled when the owner acknowledges that batch.
-    async fn run_successor(
+    /// A successor keeps every link on disk and loads one batch at a time, so
+    /// a link behind the first batch is still spilled when the owner
+    /// acknowledges that batch.
+    fn prepare_successor(
         env: &TestEnv,
-        owner: &TaskOwner,
+        owner: &TaskStarter,
         state: &Arc<State>,
         peer: &Arc<dyn GroupPeer>,
-        previous_exit: watch::Receiver<bool>,
-    ) -> Arc<ForwarderHandle> {
+    ) -> PreparedForwarder {
         let target = stopping_target(env);
         let mut map = (**target.map.read()).clone();
-        map.domain_overrides.insert("gamma.test".to_owned(), 1);
-        let successor = prepare_forwarder(
+        for domain in ["gamma.test", "delta.test", "epsilon.test", "zeta.test"] {
+            map.domain_overrides.insert(domain.to_owned(), 1);
+        }
+        prepare_forwarder(
             ForwarderTarget {
                 map: Arc::new(RwLock::new(Arc::new(map))),
                 durability: ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0),
@@ -3973,13 +4020,32 @@ mod tests {
             },
             Arc::clone(state),
             Arc::clone(peer),
-            TaskStarter::clone(owner),
+            owner.clone(),
             Clock::system(),
-        );
+        )
+    }
+
+    /// Runs a successor to its exit.
+    async fn run_successor(
+        env: &TestEnv,
+        owner: &TaskOwner,
+        state: &Arc<State>,
+        peer: &Arc<dyn GroupPeer>,
+        previous_exit: watch::Receiver<bool>,
+    ) -> Arc<ForwarderHandle> {
+        let successor = prepare_successor(env, owner, state, peer);
         let handle = Arc::clone(successor.handle());
         successor.spawn(Some(previous_exit));
         owner.wait().await;
         handle
+    }
+
+    async fn edit_outbox(env: &TestEnv, owner: &TaskStarter, sql: &'static str) {
+        let path = env.folder().join(FORWARD_OUTBOX_FILE);
+        owner
+            .blocking_threads()
+            .run(move || Connection::open(path).unwrap().execute_batch(sql).unwrap())
+            .await;
     }
 
     /// Links a successor would load from the outbox, whether or not their
@@ -4021,8 +4087,8 @@ mod tests {
             .terminal_error()
             .expect("forwarding ended incomplete");
         let reason = ForwardingIncompleteReason::OutboxSpillFailed;
-        assert_incomplete(&failure, reason, 1, "gamma.test");
-        assert_single_report(&fixture.reports, reason, 1, "gamma.test");
+        assert_incomplete(&failure, reason, 1, &["gamma.test"]);
+        assert_single_report(&fixture.reports, reason, 1, &["gamma.test"]);
         let persisted = load_record(&fixture.store, &fixture.original.crawl_id)
             .await
             .unwrap()
@@ -4077,16 +4143,7 @@ mod tests {
         let reports = Arc::clone(&fixture.reports);
         let peer = deduplicating_owner("part-0", Arc::clone(&exchanges), reports);
         let stopped = run_successor(&env, &owner, &fixture.state, &peer, exited).await;
-        let path = env.folder().join(FORWARD_OUTBOX_FILE);
-        owner
-            .blocking_threads()
-            .run(move || {
-                Connection::open(path)
-                    .unwrap()
-                    .execute_batch("DROP TRIGGER refuse_delete")
-                    .unwrap();
-            })
-            .await;
+        edit_outbox(&env, &owner, "DROP TRIGGER refuse_delete").await;
 
         let exited = stopped.cancel_for_replacement();
         let handle = run_successor(&env, &owner, &fixture.state, &peer, exited).await;
@@ -4096,6 +4153,82 @@ mod tests {
         assert_eq!(*exchanges.lock(), [(64, 64), (64, 0), (1, 1)]);
         assert_eq!(handle.terminal_error(), None);
         assert_eq!(recoverable_links(&env, &fixture.store_owner).await, 0);
+        fixture.store_owner.stop().await;
+    }
+
+    /// What happens while a caller waits for the peer's first answer, set
+    /// once the forwarder it acts on exists.
+    type Interruption = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    fn interrupt(interruption: &Interruption) {
+        let act = interruption.lock().take();
+        if let Some(act) = act {
+            act();
+        }
+    }
+
+    /// Accepts every link it is offered and every report.
+    fn interrupted_peer(
+        interruption: &Interruption,
+        reports: &Arc<Mutex<Vec<Value>>>,
+    ) -> Arc<dyn GroupPeer> {
+        let (delivering, reporting) = (Arc::clone(interruption), Arc::clone(interruption));
+        let reports = Arc::clone(reports);
+        Arc::new(ScriptedPeer::with_lead(
+            "part-0",
+            move |method, payload| {
+                assert_eq!(method, PEER_FORWARD_LINKS);
+                interrupt(&delivering);
+                let request: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                Ok(serde_json::to_value(ForwardLinksResponse {
+                    accepted: request.links.len(),
+                    rerouted: 0,
+                    credits_granted: request.credits_requested,
+                    current_map_epoch: request.partition_map_epoch,
+                })
+                .unwrap())
+            },
+            move |method, payload| {
+                assert_eq!(method, PEER_REPORT_INCOMPLETE_FORWARD);
+                interrupt(&reporting);
+                reports.lock().push(payload.clone());
+                Ok(json!({ "ok": true }))
+            },
+            |_, _| unreachable!("forwarding uses only peer extensions"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn links_refused_while_a_report_is_sent_raise_the_reported_total() {
+        use crate::store::load_record;
+
+        let env = TestEnv::new();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let fixture = stopping_forwarder(&env, &owner).await;
+        let interruption = Interruption::default();
+        let peer = interrupted_peer(&interruption, &fixture.reports);
+        let closed = prepare_successor(&env, &owner, &fixture.state, &peer);
+        let router = Arc::clone(closed.router());
+        let late = Arc::clone(&router);
+        *interruption.lock() = Some(Box::new(move || {
+            late.forward(forwarded_items(2, "gamma.test", 1));
+        }));
+        drop(closed);
+
+        router.forward(forwarded_items(3, "beta.test", 1));
+        owner.wait().await;
+
+        // The Lead replaces its record of the same reason, so the second
+        // report has to cover the links of the first.
+        let reason = ForwardingIncompleteReason::ForwarderClosed;
+        let [first, second] = reported(&fixture.reports).try_into().unwrap();
+        assert_incomplete(&first, reason, 3, &["beta.test"]);
+        assert_incomplete(&second, reason, 5, &["beta.test", "gamma.test"]);
+        let persisted = load_record(&fixture.store, &fixture.original.crawl_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.incomplete_forwards, [second]);
         fixture.store_owner.stop().await;
     }
 
@@ -4189,13 +4322,13 @@ mod tests {
         exited.wait_for(|&done| done).await.unwrap();
         router.forward(forwarded_items(1, "late.test", 1));
         owner.wait().await;
-        assert_incomplete(
-            &handle.terminal_error().unwrap(),
-            reason,
-            expected,
-            "beta.test",
-        );
-        assert_single_report(&fixture.reports, reason, expected, "beta.test");
+        let settled = handle.terminal_error().unwrap();
+        assert_incomplete(&settled, reason, expected, &["beta.test"]);
+        // The refused link is in no record of the worker, which never held it.
+        let [first, second] = reported(&fixture.reports).try_into().unwrap();
+        assert_eq!(first, settled);
+        let refused = ForwardingIncompleteReason::ForwarderClosed;
+        assert_incomplete(&second, refused, 1, &["late.test"]);
         fixture.store_owner.stop().await;
     }
 

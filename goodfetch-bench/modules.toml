@@ -15,7 +15,7 @@ ablation = [
 ]
 adapter = ["backend", "collie_actions", "competitor", "container_pod", "platform", "types"]
 antibot_w8 = ["competitor", "types"]
-backend = ["identity", "types"]
+backend = ["chrome", "identity", "types"]
 baseline = [
     "ablation",
     "backend",

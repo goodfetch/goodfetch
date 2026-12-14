@@ -89,7 +89,10 @@ class AsyncSession(AsyncHandle):
 
 
 class AsyncPageKeyboard:
-    """The `keyboard` of a `page` (ADR 0099)."""
+    """The `keyboard` of a `page` (ADR 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     def __init__(self, host: AsyncHandleHost[models.PageId]) -> None:
         """Takes what it reaches its engine through; a program never constructs one."""
@@ -120,7 +123,10 @@ class AsyncPage(AsyncHandle):
 
     @property
     def keyboard(self) -> AsyncPageKeyboard:
-        """Its `keyboard`."""
+        """Its `keyboard`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._keyboard
 
     @property
@@ -266,7 +272,10 @@ class Session(Handle):
 
 
 class PageKeyboard:
-    """The `keyboard` of a `page` (ADR 0099)."""
+    """The `keyboard` of a `page` (ADR 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     def __init__(self, host: HandleHost[models.PageId]) -> None:
         """Takes what it reaches its engine through; a program never constructs one."""
@@ -297,7 +306,10 @@ class Page(Handle):
 
     @property
     def keyboard(self) -> PageKeyboard:
-        """Its `keyboard`."""
+        """Its `keyboard`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._keyboard
 
     @property

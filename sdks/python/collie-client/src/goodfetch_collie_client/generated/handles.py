@@ -323,6 +323,8 @@ class AsyncWebSocket:
     """What a `AsyncPage`'s `websocket` listener gets (ADR 0081). The page opened a WebSocket, whose frames and close follow as `web_socket.frame_sent`, `web_socket.frame_received` and `web_socket.close`. Sent, with those, on each `page.on` call that listens to `web_socket`.
 
     Its own events come on the `AsyncPage`'s `on` call that opened it, until that call ends.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     def __init__(self, payload: models.PageWebSocket, events: AsyncOpenedEvents) -> None:
@@ -332,12 +334,18 @@ class AsyncWebSocket:
 
     @property
     def url(self) -> str:
-        """Its URL."""
+        """Its URL.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._payload.url
 
     @property
     def web_socket_id(self) -> str:
-        """The browser's ID for the socket, which its events name."""
+        """The browser's ID for the socket, which its events name.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._payload.web_socket_id
 
     @overload
@@ -354,6 +362,8 @@ class AsyncWebSocket:
         - `close`: A page's WebSocket closed.
         - `framereceived`: A page's WebSocket received a message frame: its text, or a binary frame's bytes in Base64.
         - `framesent`: A page's WebSocket sent a message frame: its text, or a binary frame's bytes in Base64.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
         """
         listened, payload_name = _WEB_SOCKET_EVENTS[event]
         payload: type[BaseModel] = getattr(models, payload_name)
@@ -385,7 +395,10 @@ _ASYNC_PAGE_EVENTS_OPENS: dict[str, AsyncOpens[Any, Any]] = {
 
 
 class AsyncPageKeyboard:
-    """The `keyboard` of a `page` (ADR 0099)."""
+    """The `keyboard` of a `page` (ADR 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     def __init__(self, host: AsyncHandleHost[models.PageId]) -> None:
         """Takes what it reaches its engine through; a program never constructs one."""
@@ -439,7 +452,10 @@ class AsyncPageKeyboard:
 
 
 class AsyncPageMouse:
-    """The `mouse` of a `page` (ADR 0099)."""
+    """The `mouse` of a `page` (ADR 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     def __init__(self, host: AsyncHandleHost[models.PageId]) -> None:
         """Takes what it reaches its engine through; a program never constructs one."""
@@ -520,7 +536,10 @@ class AsyncPageMouse:
 
 
 class AsyncPageTouchscreen:
-    """The `touchscreen` of a `page` (ADR 0099)."""
+    """The `touchscreen` of a `page` (ADR 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     def __init__(self, host: AsyncHandleHost[models.PageId]) -> None:
         """Takes what it reaches its engine through; a program never constructs one."""
@@ -549,17 +568,26 @@ class AsyncPage(AsyncPageLocators):
 
     @property
     def keyboard(self) -> AsyncPageKeyboard:
-        """Its `keyboard`."""
+        """Its `keyboard`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._keyboard
 
     @property
     def mouse(self) -> AsyncPageMouse:
-        """Its `mouse`."""
+        """Its `mouse`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._mouse
 
     @property
     def touchscreen(self) -> AsyncPageTouchscreen:
-        """Its `touchscreen`."""
+        """Its `touchscreen`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._touchscreen
 
     @property
@@ -1617,6 +1645,8 @@ class WebSocket:
     """What a `Page`'s `websocket` listener gets (ADR 0081). The page opened a WebSocket, whose frames and close follow as `web_socket.frame_sent`, `web_socket.frame_received` and `web_socket.close`. Sent, with those, on each `page.on` call that listens to `web_socket`.
 
     Its own events come on the `Page`'s `on` call that opened it, until that call ends.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     def __init__(self, payload: models.PageWebSocket, events: OpenedEvents) -> None:
@@ -1626,12 +1656,18 @@ class WebSocket:
 
     @property
     def url(self) -> str:
-        """Its URL."""
+        """Its URL.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._payload.url
 
     @property
     def web_socket_id(self) -> str:
-        """The browser's ID for the socket, which its events name."""
+        """The browser's ID for the socket, which its events name.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._payload.web_socket_id
 
     @overload
@@ -1648,6 +1684,8 @@ class WebSocket:
         - `close`: A page's WebSocket closed.
         - `framereceived`: A page's WebSocket received a message frame: its text, or a binary frame's bytes in Base64.
         - `framesent`: A page's WebSocket sent a message frame: its text, or a binary frame's bytes in Base64.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
         """
         listened, payload_name = _WEB_SOCKET_EVENTS[event]
         payload: type[BaseModel] = getattr(models, payload_name)
@@ -1662,7 +1700,10 @@ _PAGE_EVENTS_OPENS: dict[str, Opens[Any, Any]] = {
 
 
 class PageKeyboard:
-    """The `keyboard` of a `page` (ADR 0099)."""
+    """The `keyboard` of a `page` (ADR 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     def __init__(self, host: HandleHost[models.PageId]) -> None:
         """Takes what it reaches its engine through; a program never constructs one."""
@@ -1716,7 +1757,10 @@ class PageKeyboard:
 
 
 class PageMouse:
-    """The `mouse` of a `page` (ADR 0099)."""
+    """The `mouse` of a `page` (ADR 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     def __init__(self, host: HandleHost[models.PageId]) -> None:
         """Takes what it reaches its engine through; a program never constructs one."""
@@ -1797,7 +1841,10 @@ class PageMouse:
 
 
 class PageTouchscreen:
-    """The `touchscreen` of a `page` (ADR 0099)."""
+    """The `touchscreen` of a `page` (ADR 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     def __init__(self, host: HandleHost[models.PageId]) -> None:
         """Takes what it reaches its engine through; a program never constructs one."""
@@ -1826,17 +1873,26 @@ class Page(PageLocators):
 
     @property
     def keyboard(self) -> PageKeyboard:
-        """Its `keyboard`."""
+        """Its `keyboard`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._keyboard
 
     @property
     def mouse(self) -> PageMouse:
-        """Its `mouse`."""
+        """Its `mouse`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._mouse
 
     @property
     def touchscreen(self) -> PageTouchscreen:
-        """Its `touchscreen`."""
+        """Its `touchscreen`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
         return self._touchscreen
 
     @property

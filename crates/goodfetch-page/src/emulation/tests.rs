@@ -42,7 +42,7 @@ fn source(value: Value) -> SessionSource {
 
 /// Covers: story:5-59, setting:browser.viewport, setting:browser.has_touch
 #[test]
-fn defaults_match_spec_578_and_require_no_device_metrics_override_on_open() {
+fn defaults_match_spec_578_and_require_device_metrics_override_on_open() {
     let own = Values::default();
     let run = resolve_run(json!({}), json!({}));
     let settings = SessionSettings::new(&own, Some(&run));
@@ -50,7 +50,7 @@ fn defaults_match_spec_578_and_require_no_device_metrics_override_on_open() {
 
     assert_eq!(plan, SessionEmulation::default());
     assert_eq!(plan.viewport, Some(Viewport::DEFAULT));
-    assert!(!plan.needs_device_metrics_on_open());
+    assert!(plan.needs_device_metrics_on_open());
 }
 
 /// Covers: story:5-59, setting:browser.viewport, setting:browser.device_scale_factor, setting:browser.color_scheme, setting:browser.java_script_enabled, setting:browser.geolocation, setting:browser.has_touch, setting:browser.is_mobile, setting:network.throttle
@@ -138,6 +138,7 @@ fn null_viewport_is_refused_headless_and_allowed_headful() {
     let plan = resolve(&headful_settings, None, None, BrowserFamily::Chromium).unwrap();
     assert_eq!(plan.viewport, None);
     assert_eq!(plan.mode, SessionMode::Headful);
+    assert!(!plan.needs_device_metrics_on_open());
 }
 
 /// Covers: story:5-59, setting:browser.locale, setting:browser.timezone_id

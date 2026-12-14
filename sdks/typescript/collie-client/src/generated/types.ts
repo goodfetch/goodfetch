@@ -4,6 +4,8 @@
  * The network error an aborted request reports to its page, under
  * Playwright's names.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AbortReason".
  */
@@ -24,6 +26,8 @@ export type AbortReason =
   | "failed";
 /**
  * Who an entry's event was done by.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Actor".
@@ -80,6 +84,8 @@ export type PointInTime = Date;
 /**
  * A cookie's `SameSite` attribute (`strict`, `lax`, or `none`).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CookieSameSite".
  */
@@ -108,6 +114,8 @@ export type IpFamily = "ipv4" | "ipv6";
 /**
  * What set the Memory allowance: the tightest of them (ADR 0040).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AllowanceSource".
  */
@@ -128,6 +136,8 @@ export type PeriodLength = "day" | "week" | "month";
 export type LimitSetter = "person" | "managed_policy" | "client";
 /**
  * WAI-ARIA 1.2 role accepted by `getByRole` (ADR 0085, Playwright 1.64.1).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AriaRole".
@@ -217,6 +227,8 @@ export type AriaRole =
   | "treeitem";
 /**
  * The mode of an accessibility snapshot (ADR 0091).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AriaSnapshotMode".
@@ -324,6 +336,8 @@ export type ProductVersion = string;
 /**
  * The format, with its default options.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Asked".
  */
@@ -389,6 +403,8 @@ export type BlockCause2 =
   "challenge" | "captcha" | "rate_limit" | "ip_block" | "payment_required" | "consent_required" | (string & {});
 /**
  * A browser family, as ADR 0056 names them.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "BrowserName".
@@ -456,6 +472,8 @@ export type SandboxEnvironment =
 /**
  * What `cache.verify` found wrong with a body file.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CacheBodyProblem".
  */
@@ -502,6 +520,8 @@ export type RequestId = number | string;
 /**
  * What a Run does with the Response recording its start names (ADR 0105).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RecordingMode".
  */
@@ -509,12 +529,16 @@ export type RecordingMode = "replay" | "record";
 /**
  * An opaque text a Run is tagged with (ADR 0036).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Tag".
  */
 export type Tag = string;
 /**
  * A Run's tags, in the order given.
+ *
+ * @experimental
  *
  * @maxItems 16
  *
@@ -525,6 +549,8 @@ export type Tags = Tag[];
 /**
  * What a code-free catalog run does (ADR 0036): its verbs come from the
  * catalog, so nothing in the program serves it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CatalogTarget".
@@ -585,12 +611,16 @@ export type CatalogTarget =
 /**
  * A lending endpoint opened on a page via `page.lend`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpEndpointId".
  */
 export type CdpEndpointId = string;
 /**
  * A raw CDP session opened on a page via `page.new_cdp_session`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpSessionId".
@@ -665,6 +695,8 @@ export type Claim = "done" | "gave_up" | (string & {});
 /**
  * A mouse button.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MouseButton".
  */
@@ -676,6 +708,8 @@ export type MouseButton = "left" | "right" | "middle";
  * normalized case-insensitive substrings by default unless `exact` is `true`
  * (except `test_id`, which matches the configured `locator.test_id_attribute`
  * value exactly unless given a regex).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorBy".
@@ -795,12 +829,16 @@ export type LocatorBy =
  * either a string (matched as a case-insensitive substring after whitespace
  * normalization) or a regular expression.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorText".
  */
 export type LocatorText = string | LocatorRegex;
 /**
  * One composition step in a locator chain (ADR 0085).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorStep".
@@ -868,6 +906,8 @@ export type LocatorStep =
  * Whether a Run's results cover everything in its scope (ADRs 0005 and
  * 0029).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Completeness".
  */
@@ -881,6 +921,8 @@ export type Completeness = "complete" | "incomplete" | "unverified";
 export type RunOrigin = "argument" | "settings" | "flag" | "form" | "registered";
 /**
  * A capability's outcome (ADR 0033).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Outcome".
@@ -896,6 +938,8 @@ export type Outcome = "proved" | "unproved" | "failed";
 export type OverloadedBound = "pending_calls" | "queued_write_bytes";
 /**
  * A social network whose profiles the page links to.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SocialNetwork".
@@ -1031,12 +1075,16 @@ export type WaitedFor = string;
 /**
  * The rows a list declares: a count, or `unknown` for `-1`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Declared".
  */
 export type Declared = number | "unknown";
 /**
  * A dialog's kind, as Playwright's `dialog.type()` names it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DialogType".
@@ -1052,6 +1100,8 @@ export type DialogId = string;
 /**
  * A Download of a Run, named by the engine when it keeps its file:
  * `<run_id>.download-<position>`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DownloadId".
@@ -1080,6 +1130,8 @@ export type EdgeRuntime = "cloudflare_workers" | "vercel_edge" | "vercel_functio
 /**
  * How an Effect's body ended.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EffectOutcome".
  */
@@ -1103,6 +1155,8 @@ export type EffectOutcome =
 /**
  * What `effect.close` answers: how the engine judged the body by what it
  * sent for it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EffectClosed".
@@ -1136,6 +1190,8 @@ export type EffectClosed =
     };
 /**
  * What `effect.open` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EffectOpened".
@@ -1188,6 +1244,8 @@ export type EgressRule = "domain_policy" | "private_address" | "scheme";
 /**
  * A state of the element a locator matches (Playwright's `waitFor`).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ElementState".
  */
@@ -1215,6 +1273,8 @@ export type EngineInstance = string;
 export type PanicEnded = "call" | "attempt" | "page" | "session" | "browser" | "run" | "connection" | "engine";
 /**
  * The engine's step that raised a Human pause.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EngineStep".
@@ -1300,6 +1360,8 @@ export type NotAddedReason =
 /**
  * Where a page function runs (ADR 0085).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "World".
  */
@@ -1315,6 +1377,8 @@ export type Position = number;
  * What finds a field's element, named by `kind`: a CSS selector or an
  * `XPath` expression, each read alike on every tier, a page a fetch tier
  * serves from its document reading it as a browser reads it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FieldLocator".
@@ -1344,6 +1408,8 @@ export type FieldLocator =
  * forms: a number in its digits, separators and grouping, a date or a
  * date and time in one of its short, medium or long forms with a
  * four-digit year; any other text is not a value.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FieldTransform".
@@ -1395,12 +1461,16 @@ export type Form = "typescript" | "python" | "rust" | "cli" | "tool" | "catalog"
 /**
  * The `html` format of a request: `true`, or its options.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "HtmlFormat".
  */
 export type HtmlFormat = Asked | HtmlOptions;
 /**
  * Which of the page's HTML an `html` format holds.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "HtmlKind".
@@ -1409,12 +1479,16 @@ export type HtmlKind = "raw" | "cleaned" | "main";
 /**
  * The `markdown` format of a request: `true`, or its options.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MarkdownFormat".
  */
 export type MarkdownFormat = Asked | MarkdownOptions;
 /**
  * How much of the page a Markdown format holds.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MarkdownContent".
@@ -1478,12 +1552,16 @@ export type ScheduleId = string;
  * When a navigation answers, by the state its document reached
  * (Playwright's `waitUntil`).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WaitUntil".
  */
 export type WaitUntil = "commit" | "domcontentloaded" | "load";
 /**
  * How loaded the engine is, as its governor judges it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GovernorLevel".
@@ -1559,6 +1637,8 @@ export type HttpMethod = string;
 /**
  * Who raised a Human pause.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PauseOrigin".
  */
@@ -1576,6 +1656,8 @@ export type PauseOrigin =
 /**
  * What ended a Human pause that succeeded (ADR 0092).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PauseResolvedBy".
  */
@@ -1584,12 +1666,16 @@ export type PauseResolvedBy = "condition" | "person";
  * A proxy kind, the pool a Session's proxy is drawn from (ADR 0021), in
  * the order of the proxy tiers, cheapest first.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ProxyKind".
  */
 export type ProxyKind = "datacenter" | "isp" | "residential" | "mobile";
 /**
  * Where a Session's login comes from (ADR 0056): exactly one kind.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionSource".
@@ -1717,6 +1803,8 @@ export type SessionSource =
 /**
  * The format of a `state_file`, detected when left out.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StateFileFormat".
  */
@@ -1738,6 +1826,8 @@ export type StateFileFormat = "storage_state" | "cookies_txt" | "cdp_cookies" | 
  * - `code`: A Code source, which reads a one-time code for a login.
  * - `notification`: A Notification channel.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginKindName".
  */
@@ -1758,6 +1848,8 @@ export type PluginKindName =
  * Where a Plugin comes from, which sets whether it loads by default (ADRs
  * 0033 and 0035).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Origin".
  */
@@ -1772,6 +1864,8 @@ export type IndexRefusalReason = "bad_signature" | "untrusted_signer" | "stale" 
 /**
  * What a process Plugin may reach on the network (ADR 0033), derived from
  * its kinds rather than chosen: see [`NetworkLevel::allowed_for`].
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NetworkLevel".
@@ -1788,12 +1882,16 @@ export type JudgedBy = "page_check" | "built_in";
 /**
  * Bytes the Key-value store keeps, in Base64 (RFC 4648, with padding).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreContent".
  */
 export type KeyValueStoreContent = string;
 /**
  * Where a Run is (ADR 0029).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Lifecycle".
@@ -1808,6 +1906,8 @@ export type Lifecycle = "running" | "stopped" | "finished" | "failed";
 export type LimitSetting = "network.max_body_size" | "network.max_decompression_ratio" | "network.max_json_depth";
 /**
  * What the engine that read a Limit makes of it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LimitStanding".
@@ -1856,12 +1956,16 @@ export type UrlMatcher =
  * - `end_of_list`: `idle_steps` steps in a row brought no new key.
  * - `max_rows`: It kept `max_rows` rows.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ListEnded".
  */
 export type ListEnded = "end_of_list" | "max_rows" | (string & {});
 /**
  * A state the page's document reaches (Playwright's `LoadState`).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LoadState".
@@ -1892,12 +1996,16 @@ export type RecoveryStep = "refresh" | "reimport" | "login" | "agent" | "human_p
 /**
  * Whether the extractor found the document's main content.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MainContent".
  */
 export type MainContent = "found" | "none";
 /**
  * Whether a media source plays video or audio.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MediaKind".
@@ -1906,12 +2014,16 @@ export type MediaKind = "video" | "audio";
 /**
  * The value of a microdata property: text, or an item of its own.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MicrodataValue".
  */
 export type MicrodataValue = string | MicrodataItem;
 /**
  * A duration, in milliseconds.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Milliseconds".
@@ -1940,6 +2052,8 @@ export type NameResolver = "engine" | "system";
 /**
  * What `needs_you.changed` carries: one change of the list.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouChange".
  */
@@ -1964,6 +2078,8 @@ export type NeedsYouChange =
     };
 /**
  * Why an item left the list.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouRemoval".
@@ -1991,6 +2107,8 @@ export type NotAllowedReason = "not_allowed" | "denied" | "digest";
 export type Verdict = "verified" | "rejected" | "needs_review" | (string & {});
 /**
  * Why a call that ends a Run did nothing (ADR 0102's G1).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NothingDone".
@@ -2026,6 +2144,8 @@ export type NotificationData = FullNotification | ThinNotification;
  * A table of the Operator policy: what it sets, what it sets and locks, and
  * its caps.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PolicyTable".
  */
@@ -2033,6 +2153,8 @@ export type PolicyTable = "settings" | "lock" | "cap";
 /**
  * A page's event a program listens to, by its words (ADR 0099): each
  * SDK joins them as Playwright spells the event, such as `pageerror`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageEventName".
@@ -2053,6 +2175,8 @@ export type PageEventName =
 /**
  * One named field (ADR 0147): a value field, a list or rows.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageField".
  */
@@ -2067,6 +2191,8 @@ export type PageHandler = "route" | "dialog";
 /**
  * A person's answer to a waiting Human pause (ADR 0092).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PauseAnswer".
  */
@@ -2074,6 +2200,8 @@ export type PauseAnswer = "done" | "hand_back" | "decline";
 /**
  * The condition that ends a Human pause by itself (ADR 0092): a locator
  * becoming visible on the page, or the page's URL matching a `UrlMatcher`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PauseUntil".
@@ -2128,6 +2256,8 @@ export type SecretHeader =
  * One `WebStorage` action on `page.local_storage` or `page.session_storage`
  * (ADR 0092): `items`, `get_item`, `set_item`, `remove_item`, or `clear`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WebStorageAction".
  */
@@ -2165,6 +2295,8 @@ export type WebStorageAction =
     };
 /**
  * What `page.local_storage` and `page.session_storage` answer.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageStorageResult".
@@ -2323,12 +2455,16 @@ export type Permission =
 /**
  * What became of a Run's new Plan versions (ADR 0091).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PlanStatus".
  */
 export type PlanStatus = "unchanged" | "promoted" | "pending_review" | "frozen";
 /**
  * Where a person's approval of a Plugin went.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginApproval".
@@ -2350,6 +2486,8 @@ export type PluginApproval =
     };
 /**
  * What happened to the Plugin's approvals in the Operator policy on removal.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginApprovalsRemoval".
@@ -2375,12 +2513,16 @@ export type PluginApprovalsRemoval =
 /**
  * How a Plugin that ran in a Run was confined (ADRs 0016 and 0033).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginConfinement".
  */
 export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox" | "container";
 /**
  * The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginForm".
@@ -2397,6 +2539,8 @@ export type PluginResourceLimit = "memory" | "cpu_time" | "processes" | "open_fi
  * Which platform confinement helper `plugin.setup` verifies and installs
  * (ADRs 0033 and 0039; issues 884 and 879).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginSetupComponent".
  */
@@ -2405,6 +2549,8 @@ export type PluginSetupComponent = "sandbox_helper" | "filter_broker";
  * Whether the state a Run index row points at is there (ADRs 0031 and
  * 0036).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Presence".
  */
@@ -2412,12 +2558,16 @@ export type Presence = "present" | "missing" | "erased";
 /**
  * The reading that holds the engine above `normal`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PressureSource".
  */
 export type PressureSource = "memory" | "host_memory" | "cpu" | "tokio";
 /**
  * A program's own status line about its Run (RT-15).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ProgressMessage".
@@ -2435,6 +2585,8 @@ export type ProxyProviderFailure = "quota_exhausted" | "sticky_session_expired" 
  * `CrawlDeclaration`, each a file of the package named by its path from
  * the package's root, with `/` between its parts.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RecipeEntry".
  */
@@ -2450,6 +2602,8 @@ export type RecipeEntry =
     };
 /**
  * A language a Recipe's program may be written in.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RuntimeLanguage".
@@ -2520,6 +2674,8 @@ export type RouteId = string;
  * Who stopped a Run as an abort, the `by` of its `abort` stop reason; a
  * call the stop cancels names it as its `by` (ADR 0113).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StoppedBy".
  */
@@ -2535,12 +2691,16 @@ export type StartInput = "product" | "kind" | "caller" | "seeds" | "plan" | "rec
  * What kind of Run it is: a Collie Run its program drives, or a crawl
  * (ADR 0102), which its start's inputs name.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunKind".
  */
 export type RunKind = "collie" | "crawl";
 /**
  * Where the engine that owns a live Run is reached (ADR 0031).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunOwner".
@@ -2557,6 +2717,8 @@ export type RunOwner =
     };
 /**
  * Why a Run stopped (ADRs 0029, 0080 and 0102).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StopReason".
@@ -2623,12 +2785,16 @@ export type StopReason =
 /**
  * Which way `run.list` sorts.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SortOrder".
  */
 export type SortOrder = "ascending" | "descending";
 /**
  * What `run.list` sorts its rows by.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunSortKey".
@@ -2649,12 +2815,16 @@ export type RunSortKey =
  * What fired a Schedule's occurrence (ADR 0036), as its run's reserved
  * `goodfetch.trigger` tag names it.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunTrigger".
  */
 export type RunTrigger = "time" | "watch" | "after_run" | "run_now";
 /**
  * A filesystem's storage level (ADR 0122), from the best to the worst.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StorageLevel".
@@ -2663,6 +2833,8 @@ export type StorageLevel = "normal" | "low" | "critical";
 /**
  * Whether an engine works a Run (ADR 0102).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunWriter".
  */
@@ -2670,6 +2842,8 @@ export type RunWriter = "live" | "none";
 /**
  * What a start did with its Run: began it, resumed it, or found it ended
  * (ADR 0102).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StartedAs".
@@ -2701,12 +2875,16 @@ export type ScheduleCapKind = "count" | "min_interval" | "period_limit" | (strin
  * and timeout (ADRs 0036 and 0080). The scheduler sets the run's ID,
  * labels and Limits.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleTarget".
  */
 export type ScheduleTarget = RecipeTarget | RunTarget;
 /**
  * When a Schedule's occurrences fall (ADR 0036).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleTrigger".
@@ -2719,6 +2897,8 @@ export type ScheduleTrigger = CronTrigger | EveryTrigger;
  *
  * - `on`: It fires at its occurrences.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleState".
  */
@@ -2726,6 +2906,8 @@ export type ScheduleState = "on" | (string & {});
 /**
  * The structured form of a trigger's plain-words description, which a
  * Client translates into its own locale (ADR 0073).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StructuredTriggerDescription".
@@ -2823,6 +3005,8 @@ export type Seed = RequestSeed | SitemapSeed | SyndicationSeed;
 /**
  * A Session's event a program listens to.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionEventName".
  */
@@ -2877,6 +3061,8 @@ export type ValueInvalidReason =
  * A kind of work the governor admits, each with its own floor and ceiling
  * (ADR 0040).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WorkKind".
  */
@@ -2899,12 +3085,16 @@ export interface CollieTypes {
  * What a locator action answers once its input landed on its target:
  * nothing, since no operation returns a handle on an element (ADR 0085).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Acted".
  */
 export interface Acted {}
 /**
  * What `session.add_cookies` takes: the Session and the cookies to add.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AddCookiesParams".
@@ -2926,6 +3116,8 @@ export interface AddCookiesParams {
  *
  * Provide either `url`, or both `domain` and `path`, matching Playwright's
  * `addCookies`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NewCookie".
@@ -2977,6 +3169,8 @@ export interface NewCookie {
  * What `page.add_init_script` takes: the page, and the script's source and
  * argument.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AddInitScriptParams".
  */
@@ -3017,6 +3211,8 @@ export interface AddressFamilyUnavailableDetails {
  * A Limit that applies to a Run (ADRs 0041 and 0101): its scope's kind and
  * ID, what it caps, its period, what it allows, what is left of it and who
  * set it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AppliedLimit".
@@ -3096,6 +3292,8 @@ export interface LimitScope {
 /**
  * What `needs_you.answer_approval` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ApprovalAnswered".
  */
@@ -3113,6 +3311,8 @@ export interface ApprovalAnswered {
  * The permissions the Operator policy approved for one Plugin,
  * `plugins.<name>.approved`: each domain, Secret reference and digest on
  * its own.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Approvals".
@@ -3162,6 +3362,8 @@ export interface Approvals {
 /**
  * What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered
  * accessibility tree text (ADR 0091).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AriaSnapshot".
@@ -3216,12 +3418,16 @@ export interface ArtifactUnavailableOfflineDetails {
 /**
  * What `audit.export` takes: nothing.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AuditExportParams".
  */
 export interface AuditExportParams {}
 /**
  * What `audit.export` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AuditExported".
@@ -3236,6 +3442,8 @@ export interface AuditExported {
 /**
  * One entry of an exported Audit log, one line of its JSONL: the entry
  * and the hash that chains it to the line before it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ExportedAuditEntry".
@@ -3300,6 +3508,8 @@ export interface ExportedAuditEntry {
 /**
  * What `audit.verify` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AuditVerified".
  */
@@ -3322,6 +3532,8 @@ export interface AuditVerified {
 }
 /**
  * What `audit.verify` takes: nothing.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "AuditVerifyParams".
@@ -3384,6 +3596,8 @@ export interface BlockedDetails {
 /**
  * A page body as a handle: its ID, the file that holds it and its size.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "BodyHandle".
  */
@@ -3432,6 +3646,8 @@ export interface BodyUnavailableDetails {
 /**
  * What `run.borrow` answers once the borrow ends (by `$/cancel`, browser
  * retirement, or Run end).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "BorrowEnded".
@@ -3502,6 +3718,8 @@ export interface BrowserLaunchFailedDetails {
 /**
  * What `browser.launch` sends a Browser backend Plugin or SDK handler.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "BrowserLaunchParams".
  */
@@ -3517,6 +3735,8 @@ export interface BrowserLaunchParams {
 }
 /**
  * What a Browser backend Plugin or SDK handler answers to `browser.launch`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "BrowserLaunchResult".
@@ -3562,6 +3782,8 @@ export interface BrowserSandboxUnavailableDetails {
  * What `cache.clear` takes: which of the caller's entries leave, each
  * given filter narrowing it; every one of them when none is given.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CacheClearParams".
  */
@@ -3598,6 +3820,8 @@ export interface CacheClearParams {
 /**
  * What `cache.clear` answers: what left.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CacheCleared".
  */
@@ -3617,6 +3841,8 @@ export interface CacheCleared {
 }
 /**
  * An entry whose body file `cache.verify` found damaged.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CacheDamage".
@@ -3650,6 +3876,8 @@ export interface CacheDamage {
 /**
  * One partition's entries, as `cache.stats` counts them.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CachePartitionStats".
  */
@@ -3678,6 +3906,8 @@ export interface CachePartitionStats {
 }
 /**
  * What `cache.stats` answers: what the caller's Response cache holds.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CacheStats".
@@ -3708,12 +3938,16 @@ export interface CacheStats {
 /**
  * What `cache.stats` takes: nothing.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CacheStatsParams".
  */
 export interface CacheStatsParams {}
 /**
  * What `cache.verify` answers: what it read, and what it found damaged.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CacheVerified".
@@ -3735,6 +3969,8 @@ export interface CacheVerified {
 }
 /**
  * What `cache.verify` takes: nothing.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CacheVerifyParams".
@@ -3795,6 +4031,8 @@ export interface CapabilityUnavailableDetails {
 }
 /**
  * What `catalog_run.start` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CatalogRunStartParams".
@@ -3858,6 +4096,8 @@ export interface CatalogRunStartParams {
  * the Run's own, with no period, set by its Client. A start that names
  * the Run again lowers it and never raises it (ADR 0102).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunLimit".
  */
@@ -3900,6 +4140,8 @@ export interface ProjectSettings {
  * A Response recording a start names (ADR 0105): an input of the Run,
  * never a setting.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Recording".
  */
@@ -3934,6 +4176,8 @@ export interface CdpCommandRefusedDetails {
 /**
  * What `cdp_endpoint.close` takes: the lending endpoint to close.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpEndpointCloseParams".
  */
@@ -3947,6 +4191,8 @@ export interface CdpEndpointCloseParams {
  * What `cdp_endpoint.close` answers once the lending endpoint is closed and
  * the Session's state is re-applied.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpEndpointClosed".
  */
@@ -3954,6 +4200,8 @@ export interface CdpEndpointClosed {}
 /**
  * What `page.lend` answers: the lending endpoint's handle ID, WebSocket URL,
  * and authentication headers carrying its per-attach token (ADR 0089).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpEndpointOpened".
@@ -3978,6 +4226,8 @@ export interface CdpEndpointOpened {
 /**
  * What `cdp_session.send` answers: the browser's raw JSON result.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpSessionAnswer".
  */
@@ -3992,6 +4242,8 @@ export interface CdpSessionAnswer {
 /**
  * What `cdp_session.close` takes: the CDP session to close.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpSessionCloseParams".
  */
@@ -4004,12 +4256,16 @@ export interface CdpSessionCloseParams {
 /**
  * What `cdp_session.close` answers once the CDP session is closed.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpSessionClosed".
  */
 export interface CdpSessionClosed {}
 /**
  * What `cdp_session.event` carries: one raw CDP event from the page's target.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpSessionEvent".
@@ -4033,6 +4289,8 @@ export interface CdpSessionEvent {
 /**
  * What `cdp_session.on` answers when the CDP session or its page ends.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpSessionOnEnded".
  */
@@ -4040,6 +4298,8 @@ export interface CdpSessionOnEnded {}
 /**
  * What `cdp_session.on` takes: the CDP session and the CDP event method name
  * to listen to (such as `Network.requestWillBeSent`).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpSessionOnParams".
@@ -4057,6 +4317,8 @@ export interface CdpSessionOnParams {
 /**
  * What `page.new_cdp_session` answers: the opened CDP session's ID.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpSessionOpened".
  */
@@ -4069,6 +4331,8 @@ export interface CdpSessionOpened {
 /**
  * What `cdp_session.send` takes: the CDP session, the raw CDP method name,
  * and its optional JSON parameters.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CdpSessionSendParams".
@@ -4249,6 +4513,8 @@ export interface CertificateInvalidDetails {
  * as the store's rows hold it: a host whose certificate was accepted on
  * first use, and the key it must keep presenting.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CertificatePin".
  */
@@ -4283,6 +4549,8 @@ export interface CertificatePin {
  * What `certs.accept` takes: the host, and the changed key the person
  * accepts, as `certs.list` shows it.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CertsAcceptParams".
  */
@@ -4299,6 +4567,8 @@ export interface CertsAcceptParams {
 /**
  * What `certs.forget` takes: the host.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CertsForgetParams".
  */
@@ -4310,6 +4580,8 @@ export interface CertsForgetParams {
 }
 /**
  * What `certs.forget` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CertsForgotten".
@@ -4327,12 +4599,16 @@ export interface CertsForgotten {
 /**
  * What `certs.list` takes: nothing.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CertsListParams".
  */
 export interface CertsListParams {}
 /**
  * What `certs.list` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CertsListed".
@@ -4345,6 +4621,8 @@ export interface CertsListed {
 }
 /**
  * What `challenge.solve` sends a Challenge solver Plugin or SDK handler.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ChallengeSolveParams".
@@ -4365,6 +4643,8 @@ export interface ChallengeSolveParams {
 }
 /**
  * What a Challenge solver Plugin or SDK handler answers to `challenge.solve`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ChallengeSolveResult".
@@ -4440,6 +4720,8 @@ export interface ChallengeUnsolvedDetails {
  * location before it is reported, from which the Run resumes on this
  * machine or another one.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Checkpoint".
  */
@@ -4511,6 +4793,8 @@ export interface RunStatePosition {
 /**
  * What `checkpoint.save_as` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CheckpointSaveAsParams".
  */
@@ -4532,6 +4816,8 @@ export interface CheckpointSaveAsParams {
 }
 /**
  * What `checkpoint.save_as` answers once the file is whole.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CheckpointSaved".
@@ -4559,6 +4845,8 @@ export interface CheckpointSaved {
 /**
  * What `checkpoint.stream` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CheckpointStreamParams".
  */
@@ -4574,6 +4862,8 @@ export interface CheckpointStreamParams {
 }
 /**
  * What `checkpoint.stream` answers once it sent every byte.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CheckpointStreamed".
@@ -4617,6 +4907,8 @@ export interface Chunk {
  * and 0139): the digest and publication date of the current version, and
  * each switch adopted at a Safe point under `clean_up.follow_latest`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CleanUpRulesReport".
  */
@@ -4639,6 +4931,8 @@ export interface CleanUpRulesReport {
 /**
  * One switch to a newer Clean-up rules version adopted at a Safe point
  * under `clean_up.follow_latest` (ADR 0139).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CleanUpRulesSwitch".
@@ -4665,6 +4959,8 @@ export interface CleanUpRulesSwitch {
  * What `session.clear_cookies` takes: the Session and optional exact-match
  * filters (`name`, `domain`, `path`).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ClearCookiesParams".
  */
@@ -4690,6 +4986,8 @@ export interface ClearCookiesParams {
 /**
  * What `locator.click` takes: the locator whose element it clicks, optional
  * mouse button, click count, delay, and `force`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ClickParams".
@@ -4732,6 +5030,8 @@ export interface ClickParams {
  * user-agent roots, never through XPath), so a locator unique on Firefox or
  * WebKit can raise `target_not_unique` there.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Locator".
  */
@@ -4759,6 +5059,8 @@ export interface Locator {
 /**
  * A regular expression used in a locator text filter (ADR 0085).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorRegex".
  */
@@ -4775,6 +5077,8 @@ export interface LocatorRegex {
 /**
  * A page-independent locator chain used inside composed steps (`filter.has`,
  * `filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorQuery".
@@ -4795,6 +5099,8 @@ export interface LocatorQuery {
 }
 /**
  * What `code.read` sends a Code source Plugin or SDK handler.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CodeReadParams".
@@ -4823,6 +5129,8 @@ export interface CodeReadParams {
  * What a Code source Plugin or SDK handler answers to `code.read`.
  * Its `Debug` redacts `code`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CodeReadResult".
  */
@@ -4847,6 +5155,8 @@ export interface CodeSourceUnavailableDetails {
 /**
  * Every kind's concurrency.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Concurrency".
  */
@@ -4866,6 +5176,8 @@ export interface Concurrency {
 }
 /**
  * One kind's concurrency.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KindConcurrency".
@@ -4957,6 +5269,8 @@ export interface ConfinementUnavailableDetails {
  * One conformance suite outcome recorded for a Plugin in the index or by a
  * local `plugin test` run.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ConformanceResult".
  */
@@ -5001,6 +5315,8 @@ export interface ConnectionOverloadedDetails {
 /**
  * What `needs_you.allow_consent_domain` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ConsentDomainAllowed".
  */
@@ -5028,6 +5344,8 @@ export interface ConsentDomainAllowed {
  * Where a console message was written: its script's URL and position, as
  * the browser counts them from 0.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ConsoleLocation".
  */
@@ -5047,6 +5365,8 @@ export interface ConsoleLocation {
 }
 /**
  * What `page.console` reports: a message the page wrote to its console.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ConsoleMessage".
@@ -5074,6 +5394,8 @@ export interface ConsoleMessage {
 /**
  * The contacts the page shows, each value once, where it first appears.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Contacts".
  */
@@ -5095,6 +5417,8 @@ export interface Contacts {
 /**
  * An e-mail address the page shows.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Email".
  */
@@ -5111,6 +5435,8 @@ export interface Email {
 }
 /**
  * A telephone number the page shows.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Phone".
@@ -5136,6 +5462,8 @@ export interface Phone {
 /**
  * A social profile the page links to.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SocialProfile".
  */
@@ -5156,6 +5484,8 @@ export interface SocialProfile {
 /**
  * One cookie of a Session, carrying Playwright's fields with an RFC 3339
  * UTC expiry (`null` for a session cookie; ADR 0092).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Cookie".
@@ -5198,6 +5528,8 @@ export interface Cookie {
  * A count of matches, bounded on either side or both: an exact count is
  * both bounds.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Count".
  */
@@ -5214,6 +5546,8 @@ export interface Count {
 /**
  * What `locator.wait_for_count` answers: how many elements matched.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Counted".
  */
@@ -5225,6 +5559,8 @@ export interface Counted {
 }
 /**
  * The engine's CPU and Tokio workers, as the governor read them.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CpuReading".
@@ -5287,6 +5623,8 @@ export interface CreditParams {
  * A cron expression: five fields (minute, hour, day of month, month, day
  * of week) plus optional seconds first, `L`, `W`, `#` and the
  * `@daily`-style macros (ADR 0036).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "CronTrigger".
@@ -5698,6 +6036,8 @@ export interface WallMarker {
  * What `locator.dblclick` takes: the locator, optional mouse button, optional
  * press/release delay, and `force`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DblclickParams".
  */
@@ -5765,6 +6105,8 @@ export interface EnclosingCall {
 /**
  * What `decision.decide` sends a Decision provider Plugin or SDK handler.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DecisionDecideParams".
  */
@@ -5784,6 +6126,8 @@ export interface DecisionDecideParams {
 }
 /**
  * What a Decision provider Plugin or SDK handler answers to `decision.decide`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DecisionDecideResult".
@@ -5827,6 +6171,8 @@ export interface DetachUnsupportedDetails {
 /**
  * A dialog as its handler sees it.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Dialog".
  */
@@ -5846,6 +6192,8 @@ export interface Dialog {
 }
 /**
  * What `dialog.accept` takes: the dialog, and a prompt's text.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DialogAcceptParams".
@@ -5875,12 +6223,16 @@ export interface DialogAlreadyHandledDetails {
 /**
  * What an answer to a dialog answers once the page closed the dialog.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DialogAnswered".
  */
 export interface DialogAnswered {}
 /**
  * What `dialog.dismiss` takes: the dialog.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DialogDismissParams".
@@ -5894,6 +6246,8 @@ export interface DialogDismissParams {
 /**
  * What `dialog.handle` gives the handler: the dialog, named by the ID its
  * answer passes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DialogHandleParams".
@@ -5920,12 +6274,16 @@ export interface DialogHandleParams {
  * What the handler replies to `dialog.handle` once it ended; a failure
  * reply says it failed.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DialogHandled".
  */
 export interface DialogHandled {}
 /**
  * What `page.on_dialog` answers when its page closes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DialogsEnded".
@@ -5934,6 +6292,8 @@ export interface DialogsEnded {}
 /**
  * Earliest persistent cookie expiry recorded for one domain of a Saved identity
  * (ADR 0056, ADR 0092).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DomainCookieExpiry".
@@ -5971,6 +6331,8 @@ export interface DomainNotAllowedDetails {
 }
 /**
  * A download the engine checks against its digest.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Download".
@@ -6012,6 +6374,8 @@ export interface DownloadProgress {
 /**
  * What `download.save_as` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DownloadSaveAsParams".
  */
@@ -6029,6 +6393,8 @@ export interface DownloadSaveAsParams {
 }
 /**
  * What `download.save_as` answers once the file is whole.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DownloadSaved".
@@ -6052,6 +6418,8 @@ export interface DownloadSaved {
 /**
  * What `locator.drag_to` takes: the source locator, the drop target locator
  * on the same page, and optional `force`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "DragToParams".
@@ -6093,6 +6461,8 @@ export interface EdgeHandlersUnsupportedDetails {
  * The crawl attempt an Effect is declared through: a handler's `ctx.run`,
  * which is bound to its attempt (ADR 0093).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EffectAttempt".
  */
@@ -6109,6 +6479,8 @@ export interface EffectAttempt {
 /**
  * What `effect.close` takes: the entry `effect.open` answered and how its
  * body ended.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EffectCloseParams".
@@ -6167,6 +6539,8 @@ export interface UncertainEffect {
  * What `effect.open` takes: the Run, the Effect key and whether its body
  * is safe to run again.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EffectOpenParams".
  */
@@ -6218,6 +6592,8 @@ export interface EgressRefusedDetails {
 }
 /**
  * An Error code a Run's ending raises, with its message and details.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EndingError".
@@ -6335,6 +6711,8 @@ export interface EnqueuedBatch {
  * What a failure's `data` holds: its Error code, whether the same call may
  * succeed when made again, and the code's own details.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ErrorData".
  */
@@ -6352,6 +6730,8 @@ export interface ErrorData {
 /**
  * What `page.evaluate` takes: the page, the function's source, its
  * argument and its world.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EvaluateParams".
@@ -6380,6 +6760,8 @@ export interface EvaluateParams {
 /**
  * What `page.evaluate` answers: the function's result, awaited when it is
  * a promise.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Evaluated".
@@ -6441,6 +6823,8 @@ export interface EventEnvelope {
 /**
  * What `events.subscribe` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EventsSubscribeParams".
  */
@@ -6469,6 +6853,8 @@ export interface EventsSubscribeParams {
  * The last event a Client read: its position, and the engine instance
  * that gave it.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LastRead".
  */
@@ -6485,6 +6871,8 @@ export interface LastRead {
 /**
  * A fixed interval: an occurrence every `every` milliseconds from the
  * anchor.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "EveryTrigger".
@@ -6657,6 +7045,8 @@ export interface SettingLimit {
  * A Recipe's exposed setting (ADR 0028): its users may set it, within its
  * bounds.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Exposure".
  */
@@ -6677,6 +7067,8 @@ export interface Exposure {
 /**
  * What `extract.content` reads a page's main content from: the document
  * the page holds, after the Clean-up rules, and the URL it came from.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ExtractContentParams".
@@ -6700,6 +7092,8 @@ export interface ExtractContentParams {
 /**
  * A page's main content, as an Extractor read it. Everything in it is
  * page content (ADR 0014): it reaches a model only marked as such.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ExtractContentResult".
@@ -6773,6 +7167,8 @@ export interface ExtractorUnavailableDetails {
  * regular expression, in the `regex` crate's syntax (ADR 0081), over the
  * text read; that group's text is what the transform reads.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FieldMatch".
  */
@@ -6816,6 +7212,8 @@ export interface FileWriteFailedDetails {
  * What `locator.fill` takes: the locator whose field it fills, the
  * text or Secret placeholder name, and optional `force`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FillParams".
  */
@@ -6845,6 +7243,8 @@ export interface FillParams {
 /**
  * What a locator action taking only `locator` and optional `force` takes
  * (`tap`, `hover`, `check`, `uncheck`, `clear`, `select_text`).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ForceLocatorParams".
@@ -6884,6 +7284,8 @@ export interface FormatVersionUnsupportedDetails {
 /**
  * What `page.formats` takes: the page, and the formats it asks for.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FormatsParams".
  */
@@ -6901,6 +7303,8 @@ export interface FormatsParams {
  * The formats a `page.formats` call asks for, each `true` or its options:
  * one value, which a Record can carry and a Dataset's schema can be
  * generated from (ADR 0103). A format left out is left out of the result.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FormatsRequest".
@@ -6949,6 +7353,8 @@ export interface FormatsRequest {
 /**
  * The options of the `html` format.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "HtmlOptions".
  */
@@ -6960,6 +7366,8 @@ export interface HtmlOptions {
 }
 /**
  * The options of the `markdown` format.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MarkdownOptions".
@@ -7015,6 +7423,8 @@ export interface FullNotification {
  * What `page.goto` takes: the page, the URL it goes to, and when it
  * answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GotoParams".
  */
@@ -7042,6 +7452,8 @@ export interface GotoParams {
 /**
  * What `group.init` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupFormed".
  */
@@ -7064,6 +7476,8 @@ export interface GroupFormed {
  * What `group.init` takes: the Lead Daemon's Group member name and where
  * its peer listener listens.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupInitParams".
  */
@@ -7081,6 +7495,8 @@ export interface GroupInitParams {
 }
 /**
  * What `group.join` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupJoinParams".
@@ -7113,6 +7529,8 @@ export interface GroupJoinParams {
 /**
  * What `group.join` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupJoined".
  */
@@ -7134,6 +7552,8 @@ export interface GroupJoined {
 /**
  * What `group.lead` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupLeadParams".
  */
@@ -7146,6 +7566,8 @@ export interface GroupLeadParams {
 }
 /**
  * Payload of `group.lead_reachability_changed` (ADR 0055).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupLeadReachabilityChanged".
@@ -7166,6 +7588,8 @@ export interface GroupLeadReachabilityChanged {
 }
 /**
  * What `group.lead` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupLeadStatus".
@@ -7196,12 +7620,16 @@ export interface GroupLeadStatus {
 /**
  * What `group.leave` takes: nothing.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupLeaveParams".
  */
 export interface GroupLeaveParams {}
 /**
  * What `group.leave` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupLeft".
@@ -7231,6 +7659,8 @@ export interface GroupLeft {
 /**
  * What `group.revoke` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupMemberRevoked".
  */
@@ -7247,6 +7677,8 @@ export interface GroupMemberRevoked {
 /**
  * What `group.revoke` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupRevokeParams".
  */
@@ -7258,6 +7690,8 @@ export interface GroupRevokeParams {
 }
 /**
  * What `group.token` takes: nothing.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "GroupTokenParams".
@@ -7498,6 +7932,8 @@ export interface HookFailedDetails {
 /**
  * A Human pause waiting for a person (ADR 0092).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "HumanPause".
  */
@@ -7553,6 +7989,8 @@ export interface HumanPauseDeclinedDetails {
  * What `page.pause` answers once its condition holds or a person answers
  * "Done" or "Hand back" (ADR 0092).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "HumanPauseResult".
  */
@@ -7573,6 +8011,8 @@ export interface HumanPauseResult {
 /**
  * What `identity.delete` takes: the Saved identity's name.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentityDeleteParams".
  */
@@ -7584,6 +8024,8 @@ export interface IdentityDeleteParams {
 }
 /**
  * What `identity.delete` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentityDeleted".
@@ -7601,6 +8043,8 @@ export interface IdentityDeleted {
 /**
  * What `identity.export` takes: the Saved identity's name and exactly one
  * `age` recipient (`public_key` or `passphrase`, a Secret reference, ADR 0015).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentityExportParams".
@@ -7623,6 +8067,8 @@ export interface IdentityExportParams {
 /**
  * What `identity.export_storage_state` takes (person-only, ADR 0056).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentityExportStorageStateParams".
  */
@@ -7635,6 +8081,8 @@ export interface IdentityExportStorageStateParams {
 /**
  * What `identity.export` answers: the ASCII-armored `age`-encrypted
  * `session-export` bundle and its SHA-256 digest (ADR 0015).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentityExported".
@@ -7664,6 +8112,8 @@ export interface IdentityExported {
 /**
  * What `identity.import` takes: the Saved identity's name, its Session source,
  * and optional identity/proxy overrides allowed at import time (ADR 0056).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentityImportParams".
@@ -7711,6 +8161,8 @@ export interface IdentityImportParams {
  * What `identity.list` answers: every non-expired Saved identity in this
  * Product major's store, ordered by name.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentityList".
  */
@@ -7722,6 +8174,8 @@ export interface IdentityList {
 }
 /**
  * Non-secret metadata about one Saved identity in the per-major store.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SavedIdentityInfo".
@@ -7805,12 +8259,16 @@ export interface SavedIdentityInfo {
 /**
  * What `identity.list` takes: nothing.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentityListParams".
  */
 export interface IdentityListParams {}
 /**
  * What `session.save_identity` answers once the Saved identity is written.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentitySaved".
@@ -7823,6 +8281,8 @@ export interface IdentitySaved {
 }
 /**
  * What `identity.export_storage_state` answers (person-only, ADR 0056).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IdentityStorageStateExported".
@@ -7848,6 +8308,8 @@ export interface IdentityStorageStateExported {
 /**
  * An image of the page: an `<img src>`, in document order.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Image".
  */
@@ -7869,6 +8331,8 @@ export interface Image {
 }
 /**
  * One Plugin listed in the Plugin index (ADR 0033).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "IndexEntry".
@@ -7932,12 +8396,16 @@ export interface SignerIdentity {
 /**
  * What an init script's subscription answers when its page closes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "InitScriptEnded".
  */
 export interface InitScriptEnded {}
 /**
  * One in-memory file passed to `locator.set_input_files` (ADR 0085).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "InputFile".
@@ -7960,6 +8428,8 @@ export interface InputFile {
 /**
  * The Operator policy approval state recorded for an installed Plugin.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "InstalledPluginApprovals".
  */
@@ -7980,6 +8450,8 @@ export interface InstalledPluginApprovals {
 /**
  * One installed Plugin in the shared Plugin store (ADRs 0033 and 0098;
  * issue 928).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "InstalledPluginInfo".
@@ -8061,6 +8533,8 @@ export interface InternalDetails {
 /**
  * What `group.token` answers: the join token, the one place it shows.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "JoinTokenMinted".
  */
@@ -8083,6 +8557,8 @@ export interface JoinTokenMinted {
  * A string of a JSON body that holds a Secret placeholder's value
  * (ADR 0092).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "JsonSecret".
  */
@@ -8102,6 +8578,8 @@ export interface JsonSecret {
  * `ctx.run`, which is bound to its attempt (ADR 0093). Only a crawl's Run
  * has attempts.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreAttempt".
  */
@@ -8117,6 +8595,8 @@ export interface KeyValueStoreAttempt {
 }
 /**
  * Bytes the store holds for a key, with their content type.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreBytes".
@@ -8135,6 +8615,8 @@ export interface KeyValueStoreBytes {
  * What `key_value_store.get_bytes` answers: the key's committed bytes, or
  * null when the key is absent.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreBytesValue".
  */
@@ -8146,6 +8628,8 @@ export interface KeyValueStoreBytesValue {
 }
 /**
  * What `key_value_store.delete` answers once the key is gone.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreDeleted".
@@ -8176,6 +8660,8 @@ export interface KeyValueStoreKey {
  * What `key_value_store.get` and `key_value_store.delete` take: the Run
  * and the key.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreKeyParams".
  */
@@ -8199,6 +8685,8 @@ export interface KeyValueStoreKeyParams {
 /**
  * What `key_value_store.keys` answers once it sent its last key.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreKeysEnded".
  */
@@ -8211,6 +8699,8 @@ export interface KeyValueStoreKeysEnded {
 /**
  * What `key_value_store.keys` takes: the Run, and the prefix every key it
  * sends starts with.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreKeysParams".
@@ -8228,6 +8718,8 @@ export interface KeyValueStoreKeysParams {
 /**
  * What `key_value_store.set` answers once the value is committed.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreSet".
  */
@@ -8235,6 +8727,8 @@ export interface KeyValueStoreSet {}
 /**
  * What `key_value_store.set_bytes` takes: the Run, the key, and the bytes
  * with their content type.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreSetBytesParams".
@@ -8267,6 +8761,8 @@ export interface KeyValueStoreSetBytesParams {
 /**
  * What `key_value_store.set` takes: the Run, the key and its value.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreSetParams".
  */
@@ -8297,6 +8793,8 @@ export interface KeyValueStoreSetParams {
  * What `key_value_store.get` answers: the key's committed value, or null
  * when the key is absent.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyValueStoreValue".
  */
@@ -8310,6 +8808,8 @@ export interface KeyValueStoreValue {
 }
 /**
  * What `page.keyboard.insert_text` takes: the page and the text.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyboardInsertTextParams".
@@ -8328,6 +8828,8 @@ export interface KeyboardInsertTextParams {
  * What `page.keyboard.down` and `page.keyboard.up` take: the page, and one
  * key.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyboardKeyParams".
  */
@@ -8345,6 +8847,8 @@ export interface KeyboardKeyParams {
 /**
  * What `page.keyboard.press` takes: the page, a key or a combination, and
  * how long each key stays down.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyboardPressParams".
@@ -8369,6 +8873,8 @@ export interface KeyboardPressParams {
  * What `page.keyboard.type` takes: the page, the text, and how long each
  * key stays down.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KeyboardTypeParams".
  */
@@ -8389,6 +8895,8 @@ export interface KeyboardTypeParams {
 }
 /**
  * What a Run used of one Usage kind.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "KindUsage".
@@ -8506,6 +9014,8 @@ export interface LimitRaiseRefusedDetails {
 /**
  * One Limit with the Usage counted against it in its current period.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LimitUsage".
  */
@@ -8548,6 +9058,8 @@ export interface LimitUsage {
 /**
  * A link of the page: an `<a href>` or `<area href>`, in document order.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Link".
  */
@@ -8575,6 +9087,8 @@ export interface Link {
  * A list: the value field read from every element its locator finds, in
  * document order.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ListField".
  */
@@ -8592,6 +9106,8 @@ export interface ListField {
  * `href` or `src` resolved against the document's base URL; optionally a
  * capture group of a regular expression over that text; then its Value
  * transform. A field the page does not give is null, with why.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ValueField".
@@ -8671,6 +9187,8 @@ export interface LocalAddressUnavailableDetails {
  * What `locator.focus`, `locator.blur` and
  * `locator.scroll_into_view_if_needed` take: the locator alone.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorActionParams".
  */
@@ -8683,6 +9201,8 @@ export interface LocatorActionParams {
 /**
  * What `locator.aria_snapshot` takes: the locator and optional snapshot
  * options (ADR 0091).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorAriaSnapshotParams".
@@ -8710,6 +9230,8 @@ export interface LocatorAriaSnapshotParams {
  * What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
  * answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorBool".
  */
@@ -8722,6 +9244,8 @@ export interface LocatorBool {
 /**
  * What `locator.evaluate_all` takes: the locator, the function's source,
  * its argument and its world.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorEvaluateAllParams".
@@ -8750,6 +9274,8 @@ export interface LocatorEvaluateAllParams {
 /**
  * What a non-waiting locator question takes: the locator to check once.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorQueryParams".
  */
@@ -8763,6 +9289,8 @@ export interface LocatorQueryParams {
  * What `locator.scroll_collect` takes (#807): the locator, the page
  * function reading each match, its argument and world, and when the
  * collection ends.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorScrollCollectParams".
@@ -8815,6 +9343,8 @@ export interface LocatorScrollCollectParams {
  * What `locator.wait_for_function` takes: the locator, the function's
  * source, its argument, its world, and how often it is checked.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorWaitForFunctionParams".
  */
@@ -8853,6 +9383,8 @@ export interface LocatorWaitForFunctionParams {
 }
 /**
  * What `locator.wait_for` takes: the locator and the state of its element.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LocatorWaitForParams".
@@ -8907,6 +9439,8 @@ export interface LogEvent {
 }
 /**
  * What `connection.set_log_level` answers: nothing more.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "LogLevelSet".
@@ -8966,6 +9500,8 @@ export interface RecoveryStepRecord {
  * A browser a Plugin adds (ADR 0033), which the engine downloads, checks
  * and launches itself.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ManifestBrowser".
  */
@@ -8984,6 +9520,8 @@ export interface ManifestBrowser {
 /**
  * A media source of the page: a `<video src>`, an `<audio src>` or a
  * `<source src>` of either, in document order.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Media".
@@ -9010,6 +9548,8 @@ export interface Media {
 }
 /**
  * The engine's memory, as the governor read it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MemoryReading".
@@ -9045,6 +9585,8 @@ export interface MemoryReading {
  * document order: a property a page writes more than once, such as
  * `og:image`, is listed once per tag.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MetaTag".
  */
@@ -9060,6 +9602,8 @@ export interface MetaTag {
 }
 /**
  * The page's metadata, each value as the document writes it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Metadata".
@@ -9113,6 +9657,8 @@ export interface Metadata {
  * A microdata item (the HTML Standard's microdata), as its JSON
  * conversion writes it, with every field given.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MicrodataItem".
  */
@@ -9137,6 +9683,8 @@ export interface MicrodataItem {
  * One kind of a Run's Model allowance (ADR 0107): the most model Usage
  * of that kind the Run may spend, past which its model calls are refused
  * while it goes on.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ModelAllowance".
@@ -9171,6 +9719,8 @@ export interface ModelAllowance {
 /**
  * What `model.complete` sends a Model provider Plugin or SDK handler.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ModelCompleteParams".
  */
@@ -9191,6 +9741,8 @@ export interface ModelCompleteParams {
 /**
  * What a Model provider Plugin or SDK handler answers to `model.complete`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ModelCompleteResult".
  */
@@ -9210,6 +9762,8 @@ export interface ModelCompleteResult {
 }
 /**
  * What model calls used, and its price (ADR 0101).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ModelCounts".
@@ -9257,6 +9811,8 @@ export interface ModelCounts {
 /**
  * An amount of a Usage kind counted in a currency, or as a count.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "UsageAmount".
  */
@@ -9292,6 +9848,8 @@ export interface ModelUnavailableDetails {
 /**
  * The Usage of a Run's model calls (ADR 0101): their counts and price,
  * and the same per Model reference.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ModelUsage".
@@ -9346,6 +9904,8 @@ export interface ModelUsage {
  * What `page.mouse.down` and `page.mouse.up` take: the page, the button,
  * and which of a run of clicks it is.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MouseButtonParams".
  */
@@ -9367,6 +9927,8 @@ export interface MouseButtonParams {
 /**
  * What `page.mouse.click` takes: the page, the point, the button, how many
  * clicks, and how long the button stays down.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MouseClickParams".
@@ -9402,6 +9964,8 @@ export interface MouseClickParams {
  * What `page.mouse.dblclick` takes: the page, the point, the button, and
  * how long the button stays down.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MouseDblclickParams".
  */
@@ -9432,6 +9996,8 @@ export interface MouseDblclickParams {
  * What `page.mouse.move` takes: the page, the point, and how many moves
  * the mouse makes to it.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MouseMoveParams".
  */
@@ -9456,6 +10022,8 @@ export interface MouseMoveParams {
 }
 /**
  * What `page.mouse.wheel` takes: the page, and how far the wheel scrolls.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "MouseWheelParams".
@@ -9520,6 +10088,8 @@ export interface NameNotResolvedDetails {
  * `page.download` reports, or back or forward from the last entry of the
  * page's history. A 404 or a 500 is a response, a value.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Navigated".
  */
@@ -9531,6 +10101,8 @@ export interface Navigated {
 }
 /**
  * The response to a request of a page, such as a navigation's document.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageResponse".
@@ -9581,6 +10153,8 @@ export interface PageResponse {
  * One redirect hop that led to a [`PageResponse`]: an HTTP 3xx redirect or a
  * `Refresh` header / `<meta http-equiv="refresh">` stub (ADR 0118).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ResponseRedirect".
  */
@@ -9622,6 +10196,8 @@ export interface NavigationInterruptedDetails {}
 /**
  * What `needs_you.allow_consent_domain` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouAllowConsentDomainParams".
  */
@@ -9635,6 +10211,8 @@ export interface NeedsYouAllowConsentDomainParams {
 /**
  * What `needs_you.answer_approval` takes: the approval item's ID, whether the
  * person approves, and an optional note when declining (ADR 0056; #745).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouAnswerApprovalParams".
@@ -9655,6 +10233,8 @@ export interface NeedsYouAnswerApprovalParams {
 }
 /**
  * One thing waiting for a person.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouItem".
@@ -9711,6 +10291,8 @@ export interface NeedsYouItem {
 /**
  * What `needs_you.deny_wall_domain` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouDenyWallDomainParams".
  */
@@ -9727,6 +10309,8 @@ export interface NeedsYouDenyWallDomainParams {
 /**
  * What `needs_you.dismiss` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouDismissParams".
  */
@@ -9738,6 +10322,8 @@ export interface NeedsYouDismissParams {
 }
 /**
  * What `needs_you.dismiss` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouDismissed".
@@ -9752,6 +10338,8 @@ export interface NeedsYouDismissed {
 /**
  * What `needs_you.list` answers: one page of the items, the longest
  * waiting first.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouList".
@@ -9770,6 +10358,8 @@ export interface NeedsYouList {
 /**
  * What `needs_you.list` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouListParams".
  */
@@ -9785,6 +10375,8 @@ export interface NeedsYouListParams {
 }
 /**
  * What `needs_you.remove_refetch_domain` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NeedsYouRemoveRefetchDomainParams".
@@ -9803,6 +10395,8 @@ export interface NeedsYouRemoveRefetchDomainParams {
 /**
  * What `run.new_page` takes: the Run whose default Session opens the page,
  * and the page's own settings.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NewPageParams".
@@ -9834,6 +10428,8 @@ export interface NewPageParams {
  * `page.session().new_page()` or `run.new_page` naming its attempt
  * (ADR 0087; ADR 0093). Only a crawl's Run has attempts.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageAttempt".
  */
@@ -9850,6 +10446,8 @@ export interface PageAttempt {
 /**
  * What `session.new_page` takes: the Session, and the page's own
  * settings.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NewSessionPageParams".
@@ -9880,6 +10478,8 @@ export interface NewSessionPageParams {
 /**
  * What `run.new_session` takes: the Run whose Session it opens, the
  * Session's own source and its own settings.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NewSessionParams".
@@ -9969,6 +10569,8 @@ export interface NotInProductDetails {
  * as the Run stopped for it names it (ADR 0041): its scope, Usage kind,
  * currency and period as the ledger holds them.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NotUnderstoodLimit".
  */
@@ -10032,6 +10634,8 @@ export interface Reported {
 }
 /**
  * How many seeds one reason kept from a handler.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SeedsKept".
@@ -10153,6 +10757,8 @@ export interface NotificationPayload {
  * optional link. Fields a newer engine adds are ignored by the receiver
  * (ADRs 0077 and 0082).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NotificationSendParams".
  */
@@ -10183,6 +10789,8 @@ export interface NotificationSendParams {
  * What a Notification channel Plugin or SDK handler answers to
  * `notification.send`: whether the Notification was delivered, and no other
  * field.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "NotificationSendResult".
@@ -10266,6 +10874,8 @@ export interface NotificationUnsubscribeResult {
 /**
  * The Operator policy as `config.policy_read` reads it.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "OperatorPolicyRead".
  */
@@ -10294,6 +10904,8 @@ export interface OperatorPolicyRead {
  * One entry of the Operator policy: a key of one of its tables, and its
  * value.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PolicyEntry".
  */
@@ -10316,6 +10928,8 @@ export interface PolicyEntry {
 /**
  * What `page.aria_snapshot` takes: the page and optional snapshot options
  * (ADR 0091).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageAriaSnapshotParams".
@@ -10342,6 +10956,8 @@ export interface PageAriaSnapshotParams {
 /**
  * What `page.body` takes: the body to read.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageBodyParams".
  */
@@ -10357,6 +10973,8 @@ export interface PageBodyParams {
 }
 /**
  * What `page.body` answers once it sent the last chunk.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageBodyRead".
@@ -10389,6 +11007,8 @@ export interface PageCheckFailedDetails {
  * What `page.close` takes: the page, and whether its `beforeunload`
  * handlers run.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageCloseParams".
  */
@@ -10406,6 +11026,8 @@ export interface PageCloseParams {
 /**
  * What `page.close` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageClosed".
  */
@@ -10413,6 +11035,8 @@ export interface PageClosed {}
 /**
  * What `page.content` answers: the page's current HTML document, decoded as
  * UTF-8 text (ADR 0085, ADR 0119).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageContent".
@@ -10425,6 +11049,8 @@ export interface PageContent {
 }
 /**
  * What `page.content` takes: the page whose HTML content it reads.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageContentParams".
@@ -10452,6 +11078,8 @@ export interface PageCrashedDetails {
  * What `page.download` reports: a navigation of a page that the browser
  * turned into a download.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageDownload".
  */
@@ -10473,6 +11101,8 @@ export interface PageDownload {
  * What `page.response` reports, and `page.wait_for_request_finished`
  * answers: a request and the response it got.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageExchange".
  */
@@ -10490,6 +11120,8 @@ export interface PageExchange {
  * A request of a page, ADR 0085's `Request`: one per hop of a redirect
  * chain, each hop under its own `request_id`, as Playwright's
  * `redirectedFrom()` and `redirectedTo()` tell them apart.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageRequest".
@@ -10552,6 +11184,8 @@ export interface PageRequest {
 /**
  * Why a request failed, as Playwright's `request.failure()` gives it.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RequestFailure".
  */
@@ -10573,6 +11207,8 @@ export interface RequestFailure {
  * object of the named value fields, each read from the first element its
  * locator finds under that element.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RowsField".
  */
@@ -10593,6 +11229,8 @@ export interface RowsField {
  * `page.close` report: the page whose main frame's document fired the
  * event, or that crashed or closed.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageFired".
  */
@@ -10607,6 +11245,8 @@ export interface PageFired {
  * none it did not, with the document's URL, its base URL and, when a
  * format it asked for is read from the main content, whether the document
  * has main content. Text is as the document holds it, never repaired.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageFormats".
@@ -10668,6 +11308,8 @@ export interface PageFormats {
  * on its own: each row its cells' text, white space collapsed, a row's
  * header kept as its first cell.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Table".
  */
@@ -10727,6 +11369,8 @@ export interface PageHandlerFailedDetails {
 /**
  * What `page.lend` takes: the page to lend.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageLendParams".
  */
@@ -10768,6 +11412,8 @@ export interface PageNavigatedDuringCallDetails {
 /**
  * What `page.new_cdp_session` takes: the page to attach to.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageNewCdpSessionParams".
  */
@@ -10781,6 +11427,8 @@ export interface PageNewCdpSessionParams {
  * What `page.on_dialog` takes: the page whose dialogs its handler
  * answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageOnDialogParams".
  */
@@ -10793,12 +11441,16 @@ export interface PageOnDialogParams {
 /**
  * What `page.on` answers when its page goes, closed or with its Run.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageOnEnded".
  */
 export interface PageOnEnded {}
 /**
  * What `page.on` takes: the page and the event listened to.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageOnParams".
@@ -10817,6 +11469,8 @@ export interface PageOnParams {
  * What `run.new_page` and `session.new_page` answer: the page, and the
  * Session it belongs to, which `page.session()` returns.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageOpened".
  */
@@ -10833,6 +11487,8 @@ export interface PageOpened {
 /**
  * What `page.reload`, `page.go_back` and `page.go_forward` take: the page
  * and when the navigation times out.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageParams".
@@ -10854,6 +11510,8 @@ export interface PageParams {
  * What `page.pause_answer` takes: the paused page, the person's answer, and
  * an optional note for `decline`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PagePauseAnswerParams".
  */
@@ -10874,6 +11532,8 @@ export interface PagePauseAnswerParams {
 /**
  * What `page.pause_answer` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PagePauseAnswered".
  */
@@ -10891,6 +11551,8 @@ export interface PagePauseAnswered {
 /**
  * What `page.pause` takes: the page, why it waits, the optional `until`
  * condition, and its optional `timeout`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PagePauseParams".
@@ -10919,6 +11581,8 @@ export interface PagePauseParams {
  * What `page.popup` reports: the page that opened a popup, and the
  * popup, a page of the same Session.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PagePopup".
  */
@@ -10935,6 +11599,8 @@ export interface PagePopup {
 /**
  * What `page.read` answers: each field's value by its name, and each
  * value the page did not give, with why.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageRead".
@@ -10959,6 +11625,8 @@ export interface PageRead {
 /**
  * What `page.read` takes: the page and its named fields.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageReadParams".
  */
@@ -10977,6 +11645,8 @@ export interface PageReadParams {
 /**
  * What `page.request` takes: the page whose Session sends the request, and
  * the request.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageRequestParams".
@@ -11033,6 +11703,8 @@ export interface PageRequestParams {
  * What `page.route` takes: the page, and the URLs whose requests its
  * handler answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageRouteParams".
  */
@@ -11049,6 +11721,8 @@ export interface PageRouteParams {
 /**
  * What `page.local_storage` and `page.session_storage` take: the page and
  * the `WebStorage` action to perform on its current origin.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageStorageParams".
@@ -11091,6 +11765,8 @@ export interface PageValueInvalidDetails {
 /**
  * What `page.web_socket` reports: a WebSocket the page opened, whose
  * frames and close follow as `web_socket.*` events.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PageWebSocket".
@@ -11166,6 +11842,8 @@ export interface PatternUnsupportedDetails {
  * The diff of permissions between an installed Plugin manifest and a target
  * release manifest (ADR 0033, issue 924).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PermissionDiff".
  */
@@ -11197,6 +11875,8 @@ export interface PermissionDiff {
  * A permission with what it lets the Plugin do and what the engine cannot
  * check, in plain words, as an approval states them.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StatedPermission".
  */
@@ -11217,6 +11897,8 @@ export interface StatedPermission {
 /**
  * A permission or capability that widened between the installed manifest and
  * the target release (ADR 0033, issue 924).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WidenedPermission".
@@ -11251,6 +11933,8 @@ export interface PersonRequiredDetails {}
 /**
  * What a Run did with its Plan file (ADR 0091).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PlanReport".
  */
@@ -11274,6 +11958,8 @@ export interface PlanReport {
 }
 /**
  * What `plugin.add` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginAddParams".
@@ -11306,6 +11992,8 @@ export interface PluginAddParams {
 }
 /**
  * What `plugin.add` answers once the Plugin is installed and pinned.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginAdded".
@@ -11380,6 +12068,8 @@ export interface PluginAdded {
 }
 /**
  * A unit of a Plugin's spend outside the engine (ADR 0033).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Spend".
@@ -11500,6 +12190,8 @@ export interface PluginHandlerFailedDetails {
  * freshness `version`, signing and expiry timestamps, listed Plugins and
  * revocation list.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginIndex".
  */
@@ -11531,6 +12223,8 @@ export interface PluginIndex {
  * One entry of the Plugin index's revocation list (ADR 0033): revokes a
  * specific artifact digest, a signer identity, or both.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Revocation".
  */
@@ -11555,6 +12249,8 @@ export interface Revocation {
 /**
  * What `plugin.index_import` takes (ADR 0033, issue 919).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginIndexImportParams".
  */
@@ -11568,6 +12264,8 @@ export interface PluginIndexImportParams {
 /**
  * A signed, versioned, expiring set together with its [`SignatureBundle`]
  * (ADRs 0033 and 0047).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SignedBundle".
@@ -11585,6 +12283,8 @@ export interface SignedBundle {
 /**
  * The signature bundle carried alongside a signed set (Plugin index or
  * Clean-up rules set, ADRs 0033 and 0047).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SignatureBundle".
@@ -11612,6 +12312,8 @@ export interface SignatureBundle {
  * What `plugin.index_import` answers once the signed Plugin index is
  * verified offline, persisted and recorded in the Audit log (ADR 0033,
  * issue 919).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginIndexImported".
@@ -11686,6 +12388,8 @@ export interface PluginLimitExceededDetails {
 /**
  * What `plugin.list` takes (ADR 0098, issue 928).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginListParams".
  */
@@ -11698,6 +12402,8 @@ export interface PluginListParams {
 }
 /**
  * What `plugin.list` answers (ADR 0098, issue 928).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginListResult".
@@ -11787,6 +12493,8 @@ export interface PluginPriceUnknownDetails {
 /**
  * What `plugin.remove` takes (ADR 0033, issue 928).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginRemoveParams".
  */
@@ -11805,6 +12513,8 @@ export interface PluginRemoveParams {
 /**
  * What `plugin.remove` answers once the Plugin is removed (ADR 0033,
  * issue 928).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginRemoved".
@@ -11849,6 +12559,8 @@ export interface PluginRevokedDetails {
 }
 /**
  * A Plugin or SDK handler that ran in a Run (ADRs 0016, 0033 and 0104).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginRun".
@@ -11899,6 +12611,8 @@ export interface PluginRun {
 /**
  * What `plugin.search` takes (ADR 0033, issue 919).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginSearchParams".
  */
@@ -11915,6 +12629,8 @@ export interface PluginSearchParams {
 }
 /**
  * What `plugin.search` answers (ADR 0033, issue 919).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginSearchResult".
@@ -11967,6 +12683,8 @@ export interface PluginSettingsSchema {
 /**
  * What `plugin.setup` takes (ADRs 0033 and 0039; issues 884 and 879).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginSetupParams".
  */
@@ -12000,6 +12718,8 @@ export interface PluginSetupParams {
 /**
  * What `plugin.setup` answers once the helper or Windows filter broker is
  * verified and installed (ADRs 0033 and 0039; issues 884 and 879).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginSetupResult".
@@ -12070,6 +12790,8 @@ export interface PluginSignerChangedDetails {
  * Opaque stream traffic a Run's Plugins exchanged with one destination
  * (`host:port`) over `net.connect` or `proxy_tcp` (ADR 0033, issue 833).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginStreamUsage".
  */
@@ -12090,6 +12812,8 @@ export interface PluginStreamUsage {
 /**
  * What a Run used of one spend unit a Plugin reported, and its price when
  * priced (ADR 0033).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginUnitUsage".
@@ -12119,6 +12843,8 @@ export interface PluginUnitUsage {
 }
 /**
  * What `plugin.update` takes (ADR 0033, issue 924).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginUpdateParams".
@@ -12155,6 +12881,8 @@ export interface PluginUpdateParams {
 }
 /**
  * What `plugin.update` answers (ADR 0033, issue 924).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginUpdated".
@@ -12216,6 +12944,8 @@ export interface PluginUpdated {
  * What a Run's calls into one implementation of a Plugin kind used: its
  * `plugin_calls` and `plugin_time` (ADR 0033).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginUsage".
  */
@@ -12235,6 +12965,8 @@ export interface PluginUsage {
 }
 /**
  * One change `config.policy_write` makes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PolicyChange".
@@ -12274,12 +13006,16 @@ export interface PolicyConflictDetails {
 /**
  * What `config.policy_read` takes: nothing.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PolicyReadParams".
  */
 export interface PolicyReadParams {}
 /**
  * What `config.policy_write` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PolicyWriteParams".
@@ -12298,6 +13034,8 @@ export interface PolicyWriteParams {
 /**
  * What `config.policy_write` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PolicyWritten".
  */
@@ -12314,6 +13052,8 @@ export interface PolicyWritten {
 }
 /**
  * One key's values before and after a write.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SettingDiff".
@@ -12347,6 +13087,8 @@ export interface SettingDiff {
  * unreachable, when degraded admission stops at `politeness.degraded_max`,
  * and when the store reconnects.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PolitenessStoreDegraded".
  */
@@ -12377,6 +13119,8 @@ export interface PolitenessStoreDegraded {
  * What `locator.press` takes: the locator whose element gets the key,
  * the key, optional press/release delay, and optional `force`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PressParams".
  */
@@ -12405,6 +13149,8 @@ export interface PressParams {
  * What `locator.press_sequentially` takes: the locator, the text or Secret
  * placeholder name to type character by character, optional per-key delay,
  * and optional `force`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PressSequentiallyParams".
@@ -12439,6 +13185,8 @@ export interface PressSequentiallyParams {
 /**
  * One previewed Occurrence of a trigger: its UTC instant and its local
  * civil date-time with offset in the preview's IANA time zone.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PreviewOccurrence".
@@ -12480,6 +13228,8 @@ export interface ProtocolVersionUnsupportedDetails {
  * What `proxy.acquire` sends a Proxy provider Plugin or SDK handler
  * (ADRs 0021, 0104 and 0129; issue 1354): `{ session_id, domain, replacing }`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ProxyAcquireParams".
  */
@@ -12504,6 +13254,8 @@ export interface ProxyAcquireParams {
 /**
  * What a Proxy provider Plugin or SDK handler answers to `proxy.acquire`:
  * `{ server, username?, password? }`. Its `Debug` redacts `password`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ProxyAcquireResult".
@@ -12541,6 +13293,8 @@ export interface ProxyAuthFailedDetails {
 }
 /**
  * The bytes a Run sent and received through proxies of one proxy kind.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ProxyKindBytes".
@@ -12613,6 +13367,8 @@ export interface ProxyUnavailableDetails {
  * A key directory's entry of one key: its public JSON Web Key, named by
  * its thumbprint.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PublicSigningKey".
  */
@@ -12637,6 +13393,8 @@ export interface PublicSigningKey {
 /**
  * What `page.wait_for_url`, `page.wait_for_load_state` and
  * `locator.wait_for` answer once the state they waited for came.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Reached".
@@ -12691,6 +13449,8 @@ export interface RecipeInvalidDetails {
 /**
  * A Recipe's manifest (issue 1663; ADRs 0028, 0030 and 0096).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RecipeManifest".
  */
@@ -12732,6 +13492,8 @@ export interface RecipeManifest {
 /**
  * The runtime a program entry runs on.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Runtime".
  */
@@ -12748,6 +13510,8 @@ export interface Runtime {
 }
 /**
  * What `recipe.start` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RecipeStartParams".
@@ -12810,6 +13574,8 @@ export interface RecipeStartParams {
 /**
  * A Recipe a Schedule starts.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RecipeTarget".
  */
@@ -12871,6 +13637,8 @@ export interface RecordingInvalidDetails {
 /**
  * What a Run did with the Response recording its start named (ADR 0105).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RecordingReport".
  */
@@ -12907,6 +13675,8 @@ export interface RecordingReport {
 /**
  * What `recording.save_as` takes (ADRs 0105 and 0116).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RecordingSaveAsParams".
  */
@@ -12929,6 +13699,8 @@ export interface RecordingSaveAsParams {
 }
 /**
  * What `recording.save_as` answers once the file is whole (ADRs 0105 and 0116).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RecordingSaved".
@@ -12953,6 +13725,8 @@ export interface RecordingSaved {
  * How much work a resumed Run redid after its prior run epoch stopped on a
  * failed write or crash (ADRs 0122 and 0142).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RedoneReport".
  */
@@ -12969,6 +13743,8 @@ export interface RedoneReport {
 }
 /**
  * What `needs_you.remove_refetch_domain` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RefetchDomainRemoved".
@@ -13088,6 +13864,8 @@ export interface ResourcesExhaustedDetails {
  * What `response.body` takes: the page, the request whose response's
  * body it reads, and how long it waits for that request to end.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ResponseBodyParams".
  */
@@ -13166,6 +13944,8 @@ export interface ResponseTruncatedDetails {
  * What `events.resync` gives: the current state, from which the stream
  * continues.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Resync".
  */
@@ -13183,6 +13963,8 @@ export interface Resync {
 /**
  * A Run's three axes as they are now (ADR 0029): what
  * `run.axes_changed` reports, and what a resync gives of each Run.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunAxes".
@@ -13207,6 +13989,8 @@ export interface RunAxes {
 }
 /**
  * What `route.abort` takes: the request, and the error its page sees.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RouteAbortParams".
@@ -13236,12 +14020,16 @@ export interface RouteAlreadyHandledDetails {
 /**
  * What an answer to a route answers once the engine acted on it.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RouteAnswered".
  */
 export interface RouteAnswered {}
 /**
  * What a route's subscription answers when its page or Session closes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RouteEnded".
@@ -13250,6 +14038,8 @@ export interface RouteEnded {}
 /**
  * What `route.fetch` answers: the response the request got, its body
  * kept, for the handler to pass to `route.fulfill`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RouteFetched".
@@ -13277,6 +14067,8 @@ export interface RouteFetched {
 /**
  * What `route.fulfill` takes: the request, and the response the program
  * answers it with; nothing reaches the network.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RouteFulfillParams".
@@ -13309,6 +14101,8 @@ export interface RouteFulfillParams {
  * What `route.handle` gives the handler: the request, named by the ID its
  * answer passes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RouteHandleParams".
  */
@@ -13337,6 +14131,8 @@ export interface RouteHandleParams {
  * A request as a route sees it: as the page sent it, with the overrides of
  * the routes that fell back before. The engine's own additions, such as
  * the Session's cookies, come after every route, so none is here.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RouteRequest".
@@ -13378,6 +14174,8 @@ export interface RouteRequest {
  * What the handler replies to `route.handle` once it ended; a failure
  * reply says it failed.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RouteHandled".
  */
@@ -13387,6 +14185,8 @@ export interface RouteHandled {}
  * request, and what to send instead of what it carries. Each override
  * replaces its part whole; a header value may hold a Secret placeholder
  * (ADR 0092).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RouteOverridesParams".
@@ -13427,6 +14227,8 @@ export interface RouteOverridesParams {
 /**
  * What `run.abort` takes: the Run, and whether the abort was forwarded.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunAbortParams".
  */
@@ -13445,6 +14247,8 @@ export interface RunAbortParams {
 /**
  * What `run.aborting` carries.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunAborting".
  */
@@ -13461,6 +14265,8 @@ export interface RunAborting {
 /**
  * What `run.borrow` takes: the Run to borrow into, the browser family, and
  * optionally a specific page target and browser context ID.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunBorrowParams".
@@ -13492,6 +14298,8 @@ export interface RunBorrowParams {
 /**
  * What `run.checkpoint` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunCheckpointParams".
  */
@@ -13512,6 +14320,8 @@ export interface RunCheckpointParams {
 }
 /**
  * What `run.checkpointing` carries.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunCheckpointing".
@@ -13554,6 +14364,8 @@ export interface RunDetails {
 /**
  * What `run.discard` answers: the Run it discarded (ADRs 0001 and 0036).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunDiscarded".
  */
@@ -13566,6 +14378,8 @@ export interface RunDiscarded {
 /**
  * What `run.finish` takes: the Run, and how long the call waits for its
  * end.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunFinishParams".
@@ -13598,6 +14412,8 @@ export interface RunIdInvalidDetails {
 /**
  * One row of the Run index (ADR 0031): a Run, where its state is, its three
  * axes and, while it is live, the engine that owns it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunIndexRow".
@@ -13701,6 +14517,8 @@ export interface RunKeyMismatchDetails {
 /**
  * What `run.list` answers: the rows of its filter, in its order.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunList".
  */
@@ -13714,6 +14532,8 @@ export interface RunList {
 /**
  * What `run.list` takes: which rows of the Run index it answers, each
  * field given narrowing them, and in which order.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunListParams".
@@ -13788,6 +14608,8 @@ export interface RunListParams {
  * A span of time: from its first point, included, until its last,
  * excluded; an end left out leaves that side open.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TimeRange".
  */
@@ -13803,6 +14625,8 @@ export interface TimeRange {
 }
 /**
  * What `run.migrate` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunMigrateParams".
@@ -13822,6 +14646,8 @@ export interface RunMigrateParams {
 /**
  * What `run.migrating` carries.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunMigrating".
  */
@@ -13835,6 +14661,8 @@ export interface RunMigrating {
  * What `run.usage`, `run.started_as`, `run.pause` and `run.migrate` take:
  * the Run.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunParams".
  */
@@ -13847,6 +14675,8 @@ export interface RunParams {
 /**
  * A Run's progress as it is now (ADR 0102): what `run.progress` answers
  * and the `run.progress` event carries.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunProgress".
@@ -13915,6 +14745,8 @@ export interface RunProgress {
  * The worst storage level among the filesystems a Run writes to, with
  * that filesystem's folder and free space (ADR 0122).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunStorage".
  */
@@ -13935,6 +14767,8 @@ export interface RunStorage {
 /**
  * What a Run warns of (ADR 0102): a code of the warning table, or of a
  * newer engine's, kept as it is, with its message and what it concerns.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunWarning".
@@ -13960,6 +14794,8 @@ export interface RunWarning {
 /**
  * What `run.progress` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunProgressParams".
  */
@@ -13978,6 +14814,8 @@ export interface RunProgressParams {
 /**
  * What a Run states about itself when it ends (ADR 0102). A part no area
  * supplied is absent, never zero.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunReport".
@@ -14097,6 +14935,8 @@ export interface RunReport {
  * apply to it (ADRs 0041 and 0101): what `run.usage` answers and the
  * report carries.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunUsage".
  */
@@ -14180,6 +15020,8 @@ export interface RunUsage {
  * value, the layer that set it and, for the run layer, where the value came
  * from.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WeakenedSetting".
  */
@@ -14210,6 +15052,8 @@ export interface WeakenedSetting {
 }
 /**
  * What `run.resume` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunResumeParams".
@@ -14253,6 +15097,8 @@ export interface RunResumeParams {
 /**
  * What `run.set_progress_message` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunSetProgressMessageParams".
  */
@@ -14268,6 +15114,8 @@ export interface RunSetProgressMessageParams {
 }
 /**
  * What `run.start` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunStartParams".
@@ -14345,6 +15193,8 @@ export interface RunStartParams {
 /**
  * What a start answers once its Run is started, never at its end.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunStarted".
  */
@@ -14370,6 +15220,8 @@ export interface RunStarted {
 /**
  * What `run.started_as` answers: how the start that opened the Run's
  * handle reached it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunStartedAs".
@@ -14400,6 +15252,8 @@ export interface RunStateFilesystemUnsupportedDetails {
  * What `run.stop` takes: the Run, and how long the call waits for its
  * safe point.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunStopParams".
  */
@@ -14419,6 +15273,8 @@ export interface RunStopParams {
 /**
  * What `run.stopping` carries.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunStopping".
  */
@@ -14434,6 +15290,8 @@ export interface RunStopping {
 }
 /**
  * A code-free catalog run a Schedule starts.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunTarget".
@@ -14468,6 +15326,8 @@ export interface RunTargetUnbuiltDetails {}
 /**
  * A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunTrace".
  */
@@ -14493,6 +15353,8 @@ export interface RunTrace {
  * What `run.trace` answers: the Run's trace copy, or none when the Run keeps
  * no trace.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "RunTraceResult".
  */
@@ -14505,6 +15367,8 @@ export interface RunTraceResult {
 /**
  * What `sample.echo` repeats.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SampleEchoParams".
  */
@@ -14516,6 +15380,8 @@ export interface SampleEchoParams {
 }
 /**
  * What `sample.echo` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SampleEchoResult".
@@ -14541,6 +15407,8 @@ export interface SampleEchoed {
 /**
  * What a sample store keeps.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SampleStorePutParams".
  */
@@ -14557,6 +15425,8 @@ export interface SampleStorePutParams {
 /**
  * What a sample store answers once it kept a value.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SampleStorePutResult".
  */
@@ -14569,6 +15439,8 @@ export interface SampleStorePutResult {
 /**
  * What `session.save_identity` takes: the Session and the name under which
  * to save its cookies and storage (ADR 0092).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SaveIdentityParams".
@@ -14645,6 +15517,8 @@ export interface ScheduleCapExceededDetails {
 /**
  * What `schedule.create` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleCreateParams".
  */
@@ -14661,6 +15535,8 @@ export interface ScheduleCreateParams {
 }
 /**
  * What a Schedule is, as a program writes it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleDefinition".
@@ -14702,6 +15578,8 @@ export interface ScheduleDefinition {
  * across the Schedule's runs per `day`, `week` or `month` in the
  * Schedule's time zone.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SchedulePeriodLimits".
  */
@@ -14722,6 +15600,8 @@ export interface SchedulePeriodLimits {
 /**
  * What `schedule.create` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleCreated".
  */
@@ -14739,6 +15619,8 @@ export interface ScheduleCreated {
  * Something about a created Schedule its program should know, which did
  * not stop its creation.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleWarning".
  */
@@ -14754,6 +15636,8 @@ export interface ScheduleWarning {
 }
 /**
  * What `schedule.delete` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleDeleted".
@@ -14780,6 +15664,8 @@ export interface ScheduleExistsDetails {
 /**
  * What `schedule.get` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleGetParams".
  */
@@ -14796,6 +15682,8 @@ export interface ScheduleGetParams {
 }
 /**
  * A Schedule as its store holds it.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleInfo".
@@ -14847,6 +15735,8 @@ export interface ScheduleInfo {
 /**
  * What `schedule.list` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleList".
  */
@@ -14858,6 +15748,8 @@ export interface ScheduleList {
 }
 /**
  * What `schedule.list` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleListParams".
@@ -14884,6 +15776,8 @@ export interface ScheduleNotFoundDetails {
 /**
  * What `schedule.info` and `schedule.delete` take: the Schedule.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScheduleParams".
  */
@@ -14900,6 +15794,8 @@ export interface ScheduleParams {
 }
 /**
  * What `schedule.preview` answers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SchedulePreview".
@@ -14923,6 +15819,8 @@ export interface SchedulePreview {
  * a Client can render in its own locale, and the engine's English
  * rendering.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TriggerDescription".
  */
@@ -14942,6 +15840,8 @@ export interface TriggerDescription {
  * (the Daemon host's when absent), an optional instant after which
  * occurrences are listed (now when absent) and how many to list (5 when
  * absent, at most 100).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SchedulePreviewParams".
@@ -15022,6 +15922,8 @@ export interface SchemaValidatorFailedDetails {
  * collection ended and what the list declares, so a short read is never
  * silent.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "ScrollCollected".
  */
@@ -15042,6 +15944,8 @@ export interface ScrollCollected {
 }
 /**
  * One search hit returned by a Search provider.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SearchHit".
@@ -15075,6 +15979,8 @@ export interface SearchProviderUnavailableDetails {
 /**
  * What `search.query` sends a Search provider Plugin or SDK handler.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SearchQueryParams".
  */
@@ -15094,6 +16000,8 @@ export interface SearchQueryParams {
 }
 /**
  * What a Search provider Plugin or SDK handler answers to `search.query`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SearchQueryResult".
@@ -15178,6 +16086,8 @@ export interface SecretProviderNotSharedDetails {
  * What `secret.resolve` asks a Secret provider Plugin for: the Secret
  * reference to resolve, under the scheme its manifest declares.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SecretResolveParams".
  */
@@ -15197,6 +16107,8 @@ export interface SecretResolveParams {
  * value, and no other field. Its `Debug` hides the value so a decoded answer
  * never reaches a log or panic message.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SecretResolveResult".
  */
@@ -15209,6 +16121,8 @@ export interface SecretResolveResult {
 }
 /**
  * What `resolveSecret` answers: the value. Its `Debug` leaves it out.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SecretResolved".
@@ -15262,6 +16176,8 @@ export interface SecretUnboundDetails {
 }
 /**
  * What `secrets.resolve` gives the program's `resolveSecret`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SecretsResolveParams".
@@ -15377,6 +16293,8 @@ export interface SeedBatch {
  * matches by `value`, visible `label`, or zero-based `index`. Pass at least
  * one field; passing none fails with `invalid_params`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SelectOption".
  */
@@ -15397,6 +16315,8 @@ export interface SelectOption {
 /**
  * What `locator.select_option` takes: the locator, the options to select,
  * and optional `force`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SelectOptionParams".
@@ -15421,6 +16341,8 @@ export interface SelectOptionParams {
 /**
  * What `locator.select_option` answers: the `value` strings of every
  * `<option>` selected after the call.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SelectedOptions".
@@ -15459,12 +16381,16 @@ export interface SessionBoundToMachineDetails {}
 /**
  * What `session.close` answers once the Session is closed.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionClosed".
  */
 export interface SessionClosed {}
 /**
  * What `session.add_cookies` and `session.clear_cookies` answer once applied.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionCookiesChanged".
@@ -15473,6 +16399,8 @@ export interface SessionCookiesChanged {}
 /**
  * What `session.cookies` takes: the Session and an optional list of URLs to
  * filter cookies by.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionCookiesParams".
@@ -15491,6 +16419,8 @@ export interface SessionCookiesParams {
 }
 /**
  * What `session.cookies` answers: the matching cookies.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionCookiesResult".
@@ -15521,6 +16451,8 @@ export interface SessionExportOpenFailedDetails {
 /**
  * What `session.on_login` answers when its Session closes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionLoginEnded".
  */
@@ -15528,6 +16460,8 @@ export interface SessionLoginEnded {}
 /**
  * What `session.login` sends to the Client's registered `login` handler when
  * a page of its Session meets a login page (ADR 0092).
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionLoginHandleParams".
@@ -15560,6 +16494,8 @@ export interface SessionLoginHandleParams {
  * an error reply chains the exception onto `logged_out` if later steps do
  * not recover, or records it in the Run trace and Provenance if they do.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionLoginHandled".
  */
@@ -15584,6 +16520,8 @@ export interface SessionNotSavableDetails {
  * What `session.on` answers when its Session goes, closed or with its
  * Run.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionOnEnded".
  */
@@ -15591,6 +16529,8 @@ export interface SessionOnEnded {}
 /**
  * What `session.on_login` takes: the Session whose lost logins the program's
  * `login` function recovers.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionOnLoginParams".
@@ -15603,6 +16543,8 @@ export interface SessionOnLoginParams {
 }
 /**
  * What `session.on` takes: the Session and the event listened to.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionOnParams".
@@ -15620,6 +16562,8 @@ export interface SessionOnParams {
 /**
  * What `run.new_session` answers: the Session it opened.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionOpened".
  */
@@ -15633,6 +16577,8 @@ export interface SessionOpened {
  * What `session.pages` answers: the Session's open pages, in the order
  * they opened.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionPages".
  */
@@ -15644,6 +16590,8 @@ export interface SessionPages {
 }
 /**
  * What `session.close` takes: the Session.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionParams".
@@ -15701,6 +16649,8 @@ export interface SessionReservedDetails {
  * What `session.route` takes: the Session, and the URLs whose requests its
  * handler answers, on every page of the Session.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SessionRouteParams".
  */
@@ -15717,6 +16667,8 @@ export interface SessionRouteParams {
 /**
  * What `locator.set_checked` takes: the locator, the desired checked state,
  * and optional `force`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SetCheckedParams".
@@ -15741,6 +16693,8 @@ export interface SetCheckedParams {
  * What `locator.set_input_files` takes: the locator, the files to attach
  * (empty to clear), and optional `force`.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SetInputFilesParams".
  */
@@ -15764,6 +16718,8 @@ export interface SetInputFilesParams {
 }
 /**
  * What `connection.set_log_level` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SetLogLevelParams".
@@ -15912,6 +16868,8 @@ export interface SetupRequiredDetails {
 /**
  * What `signing_key.create` takes: where the key is kept.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SigningKeyCreateParams".
  */
@@ -15926,6 +16884,8 @@ export interface SigningKeyCreateParams {
 /**
  * What `signing_key.create` answers: the key's reference and its public
  * half, never its private key.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SigningKeyCreated".
@@ -15952,6 +16912,8 @@ export interface SigningKeyCreated {
 /**
  * What `signing_key.directory` answers: the directory's body and the
  * header fields its response carries, served as they are.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SigningKeyDirectory".
@@ -15995,6 +16957,8 @@ export interface SigningKeyDirectory {
  * What `signing_key.directory` takes: the keys it publishes and the
  * origin that serves it.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SigningKeyDirectoryParams".
  */
@@ -16036,6 +17000,8 @@ export interface SitePreferencesRefusedDetails {
  * Where a Client reconnects to receive a Run's event stream directly from its
  * owning Group member (ADR 0055).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "StreamRedirect".
  */
@@ -16054,6 +17020,8 @@ export interface StreamRedirect {
  * Client cancelling it: the engine stopped, or the subscription redirected to
  * the Run's owning Group member (ADR 0055).
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SubscriptionEnded".
  */
@@ -16067,6 +17035,8 @@ export interface SubscriptionEnded {
 /**
  * What the governor read and decided at one sample: the payload of
  * `engine.system_info`.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SystemInfo".
@@ -16187,6 +17157,8 @@ export interface TooManyRedirectsDetails {
 /**
  * What `page.touchscreen.tap` takes: the page and the point.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TouchscreenTapParams".
  */
@@ -16206,6 +17178,8 @@ export interface TouchscreenTapParams {
 }
 /**
  * What `trace.save_as` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TraceSaveAsParams".
@@ -16229,6 +17203,8 @@ export interface TraceSaveAsParams {
 /**
  * What `trace.save_as` answers once the file is whole.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TraceSaved".
  */
@@ -16251,6 +17227,8 @@ export interface TraceSaved {
 /**
  * What `trace.stream` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TraceStreamParams".
  */
@@ -16266,6 +17244,8 @@ export interface TraceStreamParams {
 }
 /**
  * What `trace.stream` answers once it sent every byte.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "TraceStreamed".
@@ -16283,12 +17263,16 @@ export interface TraceStreamed {
 /**
  * What `usage.list` takes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "UsageListParams".
  */
 export interface UsageListParams {}
 /**
  * What `usage.list` answers, and what `usage --json` prints.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "UsageListResult".
@@ -16303,6 +17287,8 @@ export interface UsageListResult {
  * What `usage.raise` takes: a Limit a person sets, which replaces every
  * Limit of its scope, Usage kind, currency and period that is not a
  * managed Operator policy's, keeping the Usage counted against them.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "UsageRaiseParams".
@@ -16339,6 +17325,8 @@ export interface UsageRaiseParams {
  * What `usage.set` takes: a Limit of the caller's own, which holds beside
  * the others, so the tightest one holds.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "UsageSetParams".
  */
@@ -16373,6 +17361,8 @@ export interface UsageSetParams {
 /**
  * One user-level value `config.user_write` writes.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "UserChange".
  */
@@ -16391,6 +17381,8 @@ export interface UserChange {
 /**
  * What `config.user_write` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "UserConfigurationWritten".
  */
@@ -16402,6 +17394,8 @@ export interface UserConfigurationWritten {
 }
 /**
  * What `config.user_write` takes.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "UserWriteParams".
@@ -16441,6 +17435,8 @@ export interface ValueInvalidDetails {
  * What `locator.wait_for_count` takes: the locator and the count its
  * matches must reach.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WaitForCountParams".
  */
@@ -16465,6 +17461,8 @@ export interface WaitForCountParams {
  * page, and the URLs of the requests they wait for; any request when none
  * is given.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WaitForExchangeParams".
  */
@@ -16487,6 +17485,8 @@ export interface WaitForExchangeParams {
 /**
  * What `page.wait_for_function` takes: the page, the function's source,
  * its argument, its world, and how often it is checked.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WaitForFunctionParams".
@@ -16526,6 +17526,8 @@ export interface WaitForFunctionParams {
 /**
  * What `page.wait_for_load_state` takes: the page and the state.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WaitForLoadStateParams".
  */
@@ -16549,6 +17551,8 @@ export interface WaitForLoadStateParams {
  * What `page.wait_for_request_finished` takes: the page, and the URLs of
  * the requests it waits for; any request when none is given.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WaitForRequestFinishedParams".
  */
@@ -16571,6 +17575,8 @@ export interface WaitForRequestFinishedParams {
 /**
  * What `page.wait_for_url` takes: the page, the URL it waits for, and the
  * state a new document must reach.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WaitForUrlParams".
@@ -16601,6 +17607,8 @@ export interface WaitForUrlParams {
  * a page-opening call waits on the Resource governor's admission under load so
  * Clients can distinguish governor throttling from a hang.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WaitingForAdmission".
  */
@@ -16629,6 +17637,8 @@ export interface WaitingForAdmission {
 /**
  * What `needs_you.deny_wall_domain` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WallDomainDenied".
  */
@@ -16650,6 +17660,8 @@ export interface WallDomainDenied {
 /**
  * What `page.page_error` reports, `WebError`: an exception the page did
  * not catch (ADR 0085), never a `PageError`, ADR 0079's group.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WebError".
@@ -16676,6 +17688,8 @@ export interface WebError {
 /**
  * What `web_socket.close` reports: a page's WebSocket closed.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WebSocketClosed".
  */
@@ -16692,6 +17706,8 @@ export interface WebSocketClosed {
 /**
  * What `web_socket.frame_sent` and `web_socket.frame_received` report: one
  * message frame of a page's WebSocket.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "WebSocketFrame".

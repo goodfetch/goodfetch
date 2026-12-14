@@ -154,23 +154,14 @@ impl SessionEmulation {
     }
 
     /// Whether `Emulation.setDeviceMetricsOverride` is needed when preparing
-    /// a freshly opened page target: at default headless settings
-    /// (`1280x720`, scale `1`, desktop) the launch `--window-size` sets the
-    /// default window size with zero extra CDP commands (C7).
+    /// a freshly opened page target: every non-borrowed page with an explicit
+    /// viewport (including the default headless `1280×720`, because full
+    /// headless Chromium applies `--window-size` to outer window bounds and
+    /// leaves `innerHeight` short by browser chrome), a non-default device
+    /// scale factor, or mobile emulation sends the override on open (#4054).
     pub(crate) fn needs_device_metrics_on_open(&self) -> bool {
-        if self.is_borrowed() {
-            return false;
-        }
-        let non_default_scale = !self.device_scale_factor.is_default();
-        match self.viewport {
-            Some(viewport) => {
-                !matches!(self.mode, SessionMode::Headless)
-                    || viewport != Viewport::DEFAULT
-                    || non_default_scale
-                    || self.is_mobile
-            }
-            None => non_default_scale || self.is_mobile,
-        }
+        !self.is_borrowed()
+            && (self.viewport.is_some() || !self.device_scale_factor.is_default() || self.is_mobile)
     }
 }
 

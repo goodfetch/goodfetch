@@ -6,12 +6,14 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use goodfetch_cdp::generated::page;
+use goodfetch_cdp::generated::{browser, page};
 use goodfetch_cdp::{Failure, SessionId as TargetSession};
 use goodfetch_engine::clock::Clock;
 use serde_json::json;
 
-use super::{Browser, replay};
+use super::{Browser, PageDriver, replay};
+use crate::cdp::CdpPage;
+use crate::emulation::SessionEmulation;
 
 /// `retry_when_active` bounds cumulative wait + retry time by the single
 /// caller `limit` rather than multiplying `limit` across retries (#2328).
@@ -123,5 +125,226 @@ async fn retry_when_active_bounds_retry_send_by_remaining_limit() {
     assert!(
         elapsed <= limit + Duration::from_millis(50),
         "cumulative time {elapsed:?} must stay within caller limit {limit:?}"
+    );
+}
+
+fn page_not_active(command: &serde_json::Value) -> serde_json::Value {
+    json!({
+        "id": command["id"],
+        "sessionId": replay::SESSION,
+        "error": {
+            "code": -32000,
+            "message": "Not attached to an active page",
+        }
+    })
+}
+
+/// Pipelined `prepare_page` preserves `#2328`'s `Refusal::PageNotActive` retry
+/// for page-setup and emulation commands and re-issues dependent
+/// `Page.setLifecycleEventsEnabled` when `Page.enable` had to retry (#4054).
+#[tokio::test(start_paused = true)]
+async fn prepare_page_retries_on_page_not_active_and_reissues_dependent_lifecycle() {
+    let clock = Clock::paused(UNIX_EPOCH);
+    let ((connection, driver), mut played) = replay::connected();
+    let browser = Browser::played(connection).with_clock(clock);
+    let session = TargetSession(replay::SESSION.to_owned());
+
+    let server = async move {
+        let initial = [
+            played.command().await,
+            played.command().await,
+            played.command().await,
+            played.command().await,
+            played.command().await,
+        ];
+        assert_eq!(
+            initial.each_ref().map(|cmd| cmd["method"].clone()),
+            [
+                json!("Emulation.setFocusEmulationEnabled"),
+                json!("Page.enable"),
+                json!("Page.setLifecycleEventsEnabled"),
+                json!("Network.enable"),
+                json!("Emulation.setDeviceMetricsOverride"),
+            ]
+        );
+        // `Page.enable` hits PageNotActive; the pipelined lifecycle command
+        // fails because Page wasn't enabled yet; `Emulation.setDeviceMetricsOverride`
+        // also hits PageNotActive.
+        played
+            .send(&[
+                replay::answer(&initial[0], json!({})),
+                page_not_active(&initial[1]),
+                json!({
+                    "id": initial[2]["id"],
+                    "sessionId": replay::SESSION,
+                    "error": {
+                        "code": -32000,
+                        "message": "Page agent needs to be enabled",
+                    }
+                }),
+                replay::answer(&initial[3], json!({})),
+                page_not_active(&initial[4]),
+            ])
+            .await;
+
+        // Retry of `Page.enable` via `Runtime.getIsolateId`, followed by
+        // re-issued `Page.setLifecycleEventsEnabled`.
+        let wait_page = played.command().await;
+        assert_eq!(wait_page["method"], json!("Runtime.getIsolateId"));
+        played
+            .send(&[replay::answer(&wait_page, json!({ "id": "iso-1" }))])
+            .await;
+
+        let retry_page = played.command().await;
+        assert_eq!(retry_page["method"], json!("Page.enable"));
+        played.send(&[replay::answer(&retry_page, json!({}))]).await;
+
+        let resent_lifecycle = played.command().await;
+        assert_eq!(
+            resent_lifecycle["method"],
+            json!("Page.setLifecycleEventsEnabled")
+        );
+        played
+            .send(&[replay::answer(&resent_lifecycle, json!({}))])
+            .await;
+
+        // Retry of `Emulation.setDeviceMetricsOverride` via `Runtime.getIsolateId`.
+        let wait_emul = played.command().await;
+        assert_eq!(wait_emul["method"], json!("Runtime.getIsolateId"));
+        played
+            .send(&[replay::answer(&wait_emul, json!({ "id": "iso-2" }))])
+            .await;
+
+        let retry_emul = played.command().await;
+        assert_eq!(
+            retry_emul["method"],
+            json!("Emulation.setDeviceMetricsOverride")
+        );
+        played.send(&[replay::answer(&retry_emul, json!({}))]).await;
+        drop(played);
+    };
+
+    let (_, result, ()) = tokio::join!(
+        driver.run(),
+        async {
+            let res = browser
+                .prepare_page(&session, &SessionEmulation::default())
+                .await;
+            drop(browser);
+            res
+        },
+        server,
+    );
+    result.unwrap();
+}
+
+/// Pipelined `take_styles_opening` retries `DOM.enable` on
+/// `Refusal::PageNotActive` and re-sends `CSS.enable` after `DOM.enable`
+/// succeeds so a stale pipelined `CSS.enable` rejection never fails page open
+/// (#2328, #4054).
+#[tokio::test(start_paused = true)]
+async fn take_styles_opening_retries_dom_on_page_not_active_and_resends_css() {
+    let ((connection, driver), mut played) = replay::connected();
+    let page_driver = PageDriver::played(connection);
+
+    let server = async move {
+        let dom = played.command().await;
+        let css = played.command().await;
+        assert_eq!(dom["method"], json!("DOM.enable"));
+        assert_eq!(css["method"], json!("CSS.enable"));
+
+        played
+            .send(&[
+                page_not_active(&dom),
+                json!({
+                    "id": css["id"],
+                    "sessionId": replay::SESSION,
+                    "error": {
+                        "code": -32000,
+                        "message": "DOM agent needs to be enabled first",
+                    }
+                }),
+            ])
+            .await;
+
+        let wait_dom = played.command().await;
+        assert_eq!(wait_dom["method"], json!("Runtime.getIsolateId"));
+        played
+            .send(&[replay::answer(&wait_dom, json!({ "id": "iso-1" }))])
+            .await;
+
+        let retry_dom = played.command().await;
+        assert_eq!(retry_dom["method"], json!("DOM.enable"));
+        played.send(&[replay::answer(&retry_dom, json!({}))]).await;
+
+        let resent_css = played.command().await;
+        assert_eq!(resent_css["method"], json!("CSS.enable"));
+        played.send(&[replay::answer(&resent_css, json!({}))]).await;
+        drop(played);
+    };
+
+    let (_, result, ()) = tokio::join!(
+        driver.run(),
+        async {
+            let res = CdpPage::of(&page_driver).take_styles_opening().await;
+            drop(page_driver);
+            res
+        },
+        server,
+    );
+    result.unwrap();
+}
+
+/// `take_styles_opening` keeps `DOM.enable` strictly ahead of `CSS.enable` on
+/// the wire even when all 64 slots of the shared CDP command queue are full
+/// when `DOM.enable` starts (#4054).
+#[tokio::test(start_paused = true)]
+async fn take_styles_opening_preserves_dom_before_css_when_queue_is_full() {
+    const QUEUE_SLOTS: usize = 64;
+    let ((connection, driver), mut played) = replay::connected();
+    let filled: Vec<_> = (0..QUEUE_SLOTS)
+        .map(|_| connection.start(None, &browser::GetVersionParams {}, Duration::from_secs(5)))
+        .collect();
+    let page_driver = PageDriver::played(connection);
+
+    let server = async move {
+        let mut methods = Vec::with_capacity(QUEUE_SLOTS + 2);
+        for _ in 0..QUEUE_SLOTS + 2 {
+            let command = played.command().await;
+            let method = command["method"].as_str().unwrap_or_default().to_owned();
+            let result = if method == "Browser.getVersion" {
+                json!({
+                    "protocolVersion": "1.3",
+                    "product": "Chrome/156.0.8078.4",
+                    "revision": "@test",
+                    "userAgent": "Mozilla/5.0",
+                    "jsVersion": "12.0",
+                })
+            } else {
+                json!({})
+            };
+            methods.push(method);
+            played.send(&[replay::answer(&command, result)]).await;
+        }
+        drop(played);
+        methods
+    };
+
+    let (_, result, methods) = tokio::join!(
+        driver.run(),
+        async {
+            let res = CdpPage::of(&page_driver).take_styles_opening().await;
+            for answer in filled {
+                answer.await.unwrap();
+            }
+            drop(page_driver);
+            res
+        },
+        server,
+    );
+    result.unwrap();
+    assert_eq!(
+        &methods[QUEUE_SLOTS..],
+        &["DOM.enable".to_owned(), "CSS.enable".to_owned()]
     );
 }

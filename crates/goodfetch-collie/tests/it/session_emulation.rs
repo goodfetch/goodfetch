@@ -217,19 +217,10 @@ fn assert_desktop_default_layout(engine: &mut goodfetch_test_client::Attached, l
             dark: window.matchMedia('(prefers-color-scheme: dark)').matches,
         })",
     );
-    // Full headless Chromium applies `--window-size=1280,720` to outer window
-    // bounds (leaving ~143px of browser chrome on Linux so `innerHeight` is
-    // 577; `chrome-headless-shell` reports 720). Exact default viewport
-    // override waits for #4054 / #2183's command batching so
-    // `C7.opening_commands` stays at 13.
-    let desktop_height = desktop["height"].as_i64().unwrap_or_default();
-    assert!(
-        desktop_height > 0 && desktop_height <= 720,
-        "unexpected default desktop height: {desktop}"
-    );
     assert_eq!(
         (
             desktop["width"].clone(),
+            desktop["height"].clone(),
             desktop["dpr"].clone(),
             desktop["touch"].clone(),
             desktop["below768"].clone(),
@@ -239,6 +230,7 @@ fn assert_desktop_default_layout(engine: &mut goodfetch_test_client::Attached, l
         ),
         (
             json!(1280),
+            json!(720),
             json!(1),
             json!(0),
             json!(false),

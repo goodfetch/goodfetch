@@ -62,8 +62,8 @@ use goodfetch_cdp::generated::{
     browser, emulation as cdp_emulation, fetch, network, page, runtime, storage, target,
 };
 use goodfetch_cdp::{
-    Command, Connection, Failure, RawEvent, Refusal, SessionId as TargetSession, Subscription,
-    SubscriptionEnd,
+    Answer, Command, Connection, Failure, RawEvent, Refusal, SessionId as TargetSession,
+    Subscription, SubscriptionEnd,
 };
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
@@ -317,7 +317,7 @@ pub(crate) const GUARD_WORLD: &str = "goodfetch-guard";
 /// early capture hook installed on `window` before any page script runs so
 /// `check.js` can prove whether an intercepted event was suppressed before
 /// any site listener could observe it (ADR 0019, #4783).
-const GUARD_MARKER: &str = r#"globalThis.__goodfetch_guard__ = true;
+pub(crate) const GUARD_MARKER: &str = r#"globalThis.__goodfetch_guard__ = true;
 (() => {
   const key = Symbol.for("goodfetch.guard.hook");
   if (globalThis[key]) return;
@@ -338,6 +338,61 @@ const GUARD_MARKER: &str = r#"globalThis.__goodfetch_guard__ = true;
   for (const type of types) window.addEventListener(type, dispatch, true);
   globalThis[key] = hook;
 })();"#;
+
+/// A pipelined command already queued in submission order by [`Browser::start`],
+/// carrying its start instant and deadline so [`Browser::finish`] can run
+/// `#2328`'s [`Refusal::PageNotActive`] retry within the same caller budget.
+pub(crate) struct Started<T> {
+    answer: Answer<T>,
+    at: tokio::time::Instant,
+    limit: Duration,
+}
+
+/// Pending CDP answer paired with its params for one pipelined emulation
+/// command started by [`Browser::start_emulation`], so [`Browser::finish_emulation`]
+/// can retry on [`Refusal::PageNotActive`] (#2328, #4054).
+enum EmulationAnswer {
+    SetDeviceMetricsOverride(
+        Box<cdp_emulation::SetDeviceMetricsOverrideParams>,
+        Started<cdp_emulation::SetDeviceMetricsOverrideReturns>,
+    ),
+    ClearDeviceMetricsOverride(
+        cdp_emulation::ClearDeviceMetricsOverrideParams,
+        Started<cdp_emulation::ClearDeviceMetricsOverrideReturns>,
+    ),
+    SetTouchEmulationEnabled(
+        cdp_emulation::SetTouchEmulationEnabledParams,
+        Started<cdp_emulation::SetTouchEmulationEnabledReturns>,
+    ),
+    SetEmulatedMedia(
+        cdp_emulation::SetEmulatedMediaParams,
+        Started<cdp_emulation::SetEmulatedMediaReturns>,
+    ),
+    SetScriptExecutionDisabled(
+        cdp_emulation::SetScriptExecutionDisabledParams,
+        Started<cdp_emulation::SetScriptExecutionDisabledReturns>,
+    ),
+    SetLocaleOverride(
+        cdp_emulation::SetLocaleOverrideParams,
+        Started<cdp_emulation::SetLocaleOverrideReturns>,
+    ),
+    SetTimezoneOverride(
+        cdp_emulation::SetTimezoneOverrideParams,
+        Started<cdp_emulation::SetTimezoneOverrideReturns>,
+    ),
+    SetGeolocationOverride(
+        cdp_emulation::SetGeolocationOverrideParams,
+        Started<cdp_emulation::SetGeolocationOverrideReturns>,
+    ),
+    ClearGeolocationOverride(
+        cdp_emulation::ClearGeolocationOverrideParams,
+        Started<cdp_emulation::ClearGeolocationOverrideReturns>,
+    ),
+    EmulateNetworkConditions(
+        network::EmulateNetworkConditionsParams,
+        Started<network::EmulateNetworkConditionsReturns>,
+    ),
+}
 
 /// Whether the engine alone drives a browser or other code may also read and
 /// drive it (ADRs 0056 and 0114).
@@ -829,6 +884,71 @@ impl Browser {
         Err(last)
     }
 
+    /// Queues `params` on `session` in strict wire order without waiting for
+    /// its reply, checking the lease and counting the command before awaiting
+    /// room in the driver's queue
+    /// ([`Connection::start_ordered`](goodfetch_cdp::Connection::start_ordered)).
+    async fn start<C>(
+        &self,
+        session: Option<&TargetSession>,
+        params: &C,
+        call: &Call,
+    ) -> Result<Started<C::Returns>, CallError>
+    where
+        C: Command,
+        C::Returns: Send + 'static,
+    {
+        if let Err(failure) = self.leased::<C>() {
+            return Err(self.failed(call, &failure).await);
+        }
+        self.counted();
+        let at = self.clock.now();
+        let limit = self.deadlines.command_limit(call);
+        match self.connection.start_ordered(session, params, limit).await {
+            Ok(answer) => Ok(Started { answer, at, limit }),
+            Err(failure) => Err(self.failed(call, &failure).await),
+        }
+    }
+
+    /// Awaits a command queued with [`Self::start`], preserving `#2328`'s
+    /// [`Refusal::PageNotActive`] retry via [`Self::retry_when_active`] on
+    /// page-session commands. Returns `(returned, retried)`.
+    async fn finish<C>(
+        &self,
+        session: Option<&TargetSession>,
+        params: &C,
+        started: Started<C::Returns>,
+        call: &Call,
+    ) -> Result<(C::Returns, bool), CallError>
+    where
+        C: Command,
+    {
+        match started.answer.await {
+            Ok(returned) => Ok((returned, false)),
+            Err(
+                failure @ Failure::Refused {
+                    refusal: Refusal::PageNotActive,
+                    ..
+                },
+            ) => match session {
+                Some(target) => match Box::pin(self.retry_when_active(
+                    target,
+                    params,
+                    started.limit,
+                    started.at,
+                    failure,
+                ))
+                .await
+                {
+                    Ok(returned) => Ok((returned, true)),
+                    Err(retry_failure) => Err(self.failed(call, &retry_failure).await),
+                },
+                None => Err(self.failed(call, &failure).await),
+            },
+            Err(failure) => Err(self.failed(call, &failure).await),
+        }
+    }
+
     /// Sends `commands` on `session` as one burst
     /// ([`Connection::burst`](goodfetch_cdp::Connection::burst)) within the
     /// deadline of `call`; a failure raises the code of `call`.
@@ -987,11 +1107,33 @@ impl Browser {
         }
     }
 
+    /// Builds the `Emulation.setUserAgentOverride` params carrying the
+    /// headless window identity (when present) and `browser.locale` as
+    /// `acceptLanguage`. On headful Chromium and `chrome-headless-shell`
+    /// (`identity: None`), returns an empty `userAgent` (leaving Chromium's UA
+    /// intact) whenever `locale` is set or `force_all` restores after a Lent
+    /// page's attach ends.
+    fn identity_locale_command(
+        &self,
+        emulation: &SessionEmulation,
+        force_all: bool,
+    ) -> Option<cdp_emulation::SetUserAgentOverrideParams> {
+        if let Some(identity) = &self.identity {
+            return Some(identity.command(emulation.locale.as_deref()));
+        }
+        if !emulation.is_borrowed() && (force_all || emulation.locale.is_some()) {
+            return Some(cdp_emulation::SetUserAgentOverrideParams {
+                user_agent: String::new(),
+                accept_language: emulation.locale.clone(),
+                platform: None,
+                user_agent_metadata: None,
+            });
+        }
+        None
+    }
+
     /// Sends `Emulation.setUserAgentOverride` carrying the headless window
-    /// identity (when present) and `browser.locale` as `acceptLanguage`. On
-    /// headful Chromium and `chrome-headless-shell` (`identity: None`), sends
-    /// an empty `userAgent` (leaving Chromium's UA intact) whenever `locale`
-    /// is set or `force_all` restores after a Lent page's attach ends.
+    /// identity (when present) and `browser.locale` as `acceptLanguage`.
     async fn apply_identity_locale(
         &self,
         session: &TargetSession,
@@ -999,36 +1141,118 @@ impl Browser {
         call: &Call,
         force_all: bool,
     ) -> Result<(), CallError> {
-        if let Some(identity) = &self.identity {
-            return self
-                .send(
-                    Some(session),
-                    &identity.command(emulation.locale.as_deref()),
-                    call,
-                )
-                .await
-                .map(drop);
+        if let Some(params) = self.identity_locale_command(emulation, force_all) {
+            return self.send(Some(session), &params, call).await.map(drop);
         }
-        if !emulation.is_borrowed() && (force_all || emulation.locale.is_some()) {
-            return self
-                .send(
-                    Some(session),
-                    &cdp_emulation::SetUserAgentOverrideParams {
-                        user_agent: String::new(),
-                        accept_language: emulation.locale.clone(),
-                        platform: None,
-                        user_agent_metadata: None,
-                    },
-                    call,
-                )
-                .await
-                .map(drop);
+        Ok(())
+    }
+
+    /// Starts the planned emulation commands for `emulation` on page target
+    /// `session` in order so they pipeline onto the wire during page opening.
+    async fn start_emulation(
+        &self,
+        session: &TargetSession,
+        emulation: &SessionEmulation,
+        call: &Call,
+        force_all: bool,
+    ) -> Result<Vec<EmulationAnswer>, CallError> {
+        let mut answers = Vec::new();
+        for command in self::emulation::page_commands(emulation, force_all) {
+            let answer = match command {
+                self::emulation::PageCommand::SetDeviceMetricsOverride(params) => {
+                    let started = self.start(Some(session), &*params, call).await?;
+                    EmulationAnswer::SetDeviceMetricsOverride(params, started)
+                }
+                self::emulation::PageCommand::ClearDeviceMetricsOverride(params) => {
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::ClearDeviceMetricsOverride(params, started)
+                }
+                self::emulation::PageCommand::SetTouchEmulationEnabled(params) => {
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetTouchEmulationEnabled(params, started)
+                }
+                self::emulation::PageCommand::SetEmulatedMedia(params) => {
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetEmulatedMedia(params, started)
+                }
+                self::emulation::PageCommand::SetScriptExecutionDisabled(params) => {
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetScriptExecutionDisabled(params, started)
+                }
+                self::emulation::PageCommand::SetLocaleOverride(params) => {
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetLocaleOverride(params, started)
+                }
+                self::emulation::PageCommand::SetTimezoneOverride(params) => {
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetTimezoneOverride(params, started)
+                }
+                self::emulation::PageCommand::SetGeolocationOverride(params) => {
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetGeolocationOverride(params, started)
+                }
+                self::emulation::PageCommand::ClearGeolocationOverride(params) => {
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::ClearGeolocationOverride(params, started)
+                }
+                self::emulation::PageCommand::EmulateNetworkConditions(params) => {
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::EmulateNetworkConditions(params, started)
+                }
+            };
+            answers.push(answer);
+        }
+        Ok(answers)
+    }
+
+    /// Awaits pipelined emulation answers in the order they were started,
+    /// retrying any command refused with [`Refusal::PageNotActive`] (#2328).
+    async fn finish_emulation(
+        &self,
+        session: &TargetSession,
+        answers: Vec<EmulationAnswer>,
+        call: &Call,
+    ) -> Result<(), CallError> {
+        for answer in answers {
+            match answer {
+                EmulationAnswer::SetDeviceMetricsOverride(params, ans) => {
+                    self.finish(Some(session), &*params, ans, call).await?;
+                }
+                EmulationAnswer::ClearDeviceMetricsOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
+                }
+                EmulationAnswer::SetTouchEmulationEnabled(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
+                }
+                EmulationAnswer::SetEmulatedMedia(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
+                }
+                EmulationAnswer::SetScriptExecutionDisabled(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
+                }
+                EmulationAnswer::SetLocaleOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
+                }
+                EmulationAnswer::SetTimezoneOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
+                }
+                EmulationAnswer::SetGeolocationOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
+                }
+                EmulationAnswer::ClearGeolocationOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
+                }
+                EmulationAnswer::EmulateNetworkConditions(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
+                }
+            }
         }
         Ok(())
     }
 
     /// Sends the planned emulation commands for `emulation` on page target
-    /// `session`. Sends zero commands at default headless settings when
+    /// `session`. Sends zero commands for Borrowed sessions and headful
+    /// `viewport: null` sessions with default scale and desktop mode when
     /// `force_all` is `false`.
     async fn apply_emulation(
         &self,
@@ -1382,44 +1606,60 @@ impl Browser {
     /// Prepares the page target attached on `session` for the engine, before
     /// it runs anything of its own: it reports itself focused, shows its
     /// browser's identity, reports its frames' lifecycle and its network, and
-    /// holds the guard's world's marker.
+    /// applies the Session's device emulation (pipelined in order over CDP;
+    /// the guard-world marker is registered together with the Consent prompt
+    /// runner, or alone when consent handling is `off`, during `hold`; #4054).
     async fn prepare_page(
         &self,
         session: &TargetSession,
         emulation: &SessionEmulation,
     ) -> Result<(), CallError> {
         let opening = self.opening();
-        self.send(
-            Some(session),
-            &cdp_emulation::SetFocusEmulationEnabledParams { enabled: true },
-            &opening,
-        )
-        .await?;
-        self.apply_identity_locale(session, emulation, &opening, false)
+        let focus_params = cdp_emulation::SetFocusEmulationEnabledParams { enabled: true };
+        let identity_params = self.identity_locale_command(emulation, false);
+        let page_enable_params = page::EnableParams::default();
+        let lifecycle_params = page::SetLifecycleEventsEnabledParams { enabled: true };
+        let network_params = network::EnableParams::default();
+
+        let focus = self.start(Some(session), &focus_params, &opening).await?;
+        let identity = match &identity_params {
+            Some(params) => Some(self.start(Some(session), params, &opening).await?),
+            None => None,
+        };
+        let page_enable = self
+            .start(Some(session), &page_enable_params, &opening)
             .await?;
-        self.send(Some(session), &page::EnableParams::default(), &opening)
+        let lifecycle = self
+            .start(Some(session), &lifecycle_params, &opening)
             .await?;
-        self.send(
-            Some(session),
-            &page::SetLifecycleEventsEnabledParams { enabled: true },
-            &opening,
-        )
-        .await?;
-        self.send(Some(session), &network::EnableParams::default(), &opening)
+        let network = self.start(Some(session), &network_params, &opening).await?;
+        let emulation_answers = self
+            .start_emulation(session, emulation, &opening, false)
             .await?;
-        self.apply_emulation(session, emulation, &opening, false)
+
+        self.finish(Some(session), &focus_params, focus, &opening)
             .await?;
-        self.send(
-            Some(session),
-            &page::AddScriptToEvaluateOnNewDocumentParams {
-                source: GUARD_MARKER.to_owned(),
-                world_name: Some(GUARD_WORLD.to_owned()),
-                include_command_line_api: None,
-                run_immediately: Some(true),
-            },
-            &opening,
-        )
-        .await?;
+        if let (Some(params), Some(ans)) = (&identity_params, identity) {
+            self.finish(Some(session), params, ans, &opening).await?;
+        }
+        let (_, page_retried) = self
+            .finish(Some(session), &page_enable_params, page_enable, &opening)
+            .await?;
+        if page_retried {
+            // `Page.enable` only succeeded after a `PageNotActive` retry, so
+            // drop the pipelined `Page.setLifecycleEventsEnabled` answer and
+            // re-issue it cleanly now that the Page agent is enabled.
+            drop(lifecycle);
+            self.send(Some(session), &lifecycle_params, &opening)
+                .await?;
+        } else {
+            self.finish(Some(session), &lifecycle_params, lifecycle, &opening)
+                .await?;
+        }
+        self.finish(Some(session), &network_params, network, &opening)
+            .await?;
+        self.finish_emulation(session, emulation_answers, &opening)
+            .await?;
         Ok(())
     }
 
@@ -2367,7 +2607,7 @@ pub(crate) struct LocalBrowser {
     /// The egress relay's certificate authority, which it trusts.
     authority: Option<Arc<Authority>>,
     /// Whether this dedicated browser enables Global Privacy Control
-    /// (`GlobalPrivacyControlTest` + `Browser.setGlobalPrivacyControl`,
+    /// (`GlobalPrivacyControlApi` + `Browser.setGlobalPrivacyControl`,
     /// ADR 0048, issue 758).
     gpc: bool,
     /// When this dedicated browser launches on a user's Profile directory in
@@ -3061,10 +3301,9 @@ impl<B: Connect> SessionDriver<B> {
                     top: None,
                     // Never pass `width`/`height` here: Chromium refuses them
                     // (-32602) on the second tab in an existing browser
-                    // context unless `new_window` is true. Default headless
-                    // sizing comes from `--window-size=1280,720` at launch,
-                    // and non-default viewports use
-                    // `Emulation.setDeviceMetricsOverride`.
+                    // context unless `new_window` is true. Viewport sizing
+                    // (including default headless `1280×720`) is applied via
+                    // `Emulation.setDeviceMetricsOverride` in `prepare_page`.
                     width: None,
                     height: None,
                     window_state: None,
@@ -4032,6 +4271,44 @@ impl PageDriver {
     ) -> Result<C::Returns, CallError> {
         self.browser
             .send(Some(&self.session), params, &self.browser.opening())
+            .await
+    }
+
+    /// Queues `params` on the page's target in strict wire order as one of the
+    /// commands that open the page without waiting for its reply, so
+    /// back-to-back opening commands pipeline in order even under queue
+    /// backpressure (#4054).
+    pub(crate) async fn start_opening_command<C>(
+        &self,
+        params: &C,
+    ) -> Result<Started<C::Returns>, CallError>
+    where
+        C: Command,
+        C::Returns: Send + 'static,
+    {
+        self.browser
+            .start(Some(&self.session), params, &self.browser.opening())
+            .await
+    }
+
+    /// Awaits a pipelined opening command started with
+    /// [`Self::start_opening_command`], retrying on [`Refusal::PageNotActive`]
+    /// (#2328) and returning `(returned, retried)`.
+    pub(crate) async fn finish_opening_command<C>(
+        &self,
+        started: Started<C::Returns>,
+        params: &C,
+    ) -> Result<(C::Returns, bool), CallError>
+    where
+        C: Command,
+    {
+        self.browser
+            .finish(
+                Some(&self.session),
+                params,
+                started,
+                &self.browser.opening(),
+            )
             .await
     }
 

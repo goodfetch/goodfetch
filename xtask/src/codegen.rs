@@ -278,7 +278,7 @@ impl External {
             Generator::DatamodelCodegen => &python::DATAMODEL_CODEGEN_OPTIONS,
         };
         let rewrites: &[&str] = match self.generator {
-            Generator::Json2ts => &[],
+            Generator::Json2ts => &[typescript::EXPERIMENTAL_HELPERS_REWRITE],
             Generator::DatamodelCodegen => &[python::model_defaults::REWRITE],
         };
         let mut recipe = self.input.clone();
@@ -803,19 +803,27 @@ fn run_generator(
             String::from_utf8_lossy(&result.stderr)
         );
     }
-    let mut generated = std::fs::read(&output)
+    let generated = std::fs::read(&output)
         .with_context(|| format!("reading what the generator of {} wrote", external.output))?;
-    if let Generator::DatamodelCodegen = external.generator {
-        let text = String::from_utf8(generated)
-            .with_context(|| format!("reading {}'s generated text", external.output))?;
-        generated = match python::model_defaults::rewrite(&text) {
-            Some(rewritten) => {
-                ruff_format(&generators.datamodel_codegen, root, scratch, &rewritten)
-                    .with_context(|| format!("formatting {} again", external.output))?
+    let generated = match external.generator {
+        Generator::Json2ts => {
+            let text = String::from_utf8(generated)
+                .with_context(|| format!("reading {}'s generated text", external.output))?;
+            typescript::mark_experimental_helpers(&text)
+                .map_or_else(|| text.into_bytes(), String::into_bytes)
+        }
+        Generator::DatamodelCodegen => {
+            let text = String::from_utf8(generated)
+                .with_context(|| format!("reading {}'s generated text", external.output))?;
+            match python::model_defaults::rewrite(&text) {
+                Some(rewritten) => {
+                    ruff_format(&generators.datamodel_codegen, root, scratch, &rewritten)
+                        .with_context(|| format!("formatting {} again", external.output))?
+                }
+                None => text.into_bytes(),
             }
-            None => text.into_bytes(),
-        };
-    }
+        }
+    };
     let mut contents = external.prefix.clone().into_bytes();
     contents.extend_from_slice(&generated);
     Ok(contents)

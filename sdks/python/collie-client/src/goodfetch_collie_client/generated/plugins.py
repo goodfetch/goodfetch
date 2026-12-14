@@ -236,32 +236,120 @@ class AsyncSdkHandlerOptions(TypedDict, total=False):
     """Generated `connect()` keyword options for Collie's async SDK handlers (ADR 0104)."""
 
     browser_backends: Mapping[str, AsyncBrowserHandler] | None
+    """Supplies a Session's browser in place of the built-in browser launcher.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     challenge_solvers: Mapping[str, AsyncChallengeHandler] | None
+    """Solves a page Challenge when `challenge.solver` chooses it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     code_sources: Mapping[str, AsyncCodeHandler] | None
+    """Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     decision_providers: Mapping[str, AsyncDecisionHandler] | None
+    """Picks one of several options for a decision step.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     extractors: Mapping[str, AsyncExtractHandler] | None
+    """Reads a page's main content in place of the main-content step, on the page Collie is on.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     model_providers: Mapping[str, AsyncModelHandler] | None
+    """Answers model calls for Model references naming this provider.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     notification_channels: Mapping[str, AsyncNotificationHandler] | None
+    """Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     proxy_providers: Mapping[str, AsyncProxyHandler] | None
+    """Supplies one proxy per Session when `proxy.provider` chooses it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     sample_stores: Mapping[str, AsyncSampleStoreHandler] | None
+    """Keeps values by key for the sample operations.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     search_providers: Mapping[str, AsyncSearchHandler] | None
+    """Answers search queries when `search.provider` chooses it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     secret_providers: Mapping[str, AsyncSecretHandler] | None
+    """Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class SdkHandlerOptions(TypedDict, total=False):
     """Generated `connect()` keyword options for Collie's sync SDK handlers (ADR 0104)."""
 
     browser_backends: Mapping[str, BrowserHandler] | None
+    """Supplies a Session's browser in place of the built-in browser launcher.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     challenge_solvers: Mapping[str, ChallengeHandler] | None
+    """Solves a page Challenge when `challenge.solver` chooses it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     code_sources: Mapping[str, CodeHandler] | None
+    """Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     decision_providers: Mapping[str, DecisionHandler] | None
+    """Picks one of several options for a decision step.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     extractors: Mapping[str, ExtractHandler] | None
+    """Reads a page's main content in place of the main-content step, on the page Collie is on.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     model_providers: Mapping[str, ModelHandler] | None
+    """Answers model calls for Model references naming this provider.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     notification_channels: Mapping[str, NotificationHandler] | None
+    """Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     proxy_providers: Mapping[str, ProxyHandler] | None
+    """Supplies one proxy per Session when `proxy.provider` chooses it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     sample_stores: Mapping[str, SampleStoreHandler] | None
+    """Keeps values by key for the sample operations.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     search_providers: Mapping[str, SearchHandler] | None
+    """Answers search queries when `search.provider` chooses it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     secret_providers: Mapping[str, SecretHandler] | None
+    """Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 SDK_HANDLER_SPECS: Final[tuple[SdkHandlerSpec, ...]] = (

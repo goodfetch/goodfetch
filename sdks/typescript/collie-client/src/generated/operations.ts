@@ -10,169 +10,974 @@ export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
 
 /** The params and result of each of Collie's operations. */
 export interface CollieOperationTypes {
+  /**
+   * Exports the user's Audit log: every entry in sequence, each with the hash that chains it to the one before it, the anchor first when `audit.retention` pruned its beginning. The CLI's `audit export` writes them as JSONL, one entry per line, which `audit verify --file` verifies off the machine.
+   *
+   * @experimental
+   */
   "audit.export": { params: AuditExportParams; result: AuditExported };
+  /**
+   * Verifies the user's Audit log: every entry's hash chains it to the one before it, and the head file names the last one. Answers that it is intact, or the first sequence that does not verify, so an edited, deleted, reordered or truncated entry, a truncated tail included, shows.
+   *
+   * @experimental
+   */
   "audit.verify": { params: AuditVerifyParams; result: AuditVerified };
+  /**
+   * Deletes the caller's entries from the Response cache of the engine's major: those of a domain and its subdomains, of a Run, of a partition, or every one when no filter is given; given filters narrow each other. A body file leaves with the last entry holding it, and nothing of a deleted entry stays in the cache's files. A cache never written is not created; one of a format version the engine cannot read is refused with `format_version_unsupported`.
+   *
+   * @experimental
+   */
   "cache.clear": { params: CacheClearParams; result: CacheCleared };
+  /**
+   * Counts the caller's entries in the Response cache of the engine's major, the bodies they hold and the bytes those weigh, by partition, and the bytes the whole cache holds against `cache.max_size`. A cache never written counts nothing and is not created; one of a format version the engine cannot read is refused with `format_version_unsupported`.
+   *
+   * @experimental
+   */
   "cache.stats": { params: CacheStatsParams; result: CacheStats };
+  /**
+   * Reads every body file the caller's entries in the Response cache of the engine's major hold, and lists each entry whose file is missing or whose bytes no longer hash to the body stored; it changes nothing, and `cache.clear` deletes what it lists. A cache never written holds nothing to verify and is not created; one of a format version the engine cannot read is refused with `format_version_unsupported`.
+   *
+   * @experimental
+   */
   "cache.verify": { params: CacheVerifyParams; result: CacheVerified };
+  /**
+   * Starts a code-free catalog run, a Run with no handler in the program whose verbs come from the catalog (ADR 0036): an Extraction of a page by a schema, `extract`, an Agent task, `agent`, or a Plan replayed with no model call, `plan_replay`; and answers once it is started. Its Run ID works as `run.start`'s. With `detached`, the Run outlives the program that started it: closing its value frees only the value, `run.finish` waits for its end and `run.stop` stops it.
+   *
+   * @experimental
+   */
   "catalog_run.start": { params: CatalogRunStartParams; result: RunStarted };
+  /**
+   * Ends a Lent page's attach, revokes its token, closes pages the library created, re-applies the Session's state, and returns the Session to `Open`; closing an already-closed endpoint succeeds (ADR 0089).
+   *
+   * @experimental
+   */
   "cdp_endpoint.close": { params: CdpEndpointCloseParams; result: CdpEndpointClosed };
+  /**
+   * Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.
+   *
+   * @experimental
+   */
   "cdp_session.close": { params: CdpSessionCloseParams; result: CdpSessionClosed };
+  /**
+   * Subscribes to a raw CDP event on the CDP session's page target until cancelled or the session, page or lease ends.
+   *
+   * @experimental
+   */
   "cdp_session.on": { params: CdpSessionOnParams; result: CdpSessionOnEnded };
+  /**
+   * Sends a raw CDP command on the CDP session's page target without queuing behind a Collie call (ADR 0085). Refuses commands that attach or close other targets, close the target, or close a Borrowed browser with `cdp_command_refused`.
+   *
+   * @experimental
+   */
   "cdp_session.send": { params: CdpSessionSendParams; result: CdpSessionAnswer };
+  /**
+   * Lists the caller's pins in the known-certificates store: each host whose invalid certificate was accepted on first use, the SHA-256 of its public key, when and by which Run. Another person's pins on a shared Daemon are never listed. A row the engine cannot read is listed without its hash; it stops its host as a changed key.
+   *
+   * @experimental
+   */
   "certs.list": { params: CertsListParams; result: CertsListed };
+  /**
+   * Saves a Checkpoint's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 digest and its run epoch. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.
+   *
+   * @experimental
+   */
   "checkpoint.save_as": { params: CheckpointSaveAsParams; result: CheckpointSaved };
+  /**
+   * Sends a Checkpoint's bytes in order, in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, and answers its size, its SHA-256 digest and its run epoch once every byte is sent (ADRs 0102 and 0116). Nothing is written on either machine: a program that writes the bytes itself meets its own language's file errors.
+   *
+   * @experimental
+   */
   "checkpoint.stream": { params: CheckpointStreamParams; result: CheckpointStreamed };
+  /**
+   * Shows each setting's effective value, the layer that set it and the layer that locked it, from the built-in defaults, the Operator policy, user configuration, the project configuration given and the run layer: the Connection's own settings with the run values given over them, a live Run's as it opened when `run_id` names one, or an open Session's over its Run's and Connection's when `session_id` names one; and lists the keys only the other Product honours as that Product's.
+   */
   "config.explain": { params: ConfigExplainParams; result: SettingsExplanation };
+  /**
+   * Sets the level of the engine's log events this Connection receives as `$/log` notifications, from the next one on: `off`, `error`, `warn`, `info`, `debug` or `trace`, as `hello`'s `log_level` set it first. Each Connection has its own. Log events are telemetry: one the Connection is too slow to receive is dropped, and the next counts it in `dropped`.
+   *
+   * @experimental
+   */
   "connection.set_log_level": { params: SetLogLevelParams; result: LogLevelSet };
+  /**
+   * Says whether the Daemon is live and ready to take a new Run, and why not: what its ops listener's `/livez` and `/readyz` answer with a status alone.
+   */
   "daemon.health": { params: DaemonParams; result: DaemonHealth };
+  /**
+   * Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).
+   */
   "daemon.setup": { params: DaemonSetupParams; result: DaemonSetupResult };
+  /**
+   * Says what the Daemon runs as, where it listens, how many Clients and live Runs it has, when it stops idle, and its live heap.
+   */
   "daemon.status": { params: DaemonParams; result: DaemonState };
+  /**
+   * Stops the Daemon once it answered: its live Runs stop, each resumable from its own state, and its runtime file and socket are removed.
+   */
   "daemon.stop": { params: DaemonParams; result: DaemonStopping };
+  /**
+   * Answers a dialog by accepting it, a prompt with `prompt_text`, or else its default value; it answers once the page closed the dialog.
+   *
+   * @experimental
+   */
   "dialog.accept": { params: DialogAcceptParams; result: DialogAnswered };
+  /**
+   * Answers a dialog by dismissing it, as its Cancel button does; it answers once the page closed the dialog.
+   *
+   * @experimental
+   */
   "dialog.dismiss": { params: DialogDismissParams; result: DialogAnswered };
+  /**
+   * Saves a Download's file, which the engine keeps with its Run, whole or not at all. An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and SHA-256. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.
+   *
+   * @experimental
+   */
   "download.save_as": { params: DownloadSaveAsParams; result: DownloadSaved };
+  /**
+   * Records how an Effect's body ended (ADR 0106), judged by whether the engine sent anything for it: a body that returned a value the Effect journal keeps is `done` and never runs again; one that did not, with nothing sent or repeatable, is `dropped`, and runs at its next declaration; one that sent something and is not repeatable is `uncertain` until a person reconciles it. A returned value larger than `effect.output.max_size` with nothing sent raises `effect_output_invalid`. Called by the SDKs' `run.effect` only.
+   *
+   * @experimental
+   */
   "effect.close": { params: EffectCloseParams; result: EffectClosed };
+  /**
+   * Declares an Effect (ADR 0106): writes its entry in the Run's Effect journal before its body starts and answers `perform` with the entry and an `idempotency_key`, or the journal's answer, `journal` with the output an earlier attempt or start returned or `reconciled` after a person's "it happened", when the body must not run. An uncertain Effect raises `effect_uncertain`; a key declared again in one attempt while its body runs or after its answer raises `effect_key_reused`; across attempts of one namespace, the call waits until a body still running under its key is judged. Called by the SDKs' `run.effect` only.
+   *
+   * @experimental
+   */
   "effect.open": { params: EffectOpenParams; result: EffectOpened };
+  /**
+   * Says which Product the engine runs as, its Product version and major, and the protocol version it speaks.
+   */
   "engine.info": { params: EngineInfoParams; result: EngineInfo };
+  /**
+   * Subscribes to the engine's events. The call stays in flight, sending its events in `$/events` batches, never more than the credits granted with `$/credit`, until it is cancelled. No producer waits for a subscription: a lossless event is never dropped unseen, and a subscription whose queue is full falls behind, dropping its queued lossless events, and next sends `events.resync`, then the stream. A telemetry event is coalesced with the unsent one of the same kind and scope, and counts it as `dropped`. Given `after`, the last event read, it resumes after it, or starts with `events.resync` when the engine no longer holds it or another engine instance gave it, as after a Daemon restart. Given `system_info`, it also takes the Resource governor's periodic `engine.system_info`.
+   *
+   * @experimental
+   */
   "events.subscribe": { params: EventsSubscribeParams; result: SubscriptionEnded };
+  /**
+   * Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits.
+   *
+   * @experimental
+   */
   "group.init": { params: GroupInitParams; result: GroupFormed };
+  /**
+   * Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`.
+   *
+   * @experimental
+   */
   "group.join": { params: GroupJoinParams; result: GroupJoined };
+  /**
+   * Reports whether this Lead Daemon has confirmed its lead epoch, and under `--confirm` confirms it by hand when no majority of its last-known Group members can be reached (ADR 0055). Hand confirmation warns that the former Lead Daemon must not restart with its lead configuration. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; one fenced off by a higher lead epoch with `lead_epoch_stale`.
+   *
+   * @experimental
+   */
   "group.lead": { params: GroupLeadParams; result: GroupLeadStatus };
+  /**
+   * Takes this Daemon out of its Daemon group: opens a peer link to the Lead Daemon with its certificate and sends `group.leave`, after which the Lead Daemon revokes every certificate it signed for it and no Group member accepts it again; then forgets its group and closes its peer listener. A Daemon in no group fails with `not_in_a_group`; the Lead Daemon with `lead_cannot_leave`; a Lead Daemon out of reach with `group_lead_unreachable`, after which the Daemon is in its group still.
+   *
+   * @experimental
+   */
   "group.leave": { params: GroupLeaveParams; result: GroupLeft };
+  /**
+   * Removes the Group member `name` from the Daemon group, on the Lead Daemon: revokes every certificate the authority signed for it in a new revocation list, which the Lead Daemon's peer listener enforces from its next link and hands every Group member that renews, so no Group member accepts it again, and forgets it. One store transaction. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`; the Lead Daemon's own name with `lead_cannot_leave`; a name with no Group member with `group_member_unknown`.
+   *
+   * @experimental
+   */
   "group.revoke": { params: GroupRevokeParams; result: GroupMemberRevoked };
+  /**
+   * Mints a join token on the Lead Daemon: 32 bytes of the OS generator, which one Daemon presents once with `group join` within 30 minutes, together with the SHA-256 of the authority's public key it pins. The group store keeps only the token's SHA-256, so the answer is the one place it shows. A Daemon that is not a group's Lead Daemon fails with `not_lead_daemon`.
+   *
+   * @experimental
+   */
   "group.token": { params: GroupTokenParams; result: JoinTokenMinted };
+  /**
+   * Deletes the named Saved identity from this Product major's encrypted store, wiping its secret fields and recording the deletion in the Audit log (ADR 0035).
+   *
+   * @experimental
+   */
   "identity.delete": { params: IdentityDeleteParams; result: IdentityDeleted };
+  /**
+   * Exports the named Saved identity as an `age`-encrypted `session-export` bundle to an `age` public key or a passphrase Secret reference, preserving its Access mode, Identity profile seed, proxy binding and machine binding, and recording the export in the Audit log (ADRs 0015, 0035 and 0056).
+   *
+   * @experimental
+   */
   "identity.export": { params: IdentityExportParams; result: IdentityExported };
+  /**
+   * Imports cookies and storage from a Session source (`state_file`, `cookie_header`, etc.) into the encrypted per-major Saved identity store under `name`, replacing any existing identity of that name under the install-wide lock and recording the import in the Audit log (ADRs 0035 and 0056).
+   *
+   * @experimental
+   */
   "identity.import": { params: IdentityImportParams; result: SavedIdentityInfo };
+  /**
+   * Lists every non-expired Saved identity in this Product major's store, with its metadata and domains, never secret values (ADR 0035).
+   *
+   * @experimental
+   */
   "identity.list": { params: IdentityListParams; result: IdentityList };
+  /**
+   * Removes a key from a live Run's Key-value store and answers whether it existed. Through a crawl attempt (`attempt`), the removal is staged with the attempt, and whether the key existed counts what the attempt staged.
+   *
+   * @experimental
+   */
   "key_value_store.delete": { params: KeyValueStoreKeyParams; result: KeyValueStoreDeleted };
+  /**
+   * Answers the JSON value a Run's Key-value store holds for a key, as committed, or null when the key is absent. A key holding bytes fails with `value_invalid`, naming `getBytes`. Takes no writer lock, so it reads a Run no program holds without resuming it. Through a crawl attempt (`attempt`), it reads what the attempt staged first.
+   *
+   * @experimental
+   */
   "key_value_store.get": { params: KeyValueStoreKeyParams; result: KeyValueStoreValue };
+  /**
+   * Answers the bytes and content type a Run's Key-value store holds for a key, as committed, or null when the key is absent. A key holding JSON fails with `value_invalid`, naming `get`. Takes no writer lock. Through a crawl attempt (`attempt`), it reads what the attempt staged first.
+   *
+   * @experimental
+   */
   "key_value_store.get_bytes": { params: KeyValueStoreKeyParams; result: KeyValueStoreBytesValue };
+  /**
+   * Sends the committed keys of a Run's Key-value store that start with `prefix`, in the order of their Unicode scalar values, in `$/key` notifications, one per credit granted with `$/credit`, then answers how many it sent. Takes no writer lock.
+   *
+   * @experimental
+   */
   "key_value_store.keys": { params: KeyValueStoreKeysParams; result: KeyValueStoreKeysEnded };
+  /**
+   * Commits a JSON value for a key in a live Run's Key-value store, replacing the one it held: the last commit wins. A null value fails with `value_invalid`; remove a key with `delete`. Through a crawl attempt (`attempt`), the write is staged with the attempt and commits or is discarded with it; once the attempt ended, it fails with `attempt_ended`.
+   *
+   * @experimental
+   */
   "key_value_store.set": { params: KeyValueStoreSetParams; result: KeyValueStoreSet };
+  /**
+   * Commits bytes with their content type for a key in a live Run's Key-value store, replacing what it held: the last commit wins. Bytes over 1 MiB are kept as a file in the Run's folder, which its Checkpoints carry.
+   *
+   * @experimental
+   */
   "key_value_store.set_bytes": { params: KeyValueStoreSetBytesParams; result: KeyValueStoreSet };
+  /**
+   * Reads the accessibility subtree of the element the locator matches as Playwright's YAML text, waiting for a unique match under `timeout.action` (ADRs 0085 and 0091). With no `mode` or `mode: "default"`, returns plain text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+   *
+   * @experimental
+   */
   "locator.aria_snapshot": { params: LocatorAriaSnapshotParams; result: AriaSnapshot };
+  /**
+   * Blurs the element the locator matches once it is attached and unique (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.blur": { params: LocatorActionParams; result: Acted };
+  /**
+   * Checks the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control), doing nothing if already checked. Fails at once with `target_unsupported` on any other element kind (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.check": { params: ForceLocatorParams; result: Acted };
+  /**
+   * Clears the text of the editable field the locator matches (following a `<label>` to its control) once it is unique, visible, enabled and editable. Fails at once with `target_unsupported` on an element that cannot hold text (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.clear": { params: ForceLocatorParams; result: Acted };
+  /**
+   * Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until `timeout.action` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.click": { params: ClickParams; result: Acted };
+  /**
+   * Answers immediately, without waiting, how many elements the locator currently matches (`0` when nothing matches; never raises `target_not_unique`; ADR 0085).
+   *
+   * @experimental
+   */
   "locator.count": { params: LocatorQueryParams; result: Counted };
+  /**
+   * Double-clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the gesture (the guard, ADR 0019), replaying if intercepted until `timeout.action` passes; `force` skips checks and replay while keeping uniqueness (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.dblclick": { params: DblclickParams; result: Acted };
+  /**
+   * Drags the source element the locator matches and drops it onto `target` on the same page through the guard, sending trusted pointer-down, stepped pointer-move and pointer-up events (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.drag_to": { params: DragToParams; result: Acted };
+  /**
+   * Runs a page function, as `page.evaluate` does, with the array of every element the locator matches first, none included, and its one JSON argument second, and answers its result, awaited, as JSON; the elements stay in the page, so a result holding one raises `page_value_invalid`. A selector the page does not parse raises `invalid_params`, and an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance.
+   *
+   * @experimental
+   */
   "locator.evaluate_all": { params: LocatorEvaluateAllParams; result: Evaluated };
+  /**
+   * Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.
+   *
+   * @experimental
+   */
   "locator.fill": { params: FillParams; result: Acted };
+  /**
+   * Focuses the element the locator matches once it is attached and unique (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.focus": { params: LocatorActionParams; result: Acted };
+  /**
+   * Moves the pointer over the element the locator matches once it is unique, visible, stable and receiving the move (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.hover": { params: ForceLocatorParams; result: Acted };
+  /**
+   * Answers immediately, without waiting, whether the element the locator matches is hidden or absent (`true` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.is_hidden": { params: LocatorQueryParams; result: LocatorBool };
+  /**
+   * Answers immediately, without waiting, whether the element the locator matches is visible (`false` when nothing matches). Raises `target_not_unique` at once when more than one element matches; use `first()`, `last()` or `nth()` to narrow an ambiguous locator (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.is_visible": { params: LocatorQueryParams; result: LocatorBool };
+  /**
+   * Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.press": { params: PressParams; result: Acted };
+  /**
+   * Focuses the element the locator matches once it is unique, visible and enabled, and types `text` (or a bound `secret` placeholder, ADR 0092) one character at a time as trusted keyboard events (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.press_sequentially": { params: PressSequentiallyParams; result: Acted };
+  /**
+   * Reads a virtualized or infinite list whole: at each step a page function, called with each element the locator matches and its one JSON argument, in the isolated world unless `world` says otherwise, answers the element's `{ key, value }` or `null` to skip it, and each new key's value is kept in first-seen order, a duplicate key keeping its first. Then the last match is scrolled into view, a gesture through the guard, and the step waits up to `step_wait` for an element with a new key. It ends `end_of_list` after `idle_steps` steps in a row without one, or `max_rows` once it kept that many rows, and answers the rows, how it ended and the rows the list declares through `aria-rowcount` or its items' `aria-setsize` (`unknown` for `-1`, `null` for none). Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded` whose `observed` gives the rows kept and the last key; a guard refusal stops it with the guard's code, and an exception thrown in the page raises `page_function_failed`. No other read scrolls.
+   *
+   * @experimental
+   */
   "locator.scroll_collect": { params: LocatorScrollCollectParams; result: ScrollCollected };
+  /**
+   * Scrolls the element the locator matches into the viewport if it is not already fully visible, once it is attached, unique and stable (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.scroll_into_view_if_needed": { params: LocatorActionParams; result: Acted };
+  /**
+   * Selects one or more `<option>` elements on the `<select>` the locator matches (following a `<label>` to its control), waiting until every requested option exists, and answers the selected option values. Fails at once with `target_unsupported` on anything but a `<select>` (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.select_option": { params: SelectOptionParams; result: SelectedOptions };
+  /**
+   * Selects the text of the element the locator matches (following a `<label>` to its control) once it is unique and visible (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.select_text": { params: ForceLocatorParams; result: Acted };
+  /**
+   * Sets the checked state of the checkbox, radio button or ARIA checkable control the locator matches (following a `<label>` to its control). Fails at once with `target_unsupported` on an unsupported element or when unchecking a radio button (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.set_checked": { params: SetCheckedParams; result: Acted };
+  /**
+   * Sets the files on the `<input type="file">` the locator matches (following a `<label>` to its control), firing `input` and `change`. Fails at once with `target_unsupported` on anything but a file input or when given multiple files without `multiple` (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.set_input_files": { params: SetInputFilesParams; result: Acted };
+  /**
+   * Taps the element the locator matches with one touch once it is unique, visible, enabled, stable and receiving the tap (the guard, ADR 0019); `force` skips checks and replay while keeping uniqueness (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.tap": { params: ForceLocatorParams; result: Acted };
+  /**
+   * Unchecks the checkbox or ARIA switch the locator matches (following a `<label>` to its control), doing nothing if already unchecked. Fails at once with `target_unsupported` on a radio button or any non-checkable element (ADR 0085).
+   *
+   * @experimental
+   */
   "locator.uncheck": { params: ForceLocatorParams; result: Acted };
+  /**
+   * Waits until the element the locator matches is in the state: attached or visible, one element; detached, none; hidden, none or one not visible. The locator is resolved again at each check, so a re-render that replaces its element changes nothing. Past its `timeout`, `timeout.wait` when the call gives none, several matches raise `target_not_unique` listing them, and anything else `deadline_exceeded` naming the state.
+   *
+   * @experimental
+   */
   "locator.wait_for": { params: LocatorWaitForParams; result: Reached };
+  /**
+   * Waits until the number of elements the locator matches is within the count, and answers it. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "locator.wait_for_count": { params: WaitForCountParams; result: Counted };
+  /**
+   * Waits, checking from when the call arrives, until a page function called with the one element the locator matches first and its one JSON argument second answers a truthy result, and answers that result as JSON, as `page.wait_for_function` does. The locator is resolved again at each check, so a re-render that replaces its element changes nothing, and a check while none or several elements match counts as falsy. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`, and a selector the page does not parse `invalid_params`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "locator.wait_for_function": { params: LocatorWaitForFunctionParams; result: Evaluated };
+  /**
+   * Hides an item of "Needs you" whose source lets a person dismiss it, for every Client, and answers whether it did; an item the list no longer holds, or one only resolving it removes, stays as it is. The item leaves the list with `needs_you.changed`.
+   *
+   * @experimental
+   */
   "needs_you.dismiss": { params: NeedsYouDismissParams; result: NeedsYouDismissed };
+  /**
+   * Lists what waits for a person across every Run in the Run index and the stores beside it, the longest waiting first, a page at a time: `after` takes the `next` of the page before. `kinds` keeps the items of those kinds. Each change after the answer arrives as `needs_you.changed` on the event stream.
+   *
+   * @experimental
+   */
   "needs_you.list": { params: NeedsYouListParams; result: NeedsYouList };
+  /**
+   * Registers a `webhook` Notification channel named for an Integration's trigger with a thin payload and a Standard Webhooks signing secret returned once on creation. Idempotent when called again for the same channel; the destination URL passes ADR 0017's endpoint rule, so `egress.no_private_endpoints` refuses a private address. Offered on the HTTP listener and the CLI, and kept off every agent surface.
+   */
   "notification.subscribe": { params: NotificationSubscribeParams; result: NotificationSubscribeResult };
+  /**
+   * Removes a `webhook` Notification channel registered by `notification.subscribe`. Idempotent when the channel is already absent. Offered on the HTTP listener and the CLI, and kept off every agent surface.
+   */
   "notification.unsubscribe": { params: NotificationUnsubscribeParams; result: NotificationUnsubscribeResult };
+  /**
+   * Registers a script, registered when the call arrives, that runs in the main world of every document the page loads afterwards, its frames' included, before the document's own scripts: the call stays in flight, and a navigation sent after it waits until the script is registered. A function is called with its one JSON argument. The Session's Provenance marks the main-world injection. Cancelling the call, as closing its `Subscription` does, removes the script; it answers when the page closes.
+   *
+   * @experimental
+   */
   "page.add_init_script": { params: AddInitScriptParams; result: InitScriptEnded };
+  /**
+   * Reads the page's accessibility tree as Playwright's YAML text (ADR 0091). With no `mode` or `mode: "default"`, returns plain page text with no Element references, Secret values masked and Session cookies never present; `depth` limits tree depth and `boxes` appends each element's viewport bounding box. A read never scrolls (ADR 0121). In `ai` mode, a list that declares more rows than it renders says so on a count line (ADR 0121).
+   *
+   * @experimental
+   */
   "page.aria_snapshot": { params: PageAriaSnapshotParams; result: AriaSnapshot };
+  /**
+   * Reads a page body by its handle, for a Client that cannot read the handle's file: sends the body in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, then answers its size.
+   *
+   * @experimental
+   */
   "page.body": { params: PageBodyParams; result: PageBodyRead };
+  /**
+   * Closes the page, a popup as any other: its calls in flight raise `call_cancelled` naming the program, it emits `close`, and a later call on it raises `closed`, while closing it again changes nothing. Its `beforeunload` handlers do not run unless `run_before_unload` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.
+   *
+   * @experimental
+   */
   "page.close": { params: PageCloseParams; result: PageClosed };
+  /**
+   * Reads the full HTML content of the page's current document, decoded with the document's encoding on the document tiers and serialized from the live DOM on the browser tiers.
+   *
+   * @experimental
+   */
   "page.content": { params: PageContentParams; result: PageContent };
+  /**
+   * Runs a page function in the page's main frame with its one JSON argument, in the main world, where the page's globals are, or in an isolated world the page neither sees nor hooks, and answers its result, awaited, as JSON; a result of `undefined` answers no value. A value outside JSON in the result raises `page_value_invalid` naming its path and kind, and an exception thrown in the page `page_function_failed`. It is no gesture: it runs beside the page's actions. A main-world call is marked in the Session's Provenance.
+   *
+   * @experimental
+   */
   "page.evaluate": { params: EvaluateParams; result: Evaluated };
+  /**
+   * Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (`markdown` of the main content or fit, `html` of the main content, `text`), whether the document has main content. A document with no main content answers those formats empty and `main_content: "none"`, a value. It needs neither layout nor pixels, so every tier serves it.
+   *
+   * @experimental
+   */
   "page.formats": { params: FormatsParams; result: PageFormats };
+  /**
+   * Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.go_back": { params: PageParams; result: Navigated };
+  /**
+   * Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.go_forward": { params: PageParams; result: Navigated };
+  /**
+   * Navigates the page to a URL and waits for its document's `load` event, or the state `wait_until` names, answering the document's response: a 404 or a 500 is a response, a value. A file the browser downloads, such as a PDF, answers no response and emits `page.download`. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, a redirect loop `too_many_redirects`, a document whose body broke off `response_truncated`, unless the navigation answered at `commit`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.goto": { params: GotoParams; result: Navigated };
+  /**
+   * Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.keyboard.down": { params: KeyboardKeyParams; result: Acted };
+  /**
+   * Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.keyboard.insert_text": { params: KeyboardInsertTextParams; result: Acted };
+  /**
+   * Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.keyboard.press": { params: KeyboardPressParams; result: Acted };
+  /**
+   * Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.keyboard.type": { params: KeyboardTypeParams; result: Acted };
+  /**
+   * Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.keyboard.up": { params: KeyboardKeyParams; result: Acted };
+  /**
+   * Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
+   *
+   * @experimental
+   */
   "page.lend": { params: PageLendParams; result: CdpEndpointOpened };
+  /**
+   * Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
   "page.local_storage": { params: PageStorageParams; result: PageStorageResult };
+  /**
+   * Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.mouse.click": { params: MouseClickParams; result: Acted };
+  /**
+   * Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.mouse.dblclick": { params: MouseDblclickParams; result: Acted };
+  /**
+   * Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.mouse.down": { params: MouseButtonParams; result: Acted };
+  /**
+   * Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.mouse.move": { params: MouseMoveParams; result: Acted };
+  /**
+   * Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.mouse.up": { params: MouseButtonParams; result: Acted };
+  /**
+   * Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.mouse.wheel": { params: MouseWheelParams; result: Acted };
+  /**
+   * Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
+   *
+   * @experimental
+   */
   "page.new_cdp_session": { params: PageNewCdpSessionParams; result: CdpSessionOpened };
+  /**
+   * Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
+   *
+   * @experimental
+   */
   "page.on": { params: PageOnParams; result: PageOnEnded };
+  /**
+   * Hands the page's JavaScript dialogs to the program, armed when the call arrives: Playwright's `page.on('dialog')`. The call stays in flight, and for each dialog the engine sends `dialog.handle`, which the handler answers with `dialog.accept` or `dialog.dismiss`. Later handlers come first and the first answer wins; a handler that ends without one falls through, and past the last one, or with none, an `alert`, `confirm` or `prompt` is dismissed and a `beforeunload` dialog accepted, so a handler that answers nothing never stalls the page. Cancelling the call removes the handler; a handler that fails ends it with `page_handler_failed`, the dialog getting its default.
+   *
+   * @experimental
+   */
   "page.on_dialog": { params: PageOnDialogParams; result: DialogsEnded };
+  /**
+   * Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
+   *
+   * @experimental
+   */
   "page.pause": { params: PagePauseParams; result: HumanPauseResult };
+  /**
+   * Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields.
+   *
+   * @experimental
+   */
   "page.read": { params: PageReadParams; result: PageRead };
+  /**
+   * Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.reload": { params: PageParams; result: Navigated };
+  /**
+   * Sends a request from inside the page's Session's browser, with its cookies, through the browser-fetch tier and the page's interception (its domain policy, never its routes), from a context no service worker controls, and answers the response whatever its status, a 429 included; `response.body` reads its kept body, and raises `response_truncated` for one that broke off. A count of redirects above 19 is refused with `setting_invalid`, a chain past its count raises `too_many_redirects`, and a body whose content coding fails to decode `navigation_failed`. A header value or a JSON body string may hold a Secret placeholder, whose value the engine adds at its interception after every page script and service worker: an unbound placeholder raises `secret_unbound`, a hop outside its bound domains `secret_domain_not_allowed`, and a header value holding a CR, an LF or a NUL `header_value_invalid`.
+   *
+   * @experimental
+   */
   "page.request": { params: PageRequestParams; result: PageResponse };
+  /**
+   * Routes the page's requests whose URL matches to the program, armed when the call arrives: the call stays in flight, and for each such request the engine sends `route.handle`, which the handler answers with `route.continue`, `route.fulfill`, `route.abort`, `route.fallback`, or `route.fetch` then `route.fulfill`. Page routes come before Session routes, later routes first, and the first answer wins; a handler that ends without one falls back, and past the last route the request goes on to the network, so an unanswered route never stalls a request. What a route sends on still passes the domain policy. Cancelling the call removes the route; a handler that fails ends it with `page_handler_failed`. A request a site's service worker answers from its own cache never reaches the route. When a site's service worker answers a request the route must act on, set `browser.service_workers` to `block` (ADR 0121).
+   *
+   * @experimental
+   */
   "page.route": { params: PageRouteParams; result: RouteEnded };
+  /**
+   * Reads or mutates `window.sessionStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin (per-page tab storage). Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
   "page.session_storage": { params: PageStorageParams; result: PageStorageResult };
+  /**
+   * Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
   "page.touchscreen.tap": { params: TouchscreenTapParams; result: Acted };
+  /**
+   * Runs a page function in the page's main frame, as `page.evaluate` does, again at each polling interval and in each new document, until its result is truthy, and answers that result as JSON. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.wait_for_function": { params: WaitForFunctionParams; result: Evaluated };
+  /**
+   * Waits until the page's document reached the load state: at once when it already did. `networkidle` is reached once the document fired `load` and no request of the page was in flight for 500 ms since, WebSocket and server-sent-event connections and a service worker's own requests left out. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.wait_for_load_state": { params: WaitForLoadStateParams; result: Reached };
+  /**
+   * Waits, armed when the call arrives, until the page sends a request whose URL matches, and answers it, so a request an action triggers is caught by a waiter sent before the action. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.wait_for_request": { params: WaitForExchangeParams; result: PageRequest };
+  /**
+   * Waits, armed when the call arrives, until a request of the page whose URL matches has finished, a hop that a redirect ended included, and answers it with its response, whose body the engine reads and keeps, so `response.body` never fails for it but for a redirect's, which has none. A request that fails is not waited for. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.wait_for_request_finished": { params: WaitForRequestFinishedParams; result: PageExchange };
+  /**
+   * Waits, armed when the call arrives, until a request of the page whose URL matches gets its response, a redirect's included, and answers both, so a response an action triggers is caught by a waiter sent before the action, even one that arrives before the program awaits it. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.wait_for_response": { params: WaitForExchangeParams; result: PageExchange };
+  /**
+   * Waits, armed when the call arrives, until the page's URL matches: at once when it already does, else on a committed navigation, then until its document reaches `wait_until`, or on a change within the document, a `pushState`, a `replaceState` or a hash change. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
+   *
+   * @experimental
+   */
   "page.wait_for_url": { params: WaitForUrlParams; result: Reached };
+  /**
+   * Lists every Plugin installed in the shared Plugin store with its kinds, digest, signer, network level, approvals, conformance results and `settings_schema`, marking Plugins of a kind the running Product lacks (`available_in_product: false`, `unsupported_kinds`) without deleting them. Available on every surface.
+   *
+   * @experimental
+   */
   "plugin.list": { params: PluginListParams; result: PluginListResult };
+  /**
+   * Searches the local signed Plugin index, returning each matching Plugin's name, OCI reference, pinned digest, kinds, signer identity, origin and conformance results so users choose a Plugin by what it has proved. Available on every surface.
+   *
+   * @experimental
+   */
   "plugin.search": { params: PluginSearchParams; result: PluginSearchResult };
+  /**
+   * Starts a Recipe's run, a Run with no handler in the program, and answers once it is started. Its Run ID works as `run.start`'s. With `detached`, the Run outlives the program that started it: closing its value frees only the value, `run.finish` waits for its end and `run.stop` stops it.
+   *
+   * @experimental
+   */
   "recipe.start": { params: RecipeStartParams; result: RunStarted };
+  /**
+   * Saves a Run's recorded Response recording as a WARC 1.1 file, whole or not at all (ADRs 0105 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. A Run that recorded no responses raises `recording_invalid`. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.
+   *
+   * @experimental
+   */
   "recording.save_as": { params: RecordingSaveAsParams; result: RecordingSaved };
+  /**
+   * Reads the body of the response a page's request got, once the request finished, as a page body's handle: kept already for a response `page.wait_for_request_finished` answered, and otherwise read from the browser, on the session of the frame that loaded it. A body the browser no longer holds, or a redirect's, which has none, raises `body_unavailable`, whose fix names `page.wait_for_request_finished`; one that broke off raises `response_truncated`, never returned as whole. Past its `timeout`, `timeout.wait` when the call gives none, a request that has not ended fails it with `deadline_exceeded`; a page that ends under it raises what ended it, as a call on the page does.
+   *
+   * @experimental
+   */
   "response.body": { params: ResponseBodyParams; result: BodyHandle };
+  /**
+   * Answers a route's request by failing it with a network error its page sees, `failed` unless named; nothing reaches the network.
+   *
+   * @experimental
+   */
   "route.abort": { params: RouteAbortParams; result: RouteAnswered };
+  /**
+   * Answers a route's request by sending it on, with any overrides, past every other route: the domain policy judges what it sends.
+   *
+   * @experimental
+   */
   "route.continue": { params: RouteOverridesParams; result: RouteAnswered };
+  /**
+   * Answers a route's request by passing it, with any overrides, to the route registered before, from the page's first route to the Session's last; past the last route it goes on to the network.
+   *
+   * @experimental
+   */
   "route.fallback": { params: RouteOverridesParams; result: RouteAnswered };
+  /**
+   * Sends a route's request on, with any overrides, past every other route, as `route.continue` does, and answers the response it got, its body kept; the handler then answers the request with `route.fulfill`, or, ending without one, the page gets that response.
+   *
+   * @experimental
+   */
   "route.fetch": { params: RouteOverridesParams; result: RouteFetched };
+  /**
+   * Answers a route's request with a response of the program's own, or the one `route.fetch` returned with its changes; nothing reaches the network.
+   *
+   * @experimental
+   */
   "route.fulfill": { params: RouteFulfillParams; result: RouteAnswered };
+  /**
+   * Stops a Run at its next safe point, `stopped` and `incomplete`: no attempt in flight commits, and its work items return to pending. Answers its Run report; an ended Run's report is answered as it is. A Run whose engine died is stopped by this engine, which takes its writer role at the next run epoch; a Run another engine writes is stopped by that engine, the owner the Run index names.
+   *
+   * @experimental
+   */
   "run.abort": { params: RunAbortParams; result: RunReport };
+  /**
+   * Relays the program's own Chromium-family browser (Playwright or Puppeteer) over the SDK's JSON-RPC connection with no port, under credits (ADRs 0056, 0078 and 0089). Each borrowed browser context maps to one Session of the Run, never closed by Collie; results are unguarded, Secrets raise `secret_input_refused`, `session.save_identity` raises `session_not_savable`, and Playwright's Firefox or WebKit raises `borrow_requires_cdp`. `$/cancel` or retiring the browser ends the borrow.
+   *
+   * @experimental
+   */
   "run.borrow": { params: RunBorrowParams; result: BorrowEnded };
+  /**
+   * Writes a Checkpoint of a live Run now, through SQLite's online backup, where the engine keeps the Run's Checkpoints, or where `location` says, a path on the engine's machine that only the catalog's caller gives, an SDK's `checkpoint()` taking none, and answers it once its file is complete, with its size, digest, run epoch and journal position. A Checkpoint the engine cannot write fails with `file_write_failed` and leaves no file.
+   *
+   * @experimental
+   */
   "run.checkpoint": { params: RunCheckpointParams; result: Checkpoint };
+  /**
+   * Discards a Run that ended or was interrupted, for good, so that nothing of it is left behind (ADRs 0001, 0002, 0015 and 0036): its wrapped data key is overwritten and its run folder removed, with its run file, page bodies, browser profiles and the Checkpoints written there; in the per-install layout its rows are deleted from the install database with `secure_delete` on, then `wal_checkpoint(TRUNCATE)`, so neither the database nor its `-wal` and `-shm` files hold its bytes. Its Run index row stays, marked `erased`, without its tags or status line. A Profile directory it used in place and a Borrowed browser are the person's own and are never touched (ADR 0056), nor are Checkpoints written elsewhere. A later `run.start` under its Run ID starts a new Run; discarding a Run already discarded changes nothing. A Run this engine runs fails with `run_live`, one whose writer lock another engine holds with `run_in_use`, and a Run ID no Run has with `run_not_found`.
+   *
+   * @experimental
+   */
   "run.discard": { params: RunParams; result: RunDiscarded };
+  /**
+   * Lets a Run finish and answers its Run report: a Run its program drives ends at once, `finished` and `complete`; a crawl ends once its work items are done, and a keep-alive crawl (`crawl.keep_alive`), which waits for new work while nothing is left, ends once this call lets it and its work items are done. A Run something stopped first answers its report saying `stopped`. A Run that ended `failed` fails the call with the error that failed it, and a write at its end that failed, such as its Plan file's, with that write's error. Cancelling the call, or its `timeout` passing, which fails it with `deadline_exceeded`, ends only the wait.
+   *
+   * @experimental
+   */
   "run.finish": { params: RunFinishParams; result: RunReport };
+  /**
+   * Lists the Runs of the Run index of the user and major, of either Product (ADRs 0031 and 0098): each row with its tags, Lifecycle, Verdict, Completeness, start and end, the engine that owns it while it is live, and its presence, a Run whose state is gone `missing` and one discarded on purpose `erased`, never left out. The engine filters by tags, the Recipe, Schedule, occurrence and trigger its reserved `goodfetch.` tags name, Product, each axis, start and end time, and a text found in its Run ID or tags, and sorts by the key given; Watch runs are left out unless `watch_runs` asks for them (ADR 0036).
+   *
+   * @experimental
+   */
   "run.list": { params: RunListParams; result: RunList };
+  /**
+   * Migrates a live Run: checkpoints it where `location` says or where the engine keeps its Checkpoints, then stops it at its next safe point, `stopped` with the stop reason `migrate`, to be resumed from that Checkpoint on another machine. Answers its Run report, which names the Checkpoint.
+   *
+   * @experimental
+   */
   "run.migrate": { params: RunMigrateParams; result: RunReport };
+  /**
+   * Opens a page in the Run's default Session, which the first call opens with the Run's settings and every later call shares; `page.session()` reaches it. The first page launches the Run's browser, so a missing browser build raises its code from this call.
+   *
+   * @experimental
+   */
   "run.new_page": { params: NewPageParams; result: PageOpened };
+  /**
+   * Opens a Session of the Run's own: its own browser context, with its own cookies, storage, identity and proxy, sharing the Run's browser process, so two Sessions of a Run never share a login. It opens from `source`, or else from the Run's `session.source`, or fresh; `session.source` in its own `settings` is refused with `setting_not_applicable`. The Run's first Session launches its browser, so a missing browser build raises its code from this call.
+   *
+   * @experimental
+   */
   "run.new_session": { params: NewSessionParams; result: SessionOpened };
+  /**
+   * Pauses a live Run: checkpoints it, then stops it at its next safe point, `stopped` with the stop reason `pause` and resumable by its Run ID with `run.resume`, after a restart too. Answers its Run report, which names the Checkpoint.
+   *
+   * @experimental
+   */
   "run.pause": { params: RunParams; result: RunReport };
+  /**
+   * Reads a Run's progress: what it does and why it waits. Without `after`, it answers at once; given `after`, the position of the value the reader last read, it waits for a change and answers the latest value, so values in between are coalesced. The value whose `last` is true ends the sequence: the Run ended, and its `lifecycle` and `stop_reason` say how, or no engine works it (`writer: none`) until a start with its Run ID resumes it. A Run another engine works is read through that engine, the owner the Run index names, and one no engine works from its committed state; a read never takes the Run's writer lock. A Run ID the Run index does not list fails with `run_not_found`.
+   *
+   * @experimental
+   */
   "run.progress": { params: RunProgressParams; result: RunProgress };
+  /**
+   * Reads a Run's report: at once for a Run that ended, and at its end for a live one, which the read never ends. A Run another engine works is read through that engine, and one no engine works from its committed state, never taking its writer lock. A Run that has no live writer and has not ended fails with `run_interrupted`, whose `fix` names a start with its Run ID, and a Run ID the Run index does not list with `run_not_found`.
+   *
+   * @experimental
+   */
   "run.report": { params: RunParams; result: RunReport };
+  /**
+   * Resumes an interrupted Run from its committed state, its run file on this machine or the Checkpoint `checkpoint` names: it takes the Run's writer lock and the next run epoch, so every write of an earlier writer is refused, and redoes the work since that state; its recorded Clean-up rules digest is kept. A Run this engine runs already fails with `run_in_use`, as one another engine writes does; a finished one is answered as it ended, `ended`. A Run bound to another machine fails with `session_bound_to_machine`, a Checkpoint of a format version this engine cannot read with `format_version_unsupported`, and a Checkpoint behind the Run's run file on this machine with `checkpoint_behind`, or with the error that file's read gives when it cannot be read, unless `rollback` replaces that file, as the Audit log records.
+   *
+   * @experimental
+   */
   "run.resume": { params: RunResumeParams; result: RunStarted };
+  /**
+   * Sets the program's own status line about a live Run, at most 512 characters, which replaces the one before: kept in the Run's state, so a resume keeps it, shown in its Run index row and carried on its progress, `run.progress`. Answers the Run's progress. A Run this engine does not run fails with `run_not_found`.
+   *
+   * @experimental
+   */
   "run.set_progress_message": { params: RunSetProgressMessageParams; result: RunProgress };
+  /**
+   * Starts a Run its program drives, and answers once it is started. A Run ID names the Run for good, and a start under one acts on what the Run index holds (ADR 0102): no such Run begins it, `new`; an interrupted Run, stopped, failed, or running with no live writer, resumes from its committed state at the next run epoch, `resumed`, as `run.resume` does; a finished Run is answered as it ended with no handler called, `ended`. A Run live with a writer, in this engine or another, fails with `run_in_use`; a Run started with other inputs or by another caller with `run_conflict` listing each difference; a Run the Run index lists whose state is missing or unreadable with `run_state_unavailable`, never starting afresh.
+   *
+   * @experimental
+   */
   "run.start": { params: RunStartParams; result: RunStarted };
+  /**
+   * Answers whether the start that opened the Run's handle began the Run, `new`, resumed it, `resumed`, or found it ended, `ended` (ADR 0102). The handle answers it from that start's answer, without a message to the engine.
+   *
+   * @experimental
+   */
   "run.started_as": { params: RunParams; result: RunStartedAs };
+  /**
+   * Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
+   *
+   * @experimental
+   */
   "run.stop": { params: RunStopParams; result: RunReport };
+  /**
+   * Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
+   *
+   * @experimental
+   */
   "run.trace": { params: RunParams; result: RunTraceResult };
+  /**
+   * Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.
+   *
+   * @experimental
+   */
   "run.usage": { params: RunParams; result: RunUsage };
+  /**
+   * Repeats a text back to the caller.
+   *
+   * @experimental
+   * @deprecated Since 0.1, removed no earlier than 1.0: A sample entry, which the real catalog replaces.
+   */
   "sample.echo": { params: SampleEchoParams; result: SampleEchoResult };
+  /**
+   * Records a Schedule in the Schedule store, which the Daemon keeps, and answers its ID, as given or made (`s` and a lowercase ULID), with warnings. Nothing fires yet. A taken ID fails with `schedule_exists`, a trigger that does not parse with `schedule_trigger_invalid`. Its time zone is the Daemon host's when the definition names none. One store transaction: a cancel stops it only before it commits.
+   *
+   * @experimental
+   */
   "schedule.create": { params: ScheduleCreateParams; result: ScheduleCreated };
+  /**
+   * Deletes the Schedule from its store, so it never fires again, and answers whether it did: false when the store held none of that ID, as after a resent delete. One store transaction: a cancel stops it only before it commits.
+   *
+   * @experimental
+   */
   "schedule.delete": { params: ScheduleParams; result: ScheduleDeleted };
+  /**
+   * Reads the Schedule of an ID. An ID the store does not hold fails with `schedule_not_found`.
+   *
+   * @experimental
+   */
   "schedule.get": { params: ScheduleGetParams; result: ScheduleInfo };
+  /**
+   * Reads the Schedule as its store holds it now. One the store no longer holds fails with `schedule_not_found`.
+   *
+   * @experimental
+   */
   "schedule.info": { params: ScheduleParams; result: ScheduleInfo };
+  /**
+   * Lists every Schedule of the Schedule store, by ID.
+   *
+   * @experimental
+   */
   "schedule.list": { params: ScheduleListParams; result: ScheduleList };
+  /**
+   * Describes a Schedule's trigger in plain words and lists its next Occurrences in a time zone strictly after `after` (now when absent; 5 by default, at most 100), including DST transitions. A trigger that does not parse fails with `schedule_trigger_invalid`.
+   *
+   * @experimental
+   */
   "schedule.preview": { params: SchedulePreviewParams; result: SchedulePreview };
+  /**
+   * Adds cookies to a Session's browser context, affecting subsequent navigations and `page.request` calls. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
   "session.add_cookies": { params: AddCookiesParams; result: SessionCookiesChanged };
+  /**
+   * Clears cookies from a Session's browser context, optionally filtered by `name`, `domain`, or `path`. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
   "session.clear_cookies": { params: ClearCookiesParams; result: SessionCookiesChanged };
+  /**
+   * Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing.
+   *
+   * @experimental
+   */
   "session.close": { params: SessionParams; result: SessionClosed };
+  /**
+   * Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
   "session.cookies": { params: SessionCookiesParams; result: SessionCookiesResult };
+  /**
+   * Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
+   *
+   * @experimental
+   */
   "session.new_page": { params: NewSessionPageParams; result: PageOpened };
+  /**
+   * Listens to one of the Session's events, armed when the call arrives: the call stays in flight, and the engine publishes that event of the Session on its event stream, lossless, which `events.subscribe` reads under its credits. Cancelling the call removes the listener; it answers when the Session closes or its Run ends.
+   *
+   * @experimental
+   */
   "session.on": { params: SessionOnParams; result: SessionOnEnded };
+  /**
+   * Registers the program's scripted `login` function on a Session for the lost-login recovery ladder (ADRs 0006, 0081 and 0092). Stays open until cancelled or the Session closes; when a page meets a login page, the engine sends `session.login` to this Client while yielding the page's turn.
+   *
+   * @experimental
+   */
   "session.on_login": { params: SessionOnLoginParams; result: SessionLoginEnded };
+  /**
+   * Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises `closed`.
+   *
+   * @experimental
+   */
   "session.pages": { params: SessionParams; result: SessionPages };
+  /**
+   * Routes the requests of every page of the Session whose URL matches to the program, as `page.route` does, after the page's own routes. When a site's service worker answers a request the route must act on, set `browser.service_workers` to `block` (ADR 0121).
+   *
+   * @experimental
+   */
   "session.route": { params: SessionRouteParams; result: RouteEnded };
+  /**
+   * Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
+   *
+   * @experimental
+   */
   "session.save_identity": { params: SaveIdentityParams; result: IdentitySaved };
+  /**
+   * Makes a new Ed25519 key for an `identified` Session's Web Bot Auth signatures, from the OS generator, and keeps it as a private JSON Web Key in the item a `keychain:` or `secretfile:` Secret reference names; answers the reference, the key's ID and its public key, never the private key. An item that holds an Ed25519 key already keeps it and answers it with `created` false; one that holds anything else is refused. Set `identified.signing_key` to the reference, then export the key directory with `signing_key.directory`.
+   *
+   * @experimental
+   */
   "signing_key.create": { params: SigningKeyCreateParams; result: SigningKeyCreated };
+  /**
+   * Exports the Web Bot Auth key directory of the keys the Secret references name, for the user to serve at `/.well-known/http-message-signatures-directory` of the origin `identified.signature_agent` names: the body, a JSON key set of each key's public JSON Web Key named by its RFC 7638 thumbprint, and the `Content-Type`, `Content-Digest` (`sha-256=:<base64>:`), `Signature-Input` and `Signature` fields its response carries, where each key signs `("@authority";req "content-digest")` with the tag `http-message-signatures-directory` to bind the body and prove it holds the key. Valid for `valid_for` milliseconds, seven days by default; export it again before `expires`. A reference that gives no Ed25519 private JSON Web Key is refused.
+   *
+   * @experimental
+   */
   "signing_key.directory": { params: SigningKeyDirectoryParams; result: SigningKeyDirectory };
+  /**
+   * Saves a Run trace's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and its SHA-256 digest. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.
+   *
+   * @experimental
+   */
   "trace.save_as": { params: TraceSaveAsParams; result: TraceSaved };
+  /**
+   * Sends a Run trace's bytes in order, in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, and answers its size and its SHA-256 digest once every byte is sent (ADRs 0102 and 0116). Nothing is written on either machine: a program that writes the bytes itself meets its own language's file errors.
+   *
+   * @experimental
+   */
   "trace.stream": { params: TraceStreamParams; result: TraceStreamed };
+  /**
+   * Lists every Limit of the Usage ledger, by scope, with the Usage charged and held against it in its current period and what is left.
+   *
+   * @experimental
+   */
   "usage.list": { params: UsageListParams; result: UsageListResult };
+  /**
+   * Adds a Limit of the caller's own to the Usage ledger, which holds beside the others: the tightest one holds, so it can only lower what applies. Answers it with its Usage.
+   *
+   * @experimental
+   */
   "usage.set": { params: UsageSetParams; result: LimitUsage };
 }
 

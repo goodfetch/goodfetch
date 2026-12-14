@@ -15,19 +15,16 @@ use crate::emulation::{ColorScheme, SessionEmulation, SessionMode};
 
 /// Covers: story:5-59
 #[test]
-fn default_headless_emulation_sends_zero_commands_on_open() {
+fn default_headless_emulation_sends_device_metrics_override_on_open() {
     runtime().block_on(async {
-        let ((connection, driver), played) = replay::connected();
+        let ((connection, driver), mut played) = replay::connected();
         let browser = Browser::played(connection);
         let session = TargetSession(SESSION.to_owned());
         let call = browser.opening();
         let emulation = SessionEmulation::default();
-        assert!(page_commands(&emulation, false).is_empty());
+        assert_eq!(page_commands(&emulation, false).len(), 1);
 
-        // `played.hold()` never answers any command, so if `apply_emulation`
-        // sent even one command this test would hang until the deadline
-        // instead of succeeding immediately.
-        let (_, result, ()) = tokio::join!(
+        let (_, result, sent) = tokio::join!(
             driver.run(),
             async {
                 let res = browser
@@ -36,11 +33,64 @@ fn default_headless_emulation_sends_zero_commands_on_open() {
                 drop(browser);
                 res
             },
-            played.hold(),
+            async {
+                let command = played.command().await;
+                let method = command["method"].as_str().unwrap_or_default().to_owned();
+                let params = command["params"].clone();
+                played.send(&[replay::answer(&command, json!({}))]).await;
+                drop(played);
+                (method, params)
+            },
         );
 
         result.unwrap();
+        assert_eq!(sent.0, "Emulation.setDeviceMetricsOverride");
+        assert_eq!(sent.1["width"], json!(1280));
+        assert_eq!(sent.1["height"], json!(720));
+        assert_eq!(sent.1["screenWidth"], json!(1280));
+        assert_eq!(sent.1["screenHeight"], json!(720));
+        assert_eq!(sent.1["deviceScaleFactor"], json!(1.0));
+        assert_eq!(sent.1["mobile"], json!(false));
     });
+}
+
+/// Covers: story:5-59
+#[test]
+fn borrowed_and_headful_null_viewport_send_zero_commands_on_open() {
+    let cases = [
+        SessionEmulation::borrowed(),
+        SessionEmulation {
+            viewport: None,
+            mode: SessionMode::Headful,
+            ..SessionEmulation::default()
+        },
+    ];
+    for emulation in cases {
+        runtime().block_on(async {
+            let ((connection, driver), played) = replay::connected();
+            let browser = Browser::played(connection);
+            let session = TargetSession(SESSION.to_owned());
+            let call = browser.opening();
+            assert!(page_commands(&emulation, false).is_empty());
+
+            // `played.hold()` never answers any command, so if `apply_emulation`
+            // sent even one command this test would hang until the deadline
+            // instead of succeeding immediately.
+            let (_, result, ()) = tokio::join!(
+                driver.run(),
+                async {
+                    let res = browser
+                        .apply_emulation(&session, &emulation, &call, false)
+                        .await;
+                    drop(browser);
+                    res
+                },
+                played.hold(),
+            );
+
+            result.unwrap();
+        });
+    }
 }
 
 /// Covers: story:5-59

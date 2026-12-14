@@ -422,6 +422,8 @@ impl Session {
 }
 
 /// The `keyboard` of a `page` (ADR 0099).
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Clone, Debug)]
 pub struct PageKeyboard {
     pub(crate) inner: crate::generated::handles::PageKeyboard,
@@ -515,6 +517,8 @@ impl PageKeyboard {
 }
 
 /// The `mouse` of a `page` (ADR 0099).
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Clone, Debug)]
 pub struct PageMouse {
     pub(crate) inner: crate::generated::handles::PageMouse,
@@ -630,6 +634,8 @@ impl PageMouse {
 }
 
 /// The `touchscreen` of a `page` (ADR 0099).
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Clone, Debug)]
 pub struct PageTouchscreen {
     pub(crate) inner: crate::generated::handles::PageTouchscreen,
@@ -678,6 +684,8 @@ impl Page {
     }
 
     /// Its `keyboard`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn keyboard(&self) -> PageKeyboard {
         PageKeyboard {
@@ -686,6 +694,8 @@ impl Page {
     }
 
     /// Its `mouse`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn mouse(&self) -> PageMouse {
         PageMouse {
@@ -694,6 +704,8 @@ impl Page {
     }
 
     /// Its `touchscreen`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn touchscreen(&self) -> PageTouchscreen {
         PageTouchscreen {
@@ -1155,11 +1167,17 @@ impl Page {
 
 /// The blocking twin of a [`crate::WebSocket`], whose own events a blocking
 /// iterator hands.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct WebSocket {
     /// Its URL.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub url: String,
     /// The browser's ID for the socket, which its events name.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub web_socket_id: String,
     events: crate::blocking::EventIter<crate::WebSocketEvent>,
 }
@@ -1188,6 +1206,8 @@ impl WebSocket {
     /// the call's other streams go on. The call stays lossless: events
     /// held unread keep their credits, so once the engine waits on them,
     /// the call's other streams wait too.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn events(self) -> crate::blocking::EventIter<crate::WebSocketEvent> {
         self.events
     }
@@ -1768,6 +1788,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::checkpoint::RunMigratePar
     /// Where to write the Checkpoint the Run is resumed from, a path on the
     /// engine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);
     /// by default where the engine keeps the Run's Checkpoints, its own folder.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn location(self, location: impl Into<String>) -> Self {
         self.edit(move |request| request.location = Some(location.into()))
     }
@@ -1775,21 +1797,29 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::checkpoint::RunMigratePar
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::ClickParams> {
     /// The mouse button; none for the left button.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
         self.edit(move |request| request.button = Some(button))
     }
     /// How many clicks, one after another; none for 1. At most 10.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn click_count(self, click_count: u32) -> Self {
         self.edit(move |request| request.click_count = Some(click_count))
     }
     /// The milliseconds the button stays down at each click and between clicks;
     /// none for no wait.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn delay(self, delay: u64) -> Self {
         self.edit(move |request| request.delay = Some(delay))
     }
     /// Whether to skip actionability checks and interception replay while
     /// keeping uniqueness, marking the action unguarded in Provenance
     /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1799,6 +1829,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::FillParams> {
     /// Whether to skip visibility, enabled and editable checks while keeping
     /// uniqueness and target-kind validation, marking the action unguarded in
     /// Provenance (ADRs 0023 and 0085); absent falls back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1806,6 +1838,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::FillParams> {
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::GotoParams> {
     /// When the navigation answers; `load` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn wait_until(self, wait_until: ::goodfetch_protocol::page::WaitUntil) -> Self {
         self.edit(move |request| request.wait_until = Some(wait_until))
     }
@@ -1819,6 +1853,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::NewPageParams> {
     /// it.
     ///
     /// A key of [`crate::settings`] this scope does not set fails the call before it is sent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn settings(self, settings: crate::settings::Settings) -> Self {
         self.try_edit(move |request| {
             request.settings =
@@ -1830,12 +1866,16 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::NewPageParams> {
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::PressParams> {
     /// The milliseconds the key stays down before release; none for no wait.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn delay(self, delay: u64) -> Self {
         self.edit(move |request| request.delay = Some(delay))
     }
     /// Whether to skip visibility and enabled checks while keeping uniqueness,
     /// marking the action unguarded in Provenance (ADRs 0023 and 0085); absent
     /// falls back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1843,17 +1883,23 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::PressParams> {
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::DblclickParams> {
     /// The mouse button; none for the left button.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
         self.edit(move |request| request.button = Some(button))
     }
     /// The milliseconds the button stays down at each click and between the
     /// two clicks; none for no wait.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn delay(self, delay: u64) -> Self {
         self.edit(move |request| request.delay = Some(delay))
     }
     /// Whether to skip actionability checks and interception replay while
     /// keeping uniqueness, marking the action unguarded in Provenance
     /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1863,6 +1909,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::DragToPara
     /// Whether to skip actionability checks and interception replay while
     /// keeping uniqueness, marking the action unguarded in Provenance
     /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1872,6 +1920,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::ForceLocat
     /// Whether to skip actionability checks and interception replay while
     /// keeping uniqueness, marking the action unguarded in Provenance
     /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1880,12 +1930,16 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::ForceLocat
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::PressSequentiallyParams> {
     /// The milliseconds between each key going down and coming up; none for
     /// no wait.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn delay(self, delay: u64) -> Self {
         self.edit(move |request| request.delay = Some(delay))
     }
     /// Whether to skip actionability checks while keeping uniqueness, marking
     /// the action unguarded in Provenance (ADRs 0023 and 0085); absent falls
     /// back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1895,6 +1949,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::SelectOpti
     /// Whether to skip visibility and enabled checks while keeping uniqueness
     /// and target-kind validation, marking the action unguarded in Provenance
     /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1902,12 +1958,16 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::SelectOpti
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::SetCheckedParams> {
     /// Whether the control should end checked (`true`) or unchecked (`false`).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn checked(self, checked: bool) -> Self {
         self.edit(move |request| request.checked = checked)
     }
     /// Whether to skip actionability checks and interception replay while
     /// keeping uniqueness, marking the action unguarded in Provenance
     /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1917,6 +1977,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::actions::SetInputFi
     /// Whether to skip the enabled check while keeping uniqueness and
     /// target-kind validation, marking the action unguarded in Provenance
     /// (ADRs 0023 and 0085); absent falls back to `action.force`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn force(self, force: bool) -> Self {
         self.edit(move |request| request.force = Some(force))
     }
@@ -1927,14 +1989,20 @@ impl<T>
 {
     /// When `true`, appends each element's viewport bounding box as
     /// `[box=x,y,width,height]`; `false` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn boxes(self, boxes: bool) -> Self {
         self.edit(move |request| request.boxes = Some(boxes))
     }
     /// Maximum depth of the snapshot tree; unlimited when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn depth(self, depth: u32) -> Self {
         self.edit(move |request| request.depth = Some(depth))
     }
     /// The snapshot mode; `default` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn mode(self, mode: ::goodfetch_protocol::page::aria_snapshot::AriaSnapshotMode) -> Self {
         self.edit(move |request| request.mode = Some(mode))
     }
@@ -1945,14 +2013,20 @@ impl<T>
 {
     /// When `true`, appends each element's viewport bounding box as
     /// `[box=x,y,width,height]`; `false` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn boxes(self, boxes: bool) -> Self {
         self.edit(move |request| request.boxes = Some(boxes))
     }
     /// Maximum depth of the snapshot tree; unlimited when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn depth(self, depth: u32) -> Self {
         self.edit(move |request| request.depth = Some(depth))
     }
     /// The snapshot mode; `default` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn mode(self, mode: ::goodfetch_protocol::page::aria_snapshot::AriaSnapshotMode) -> Self {
         self.edit(move |request| request.mode = Some(mode))
     }
@@ -1960,6 +2034,8 @@ impl<T>
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::cdp_session::CdpSessionSendParams> {
     /// The command's JSON parameters; omitted or `null` sends an empty object.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn params(self, params: ::serde_json::Value) -> Self {
         self.edit(move |request| request.params = Some(params))
     }
@@ -1967,6 +2043,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::cdp_session::CdpSes
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::events::WaitForRequestFinishedParams> {
     /// The URLs it waits for.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn url(self, url: ::goodfetch_protocol::page::route::UrlMatcher) -> Self {
         self.edit(move |request| request.url = Some(url))
     }
@@ -1974,10 +2052,14 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::events::WaitForRequ
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::functions::EvaluateParams> {
     /// Its one argument, JSON; absent for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
         self.edit(move |request| request.arg = Some(arg))
     }
     /// Where it runs; the main world when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
         self.edit(move |request| request.world = Some(world))
     }
@@ -1985,10 +2067,14 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::functions::Evaluate
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::functions::LocatorEvaluateAllParams> {
     /// Its one argument, JSON; absent for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
         self.edit(move |request| request.arg = Some(arg))
     }
     /// Where it runs; the main world when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
         self.edit(move |request| request.world = Some(world))
     }
@@ -1998,25 +2084,35 @@ impl<T>
     crate::blocking::Call<T, ::goodfetch_protocol::page::functions::LocatorScrollCollectParams>
 {
     /// Its one argument, JSON; absent for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
         self.edit(move |request| request.arg = Some(arg))
     }
     /// The steps in a row without a new key at which it ends
     /// `end_of_list`, at least 1; 3 when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn idle_steps(self, idle_steps: u64) -> Self {
         self.edit(move |request| request.idle_steps = Some(idle_steps))
     }
     /// The rows at which the collection ends `max_rows`, at least 1;
     /// 10,000 when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn max_rows(self, max_rows: u64) -> Self {
         self.edit(move |request| request.max_rows = Some(max_rows))
     }
     /// How long a step waits for an element with a new key after its
     /// scroll, in milliseconds, at least 1; 2,000 when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn step_wait(self, step_wait: u64) -> Self {
         self.edit(move |request| request.step_wait = Some(step_wait))
     }
     /// Where it runs; the isolated world when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
         self.edit(move |request| request.world = Some(world))
     }
@@ -2025,6 +2121,8 @@ impl<T>
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::KeyboardPressParams> {
     /// The milliseconds between its keys going down and coming up; none
     /// for no wait.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn delay(self, delay: u64) -> Self {
         self.edit(move |request| request.delay = Some(delay))
     }
@@ -2033,6 +2131,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::KeyboardPres
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::KeyboardTypeParams> {
     /// The milliseconds each key stays down, or a character with no key
     /// waits before it is inserted; none for no wait.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn delay(self, delay: u64) -> Self {
         self.edit(move |request| request.delay = Some(delay))
     }
@@ -2040,11 +2140,15 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::KeyboardType
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseButtonParams> {
     /// The button; none for the left one.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
         self.edit(move |request| request.button = Some(button))
     }
     /// Which of a run of clicks it is, from 1, as `UIEvent.detail`; none
     /// for 1.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn click_count(self, click_count: u32) -> Self {
         self.edit(move |request| request.click_count = Some(click_count))
     }
@@ -2052,15 +2156,21 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseButtonP
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseClickParams> {
     /// The button; none for the left one.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
         self.edit(move |request| request.button = Some(button))
     }
     /// How many clicks, one after the other; none for 1. At most 10.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn click_count(self, click_count: u32) -> Self {
         self.edit(move |request| request.click_count = Some(click_count))
     }
     /// The milliseconds the button stays down at each click, and between
     /// two clicks; none for no wait.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn delay(self, delay: u64) -> Self {
         self.edit(move |request| request.delay = Some(delay))
     }
@@ -2068,11 +2178,15 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseClickPa
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseDblclickParams> {
     /// The button; none for the left one.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
         self.edit(move |request| request.button = Some(button))
     }
     /// The milliseconds the button stays down at each click, and between
     /// the two; none for no wait.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn delay(self, delay: u64) -> Self {
         self.edit(move |request| request.delay = Some(delay))
     }
@@ -2081,6 +2195,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseDblclic
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseMoveParams> {
     /// The moves, evenly spaced from where the mouse is to the point, the
     /// last on the point; none for one, as `0` is. At most 1000.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn steps(self, steps: u32) -> Self {
         self.edit(move |request| request.steps = Some(steps))
     }
@@ -2088,11 +2204,15 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseMovePar
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::pause::PagePauseParams> {
     /// Why the program paused, shown to the person.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn reason(self, reason: impl Into<String>) -> Self {
         self.edit(move |request| request.reason = Some(reason.into()))
     }
     /// The condition that ends the pause by itself; a person's "Done" or
     /// "Hand back" is accepted only while it holds.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn until(self, until: ::goodfetch_protocol::page::pause::PauseUntil) -> Self {
         self.edit(move |request| request.until = Some(until))
     }
@@ -2101,6 +2221,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::pause::PagePausePar
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::request::PageRequestParams> {
     /// Headers set over those the browser sends, each name matched without
     /// regard to case.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn headers(self, headers: ::std::collections::BTreeMap<String, String>) -> Self {
         self.edit(move |request| request.headers = Some(headers))
     }
@@ -2108,6 +2230,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::request::PageReques
     /// placeholder's value, each set at its JSON Pointer by the engine at
     /// its interception, checked as `secret_headers` are at every hop that
     /// sends the body (ADR 0092).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn json_secrets(
         self,
         json_secrets: Vec<::goodfetch_protocol::page::request::JsonSecret>,
@@ -2117,14 +2241,20 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::request::PageReques
     /// How many redirects it follows, from 0, which answers the 3xx itself,
     /// to 19, the default; past its count it raises `too_many_redirects`,
     /// and a count above 19 is refused with `setting_invalid`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn max_redirects(self, max_redirects: u32) -> Self {
         self.edit(move |request| request.max_redirects = Some(max_redirects))
     }
     /// Its method; `GET` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn method(self, method: impl Into<String>) -> Self {
         self.edit(move |request| request.method = Some(method.into()))
     }
     /// Its body, in Base64.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn post_data(self, post_data: impl Into<String>) -> Self {
         self.edit(move |request| request.post_data = Some(post_data.into()))
     }
@@ -2133,6 +2263,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::request::PageReques
     /// value at its interception, at every hop whose URL is on the
     /// placeholder's bound domains, and fails the request with
     /// `secret_domain_not_allowed` at a hop outside them (ADR 0092).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn secret_headers(
         self,
         secret_headers: ::std::collections::BTreeMap<
@@ -2153,6 +2285,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session::NewSession
     /// opening sets.
     ///
     /// A key of [`crate::settings`] this scope does not set fails the call before it is sent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn settings(self, settings: crate::settings::Settings) -> Self {
         self.try_edit(move |request| {
             request.settings =
@@ -2177,6 +2311,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session::NewSession
     /// only the Run sets.
     ///
     /// A key of [`crate::settings`] this scope does not set fails the call before it is sent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn settings(self, settings: crate::settings::Settings) -> Self {
         self.try_edit(move |request| {
             request.settings =
@@ -2187,6 +2323,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session::NewSession
     /// `session.source` for this Session alone: left out, the Run's or the
     /// connection's applies; `null`, the Session opens fresh (ADRs 0083
     /// and 0092).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn source(
         self,
         source: Option<::goodfetch_protocol::settings::session_source::SessionSource>,
@@ -2198,6 +2336,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session::NewSession
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session_pages::PageCloseParams> {
     /// Runs the page's `beforeunload` handlers first, whose dialog goes to
     /// the page's dialog handlers; false when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn run_before_unload(self, run_before_unload: bool) -> Self {
         self.edit(move |request| request.run_before_unload = Some(run_before_unload))
     }
@@ -2206,14 +2346,20 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session_pages::Page
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::storage::ClearCookiesParams> {
     /// Clear only cookies for this domain. On a domain-bound Session, a domain
     /// outside the source's `domains` fails with `domain_not_allowed`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn domain(self, domain: impl Into<String>) -> Self {
         self.edit(move |request| request.domain = Some(domain.into()))
     }
     /// Clear only cookies with this exact name.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn name(self, name: impl Into<String>) -> Self {
         self.edit(move |request| request.name = Some(name.into()))
     }
     /// Clear only cookies with this exact path.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn path(self, path: impl Into<String>) -> Self {
         self.edit(move |request| request.path = Some(path.into()))
     }
@@ -2223,6 +2369,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::storage::SessionCoo
     /// When present, return only cookies that would be sent to at least one of
     /// these URLs. On a domain-bound Session, any URL outside the source's
     /// `domains` fails with `domain_not_allowed`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn urls(self, urls: Vec<String>) -> Self {
         self.edit(move |request| request.urls = Some(urls))
     }
@@ -2230,15 +2378,21 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::storage::SessionCoo
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams> {
     /// Its one argument, JSON; absent for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
         self.edit(move |request| request.arg = Some(arg))
     }
     /// The milliseconds between two checks, at least 1; absent, about one
     /// frame's, 16.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn polling_interval(self, polling_interval: u64) -> Self {
         self.edit(move |request| request.polling_interval = Some(polling_interval))
     }
     /// Where it runs; the main world when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
         self.edit(move |request| request.world = Some(world))
     }
@@ -2246,6 +2400,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitF
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitForParams> {
     /// The state; `visible` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn state(self, state: ::goodfetch_protocol::page::waits::ElementState) -> Self {
         self.edit(move |request| request.state = Some(state))
     }
@@ -2253,6 +2409,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitF
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForExchangeParams> {
     /// The URLs it waits for.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn url(self, url: ::goodfetch_protocol::page::route::UrlMatcher) -> Self {
         self.edit(move |request| request.url = Some(url))
     }
@@ -2260,15 +2418,21 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForExcha
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForFunctionParams> {
     /// Its one argument, JSON; absent for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
         self.edit(move |request| request.arg = Some(arg))
     }
     /// The milliseconds between two checks, at least 1; absent, about one
     /// frame's, 16.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn polling_interval(self, polling_interval: u64) -> Self {
         self.edit(move |request| request.polling_interval = Some(polling_interval))
     }
     /// Where it runs; the main world when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
         self.edit(move |request| request.world = Some(world))
     }
@@ -2276,6 +2440,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForFunct
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForLoadStateParams> {
     /// The state; `load` when absent.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn state(self, state: ::goodfetch_protocol::page::waits::LoadState) -> Self {
         self.edit(move |request| request.state = Some(state))
     }
@@ -2284,6 +2450,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForLoadS
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForUrlParams> {
     /// The state a new document at that URL must reach; `load` when
     /// absent. A change within the document waits for none.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn wait_until(self, wait_until: ::goodfetch_protocol::page::waits::LoadState) -> Self {
         self.edit(move |request| request.wait_until = Some(wait_until))
     }
@@ -2293,6 +2461,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run::RunAbortParams> {
     /// Set by an engine that forwards the abort to the owner the Run index
     /// names (ADR 0031): an engine that does not own the Run then answers
     /// `run_not_owned` instead of taking its writer role.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn forwarded(self, forwarded: bool) -> Self {
         self.edit(move |request| request.forwarded = forwarded)
     }
@@ -2331,6 +2501,8 @@ pub mod events {
 
     /// Blocking face of [`crate::events::SessionEvent`]; only this crate's
     /// markers implement it.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub trait SessionEvent:
         crate::events::SessionEvent + sealed::SessionEvent<BlockingBuilt = Self::BlockingData>
     {
@@ -2352,6 +2524,8 @@ pub mod events {
 
     /// Blocking face of [`crate::events::PageEvent`]; only this crate's
     /// markers implement it.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     pub trait PageEvent:
         crate::events::PageEvent + sealed::PageEvent<BlockingBuilt = Self::BlockingData>
     {

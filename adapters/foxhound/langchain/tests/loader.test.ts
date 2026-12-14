@@ -12,6 +12,25 @@ describe(
   "FoxhoundDatasetLoader lazy streaming contract (Scripted engine)",
   { tags: ["hermetic"] },
   () => {
+    it.for([10, 11])(
+      "stops after dataset.page when the reader is caught up at %i",
+      { tags: ["adapter:langchain", "story:11-1138"] },
+      async (after) => {
+        const played = playScript("run/foxhound-loader-caught-up.json");
+        await using foxhound = await connectOver(played.transport);
+        const loader = new FoxhoundDatasetLoader({
+          foxhound,
+          runId: "lazy-run",
+          dataset: "catalog",
+          after,
+        });
+
+        expect(await loader.load()).toEqual([]);
+        await foxhound.close();
+        expect(played.done()).toEqual({ kind: "finished" });
+      },
+    );
+
     it(
       "cancels run.records after two Documents and preserves authoritative provenance",
       { tags: ["adapter:langchain", "story:11-1138"] },

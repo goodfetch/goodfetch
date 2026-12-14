@@ -78,10 +78,14 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
     },
   );
 
-  it(
-    "forwards through and wall in run_records and formats failing GoodfetchError calls",
+  it.for([
+    { source: "explicit", through: 2, calls: ["run.report"] },
+    { source: "dataset.page", through: undefined, calls: ["dataset.page", "run.report"] },
+  ])(
+    "bounds run_records by $source, preserves commit times and formats failing calls",
     { tags: ["adapter:ai-sdk", "story:11-1137"] },
-    async () => {
+    async ({ through, calls }) => {
+      const operations: string[] = [];
       const observedOptions: {
         after?: number | undefined;
         through?: number | undefined;
@@ -89,6 +93,7 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
       }[] = [];
       const connection = {
         call: async (operation: string, _params?: RawParams) => {
+          operations.push(operation);
           if (operation === "run.report") {
             throw new ProgramError("Unknown run id", {
               code: "run_not_found",
@@ -115,7 +120,11 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
               wall: options?.wall,
             });
             return (async function* () {
-              yield { number: 1, value: { id: "a" } };
+              yield {
+                number: 1,
+                committedAt: new Date("2026-03-04T05:06:07.123Z"),
+                value: { id: "a" },
+              };
               yield { number: 2, value: { id: "b" } };
             })();
           },
@@ -125,6 +134,7 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
 
       const tools = foxhoundTools(connection, { profile: "crawl" });
       let step = 0;
+      let observedRecords: unknown;
       let observedError: unknown;
       const model = new MockLanguageModelV4({
         doGenerate: async ({ prompt }) => {
@@ -143,7 +153,7 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
                     run_id: "r1",
                     dataset: "pages",
                     after: 0,
-                    through: 2,
+                    through,
                     wall: false,
                   }),
                 },
@@ -157,6 +167,7 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
             };
           }
           if (step === 2) {
+            observedRecords = isPlainObject(lastPart) ? lastPart["output"] : undefined;
             return {
               content: [
                 {
@@ -194,6 +205,17 @@ describe("@goodfetch/foxhound-ai-sdk converted tools and bridge", () => {
         stopWhen: stepCountIs(5),
       });
       expect(out.text).toBe("done");
+      expect(operations).toEqual(calls);
+      expect(observedRecords).toMatchObject({
+        type: "json",
+        value: {
+          count: 2,
+          records: [
+            { number: 1, committedAt: "2026-03-04T05:06:07.123Z", value: { id: "a" } },
+            { number: 2, value: { id: "b" } },
+          ],
+        },
+      });
       expect(observedOptions).toEqual([{ after: 0, through: 2, wall: false }]);
       expect(observedError).toMatchObject({
         type: "error-json",

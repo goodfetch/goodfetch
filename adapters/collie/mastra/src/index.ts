@@ -5,9 +5,9 @@ import { isGoodfetchError, type Connection, type RawParams } from "@goodfetch/co
 import {
   toRawParams,
   toToolError,
-  type CollieToolError,
-  type CollieToolOutput,
-} from "../../shared/index.ts";
+  type ToolError as CollieToolError,
+  type ToolOutput as CollieToolOutput,
+} from "../../../shared/index.ts";
 import {
   collieMcpTools,
   type McpProfile,

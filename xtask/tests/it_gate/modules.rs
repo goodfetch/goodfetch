@@ -331,6 +331,102 @@ fn policy_with(item: &str) -> String {
     )
 }
 
+/// A sibling stays a sibling when reached through the crate's public API.
+#[rstest]
+#[case::module("pub use retry::backoff;", "use crate::backoff;")]
+#[case::raw_import("pub use retry::backoff as pacing;", "use crate::r#pacing;")]
+#[case::raw_alias("pub use retry::backoff as r#pacing;", "use crate::pacing;")]
+#[case::group_and_alias(
+    "pub use self::retry::{backoff as pacing};",
+    "use crate::{pacing, Tick};"
+)]
+#[case::through_super("pub use retry::backoff as pacing;", "use super::super::pacing;")]
+#[case::through_another_import(
+    "use retry::backoff as inner; pub use inner as pacing;",
+    "use crate::pacing;"
+)]
+#[case::aliased_parent("use retry::{self as attempts};", "use crate::attempts::backoff;")]
+#[case::inside_a_group("", "use crate::{retry::{backoff as pacing}, Tick};")]
+#[case::type_only(
+    "pub use retry::backoff::Delay as Wait;",
+    "type Duration = crate::Wait;"
+)]
+#[case::in_a_macro(
+    "pub use retry::backoff as pacing;",
+    "fn delays() -> usize { vec![crate::pacing::Delay].len() }"
+)]
+fn submodule_import_through_the_crate_root_fails(#[case] root: &str, #[case] item: &str) {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(ROOT, root_with(root).as_bytes());
+    workspace.edit(RETRY, "mod backoff;", "pub mod backoff;");
+    workspace.edit(
+        BACKOFF,
+        "pub(super) fn delay",
+        "pub struct Delay;\n\npub(super) fn delay",
+    );
+    workspace.write(POLICY, policy_with(item).as_bytes());
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/retry::policy->backoff"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_root_alias_named_like_a_sibling_but_from_another_module_passes() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(ROOT, root_with("use clock as backoff;").as_bytes());
+    workspace.write(POLICY, policy_with("use crate::backoff::Tick;").as_bytes());
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
+#[test]
+fn a_glob_through_an_alias_still_hides_the_items_origins() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        ROOT,
+        root_with("use clock as time; pub use time::*;").as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("glob-re-export", "goodfetch-engine/clock")]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_qualified_path_uses_the_module_even_when_a_function_shares_its_name() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.edit(RETRY, "mod backoff;", "pub(crate) mod backoff;");
+    workspace.edit(BACKOFF, "pub(super) fn delay", "pub(crate) fn delay");
+    workspace.write(
+        ROOT,
+        root_with("pub(crate) use retry::backoff::delay as retry;").as_bytes(),
+    );
+    workspace.write(
+        POLICY,
+        policy_with("use crate::retry::policy::attempts as count;").as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stderr);
+    assert_eq!(outcome.code, 0);
+}
+
 /// An item a submodule defines and its parent re-exports is that
 /// submodule's: a sibling importing it through the parent imports it.
 #[rstest]
@@ -744,6 +840,52 @@ fn nested_submodule_import_the_table_allows_passes() {
 #[case::through_the_parents_re_export_from_the_crate("let _next = crate::dispatch::route::Next")]
 fn nested_submodule_import_the_table_does_not_allow_fails(#[case] body: &str) {
     let workspace = nested_submodules("hop = []\ntable = []", body);
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/dispatch::route::table->hop"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn nested_submodule_reached_through_both_parent_and_root_exports_fails() {
+    let workspace = nested_submodules("hop = []\ntable = []", "let _next = crate::Exit");
+    workspace.edit(DISPATCH, "mod route;", "pub(crate) mod route;");
+    workspace.write(
+        ROOT,
+        root_with("pub(crate) use dispatch::route::Next as Exit;").as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/dispatch::route::table->hop"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_module_without_its_own_table_can_re_export_a_checked_submodule() {
+    let workspace = nested_submodules("hop = []\ntable = []", "let _next = crate::Exit");
+    workspace.edit(
+        DISPATCH,
+        "mod route;",
+        "mod route;\npub(crate) use route::Next;",
+    );
+    workspace.write(
+        ROOT,
+        root_with("pub(crate) use dispatch::Next as Exit;").as_bytes(),
+    );
 
     let outcome = workspace.xtask(&["modules"]);
 

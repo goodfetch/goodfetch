@@ -84,12 +84,6 @@ impl ProtectedFiles {
             }
         })
     }
-
-    /// Every listed protected file or folder prefix.
-    #[cfg(test)]
-    pub(crate) fn paths(&self) -> &[String] {
-        &self.paths
-    }
 }
 
 /// The Floor text sections extracted from `TESTING.md`.
@@ -392,6 +386,6 @@ mod tests {
         assert!(ok.is_gate_file("ci/lint.sh"));
         assert!(ok.is_gate_file("xtask/src/gate/dag.rs"));
         assert!(!ok.is_gate_file("xtask/src/git.rs"));
-        assert_eq!(ok.paths(), &["ci/lint.sh", "xtask/src/gate/"]);
+        assert_eq!(ok.paths, ["ci/lint.sh", "xtask/src/gate/"]);
     }
 }

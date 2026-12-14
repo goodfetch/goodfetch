@@ -1356,6 +1356,57 @@ fn audit_and_docs_site_recipes_forward_xtask_bin() {
     }
 }
 
+/// Behavioral test: `just merge 1234 '--quick=owner approved'` preserves the
+/// spaced `--quick=<reason>` argument (and any trailing flags) intact without
+/// word splitting or shell evaluation when forwarding to `ci/merge-pr.sh`.
+#[cfg(unix)]
+#[test]
+fn merge_pr_recipe_preserves_spaced_quick_reason() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask sits in the repository");
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("ci")).expect("mkdir ci");
+
+    let argv_log = temp.path().join("merge-pr-argv.log");
+    write_executable(
+        &temp.path().join("ci/merge-pr.sh"),
+        &format!(
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            argv_log.display()
+        ),
+    );
+
+    let out = std::process::Command::new("just")
+        .args([
+            "--justfile",
+            &root.join("justfile").display().to_string(),
+            "--working-directory",
+            &temp.path().display().to_string(),
+            "merge",
+            "1234",
+            "--quick=owner approved",
+            "--past-cap",
+        ])
+        .output()
+        .expect("run just merge recipe");
+    assert!(
+        out.status.success(),
+        "just merge failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded: Vec<String> = std::fs::read_to_string(&argv_log)
+        .expect("read forwarded merge-pr argv")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        recorded,
+        vec!["1234", "--quick=owner approved", "--past-cap"],
+        "just merge must forward spaced --quick=<reason> as a single argument"
+    );
+}
+
 /// Behavioral test (`H11`, Spec H-C): `website/package.json`'s `render` script
 /// executes `GOODFETCH_XTASK_BIN` directly without invoking `cargo`.
 #[cfg(unix)]

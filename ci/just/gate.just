@@ -108,7 +108,7 @@ preflight:
 # a test reads the change (`gate=full`). Only the owner passes `--full` for
 # the full gate (`just pre-merge all`, which starts with `just quick all`'s
 # lint and runs the Quick suite's tests in its Pre-merge suite: `just merge
-# <number> --full`, ADR 0135's note of 2026-11-26) or `--quick` for the
+# <number> --full`, ADR 0135's note of 2026-11-26) or `--quick=<reason>` for the
 # `T1` quick-gate override (`just pre-merge quick`, skipping `t2-suite`,
 # `stress`, and `smoke-journeys`; mutually exclusive with `--full` and
 # `--observe-t2`). Pass `--no-resume` (or `GOODFETCH_GATE_NO_RESUME=1`)
@@ -125,8 +125,11 @@ preflight:
 # that log and ends with the gate's status. Stopping this command leaves the
 # gate running; SIGTERM to the process it names stops the gate and releases
 # its lock.
+[positional-arguments]
 merge number *override:
-    ci/merge-pr.sh {{ number }} {{ override }}
+    #!/usr/bin/env bash
+    set -euo pipefail
+    exec ci/merge-pr.sh "$@"
 
 # The steps a form of `just pre-merge` runs (`all`, `changed`, `quick`, `t2`,
 # `batch`, `docs` or `preflight`), in their order, with each one's `just` command, which

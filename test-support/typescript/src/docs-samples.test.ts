@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import {
+  checkTypeScriptSampleStatic,
+  discoverWorkspaceGoodfetchPackages,
   DOCS_ONLINE_ORIGIN,
   DOCS_ORIGIN_PLACEHOLDER,
   materializeSample,
@@ -245,6 +247,55 @@ describe("docs-samples TypeScript runner", () => {
     const bad = join(dir, "online.ts");
     writeFileSync(bad, `export const url = "${DOCS_ONLINE_ORIGIN}/catalog";\n`);
     expect(() => materializeSample(bad, join(dir, "out.ts"), "http://127.0.0.1:1")).toThrow(
+      /online origin/,
+    );
+  });
+
+  test("discoverWorkspaceGoodfetchPackages derives all @goodfetch/* packages dynamically from pnpm-workspace.yaml", () => {
+    const packages = new Map(discoverWorkspaceGoodfetchPackages(repoRoot));
+    expect(packages.get("collie")).toBe("sdks/typescript/collie");
+    expect(packages.get("collie-client")).toBe("sdks/typescript/collie-client");
+    expect(packages.get("foxhound")).toBe("sdks/typescript/foxhound");
+    expect(packages.get("foxhound-ai-sdk")).toBe("adapters/foxhound/ai-sdk");
+    expect(packages.get("foxhound-langchain")).toBe("adapters/foxhound/langchain");
+    expect(packages.get("foxhound-mastra")).toBe("adapters/foxhound/mastra");
+    expect(packages.get("collie-integrations-core")).toBe("integrations/collie/core");
+    expect(packages.get("foxhound-integrations-core")).toBe("integrations/foxhound/core");
+    expect(packages.has("collie-ai-sdk-lowest-version")).toBe(false);
+  });
+
+  test("checkTypeScriptSampleStatic accepts valid README no_run TS/TSX blocks and rejects broken syntax or online origins", async () => {
+    const dir = makeTempDir();
+    const validReadmeBlock = join(dir, "readme-no-run.ts");
+    writeFileSync(
+      validReadmeBlock,
+      [
+        'import { Collie } from "@goodfetch/collie";',
+        'import { collieTools } from "@goodfetch/collie-ai-sdk";',
+        'import { generateText } from "ai";',
+        "await using collie = await Collie.connect();",
+        'const tools = collieTools(collie, { profile: "browser" });',
+        'const result = await generateText({ model, tools, prompt: "Read title." });',
+        "",
+      ].join("\n"),
+    );
+    await expect(
+      checkTypeScriptSampleStatic(validReadmeBlock, { repoRoot }),
+    ).resolves.toBeUndefined();
+
+    const validTsx = join(dir, "snippet.tsx");
+    writeFileSync(validTsx, 'export const badge = <span>{"ok"}</span>;\n');
+    await expect(checkTypeScriptSampleStatic(validTsx, { repoRoot })).resolves.toBeUndefined();
+
+    const brokenBlock = join(dir, "broken-no-run.ts");
+    writeFileSync(brokenBlock, 'import { Collie } from "@goodfetch/collie";\nconst bad: = ;\n');
+    await expect(checkTypeScriptSampleStatic(brokenBlock, { repoRoot })).rejects.toThrow(
+      /failed static check/,
+    );
+
+    const onlineBlock = join(dir, "online-no-run.ts");
+    writeFileSync(onlineBlock, `export const url = "${DOCS_ONLINE_ORIGIN}/catalog";\n`);
+    await expect(checkTypeScriptSampleStatic(onlineBlock, { repoRoot })).rejects.toThrow(
       /online origin/,
     );
   });

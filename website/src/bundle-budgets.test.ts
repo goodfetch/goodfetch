@@ -1,9 +1,9 @@
 // Unit tests for website bundle-budget staging (route JS + per-section x
 // version search indexes) and size-limit ceiling + +5 kB delta evaluation.
-import { brotliCompressSync } from "node:zlib";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
   BUNDLE_DELTA_LIMIT_BYTES,
@@ -12,7 +12,8 @@ import {
   SEARCH_INDEX_DELTA_RATIO,
 } from "./bundle-budgets.ts";
 
-const ROUTE_JS_LIMIT_BYTES = 82 * 1024;
+const ROUTE_JS_LIMIT_BYTES = 83_900;
+const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
 describe("prepareWebsiteBudgets", () => {
   test("selects the heaviest route JS chunk set and heaviest per-section x version search index", () => {
@@ -67,7 +68,7 @@ describe("prepareWebsiteBudgets", () => {
       expect(result.worstRoute.route).toBe("/docs/heavy");
       expect(result.worstRoute.files).toEqual(["assets/js/heavy.js"]);
       expect(result.worstRoute.brotliBytes).toBeLessThan(ROUTE_JS_LIMIT_BYTES);
-      expect(readFileSync(join(budgetDir, "worst-route.js"), "utf8")).toBe(heavyChunk);
+      expect(readFileSync(join(budgetDir, "worst-route", "000-heavy.js"), "utf8")).toBe(heavyChunk);
 
       expect(result.worstSearchIndexes.collie.relativePath).toBe("v1/search-index-collie.json");
       expect(result.totalSearchIndexes).toBe(4);
@@ -109,14 +110,18 @@ describe("prepareWebsiteBudgets", () => {
     }
   });
 
-  test("measures multi-chunk routes by concatenated Brotli bytes matching worst-route.js", () => {
-    const dir = mkdtempSync(join(tmpdir(), "gf-website-budgets-concat-"));
+  test("measures multi-chunk routes by per-chunk Brotli sum and stages individual chunks cleanly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "gf-website-budgets-per-chunk-"));
     try {
       const buildDir = join(dir, "build");
       const docusaurusDir = join(dir, ".docusaurus");
       const budgetDir = join(dir, "budget");
       mkdirSync(join(buildDir, "assets", "js"), { recursive: true });
+      mkdirSync(join(budgetDir, "worst-route"), { recursive: true });
       mkdirSync(docusaurusDir, { recursive: true });
+
+      // Stale staged chunk from an earlier run must be pruned before staging.
+      writeFileSync(join(budgetDir, "worst-route", "999-stale.js"), "stale();\n");
 
       const sharedBody =
         "export const repeated = 'goodfetch-collie-foxhound-chunk-payload';\n".repeat(60);
@@ -142,15 +147,42 @@ describe("prepareWebsiteBudgets", () => {
       );
 
       const result = prepareWebsiteBudgets({ buildDir, docusaurusDir, budgetDir });
-      const staged = readFileSync(join(budgetDir, "worst-route.js"));
-      const individualSum = brotliCompressSync(Buffer.from(sharedBody)).length * 2;
-      const concatenatedSize = brotliCompressSync(staged).length;
+      const stagedFiles = readdirSync(join(budgetDir, "worst-route")).toSorted();
+      expect(stagedFiles).toEqual(["000-a.js", "001-b.js"]);
+
+      const brotliOpts = { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 } };
+      const individualSum = brotliCompressSync(Buffer.from(sharedBody), brotliOpts).length * 2;
+      const concatenatedSize = brotliCompressSync(
+        Buffer.concat([Buffer.from(sharedBody), Buffer.from(sharedBody)]),
+        brotliOpts,
+      ).length;
 
       expect(concatenatedSize).toBeLessThan(individualSum);
-      expect(result.worstRoute.brotliBytes).toBe(concatenatedSize);
+      expect(result.worstRoute.brotliBytes).toBe(individualSum);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test(".size-limit.json uses uniform kB units and points website-route-js to per-chunk glob", () => {
+    const parsed: unknown = JSON.parse(readFileSync(join(REPO_ROOT, ".size-limit.json"), "utf8"));
+    expect(Array.isArray(parsed)).toBe(true);
+    if (!Array.isArray(parsed)) {
+      return;
+    }
+    let routePath: unknown;
+    for (const item of parsed) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        throw new Error("Expected object entry in .size-limit.json");
+      }
+      const limit = "limit" in item ? item.limit : undefined;
+      expect(typeof limit).toBe("string");
+      expect(String(limit)).toMatch(/^\d+(?:\.\d+)? kB$/);
+      if ("name" in item && item.name === "website-route-js") {
+        routePath = "path" in item ? item.path : undefined;
+      }
+    }
+    expect(routePath).toBe("target/docs-site/budget/worst-route/*.js");
   });
 });
 

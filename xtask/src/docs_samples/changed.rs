@@ -1,8 +1,8 @@
 //! Computes newly added or modified checked docs code samples between a
 //! base commit and head commit (`N5`, spec `#4339` / `#4344`), so `docs` and
-//! `quick` gates execute only changed runnable samples (plus Python `no_run`
-//! static samples that are linted by pytest) and invoke zero sample runners on
-//! prose-only edits.
+//! `quick` gates execute only changed runnable samples (plus Python and
+//! TypeScript `no_run` / `Check::Static` samples checked by `pytest` and
+//! `vitest`) and invoke zero sample runners on prose-only edits.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -125,9 +125,9 @@ fn read_commit_file(root: &Path, rev: &str, path: &str) -> Result<Option<String>
     Ok(Some(git::text(root, &["show", &spec])?))
 }
 
-/// Extracts every checked (`Check::Run`, plus Python `Check::Static` /
-/// `no_run` samples linted by `pytest`) sample and its content fingerprint
-/// from one docs page or package README.
+/// Extracts every checked (`Check::Run`, plus Python and TypeScript
+/// `Check::Static` / `no_run` samples checked by `pytest` and `vitest`) sample
+/// and its content fingerprint from one docs page or package README.
 fn extract_runnable_for_source(source: &Source, text: &str) -> Vec<(SampleKey, SelectedSample)> {
     let renderings = match source.readme_of {
         Some(product) => vec![render::readme(product, text)],
@@ -144,7 +144,8 @@ fn extract_runnable_for_source(source: &Source, text: &str) -> Vec<(SampleKey, S
     let mut out = Vec::new();
     for (sample, body) in extraction.samples.into_iter().zip(extraction.bodies) {
         let is_checked = sample.check == Check::Run
-            || (sample.runner == "pytest" && sample.check == Check::Static);
+            || (matches!(sample.runner.as_str(), "pytest" | "vitest")
+                && sample.check == Check::Static);
         if !is_checked {
             continue;
         }

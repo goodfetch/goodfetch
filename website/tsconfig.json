@@ -10,5 +10,5 @@
     "noEmit": true,
     "types": ["node", "@docusaurus/module-type-aliases", "@docusaurus/theme-classic"]
   },
-  "include": ["docusaurus.config.ts", "playwright.lab.config.ts", "src", "tests"]
+  "include": ["docusaurus.config.ts", "playwright.lab.config.ts", "scripts", "src", "tests"]
 }

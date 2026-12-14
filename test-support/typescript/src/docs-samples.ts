@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -103,15 +104,121 @@ export interface DocsSamplesSuiteOptions {
   readonly repoRoot: string;
 }
 
-const WORKSPACE_GOODFETCH_PACKAGES: readonly (readonly [string, string])[] = [
-  ["collie", "sdks/typescript/collie"],
-  ["collie-client", "sdks/typescript/collie-client"],
-  ["foxhound", "sdks/typescript/foxhound"],
-  ["test-support", "test-support/typescript"],
-  ["collie-ai-sdk", "adapters/collie/ai-sdk"],
-  ["collie-langchain", "adapters/collie/langchain"],
-  ["collie-mastra", "adapters/collie/mastra"],
-];
+export interface CheckTypeScriptSampleStaticOptions {
+  readonly repoRoot: string;
+  readonly timeoutMs?: number | undefined;
+}
+
+const workspaceGoodfetchPackagesCache = new Map<string, readonly (readonly [string, string])[]>();
+
+function parseWorkspacePackageGlobs(yamlText: string): string[] {
+  const globs: string[] = [];
+  let inPackages = false;
+  for (const rawLine of yamlText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) {
+      continue;
+    }
+    if (!rawLine.startsWith(" ") && !rawLine.startsWith("\t")) {
+      if (trimmed === "packages:") {
+        inPackages = true;
+        continue;
+      }
+      if (inPackages) {
+        break;
+      }
+      continue;
+    }
+    if (!inPackages) {
+      continue;
+    }
+    const itemMatch = /^-\s+(.+)$/.exec(trimmed);
+    if (itemMatch === null || itemMatch[1] === undefined) {
+      continue;
+    }
+    const value = itemMatch[1]
+      .replace(/\s+#.*$/, "")
+      .trim()
+      .replace(/^["']|["']$/g, "");
+    if (value.length > 0 && !value.startsWith("!")) {
+      globs.push(value);
+    }
+  }
+  return globs;
+}
+
+function expandWorkspacePattern(repoRoot: string, pattern: string): string[] {
+  const segments = pattern.split("/").filter((segment) => segment.length > 0);
+  let current = [""];
+  for (const segment of segments) {
+    const next: string[] = [];
+    for (const relBase of current) {
+      const absBase = relBase === "" ? repoRoot : join(repoRoot, relBase);
+      if (!existsSync(absBase)) {
+        continue;
+      }
+      if (segment === "*") {
+        for (const entry of readdirSync(absBase, { withFileTypes: true })) {
+          if (entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules") {
+            next.push(relBase === "" ? entry.name : `${relBase}/${entry.name}`);
+          }
+        }
+      } else {
+        const candidateRel = relBase === "" ? segment : `${relBase}/${segment}`;
+        if (existsSync(join(repoRoot, candidateRel))) {
+          next.push(candidateRel);
+        }
+      }
+    }
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Discovers every `@goodfetch/*` workspace package (returning `[shortName, relDir]`
+ * pairs) dynamically from `pnpm-workspace.yaml` (CH-28), excluding nested test
+ * harnesses under `/tests/`.
+ */
+export function discoverWorkspaceGoodfetchPackages(
+  repoRoot: string,
+): readonly (readonly [string, string])[] {
+  const cached = workspaceGoodfetchPackagesCache.get(repoRoot);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const workspacePath = join(repoRoot, "pnpm-workspace.yaml");
+  const globs = parseWorkspacePackageGlobs(readFileSync(workspacePath, "utf8"));
+  const byName = new Map<string, string>();
+  for (const pattern of globs) {
+    for (const relDir of expandWorkspacePattern(repoRoot, pattern)) {
+      if (relDir.includes("/tests/")) {
+        continue;
+      }
+      const pkgJsonPath = join(repoRoot, relDir, "package.json");
+      if (!existsSync(pkgJsonPath)) {
+        continue;
+      }
+      const parsed: unknown = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+      if (!isRecord(parsed) || typeof parsed["name"] !== "string") {
+        continue;
+      }
+      const pkgName = parsed["name"];
+      if (!pkgName.startsWith("@goodfetch/")) {
+        continue;
+      }
+      const shortName = pkgName.slice("@goodfetch/".length);
+      if (shortName.length > 0 && !byName.has(shortName)) {
+        byName.set(shortName, relDir);
+      }
+    }
+  }
+  const discovered: readonly (readonly [string, string])[] = [...byName.entries()].toSorted(
+    ([left], [right]) => left.localeCompare(right),
+  );
+  workspaceGoodfetchPackagesCache.set(repoRoot, discovered);
+  return discovered;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -216,7 +323,7 @@ function prepareRunDirectory(repoRoot: string): string {
   writeFileSync(join(runDir, "package.json"), '{\n  "type": "module"\n}\n');
   const scopeDir = join(runDir, "node_modules/@goodfetch");
   mkdirSync(scopeDir, { recursive: true });
-  for (const [pkgName, relDir] of WORKSPACE_GOODFETCH_PACKAGES) {
+  for (const [pkgName, relDir] of discoverWorkspaceGoodfetchPackages(repoRoot)) {
     const absTarget = join(repoRoot, relDir);
     if (existsSync(absTarget)) {
       symlinkSync(absTarget, join(scopeDir, pkgName), "dir");
@@ -299,6 +406,67 @@ export async function runTypeScriptSample(
   }
 }
 
+/**
+ * Statically syntax-checks and lints one extracted TypeScript `no_run` /
+ * `Check::Static` docs or README sample (BUG-09), refusing any leftover online
+ * Proving ground origin and running `oxlint` with an isolated non-type-aware
+ * config so files under gitignored `target/docs-samples/` are always checked.
+ */
+export async function checkTypeScriptSampleStatic(
+  sourcePath: string,
+  options: CheckTypeScriptSampleStaticOptions,
+): Promise<void> {
+  const raw = readFileSync(sourcePath, "utf8");
+  if (raw.includes(DOCS_ONLINE_ORIGIN)) {
+    throw new Error(`${sourcePath}: still contains online origin ${DOCS_ONLINE_ORIGIN}`);
+  }
+  const oxlintBin = join(
+    options.repoRoot,
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "oxlint.cmd" : "oxlint",
+  );
+  const runRoot = join(options.repoRoot, "target/docs-samples-run");
+  mkdirSync(runRoot, { recursive: true });
+  const configPath = join(runRoot, "oxlint-static.json");
+  if (!existsSync(configPath)) {
+    writeFileSync(
+      configPath,
+      `${JSON.stringify(
+        {
+          categories: { correctness: "error" },
+          rules: { "no-unused-vars": "off" },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  }
+  const timeout = options.timeoutMs ?? 60_000;
+  try {
+    await execFileAsync(
+      oxlintBin,
+      [
+        "--config",
+        configPath,
+        "--disable-nested-config",
+        "--no-ignore",
+        "--deny-warnings",
+        sourcePath,
+      ],
+      { cwd: options.repoRoot, timeout },
+    );
+  } catch (error) {
+    const details = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `TypeScript static docs sample ${sourcePath} failed static check:\n${details}`,
+      {
+        cause: error,
+      },
+    );
+  }
+}
+
 /** Writes a runner case-count report for `xtask docs-samples check --runner-counts`. */
 export function writeRunnerCount(outputPath: string, report: RunnerCountReport): void {
   mkdirSync(dirname(outputPath), { recursive: true });
@@ -328,19 +496,33 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
   const manifestDir = join(repoRoot, "target/docs-samples");
   const manifestPath = join(manifestDir, "manifest.json");
   const filterSet = readSamplesFilterFromEnv();
-  const allSamples = existsSync(manifestPath)
-    ? selectDocsSamples(readDocsManifest(manifestPath), {
-        runner: "vitest",
-        product,
-        check: "run",
-      })
-    : [];
+  const manifest = existsSync(manifestPath) ? readDocsManifest(manifestPath) : null;
+  const allSamples =
+    manifest === null
+      ? []
+      : selectDocsSamples(manifest, {
+          runner: "vitest",
+          product,
+          check: "run",
+        });
+  const allStaticSamples =
+    manifest === null
+      ? []
+      : selectDocsSamples(manifest, {
+          runner: "vitest",
+          product,
+          check: "static",
+        });
   const samples =
     filterSet === null
       ? allSamples
       : allSamples.filter((entry) => entry.file !== null && filterSet.has(entry.file));
+  const staticSamples =
+    filterSet === null
+      ? allStaticSamples
+      : allStaticSamples.filter((entry) => entry.file !== null && filterSet.has(entry.file));
   const label = product === "collie" ? "Collie" : "Foxhound";
-  if (filterSet !== null && samples.length === 0) {
+  if (filterSet !== null && samples.length === 0 && staticSamples.length === 0) {
     throw new Error(
       `GOODFETCH_DOCS_SAMPLES_FILTER matched 0 ${label} TypeScript docs samples (manifest=${manifestPath})`,
     );
@@ -429,6 +611,15 @@ export function defineDocsSamplesSuite(options: DocsSamplesSuiteOptions): void {
           repoRoot,
           env,
         });
+        executed += 1;
+      });
+    }
+
+    for (const sample of staticSamples) {
+      test(`${sample.page}:${sample.line} (static)`, async () => {
+        expect(sample.file).not.toBeNull();
+        const sourcePath = join(manifestDir, sample.file ?? "");
+        await checkTypeScriptSampleStatic(sourcePath, { repoRoot });
         executed += 1;
       });
     }

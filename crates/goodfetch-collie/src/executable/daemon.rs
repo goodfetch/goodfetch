@@ -89,7 +89,7 @@ mod launched;
 mod reaper;
 mod remote;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 pub(super) mod tls;
 
 pub(super) use for_attached::DaemonOfTheMajor;

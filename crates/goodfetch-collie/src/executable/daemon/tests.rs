@@ -638,23 +638,23 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
 /// moves only from one of the stop's looks to the next, with no Connection
 /// open, and no test waits in real time.
 #[derive(Clone, Copy)]
-struct SlowDaemon {
+pub(in crate::executable) struct SlowDaemon {
     /// The live Runs it answers `daemon.stop` with; `None` closes the
     /// Connection instead.
-    answers: Option<u64>,
+    pub(in crate::executable) answers: Option<u64>,
     /// Whether its runtime file goes as it answers while the serving lock
     /// stays held, as when a replacement took the lock and has published
     /// nothing yet.
-    unpublishes: bool,
+    pub(in crate::executable) unpublishes: bool,
     /// How long the stop waits before the serving lock is free.
-    lets_go_after: Duration,
+    pub(in crate::executable) lets_go_after: Duration,
 }
 
 impl SlowDaemon {
     /// Runs `command` on the Machine of this Daemon's home, with the
     /// runtime its Clock waits on, and answers what it returned and how long
     /// it waited on that Clock.
-    fn during<R>(
+    pub(in crate::executable) fn during<R>(
         self,
         command: impl FnOnce(&Machine<'_>, &tokio::runtime::Runtime) -> R,
     ) -> (R, Duration) {
@@ -723,12 +723,10 @@ fn a_stop_succeeds_once_a_slow_daemon_lets_its_serving_lock_go() {
         lets_go_after: Duration::from_secs(15),
     };
 
-    let (stopped, lasted) = slow.during(|machine, waiting| machine.stop(waiting));
+    let (stopped, lasted) =
+        slow.during(|machine, waiting| machine.stop(waiting).map_err(super::Failure::into_error));
 
-    assert_eq!(
-        stopped.map_err(super::Failure::into_error),
-        Ok(Some(DaemonStopping { live_runs: 2 }))
-    );
+    assert_eq!(stopped, Ok(Some(DaemonStopping { live_runs: 2 })));
     assert!(
         (Duration::from_secs(15)..Duration::from_secs(30)).contains(&lasted),
         "the stop waited {lasted:?}"
@@ -772,11 +770,10 @@ fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
         lets_go_after: Duration::from_secs(60),
     };
 
-    let (stopped, lasted) = slow.during(|machine, waiting| machine.stop(waiting));
+    let (stopped, lasted) =
+        slow.during(|machine, waiting| machine.stop(waiting).map_err(super::Failure::into_error));
 
-    let error = stopped
-        .map_err(super::Failure::into_error)
-        .expect_err("the stop succeeded though the serving lock was still held");
+    let error = stopped.expect_err("the stop succeeded though the serving lock was still held");
     assert_eq!(
         (
             error.data.code.as_str(),

@@ -6,7 +6,8 @@
 //
 // - every name an entry exports, on `(module)`;
 // - each public property, method and accessor of an exported class, its
-//   static ones included, and its constructor, declared or implicit;
+//   static ones included, and its constructor, declared or implicit, unless
+//   marked `@internal`;
 // - each method of an exported interface, and its properties too when it
 //   has a method: an interface of properties alone is a shape of data, which
 //   its name's line describes.
@@ -22,14 +23,9 @@
 // `experimental` and `deprecated`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import { InternalSymbolName, SyntaxKind } from "typescript/unstable/ast";
 import { API, SymbolFlags } from "typescript/unstable/sync";
 
-// SyntaxKind's numbers of the nodes read here.
-const PRIVATE_KEYWORD = 122;
-const PROTECTED_KEYWORD = 123;
-const PRIVATE_IDENTIFIER = 80;
-const METHOD_SIGNATURE = 174;
-const CONSTRUCTOR = "__constructor";
 const MODULE = "(module)";
 
 const sdk = resolve(process.argv[process.argv.length - 1]);
@@ -38,10 +34,13 @@ const generated = (paths) => paths.every((path) => path.split(sep).includes("gen
 const idOf = (declarations) => declarations.map((d) => `${d.path}#${d.index}`).join(",");
 const packageOf = (path) => relative(sdk, path).split(sep)[0];
 const isPublic = (node) =>
-  node.name?.kind !== PRIVATE_IDENTIFIER &&
+  node.name?.kind !== SyntaxKind.PrivateIdentifier &&
   ![...(node.modifiers ?? [])].some(
-    (modifier) => modifier.kind === PRIVATE_KEYWORD || modifier.kind === PROTECTED_KEYWORD,
+    (modifier) =>
+      modifier.kind === SyntaxKind.PrivateKeyword || modifier.kind === SyntaxKind.ProtectedKeyword,
   );
+const isInternal = (symbol, checker) =>
+  (symbol?.getJsDocTags(checker) ?? []).some((tag) => tag.name === "internal");
 
 const api = new API({ cwd: process.cwd() });
 const members = [];
@@ -106,16 +105,16 @@ try {
               symbol: member,
             });
           }
-          const constructor = symbol.getMembers().get(CONSTRUCTOR);
+          const constructor = symbol.getMembers().get(InternalSymbolName.Constructor);
           const node = constructor?.declarations[0]?.resolve();
-          if (node === undefined || isPublic(node)) {
+          if ((node === undefined || isPublic(node)) && !isInternal(constructor, checker)) {
             own.push({
               name: "constructor",
               declarations: constructor?.declarations,
               symbol: constructor,
             });
           }
-        } else if (!own.some(({ node }) => node.kind === METHOD_SIGNATURE)) {
+        } else if (!own.some(({ node }) => node.kind === SyntaxKind.MethodSignature)) {
           continue;
         }
         for (const name of library) add(exported.name, name, [], `${id}.${name}`, undefined, true);

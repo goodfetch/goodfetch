@@ -2241,16 +2241,6 @@ form = "closer"
 
 [[member]]
 package = "@goodfetch/collie-client"
-receiver = "RunView"
-member = "constructor"
-entry = "none"
-reason = "A Connection's `openRun()` opens a view; a program never constructs one."
-only = "Python's and Rust's views have no constructor a program calls."
-words = ["run", "view"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/collie-client"
 receiver = "(module)"
 member = "ConnectOptions"
 entry = "none"
@@ -2383,25 +2373,6 @@ form = "read"
 
 [[member]]
 package = "@goodfetch/collie-client"
-receiver = "Run"
-member = "constructor"
-entry = "none"
-reason = "The Connection's start opens a Run; a program never constructs one."
-only = "Rust's `Run` has no constructor at all."
-words = ["run"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/collie-client"
-receiver = "Handle"
-member = "constructor"
-entry = "none"
-reason = "What a generated handle calls with its host, its namespace and the parameter its ID fills; a program never constructs one."
-words = ["handle"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/collie-client"
 receiver = "Sequence"
 member = "next"
 entry = "none"
@@ -2429,31 +2400,12 @@ form = "read"
 
 [[member]]
 package = "@goodfetch/collie-client"
-receiver = "Sequence"
-member = "constructor"
-entry = "none"
-reason = "A Product's package makes it, for the method that reads the sequence; a program never constructs one."
-words = ["sequence"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/collie-client"
 receiver = "(module)"
 member = "Response"
 entry = "none"
 reason = "The response a page's request got: a navigation's document, or what `page.request` answered, whose body it reads."
 words = ["response"]
 form = "type"
-
-[[member]]
-package = "@goodfetch/collie-client"
-receiver = "Response"
-member = "constructor"
-entry = "none"
-reason = "A page's handle makes it, for the member that answers a response; a program never constructs one."
-only = "Rust's `Response` has no constructor at all."
-words = ["response"]
-form = "read"
 
 [[member]]
 package = "@goodfetch/collie-client"
@@ -2610,16 +2562,6 @@ member = "delete"
 entry = "key_value_store.delete"
 words = ["delete"]
 form = "round_trip"
-
-[[member]]
-package = "@goodfetch/collie-client"
-receiver = "KeyValueStore"
-member = "constructor"
-entry = "none"
-reason = "A Run opens its store; a program never constructs one."
-only = "Python's and Rust's stores have no constructor a program calls."
-words = ["key", "value", "store"]
-form = "read"
 
 [[member]]
 package = "@goodfetch/collie-client"
@@ -3976,36 +3918,6 @@ words = ["dataset", "record"]
 form = "type"
 
 [[member]]
-package = "@goodfetch/foxhound"
-receiver = "Dataset"
-member = "constructor"
-entry = "none"
-reason = "`crawl.dataset` declares a Dataset; a program never constructs one."
-only = "Rust's `Dataset` has no constructor at all."
-words = ["dataset"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/foxhound"
-receiver = "Label"
-member = "constructor"
-entry = "none"
-reason = "`crawl.label` declares a Label; a program never constructs one."
-only = "Rust's `Label` has no constructor at all."
-words = ["label"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/foxhound"
-receiver = "CrawlRun"
-member = "constructor"
-entry = "none"
-reason = "`Foxhound.startCrawl` opens a crawl's Run; a program never constructs one."
-only = "Rust's `CrawlRun` has no constructor at all."
-words = ["crawl", "run"]
-form = "read"
-
-[[member]]
 package = "@goodfetch/collie-client"
 receiver = "Connection"
 member = "schedules"
@@ -4053,16 +3965,6 @@ form = "type"
 [[member]]
 package = "@goodfetch/collie-client"
 receiver = "Schedules"
-member = "constructor"
-entry = "none"
-reason = "A Connection opens its Schedules; a program never constructs one."
-only = "Python's and Rust's `Schedules` have no constructor a program calls."
-words = ["schedules"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/collie-client"
-receiver = "Schedules"
 member = "create"
 entry = "schedule.create"
 words = ["create"]
@@ -4101,16 +4003,6 @@ reason = "A Schedule a program holds, by its ID, whose generated members serve t
 only = "Rust's `Schedule` is a handle generated from the catalog, which its manifest does not list (ADR 0099)."
 words = ["schedule"]
 form = "type"
-
-[[member]]
-package = "@goodfetch/collie-client"
-receiver = "Schedule"
-member = "constructor"
-entry = "none"
-reason = "`schedules.create` and `schedules.get` answer a Schedule; a program never constructs one."
-only = "Rust's `Schedule` has no constructor at all."
-words = ["schedule"]
-form = "read"
 
 [[member]]
 package = "@goodfetch/collie-client"
@@ -4205,16 +4097,6 @@ entry = "none"
 reason = "A Connection's Saved identities: `connection.identities`, whose methods serve the `identity` operations on this Product major's encrypted store (ADRs 0035 and 0056)."
 words = ["identities"]
 form = "type"
-
-[[member]]
-package = "@goodfetch/collie-client"
-receiver = "Identities"
-member = "constructor"
-entry = "none"
-reason = "A Connection opens its Identities; a program never constructs one."
-only = "Python's and Rust's `Identities` have no constructor a program calls."
-words = ["identities"]
-form = "read"
 
 [[member]]
 package = "@goodfetch/collie-client"
@@ -4519,16 +4401,6 @@ form = "read"
 
 [[member]]
 package = "@goodfetch/collie-client"
-receiver = "Checkpoint"
-member = "constructor"
-entry = "none"
-reason = "`run.checkpoint()` builds a Checkpoint; a program never constructs one."
-only = "Python's and Rust's Checkpoints have no constructor a program calls."
-words = ["checkpoint"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/collie-client"
 receiver = "(module)"
 member = "RunTrace"
 entry = "none"
@@ -4586,16 +4458,6 @@ receiver = "RunTrace"
 member = "stream"
 entry = "trace.stream"
 words = ["stream"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/collie-client"
-receiver = "RunTrace"
-member = "constructor"
-entry = "none"
-reason = "`run.trace()` and `RunView.trace()` build a RunTrace; a program never constructs one."
-only = "Python's and Rust's RunTraces have no constructor a program calls."
-words = ["run", "trace"]
 form = "read"
 
 [[member]]
@@ -4710,16 +4572,6 @@ receiver = "KeyValueStoreView"
 member = "keys"
 entry = "key_value_store.keys"
 words = ["keys"]
-form = "read"
-
-[[member]]
-package = "@goodfetch/collie-client"
-receiver = "KeyValueStoreView"
-member = "constructor"
-entry = "none"
-reason = "A RunView opens its store view; a program never constructs one."
-only = "Python's and Rust's views have no constructor a program calls."
-words = ["key", "value", "store", "view"]
 form = "read"
 
 [[member]]
@@ -4885,16 +4737,6 @@ entry = "none"
 reason = "Read-only view of a crawl Run opened by `Foxhound.openCrawlRun()` (ADRs 0102 and 0103)."
 words = ["crawl", "run", "view"]
 form = "type"
-
-[[member]]
-package = "@goodfetch/foxhound"
-receiver = "CrawlRunView"
-member = "constructor"
-entry = "none"
-reason = "A Connection's `openCrawlRun()` opens a view; a program never constructs one."
-only = "Python's and Rust's views have no constructor a program calls."
-words = ["crawl", "run", "view"]
-form = "read"
 
 [[member]]
 package = "@goodfetch/foxhound"

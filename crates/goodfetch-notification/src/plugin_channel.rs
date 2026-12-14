@@ -44,7 +44,6 @@ pub struct Params<'a> {
 
 /// Why `notification.send` failed, as its caller read the answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum CallFailure {
     /// The program raised a `GoodfetchError`.
     Goodfetch {

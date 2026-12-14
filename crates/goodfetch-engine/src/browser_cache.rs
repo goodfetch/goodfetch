@@ -117,7 +117,6 @@ pub struct Prepared {
 /// Why the Browser cache could not give an artifact. Each variant but
 /// [`CacheError::Cache`] is an Error code of ADR 0115 or ADR 0042.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum CacheError {
     /// `browser_not_installed`.
     #[error("{message}")]

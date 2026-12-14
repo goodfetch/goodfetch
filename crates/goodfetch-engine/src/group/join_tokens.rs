@@ -54,7 +54,6 @@ pub(super) fn digest(text: &str) -> String {
 
 /// Why a join token was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum JoinTokenRefused {
     /// No pending token is this one: never minted, already redeemed, or
     /// expired a lifetime ago or more and forgotten.

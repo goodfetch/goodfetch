@@ -197,7 +197,7 @@ fn unreached(failure: EndpointFailure, server: &Url) -> ProviderFailure {
             "The Vault server at `{server}` did not answer; check `{}` and the network, then try again.",
             SECRET_PROVIDERS_VAULT_ADDRESS.name
         )),
-        failure => {
+        failure @ EndpointFailure::TooLong => {
             tracing::warn!(provider = "vault", "the Secret provider's endpoint failed");
             ProviderFailure::Unrecognized(PartyText::new(failure.to_string()))
         }

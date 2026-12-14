@@ -35,7 +35,6 @@ const KIND_LIMIT: usize = 64;
 
 /// Why a channel reached over an HTTP API cannot be made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum ApiUnusable {
     /// The API key, or bot token, holds what no request may carry.
     #[error("a provider's API key is text an HTTP header can carry")]
@@ -71,7 +70,6 @@ pub enum ApiUnusable {
 /// Why a provider or platform reached over its HTTP API did not take the
 /// message.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum ApiFailure {
     /// The endpoint refused the destination, failed its certificate, or
     /// gave no whole answer.
@@ -398,7 +396,7 @@ pub(crate) fn translate(failure: ApiFailure, table: &Table) -> Failure {
             | WholeFailure::Network,
         ) => Failure::Unreachable,
         ApiFailure::Endpoint(WholeFailure::Refused(_)) => Failure::Rejected,
-        ApiFailure::Endpoint(other) => {
+        ApiFailure::Endpoint(other @ WholeFailure::TooLong { .. }) => {
             ChannelText::new(format!("{other:?}")).unrecognized(&format!(
                 "{}'s endpoint failed in a way its translation table does not know",
                 table.party

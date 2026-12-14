@@ -52,7 +52,6 @@ pub struct Scope<'a> {
 /// Why a request cannot be signed: a part of the access key no HTTP
 /// header may carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Unsignable {
     /// The session token.
     #[error("the access key's session token holds characters no HTTP header may carry")]

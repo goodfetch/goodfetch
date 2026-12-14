@@ -44,7 +44,6 @@ pub struct Ses {
 
 /// Why SES did not take the message.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum SesFailure {
     /// The access key cannot sign a request, so none was sent.
     Unsignable(Unsignable),

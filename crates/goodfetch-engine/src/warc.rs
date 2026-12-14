@@ -157,7 +157,6 @@ fn without_brackets(value: &str) -> &str {
 
 /// Why a file's bytes are not WARC records the engine reads.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum Unreadable {
     /// The file does not start with a WARC version line.
     #[error("the file is not WARC: it does not start with a WARC version line")]
@@ -372,7 +371,6 @@ fn check_digest(record: &Record, start: usize) -> Result<(), Unreadable> {
 /// Why a record's block is not the HTTP message it should hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("its block is not an HTTP message: {reason}")]
-#[non_exhaustive]
 pub struct NotHttp {
     /// What is wrong with it.
     pub reason: &'static str,

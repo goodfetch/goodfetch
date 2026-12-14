@@ -422,7 +422,6 @@ fn accept_language_from_host_lang(lang: Option<&str>) -> String {
 
 /// Why an installed browser's document request could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum Unread {
     /// No browser is installed at any of the paths.
     NotInstalled {

@@ -257,7 +257,6 @@ pub trait Transport: Send + Sync {
 /// each named after the network error Chrome gives the same failure, so the
 /// browser tier and the others report one failure alike.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum TransportFailure {
     /// The egress policy refused the request or an address its host
     /// resolved to (ADRs 0014, 0017): `egress_refused`.

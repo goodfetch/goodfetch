@@ -107,7 +107,6 @@ const NEVER_DELETED: &str =
 
 /// Why the Audit log could not be read or written.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum AuditError {
     /// SQLite failed; the append committed nothing.
     #[error("the Audit log at `{path}`: {message}")]

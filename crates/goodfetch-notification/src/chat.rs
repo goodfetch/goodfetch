@@ -77,7 +77,6 @@ pub struct Chat {
 
 /// Why a delivery got no success from the platform.
 #[derive(Debug)]
-#[non_exhaustive]
 pub enum ChatFailure {
     /// No whole answer within [`SEND_TIMEOUT`].
     TimedOut,

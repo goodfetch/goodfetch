@@ -98,7 +98,6 @@ pub trait SecretProvider: Send + Sync {
 /// How a provider failed to give a value, which the driver turns into
 /// [`SecretFailure`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub enum ProviderFailure {
     /// It holds no value for the reference, such as an unset variable:
     /// `missing`.
@@ -285,7 +284,6 @@ pub struct Purpose<'a> {
 /// Why a reference gave no value. Each names the placeholder and the
 /// reference, never a value (ADR 0092).
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum SecretError {
     /// No scope binds the placeholder: `secret_unbound`.
     #[error("no scope binds the Secret placeholder `{placeholder}`; bind it in `secrets.placeholders` of the connection, the Run or the Session (bound: {})", bound.join(", "))]

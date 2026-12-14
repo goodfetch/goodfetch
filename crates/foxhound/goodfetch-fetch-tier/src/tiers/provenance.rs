@@ -400,7 +400,7 @@ pub(super) fn mark(used: &ExceptionUsed) -> CertificateExceptionMark {
     CertificateExceptionMark {
         kind: match used.kind {
             ExceptionKind::Any => CertificateExceptionKind::Any,
-            _ => CertificateExceptionKind::TrustOnFirstUse,
+            ExceptionKind::TrustOnFirstUse => CertificateExceptionKind::TrustOnFirstUse,
         },
         spki_sha256: used.certificate.to_string(),
     }

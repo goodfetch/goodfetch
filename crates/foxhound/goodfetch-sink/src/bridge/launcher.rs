@@ -121,7 +121,6 @@ impl fmt::Debug for PartyText {
 
 /// Typed failures produced by the Bridge Sink container launcher (ADR 0127).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum RuntimeFailure {
     /// No container runtime executable (`podman` or `docker`) was found.
     #[error("no container runtime was found on the host: {0}")]

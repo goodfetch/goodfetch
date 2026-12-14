@@ -581,7 +581,6 @@ pub(crate) fn construct_of(error: &regex_syntax::Error) -> (PatternConstruct, St
 /// raises as `pattern_unsupported`.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the URL pattern {pattern:?} uses {description}, which the engine cannot match")]
-#[non_exhaustive]
 pub struct UnsupportedPattern {
     pattern: String,
     construct: PatternConstruct,

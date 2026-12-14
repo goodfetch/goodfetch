@@ -420,7 +420,6 @@ impl NavigationRecord {
 #[error(
     "Q4 violation on navigation {key}: {reason} (ordinary={ordinary_entries}, consent_extra={consent_extra_entries}, consent_acted={consent_acted})"
 )]
-#[non_exhaustive]
 pub struct Q4Violation {
     /// The offending navigation key.
     pub key: NavigationKey,

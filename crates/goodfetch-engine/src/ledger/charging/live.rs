@@ -62,7 +62,6 @@ pub(crate) struct ChargingParts {
 
 /// Why a Run could not charge Usage.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum ChargeError {
     /// The Usage ledger refused it: a Limit has too little left, which asks
     /// the Run to stop at its next safe point, or cannot be evaluated, or

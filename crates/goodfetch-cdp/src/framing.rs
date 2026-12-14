@@ -21,7 +21,6 @@ const ANSWER_OPENING: &[u8] = b"{\"id\":";
 
 /// A frame the pipe cannot carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
 pub enum FramingError {
     /// A message grew past the framer's limit before its NUL: the framer
     /// drops it, through its NUL, and reads on.

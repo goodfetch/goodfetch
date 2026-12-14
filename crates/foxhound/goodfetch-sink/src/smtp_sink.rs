@@ -27,7 +27,6 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Errors returned by [`SmtpSink`] before translation.
 #[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
 pub enum SmtpError {
     /// Invalid SMTP destination URL or missing recipient/sender.
     #[error("invalid SMTP Sink configuration: {0}")]
@@ -314,7 +313,7 @@ pub fn map_smtp_error(error: SmtpError) -> Failure {
                 WholeFailure::CertificateInvalid(_)
                 | WholeFailure::ClientCertificate(_)
                 | WholeFailure::Network => Failure::new(FailureKind::Transient, text),
-                _ => {
+                WholeFailure::TooLong { .. } => {
                     tracing::warn!(error = %text, "unrecognized SMTP endpoint failure; treating as transient");
                     Failure::new(FailureKind::Unrecognized, text)
                 }

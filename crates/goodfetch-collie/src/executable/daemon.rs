@@ -157,7 +157,8 @@ pub struct Machine<'a> {
     pub(super) environment: &'a BTreeMap<OsString, OsString>,
     /// This executable's path, as the OS started it.
     pub(super) executable: Option<PathBuf>,
-    /// Where it reads wall time: the engine's Clock.
+    /// The engine's Clock supplies wall time and paces the wait for a
+    /// Daemon to stop.
     pub(super) clock: Clock,
     /// The machine's settings, its Operator policy and user configuration,
     /// which `main` read once, or why they cannot be read.
@@ -813,13 +814,14 @@ impl Machine<'_> {
         }
     }
 
-    /// Asks the running Daemon to stop, then waits at most [`STOPPING`]
-    /// for its serving lock on `waiting`, the runtime the Machine's Clock
-    /// runs on: a lock still held then fails the stop as
-    /// `daemon_unreachable`. `None` when none runs. That limit covers the
-    /// serving lock alone: the `hello` and the `daemon.stop` before it, and
-    /// the wait for the start lock of a Daemon that is handing over, have
-    /// none, so a suspended Daemon still holds its Client.
+    /// Asks the running Daemon to stop, then waits at most [`STOPPING`] for
+    /// each Daemon it asks to release its serving lock. It waits on
+    /// `waiting`, the runtime the Machine's Clock runs on. A lock still held
+    /// at the limit fails the stop as `daemon_unreachable`. `None` when none
+    /// runs. The limit covers the serving lock alone. The `hello` and the
+    /// `daemon.stop` before it, and the wait for the start lock of a Daemon
+    /// that is handing over, have none, so a suspended Daemon still holds
+    /// its Client.
     pub(super) fn stop(
         &self,
         waiting: &tokio::runtime::Runtime,
@@ -920,9 +922,11 @@ impl Machine<'_> {
     /// The failure of a stop that found the serving lock still held after
     /// [`STOPPING`]: `daemon_unreachable`. `accepted` tells whether the
     /// Daemon answered the stop, and `pid` is its process while the runtime
-    /// file still names it. A Daemon removes that file once its Runs ended,
-    /// just before it lets the lock go, so with the file gone the lock may be
-    /// a replacement's that published nothing yet, and no process is named.
+    /// file still names it. A Daemon removes that file when it begins a
+    /// handover or, on a normal stop, after its Runs end and just before
+    /// it releases the lock. With the file gone, a replacement may already
+    /// hold the lock without having published its own file, so no process
+    /// is named.
     fn not_stopped(&self, accepted: bool, pid: Option<u32>) -> Failure {
         let major = self.major();
         let limit = STOPPING.as_secs();
@@ -1083,7 +1087,7 @@ impl Machine<'_> {
         // none.
         self.settings()?;
         self.stop(waiting).map_err(|failure| {
-            failure.with_fix(|fix| format!("No new Daemon was started. {fix}"))
+            failure.with_fix(|fix| format!("This restart started no Daemon. {fix}"))
         })?;
         self.start(keep_alive)
     }

@@ -792,14 +792,27 @@ fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
     );
 }
 
-/// A restart whose Daemon is still stopping at the limit starts none in its
-/// place, and says so with what to do, since the Daemon it asked to stop
-/// still ends.
-#[test]
-fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none() {
+/// A failed restart can say only what it started. A handover may already
+/// be starting another Daemon under the same serving lock.
+#[rstest]
+#[case::its_runs_are_still_ending(
+    2,
+    false,
+    "This restart started no Daemon. Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
+)]
+#[case::a_replacement_may_be_starting(
+    0,
+    true,
+    "This restart started no Daemon. Check `daemon status`, then run the command again."
+)]
+fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none(
+    #[case] live_runs: u64,
+    #[case] unpublishes: bool,
+    #[case] fix: &str,
+) {
     let slow = SlowDaemon {
-        answers: Some(2),
-        unpublishes: false,
+        answers: Some(live_runs),
+        unpublishes,
         lets_go_after: Duration::from_secs(60),
     };
 
@@ -811,11 +824,6 @@ fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none() {
         .expect_err("the restart succeeded though the old Daemon had not stopped");
     assert_eq!(
         (error.data.code.as_str(), error.data.details["fix"].as_str()),
-        (
-            "daemon_unreachable",
-            Some(
-                "No new Daemon was started. Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
-            ),
-        )
+        ("daemon_unreachable", Some(fix))
     );
 }

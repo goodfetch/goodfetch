@@ -78,7 +78,7 @@ interface CachedTwoslashEntry {
   readonly hovers: readonly TwoslashHover[];
 }
 
-const CACHE_SCHEMA_VERSION = 2;
+const CACHE_SCHEMA_VERSION = 3;
 const MAX_PERSISTED_CACHE_ENTRIES = 8192;
 const MAX_SLOWEST_BLOCKS = 10;
 
@@ -140,6 +140,100 @@ function canonicalizeJsonValue(value: unknown): unknown {
   return value;
 }
 
+function resolveProductPackageDirs(repoRoot: string, product: ProductRendering): string[] {
+  const dirs = [
+    join(repoRoot, "sdks/typescript/collie-client"),
+    join(repoRoot, "sdks/typescript", product),
+  ];
+  for (const group of ["adapters", "integrations"] as const) {
+    const groupDir = join(repoRoot, group, product);
+    if (!existsSync(groupDir)) {
+      continue;
+    }
+    const entries = readdirSync(groupDir, { withFileTypes: true }).toSorted((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const candidate = join(groupDir, entry.name);
+      if (existsSync(join(candidate, "package.json"))) {
+        dirs.push(candidate);
+      }
+    }
+  }
+  return dirs;
+}
+
+function hashExternalTypes(
+  hash: ReturnType<typeof createHash>,
+  compilerOptions: TwoslashCompilerOptions,
+): void {
+  const typeRoots = Array.isArray(compilerOptions.typeRoots) ? compilerOptions.typeRoots : [];
+  let typeNames: string[];
+  if (Array.isArray(compilerOptions.types)) {
+    typeNames = [...compilerOptions.types].toSorted();
+  } else {
+    const discovered = new Set<string>();
+    for (const root of typeRoots) {
+      if (!existsSync(root)) {
+        continue;
+      }
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (entry.isDirectory() && !entry.name.startsWith(".")) {
+          discovered.add(entry.name);
+        }
+      }
+    }
+    typeNames = [...discovered].toSorted();
+  }
+
+  for (const typeName of typeNames) {
+    let resolvedDir: string | undefined;
+    for (const root of typeRoots) {
+      const candidate = join(root, typeName);
+      if (existsSync(join(candidate, "package.json"))) {
+        resolvedDir = candidate;
+        break;
+      }
+    }
+    if (resolvedDir !== undefined) {
+      const pkgPath = join(resolvedDir, "package.json");
+      const rawPkg = readFileSync(pkgPath);
+      let version = "unknown";
+      let entryRel = "index.d.ts";
+      try {
+        const parsed: unknown = JSON.parse(rawPkg.toString("utf8"));
+        if (isRecord(parsed)) {
+          if (typeof parsed["version"] === "string") {
+            version = parsed["version"];
+          }
+          if (typeof parsed["types"] === "string") {
+            entryRel = parsed["types"];
+          } else if (typeof parsed["typings"] === "string") {
+            entryRel = parsed["typings"];
+          }
+        }
+      } catch {
+        // Keep fallback version token; raw package.json bytes are still hashed below.
+      }
+      hash.update(`types:${typeName}:version:${version}\0`);
+      hash.update(rawPkg);
+      hash.update("\0");
+      const entryFile = join(resolvedDir, entryRel);
+      if (existsSync(entryFile)) {
+        hash.update(`types:${typeName}:entry:${entryRel}\0`);
+        hash.update(readFileSync(entryFile));
+        hash.update("\0");
+      }
+    } else {
+      const fallbackVersion = readPackageVersion(`@types/${typeName}/package.json`);
+      hash.update(`types:${typeName}:fallback:${fallbackVersion}\0`);
+    }
+  }
+}
+
 function computeProductContextHash(
   repoRoot: string,
   product: ProductRendering,
@@ -152,17 +246,22 @@ function computeProductContextHash(
   hash.update(`twoslash:${readPackageVersion("twoslash/package.json")}\0`);
   hash.update(`ts6:${readPackageVersion("typescript-6/package.json")}\0`);
   hash.update(`compilerOptions:${JSON.stringify(canonicalizeJsonValue(compilerOptions))}\0`);
+  hashExternalTypes(hash, compilerOptions);
   if (explicitFingerprint !== undefined) {
     hash.update(`override:${explicitFingerprint}\0`);
     return hash.digest("hex");
   }
-  const sourceDirs = [
-    join(repoRoot, "sdks/typescript/collie-client/src"),
-    join(repoRoot, "sdks/typescript", product, "src"),
-  ];
   const files: string[] = [];
-  for (const dir of sourceDirs) {
-    collectTypeScriptSources(dir, files);
+  for (const pkgDir of resolveProductPackageDirs(repoRoot, product)) {
+    const srcDir = join(pkgDir, "src");
+    if (existsSync(srcDir)) {
+      collectTypeScriptSources(srcDir, files);
+    } else {
+      const rootIndex = join(pkgDir, "index.ts");
+      if (existsSync(rootIndex)) {
+        files.push(rootIndex);
+      }
+    }
   }
   for (const file of files) {
     hash.update(relative(repoRoot, file).split(sep).join("/"));
@@ -250,25 +349,62 @@ function takeNamedProduct(node: MarkdownNode): ProductRendering | undefined {
   return named;
 }
 
-function productPaths(repoRoot: string, product: ProductRendering): Record<string, string[]> {
-  const shared: Record<string, string[]> = {
-    "@goodfetch/collie-client": [join(repoRoot, "sdks/typescript/collie-client/src/index.ts")],
-  };
-  if (product === "foxhound") {
-    return {
-      ...shared,
-      "@goodfetch/foxhound": [join(repoRoot, "sdks/typescript/foxhound/src/index.ts")],
-      "@goodfetch/foxhound/testing": [join(repoRoot, "sdks/typescript/foxhound/src/testing.ts")],
-      "@goodfetch/foxhound/generated": [
-        join(repoRoot, "sdks/typescript/foxhound/src/generated/index.ts"),
-      ],
-    };
+function resolveExportTarget(target: unknown): string | undefined {
+  if (typeof target === "string") {
+    return target;
   }
-  return {
-    ...shared,
-    "@goodfetch/collie": [join(repoRoot, "sdks/typescript/collie/src/index.ts")],
-    "@goodfetch/collie/testing": [join(repoRoot, "sdks/typescript/collie/src/testing.ts")],
-  };
+  if (isRecord(target)) {
+    for (const key of ["types", "import", "default"] as const) {
+      const candidate = resolveExportTarget(target[key]);
+      if (candidate !== undefined) {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Builds the TypeScript `paths` map for one Product's docs rendering from
+ * every workspace `package.json` `exports` table belonging to that Product
+ * (`collie-client`, the Product SDK, its adapters, and its integrations; CH-25).
+ */
+export function productPaths(
+  repoRoot: string,
+  product: ProductRendering,
+): Record<string, string[]> {
+  const collected = new Map<string, string[]>();
+  for (const pkgDir of resolveProductPackageDirs(repoRoot, product)) {
+    const pkgJsonPath = join(pkgDir, "package.json");
+    if (!existsSync(pkgJsonPath)) {
+      continue;
+    }
+    const parsed: unknown = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+    if (!isRecord(parsed) || typeof parsed["name"] !== "string" || !isRecord(parsed["exports"])) {
+      continue;
+    }
+    const pkgName = parsed["name"];
+    for (const [subpath, target] of Object.entries(parsed["exports"])) {
+      const relTarget = resolveExportTarget(target);
+      if (relTarget === undefined) {
+        continue;
+      }
+      const absTarget = join(pkgDir, relTarget);
+      if (!existsSync(absTarget)) {
+        continue;
+      }
+      const specifier = subpath === "." ? pkgName : `${pkgName}/${subpath.replace(/^\.\//, "")}`;
+      collected.set(specifier, [absTarget]);
+    }
+  }
+  const sorted: Record<string, string[]> = {};
+  for (const specifier of [...collected.keys()].toSorted()) {
+    const entry = collected.get(specifier);
+    if (entry !== undefined) {
+      sorted[specifier] = entry;
+    }
+  }
+  return sorted;
 }
 
 function isTsModule(value: unknown): value is TS {

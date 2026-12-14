@@ -3,15 +3,8 @@
 // Docusaurus client manifest, selects the worst-case route JS and per-section
 // x version search indexes for `.size-limit.json`, and enforces both absolute
 // ceilings and the +5 kB Brotli delta limit.
-import { brotliCompressSync } from "node:zlib";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 
 /** ADR 0071: a size-limit JS/CSS entry trips at +5 kB (5,000 bytes) Brotli over base. */
@@ -182,9 +175,9 @@ export function prepareWebsiteBudgets(options: {
   const manifest = parseJsonRecord(readFileSync(manifestPath, "utf8"), manifestPath);
   const routes = parseJsonRecord(readFileSync(routesPath, "utf8"), routesPath);
 
-  const chunkBuffers = new Map<string, Buffer>();
-  const readChunk = (relFile: string): Buffer => {
-    const cached = chunkBuffers.get(relFile);
+  const chunkBrotliBytes = new Map<string, number>();
+  const brotliOfChunk = (relFile: string): number => {
+    const cached = chunkBrotliBytes.get(relFile);
     if (cached !== undefined) {
       return cached;
     }
@@ -192,13 +185,14 @@ export function prepareWebsiteBudgets(options: {
     if (!existsSync(abs)) {
       throw new Error(`Manifest-referenced JS chunk missing on disk: ${abs}`);
     }
-    const buffer = readFileSync(abs);
-    chunkBuffers.set(relFile, buffer);
-    return buffer;
+    const bytes = brotliCompressSync(readFileSync(abs), {
+      params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11 },
+    }).length;
+    chunkBrotliBytes.set(relFile, bytes);
+    return bytes;
   };
 
   let worstRoute: RouteJsMeasure | undefined;
-  let worstRouteBuffer: Buffer | undefined;
   const routeEntries = Object.entries(routes);
   for (const [route, chunks] of routeEntries) {
     const ids = new Set<string>();
@@ -212,23 +206,30 @@ export function prepareWebsiteBudgets(options: {
       }
     }
     const sortedFiles = [...files].toSorted();
-    // Measure the exact concatenated payload staged into `worst-route.js` so
-    // route ranking matches `size-limit`'s single-file Brotli measurement.
-    const concatenated = Buffer.concat(sortedFiles.map((file) => readChunk(file)));
-    const brotliBytes = brotliCompressSync(concatenated).length;
+    // Sum each chunk's individual Brotli transfer size (quality 11), matching
+    // HTTP wire delivery and `@size-limit/file`'s multi-file glob sum over
+    // `target/docs-site/budget/worst-route/*.js`.
+    let brotliBytes = 0;
+    for (const file of sortedFiles) {
+      brotliBytes += brotliOfChunk(file);
+    }
     const measure: RouteJsMeasure = { route, files: sortedFiles, brotliBytes };
     if (worstRoute === undefined || measure.brotliBytes > worstRoute.brotliBytes) {
       worstRoute = measure;
-      worstRouteBuffer = concatenated;
     }
   }
 
-  if (worstRoute === undefined || worstRouteBuffer === undefined) {
+  if (worstRoute === undefined) {
     throw new Error(`No routes found in ${routesPath}`);
   }
 
-  mkdirSync(budgetDir, { recursive: true });
-  writeFileSync(join(budgetDir, "worst-route.js"), worstRouteBuffer);
+  const worstRouteDir = join(budgetDir, "worst-route");
+  rmSync(worstRouteDir, { recursive: true, force: true });
+  mkdirSync(worstRouteDir, { recursive: true });
+  for (const [index, relFile] of worstRoute.files.entries()) {
+    const stagedName = `${String(index).padStart(3, "0")}-${basename(relFile)}`;
+    copyFileSync(join(buildDir, relFile), join(worstRouteDir, stagedName));
+  }
 
   const allFiles = walkFiles(buildDir);
   const searchCandidates: SearchIndexMeasure[] = [];

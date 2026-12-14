@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -6,6 +6,7 @@ import {
   createTwoslashCheck,
   createTwoslashCheckController,
   parseTwoslashHovers,
+  productPaths,
   type TwoslashCodeNode,
 } from "./twoslash-check.ts";
 
@@ -357,7 +358,7 @@ describe("twoslashCheck", () => {
       expect(relaxed.report().cacheMisses).toBe(1);
 
       const persisted: unknown = JSON.parse(readFileSync(cachePath, "utf8"));
-      expect(persisted).toMatchObject({ version: 2 });
+      expect(persisted).toMatchObject({ version: 3 });
 
       // Same cachePath and contextFingerprint, but default strict compilerOptions
       // (noUncheckedIndexedAccess: true) MUST miss the cache and fail type-checking.
@@ -374,6 +375,108 @@ describe("twoslashCheck", () => {
         ),
       ).toThrow(/opts\.md:9/);
       expect(strict.report().cacheHits).toBe(0);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  test("populates all subpath and adapter productPaths per Product while isolating Collie from Foxhound", () => {
+    const collie = productPaths(repoRoot, "collie");
+    expect(collie["@goodfetch/collie-client"]).toBeDefined();
+    expect(collie["@goodfetch/collie-client/browser"]).toBeDefined();
+    expect(collie["@goodfetch/collie-client/mcp-tools"]).toBeDefined();
+    expect(collie["@goodfetch/collie-client/testing"]).toBeDefined();
+    expect(collie["@goodfetch/collie"]).toBeDefined();
+    expect(collie["@goodfetch/collie/testing"]).toBeDefined();
+    expect(collie["@goodfetch/collie-ai-sdk"]).toBeDefined();
+    expect(collie["@goodfetch/collie-langchain"]).toBeDefined();
+    expect(collie["@goodfetch/collie-mastra"]).toBeDefined();
+    expect(collie["@goodfetch/foxhound"]).toBeUndefined();
+    expect(collie["@goodfetch/foxhound-ai-sdk"]).toBeUndefined();
+
+    const foxhound = productPaths(repoRoot, "foxhound");
+    expect(foxhound["@goodfetch/collie-client/mcp-tools"]).toBeDefined();
+    expect(foxhound["@goodfetch/foxhound"]).toBeDefined();
+    expect(foxhound["@goodfetch/foxhound/mcp-tools"]).toBeDefined();
+    expect(foxhound["@goodfetch/foxhound/generated"]).toBeDefined();
+    expect(foxhound["@goodfetch/foxhound/testing"]).toBeDefined();
+    expect(foxhound["@goodfetch/foxhound-ai-sdk"]).toBeDefined();
+    expect(foxhound["@goodfetch/foxhound-langchain"]).toBeDefined();
+    expect(foxhound["@goodfetch/foxhound-mastra"]).toBeDefined();
+    expect(foxhound["@goodfetch/collie"]).toBeUndefined();
+
+    const subpathNode = tsNode(
+      'import { COLLIE_MCP_TOOLS } from "@goodfetch/collie-client/mcp-tools";\nexport const toolCount: number = Object.keys(COLLIE_MCP_TOOLS).length;\n',
+    );
+    plugin({ type: "root", children: [subpathNode] }, { path: `${docsDir}/collie/subpath.md` });
+    expect(subpathNode.data?.twoslashHovers?.length).toBeGreaterThan(0);
+  });
+
+  test("invalidates cached Twoslash output when external @types/node version changes", () => {
+    const workDir = mkdtempSync(join(tmpdir(), "goodfetch-twoslash-types-"));
+    try {
+      const cachePath = join(workDir, "twoslash-cache.json");
+      const fakeTypeRoot = join(workDir, "types");
+      const fakeNodeTypes = join(fakeTypeRoot, "node");
+      mkdirSync(fakeNodeTypes, { recursive: true });
+      writeFileSync(
+        join(fakeNodeTypes, "package.json"),
+        JSON.stringify({ name: "@types/node", version: "26.6.5", types: "index.d.ts" }),
+      );
+      writeFileSync(
+        join(fakeNodeTypes, "index.d.ts"),
+        "declare namespace NodeJS { interface Process { readonly version: string; } }\ndeclare const process: NodeJS.Process;\n",
+      );
+
+      const sample = "export const nodeVersion: string = process.version;";
+
+      const first = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "fixed-context",
+        compilerOptions: { typeRoots: [fakeTypeRoot], types: ["node"] },
+      });
+      first.remarkPlugin()(
+        { type: "root", children: [tsNode(sample, "ts", 4)] },
+        { path: `${docsDir}/collie/node-types.md` },
+      );
+      first.write();
+      expect(first.report().cacheMisses).toBe(1);
+
+      // Unchanged @types/node hits the cache.
+      const warm = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "fixed-context",
+        compilerOptions: { typeRoots: [fakeTypeRoot], types: ["node"] },
+      });
+      warm.remarkPlugin()(
+        { type: "root", children: [tsNode(sample, "ts", 4)] },
+        { path: `${docsDir}/collie/node-types.md` },
+      );
+      expect(warm.report().cacheHits).toBe(1);
+      expect(warm.report().cacheMisses).toBe(0);
+
+      // Bumping only @types/node version invalidates the cache immediately.
+      writeFileSync(
+        join(fakeNodeTypes, "package.json"),
+        JSON.stringify({ name: "@types/node", version: "26.6.6", types: "index.d.ts" }),
+      );
+      const afterTypesBump = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "fixed-context",
+        compilerOptions: { typeRoots: [fakeTypeRoot], types: ["node"] },
+      });
+      afterTypesBump.remarkPlugin()(
+        { type: "root", children: [tsNode(sample, "ts", 4)] },
+        { path: `${docsDir}/collie/node-types.md` },
+      );
+      expect(afterTypesBump.report().cacheHits).toBe(0);
+      expect(afterTypesBump.report().cacheMisses).toBe(1);
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }

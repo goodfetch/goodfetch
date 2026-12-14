@@ -124,6 +124,14 @@ fn collect_runner_count_paths(options: &RunnerCountOptions<'_>) -> Result<Vec<Pa
     Ok(paths)
 }
 
+/// Whether `runner` checks and reports `Check::Static` samples alongside
+/// `Check::Run` samples (`rustdoc` compiles `no_run` blocks, `pytest` lints
+/// Python static blocks, and `vitest` statically checks TypeScript static
+/// blocks; BUG-09 / BG-15).
+pub(super) fn runner_checks_static(runner: &str) -> bool {
+    matches!(runner, "rustdoc" | "pytest" | "vitest")
+}
+
 fn expected_counts_by_runner(
     manifest: &Manifest,
     expected_products: &[String],
@@ -163,7 +171,7 @@ fn expected_counts_by_runner(
         {
             continue;
         }
-        let counts_for_runner = if matches!(sample.runner.as_str(), "rustdoc" | "pytest") {
+        let counts_for_runner = if runner_checks_static(sample.runner.as_str()) {
             matches!(sample.check, Check::Run | Check::Static)
         } else {
             sample.check == Check::Run
@@ -235,7 +243,7 @@ fn check_runner_counts(
                         && sample.product == entry.product
                         && match entry.check {
                             Some(kind) => sample.check == kind,
-                            None if matches!(entry.runner.as_str(), "rustdoc" | "pytest") => {
+                            None if runner_checks_static(entry.runner.as_str()) => {
                                 matches!(sample.check, Check::Run | Check::Static)
                             }
                             None => sample.check == Check::Run,
@@ -499,6 +507,76 @@ mod tests {
                 .any(|f| f.kind == "docs-samples-runner-count" && f.subject == "rustdoc:collie"),
             "unscoped run must still demand rustdoc:collie, got {} findings",
             unscoped_findings.len()
+        );
+    }
+
+    #[test]
+    fn check_runner_counts_includes_static_samples_for_pytest_and_vitest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vitest_static = sample("vitest", "collie");
+        vitest_static.check = Check::Static;
+        let mut pytest_static = sample("pytest", "collie");
+        pytest_static.check = Check::Static;
+        let manifest = Manifest {
+            samples: vec![
+                sample("vitest", "collie"),
+                vitest_static,
+                sample("pytest", "collie"),
+                pytest_static,
+            ],
+        };
+        std::fs::write(
+            dir.path().join("counts.json"),
+            r#"{"counts":[{"runner":"vitest","product":"collie","count":2},{"runner":"pytest","product":"collie","count":2}]}"#,
+        )
+        .unwrap();
+
+        let mut findings = Vec::new();
+        let checked = check_runner_counts(
+            &manifest,
+            &RunnerCountOptions {
+                paths: &[],
+                dir: Some(dir.path()),
+                require_counts: true,
+                expected_run_id: None,
+                expected_products: &[],
+                expected_runners: &[],
+            },
+            &mut findings,
+        )
+        .unwrap();
+        assert_eq!(checked, 2);
+        assert!(
+            findings.is_empty(),
+            "expected vitest and pytest static samples to count, got {} findings",
+            findings.len()
+        );
+
+        // Under-reporting vitest count (dropping the static sample) must fail.
+        std::fs::write(
+            dir.path().join("counts.json"),
+            r#"{"counts":[{"runner":"vitest","product":"collie","count":1},{"runner":"pytest","product":"collie","count":2}]}"#,
+        )
+        .unwrap();
+        let mut mismatch = Vec::new();
+        check_runner_counts(
+            &manifest,
+            &RunnerCountOptions {
+                paths: &[],
+                dir: Some(dir.path()),
+                require_counts: true,
+                expected_run_id: None,
+                expected_products: &[],
+                expected_runners: &[],
+            },
+            &mut mismatch,
+        )
+        .unwrap();
+        assert!(
+            mismatch
+                .iter()
+                .any(|f| f.kind == "docs-samples-runner-count" && f.subject == "vitest:collie"),
+            "missing vitest static sample must fail runner-count check"
         );
     }
 }

@@ -2,11 +2,24 @@
 //! ticket #751, ADR 0085).
 
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::lending::CommandDecision;
 
-use super::{classify_session_command, refused_command};
+use super::classify_session_command;
+
+fn refused_command(
+    method: &str,
+    params: &Value,
+    browser_context_id: &str,
+    borrowed: bool,
+    shared_host: bool,
+) -> Option<&'static str> {
+    match classify_session_command(method, params, browser_context_id, borrowed, shared_host) {
+        CommandDecision::Refuse(reason) => Some(reason),
+        _ => None,
+    }
+}
 
 // Covers: story:5-106
 // Covers: error:cdp_command_refused
@@ -54,49 +67,50 @@ fn raw_cdp_command_refusal_rules(
     );
 }
 
+#[rstest]
+#[case::file("file:///etc/passwd")]
+#[case::tab_smuggled_file("fi\tle:///etc/passwd")]
+#[case::chrome("chrome://version")]
+#[case::view_source_file("view-source:file:///etc/passwd")]
+#[case::data("data:text/html,hi")]
+fn raw_cdp_session_refuses_file_navigation_under_shared_host(#[case] bad_url: &str) {
+    assert!(
+        refused_command(
+            "Page.navigate",
+            &json!({ "url": bad_url }),
+            "ctx-1",
+            false,
+            true
+        )
+        .is_some(),
+        "Page.navigate must refuse {bad_url:?} under shared_host"
+    );
+    assert!(
+        refused_command(
+            "Fetch.continueRequest",
+            &json!({ "requestId": "r1", "url": bad_url }),
+            "ctx-1",
+            false,
+            true
+        )
+        .is_some(),
+        "Fetch.continueRequest must refuse {bad_url:?} under shared_host"
+    );
+    assert!(
+        refused_command(
+            "Network.loadNetworkResource",
+            &json!({ "url": bad_url }),
+            "ctx-1",
+            false,
+            true
+        )
+        .is_some(),
+        "Network.loadNetworkResource must refuse {bad_url:?} under shared_host"
+    );
+}
+
 #[test]
-fn raw_cdp_session_refuses_file_navigation_under_shared_host() {
-    for bad_url in [
-        "file:///etc/passwd",
-        "fi\tle:///etc/passwd",
-        "chrome://version",
-        "view-source:file:///etc/passwd",
-        "data:text/html,hi",
-    ] {
-        assert!(
-            refused_command(
-                "Page.navigate",
-                &json!({ "url": bad_url }),
-                "ctx-1",
-                false,
-                true
-            )
-            .is_some(),
-            "Page.navigate must refuse {bad_url:?} under shared_host"
-        );
-        assert!(
-            refused_command(
-                "Fetch.continueRequest",
-                &json!({ "requestId": "r1", "url": bad_url }),
-                "ctx-1",
-                false,
-                true
-            )
-            .is_some(),
-            "Fetch.continueRequest must refuse {bad_url:?} under shared_host"
-        );
-        assert!(
-            refused_command(
-                "Network.loadNetworkResource",
-                &json!({ "url": bad_url }),
-                "ctx-1",
-                false,
-                true
-            )
-            .is_some(),
-            "Network.loadNetworkResource must refuse {bad_url:?} under shared_host"
-        );
-    }
+fn raw_cdp_session_allows_https_navigation_under_shared_host() {
     assert!(
         refused_command(
             "Page.navigate",
@@ -109,18 +123,18 @@ fn raw_cdp_session_refuses_file_navigation_under_shared_host() {
     );
 }
 
-#[test]
-fn raw_cdp_session_classifies_history_commands_for_shared_host_check() {
-    for method in ["Page.reload", "Page.navigateToHistoryEntry"] {
-        assert_eq!(
-            classify_session_command(method, &json!({}), "ctx-1", false, true),
-            CommandDecision::CheckHistory,
-            "{method} must require CheckHistory under shared_host"
-        );
-        assert_eq!(
-            classify_session_command(method, &json!({}), "ctx-1", false, false),
-            CommandDecision::Pass,
-            "{method} should Pass when not shared_host"
-        );
-    }
+#[rstest]
+#[case::reload("Page.reload")]
+#[case::navigate_to_history_entry("Page.navigateToHistoryEntry")]
+fn raw_cdp_session_classifies_history_commands_for_shared_host_check(#[case] method: &str) {
+    assert_eq!(
+        classify_session_command(method, &json!({}), "ctx-1", false, true),
+        CommandDecision::CheckHistory,
+        "{method} must require CheckHistory under shared_host"
+    );
+    assert_eq!(
+        classify_session_command(method, &json!({}), "ctx-1", false, false),
+        CommandDecision::Pass,
+        "{method} should Pass when not shared_host"
+    );
 }

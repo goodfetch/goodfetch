@@ -4,7 +4,8 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use goodfetch_engine::endpoint::Authorities;
-use serde_json::json;
+use rstest::rstest;
+use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 
 use super::{
@@ -306,77 +307,88 @@ fn command_classification_enforces_adr_0089_table() {
     );
 }
 
-#[test]
-fn shared_host_command_classification_blocks_non_http_and_smuggled_urls() {
+#[rstest]
+#[case::file("file:///etc/passwd")]
+#[case::tab_smuggled_file("fi\tle:///etc/passwd")]
+#[case::chrome("chrome://version")]
+#[case::view_source_file("view-source:file:///etc/passwd")]
+#[case::data("data:text/html,hi")]
+#[case::ftp("ftp://example.test/file")]
+fn shared_host_command_classification_blocks_non_http_and_smuggled_urls(#[case] bad_url: &str) {
     let ctx = "ctx-1";
-    for bad_url in [
-        "file:///etc/passwd",
-        "fi\tle:///etc/passwd",
-        "chrome://version",
-        "view-source:file:///etc/passwd",
-        "data:text/html,hi",
-        "ftp://example.test/file",
-    ] {
-        assert!(
-            matches!(
-                classify_command(
-                    "Page.navigate",
-                    Some("s1"),
-                    &json!({ "url": bad_url }),
-                    ctx,
-                    true
-                ),
-                CommandDecision::Refuse(_)
-            ),
-            "Page.navigate must refuse {bad_url:?} under shared_host"
-        );
-        assert!(
-            matches!(
-                classify_command(
-                    "Fetch.continueRequest",
-                    Some("s1"),
-                    &json!({ "requestId": "r1", "url": bad_url }),
-                    ctx,
-                    true
-                ),
-                CommandDecision::Refuse(_)
-            ),
-            "Fetch.continueRequest must refuse {bad_url:?} under shared_host"
-        );
-        assert!(
-            matches!(
-                classify_command(
-                    "Network.loadNetworkResource",
-                    Some("s1"),
-                    &json!({ "url": bad_url }),
-                    ctx,
-                    true
-                ),
-                CommandDecision::Refuse(_)
-            ),
-            "Network.loadNetworkResource must refuse {bad_url:?} under shared_host"
-        );
-    }
-
-    // Missing or non-string URLs fail closed for Page.navigate and Network.loadNetworkResource.
-    for params in [json!({}), json!({ "url": null }), json!({ "url": 42 })] {
-        assert!(matches!(
-            classify_command("Page.navigate", Some("s1"), &params, ctx, true),
-            CommandDecision::Refuse(_)
-        ));
-        assert!(matches!(
+    assert!(
+        !shared_host_url_allowed(bad_url),
+        "shared_host_url_allowed must reject {bad_url:?}"
+    );
+    assert!(
+        matches!(
             classify_command(
-                "Network.loadNetworkResource",
+                "Page.navigate",
                 Some("s1"),
-                &params,
+                &json!({ "url": bad_url }),
                 ctx,
                 true
             ),
             CommandDecision::Refuse(_)
-        ));
-    }
+        ),
+        "Page.navigate must refuse {bad_url:?} under shared_host"
+    );
+    assert!(
+        matches!(
+            classify_command(
+                "Fetch.continueRequest",
+                Some("s1"),
+                &json!({ "requestId": "r1", "url": bad_url }),
+                ctx,
+                true
+            ),
+            CommandDecision::Refuse(_)
+        ),
+        "Fetch.continueRequest must refuse {bad_url:?} under shared_host"
+    );
+    assert!(
+        matches!(
+            classify_command(
+                "Network.loadNetworkResource",
+                Some("s1"),
+                &json!({ "url": bad_url }),
+                ctx,
+                true
+            ),
+            CommandDecision::Refuse(_)
+        ),
+        "Network.loadNetworkResource must refuse {bad_url:?} under shared_host"
+    );
+}
 
-    // Fetch.continueRequest allows omitted url or HTTP(S) url, refuses non-string url.
+#[rstest]
+#[case::missing(json!({}))]
+#[case::null_url(json!({ "url": null }))]
+#[case::numeric_url(json!({ "url": 42 }))]
+fn shared_host_navigate_and_load_resource_fail_closed_on_missing_or_non_string_url(
+    #[case] params: Value,
+) {
+    let ctx = "ctx-1";
+    assert!(!shared_host_url_allowed(""));
+    assert!(matches!(
+        classify_command("Page.navigate", Some("s1"), &params, ctx, true),
+        CommandDecision::Refuse(_)
+    ));
+    assert!(matches!(
+        classify_command(
+            "Network.loadNetworkResource",
+            Some("s1"),
+            &params,
+            ctx,
+            true
+        ),
+        CommandDecision::Refuse(_)
+    ));
+}
+
+#[test]
+fn shared_host_fetch_continue_request_handles_optional_and_non_string_urls() {
+    let ctx = "ctx-1";
     assert_eq!(
         classify_command(
             "Fetch.continueRequest",
@@ -407,103 +419,91 @@ fn shared_host_command_classification_blocks_non_http_and_smuggled_urls() {
         ),
         CommandDecision::Refuse(_)
     ));
+}
 
-    // Target.createTarget allows omitted, "", about:blank, http/https; refuses chrome://, file:, non-string.
-    for allowed in [
-        json!({}),
-        json!({ "url": "" }),
-        json!({ "url": "about:blank" }),
-        json!({ "url": "https://example.test/" }),
-    ] {
-        assert_eq!(
-            classify_command("Target.createTarget", None, &allowed, ctx, true),
-            CommandDecision::HandleTargets,
-            "Target.createTarget should allow {allowed}"
-        );
-    }
-    for refused in [
-        json!({ "url": "chrome://settings" }),
-        json!({ "url": "fi\tle:///etc/passwd" }),
-        json!({ "url": "view-source:file:///etc/passwd" }),
-        json!({ "url": null }),
-        json!({ "url": 123 }),
-    ] {
-        assert!(
-            matches!(
-                classify_command("Target.createTarget", None, &refused, ctx, true),
-                CommandDecision::Refuse(_)
-            ),
-            "Target.createTarget must refuse {refused} under shared_host"
-        );
-    }
+#[rstest]
+#[case::omitted(json!({}))]
+#[case::empty(json!({ "url": "" }))]
+#[case::about_blank(json!({ "url": "about:blank" }))]
+#[case::https(json!({ "url": "https://example.test/" }))]
+fn shared_host_create_target_allows_safe_urls(#[case] allowed: Value) {
+    assert_eq!(
+        classify_command("Target.createTarget", None, &allowed, "ctx-1", true),
+        CommandDecision::HandleTargets,
+        "Target.createTarget should allow {allowed}"
+    );
+}
 
-    // Allowed schemes under shared_host for Page.navigate and Network.loadNetworkResource.
-    for ok_url in [
-        "http://example.test/",
-        "https://example.test/page",
-        "about:blank",
-        "javascript:void(0)",
-    ] {
-        assert!(
-            shared_host_url_allowed(ok_url),
-            "shared_host_url_allowed should allow {ok_url}"
-        );
-        assert_eq!(
-            classify_command(
-                "Page.navigate",
-                Some("s1"),
-                &json!({ "url": ok_url }),
-                ctx,
-                true
-            ),
-            CommandDecision::Pass,
-            "Page.navigate should allow {ok_url}"
-        );
-        assert_eq!(
-            classify_command(
-                "Network.loadNetworkResource",
-                Some("s1"),
-                &json!({ "url": ok_url }),
-                ctx,
-                true
-            ),
-            CommandDecision::Pass,
-            "Network.loadNetworkResource should allow {ok_url}"
-        );
-    }
-
-    for bad_url in [
-        "file:///etc/passwd",
-        "fi\tle:///etc/passwd",
-        "chrome://version",
-        "view-source:file:///etc/passwd",
-        "data:text/html,hi",
-        "ftp://example.test/file",
-        "",
-    ] {
-        assert!(
-            !shared_host_url_allowed(bad_url),
-            "shared_host_url_allowed must reject {bad_url:?}"
-        );
-    }
-
-    // History commands return CheckHistory under shared_host on a session, Pass locally, Refuse at browser level.
-    for method in ["Page.reload", "Page.navigateToHistoryEntry"] {
-        assert_eq!(
-            classify_command(method, Some("s1"), &json!({}), ctx, true),
-            CommandDecision::CheckHistory,
-            "{method} must require CheckHistory under shared_host"
-        );
-        assert_eq!(
-            classify_command(method, Some("s1"), &json!({}), ctx, false),
-            CommandDecision::Pass,
-            "{method} should Pass when not shared_host"
-        );
-        assert!(matches!(
-            classify_command(method, None, &json!({}), ctx, true),
+#[rstest]
+#[case::chrome(json!({ "url": "chrome://settings" }))]
+#[case::tab_smuggled_file(json!({ "url": "fi\tle:///etc/passwd" }))]
+#[case::view_source_file(json!({ "url": "view-source:file:///etc/passwd" }))]
+#[case::null_url(json!({ "url": null }))]
+#[case::numeric_url(json!({ "url": 123 }))]
+fn shared_host_create_target_refuses_disallowed_or_non_string_urls(#[case] refused: Value) {
+    assert!(
+        matches!(
+            classify_command("Target.createTarget", None, &refused, "ctx-1", true),
             CommandDecision::Refuse(_)
-        ));
-    }
+        ),
+        "Target.createTarget must refuse {refused} under shared_host"
+    );
+}
+
+#[rstest]
+#[case::http("http://example.test/")]
+#[case::https("https://example.test/page")]
+#[case::about_blank("about:blank")]
+#[case::javascript("javascript:void(0)")]
+fn shared_host_allows_expected_navigation_schemes(#[case] ok_url: &str) {
+    let ctx = "ctx-1";
+    assert!(
+        shared_host_url_allowed(ok_url),
+        "shared_host_url_allowed should allow {ok_url}"
+    );
+    assert_eq!(
+        classify_command(
+            "Page.navigate",
+            Some("s1"),
+            &json!({ "url": ok_url }),
+            ctx,
+            true
+        ),
+        CommandDecision::Pass,
+        "Page.navigate should allow {ok_url}"
+    );
+    assert_eq!(
+        classify_command(
+            "Network.loadNetworkResource",
+            Some("s1"),
+            &json!({ "url": ok_url }),
+            ctx,
+            true
+        ),
+        CommandDecision::Pass,
+        "Network.loadNetworkResource should allow {ok_url}"
+    );
+}
+
+#[rstest]
+#[case::reload("Page.reload")]
+#[case::navigate_to_history_entry("Page.navigateToHistoryEntry")]
+fn shared_host_classifies_history_commands_by_host_and_level(#[case] method: &str) {
+    let ctx = "ctx-1";
+    assert_eq!(
+        classify_command(method, Some("s1"), &json!({}), ctx, true),
+        CommandDecision::CheckHistory,
+        "{method} must require CheckHistory under shared_host"
+    );
+    assert_eq!(
+        classify_command(method, Some("s1"), &json!({}), ctx, false),
+        CommandDecision::Pass,
+        "{method} should Pass when not shared_host"
+    );
+    assert!(matches!(
+        classify_command(method, None, &json!({}), ctx, true),
+        CommandDecision::Refuse(_)
+    ));
 }
 
 #[test]

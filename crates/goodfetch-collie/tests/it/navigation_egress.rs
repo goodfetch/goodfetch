@@ -1345,7 +1345,13 @@ impl HostedBrowserHost {
             .env_clear()
             .envs(host_env.env())
             .env(BROWSERS_PATH_VARIABLE, cache)
-            .args([BROWSER_HOST, "--listen", "127.0.0.1:0", "--token-file"])
+            .args([
+                BROWSER_HOST,
+                "--listen",
+                "127.0.0.1:0",
+                "--allow-raw-cdp",
+                "--token-file",
+            ])
             .arg(&token_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1388,10 +1394,10 @@ impl HostedBrowserHost {
     }
 }
 
-/// Driving a page through a hosted `browser-host --listen` refuses `file:`
-/// navigations with `egress_refused` (`rule: "scheme"`) and raw CDP
-/// `Page.navigate` with `cdp_command_refused` at the Browser host boundary,
-/// even from a local non-recipe SDK (ADR 0022, ADR 0089, #2365).
+/// Driving a page through a hosted `browser-host --listen --allow-raw-cdp`
+/// refuses `file:` navigations with `egress_refused` (`rule: "scheme"`) and
+/// raw CDP `Page.navigate` with `cdp_command_refused` at the Browser host
+/// boundary, even from a local non-recipe SDK (ADR 0022, ADR 0089, #2365).
 ///
 /// Covers: story:4-6, error:egress_refused, error:cdp_command_refused, command:browser-host, operation:page.goto, operation:cdp_session.send
 #[test]
@@ -1479,23 +1485,29 @@ fn a_hosted_browser_host_refuses_a_file_url_and_raw_cdp_file_navigation() {
 }
 
 fn wait_for_report_attached(engine: &mut Attached, next_id: &mut i64, page: &str) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        *next_id += 1;
-        let read = engine.ask(
-            *next_id,
-            "page.formats",
-            &json!({ "page_id": page, "formats": { "markdown": true } }),
-        );
-        if read["result"]["markdown"]
-            .as_str()
-            .is_some_and(|md| md.contains(REPORT))
-        {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
+    *next_id += 1;
+    let waited = engine.ask(
+        *next_id,
+        "page.wait_for_url",
+        &json!({
+            "page_id": page,
+            "url": { "kind": "glob", "pattern": "**/report.html" },
+            "wait_until": "load",
+            "timeout": 10_000,
+        }),
+    );
+    if waited.get("error").is_some() {
+        return false;
     }
-    false
+    *next_id += 1;
+    let read = engine.ask(
+        *next_id,
+        "page.formats",
+        &json!({ "page_id": page, "formats": { "markdown": true } }),
+    );
+    read["result"]["markdown"]
+        .as_str()
+        .is_some_and(|md| md.contains(REPORT))
 }
 
 fn check_lend_file_navigate(
@@ -1574,7 +1586,10 @@ fn check_cdp_and_lend_file_access(
     let _ = engine.next();
     let mut start_params = json!({
         "run_id": run_id,
-        "settings": { "egress": { "allowed_domains": ["*"] } },
+        "settings": {
+            "egress": { "allowed_domains": ["*"] },
+            "filter_lists": { "ads": false, "trackers": false, "annoyances": false },
+        },
     });
     if let Some(tags) = tags {
         start_params["tags"] = json!(tags);

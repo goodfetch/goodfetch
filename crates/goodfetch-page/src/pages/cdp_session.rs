@@ -470,21 +470,6 @@ pub(crate) fn classify_session_command(
     }
 }
 
-/// Refuses raw CDP commands on a page CDP session when statically disallowed.
-#[cfg(test)]
-pub(crate) fn refused_command(
-    method: &str,
-    params: &Value,
-    browser_context_id: &str,
-    borrowed: bool,
-    shared_host: bool,
-) -> Option<&'static str> {
-    match classify_session_command(method, params, browser_context_id, borrowed, shared_host) {
-        CommandDecision::Refuse(reason) => Some(reason),
-        _ => None,
-    }
-}
-
 fn cdp_command_refused(method: String, reason: &'static str) -> CallError {
     CallError::new(
         &CDP_COMMAND_REFUSED,

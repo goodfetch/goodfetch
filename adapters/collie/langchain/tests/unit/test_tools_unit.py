@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 import pytest
-from goodfetch_collie_client.generated.errors import ProgramError
+from goodfetch_collie_client.generated.errors import ProgramError, SettingInvalidError
 from goodfetch_collie_client.generated.mcp_tools import (
     COLLIE_MCP_PROFILES,
     COLLIE_MCP_TOOLS,
@@ -24,6 +24,7 @@ from goodfetch_collie_client.generated.mcp_tools import (
     McpProfile,
     McpToolSpec,
 )
+from goodfetch_collie_client.generated.models import SettingLimit
 from goodfetch_collie_langchain import CollieTool, collie_tools
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_tests.unit_tests import ToolsUnitTests
@@ -53,6 +54,15 @@ class _StubConnection:
         form: Form | str | None = None,
     ) -> JsonValue:
         self.calls.append((operation, params, None if form is None else str(form)))
+        if operation == "page.goto" and params and params.get("timeout") == 0:
+            raise SettingInvalidError(
+                "invalid timeout",
+                operation=operation,
+                limit=SettingLimit.model_construct(
+                    key="timeout.navigation", layer="run", origin="argument", value=0
+                ),
+                fix="give at least 1 ms, or `timeout: null` for no timeout",
+            )
         if operation == "page.goto":
             raise ProgramError(
                 "invalid setting",
@@ -191,6 +201,97 @@ def test_kept_off_operations_and_granting_params_absent() -> None:
     assert granting_found == []
     assert "page_lend" in forbidden
     assert len(COLLIE_MCP_PROFILES["browser"]) > 0
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-242")
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({}, id="omitted"),
+        pytest.param({"timeout": None}, id="null"),
+        pytest.param({"timeout": 0}, id="zero"),
+        pytest.param({"timeout": 1500}, id="positive"),
+    ],
+)
+@pytest.mark.parametrize(
+    "asynchronous", [pytest.param(False, id="invoke"), pytest.param(True, id="ainvoke")]
+)
+def test_page_goto_preserves_timeout(
+    options: dict[str, int | None], asynchronous: bool
+) -> None:
+    """Forward an explicit timeout, including null, and leave an absent one unset."""
+    connection = _StubConnection()
+    tools = collie_tools(connection, profile="browser")
+    goto = next(tool for tool in tools if tool.name == "page_goto")
+    expected = {"page_id": "p1", "url": "https://example.test", **options}
+
+    if asynchronous:
+        anyio.run(goto.ainvoke, expected.copy())
+    else:
+        goto.invoke(expected.copy())
+
+    assert connection.calls == [("page.goto", expected, "tool")]
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-242")
+def test_zero_timeout_returns_the_setting_error_and_limit() -> None:
+    """Expose the engine's setting error and the rejected argument in tool JSON."""
+    tools = collie_tools(_StubConnection(), profile="browser")
+    goto = next(tool for tool in tools if tool.name == "page_goto")
+
+    raw = goto.invoke({"page_id": "p1", "url": "https://example.test", "timeout": 0})
+
+    payload = json.loads(raw)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "setting_invalid"
+    assert payload["error"]["limit"] == {
+        "key": "timeout.navigation",
+        "layer": "run",
+        "origin": "argument",
+        "value": 0,
+    }
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-242")
+def test_run_start_preserves_nested_null_timeout() -> None:
+    """Keep nested timeouts and a nullable project while omitting null tags."""
+    connection = _StubConnection()
+    tools = collie_tools(connection, profile="browser")
+    start = next(tool for tool in tools if tool.name == "run_start")
+
+    start.invoke(
+        {"settings": {"timeout": {"navigation": None}}, "project": None, "tags": None}
+    )
+
+    assert connection.calls == [
+        (
+            "run.start",
+            {"settings": {"timeout": {"navigation": None}}, "project": None},
+            "tool",
+        )
+    ]
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-242")
+def test_run_start_only_sends_nullable_options_as_null() -> None:
+    """Keep explicit nulls where the catalog allows them and omit other defaults."""
+    connection = _StubConnection()
+    tools = collie_tools(connection, profile="browser")
+    start = next(tool for tool in tools if tool.name == "run_start")
+
+    start.invoke(
+        {
+            "limits": None,
+            "settings": None,
+            "tags": None,
+            "timeout": None,
+            "project": None,
+        }
+    )
+
+    assert connection.calls == [
+        ("run.start", {"timeout": None, "project": None}, "tool")
+    ]
 
 
 @pytest.mark.covers("adapter:langchain", "story:11-242")

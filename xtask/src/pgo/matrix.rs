@@ -1214,6 +1214,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pgo_identifies_the_same_host_as_the_competitive_report() {
+        let report: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../goodfetch-bench/tests/fixtures/competitive-report.json"
+        ))
+        .unwrap();
+        let host = &report["host"];
+        let hard: HostIdentityHard = serde_json::from_value(host["hard"].clone()).unwrap();
+        assert_eq!(host["host_hard_hash"], hard.host_hard_hash());
+    }
+
+    #[test]
     fn host_hard_hash_is_deterministic_and_sensitive_to_changes() {
         let mut hard = probe_host_identity_hard();
         let h1 = hard.host_hard_hash();

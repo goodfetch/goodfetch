@@ -1,0 +1,305 @@
+{
+  "axes": [["peak", "matched"]],
+  "campaign": "targets-roundtrip",
+  "claims_manifest": {
+    "claims": []
+  },
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "defaults_settlement": {
+    "status": "eligible_to_settle"
+  },
+  "execution_class": "strict-exclusive",
+  "host": {
+    "capabilities": {
+      "can_evict_executable_page_cache": true,
+      "can_use_tc_netem": true,
+      "core_isolation": "linux_cgroup_cpuset",
+      "optional": {
+        "cgroup_v2": {
+          "detail": "user.slice delegated",
+          "status": "available"
+        },
+        "perf_event_paranoid": {
+          "detail": "1",
+          "status": "available"
+        },
+        "samply": {
+          "reason": "not installed",
+          "status": "unavailable"
+        },
+        "tc_netem": {
+          "detail": "sch_netem loaded",
+          "status": "available"
+        },
+        "valgrind": {
+          "detail": "3.24.0",
+          "status": "available"
+        }
+      },
+      "os": "linux",
+      "supports_uncached_data_reads": true
+    },
+    "core_assignment": {
+      "harness_cores": [8, 10],
+      "mode": "linux_cgroup_cpuset",
+      "proving_ground_cores": [0, 2, 4, 6],
+      "tool_cores": [12, 14, 16, 18]
+    },
+    "execution_class": "strict-exclusive",
+    "hard": {
+      "allocator": "mimalloc",
+      "arch": "x86_64",
+      "build_profile": "release",
+      "cpu_governor": "performance",
+      "cpu_microcode": "0xa0011d5",
+      "cpu_model": "AMD EPYC-Milan",
+      "cpu_stepping": "1",
+      "kernel": "6.8.0-49-generic",
+      "logical_cpus": 32,
+      "numa_nodes": 1,
+      "os": "Ubuntu 24.04 LTS",
+      "pgo": {
+        "status": "enabled",
+        "training_workloads": "12 workloads"
+      },
+      "physical_memory_bytes": 137438953472,
+      "smt_enabled": true,
+      "symbol_ordering": "enabled",
+      "thp_state": "madvise",
+      "turbo_enabled": false
+    },
+    "host_hard_hash": "sha256:d3ec940aa77c7019731e00c1077d64662571e780446861df781a85509b3bf293",
+    "network_shaper_mode": "kernel-tc-netem",
+    "page_cache_mode": "cold",
+    "publishable": true,
+    "soft": {
+      "captured_at": "2026-12-10T18:00:00Z",
+      "hardware": "Hetzner Cloud CCX53",
+      "hostname": "ccx53-bench-01",
+      "pinned_versions": {
+        "foxhound": "0.0.0-dev",
+        "spider": "2.53.9"
+      },
+      "reproduction_command": "goodfetch-bench run --class strict-exclusive --page-cache cold",
+      "transient_notes": {
+        "ambient_c": "24"
+      }
+    }
+  },
+  "publishable": true,
+  "rate_card": {
+    "dedicated_host_usd_per_hour": 1.1,
+    "effective_date": "2026-12-13",
+    "source": "Hetzner CCX53 (32 vCPU / 128 GB RAM, EUR 1.017/h incl. VAT ~= $1.10/h) + reference cloud vCPU/RAM unit rates",
+    "usd_per_cpu_second": 0.0000115,
+    "usd_per_ram_gb_second": 1.3e-6,
+    "version": "goodfetch-price-table.v1"
+  },
+  "schema_version": "goodfetch-bench.layer3.report.v1",
+  "site_ledger": {
+    "boundary": {
+      "client_per_record_queries_added": false,
+      "confers_comparative_standing": false,
+      "descriptive_only": true,
+      "dos_blast_radius_issue_4680_separate": true,
+      "dos_blast_radius_note": "Hostile DoS blast-radius endpoints (Slowloris tarpit, stalled chunked transfer, drop-dns.test slow/dropped DNS, 5 MiB minified payloads, oversized robots.txt) belong strictly to #4680 and are kept separate from #4883 descriptive site-ledger observations.",
+      "feeds_measured_targets": false,
+      "product_defaults_changed": false,
+      "triggers_live_campaign": false,
+      "used_as_reference_timing": false
+    },
+    "excluded_tasks": [
+      {
+        "host": "2.limits.test",
+        "reason": "limits/2 enforces a hard 10-page per-IP quota over 24 items, flagging the address and refusing with 403 from the 11th request onward; no single-address run can complete it regardless of pacing or politeness, so single-address site-ledger runs exclude limits/2 (multi-address rotation is a separate capability).",
+        "task": "limits/2"
+      }
+    ],
+    "observations": [],
+    "schema_version": "goodfetch-bench.site-ledger.v1"
+  },
+  "standings": [],
+  "targets_summary": {
+    "cell": {
+      "compile_axis": "peak",
+      "concurrency": 4,
+      "family": "raw",
+      "guarantee_axis": "matched",
+      "network_profile": "none",
+      "site_pages": 10
+    },
+    "foxhound_pages_per_sec": {
+      "data": 120.0,
+      "status": "measured"
+    },
+    "foxhound_peak_memory_bytes": {
+      "data": 31457280,
+      "status": "measured"
+    },
+    "spider_pages_per_sec": {
+      "data": 100.0,
+      "status": "measured"
+    },
+    "spider_peak_memory_bytes": {
+      "data": 26214400,
+      "status": "measured"
+    },
+    "spider_size_points": [
+      {
+        "concurrency": 4,
+        "site_pages": 10,
+        "spider_peak_memory_bytes": {
+          "data": 26214400,
+          "status": "measured"
+        }
+      }
+    ]
+  },
+  "total_trial_records": 2,
+  "unsupported_rivals": [
+    {
+      "compile_axis": "peak",
+      "display_name": "Fixture",
+      "family": "raw",
+      "guarantee_axis": "matched",
+      "reason": "Unsupported workload",
+      "rival": "fixture"
+    }
+  ],
+  "views": [
+    {
+      "arm": "foxhound",
+      "blocks_completed": 1,
+      "blocks_total": 1,
+      "campaign": "targets-test",
+      "compile_axis": "peak",
+      "completion_rate": 1.0,
+      "concurrency": 4,
+      "external_service_charges": {
+        "applicable": false,
+        "total_usd": "unknown",
+        "usd_per_1k_verified": "unknown"
+      },
+      "family": "raw",
+      "feasibility": "meets_floor",
+      "guarantee_axis": "matched",
+      "host_hard_hash": "sha256:test",
+      "invalidation": {
+        "state": "valid"
+      },
+      "lifecycle": "warm",
+      "network_profile": "none",
+      "product": "foxhound",
+      "rate_card_version": "goodfetch-rate-card.v1",
+      "settings_profile": "matched",
+      "view1_raw": {
+        "false_success_count": 0,
+        "harmonic_mean_rate_per_sec": 120.0,
+        "throughput_verified_per_sec": 120.0,
+        "true_window_seconds": 1.0,
+        "verified_results": 10
+      },
+      "view2_per_verified": {
+        "cgroup_peak_bytes": {
+          "status": "not_applicable"
+        },
+        "cpu_seconds_per_verified": 0.01,
+        "idle_memory_bytes": {
+          "status": "not_applicable"
+        },
+        "max_child_rss_bytes": {
+          "status": "not_applicable"
+        },
+        "peak_memory_bytes": {
+          "data": 31457280,
+          "status": "measured"
+        },
+        "peak_sum_pss_bytes": {
+          "data": 31457280,
+          "status": "measured"
+        },
+        "ram_gb_seconds_per_verified": 0.001,
+        "wall_ms_per_verified": 100.0
+      },
+      "view3_dedicated_host": {
+        "dedicated_host_seconds": 1.0,
+        "usd_per_1k_verified": "unknown"
+      },
+      "view4_compute_density": {
+        "cpu_seconds_per_1k_verified": 10.0,
+        "ram_gb_seconds_per_1k_verified": 1.0,
+        "usd_per_1k_verified": "unknown"
+      },
+      "workload_digest": "digest-raw",
+      "workload_size": 10
+    },
+    {
+      "arm": "spider",
+      "blocks_completed": 1,
+      "blocks_total": 1,
+      "campaign": "targets-test",
+      "compile_axis": "peak",
+      "completion_rate": 1.0,
+      "concurrency": 4,
+      "external_service_charges": {
+        "applicable": false,
+        "total_usd": "unknown",
+        "usd_per_1k_verified": "unknown"
+      },
+      "family": "raw",
+      "feasibility": "meets_floor",
+      "guarantee_axis": "matched",
+      "host_hard_hash": "sha256:test",
+      "invalidation": {
+        "state": "valid"
+      },
+      "lifecycle": "warm",
+      "network_profile": "none",
+      "product": "spider",
+      "rate_card_version": "goodfetch-rate-card.v1",
+      "settings_profile": "matched",
+      "view1_raw": {
+        "false_success_count": 0,
+        "harmonic_mean_rate_per_sec": 100.0,
+        "throughput_verified_per_sec": 100.0,
+        "true_window_seconds": 1.0,
+        "verified_results": 10
+      },
+      "view2_per_verified": {
+        "cgroup_peak_bytes": {
+          "status": "not_applicable"
+        },
+        "cpu_seconds_per_verified": 0.01,
+        "idle_memory_bytes": {
+          "status": "not_applicable"
+        },
+        "max_child_rss_bytes": {
+          "status": "not_applicable"
+        },
+        "peak_memory_bytes": {
+          "data": 26214400,
+          "status": "measured"
+        },
+        "peak_sum_pss_bytes": {
+          "data": 26214400,
+          "status": "measured"
+        },
+        "ram_gb_seconds_per_verified": 0.001,
+        "wall_ms_per_verified": 100.0
+      },
+      "view3_dedicated_host": {
+        "dedicated_host_seconds": 1.0,
+        "usd_per_1k_verified": "unknown"
+      },
+      "view4_compute_density": {
+        "cpu_seconds_per_1k_verified": 10.0,
+        "ram_gb_seconds_per_1k_verified": 1.0,
+        "usd_per_1k_verified": "unknown"
+      },
+      "workload_digest": "digest-raw",
+      "workload_size": 10
+    }
+  ],
+  "warmup_iterations_configured": 0,
+  "warmup_iterations_discarded": 0
+}

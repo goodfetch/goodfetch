@@ -49,28 +49,10 @@ pub(crate) const PGO_TRAINING_HOST_SUFFIX: &str = ".pgo-train.invalid";
 /// (mirrors `goodfetch_bench::pgo::PGO_TRAINING_PATH_PREFIX`).
 pub(crate) const PGO_TRAINING_PATH_PREFIX: &str = "/pgo-train/";
 
-/// Full 12-entry Layer 3 reserved host list (mirrors
-/// `goodfetch_bench::workloads::LAYER3_RESERVED_HOSTS`, including `scale.test`)
-/// that PGO training workloads must never touch.
-pub(crate) const LAYER3_RESERVED_HOSTS: [&str; 12] = [
-    "polite-",
-    "rendered.localhost",
-    "realistic.localhost",
-    "article.localhost",
-    "page-load.test",
-    "scale.test",
-    "ib.adnxs.com",
-    "ads.pubmatic.com",
-    "fastlane.rubiconproject.com",
-    "u.openx.net",
-    "js-sec.casalemedia.com",
-    "z.moatads.com",
-];
-
-/// Layer 3 reserved URL path prefixes (mirrors
-/// `goodfetch_bench::workloads::LAYER3_RESERVED_PATHS`) that PGO training
-/// workloads must never touch.
-pub(crate) const LAYER3_RESERVED_PATHS: [&str; 4] = ["/sites/", "/plain", "/ads", "/assets/"];
+// Share the benchmark's data-only exclusions without linking its runtime.
+#[path = "../../../goodfetch-bench/src/workloads/reserved.rs"]
+mod reserved;
+pub(crate) use reserved::{HOSTS as LAYER3_RESERVED_HOSTS, PATHS as LAYER3_RESERVED_PATHS};
 
 /// Metadata descriptor for one PGO training or held-out validation workload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1107,8 +1089,17 @@ mod tests {
         assert_ne!(Workload::HttpMesh, Workload::HeldOutCrawl100);
         assert_eq!(TRAINING.len(), 3);
         assert_eq!(HELD_OUT.len(), 2);
-        assert_eq!(LAYER3_RESERVED_HOSTS.len(), 12);
-        assert!(LAYER3_RESERVED_HOSTS.contains(&"scale.test"));
+        for host in [
+            "scale.test",
+            "access.test",
+            "access.localhost",
+            "challenges.test",
+        ] {
+            assert!(
+                LAYER3_RESERVED_HOSTS.contains(&host),
+                "missing reserved host {host}"
+            );
+        }
     }
 
     #[test]

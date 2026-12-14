@@ -256,6 +256,15 @@ struct UnifiedBenchReport {
         reason = "validated as present by deny_unknown_fields against CompetitiveReport"
     )]
     standings: serde_json::Value,
+    // Targets reads the measured summary independently of campaign evidence.
+    #[serde(rename = "claims_manifest")]
+    _claims_manifest: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "unsupported_rivals")]
+    _unsupported_rivals: Vec<serde::de::IgnoredAny>,
+    #[serde(rename = "defaults_settlement")]
+    _defaults_settlement: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "site_ledger")]
+    _site_ledger: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     #[expect(
         dead_code,
@@ -611,6 +620,20 @@ mod tests {
             },
             "total_trial_records": 10,
         })
+    }
+
+    #[test]
+    fn reads_targets_from_the_serialized_competitive_report() {
+        let report: UnifiedBenchReport = serde_json::from_str(include_str!(
+            "../../../goodfetch-bench/tests/fixtures/competitive-report.json"
+        ))
+        .expect("the report written by goodfetch-bench must parse");
+        let spider = report.into_spider_report().unwrap().unwrap();
+        let Sizes::Measured { points } = spider.sizes else {
+            panic!("expected measured Spider sizes");
+        };
+        assert_eq!(points.len(), 1);
+        assert_eq!((points[0].site_pages, points[0].concurrency), (10, 4));
     }
 
     #[test]

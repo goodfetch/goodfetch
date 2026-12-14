@@ -350,7 +350,7 @@ pub(crate) fn probe(
     let mut child = Command::new(program);
     child.args(arguments);
     let Some((scenario, needs)) = scenario else {
-        return peak::of(&mut child, peak::ChildIo::Null, Phase::Workload, |_, _| {
+        return peak::of(&mut child, peak::ChildIo::Null, Phase::Command, |_, _| {
             Ok(())
         });
     };

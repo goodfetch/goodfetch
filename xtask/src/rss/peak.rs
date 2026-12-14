@@ -96,13 +96,15 @@ impl RssMetric {
 /// Execution phases separated by the RSS probe (#4727).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
+    /// A standalone command whose whole lifetime is the workload.
+    Command,
     /// Right after the first protocol exchange (`hello`).
     FirstExchange,
     /// Right after the first delivered workload result.
     FirstDeliveredResult,
     /// Settled idle state (after idle wait).
     Idle,
-    /// Active workload execution (crawl or direct command).
+    /// Active workload execution within a scenario.
     Workload,
 }
 
@@ -317,7 +319,7 @@ impl TreeSampleAccumulator {
         Self {
             root_pid,
             cgroup_state,
-            active_phase: Phase::Workload,
+            active_phase: Phase::Command,
             peak_sum_pss_bytes: None,
             peak_sum_uss_bytes: None,
             peak_cgroup_working_set_bytes: None,
@@ -419,7 +421,7 @@ impl TreeSampleAccumulator {
                     .get_or_insert(simultaneous_pss);
             }
             Some(Phase::Idle) => self.phases.idle = Some(simultaneous_pss),
-            Some(Phase::Workload) | None => {}
+            Some(Phase::Command | Phase::Workload) | None => {}
         }
     }
 
@@ -512,7 +514,9 @@ impl TreeSampleAccumulator {
                 )
             };
 
-        if self.active_phase == Phase::Workload && self.phases.workload_peak.is_none() {
+        // A whole-process high-water mark cannot be assigned to any
+        // individual phase when the workload ended between samples.
+        if self.active_phase == Phase::Command {
             self.phases.workload_peak = Some(peak_bytes);
         }
 
@@ -1868,6 +1872,7 @@ Anonymous:         10240 kB
         let res = cgroup_only.finalize(None, Some(20 * MIB));
         assert_eq!(res.metric, RssMetric::CgroupMemoryPeak);
         assert_eq!(res.peak_bytes, 24 * MIB);
+        assert_eq!(res.phases.workload_peak, Some(24 * MIB));
         assert_eq!(res.working_set_bytes, Some(22 * MIB));
         assert_eq!(res.fallback_metric, Some(RssMetric::CgroupMemoryPeak));
         assert!(
@@ -1939,10 +1944,18 @@ Anonymous:         10240 kB
             Some(96 * MIB),
             TickErrors::default(),
         );
+        acc.record_tick(
+            Some(Phase::Workload),
+            &[],
+            None,
+            Some(96 * MIB),
+            TickErrors::default(),
+        );
 
         let resident = acc.finalize(None, None);
         assert_eq!(resident.phases.first_exchange, Some(8 * MIB));
         assert_eq!(resident.phases.idle, None);
+        assert_eq!(resident.phases.workload_peak, None);
         assert_eq!(resident.peak_bytes, 8 * MIB);
         assert_eq!(resident.cgroup_peak_bytes, Some(96 * MIB));
     }

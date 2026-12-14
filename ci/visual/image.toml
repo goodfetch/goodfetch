@@ -9,5 +9,5 @@
 # Read by ci/vm/start.sh, ci/vm/visual.sh, and ci/visual/container.sh
 # (one `key = "value"` a line).
 repository = "mcr.microsoft.com/playwright"
-tag = "v1.64.1-noble"
-digest = "sha256:bdfda2a8fdf48707c5e50a49bd3e06d8d0c759153dc8ee057d8a81c3450bb3e9"
+tag = "v1.65.2-noble"
+digest = "sha256:3f936b2fe433744e8e63bb238a2659b9eb1fdd201d7aa65e4c43f2a84726f97c"

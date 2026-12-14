@@ -18,6 +18,10 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
 
+## Ticket sizing
+
+Size each ticket by cohesive deliverable rather than by a mechanical acceptance-criterion count (owner decision `COD-05`, 2026-12-14). The unwritten `"owner's ruling of 2026-11-21"` (splitting any ticket with 6 or more acceptance criteria into `part K of M` fragments) is retired: do not shatter a cohesive ticket solely to stay under an acceptance-criterion threshold, and do not introduce `part K of M` fragments unless each slice is an independently verifiable deliverable in its own right.
+
 ## Pull requests as a triage surface
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_

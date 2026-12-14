@@ -1468,16 +1468,32 @@ fn block_precedes_page_check_for_429_rate_limit_challenge_unsolved_and_logged_ou
 fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists() {
     use std::time::Duration;
 
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+    use goodfetch_engine::ops::Ops;
     use goodfetch_engine::{Channel, Composition, Engine, Identity};
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+    use goodfetch_protocol::daemon::DaemonEndpoint;
     use goodfetch_recording_gate::RecordingGate;
     use goodfetch_test_client::Hello;
     use goodfetch_test_support::{ProvingGround, browser_cache};
+    use tokio_util::sync::CancellationToken;
 
     use crate::handler_page::{
         NoBlocks, dependencies as pg_dependencies, pins, proving_ground_settings,
     };
+
+    const APPROVAL_DAEMON_TOKEN: &str = "resume-approval-daemon-token";
+
+    struct Pick;
+    impl Succession for Pick {
+        fn is_pick(&self) -> bool {
+            true
+        }
+        fn begin_handover(&self) -> Box<dyn Send> {
+            Box::new(())
+        }
+    }
 
     type DualPhaseWork = Box<
         dyn FnOnce(
@@ -1498,7 +1514,7 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
     )]);
     let settings = proving_ground_settings(&proving_ground, base_settings);
     let allowed_url = proving_ground.url("1.navigation.test", "/");
-    let unlisted_url = proving_ground.url("1.access.test", "/");
+    let unlisted_url = proving_ground.url("1.access.test", "/consistency/1");
     let run_id = "run-resume-approval-widening";
     let manifest = json!({
         "version": "0.1",
@@ -1528,6 +1544,12 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
         let rt = live_runtime();
         rt.block_on(async {
             let (network, dialer) = transport::in_memory();
+            let socket = env.home().join("approval-daemon.sock");
+            let (listener, _) = Network::InMemory(network)
+                .listen(&socket)
+                .expect("invariant: an in-memory listener");
+            let shutdown = CancellationToken::new();
+            let shutdown_driver = shutdown.clone();
             let deps = pg_dependencies(env.home(), &cache, Clock::system());
             let driver = async {
                 let connect_cli = || async {
@@ -1546,6 +1568,7 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
                             HELLO,
                             serde_json::to_value(
                                 Hello::needing(Product::Collie)
+                                    .token(APPROVAL_DAEMON_TOKEN)
                                     .surface(Surface::Cli)
                                     .params(),
                             )
@@ -1560,10 +1583,32 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
                 tokio::time::timeout(Duration::from_secs(90), work(recipe_rpc, person_rpc))
                     .await
                     .expect("real browser approval phase timed out");
+                shutdown_driver.cancel();
             };
-            let (ended, ()) =
-                tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
-            assert!(ended.is_ok(), "engine exited with error: {ended:?}");
+            let options = DaemonOptions {
+                token: APPROVAL_DAEMON_TOKEN.to_owned(),
+                endpoint: DaemonEndpoint::Unix(socket),
+                pid: 1,
+                idle_timeout: Duration::from_secs(60),
+                keep_alive: false,
+                holds: Holds::new(),
+                succession: Arc::new(Pick),
+                drain: Drain {
+                    asked: Some(shutdown),
+                    grace: Duration::from_secs(5),
+                },
+                install: None,
+                ops: Ops::default(),
+                websocket: None,
+                accounts: None,
+                live_view: None,
+                http_listener: None,
+            };
+            let (ended, ()) = tokio::join!(eng.run_daemon(listener, deps, options), driver);
+            assert!(
+                matches!(ended, DaemonEnd::Drained | DaemonEnd::Idle),
+                "daemon ended unexpectedly: {ended:?}"
+            );
         });
     };
 
@@ -1697,7 +1742,7 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
                     "resumed Recipe bound Session must raise approval_requested: {nav_approval}"
                 );
                 assert_eq!(
-                    nav_approval["details"]["domain"],
+                    nav_approval["details"]["target_domain"],
                     json!("access.test"),
                     "approval must name unlisted domain: {nav_approval}"
                 );
@@ -2009,12 +2054,12 @@ fn resumed_profile_directory_session_reopens_in_place_and_fails_closed_when_unav
                     "locked profile_directory must fail closed on new_page: {page}"
                 );
                 let get_c = rpc
-                    .call("session.get_cookies", json!({ "session_id": sid_p3 }))
+                    .call("session.cookies", json!({ "session_id": sid_p3 }))
                     .await;
                 assert_eq!(
                     get_c["error"]["data"]["code"],
                     json!("profile_directory_in_use"),
-                    "locked profile_directory must fail closed on get_cookies: {get_c}"
+                    "locked profile_directory must fail closed on session.cookies: {get_c}"
                 );
                 let add_c = rpc
                     .call(
@@ -2068,12 +2113,12 @@ fn resumed_profile_directory_session_reopens_in_place_and_fails_closed_when_unav
                     "missing profile_directory must fail closed with InvalidParams on new_page: {page}"
                 );
                 let get_c = rpc
-                    .call("session.get_cookies", json!({ "session_id": sid_p4 }))
+                    .call("session.cookies", json!({ "session_id": sid_p4 }))
                     .await;
                 assert_eq!(
                     get_c["error"]["code"],
                     json!(-32602),
-                    "missing profile_directory must fail closed on get_cookies: {get_c}"
+                    "missing profile_directory must fail closed on session.cookies: {get_c}"
                 );
 
                 let finished = rpc.call("run.finish", json!({ "run_id": run_id })).await;

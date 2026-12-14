@@ -7,6 +7,7 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -14,8 +15,12 @@ use goodfetch_protocol::catalog::Product;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use super::peak::RssMetric;
 use super::platform::Platform;
 use super::scenario::Scenario;
+
+/// One resident-memory ceiling covers exactly this group of trials.
+pub(crate) type Key = (Product, Platform, Scenario);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +73,32 @@ pub(crate) struct Peak {
     /// Human-readable disclosure of invalid samples encountered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) invalid_sample_reason: Option<String>,
+}
+
+impl Peak {
+    pub(crate) fn key(&self) -> Key {
+        (self.product, self.platform, self.scenario)
+    }
+
+    fn is_linux_pss(&self) -> bool {
+        matches!(self.platform, Platform::LinuxX64 | Platform::LinuxArm64)
+            && self.metric.as_deref() == Some(RssMetric::SumPss.as_str())
+    }
+}
+
+/// Compare like measurements within a ceiling (ADR 0071). A rootless
+/// probe can report a fallback collection path while still measuring
+/// tree PSS. Only the metric that supplied `bytes` determines eligibility.
+/// Without PSS, keep the existing fallback and unlabelled readings.
+pub(crate) fn primary(peaks: &[Peak]) -> impl Iterator<Item = &Peak> {
+    let with_pss: BTreeSet<_> = peaks
+        .iter()
+        .filter(|peak| peak.is_linux_pss())
+        .map(Peak::key)
+        .collect();
+    peaks
+        .iter()
+        .filter(move |peak| peak.is_linux_pss() || !with_pss.contains(&peak.key()))
 }
 
 pub(crate) fn read(path: &Path) -> Result<Vec<Peak>> {

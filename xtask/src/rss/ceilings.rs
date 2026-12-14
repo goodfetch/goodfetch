@@ -16,7 +16,7 @@ use goodfetch_protocol::catalog::Product;
 
 use crate::check::Finding;
 
-use super::peaks::{Peak, parse_name};
+use super::peaks::{Key, Peak, parse_name, primary};
 use super::platform::Platform;
 use super::scenario::Scenario;
 
@@ -24,9 +24,6 @@ const MIB: u64 = 1024 * 1024;
 
 /// ADR 0071: a ceiling is proposed from 20 runs.
 pub(crate) const RUNS: usize = 20;
-
-/// The key of a ceiling and of the peaks it holds.
-pub(crate) type Key = (Product, Platform, Scenario);
 
 /// The committed ceilings, in bytes.
 pub(crate) struct Ceilings {
@@ -70,10 +67,8 @@ pub(crate) fn read(path: &Path) -> Result<Option<Ceilings>> {
 /// for each one with fewer than [`RUNS`] runs.
 pub(crate) fn propose(peaks: &[Peak]) -> (String, Vec<Finding>) {
     let mut runs: BTreeMap<Key, Vec<u64>> = BTreeMap::new();
-    for peak in peaks {
-        runs.entry((peak.product, peak.platform, peak.scenario))
-            .or_default()
-            .push(peak.bytes);
+    for peak in primary(peaks) {
+        runs.entry(peak.key()).or_default().push(peak.bytes);
     }
     let findings: Vec<Finding> = runs
         .iter()

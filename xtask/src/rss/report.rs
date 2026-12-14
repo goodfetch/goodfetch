@@ -18,7 +18,7 @@ use quick_xml::escape::escape;
 use crate::perf::{Figure, Figures, Recorded};
 
 use super::ceilings::{self, Ceilings};
-use super::peaks::Peak;
+use super::peaks::{Peak, primary};
 use super::platform::Platform;
 use super::scenario::Scenario;
 
@@ -74,13 +74,16 @@ impl Row {
 /// samples can set the kernel high-water mark on a different run.
 pub(crate) fn rows(peaks: &[Peak], ceilings: Option<&Ceilings>) -> Vec<Row> {
     let mut highest = BTreeMap::new();
-    for peak in peaks {
-        let key = (peak.product, peak.platform, peak.scenario);
-        let (primary, max_cgroup) = highest.entry(key).or_insert((peak, None));
-        if peak.bytes > primary.bytes {
-            *primary = peak;
+    for peak in primary(peaks) {
+        let (current, _) = highest.entry(peak.key()).or_insert((peak, None));
+        if peak.bytes > current.bytes {
+            *current = peak;
         }
-        *max_cgroup = (*max_cgroup).max(peak.cgroup_peak_bytes);
+    }
+    for peak in peaks {
+        if let Some((_, max_cgroup)) = highest.get_mut(&peak.key()) {
+            *max_cgroup = (*max_cgroup).max(peak.cgroup_peak_bytes);
+        }
     }
     highest
         .into_iter()

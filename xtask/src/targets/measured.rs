@@ -298,10 +298,9 @@ fn write_ups(text: &str, targets: &[&str]) -> Result<BTreeMap<(String, Product),
 }
 
 impl Measured {
-    /// The peaks of `scenario` on `product`, in bytes.
+    /// The peaks eligible for the target median of `scenario` on `product`.
     pub(crate) fn peaks(&self, scenario: Scenario, product: Product) -> Vec<u64> {
-        self.peaks
-            .iter()
+        peaks::primary(&self.peaks)
             .filter(|peak| peak.product == product && peak.scenario == scenario)
             .map(|peak| peak.bytes)
             .collect()
@@ -327,10 +326,9 @@ impl Measured {
             .collect()
     }
 
-    /// Metric labels recorded for `scenario` on `product` (e.g. `sum_pss`).
+    /// Metric labels for the readings that supply the target median.
     pub(crate) fn metrics(&self, scenario: Scenario, product: Product) -> Vec<&str> {
-        self.peaks
-            .iter()
+        peaks::primary(&self.peaks)
             .filter(|peak| peak.product == product && peak.scenario == scenario)
             .filter_map(|peak| peak.metric.as_deref())
             .collect()
@@ -599,6 +597,44 @@ mod tests {
         with_warmup["warmup_iterations_discarded"] = json!(6);
 
         assert_target_figures(&with_warmup.to_string());
+    }
+
+    #[test]
+    fn mixed_linux_trials_keep_pss_for_the_target_and_disclose_all_fallbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let peaks = r#"{"product":"foxhound","platform":"linux-arm64","scenario":"crawl-1000","bytes":100663296,"metric":"cgroup_memory_peak","fallback_metric":"cgroup_memory_peak","fallback_reason":"no live sample","invalid_samples":1}
+{"product":"foxhound","platform":"linux-arm64","scenario":"crawl-1000","bytes":16777216,"metric":"sum_pss","fallback_metric":"sum_pss","fallback_reason":"no delegated cgroup"}
+{"product":"foxhound","platform":"linux-arm64","scenario":"crawl-1000","bytes":12582912,"metric":"sum_pss"}
+"#;
+        std::fs::write(dir.path().join(PEAKS), peaks).unwrap();
+
+        let measured = read(
+            dir.path(),
+            &dir.path().join("absent-spider.json"),
+            &dir.path().join("absent-gaps.toml"),
+            &[],
+        )
+        .unwrap();
+
+        assert_eq!(
+            measured.peaks(Scenario::Crawl1000, Product::Foxhound),
+            [16_777_216, 12_582_912]
+        );
+        assert_eq!(
+            measured.metrics(Scenario::Crawl1000, Product::Foxhound),
+            ["sum_pss", "sum_pss"]
+        );
+        assert_eq!(
+            measured.fallback_disclosures(Scenario::Crawl1000, Product::Foxhound),
+            [
+                ("cgroup_memory_peak", Some("no live sample")),
+                ("sum_pss", Some("no delegated cgroup")),
+            ]
+        );
+        assert_eq!(
+            measured.invalid_samples(Scenario::Crawl1000, Product::Foxhound),
+            1
+        );
     }
 
     #[test]

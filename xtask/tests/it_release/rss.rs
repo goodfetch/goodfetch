@@ -315,6 +315,139 @@ fn the_check_gates_on_tree_pss_and_reports_the_highest_cgroup_peak_across_runs(
     );
 }
 
+fn pss_trial() -> String {
+    let trial = serde_json::json!({
+        "product": "collie", "platform": "linux-x64", "scenario": "idle-attached-engine",
+        "metric": "sum_pss", "bytes": 16 * MIB, "cgroup_peak_bytes": 20 * MIB,
+    });
+    format!("{trial}\n")
+}
+
+fn cgroup_trial(product: &str, platform: &str, scenario: &str) -> String {
+    let trial = serde_json::json!({
+        "product": product, "platform": platform, "scenario": scenario,
+        "metric": "cgroup_memory_peak", "bytes": 96 * MIB, "cgroup_peak_bytes": 96 * MIB,
+        "fallback_metric": "cgroup_memory_peak", "fallback_reason": "no live sample",
+        "invalid_samples": 1,
+    });
+    format!("{trial}\n")
+}
+
+#[rstest]
+#[case::pss_first(false)]
+#[case::fallback_first(true)]
+fn mixed_linux_trials_check_and_record_pss_while_disclosing_the_kernel_peak(
+    #[case] fallback_first: bool,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(CEILINGS, b"[collie.linux-x64]\nidle-attached-engine = 16\n");
+    let mut peaks = [
+        pss_trial(),
+        cgroup_trial("collie", "linux-x64", "idle-attached-engine"),
+    ];
+    if fallback_first {
+        peaks.reverse();
+    }
+    write_peaks(&workspace, &peaks);
+
+    let outcome = check(&workspace);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let summary = outcome.stdout;
+    assert!(
+        summary.contains("| 16.00 MiB | 16.00 MiB | under |"),
+        "{summary}"
+    );
+    assert!(summary.contains("metric=`sum_pss`"), "{summary}");
+    assert!(summary.contains("max-cgroup-peak=96.00 MiB"), "{summary}");
+    let junit = workspace.read_text("target/junit/rss.xml");
+    assert!(
+        junit.contains(r#"name="metric" value="sum_pss""#),
+        "{junit}"
+    );
+    assert!(
+        junit.contains(r#"name="cgroup-peak-bytes" value="20971520""#),
+        "{junit}"
+    );
+    assert!(
+        junit.contains(r#"name="max-cgroup-peak-bytes" value="100663296""#),
+        "{junit}"
+    );
+    let figures: serde_json::Value =
+        serde_json::from_str(&workspace.read_text("target/junit/rss/perf-figures.json")).unwrap();
+    assert_eq!(figures["figures"][0]["value"], 16_777_216);
+}
+
+#[rstest]
+#[case::product("foxhound", "linux-x64", "idle-attached-engine")]
+#[case::platform("collie", "linux-arm64", "idle-attached-engine")]
+#[case::scenario("collie", "linux-x64", "idle-daemon")]
+fn mixed_linux_trials_keep_the_fallback_for_a_different_ceiling(
+    #[case] product: &str,
+    #[case] platform: &str,
+    #[case] scenario: &str,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write(
+        CEILINGS,
+        format!("[{product}.{platform}]\n{scenario} = 16\n").as_bytes(),
+    );
+    write_peaks(
+        &workspace,
+        &[pss_trial(), cgroup_trial(product, platform, scenario)],
+    );
+
+    let outcome = check(&workspace);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "rss-ceiling",
+            &format!("{product} {scenario} {platform}")
+        )]
+    );
+    assert!(outcome.stdout.contains("fallback=`cgroup_memory_peak`"));
+}
+
+#[rstest]
+#[case::pss_and_fallback(20, 1, "idle-attached-engine = 24")]
+#[case::only_fallback(0, 20, "idle-attached-engine = 144")]
+fn mixed_linux_trials_propose_from_the_available_metric(
+    #[case] pss: usize,
+    #[case] fallback: usize,
+    #[case] proposed: &str,
+) {
+    let workspace = Workspace::from_fixture("empty");
+    let mut peaks = vec![cgroup_trial("collie", "linux-x64", "idle-attached-engine"); fallback];
+    peaks.extend(vec![pss_trial(); pss]);
+    write_peaks(&workspace, &peaks);
+
+    let outcome = workspace.xtask(&["rss", "propose", "--peaks", "target/rss/peaks.jsonl"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        outcome.stdout.lines().any(|line| line == proposed),
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn mixed_linux_trials_need_twenty_pss_readings_before_proposing_a_pss_ceiling() {
+    let workspace = Workspace::from_fixture("empty");
+    let mut peaks = vec![pss_trial(); 19];
+    peaks.push(cgroup_trial("collie", "linux-x64", "idle-attached-engine"));
+    write_peaks(&workspace, &peaks);
+
+    let outcome = workspace.xtask(&["rss", "propose", "--peaks", "target/rss/peaks.jsonl"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("rss-runs", "collie idle-attached-engine linux-x64")]
+    );
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+}
+
 /// Collie's 20 runs on macOS arm64, the highest 3,500,000 bytes and not the
 /// last.
 const COLLIE_RUNS: [u64; 20] = [

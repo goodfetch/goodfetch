@@ -589,3 +589,35 @@ fn live_register_tiers_affine_scaling_and_websocket_rows() {
         );
     }
 }
+
+/// The live `ci/quality-register.toml` defines all six dedicated
+/// `E1.*.http_rpc` telemetry rows for B3 HTTP RPC Valgrind cells (`#4056`).
+#[rstest::rstest]
+#[case::instructions("E1.instructions.http_rpc")]
+#[case::instructions_large("E1.instructions_large.http_rpc")]
+#[case::allocations("E1.allocations.http_rpc")]
+#[case::allocations_large("E1.allocations_large.http_rpc")]
+#[case::bytes_allocated("E1.bytes_allocated.http_rpc")]
+#[case::bytes_allocated_large("E1.bytes_allocated_large.http_rpc")]
+fn live_register_defines_dedicated_http_rpc_rows(#[case] id: &str) {
+    let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let text = std::fs::read_to_string(repository.join(MANIFEST)).unwrap();
+    let parsed: toml::Table = toml::from_str(&text).unwrap();
+    let rows = parsed["row"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|row| row.get("id").and_then(toml::Value::as_str) == Some(id))
+        .unwrap_or_else(|| panic!("missing dedicated HTTP RPC row {id}"));
+    assert_eq!(
+        row.get("tier").and_then(toml::Value::as_str),
+        Some("telemetry"),
+        "{id} must be telemetry pre-0.1.0"
+    );
+    assert_eq!(
+        row.get("runs_at").and_then(toml::Value::as_str),
+        Some("counts_deep"),
+        "{id} must run at counts_deep"
+    );
+}

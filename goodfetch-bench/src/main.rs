@@ -720,12 +720,18 @@ struct Baseline0Args {
     /// Optional full Baseline 0 JSON report output path.
     #[arg(long)]
     json: Option<PathBuf>,
-    /// Optional shipped `Base` executable verified via `--build-info-json` (`#4790`).
+    /// Optional shipped Foxhound `Base` executable verified via `--build-info-json` (`#4179`, `#4790`).
     #[arg(long)]
-    base_bin: Option<PathBuf>,
-    /// Optional shipped `Peak` executable verified via `--build-info-json` (`#4790`).
+    foxhound_base_bin: Option<PathBuf>,
+    /// Optional shipped Foxhound `Peak` executable verified via `--build-info-json` (`#4179`, `#4790`).
     #[arg(long)]
-    peak_bin: Option<PathBuf>,
+    foxhound_peak_bin: Option<PathBuf>,
+    /// Optional shipped Collie `Base` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    #[arg(long)]
+    collie_base_bin: Option<PathBuf>,
+    /// Optional shipped Collie `Peak` executable verified via `--build-info-json` (`#4179`, `#4790`).
+    #[arg(long)]
+    collie_peak_bin: Option<PathBuf>,
     /// Layer 3 adapter lifecycle (`cold` or `warm`; default: `warm`).
     #[arg(long, default_value = "warm")]
     lifecycle: String,
@@ -885,8 +891,13 @@ fn run_baseline_0_cli(args: Baseline0Args) -> ExitCode {
         checkpoint_out: args.checkpoint_out,
         brief_out: args.brief_out,
         json_out: args.json,
-        base_bin: args.base_bin,
-        peak_bin: args.peak_bin,
+        foxhound_base_bin: args.foxhound_base_bin,
+        foxhound_peak_bin: args.foxhound_peak_bin,
+        collie_base_bin: args.collie_base_bin,
+        collie_peak_bin: args.collie_peak_bin,
+        registry_dir: None,
+        workspace_root: None,
+        proving_ground_bin: None,
         lifecycle,
         aa_evidence: None,
         planned_claims: None,
@@ -991,6 +1002,7 @@ fn run_compare_cli(args: CompareArgs) -> ExitCode {
         campaign: args.campaign,
         tier: args.tier,
         competitors: args.competitors,
+        exclude_competitors: Vec::new(),
         scenarios: args.scenarios,
         blocks,
         warmup_iterations: args.warmup,
@@ -1591,6 +1603,42 @@ mod tests {
         };
         assert_eq!(args.base_bin, Some(PathBuf::from("/tmp/goodfetch-base")));
         assert_eq!(args.peak_bin, Some(PathBuf::from("/tmp/goodfetch-peak")));
+    }
+
+    #[test]
+    fn baseline_0_cli_parses_split_foxhound_and_collie_shipped_binaries() {
+        let cli = Cli::try_parse_from([
+            "goodfetch-bench",
+            "baseline-0",
+            "--foxhound-base-bin",
+            "/tmp/foxhound-base",
+            "--foxhound-peak-bin",
+            "/tmp/foxhound-peak",
+            "--collie-base-bin",
+            "/tmp/collie-base",
+            "--collie-peak-bin",
+            "/tmp/collie-peak",
+        ])
+        .expect("baseline-0 split per-product shipped binary flags must parse");
+        let Command::Baseline0(args) = cli.command else {
+            panic!("expected Baseline0 subcommand");
+        };
+        assert_eq!(
+            args.foxhound_base_bin,
+            Some(PathBuf::from("/tmp/foxhound-base"))
+        );
+        assert_eq!(
+            args.foxhound_peak_bin,
+            Some(PathBuf::from("/tmp/foxhound-peak"))
+        );
+        assert_eq!(
+            args.collie_base_bin,
+            Some(PathBuf::from("/tmp/collie-base"))
+        );
+        assert_eq!(
+            args.collie_peak_bin,
+            Some(PathBuf::from("/tmp/collie-peak"))
+        );
     }
 
     #[test]

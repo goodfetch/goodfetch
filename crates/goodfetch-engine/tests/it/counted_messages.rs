@@ -12,7 +12,8 @@ use rstest::rstest;
 use serde_json::Value;
 
 use crate::message_scenario::{
-    self as scenario, BODY_CHUNKS, Carriage, Logs, Plant, Sent, Traffic,
+    self as scenario, BODY_CHUNKS, Carriage, LARGE_PARAMS, Logs, MESSAGES, NO_MESSAGES, Plant,
+    SMALL_PARAMS, Sent, Traffic,
 };
 
 const TRAFFIC: Traffic = Traffic {
@@ -119,7 +120,7 @@ fn each_decode_of_a_requests_params_is_counted(
 /// per streamed SSE event, and a plant adds one unit per call.
 #[test]
 fn http_rpc_requests_are_read_without_a_copy_decoded_once_and_encoded_once() {
-    let http_calls = u64::try_from(TRAFFIC.small + TRAFFIC.large + 2 * TRAFFIC.plugin + 2).unwrap();
+    let http_calls = u64::try_from(TRAFFIC.http_rpc_requests()).unwrap();
     let (copies, encodes, decodes, sent) = run(Carriage::HttpRpc, Logs::Off, None);
     let (copies_planted, _, _, _) = run(Carriage::HttpRpc, Logs::Off, Some(Row::MessageDeepCopies));
     let (_, encodes_planted, _, _) = run(Carriage::HttpRpc, Logs::Off, Some(Row::MessageEncodes));
@@ -137,6 +138,45 @@ fn http_rpc_requests_are_read_without_a_copy_decoded_once_and_encoded_once() {
     assert_eq!(copies_planted - copies, http_calls);
     assert_eq!(encodes_planted - encodes, http_calls);
     assert_eq!(decodes_planted - decodes, http_calls);
+}
+
+/// B3's Valgrind `*_http_rpc` scenarios (`small_params_http_rpc` and
+/// `large_params_http_rpc`) must each dispatch exactly `MESSAGES` (100) more
+/// HTTP RPC requests than `no_messages_http_rpc`, matching `B3.valgrind.units`
+/// and the stdio/WebSocket scenarios (#4056).
+#[rstest]
+#[case::small_params(SMALL_PARAMS)]
+#[case::large_params(LARGE_PARAMS)]
+fn http_rpc_valgrind_scenarios_dispatch_exact_message_delta(#[case] traffic: Traffic) {
+    let run_traffic = |workload: Traffic| {
+        let home = tempfile::tempdir().unwrap();
+        let metrics = Metrics::none();
+        let work = metrics.counted_work().clone();
+        let sent = scenario::run(
+            workload,
+            Logs::Off,
+            Carriage::HttpRpc,
+            metrics,
+            None,
+            home.path(),
+        );
+        (sent.outgoing, work.read(Row::MessageDecodes))
+    };
+
+    let (base_outgoing, base_decodes) = run_traffic(NO_MESSAGES);
+    let (outgoing, decodes) = run_traffic(traffic);
+    let expected_delta = u64::try_from(MESSAGES).unwrap();
+
+    assert_eq!(
+        outgoing - base_outgoing,
+        MESSAGES,
+        "HTTP RPC outgoing delta must equal B3.valgrind.units ({MESSAGES})"
+    );
+    assert_eq!(
+        decodes - base_decodes,
+        expected_delta,
+        "HTTP RPC decode delta must equal B3.valgrind.units ({MESSAGES})"
+    );
 }
 
 /// A local Daemon served over a real Unix domain socket (or loopback TCP on

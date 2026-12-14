@@ -395,6 +395,7 @@ fn a_valgrind_counter_whose_row_the_register_lacks_fails_naming_it() {
         vec![
             finding("counter-without-row", "E1.instructions"),
             finding("counter-without-row", "E1.instructions.websocket"),
+            finding("counter-without-row", "E1.instructions.http_rpc"),
         ],
         "{}\n{}",
         outcome.stdout,
@@ -463,6 +464,12 @@ fn b3_register() -> String {
         ("E1.allocations_large.websocket", "5000"),
         ("E1.bytes_allocated.websocket", "1000"),
         ("E1.bytes_allocated_large.websocket", "5000"),
+        ("E1.instructions.http_rpc", "1000"),
+        ("E1.instructions_large.http_rpc", "5000"),
+        ("E1.allocations.http_rpc", "1000"),
+        ("E1.allocations_large.http_rpc", "5000"),
+        ("E1.bytes_allocated.http_rpc", "1000"),
+        ("E1.bytes_allocated_large.http_rpc", "5000"),
     ] {
         out.push_str(&row_toml(
             id,
@@ -598,7 +605,7 @@ fn a_b3_benchmark_that_counts_a_not_run_row_fails_its_row() {
 /// and each scenario `per_message` over it per message of a hundred.
 fn summaries(bench: &str, metrics: &[&str], small: u64, large: u64) -> String {
     let mut lines = Vec::new();
-    for suffix in ["", "_log_off", "_websocket"] {
+    for suffix in ["", "_log_off", "_websocket", "_http_rpc"] {
         for (id, per_message) in [
             ("no_messages", 0),
             ("small_params", small),
@@ -662,6 +669,9 @@ fn valgrind_workspace(script: &str) -> (Workspace, std::path::PathBuf) {
         "E1.instructions.websocket",
         "E1.allocations.websocket",
         "E1.bytes_allocated.websocket",
+        "E1.instructions.http_rpc",
+        "E1.allocations.http_rpc",
+        "E1.bytes_allocated.http_rpc",
     ]
 )]
 #[case::large_over_its_tolerance(
@@ -675,6 +685,9 @@ fn valgrind_workspace(script: &str) -> (Workspace, std::path::PathBuf) {
         "E1.instructions_large.websocket",
         "E1.allocations_large.websocket",
         "E1.bytes_allocated_large.websocket",
+        "E1.instructions_large.http_rpc",
+        "E1.allocations_large.http_rpc",
+        "E1.bytes_allocated_large.http_rpc",
     ]
 )]
 fn a_valgrind_row_is_read_from_its_benchmark_within_its_tolerance(
@@ -704,8 +717,34 @@ fn a_valgrind_row_is_read_from_its_benchmark_within_its_tolerance(
         outcome.stdout
     );
     assert!(
+        outcome
+            .stdout
+            .contains("E1.instructions.http_rpc [http_rpc]: "),
+        "{}",
+        outcome.stdout
+    );
+    assert!(
         !outcome.stdout.contains("E1.instructions [websocket]: "),
         "stdio row must not be evaluated against websocket cell:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome.stdout.contains("E1.instructions [http_rpc]: "),
+        "stdio row must not be evaluated against http_rpc cell:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome
+            .stdout
+            .contains("E1.instructions.websocket [http_rpc]: "),
+        "websocket row must not be evaluated against http_rpc cell:\n{}",
+        outcome.stdout
+    );
+    assert!(
+        !outcome
+            .stdout
+            .contains("E1.instructions.http_rpc [websocket]: "),
+        "http_rpc row must not be evaluated against websocket cell:\n{}",
         outcome.stdout
     );
     let mut found = outcome.findings();
@@ -2447,8 +2486,50 @@ fn dedicated_websocket_ceilings_are_checked_independently_from_stdio() {
     found.dedup();
     assert_eq!(
         found,
-        vec![finding("over-limit", "E1.instructions")],
-        "only stdio E1.instructions should fail when websocket ceiling is 2000:\n{}",
+        vec![
+            finding("over-limit", "E1.instructions"),
+            finding("over-limit", "E1.instructions.http_rpc"),
+        ],
+        "only stdio and http_rpc E1.instructions should fail when websocket ceiling is 2000:\n{}",
+        outcome.stdout
+    );
+}
+
+/// Dedicated `E1.*.http_rpc` rows hold the `http_rpc` cell to its own
+/// ceiling independently from `stdio` (`default`, `log_off`) and `websocket`.
+#[test]
+fn dedicated_http_rpc_ceilings_are_checked_independently_from_stdio_and_websocket() {
+    let (workspace, cargo) = valgrind_workspace(&stand_in_cargo(1500, 5000, 0));
+    let base = b3_register();
+    let register = base.replace(
+        "id = \"E1.instructions.http_rpc\"\npath = \"E1\"\nfamily = \"B3\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"enforced\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { text = \"1.10 × the figure after #1577 (ADR 0134)\" }\ntoday = { value = 1000 }",
+        "id = \"E1.instructions.http_rpc\"\npath = \"E1\"\nfamily = \"B3\"\nunit = \"units\"\nmetric = \"test metric\"\ntier = \"enforced\"\nruns_at = \"counts_fast\"\nscaling = \"marginal_slope\"\ncontract = { text = \"1.10 × the figure after #1577 (ADR 0134)\" }\ntoday = { value = 2000 }",
+    );
+    assert_ne!(register, base, "replacement must update http_rpc ceiling");
+    workspace.write(MANIFEST, register.as_bytes());
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "counts",
+            "--family",
+            "B3",
+            "--valgrind",
+            "--row",
+            "E1.instructions",
+        ],
+        &[("CARGO", cargo.as_os_str())],
+    );
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    let mut found = outcome.findings();
+    found.dedup();
+    assert_eq!(
+        found,
+        vec![
+            finding("over-limit", "E1.instructions"),
+            finding("over-limit", "E1.instructions.websocket"),
+        ],
+        "only stdio and websocket E1.instructions should fail when http_rpc ceiling is 2000:\n{}",
         outcome.stdout
     );
 }

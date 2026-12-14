@@ -116,6 +116,20 @@ fn plan_session_cores(
     )
 }
 
+/// Acquires the exclusive host lock at `lock_path` (or the default quiet-share
+/// lock path when omitted).
+///
+/// # Errors
+///
+/// Returns [`MicroError::Host`] on lock contention or lock-file I/O failure.
+pub fn acquire_host_lock(
+    lock_path: Option<&Path>,
+    owner_label: &str,
+) -> Result<HostLockGuard, MicroError> {
+    let resolved = lock_path.map_or_else(HostLockManager::default_lock_path, Path::to_path_buf);
+    Ok(HostLockManager::acquire(&resolved, owner_label)?)
+}
+
 /// Acquires the exclusive host lock (for timed blocks), evaluates quiet-host
 /// gates, and constructs a validated [`HostIdentity`].
 ///
@@ -131,10 +145,7 @@ pub fn open_host_session(
     backend: &dyn HostBackend,
 ) -> Result<ActiveHostSession, MicroError> {
     let lock = if params.requires_timed_gate && !params.lock_already_held {
-        let lock_path = params
-            .lock_path
-            .map_or_else(HostLockManager::default_lock_path, Path::to_path_buf);
-        Some(HostLockManager::acquire(&lock_path, params.lock_label)?)
+        Some(acquire_host_lock(params.lock_path, params.lock_label)?)
     } else {
         None
     };

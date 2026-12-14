@@ -9,10 +9,6 @@
 //! site. Each test has its own Goodfetch home, Proving ground and Browser
 //! cache (ADRs 0059 and 0094).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test reads the Run trace and page body files on its own thread, never an async worker"
 )]
@@ -355,7 +351,7 @@ fn cancelled(exchange: &mut Exchange, listener: i64, page: &str, url: &str) -> (
 /// the browser's error, the WebSocket with its frames and close, and the
 /// document's `domcontentloaded` and `load`; a listener whose call is
 /// cancelled no longer fires.
-/// Covers: story:5-48, operation:page.on, event:page.request, event:page.request_finished, event:page.request_failed, event:page.response, event:page.web_socket, event:web_socket.frame_sent, event:web_socket.frame_received, event:web_socket.close, event:page.load, event:page.dom_content_loaded
+/// Covers: `story:5-48`, `operation:page.on`, `event:page.request`, `event:page.request_finished`, `event:page.request_failed`, `event:page.response`, `event:page.web_socket`, `event:web_socket.frame_sent`, `event:web_socket.frame_received`, `event:web_socket.close`, `event:page.load`, `event:page.dom_content_loaded`
 #[test]
 fn a_pages_network_and_load_events_carry_their_data_and_a_cancelled_listener_no_longer_fires() {
     let env = TestEnv::new();
@@ -466,7 +462,7 @@ fn a_pages_network_and_load_events_carry_their_data_and_a_cancelled_listener_no_
 /// exception it did not catch its name, message and stack; a listener
 /// armed after the page wrote to its console gets none of what it wrote
 /// before (ADR 0081: armed when called).
-/// Covers: story:5-48, operation:page.on, event:page.console, event:page.page_error
+/// Covers: `story:5-48`, `operation:page.on`, `event:page.console`, `event:page.page_error`
 #[test]
 fn console_messages_and_uncaught_exceptions_carry_their_data_from_when_a_listener_is_armed() {
     let env = TestEnv::new();
@@ -536,7 +532,7 @@ fn body_of(handle: &Value) -> Vec<u8> {
 
 /// A response a `page.wait_for_request_finished` waiter answered keeps its
 /// whole body, even once the page navigated away (ADR 0085).
-/// Covers: story:5-46, operation:response.body, operation:page.wait_for_request_finished
+/// Covers: `story:5-46`, `operation:response.body`, `operation:page.wait_for_request_finished`
 #[test]
 fn a_body_a_finished_waiter_answered_reads_whole_once_the_page_navigated_away() {
     let env = TestEnv::new();
@@ -572,7 +568,7 @@ fn a_body_a_finished_waiter_answered_reads_whole_once_the_page_navigated_away() 
 
 /// A response no waiter kept has its body read on demand while the browser
 /// holds it (ADR 0085).
-/// Covers: story:5-46, operation:response.body
+/// Covers: `story:5-46`, `operation:response.body`
 #[test]
 fn a_body_no_waiter_kept_reads_on_demand_while_the_browser_holds_it() {
     let env = TestEnv::new();
@@ -600,7 +596,7 @@ fn a_body_no_waiter_kept_reads_on_demand_while_the_browser_holds_it() {
 /// keeps its served `Shift_JIS` bytes, a binary body keeps its exact bytes,
 /// and a gzip-encoded body comes back content-decoded (ADRs 0118 and 0119,
 /// issue #2919).
-/// Covers: story:5-46, operation:response.body, operation:page.wait_for_response, operation:page.wait_for_request_finished
+/// Covers: `story:5-46`, `operation:response.body`, `operation:page.wait_for_response`, `operation:page.wait_for_request_finished`
 #[test]
 fn a_response_body_keeps_wire_bytes_for_legacy_charset_binary_and_gzip() {
     const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
@@ -712,7 +708,7 @@ fn a_response_body_keeps_wire_bytes_for_legacy_charset_binary_and_gzip() {
 /// Once the browser dropped a body no waiter kept, as after the next
 /// navigation, `response.body` raises `body_unavailable`, whose fix names
 /// the waiter that would have kept it (ADR 0085).
-/// Covers: story:5-46, operation:response.body, error:body_unavailable
+/// Covers: `story:5-46`, `operation:response.body`, `error:body_unavailable`
 #[test]
 fn a_body_the_browser_dropped_raises_body_unavailable_naming_the_waiter() {
     let env = TestEnv::new();
@@ -746,7 +742,7 @@ fn a_body_the_browser_dropped_raises_body_unavailable_naming_the_waiter() {
 
 /// A body cut mid-transfer raises `response_truncated`, never returned as
 /// whole (ADR 0118).
-/// Covers: operation:response.body, error:response_truncated
+/// Covers: `operation:response.body`, `error:response_truncated`
 #[test]
 fn a_body_cut_mid_transfer_raises_response_truncated() {
     let env = TestEnv::new();
@@ -793,7 +789,7 @@ const COPIES: usize = 10;
 /// `cut_though_finished` where the pinned Chromium's interception loses
 /// the failure of such loads, so both raise `response_truncated` every
 /// time (#1732).
-/// Covers: story:5-29, story:5-45, operation:page.goto, operation:page.request, operation:response.body, error:response_truncated
+/// Covers: `story:5-29`, `story:5-45`, `operation:page.goto`, `operation:page.request`, `operation:response.body`, `error:response_truncated`
 #[test]
 fn a_body_cut_once_the_browser_read_it_raises_response_truncated_every_time() {
     let env = TestEnv::new();
@@ -833,7 +829,7 @@ fn a_body_cut_once_the_browser_read_it_raises_response_truncated_every_time() {
 /// `response_limit_exceeded` naming the URL, the setting and its value,
 /// for a kept body as for one read on demand; under the default limit the
 /// same bodies read whole, as the test above shows.
-/// Covers: operation:response.body, error:response_limit_exceeded, setting:network.max_body_size
+/// Covers: `operation:response.body`, `error:response_limit_exceeded`, `setting:network.max_body_size`
 #[test]
 fn a_body_past_network_max_body_size_raises_response_limit_exceeded() {
     let env = TestEnv::new();
@@ -896,7 +892,7 @@ fn request_log(env: &TestEnv, run_id: &str) -> Vec<Value> {
 /// browser's error as Playwright's `request.failure()` gives it, the
 /// blocked one also its Error code, which the Run trace records since no
 /// call waited on it; a finished request carries no failure.
-/// Covers: story:4-3, story:5-48, operation:page.on, event:page.request_failed, event:page.request_finished, error:egress_refused
+/// Covers: `story:4-3`, `story:5-48`, `operation:page.on`, `event:page.request_failed`, `event:page.request_finished`, `error:egress_refused`
 #[test]
 fn a_blocked_an_aborted_and_a_failed_request_each_fail_as_playwright_reports_them() {
     let env = TestEnv::new();
@@ -986,7 +982,7 @@ fn a_blocked_an_aborted_and_a_failed_request_each_fail_as_playwright_reports_the
 /// loads and its events wait unsent; each credit then sends one event, in
 /// the order of the call's own positions, from 1, and the rest follow once
 /// it grants them.
-/// Covers: story:5-48, operation:page.on, event:page.request
+/// Covers: `story:5-48`, `operation:page.on`, `event:page.request`
 #[test]
 fn a_slow_listener_holds_its_page_events_and_reads_one_event_per_credit() {
     let env = TestEnv::new();
@@ -1041,7 +1037,7 @@ fn a_slow_listener_holds_its_page_events_and_reads_one_event_per_credit() {
 /// no subscription to the event stream, which any Client of the engine may
 /// hold: the stream carries the Run's own events, and none of the page's
 /// (ADR 0085's #703 note).
-/// Covers: story:5-48, operation:page.on, operation:events.subscribe, event:page.request
+/// Covers: `story:5-48`, `operation:page.on`, `operation:events.subscribe`, `event:page.request`
 #[test]
 fn a_pages_events_go_only_to_the_call_that_listens_never_the_event_stream() {
     let env = TestEnv::new();
@@ -1090,7 +1086,7 @@ fn a_pages_events_go_only_to_the_call_that_listens_never_the_event_stream() {
 /// then raising `page_events_lost`, while the page and another listener,
 /// whose Client reads, go on losing none (ADR 0024: the engine never waits
 /// on a Client).
-/// Covers: story:5-48, operation:page.on, event:page.console, error:page_events_lost
+/// Covers: `story:5-48`, `operation:page.on`, `event:page.console`, `error:page_events_lost`
 #[test]
 fn a_listener_whose_client_reads_too_slowly_ends_with_page_events_lost() {
     let env = TestEnv::new();
@@ -1141,7 +1137,7 @@ fn a_listener_whose_client_reads_too_slowly_ends_with_page_events_lost() {
 /// `response.body` refuses with `body_unavailable`; the GET the redirect
 /// led to names the POST as `redirected_from` and its URL in its
 /// `redirect_chain` (ADR 0085's #703 note).
-/// Covers: story:5-48, operation:page.on, event:page.request, event:page.response, event:page.request_finished, operation:page.wait_for_request_finished, operation:response.body, error:body_unavailable
+/// Covers: `story:5-48`, `operation:page.on`, `event:page.request`, `event:page.response`, `event:page.request_finished`, `operation:page.wait_for_request_finished`, `operation:response.body`, `error:body_unavailable`
 #[test]
 fn a_form_posted_to_a_redirect_is_two_hops_each_with_its_own_request_and_data() {
     let env = TestEnv::new();
@@ -1232,7 +1228,7 @@ const KEY_VARIABLE: &str = "GF_TEST_PAGE_EVENTS_KEY";
 /// reply, every event, every `post_data` decoded from its Base64, and
 /// every file of its Goodfetch home, the Run trace and logs among them, but
 /// the Browser cache, which holds no output (spec #576's story 84; ADR 0092).
-/// Covers: story:5-48, operation:page.on, event:page.request, event:page.request_failed, operation:page.wait_for_request_finished
+/// Covers: `story:5-48`, `operation:page.on`, `event:page.request`, `event:page.request_failed`, `operation:page.wait_for_request_finished`
 #[test]
 fn a_secret_typed_into_a_form_is_masked_in_every_request_body_and_url_the_engine_gives() {
     let env = TestEnv::new();
@@ -1348,7 +1344,7 @@ fn a_secret_typed_into_a_form_is_masked_in_every_request_body_and_url_the_engine
 /// uncaught exception reach the page's `console` and `page_error`
 /// listeners (ADR 0085's #703 note; Playwright reports a page's frames as
 /// the page).
-/// Covers: story:5-48, operation:page.on, event:page.request, event:page.console, event:page.page_error, operation:page.wait_for_request_finished, operation:response.body
+/// Covers: `story:5-48`, `operation:page.on`, `event:page.request`, `event:page.console`, `event:page.page_error`, `operation:page.wait_for_request_finished`, `operation:response.body`
 #[test]
 fn an_out_of_process_frames_requests_body_console_and_exception_reach_its_page() {
     let env = TestEnv::new();
@@ -1405,7 +1401,7 @@ fn an_out_of_process_frames_requests_body_console_and_exception_reach_its_page()
 
 /// `response body` through the command generated from the catalog: no
 /// engine holds the page it names, so the call fails with `closed`.
-/// Covers: command:response.body
+/// Covers: `command:response.body`
 #[test]
 fn response_body_of_a_page_no_engine_holds_fails_with_closed() {
     let env = TestEnv::new();

@@ -10,10 +10,6 @@
 //!
 //! The `pacing` family's latency follows the Proving ground's time step:
 //! about 10 ms at step 0, about 1.9 s at step 95.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -199,7 +195,7 @@ fn provenance(env: &TestEnv, run_id: &str, action: &str) -> Vec<Value> {
 /// of 1, ADR 0086's default, is refused before its Run begins,
 /// naming the key and the layer that switched them on (ADR 0086).
 ///
-/// Covers: story:3-63, setting:fetch.hedge.enabled, error:setting_not_applicable
+/// Covers: `story:3-63`, `setting:fetch.hedge.enabled`, `error:setting_not_applicable`
 #[test]
 fn a_crawl_that_hedges_while_a_domain_admits_one_request_at_a_time_is_refused() {
     let env = TestEnv::new();
@@ -243,7 +239,7 @@ fn a_crawl_that_hedges_while_a_domain_admits_one_request_at_a_time_is_refused() 
 /// own key: the Frontier would otherwise learn that `quick` has no effect
 /// and end the rest as duplicates.
 ///
-/// Covers: story:3-63, setting:fetch.hedge.enabled, setting:fetch.hedge.max_percent, operation:crawl.start
+/// Covers: `story:3-63`, `setting:fetch.hedge.enabled`, `setting:fetch.hedge.max_percent`, `operation:crawl.start`
 #[test]
 fn a_slow_get_is_hedged_on_a_new_connection_and_a_post_never_is() {
     let env = TestEnv::new();
@@ -320,7 +316,7 @@ fn a_slow_get_is_hedged_on_a_new_connection_and_a_post_never_is() {
 /// before it has a threshold, so none of them is fetched with one, and none
 /// is hedged however its latency compares with theirs.
 ///
-/// Covers: story:3-63, setting:fetch.hedge.enabled, operation:effect.open
+/// Covers: `story:3-63`, `setting:fetch.hedge.enabled`, `operation:effect.open`
 #[test]
 fn a_work_item_that_declared_an_effect_sends_a_slow_get_once() {
     let env = TestEnv::new();
@@ -396,7 +392,7 @@ fn a_work_item_that_declared_an_effect_sends_a_slow_get_once() {
 /// at once from one Session reach the site once, and Provenance records
 /// the response the second shared.
 ///
-/// Covers: story:3-64, setting:fetch.coalesce
+/// Covers: `story:3-64`, `setting:fetch.coalesce`
 #[test]
 fn identical_gets_in_flight_from_one_session_reach_the_site_once() {
     let env = TestEnv::new();
@@ -447,9 +443,9 @@ fn identical_gets_in_flight_from_one_session_reach_the_site_once() {
 /// URL and asks to run again: its retry and the added seed are then in
 /// flight together.
 ///
-/// Covers: story:3-64, setting:fetch.coalesce
+/// Covers: `story:3-64`, `setting:fetch.coalesce`
 #[rstest]
-/// Covers: operation:effect.open
+/// Covers: `operation:effect.open`
 #[case::from_a_work_item_that_declared_an_effect(true, 3, 0)]
 #[case::from_work_items_that_declared_none(false, 2, 1)]
 fn identical_gets_share_a_response_only_when_no_effect_was_declared(
@@ -510,7 +506,7 @@ fn identical_gets_share_a_response_only_when_no_effect_was_declared(
 /// crawl, or from two crawls, each reach the site: cookies differ between
 /// Sessions, and a run shares nothing with another (ADR 0040).
 ///
-/// Covers: story:3-64, setting:fetch.coalesce
+/// Covers: `story:3-64`, `setting:fetch.coalesce`
 #[test]
 fn identical_gets_from_two_sessions_or_two_runs_each_reach_the_site() {
     let env = TestEnv::new();

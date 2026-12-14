@@ -3,10 +3,6 @@
 //! `page.session_storage`) bounded by a source's `domains` (ADR 0092;
 //! ticket #746).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "integration tests start a local Chrome for domain-bound cookie checks"
 )]
@@ -56,7 +52,7 @@ fn scope_requests(
         .collect()
 }
 
-/// Covers: story:5-77, operation:session.cookies, operation:session.add_cookies, operation:session.clear_cookies, operation:page.local_storage, operation:page.session_storage
+/// Covers: `story:5-77`, `operation:session.cookies`, `operation:session.add_cookies`, `operation:session.clear_cookies`, `operation:page.local_storage`, `operation:page.session_storage`
 #[test]
 fn cookies_and_web_storage_round_trip_and_affect_navigation_and_page_request() {
     let env = TestEnv::new();
@@ -424,7 +420,7 @@ impl RunningChrome {
 /// H20: On a Session bound to its source's `domains`, a cookie outside those
 /// domains is neither read nor written (`domain_not_allowed`), while cookies
 /// and storage inside the bound domains work normally.
-/// Covers: story:5-77, error:browser_borrowed
+/// Covers: `story:5-77`, `error:browser_borrowed`
 #[test]
 fn domain_bound_session_refuses_cookies_outside_source_domains() {
     let env = TestEnv::new();
@@ -680,7 +676,7 @@ fn domain_bound_session_refuses_cookies_outside_source_domains() {
 /// outside a bound Profile directory's `domains` with `domain_not_allowed`
 /// (ADR 0092; issue 1317).
 ///
-/// Covers: story:11-100, operation:session.cookies, operation:session.add_cookies, operation:session.clear_cookies, operation:page.local_storage, operation:page.session_storage, error:domain_not_allowed
+/// Covers: `story:11-100`, `operation:session.cookies`, `operation:session.add_cookies`, `operation:session.clear_cookies`, `operation:page.local_storage`, `operation:page.session_storage`, `error:domain_not_allowed`
 #[test]
 fn sdk_cookies_and_storage_on_proving_ground() {
     use std::time::{Duration, UNIX_EPOCH};

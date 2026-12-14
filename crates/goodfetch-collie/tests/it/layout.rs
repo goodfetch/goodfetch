@@ -7,10 +7,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{BufRead as _, BufReader};
 use std::process::Stdio;
@@ -50,7 +46,7 @@ fn index_row(env: &TestEnv, run_id: &str) -> Value {
     serde_json::from_str(&row).unwrap()
 }
 
-/// Covers: story:3-29, setting:run_state.layout
+/// Covers: `story:3-29`, `setting:run_state.layout`
 #[test]
 fn an_attached_engine_in_the_per_install_layout_hands_its_runs_to_the_daemon() {
     let env = TestEnv::new();
@@ -77,7 +73,7 @@ fn an_attached_engine_in_the_per_install_layout_hands_its_runs_to_the_daemon() {
     );
 }
 
-/// Covers: story:3-29, operation:run.resume
+/// Covers: `story:3-29`, `operation:run.resume`
 #[test]
 fn a_killed_daemon_in_the_per_install_layout_leaves_every_run_resumable() {
     let env = TestEnv::new();

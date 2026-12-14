@@ -6,10 +6,6 @@
 //! TLS exceptions' stop), is listed with both keys until that person
 //! answers with `certs.accept` or `certs.forget`, each answer recorded in
 //! the Audit log.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
@@ -98,11 +94,11 @@ fn changing_engine(env: &TestEnv) -> Engine {
 /// answer, the caller's own, takes the item off, resolved, and goes to the
 /// Audit log.
 ///
-/// Covers: story:12-28, operation:needs_you.list, event:needs_you.changed
+/// Covers: `story:12-28`, `operation:needs_you.list`, `event:needs_you.changed`
 #[rstest]
-/// Covers: operation:certs.accept
+/// Covers: `operation:certs.accept`
 #[case::accepted("certs.accept", "certificate_change_accepted")]
-/// Covers: operation:certs.forget
+/// Covers: `operation:certs.forget`
 #[case::forgotten("certs.forget", "certificate_pin_forgotten")]
 fn a_changed_key_is_listed_until_its_person_answers(#[case] method: &str, #[case] audited: &str) {
     let env = TestEnv::new();
@@ -190,11 +186,11 @@ fn a_changed_key_is_listed_until_its_person_answers(#[case] method: &str, #[case
 /// same, since the person gave it, and answers `internal_error` saying the
 /// entry is missing rather than succeeding unrecorded.
 ///
-/// Covers: story:12-28
+/// Covers: `story:12-28`
 #[rstest]
-/// Covers: operation:certs.accept
+/// Covers: `operation:certs.accept`
 #[case::accepted("certs.accept")]
-/// Covers: operation:certs.forget
+/// Covers: `operation:certs.forget`
 #[case::forgotten("certs.forget")]
 fn an_answer_the_audit_log_cannot_record_is_made_and_says_so(#[case] method: &str) {
     let env = TestEnv::new();

@@ -5,11 +5,7 @@
 //! an address a page can reach, so a model never points the engine at an
 //! internal debugging port.
 //!
-//! Covers: story:4-15, error:cdp_url_not_allowed, setting:egress.no_private_endpoints
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:4-15`, `error:cdp_url_not_allowed`, `setting:egress.no_private_endpoints`
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::egress::{CdpUrlRule, EgressRule};
@@ -232,7 +228,7 @@ fn on_an_exposed_daemon() -> Policy {
 /// user configuration stay Operator-configured endpoints, and a public
 /// address stays allowed (positive controls).
 ///
-/// Covers: story:4-25, error:cdp_url_not_allowed
+/// Covers: `story:4-25`, `error:cdp_url_not_allowed`
 #[rstest]
 #[case::the_programs_own_loopback(
     FROM_THE_PROGRAM,
@@ -315,7 +311,7 @@ fn a_cdp_url_is_named_without_its_query_or_credentials(#[case] url: &str, #[case
 /// `security.resolved_ip_check` switches off the Run's check of the
 /// addresses its pages reach, never ADR 0056's rules for a `cdp_url`: a
 /// model's still reaches no private address with the switch off.
-/// Covers: story:4-15, story:4-17, setting:security.resolved_ip_check
+/// Covers: `story:4-15`, `story:4-17`, `setting:security.resolved_ip_check`
 #[test]
 fn the_resolved_address_check_switched_off_leaves_a_cdp_urls_rules_on() {
     let off = super::of_the_run(serde_json::json!({ "security": { "resolved_ip_check": false } }));
@@ -365,7 +361,7 @@ fn a_borrowed_browser_is_on_the_engines_machine_only_at_loopback(
 /// browser on the engine's machine, which resolves it on the network the
 /// engine sees, it is left to the browser (positive control), and so it is
 /// with `security.resolved_ip_check` off, which judges no address.
-/// Covers: story:4-14, error:egress_refused, setting:network.resolve
+/// Covers: `story:4-14`, `error:egress_refused`, `setting:network.resolve`
 #[test]
 fn a_name_the_engine_cannot_resolve_is_refused_on_a_borrowed_browser_elsewhere() {
     const UNRESOLVED: &str = "http://metadata.google.internal/computeMetadata/v1/";

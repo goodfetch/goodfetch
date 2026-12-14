@@ -455,10 +455,6 @@ fn min_duration(current: Option<Duration>, candidate: Option<Duration>) -> Optio
 
 #[cfg(test)]
 mod tests {
-    #![expect(
-        clippy::doc_markdown,
-        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-    )]
 
     use super::*;
 
@@ -466,7 +462,7 @@ mod tests {
     /// suppresses both Daemon Notifications and Attached run-start warnings,
     /// even for already-expired cookies (ADR 0056).
     ///
-    /// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+    /// Covers: `story:11-273`, `setting:saved_identity.cookie_expiry_window`
     #[test]
     fn null_cookie_expiry_window_suppresses_all_due_expiries() {
         let now = UNIX_EPOCH + Duration::from_secs(1_750_000_000);

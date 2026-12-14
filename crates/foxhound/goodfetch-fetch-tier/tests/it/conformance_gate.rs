@@ -104,7 +104,7 @@ fn page_text(page: &Fetched) -> String {
 
 /// Each `content-coding` page by its ordinal, with what Chrome makes of it.
 ///
-/// Covers: story:5-128, story:5-122
+/// Covers: `story:5-128`, `story:5-122`
 #[rstest]
 #[case::plain_labelled_gzip(1, refused("net::ERR_CONTENT_DECODING_FAILED"))]
 #[case::invalid_gzip_header(2, refused("net::ERR_CONTENT_DECODING_FAILED"))]
@@ -143,7 +143,7 @@ fn decodes_every_coding_as_chrome_decodes_it_and_fails_where_chrome_fails(
     );
 }
 
-/// Covers: story:5-128, story:5-122
+/// Covers: `story:5-128`, `story:5-122`
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]
@@ -179,7 +179,7 @@ fn asks_for_every_coding_chrome_asks_for(#[case] stack: Stack) {
     );
 }
 
-/// Covers: story:5-128, story:5-122
+/// Covers: `story:5-128`, `story:5-122`
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]
@@ -206,7 +206,7 @@ fn follows_no_redirect_itself(#[case] stack: Stack) {
     assert_eq!(requests_to(&proving_ground, "fetch-edge.test").len(), 1);
 }
 
-/// Covers: story:5-128, story:5-122, setting:timeout.first_byte
+/// Covers: `story:5-128`, `story:5-122`, `setting:timeout.first_byte`
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]
@@ -232,7 +232,7 @@ fn stops_at_the_engine_s_first_byte_timeout(#[case] stack: Stack) {
     );
 }
 
-/// Covers: story:5-128, story:5-122
+/// Covers: `story:5-128`, `story:5-122`
 #[rstest]
 #[case::a_nul("/nul", refused("net::ERR_INVALID_HTTP_RESPONSE"))]
 #[case::a_bare_cr("/bare-cr", refused("net::ERR_INVALID_HTTP_RESPONSE"))]

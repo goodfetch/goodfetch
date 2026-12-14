@@ -1,10 +1,6 @@
 //! A locator action waits for the navigation of the page it starts
 //! (ADR 0085), until that navigation's document committed, as Playwright's
 //! actions do, against real Chrome for Testing and the Proving ground.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -28,11 +24,11 @@ const SLOW: &str = "6.incidents.test";
 /// going back at once returns to the page the action left. The gate holds
 /// that navigation a while before admitting it, as a crawl's politeness
 /// delay does, so that it commits well after the input was sent.
-/// Covers: operation:page.go_back
+/// Covers: `operation:page.go_back`
 #[rstest]
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[case::a_click("locator.click", json!({}))]
-/// Covers: operation:locator.press
+/// Covers: `operation:locator.press`
 #[case::enter_pressed("locator.press", json!({ "key": "Enter" }))]
 fn an_action_answers_once_the_navigation_it_started_committed(
     #[case] operation: &str,
@@ -73,9 +69,9 @@ const FORM: &str = "() => {
 /// once, reads the document the form reached (#1766). The gate holds that
 /// navigation a while, so that it commits well after the input was sent.
 #[rstest]
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[case::a_click("locator.click", "#send", json!({}))]
-/// Covers: operation:locator.press
+/// Covers: `operation:locator.press`
 #[case::enter_pressed("locator.press", "#field", json!({ "key": "Enter" }))]
 fn an_action_that_submits_a_form_answers_once_its_navigation_committed(
     #[case] operation: &str,
@@ -122,7 +118,7 @@ fn navigation_past_the_call_deadline() -> Map<String, Value> {
 /// waiting for one: on a button outside any form, on a form's submit button
 /// whose `submit` event the page cancels, and on one whose form opens its
 /// document in another tab.
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[rstest]
 #[case::outside_any_form("<button id=\"send\" style=\"width:160px;height:40px\">Send</button>")]
 #[case::a_cancelled_submission(
@@ -172,7 +168,7 @@ fn a_click_that_requests_no_navigation_answers_without_waiting_for_one(#[case] b
 /// form's submission until the dialog's default dismisses it, and the
 /// `beforeunload` dialog the form's navigation opens, which its default
 /// accepts.
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[rstest]
 #[case::an_alert_of_the_click(
     "document.querySelector('#send').addEventListener('click', () => alert('sent'))"
@@ -225,8 +221,8 @@ fn a_dialog_a_click_opens_does_not_stall_its_wait(#[case] script: &str) {
 /// A `beforeunload` dialog a dialog handler dismisses cancels the form's
 /// navigation, which ends the click's wait for it: the click answers on the
 /// document it left in place.
-/// Covers: operation:locator.click
-/// Covers: operation:dialog.dismiss
+/// Covers: `operation:locator.click`
+/// Covers: `operation:dialog.dismiss`
 #[test]
 fn a_navigation_a_dismissed_beforeunload_cancels_ends_the_clicks_wait() {
     let gate = RecordingGate::new();
@@ -291,7 +287,7 @@ fn a_navigation_a_dismissed_beforeunload_cancels_ends_the_clicks_wait() {
 /// unblocked while `settle_gesture` observes navigation, and superseding that
 /// uncommitted navigation with `page.goto` fails the click with
 /// `navigation_interrupted` (`retryable: false`) (#4783).
-/// Covers: operation:locator.click, operation:page.route, operation:route.continue, operation:page.mouse.move, operation:page.goto, error:navigation_interrupted
+/// Covers: `operation:locator.click`, `operation:page.route`, `operation:route.continue`, `operation:page.mouse.move`, `operation:page.goto`, `error:navigation_interrupted`
 #[rstest]
 #[case::guarded(false)]
 #[case::forced(true)]
@@ -379,7 +375,7 @@ fn superseding_a_gestures_uncommitted_navigation_returns_navigation_interrupted_
 /// and fails non-retryably with delivery evidence (`observed`) when
 /// `timeout.navigation` expires before commit; same-document `#hash` navigation
 /// ends immediately without waiting for `timeout.navigation` (#4783).
-/// Covers: operation:locator.click, error:deadline_exceeded
+/// Covers: `operation:locator.click`, `error:deadline_exceeded`
 #[test]
 fn gesture_navigation_timeout_reports_non_retryable_observed_and_same_doc_ends_cleanly() {
     let gate = RecordingGate::new();

@@ -50,7 +50,6 @@ async function crawlFailingOnce(
   start: string,
 ): Promise<{ readonly attempts: number; readonly records: DatasetRecord<unknown>[] }> {
   const program = failsOnce();
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
   const foxhound = await Foxhound.connect({ env });
   const run = await foxhound.startCrawl(program.crawl, {
     seeds: [seed(start, program.page)],
@@ -73,7 +72,6 @@ describe("a program's crawls on an Attached engine", { tags: ["browser"] }, () =
     { tags: ["client_case/crawl-catalog-program", "attached", "story:11-1013", "story:11-1015"] },
     async ({ env, provingGround, clientCase }) => {
       const start = await taskStartUrl(provingGround, "catalog/1");
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
 
       const run = await foxhound.startCrawl(catalog, { seeds: [seed(start, listing)], settings });
@@ -136,7 +134,6 @@ describe("a program's crawls on an Attached engine", { tags: ["browser"] }, () =
       });
       crawl.handle(shelf, () => undefined);
       crawl.handle(book, () => undefined);
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
 
       // `seed` itself refuses a Payload that is not JSON; `startCrawl` the others.
@@ -195,7 +192,6 @@ describe("a program's crawls on an Attached engine", { tags: ["browser"] }, () =
         });
       };
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const first = await Foxhound.connect({ env });
       // Its handler never answers, so the connection closes with both books pending.
       const { promise: stalled, resolve: release } = Promise.withResolvers<void>();
@@ -205,7 +201,6 @@ describe("a program's crawls on an Attached engine", { tags: ["browser"] }, () =
       } finally {
         release();
       }
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const second = await Foxhound.connect({ env });
       const refused = await startBooks(second, required, async () => undefined).catch(
         (error: unknown) => error,

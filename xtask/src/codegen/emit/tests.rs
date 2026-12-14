@@ -233,7 +233,7 @@ fn a_model_usages_counts_are_its_own_properties() {
     );
 }
 
-/// Covers: story:3-86, story:3-142, setting:network.resolve
+/// Covers: `story:3-86`, `story:3-142`, `setting:network.resolve`
 #[rstest]
 #[case::a_key_collie_carries("network.resolve", json!(["collie", "foxhound"]), "every")]
 #[case::a_key_only_foxhound_carries("crawl.retry.max", json!(["foxhound"]), "every")]
@@ -494,7 +494,7 @@ fn request_params(emitted: &super::Emitted) -> Vec<String> {
 /// The plugin protocol's own types, outside the catalog, and the manifest a
 /// Plugin ships, each refer to its type in the bundle.
 ///
-/// Covers: story:7-77, story:7-100
+/// Covers: `story:7-77`, `story:7-100`
 #[test]
 fn the_bundle_holds_the_plugin_protocols_types_and_the_plugin_manifest() {
     let emitted = emit();
@@ -530,7 +530,7 @@ fn the_bundle_holds_the_plugin_protocols_types_and_the_plugin_manifest() {
     );
 }
 
-/// Covers: story:3-146
+/// Covers: `story:3-146`
 #[test]
 fn every_requests_params_may_hold_its_trace_context_and_raw_mark_in_meta() {
     let emitted = emit();
@@ -673,7 +673,7 @@ fn the_catalog_lists_a_crawls_parts_of_run_progress_which_only_foxhound_reaches(
 /// Products carry `personal_data_notice` in `audit_kind` and
 /// `run_warning_code` (ADR 0016; ticket 673).
 ///
-/// Covers: story:4-78
+/// Covers: `story:4-78`
 #[test]
 fn the_bundle_and_codegen_accept_the_personal_data_keyword() {
     let emitted = emit();

@@ -45,7 +45,6 @@ describe(
       },
       async ({ env, provingGround }) => {
         const url = (p: string): string => provingGroundUrl(provingGround, "traps.test", p);
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         const foxhound = await Foxhound.connect({
           env,
           settings: fastSiteSettings(provingGround),
@@ -131,7 +130,6 @@ describe(
           'version = "0.1"\n\n[lock.crawl]\nmax_depth = 2\n\n[cap.crawl]\nmax_requests = 10\n',
         );
 
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         const foxhound = await Foxhound.connect({
           env,
           settings: fastSiteSettings(provingGround),

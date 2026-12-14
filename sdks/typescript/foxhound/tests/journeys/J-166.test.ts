@@ -183,7 +183,6 @@ test(
       await run.step(
         "Crawl Proving ground catalog listing and product pages into a typed, keyed Dataset while exercising 404, 500, 429 backoff, missing-field skip, invalid Payload, off-site link and duplicate checks",
         async () => {
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           foxhound = await Foxhound.connect({ env: run.env });
           crawlRun = await foxhound.startCrawl(crawl, {
             runId: RUN_ID,

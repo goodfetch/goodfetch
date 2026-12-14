@@ -134,7 +134,7 @@ fn export(collector: &Collector, url: &str) -> Result<u16, ExportFailure> {
 
 /// Story 4-16: a collector on loopback is reached by default, as a model
 /// on localhost is.
-/// Covers: story:4-16, setting:egress.no_private_endpoints
+/// Covers: `story:4-16`, `setting:egress.no_private_endpoints`
 #[test]
 fn a_collector_on_loopback_is_reached_by_default() {
     let env = TestEnv::new();
@@ -156,7 +156,7 @@ fn a_collector_on_loopback_is_reached_by_default() {
 /// `egress.no_private_endpoints`, a collector on loopback is refused with
 /// `egress_refused` naming the address and the setting, and no connection
 /// reaches it.
-/// Covers: story:4-16, error:egress_refused, setting:egress.no_private_endpoints
+/// Covers: `story:4-16`, `error:egress_refused`, `setting:egress.no_private_endpoints`
 #[test]
 fn a_collector_on_loopback_is_refused_under_an_operator_policy_refusing_private_endpoints() {
     let env = TestEnv::new();
@@ -193,7 +193,7 @@ fn a_collector_on_loopback_is_refused_under_an_operator_policy_refusing_private_
 /// `network.max_body_size` caps it as the endpoint's own limit does (ticket
 /// #644): a collector whose answer passes a one-byte limit fails as too
 /// long, and the same collector under the default limit answers.
-/// Covers: setting:network.max_body_size
+/// Covers: `setting:network.max_body_size`
 #[test]
 fn an_endpoints_reply_past_network_max_body_size_is_too_long() {
     let env = TestEnv::new();
@@ -273,7 +273,7 @@ fn run_case(proving_ground: &ProvingGround, case: &SsrfCase, refusing: bool) -> 
 /// connection, while the positive control, the loopback collector with the
 /// switch off, reaches the target.
 ///
-/// Covers: story:4-16, story:4-89, error:egress_refused, setting:egress.no_private_endpoints
+/// Covers: `story:4-16`, `story:4-89`, `error:egress_refused`, `setting:egress.no_private_endpoints`
 #[test]
 fn every_operator_endpoint_case_of_the_ssrf_table_is_refused_before_it_connects() {
     let env = TestEnv::new();
@@ -402,7 +402,7 @@ fn export_to_catalog(proving_ground: &ProvingGround, tls: &Value) -> Result<u16,
 /// trust on first use or with `any`, makes no exception for the
 /// Operator-configured endpoint at that domain, whose unknown issuer is
 /// refused with `certificate_invalid` before anything is sent.
-/// Covers: story:4-41, error:certificate_invalid, setting:tls.accept_invalid_certs
+/// Covers: `story:4-41`, `error:certificate_invalid`, `setting:tls.accept_invalid_certs`
 #[rstest]
 #[case::listed_for_trust_on_first_use(json!({ "accept_invalid_certs": { "catalog.test": null } }))]
 #[case::listed_with_any(json!({ "accept_invalid_certs": { "catalog.test": "any" } }))]
@@ -429,7 +429,7 @@ fn an_endpoint_takes_no_certificate_exception(#[case] tls: Value) {
 /// Story 4-41 (ADR 0042): the endpoint's own `tls.trusted_cas` entry trusts
 /// its authority, so the export reaches it (the positive control of
 /// [`an_endpoint_takes_no_certificate_exception`]).
-/// Covers: story:4-41, setting:tls.trusted_cas
+/// Covers: `story:4-41`, `setting:tls.trusted_cas`
 #[test]
 fn an_endpoint_takes_its_own_trusted_authority() {
     let env = TestEnv::new();
@@ -471,7 +471,7 @@ mod m1_stories {
         Values::read(layer, &table(value), Product::Foxhound).unwrap()
     }
 
-    /// Covers: story:4-9
+    /// Covers: `story:4-9`
     #[rstest]
     #[case::ipv4_mapped("::ffff:127.0.0.1", false)]
     #[case::nat64("64:ff9b::7f00:1", false)]
@@ -491,14 +491,14 @@ mod m1_stories {
         );
     }
 
-    /// Covers: story:4-9
+    /// Covers: `story:4-9`
     #[test]
     fn egress_classifies_ipv6_zone_id_as_private() {
         let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 80, 0, 2));
         assert_ne!(classify_socket(scoped), AddressClass::Global);
     }
 
-    /// Covers: story:3-87
+    /// Covers: `story:3-87`
     #[test]
     fn recipe_locks_declared_settings_and_enforces_exposed_bounds() {
         let make_recipe = |settings: Value, expose: &[(&str, Exposure)]| {
@@ -577,7 +577,7 @@ mod m1_stories {
         );
     }
 
-    /// Covers: story:3-143, story:14-18
+    /// Covers: `story:3-143`, `story:14-18`
     #[test]
     fn product_routing_and_recipe_boundaries_separate_collie_and_foxhound() {
         let foxhound_manifest = RecipeManifest {
@@ -651,7 +651,7 @@ mod m1_stories {
         );
     }
 
-    /// Covers: story:3-97
+    /// Covers: `story:3-97`
     #[test]
     fn age_notice_fires_once_per_day_past_three_months_and_honours_opt_out() {
         let at = |day: Date| {
@@ -716,7 +716,7 @@ mod m1_stories {
         );
     }
 
-    /// Covers: setting:egress.recipe_private_ranges, setting:delivery.write_ids_and_epochs, setting:delivery.report_guarantee_class
+    /// Covers: `setting:egress.recipe_private_ranges`, `setting:delivery.write_ids_and_epochs`, `setting:delivery.report_guarantee_class`
     #[test]
     fn recipe_private_ranges_and_delivery_settings_resolve_through_layers() {
         let recipe = Recipe::read(
@@ -774,7 +774,7 @@ mod m1_stories {
         );
     }
 
-    /// Covers: setting:delivery.write_ids_and_epochs, setting:delivery.report_guarantee_class
+    /// Covers: `setting:delivery.write_ids_and_epochs`, `setting:delivery.report_guarantee_class`
     #[rstest]
     #[case::write_ids_and_epochs("write_ids_and_epochs")]
     #[case::report_guarantee_class("report_guarantee_class")]
@@ -794,7 +794,7 @@ mod m1_stories {
         );
     }
 
-    /// Covers: story:3-94
+    /// Covers: `story:3-94`
     #[test]
     fn older_major_operator_policy_is_refused_naming_upgrade_files() {
         use goodfetch_engine::settings::SettingsFiles;
@@ -834,7 +834,7 @@ mod m1_stories {
         assert!(files.load(Product::Collie).is_ok());
     }
 
-    /// Covers: story:3-90
+    /// Covers: `story:3-90`
     #[rstest]
     #[case::tls_trusted_cas_from_run(
         json!({ "tls": { "trusted_cas": {} } }),
@@ -904,7 +904,7 @@ mod m1_stories {
         );
     }
 
-    /// Covers: story:3-90
+    /// Covers: `story:3-90`
     #[rstest]
     #[case::from_user_configuration(SettingsLayer::UserConfiguration, true)]
     #[case::from_run(SettingsLayer::Run, false)]
@@ -931,7 +931,7 @@ mod m1_stories {
         );
     }
 
-    /// Covers: story:3-90
+    /// Covers: `story:3-90`
     #[test]
     fn recipe_cannot_set_session_source() {
         let recipe = Recipe::read(

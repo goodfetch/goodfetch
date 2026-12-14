@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::io;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
@@ -78,7 +73,7 @@ fn a_start_of_xvfb_becomes_its_display_or_a_typed_failure(
 /// `browser.headless`, set in the layer that asked for a window, whose
 /// fix is a headless launch.
 ///
-/// Covers: story:8-41, error:capability_unavailable
+/// Covers: `story:8-41`, `error:capability_unavailable`
 #[rstest]
 #[case::not_installed(Failure::NotInstalled)]
 #[case::failed_to_start(refused(io::ErrorKind::PermissionDenied.into()))]

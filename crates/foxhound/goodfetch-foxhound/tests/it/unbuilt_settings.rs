@@ -2,10 +2,6 @@
 //! (spec #213; ADR 0083), on Foxhound's executable over stdio: its start
 //! fails with `capability_unavailable` naming the key, before the Run
 //! begins, where the value would otherwise be ignored.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
@@ -40,37 +36,37 @@ fn started(configuration: &str, settings: &Value) -> Value {
 /// own, which no code reads yet, fails its start with
 /// `capability_unavailable` naming the key and the layer that set it.
 ///
-/// Covers: error:capability_unavailable, operation:crawl.start
+/// Covers: `error:capability_unavailable`, `operation:crawl.start`
 #[rstest]
-/// Covers: setting:paid_fetch.domains
+/// Covers: `setting:paid_fetch.domains`
 #[case::paid_fetch_domains(
     "paid_fetch.domains = [\"shop.example\"]\n",
     json!({}),
     "paid_fetch.domains",
     "user_configuration"
 )]
-/// Covers: setting:paid_fetch.max_price_per_page
+/// Covers: `setting:paid_fetch.max_price_per_page`
 #[case::paid_fetch_max_price_per_page(
     "paid_fetch.max_price_per_page = \"0.05 USD\"\n",
     json!({}),
     "paid_fetch.max_price_per_page",
     "user_configuration"
 )]
-/// Covers: setting:paid_fetch.exchange_rates
+/// Covers: `setting:paid_fetch.exchange_rates`
 #[case::paid_fetch_exchange_rates(
     "paid_fetch.exchange_rates = { \"EUR/USD\" = \"1.1\" }\n",
     json!({}),
     "paid_fetch.exchange_rates",
     "user_configuration"
 )]
-/// Covers: setting:paid_fetch.chain_rpc_endpoints
+/// Covers: `setting:paid_fetch.chain_rpc_endpoints`
 #[case::paid_fetch_chain_rpc_endpoints(
     "paid_fetch.chain_rpc_endpoints = { base = \"https://rpc.example\" }\n",
     json!({}),
     "paid_fetch.chain_rpc_endpoints",
     "user_configuration"
 )]
-/// Covers: setting:crawl.sample_pages
+/// Covers: `setting:crawl.sample_pages`
 #[case::the_sample_crawls_pages(
     "",
     json!({ "crawl": { "sample_pages": 2 } }),

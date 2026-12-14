@@ -39,7 +39,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/raw-call.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         const listed = await collie.call("run.list", { lifecycle: "running", tags: ["nightly"] });
@@ -144,7 +143,6 @@ describe("The raw call on the executable of the same commit", { tags: ["hermetic
     "is in its Run's trace, marked raw, and the generated calls are not",
     { tags: ["story:11-181"] },
     async ({ env, testEnv }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const run = await collie.start();
       await run.call("run.usage");

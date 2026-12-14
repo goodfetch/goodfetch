@@ -77,7 +77,7 @@ fn placed(env: &TestEnv) {
 /// answers the approval: a yes writes it in the Operator policy, a no
 /// writes nothing.
 ///
-/// Covers: story:7-18, story:7-20, command:plugin.add
+/// Covers: `story:7-18`, `story:7-20`, `command:plugin.add`
 #[rstest]
 #[case::approved("y", true)]
 #[case::declined("n", false)]
@@ -125,7 +125,7 @@ fn plugin_add_states_the_permissions_once_and_asks_for_the_approval(
 /// `person_required`, exit 4, its fix naming the interactive command, and
 /// nothing is installed or approved.
 ///
-/// Covers: story:7-20, command:plugin.add
+/// Covers: `story:7-20`, `command:plugin.add`
 #[test]
 fn plugin_add_under_json_is_refused_for_want_of_a_person() {
     let env = TestEnv::new();
@@ -157,7 +157,7 @@ fn plugin_add_under_json_is_refused_for_want_of_a_person() {
 /// a toy Plugin with none of the optional ones and for Plugins declaring each.
 /// The Operator policy stays absent until the person confirms.
 ///
-/// Covers: story:7-3, story:7-19, command:plugin.add
+/// Covers: `story:7-3`, `story:7-19`, `command:plugin.add`
 #[rstest]
 #[case::toy(
     json!({
@@ -274,7 +274,7 @@ fn plugin_add_shows_everything_granted_before_writing_the_approval(
 /// results from the cached Plugin index, and `plugin index import --json` is
 /// refused with `person_required` (exit 4) naming `plugin index import`.
 ///
-/// Covers: story:7-1, story:7-9, command:plugin.search, command:plugin.index.import
+/// Covers: `story:7-1`, `story:7-9`, `command:plugin.search`, `command:plugin.index.import`
 #[test]
 fn plugin_search_lists_index_and_index_import_requires_a_person() {
     let env = TestEnv::new();
@@ -467,7 +467,7 @@ fn publish_plugin_v2(stand_in: &StandIn, manifest: &Value) -> String {
 /// updates the store, lockfile and Operator policy while answering `n` leaves
 /// them unchanged.
 ///
-/// Covers: story:7-11, story:7-12, operation:plugin.update
+/// Covers: `story:7-11`, `story:7-12`, `operation:plugin.update`
 #[rstest]
 #[case::approved("y", true)]
 #[case::declined("n", false)]
@@ -579,7 +579,7 @@ fn plugin_update_prints_digest_signer_and_diff_once_in_pty(
 /// refused with `person_required` and exit `4`, its `fix` naming `plugin
 /// update`, before any engine call.
 ///
-/// Covers: story:7-11, story:7-12, command:plugin.update
+/// Covers: `story:7-11`, `story:7-12`, `command:plugin.update`
 #[test]
 fn plugin_update_refuses_json_and_piped_stdin_with_person_required() {
     let env = TestEnv::new();
@@ -618,7 +618,7 @@ fn plugin_update_refuses_json_and_piped_stdin_with_person_required() {
 /// rebinding, loopback, local network, cloud-metadata address, and writes) and
 /// writes `direct = true` under `approved` in the Operator policy.
 ///
-/// Covers: story:7-56, command:plugin.add
+/// Covers: `story:7-56`, `command:plugin.add`
 #[test]
 fn plugin_add_for_direct_prints_what_is_not_checked_and_approves_direct() {
     let env = TestEnv::new();
@@ -669,7 +669,7 @@ fn plugin_add_for_direct_prints_what_is_not_checked_and_approves_direct() {
 /// with `person_required` and exit `4`, its `fix` naming `plugin setup`,
 /// before any engine call (ADRs 0033, 0039 and 0099; issue 884).
 ///
-/// Covers: story:7-23, operation:plugin.setup, command:plugin.setup
+/// Covers: `story:7-23`, `operation:plugin.setup`, `command:plugin.setup`
 #[test]
 fn plugin_setup_refuses_json_and_piped_stdin_with_person_required() {
     let env = TestEnv::new();
@@ -726,7 +726,7 @@ fn plugin_setup_refuses_json_and_piped_stdin_with_person_required() {
 /// Under `--json` and in a non-terminal pipe/script, `plugin remove` is refused
 /// with `person_required` and exit `4`, before any engine call.
 ///
-/// Covers: story:7-15, command:plugin.remove
+/// Covers: `story:7-15`, `command:plugin.remove`
 #[test]
 fn plugin_remove_refuses_json_and_piped_stdin_with_person_required() {
     let env = TestEnv::new();

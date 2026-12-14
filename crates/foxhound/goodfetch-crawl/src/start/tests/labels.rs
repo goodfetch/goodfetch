@@ -35,7 +35,7 @@ fn refusal(answer: &Value) -> (Value, Value) {
     (code, details)
 }
 
-/// Covers: error:label_unknown, operation:crawl.start
+/// Covers: `error:label_unknown`, `operation:crawl.start`
 #[rstest]
 #[case::a_request_seed(json!({ "url": "https://shop.test/book/1", "label": "book" }))]
 #[case::a_sitemap_rule(json!({
@@ -77,7 +77,7 @@ fn a_seed_naming_a_label_the_crawl_does_not_declare_fails_the_start_before_its_r
     );
 }
 
-/// Covers: error:label_unknown, operation:crawl_request.enqueue, operation:crawl_request.enqueue_links, operation:run.add_seed
+/// Covers: `error:label_unknown`, `operation:crawl_request.enqueue`, `operation:crawl_request.enqueue_links`, `operation:run.add_seed`
 #[test]
 fn an_enqueue_or_a_seed_added_naming_a_label_the_crawl_does_not_declare_fails_and_adds_nothing() {
     let env = TestEnv::new();
@@ -168,7 +168,7 @@ fn paused_start(labels: &Value) -> Value {
 /// Label the crawl no longer declares is refused before any work: nothing
 /// is delivered and the Run's work items stay as they were (ADR 0102).
 ///
-/// Covers: error:label_unknown, operation:crawl.start
+/// Covers: `error:label_unknown`, `operation:crawl.start`
 #[test]
 fn a_resume_whose_pending_requests_name_a_label_no_longer_declared_is_refused_before_any_work() {
     let env = TestEnv::new();
@@ -217,7 +217,7 @@ fn a_resume_whose_pending_requests_name_a_label_no_longer_declared_is_refused_be
 /// records, before it reopens the Run (#2825). A blocked request is
 /// judged with `blocked` alone.
 ///
-/// Covers: error:label_unknown, operation:run.retry_failed
+/// Covers: `error:label_unknown`, `operation:run.retry_failed`
 #[rstest]
 #[case::failed(false)]
 #[case::blocked(true)]
@@ -334,7 +334,7 @@ fn a_retry_of_a_request_whose_label_the_crawl_no_longer_declares_is_refused_live
 /// those its pending requests name resumes the Run, which takes that new
 /// Label's enqueue (ADR 0102).
 ///
-/// Covers: operation:crawl.start, operation:run.resume
+/// Covers: `operation:crawl.start`, `operation:run.resume`
 #[test]
 fn a_resume_that_declares_a_new_label_takes_its_enqueue() {
     let env = TestEnv::new();
@@ -503,7 +503,7 @@ fn declared_labels(env: &TestEnv, run_id: &str) -> Vec<(String, Value)> {
 /// Run's: its `fetch.tier`, its `fetch.encoding`, its Session pool and its
 /// `session.page_check` (#2825).
 ///
-/// Covers: operation:crawl.start, setting:fetch.tier, setting:fetch.encoding, setting:session.source, setting:session.page_check
+/// Covers: `operation:crawl.start`, `setting:fetch.tier`, `setting:fetch.encoding`, `setting:session.source`, `setting:session.page_check`
 #[test]
 fn a_label_a_resume_declares_first_works_under_its_own_settings() {
     let env = TestEnv::new();
@@ -566,7 +566,7 @@ fn a_label_a_resume_declares_first_works_under_its_own_settings() {
 /// of those the Run began with, and an engine that reopens the Run later
 /// works each Label under that declaration (#2825).
 ///
-/// Covers: operation:crawl.start, operation:run.resume, setting:fetch.encoding
+/// Covers: `operation:crawl.start`, `operation:run.resume`, `setting:fetch.encoding`
 #[test]
 fn a_resume_records_its_labels_and_a_later_reopen_reads_them() {
     let env = TestEnv::new();
@@ -626,7 +626,7 @@ fn a_resume_records_its_labels_and_a_later_reopen_reads_them() {
 /// settings as they were: the run file holds the same declaration, and
 /// the pages still read in the Label's own encoding (#2825).
 ///
-/// Covers: operation:crawl.start, setting:fetch.encoding
+/// Covers: `operation:crawl.start`, `setting:fetch.encoding`
 #[test]
 fn a_resume_that_changes_no_label_leaves_its_settings_as_they_were() {
     let env = TestEnv::new();
@@ -661,11 +661,11 @@ fn a_resume_that_changes_no_label_leaves_its_settings_as_they_were() {
 /// records none of its Labels: the run file keeps the Run's, and a resume
 /// after it works under them (#2825).
 ///
-/// Covers: operation:crawl.start, operation:run.resume
+/// Covers: `operation:crawl.start`, `operation:run.resume`
 #[rstest]
-/// Covers: error:label_unknown
+/// Covers: `error:label_unknown`
 #[case::label_unknown(json!({ "book": book() }), "label_unknown")]
-/// Covers: error:setting_locked
+/// Covers: `error:setting_locked`
 #[case::setting_locked(
     json!({
         "page": {},

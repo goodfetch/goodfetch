@@ -145,7 +145,7 @@ fn started_twice(
     (finished["result"].clone(), warnings, entries)
 }
 
-/// Covers: story:4-74, setting:security.audit_chain, setting:run_state.key_reference
+/// Covers: `story:4-74`, `setting:security.audit_chain`, `setting:run_state.key_reference`
 #[test]
 fn a_run_with_the_audit_chain_switched_off_is_reported_once_and_its_entries_written_unchained() {
     let env = TestEnv::new();
@@ -183,7 +183,7 @@ fn a_run_with_the_audit_chain_switched_off_is_reported_once_and_its_entries_writ
 /// Field encryption and secure deletion switched off are each reported as
 /// the other controls are: listed in `weakened`, warned of once, and one
 /// chained `security_switch_turned_off` entry each.
-/// Covers: story:4-67, setting:security.field_encryption, setting:security.secure_delete
+/// Covers: `story:4-67`, `setting:security.field_encryption`, `setting:security.secure_delete`
 #[test]
 fn a_run_with_field_encryption_and_secure_deletion_off_reports_each_once() {
     let env = TestEnv::new();
@@ -243,7 +243,7 @@ fn a_run_with_field_encryption_and_secure_deletion_off_reports_each_once() {
 /// A start with no Run ID of its own, whose engine generates one, writes
 /// its first entry, its key-encryption key's use before the Run exists,
 /// unchained and naming that Run, as the rest of its entries are.
-/// Covers: story:4-74, setting:security.audit_chain, setting:run_state.key_reference
+/// Covers: `story:4-74`, `setting:security.audit_chain`, `setting:run_state.key_reference`
 #[test]
 fn a_generated_runs_first_entry_is_unchained_with_the_audit_chain_off() {
     let env = TestEnv::new();
@@ -293,7 +293,7 @@ fn a_generated_runs_first_entry_is_unchained_with_the_audit_chain_off() {
 /// warning and the control in the Run report's `weakened`, for each control
 /// the Run's report did not list yet; a control its start switched off, and
 /// a second resume with the same settings, add nothing.
-/// Covers: story:4-74
+/// Covers: `story:4-74`
 #[test]
 fn a_resume_that_switches_a_control_off_is_reported_once_as_a_start_is() {
     let env = TestEnv::new();
@@ -361,7 +361,7 @@ fn a_resume_that_switches_a_control_off_is_reported_once_as_a_start_is() {
 
 /// The positive control: with every control on, nothing is reported, the
 /// report has no `weakened`, and the Run's entries are chained.
-/// Covers: story:4-74, setting:security.audit_chain
+/// Covers: `story:4-74`, `setting:security.audit_chain`
 #[test]
 fn a_run_with_every_control_on_reports_no_switch_and_chains_its_entries() {
     let env = TestEnv::new();
@@ -385,7 +385,7 @@ fn a_run_with_every_control_on_reports_no_switch_and_chains_its_entries() {
 /// A further control a composition registers, as Foxhound's may, is
 /// reported as the engine's own are; on an engine whose composition does
 /// not register it, the same value only weakens the Run.
-/// Covers: story:4-74, setting:run_state.durability
+/// Covers: `story:4-74`, `setting:run_state.durability`
 #[test]
 fn a_control_another_composition_registers_is_reported_as_the_engines_own() {
     let (registered, unregistered) = (TestEnv::new(), TestEnv::new());
@@ -489,7 +489,7 @@ const PRESSED_HARDER: SharedTypeValue = SharedTypeValue {
 /// built-in default and the layer that set it, warned of once and listed
 /// in `weakened`, however often the Run starts; its default records
 /// nothing (positive control).
-/// Covers: story:4-117, setting:consent.handling
+/// Covers: `story:4-117`, `setting:consent.handling`
 #[test]
 fn a_registered_weakening_is_recorded_once_as_its_kind_with_its_default_and_layer() {
     let (pressing, gentle) = (TestEnv::new(), TestEnv::new());
@@ -578,7 +578,7 @@ async fn reach(params: Value, context: CallContext) -> Result<Value, CallError> 
 /// A Run that reached hosts through certificate exceptions records them in
 /// the Audit log once, as it ends, by host and kind with each key (ADR
 /// 0042); the Runs above, which reached none, record no such entry.
-/// Covers: story:4-37, setting:tls.accept_invalid_certs
+/// Covers: `story:4-37`, `setting:tls.accept_invalid_certs`
 #[test]
 fn a_run_records_the_certificate_exceptions_it_used_once_as_it_ends() {
     let env = TestEnv::new();

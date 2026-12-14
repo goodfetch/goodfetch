@@ -4,10 +4,6 @@
 //! Daemon writes through the Daemon, the owner the Run index names, so the
 //! progress is the live one, not the last value of committed state, and
 //! the report arrives at the Run's end without ending it.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_test_support::{RuntimeFile, TestEnv};
@@ -29,7 +25,7 @@ fn answer_to(engine: &mut Attached, id: i64) -> Value {
     }
 }
 
-/// Covers: story:3-165, operation:run.progress, operation:run.report, operation:key_value_store.get
+/// Covers: `story:3-165`, `operation:run.progress`, `operation:run.report`, `operation:key_value_store.get`
 #[test]
 fn an_attached_engine_reads_a_run_the_daemon_works_through_the_daemon() {
     let env = TestEnv::new();

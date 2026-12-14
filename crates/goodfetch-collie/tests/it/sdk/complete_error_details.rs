@@ -6,10 +6,6 @@
 //! failures, matching `goodfetch-collie-client`'s `complete_error_details`
 //! Daemon play, TypeScript's `complete-error-details.test.ts` and Python's
 //! `test_complete_error_details.py`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::future::ready;
 use std::time::{Duration, SystemTime};
@@ -414,7 +410,7 @@ fn check_model_effect_artifact_and_redirects(played: &Played) {
 /// The `complete-error-details` client conformance case, linked: every
 /// failure reads every detail its code declares through the linked engine.
 ///
-/// Covers: story:11-38, story:11-39, story:11-191, error:secret_unavailable, error:page_navigated_during_call, error:blocked, error:model_unavailable, error:effect_uncertain, error:artifact_unavailable_offline, error:too_many_redirects, block-cause:rate_limit
+/// Covers: `story:11-38`, `story:11-39`, `story:11-191`, `error:secret_unavailable`, `error:page_navigated_during_call`, `error:blocked`, `error:model_unavailable`, `error:effect_uncertain`, `error:artifact_unavailable_offline`, `error:too_many_redirects`, `block-cause:rate_limit`
 #[test]
 fn each_failure_reads_every_detail_its_code_declares_on_the_linked_engine() {
     let _case = ClientCaseRun::start(

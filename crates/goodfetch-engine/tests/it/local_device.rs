@@ -19,7 +19,7 @@ use serde_json::json;
 const SEED: u64 = 1616;
 const CHILD: &str = "local_device::in_the_namespace_interface_binding_sets_so_bindtodevice";
 
-/// Covers: story:4-44, story:4-45, setting:egress.local_addresses
+/// Covers: `story:4-44`, `story:4-45`, `setting:egress.local_addresses`
 #[test]
 fn on_linux_an_interface_local_address_binds_engine_client_sockets_to_its_device() {
     let env = TestEnv::new();

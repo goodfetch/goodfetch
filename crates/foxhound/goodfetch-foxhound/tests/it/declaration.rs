@@ -132,7 +132,7 @@ fn crawl(
 /// product page pushes one Record of its fields into `products`, and the
 /// oracle verifies the hundred products.
 ///
-/// Covers: story:11-1069, operation:crawl.start, operation:run.records
+/// Covers: `story:11-1069`, `operation:crawl.start`, `operation:run.records`
 #[test]
 fn a_crawl_declared_as_data_fills_its_declared_dataset_on_the_catalog() {
     let env = TestEnv::new();
@@ -171,7 +171,7 @@ fn a_crawl_declared_as_data_fills_its_declared_dataset_on_the_catalog() {
 /// naming a Dataset it does not declare, or a start declaring a Dataset or
 /// a Label beside the declaration, with `invalid_params`.
 ///
-/// Covers: story:11-1069, operation:crawl.start
+/// Covers: `story:11-1069`, `operation:crawl.start`
 #[rstest]
 #[case::extraction_and_declaration(
     json!({ "extraction": { "formats": { "markdown": true } }, "declaration": catalog() }),

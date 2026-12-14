@@ -76,7 +76,6 @@ describe("Response recordings (Scripted engine)", { tags: ["hermetic"] }, () => 
         );
         const env = scriptedEngineEnv(testEnv, "collie", scriptPath);
         const { logger } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         await using collie = await Collie.connect({ env, engine: "attached", logger });
 
         const missingError = await failure(
@@ -125,7 +124,6 @@ describe("Response recordings (Scripted engine)", { tags: ["hermetic"] }, () => 
       try {
         const inputWarc = resolve(join(work, "input.warc"));
         await writeFile(inputWarc, "WARC/1.1\r\n");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         await using collie = await Collie.connect({ env: testEnv.env, engine: "daemon" });
 
         await using run = await collie.start({
@@ -199,7 +197,6 @@ describe("Response recordings (Proving ground + TestEngine)", { tags: ["browser"
         const pageUrl = await taskStartUrl(provingGround, "catalog/1");
         const otherUrl = await taskStartUrl(provingGround, "catalog/2");
 
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         await using collie = await Collie.connect({ env, engine: "attached" });
 
         // 1. Record against Proving ground page.

@@ -898,7 +898,7 @@ fn calls_on<const N: usize>(env: &TestEnv, sent: [(&str, Value); N], paused: boo
 /// state leaves no Session of it in the table: the open, which took its
 /// position before the Run stopped, finds the Run gone under the table's
 /// lock and raises `run_not_found` instead of putting the Session in.
-/// Covers: story:5-60
+/// Covers: `story:5-60`
 #[test]
 fn a_default_session_whose_run_stops_while_it_opens_is_never_left_in_the_table() {
     let env = TestEnv::new();
@@ -916,7 +916,7 @@ fn a_default_session_whose_run_stops_while_it_opens_is_never_left_in_the_table()
 /// confirmed, leaves the open pages straight for the ended ones its later
 /// calls read, under one lock: a call on it raises `page_memory_exceeded`
 /// again, never `closed`.
-/// Covers: story:3-59
+/// Covers: `story:3-59`
 #[test]
 fn a_page_ended_past_its_memory_cap_answers_page_memory_exceeded_once_its_close_is_confirmed() {
     let env = TestEnv::new();
@@ -934,7 +934,7 @@ fn a_page_ended_past_its_memory_cap_answers_page_memory_exceeded_once_its_close_
 /// layer (ADR 0056): a domain below its registrable domain is refused
 /// where the Session opens, before anything is reached, with
 /// `setting_invalid` naming the registrable domain to give instead.
-/// Covers: story:5-62
+/// Covers: `story:5-62`
 #[test]
 fn a_sessions_own_source_with_a_domain_below_its_registrable_domain_is_setting_invalid() {
     let env = TestEnv::new();
@@ -2116,7 +2116,7 @@ fn assert_session_explain_result(explained: &Value, state_path: &str) {
 /// its Run's and Connection's, with value, layer, origin, `locked_by`, and
 /// `yields_to` naming the identity-fixing setting when an inherited
 /// `browser.*` setting yielded to it (ADR 0083).
-/// Covers: story:11-74, operation:config.explain
+/// Covers: `story:11-74`, `operation:config.explain`
 #[test]
 fn config_explain_for_a_session_names_its_settings_locks_and_identity_fixing_source() {
     let env = TestEnv::new();
@@ -2174,7 +2174,7 @@ fn config_explain_for_a_session_names_its_settings_locks_and_identity_fixing_sou
 
 /// `config.explain` rejects `session_id` alongside `run_id` or `settings`
 /// with `invalid_params` (ADR 0083).
-/// Covers: story:11-74, operation:config.explain
+/// Covers: `story:11-74`, `operation:config.explain`
 #[rstest::rstest]
 #[case::with_run_id(json!({ "run_id": "session-explain-invalid", "session_id": "session-explain-invalid.session-1" }))]
 #[case::with_settings(json!({ "session_id": "session-explain-invalid.session-1", "settings": { "browser": { "color_scheme": "light" } } }))]
@@ -2208,7 +2208,7 @@ fn config_explain_rejects_session_id_with_incompatible_params(#[case] params: Va
 }
 
 /// `config.explain` for a closed Session fails with `closed` (ADR 0083).
-/// Covers: story:11-74, operation:config.explain
+/// Covers: `story:11-74`, `operation:config.explain`
 #[test]
 fn config_explain_for_a_closed_session_fails_with_closed() {
     let env = TestEnv::new();
@@ -2252,7 +2252,7 @@ const SESSION_COOKIE_CANARY: &str = "goodfetch-test-session-cookie-canary";
 /// `config.explain` for a Session opened from a `cookie_header` source never
 /// exposes the raw cookie header in `session.source` or `yields_to`
 /// (STYLE.md; ADR 0092).
-/// Covers: story:11-74, operation:config.explain
+/// Covers: `story:11-74`, `operation:config.explain`
 #[test]
 fn config_explain_for_a_cookie_header_session_never_exposes_raw_header() {
     let env = TestEnv::new();
@@ -2315,7 +2315,7 @@ fn config_explain_for_a_cookie_header_session_never_exposes_raw_header() {
 
 /// A Session opened with its own `source` keeps that source and its
 /// `yields_to` in `config.explain` after `run.resume` (ADR 0083).
-/// Covers: story:11-74, operation:config.explain
+/// Covers: `story:11-74`, `operation:config.explain`
 #[test]
 fn resumed_session_retains_own_source_in_config_explain() {
     let env = TestEnv::new();
@@ -2386,7 +2386,7 @@ fn resumed_session_retains_own_source_in_config_explain() {
 
 /// A Session opened with explicit `source: null` over a Run's `session.source`
 /// keeps clearing that inherited source across `run.resume` (ADR 0083).
-/// Covers: story:11-74, operation:config.explain
+/// Covers: `story:11-74`, `operation:config.explain`
 #[test]
 fn resumed_session_retains_cleared_null_source_over_run_source() {
     let env = TestEnv::new();
@@ -2456,7 +2456,7 @@ fn resumed_session_retains_cleared_null_source_over_run_source() {
 
 /// A Session opened without `source` still inherits its Run's `session.source`
 /// across `run.resume` (ADR 0083).
-/// Covers: story:11-74, operation:config.explain
+/// Covers: `story:11-74`, `operation:config.explain`
 #[test]
 fn resumed_session_keeps_inheriting_run_source_when_own_source_omitted() {
     let env = TestEnv::new();
@@ -2836,7 +2836,7 @@ async fn pooled_source_origin(params: Value, context: CallContext) -> Result<Val
 /// keeping operator-configured loopback `cdp_url` exempt from approval and
 /// allowed on model runs while preserving `acting_for_model` when `for_model` is set.
 ///
-/// Covers: story:6-252, story:6-254
+/// Covers: `story:6-252`, `story:6-254`
 #[test]
 fn named_source_preserves_pooled_source_origin_layer_and_for_model() {
     let env = TestEnv::new();
@@ -2927,7 +2927,7 @@ async fn cancelled_borrowed_open(params: Value, context: CallContext) -> Result<
 /// Dropping/cancelling `open_held` while `record()` is pending must not leak
 /// `borrowed_browser_key` for the rest of Run 1's lifetime (#743).
 ///
-/// Covers: story:5-71
+/// Covers: `story:5-71`
 #[test]
 fn cancelled_open_held_does_not_leak_borrowed_browser_claim() {
     let env = TestEnv::new();
@@ -2945,7 +2945,7 @@ fn cancelled_open_held_does_not_leak_borrowed_browser_claim() {
 /// and run/project/default layers honour `exclusive: true` only for the
 /// program's own code (`!acting_for_model && !is_recipe_run`).
 ///
-/// Covers: story:5-71
+/// Covers: `story:5-71`
 #[test]
 fn cdp_url_is_exclusive_honours_layer_model_and_recipe_rules() {
     for layer in [
@@ -4765,7 +4765,7 @@ fn reimport_source_preserves_off_origin_storage_across_resume() {
 /// A Session with `egress.local_addresses` behind an `https://` proxy opens
 /// cleanly without raising `local_address_unavailable`, because the egress
 /// relay chains `https://` upstream proxies inside TLS (ADR 0044, #3753).
-/// Covers: story:4-48
+/// Covers: `story:4-48`
 #[test]
 fn a_session_with_local_addresses_behind_an_https_proxy_opens() {
     let env = TestEnv::new();

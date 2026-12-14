@@ -48,7 +48,6 @@ const settings: CrawlSettings = {
   politeness: { domain: { delay: 0, concurrency: 2 } },
 };
 
-// oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
 const foxhound = await Foxhound.connect({ env });
 try {
   const run = await foxhound.startCrawl(crawl, {

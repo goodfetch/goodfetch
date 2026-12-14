@@ -4,10 +4,6 @@
 //! oracle is the list of connections the relay opened, which stands for
 //! the Proving ground's connection record.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::unused_async_trait_impl,
     reason = "the test network answers at once, through the async interface the relay calls"
 )]
@@ -366,7 +362,7 @@ fn connect(authority: &str) -> String {
 
 const GET: &[u8] = b"GET / HTTP/1.1\r\nHost: site\r\n\r\n";
 
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[rstest::rstest]
 #[case::no_credentials(None)]
 #[case::wrong_credentials(Some("Basic Z29vZGZldGNoOmd1ZXNz"))]
@@ -421,7 +417,7 @@ fn a_client_without_the_sessions_credentials_gets_a_407_and_no_relayed_byte(
 /// for a second plain request on the first's own browser connection,
 /// which closes with no answer made up.
 ///
-/// Covers: story:4-10, story:4-8, story:4-89, error:egress_refused
+/// Covers: `story:4-10`, `story:4-8`, `story:4-89`, `error:egress_refused`
 #[rstest::rstest]
 #[case::tunnelled(Sent::AsATunnel)]
 #[case::terminated(Sent::Terminated)]
@@ -518,7 +514,7 @@ fn a_name_that_rebinds_to_a_private_address_is_refused_on_its_next_connection_an
     );
 }
 
-/// Covers: story:4-10, story:4-12, error:egress_refused
+/// Covers: `story:4-10`, `story:4-12`, `error:egress_refused`
 #[test]
 fn through_an_upstream_proxy_a_private_answer_is_refused_before_the_proxy_sees_it() {
     let resolver = ScriptedResolver::new([
@@ -586,7 +582,7 @@ fn through_an_upstream_proxy_a_private_answer_is_refused_before_the_proxy_sees_i
 /// connection is refused at the egress relay with zero connections opened to
 /// the private address (ADR 0017, ADR 0067; ticket 650).
 ///
-/// Covers: story:4-92, story:4-10, error:egress_refused
+/// Covers: `story:4-92`, `story:4-10`, `error:egress_refused`
 #[rstest::rstest]
 #[case::metadata(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)))]
 #[case::intranet(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))]
@@ -723,7 +719,7 @@ async fn tls_proxy(
 /// endpoint's (ADR 0042). A proxy whose certificate the Run does not trust
 /// is unreachable and hears no CONNECT.
 ///
-/// Covers: story:4-10, story:4-12, error:egress_refused
+/// Covers: `story:4-10`, `story:4-12`, `error:egress_refused`
 #[test]
 fn through_an_https_upstream_proxy_a_private_answer_is_refused_before_the_proxy_sees_it() {
     let (server, trusted) = tls_proxy_server_and_trust();
@@ -795,7 +791,7 @@ fn through_an_https_upstream_proxy_a_private_answer_is_refused_before_the_proxy_
 /// address of that family and tunnels inside TLS; a Session holding only the
 /// other family opens no connection to the proxy and reports it unreachable.
 ///
-/// Covers: story:4-48, story:4-10, story:4-12
+/// Covers: `story:4-48`, `story:4-10`, `story:4-12`
 #[test]
 fn through_an_https_upstream_proxy_the_connection_to_the_proxy_binds_the_sessions_local_address() {
     #[cfg(target_os = "linux")]
@@ -874,7 +870,7 @@ fn through_an_https_upstream_proxy_the_connection_to_the_proxy_binds_the_session
 /// A proxy's 407 reaches the browser as the proxy's, its body left out, and
 /// the Session learns that the proxy refused its credentials.
 ///
-/// Covers: story:4-10, error:proxy_auth_failed
+/// Covers: `story:4-10`, `error:proxy_auth_failed`
 #[test]
 fn an_upstream_proxy_answering_407_reaches_the_browser_and_marks_the_credentials_refused() {
     let resolver = ScriptedResolver::new([goodfetch_test_support::Lookup::new(
@@ -918,7 +914,7 @@ fn an_upstream_proxy_answering_407_reaches_the_browser_and_marks_the_credentials
 /// `403`, the Session is told the refusal, naming the proxy's address and
 /// the setting, and no connection opens.
 ///
-/// Covers: story:4-16, error:egress_refused, setting:egress.no_private_endpoints
+/// Covers: `story:4-16`, `error:egress_refused`, `setting:egress.no_private_endpoints`
 #[test]
 fn an_upstream_proxy_whose_own_address_is_refused_carries_nothing() {
     let resolver = ScriptedResolver::new([goodfetch_test_support::Lookup::new(
@@ -978,7 +974,7 @@ fn an_upstream_proxy_whose_own_address_is_refused_carries_nothing() {
 /// reached no proxy, which it raises as `proxy_unavailable` naming the
 /// proxy.
 ///
-/// Covers: story:5-88, error:proxy_unavailable
+/// Covers: `story:5-88`, `error:proxy_unavailable`
 #[test]
 fn an_upstream_proxy_that_never_answers_is_unreachable_at_the_connect_deadline() {
     let resolver = ScriptedResolver::new([goodfetch_test_support::Lookup::new(
@@ -1025,7 +1021,7 @@ fn an_upstream_proxy_that_never_answers_is_unreachable_at_the_connect_deadline()
 /// connection ends with nothing relayed once [`super::deadlines::HEAD_DEADLINE`]
 /// passed.
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[test]
 fn a_client_that_sends_no_head_is_dropped_at_the_head_deadline() {
     let network = Scripted::new(None, Far::Site);
@@ -1048,7 +1044,7 @@ fn a_client_that_sends_no_head_is_dropped_at_the_head_deadline() {
 /// The domain policy holds a connection no interception sees, such as a
 /// WebSocket's or WebRTC's over TCP, at the relay too.
 ///
-/// Covers: story:4-10, error:egress_refused
+/// Covers: `story:4-10`, `error:egress_refused`
 #[test]
 fn a_host_the_domain_policy_refuses_is_refused_at_the_relay_too() {
     let network = Scripted::new(None, Far::Site);
@@ -1082,7 +1078,7 @@ fn a_host_the_domain_policy_refuses_is_refused_at_the_relay_too() {
 /// reaches the browser unchanged. One to a private address is refused
 /// with no answer made up.
 ///
-/// Covers: story:4-10, error:egress_refused
+/// Covers: `story:4-10`, `error:egress_refused`
 #[test]
 fn a_plain_request_reaches_the_site_in_origin_form_and_a_private_one_reaches_nothing() {
     let network = Scripted::new(None, Far::Site);
@@ -1131,7 +1127,7 @@ fn a_plain_request_reaches_the_site_in_origin_form_and_a_private_one_reaches_not
 /// address is refused before the proxy sees it, and closes the browser's
 /// connection with no answer made up.
 ///
-/// Covers: story:4-10, error:egress_refused
+/// Covers: `story:4-10`, `error:egress_refused`
 #[test]
 fn through_an_upstream_proxy_each_plain_request_is_judged_and_goes_as_sent() {
     let answers = vec![
@@ -1193,7 +1189,7 @@ fn refused_rules(told: &Told) -> Vec<EgressRule> {
 /// gave it; a later one the domain policy refuses reaches nothing and
 /// closes the browser's connection with no answer made up.
 ///
-/// Covers: story:4-10, error:egress_refused
+/// Covers: `story:4-10`, `error:egress_refused`
 #[test]
 fn a_browser_connection_carries_each_plain_request_judged_on_its_own() {
     let answers = vec![
@@ -1262,7 +1258,7 @@ fn plain_request(method: &str, fields: &str, body: &str) -> (String, String) {
 /// interim answer passed on before the final one, so the browser's next
 /// request goes on the same site connection and gets its own answer.
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[rstest::rstest]
 #[case::a_body_of_a_length(
     "POST",
@@ -1318,7 +1314,7 @@ fn each_message_ends_where_its_framing_says_and_the_next_request_follows(
 /// browser asks to close, closes the browser's connection after the
 /// answer reaches it, so the browser's next request opens a new one.
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[rstest::rstest]
 #[case::an_answer_until_the_close("", "HTTP/1.1 200 OK\r\n\r\nuntil the close")]
 #[case::an_answer_that_asks_to_close(
@@ -1358,7 +1354,7 @@ fn an_answer_that_ends_its_connection_closes_the_browser_s_too(
 /// bytes the browser sent past its request reach the site, and the site's
 /// reach the browser, both ways from then on.
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[test]
 fn a_switch_of_protocols_hands_the_connection_over_both_ways() {
     let switched = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\n";
@@ -1383,7 +1379,7 @@ fn a_switch_of_protocols_hands_the_connection_over_both_ways() {
 /// relay's `407` and goes nowhere, while a later one with none is the
 /// connection's own.
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[test]
 fn a_later_request_with_other_credentials_gets_a_407_and_goes_nowhere() {
     let network = Scripted::new(None, Far::Answers(vec![SITE_ANSWER; 3]));
@@ -1418,7 +1414,7 @@ fn a_later_request_with_other_credentials_gets_a_407_and_goes_nowhere() {
 /// A browser's connection the browser sends no request on after an answer
 /// closes at the idle deadline, while the site's stays open.
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[test]
 fn a_browser_connection_with_no_next_request_closes_at_the_idle_deadline() {
     let network = Scripted::new(None, Far::Answers(vec![SITE_ANSWER; 2]));
@@ -1443,7 +1439,7 @@ fn a_browser_connection_with_no_next_request_closes_at_the_idle_deadline() {
 /// the browser would name it: a tunnel gets the relay's 502, a plain
 /// request a closed connection, so the browser fails it.
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[test]
 fn a_name_with_no_address_is_unreached_by_name_and_the_browser_fails_it() {
     let network = Scripted::new(None, Far::Site);
@@ -1478,7 +1474,7 @@ fn a_name_with_no_address_is_unreached_by_name_and_the_browser_fails_it() {
 
 /// The relay reads a ClientHello whole, from one record or several, and
 /// refuses records of another protocol.
-/// Covers: story:4-40
+/// Covers: `story:4-40`
 #[test]
 fn a_client_hello_is_read_from_its_records_whole_or_split() {
     let read = |name: &str| {
@@ -1517,7 +1513,7 @@ fn a_client_hello_is_read_from_its_records_whole_or_split() {
 /// the Scripted network at 169.254.169.254 stands in for the metadata
 /// service; the oracle is the connections the relay opened.
 ///
-/// Covers: story:4-11, story:4-13, setting:egress.private_ranges, setting:network.resolve
+/// Covers: `story:4-11`, `story:4-13`, `setting:egress.private_ranges`, `setting:network.resolve`
 #[rstest::rstest]
 #[case::loopback_under_its_range("127.0.0.1", &["127.0.0.0/8"])]
 #[case::loopback_by_the_hosts_name("127.0.0.1", &["mapped.test"])]
@@ -1543,7 +1539,7 @@ fn a_mapped_answer_the_private_ranges_list_is_reached(
 /// metadata address is listed only by its exact address, never through a
 /// range or a host's name that covers it.
 ///
-/// Covers: story:4-11, story:4-13, error:egress_refused, setting:egress.private_ranges, setting:network.resolve
+/// Covers: `story:4-11`, `story:4-13`, `error:egress_refused`, `setting:egress.private_ranges`, `setting:network.resolve`
 #[rstest::rstest]
 #[case::loopback_unlisted("127.0.0.1", &[])]
 #[case::metadata_under_a_range_that_covers_it("169.254.169.254", &["169.254.0.0/16"])]
@@ -1619,7 +1615,7 @@ fn seed(name: &str) -> Vec<u8> {
 /// browser's fingerprint alone (ADR 0042); its bytes reach the site
 /// unchanged, and a tunnel that carries no TLS tells nothing.
 ///
-/// Covers: story:4-40
+/// Covers: `story:4-40`
 #[test]
 fn a_tunnel_it_passes_tells_the_session_the_browsers_client_hello_and_changes_no_byte() {
     let network = Scripted::new(None, Far::Site);
@@ -1847,7 +1843,7 @@ refusal = { code = "egress_refused", rule = "private_address" }
 /// it judges before it would. Only a URL the WHATWG parser
 /// refuses never reaches the relay, as no browser sends it.
 ///
-/// Covers: story:4-10, story:4-89, error:egress_refused
+/// Covers: `story:4-10`, `story:4-89`, `error:egress_refused`
 #[rstest::rstest]
 #[case::as_the_browser_sends_it(Sent::AsTheBrowserSendsIt, false)]
 #[case::as_a_tunnel(Sent::AsATunnel, false)]
@@ -1937,7 +1933,7 @@ fn bound_network(case: &SsrfCase, dns: &goodfetch_engine::dns::Dns) -> super::Tc
 /// `network.resolve` mapping. The positive control, the listener's own
 /// address once the Session lists it, reaches it.
 ///
-/// Covers: story:4-48, story:4-89, error:egress_refused
+/// Covers: `story:4-48`, `story:4-89`, `error:egress_refused`
 #[test]
 fn with_local_addresses_every_address_case_of_the_ssrf_table_is_refused_at_the_relay() {
     let runner = Runner::committed(
@@ -2067,7 +2063,7 @@ async fn a_request_s_url_names_the_authority_its_connection_asked_for(
 /// and one whose end is in doubt is refused, so no byte of one request is
 /// read as the next (RFC 9112, section 6.3).
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[rstest::rstest]
 #[case::no_body("", Some(Body::Length(0)))]
 #[case::a_length("content-length: 5\r\n", Some(Body::Length(5)))]
@@ -2095,7 +2091,7 @@ fn a_request_whose_body_s_end_is_in_doubt_is_refused(
 /// An answer's body ends as its head says, `true` when the site's
 /// connection closes after it (RFC 9112, sections 6.1 and 6.3).
 ///
-/// Covers: story:4-10
+/// Covers: `story:4-10`
 #[rstest::rstest]
 #[case::a_length("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n", false, Some((Body::Length(5), false)))]
 #[case::to_head("HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n", true, Some((Body::Length(0), false)))]
@@ -2159,7 +2155,7 @@ const CHECK_EGRESS_RELAY_TABLE: goodfetch_protocol::catalog::Operation =
 /// opened in process on a test Run via `EgressRelay::open`, verified
 /// against the Run's Audit log.
 ///
-/// Covers: story:4-10, story:4-11
+/// Covers: `story:4-10`, `story:4-11`
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_egress_relay_passes_its_column_of_the_endpoint_table() {
     use goodfetch_engine::clock::Clock;

@@ -3,10 +3,6 @@
 //! path drops packets is reached over IPv4 once the Session's
 //! `resolver.attempt_delay` has passed. The Proving ground's IPv6 loopback
 //! address on its port takes no connection, as a path that drops packets.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
@@ -34,7 +30,7 @@ const IPV6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 /// as a path that drops packets, where macOS may complete the handshake
 /// and leave the connection unanswered (`proving-ground`'s `blackhole`).
 ///
-/// Covers: setting:resolver.attempt_delay
+/// Covers: `setting:resolver.attempt_delay`
 #[rstest]
 fn a_host_whose_ipv6_path_drops_packets_is_reached_over_ipv4_after_the_sessions_attempt_delay(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,

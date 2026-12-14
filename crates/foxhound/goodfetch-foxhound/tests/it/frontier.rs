@@ -18,10 +18,6 @@
     clippy::disallowed_types,
     reason = "the test's handler fetches the Proving ground's pages from outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{Read as _, Write as _};
 
@@ -297,7 +293,7 @@ pub(crate) fn not_added(reason: &str, url: &str) -> Value {
 /// of `ftp:`, `file:`, `gopher:` or `data:` is `unsupported_scheme`, and one
 /// that does not parse `invalid_url` (ADRs 0118 and 0120, SC-03).
 ///
-/// Covers: story:6-201, story:6-202, story:6-211, story:4-100, story:11-1022, operation:run.seeds, operation:crawl.start, operation:crawl_request.enqueue
+/// Covers: `story:6-201`, `story:6-202`, `story:6-211`, `story:4-100`, `story:11-1022`, `operation:run.seeds`, `operation:crawl.start`, `operation:crawl_request.enqueue`
 #[test]
 fn each_seed_is_answered_as_an_enqueue_is_and_run_seeds_lists_the_answers() {
     let env = TestEnv::new();
@@ -377,7 +373,7 @@ fn each_seed_is_answered_as_an_enqueue_is_and_run_seeds_lists_the_answers() {
     );
 }
 
-/// Covers: story:6-201, story:6-202, operation:run.seeds, operation:crawl.start
+/// Covers: `story:6-201`, `story:6-202`, `operation:run.seeds`, `operation:crawl.start`
 #[test]
 fn a_crawl_whose_every_seed_is_refused_finishes_at_once_and_says_why() {
     let env = TestEnv::new();
@@ -432,7 +428,7 @@ fn a_crawl_whose_every_seed_is_refused_finishes_at_once_and_says_why() {
 /// against that page's document's base URL: its `<base href>` on
 /// `links/1`, the URL `/old/shelf` moved to on `links/2`.
 ///
-/// Covers: story:6-231, story:6-211, story:11-1022, operation:crawl_request.enqueue
+/// Covers: `story:6-231`, `story:6-211`, `story:11-1022`, `operation:crawl_request.enqueue`
 #[test]
 fn an_enqueue_resolves_against_its_documents_base_href_and_the_url_it_was_redirected_to() {
     let env = TestEnv::new();
@@ -496,7 +492,7 @@ fn an_enqueue_resolves_against_its_documents_base_href_and_the_url_it_was_redire
     );
 }
 
-/// Covers: error:attempt_ended, operation:crawl_request.enqueue
+/// Covers: `error:attempt_ended`, `operation:crawl_request.enqueue`
 #[test]
 fn an_enqueue_from_an_attempt_that_ended_fails_with_attempt_ended() {
     let env = TestEnv::new();
@@ -537,7 +533,7 @@ fn an_enqueue_from_an_attempt_that_ended_fails_with_attempt_ended() {
 /// parameters in their order and its tracking parameters kept (pitfalls
 /// U04, U06).
 ///
-/// Covers: story:6-213, operation:run.seeds, operation:crawl.start, operation:crawl_request.enqueue
+/// Covers: `story:6-213`, `operation:run.seeds`, `operation:crawl.start`, `operation:crawl_request.enqueue`
 #[test]
 fn tracking_parameters_order_sessions_and_fragments_never_split_a_page_fetched_at_its_own_url() {
     let env = TestEnv::new();
@@ -609,7 +605,7 @@ fn tracking_parameters_order_sessions_and_fragments_never_split_a_page_fetched_a
 /// replaces the identity (ADR 0005). Each request reaches its handler with
 /// the method and body it is sent with.
 ///
-/// Covers: story:6-212, story:6-214, operation:run.seeds, operation:crawl.start
+/// Covers: `story:6-212`, `story:6-214`, `operation:run.seeds`, `operation:crawl.start`
 #[test]
 fn a_post_with_two_bodies_is_two_requests_and_a_declared_key_replaces_the_identity() {
     let env = TestEnv::new();
@@ -667,7 +663,7 @@ fn a_post_with_two_bodies_is_two_requests_and_a_declared_key_replaces_the_identi
 /// their priority; `b.test`'s urgent request goes first in its own domain
 /// only, so the domains still take turns as they would with no priority.
 ///
-/// Covers: story:6-215, operation:crawl_request.enqueue
+/// Covers: `story:6-215`, `operation:crawl_request.enqueue`
 #[test]
 fn priority_and_forefront_order_a_domains_requests_and_never_the_domains_turns() {
     let env = TestEnv::new();

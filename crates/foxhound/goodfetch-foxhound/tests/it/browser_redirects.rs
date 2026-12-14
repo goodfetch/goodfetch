@@ -14,10 +14,6 @@
 //! - Each hop goes through the gate (`out_of_scope`, `duplicate`, `robots_txt`).
 //! - Refresh stubs within `fetch.refresh.max_delay` are followed at once from
 //!   the document's one read; reloads, `<noscript>`, and longer delays stay.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 
@@ -116,7 +112,7 @@ fn run_browser_crawl(
 /// A redirect loop under `fetch.redirect.max` stops at `max + 1` requests with
 /// `too_many_redirects` carrying `RedirectLimit::Setting` (ADR 0118).
 ///
-/// Covers: story:5-124, setting:fetch.redirect.max, error:too_many_redirects
+/// Covers: `story:5-124`, `setting:fetch.redirect.max`, `error:too_many_redirects`
 #[rstest]
 #[case::five(5)]
 #[case::nineteen(19)]
@@ -163,7 +159,7 @@ fn browser_redirect_loop_stops_at_max_plus_one_requests(#[case] max: u32) {
 /// `response_not_ok`, and a status listed in `crawl.handle_statuses` is
 /// delivered unfollowed on the browser tier (ADR 0118).
 ///
-/// Covers: story:5-124, setting:fetch.redirect.max, setting:crawl.handle_statuses, error:response_not_ok
+/// Covers: `story:5-124`, `setting:fetch.redirect.max`, `setting:crawl.handle_statuses`, `error:response_not_ok`
 #[test]
 fn browser_tier_reaches_19_hops_fails_unfollowed_3xx_and_handles_listed_301() {
     let env = TestEnv::new();
@@ -222,7 +218,7 @@ fn browser_tier_reaches_19_hops_fails_unfollowed_3xx_and_handles_listed_301() {
 /// Fetch's 301/302/303/307/308 method and body rules hold across redirect hops
 /// on the browser tier (ADR 0118).
 ///
-/// Covers: story:5-124
+/// Covers: `story:5-124`
 #[rstest]
 #[case::a_301_turns_post_into_get("/redirect/301", "POST", "GET", false)]
 #[case::a_302_turns_post_into_get("/redirect/302", "POST", "GET", false)]
@@ -271,7 +267,7 @@ fn browser_tier_preserves_fetch_redirect_method_and_body_rules(
 /// Browser redirect hops pass through the gate (`out_of_scope`, `duplicate`,
 /// `robots_txt`) and honour 3xx `Retry-After` bounds (ADR 0118).
 ///
-/// Covers: story:5-124, setting:politeness.retry_after.max, error:response_unavailable
+/// Covers: `story:5-124`, `setting:politeness.retry_after.max`, `error:response_unavailable`
 #[test]
 fn browser_redirect_hops_are_gated_for_scope_duplicate_robots_and_retry_after() {
     let env = TestEnv::new();
@@ -349,7 +345,7 @@ fn browser_redirect_hops_are_gated_for_scope_duplicate_robots_and_retry_after() 
 /// Refresh stubs within `fetch.refresh.max_delay` are followed at once on the
 /// browser tier while longer delays, `<noscript>`, and reloads stay (ADR 0118).
 ///
-/// Covers: story:5-125, setting:fetch.refresh.max_delay
+/// Covers: `story:5-125`, `setting:fetch.refresh.max_delay`
 #[rstest]
 #[case::default_100s(
     json!(100_000),
@@ -406,7 +402,7 @@ fn browser_tier_follows_refresh_stubs_within_max_delay_at_once(
 /// `HopChecks::reached`, so a subsequent `GET /target` is skipped as
 /// `duplicate` (matching the `http` tier, ADR 0118 and ADR 0120).
 ///
-/// Covers: story:5-124
+/// Covers: `story:5-124`
 #[test]
 fn browser_post_302_records_get_key_so_following_get_is_duplicate() {
     let env = TestEnv::new();
@@ -459,7 +455,7 @@ fn browser_post_302_records_get_key_so_following_get_is_duplicate() {
 /// `crawl.content_types` ends `skipped` (`content_type`) without following its
 /// `Refresh` response header, matching the `http` tier (ADRs 0118 and 0119).
 ///
-/// Covers: story:5-125, setting:crawl.content_types
+/// Covers: `story:5-125`, `setting:crawl.content_types`
 #[test]
 fn browser_refuses_disallowed_content_type_before_following_refresh_header() {
     let env = TestEnv::new();

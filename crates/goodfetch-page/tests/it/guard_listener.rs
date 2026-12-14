@@ -3,10 +3,6 @@
 //! events: a page's synthetic event elsewhere in that window goes on as
 //! the page sent it, as Playwright's listener lets it, against real Chrome
 //! for Testing and the Proving ground.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_recording_gate::RecordingGate;
 use serde_json::{Map, json};
@@ -19,7 +15,7 @@ const HISTORY: &str = "2.navigation.test";
 /// A click on a button while the page dispatches synthetic clicks on its
 /// body without a pause lands once, and none of the page's own events is
 /// cancelled.
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[test]
 fn a_click_cancels_none_of_the_pages_own_synthetic_events() {
     let gate = RecordingGate::new();
@@ -73,7 +69,7 @@ fn a_click_cancels_none_of_the_pages_own_synthetic_events() {
 /// transitions, ignores unrelated background CSS animation on a sibling, and
 /// refuses a permanently moving target before dispatch with `target_stable`
 /// (#4782).
-/// Covers: operation:locator.click, error:deadline_exceeded
+/// Covers: `operation:locator.click`, `error:deadline_exceeded`
 #[test]
 fn scripted_motion_without_animation_metadata_waits_or_refuses_while_unrelated_animation_passes() {
     let gate = RecordingGate::new();
@@ -188,7 +184,7 @@ fn scripted_motion_without_animation_metadata_waits_or_refuses_while_unrelated_a
 /// (on `pointerover`) never activates Delete and refuses at the deadline,
 /// whereas a replacement before verification establishes fresh stability and
 /// succeeds (#4782).
-/// Covers: operation:locator.click, error:deadline_exceeded
+/// Covers: `operation:locator.click`, `error:deadline_exceeded`
 #[test]
 fn same_node_save_to_delete_after_verification_refuses_while_pre_verification_replacement_succeeds()
 {
@@ -340,7 +336,7 @@ async fn assert_label_kind_checks(program: &mut crate::handler_page::Program, pa
 /// protected and forced modes (`target_unsupported` immediately on wrong kind),
 /// while persistent ambiguity raises `target_not_unique` at the deadline and
 /// transient duplicates resolve under both modes (#4782).
-/// Covers: operation:locator.fill, operation:locator.click, error:target_unsupported, error:target_not_unique
+/// Covers: `operation:locator.fill`, `operation:locator.click`, `error:target_unsupported`, `error:target_not_unique`
 #[test]
 fn label_kind_check_and_ambiguity_hold_under_both_protected_and_forced_modes() {
     let gate = RecordingGate::new();
@@ -421,7 +417,7 @@ fn label_kind_check_and_ambiguity_hold_under_both_protected_and_forced_modes() {
 /// Scrolling an off-screen target into view reobserves stability within the
 /// original deadline, and a late-attaching iframe target stabilizes cleanly
 /// within the same deadline (#4782).
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[test]
 fn scroll_reobservation_and_late_iframe_stabilize_within_original_deadline() {
     let gate = RecordingGate::new();
@@ -549,7 +545,7 @@ fn read_forced_provenance(home: &std::path::Path) -> Vec<serde_json::Value> {
 /// stops with a non-retryable `deadline_exceeded` carrying `observed` and at
 /// most one submission, whereas an early cover neutralized before reaching the
 /// site retries safely within the original deadline and succeeds once (#4783).
-/// Covers: operation:locator.click, error:deadline_exceeded
+/// Covers: `operation:locator.click`, `error:deadline_exceeded`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -722,7 +718,7 @@ fn delivered_press_with_intercepted_release_stops_non_retryably_while_early_supp
 /// and `locator.drag_to` whose Phase 1 press landed before Phase 2 times out,
 /// both fail non-retryably with `observed` and never replay the delivered
 /// first input (#4783).
-/// Covers: operation:locator.dblclick, operation:locator.drag_to, error:deadline_exceeded
+/// Covers: `operation:locator.dblclick`, `operation:locator.drag_to`, `error:deadline_exceeded`
 #[test]
 fn dblclick_second_intercepted_and_drag_phase2_timeout_stop_without_replay() {
     let gate = RecordingGate::new();
@@ -826,7 +822,7 @@ fn dblclick_second_intercepted_and_drag_phase2_timeout_stop_without_replay() {
 /// only once input is actually dispatched — never on pre-dispatch refusals
 /// (`target_unsupported`, `target_not_unique`, pre-dispatch timeout), and even
 /// when the call fails after dispatch (#4783).
-/// Covers: operation:locator.click, operation:locator.fill, operation:locator.drag_to
+/// Covers: `operation:locator.click`, `operation:locator.fill`, `operation:locator.drag_to`
 #[test]
 fn forced_provenance_records_post_dispatch_failure_and_skips_pre_dispatch_refusals() {
     let gate = RecordingGate::new();

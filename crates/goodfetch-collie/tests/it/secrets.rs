@@ -9,10 +9,6 @@
 //! file the test's folder holds, raw and encoded. With no OS keychain on
 //! the host, the key reference's default is the encrypted local file.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests write the encrypted local files of the test's Goodfetch home themselves"
 )]
@@ -92,7 +88,7 @@ fn leaks(canaries: &Canaries, env: &TestEnv, replies: &[Value]) -> Vec<String> {
         .collect()
 }
 
-/// Covers: story:4-49, error:setting_invalid, setting:run_state.key_reference
+/// Covers: `story:4-49`, `error:setting_invalid`, `setting:run_state.key_reference`
 #[test]
 fn a_raw_value_as_the_key_reference_is_refused_with_setting_invalid_naming_no_value() {
     let env = TestEnv::new();
@@ -121,7 +117,7 @@ fn a_raw_value_as_the_key_reference_is_refused_with_setting_invalid_naming_no_va
 /// certificate's key as a value, a canary standing for a pasted key, is
 /// refused with `setting_invalid` naming the setting, and the value appears
 /// in no reply, log or file, the logs at `trace`.
-/// Covers: story:4-34, error:setting_invalid, setting:tls.client_certificates
+/// Covers: `story:4-34`, `error:setting_invalid`, `setting:tls.client_certificates`
 #[test]
 fn a_raw_client_certificate_key_is_refused_with_setting_invalid_naming_no_value() {
     let env = TestEnv::new();
@@ -158,7 +154,7 @@ fn a_raw_client_certificate_key_is_refused_with_setting_invalid_naming_no_value(
     );
 }
 
-/// Covers: story:4-49, setting:run_state.key_reference
+/// Covers: `story:4-49`, `setting:run_state.key_reference`
 #[test]
 fn config_explain_shows_the_key_reference_never_its_value() {
     let env = TestEnv::new();
@@ -194,7 +190,7 @@ fn config_explain_shows_the_key_reference_never_its_value() {
     );
 }
 
-/// Covers: story:4-49, story:4-62, setting:run_state.key_reference
+/// Covers: `story:4-49`, `story:4-62`, `setting:run_state.key_reference`
 #[test]
 fn a_run_resolves_its_key_reference_at_start_and_records_the_use_without_the_value() {
     let env = TestEnv::new();
@@ -238,7 +234,7 @@ fn a_run_resolves_its_key_reference_at_start_and_records_the_use_without_the_val
     );
 }
 
-/// Covers: story:4-60, error:secret_unavailable, setting:run_state.key_reference
+/// Covers: `story:4-60`, `error:secret_unavailable`, `setting:run_state.key_reference`
 #[test]
 fn a_run_whose_key_variable_is_unset_is_refused_with_secret_unavailable_before_it_exists() {
     let env = TestEnv::new();
@@ -328,7 +324,7 @@ fn encrypted(value: &str, identity: &age::x25519::Identity) -> Vec<u8> {
 /// that gives its value only once the other Run's navigation answered,
 /// another Run's page goes on. A navigation held up by the wait never
 /// answers, and fails past the engine's message deadline.
-/// Covers: operation:run.new_page, operation:page.goto, setting:proxy.password
+/// Covers: `operation:run.new_page`, `operation:page.goto`, `setting:proxy.password`
 #[cfg(unix)]
 #[test]
 fn a_session_waiting_on_its_proxy_secret_holds_up_no_other_runs_page() {
@@ -445,7 +441,7 @@ fn explained_key_reference(
     (setting["value"].clone(), setting["layer"].clone())
 }
 
-/// Covers: story:4-50, story:4-62, setting:run_state.key_reference
+/// Covers: `story:4-50`, `story:4-62`, `setting:run_state.key_reference`
 #[test]
 fn a_run_resolves_its_key_from_an_encrypted_local_file_and_no_output_holds_it() {
     let env = TestEnv::new();
@@ -477,7 +473,7 @@ fn a_run_resolves_its_key_from_an_encrypted_local_file_and_no_output_holds_it() 
     );
 }
 
-/// Covers: story:4-50, error:secret_unavailable, setting:run_state.key_reference
+/// Covers: `story:4-50`, `error:secret_unavailable`, `setting:run_state.key_reference`
 #[cfg(unix)]
 #[test]
 fn an_identity_file_other_users_may_read_refuses_the_run_with_the_chmod_that_closes_it() {
@@ -512,7 +508,7 @@ fn an_identity_file_other_users_may_read_refuses_the_run_with_the_chmod_that_clo
     );
 }
 
-/// Covers: story:4-50, setting:run_state.key_reference
+/// Covers: `story:4-50`, `setting:run_state.key_reference`
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[rstest::rstest]
 #[case::from_the_executable(false)]
@@ -738,7 +734,7 @@ mod keychain {
         }
     }
 
-    /// Covers: story:4-50, story:4-62, setting:run_state.key_reference
+    /// Covers: `story:4-50`, `story:4-62`, `setting:run_state.key_reference`
     #[test]
     fn a_run_resolves_its_key_from_the_os_keychain_and_no_output_holds_it() {
         let env = TestEnv::new();
@@ -781,7 +777,7 @@ mod keychain {
         );
     }
 
-    /// Covers: story:4-50, error:secret_unavailable, setting:run_state.key_reference
+    /// Covers: `story:4-50`, `error:secret_unavailable`, `setting:run_state.key_reference`
     #[test]
     fn a_run_whose_keychain_item_is_missing_is_refused_with_secret_unavailable() {
         let env = TestEnv::new();
@@ -807,7 +803,7 @@ mod keychain {
         );
     }
 
-    /// Covers: story:4-50, setting:run_state.key_reference
+    /// Covers: `story:4-50`, `setting:run_state.key_reference`
     #[test]
     fn with_the_os_keychain_the_key_reference_defaults_to_it() {
         let env = TestEnv::new();
@@ -893,7 +889,7 @@ pub(crate) mod external_providers {
 
     /// A Run whose key-encryption key the vendor's CLI holds starts, and
     /// the key is in no reply, log or file.
-    /// Covers: story:4-50, setting:run_state.key_reference, setting:secret_providers.op.command, setting:secret_providers.bw.command
+    /// Covers: `story:4-50`, `setting:run_state.key_reference`, `setting:secret_providers.op.command`, `setting:secret_providers.bw.command`
     #[rstest]
     #[case::one_password(Vendor::OnePassword)]
     #[case::bitwarden(Vendor::Bitwarden)]
@@ -931,7 +927,7 @@ pub(crate) mod external_providers {
 
     /// With no `secret_providers.<scheme>.command`, the Run is refused with
     /// `secret_unavailable`, `not_configured`, before it exists.
-    /// Covers: story:4-50, error:secret_unavailable, setting:run_state.key_reference
+    /// Covers: `story:4-50`, `error:secret_unavailable`, `setting:run_state.key_reference`
     #[rstest]
     #[case::one_password(Vendor::OnePassword)]
     #[case::bitwarden(Vendor::Bitwarden)]

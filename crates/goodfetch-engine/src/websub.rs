@@ -478,7 +478,7 @@ mod tests {
     /// signature (ignored + 2xx), missing signature (rejected 400), and
     /// private hub detection (issue 1880).
     ///
-    /// Covers: row:CO-102
+    /// Covers: `row:CO-102`
     #[test]
     fn websub_registry_verifies_challenges_and_enforces_signatures() {
         let registry = Arc::new(WebSubRegistry::new());

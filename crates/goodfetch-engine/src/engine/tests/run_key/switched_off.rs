@@ -27,7 +27,7 @@ fn unsealed() -> Value {
 /// key-encryption key; its report lists the control as weakened. A value
 /// stored so opens only in a Run whose field encryption was off: a Run
 /// that seals refuses it.
-/// Covers: story:4-67, setting:security.field_encryption
+/// Covers: `story:4-67`, `setting:security.field_encryption`
 #[test]
 fn a_run_with_field_encryption_off_stores_its_fields_unsealed_and_makes_no_key() {
     let env = TestEnv::new();
@@ -132,7 +132,7 @@ fn a_run_with_field_encryption_off_stores_its_fields_unsealed_and_makes_no_key()
 /// leaves none of its bytes in the run file once its WAL is checkpointed,
 /// free pages included; off, its bytes stay there (the positive control).
 /// The fields are stored unsealed, so their bytes are the value's own.
-/// Covers: story:4-67, setting:security.secure_delete
+/// Covers: `story:4-67`, `setting:security.secure_delete`
 #[rstest]
 #[case::on(true)]
 #[case::off(false)]
@@ -212,7 +212,7 @@ const ROUNDS: usize = 6;
 /// unsealed so a byte search finds it before the discard (the positive
 /// control), and are discarded: none of those values is left in the home,
 /// the Run index and the install database included.
-/// Covers: story:4-65, operation:run.discard, setting:run_state.layout, setting:security.field_encryption
+/// Covers: `story:4-65`, `operation:run.discard`, `setting:run_state.layout`, `setting:security.field_encryption`
 #[rstest]
 fn thirty_discarded_runs_leave_none_of_their_fields_in_the_home(
     #[values(Layout::PerRun, Layout::PerInstall)] layout: Layout,

@@ -6,10 +6,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_counted_work::CountedWork;
 use std::collections::BTreeMap;
@@ -81,24 +77,24 @@ fn refused(details: &Value) -> Option<(String, Value)> {
 /// a typed Label's Payload fits its schema, a missing one read as `null`;
 /// a Label declared without a schema takes any Payload.
 ///
-/// Covers: story:6-223
+/// Covers: `story:6-223`
 #[rstest]
-/// Covers: setting:crawl.payload.max_size
+/// Covers: `setting:crawl.payload.max_size`
 #[case::exactly_the_cap("untyped", Some(json!("x".repeat(30))), None)]
-/// Covers: setting:crawl.payload.max_size, error:payload_invalid
+/// Covers: `setting:crawl.payload.max_size`, `error:payload_invalid`
 #[case::one_byte_more("untyped", Some(json!("x".repeat(31))), too_long())]
-/// Covers: setting:crawl.payload.max_size
+/// Covers: `setting:crawl.payload.max_size`
 #[case::an_object_at_the_cap("untyped", Some(json!({ "a": "x".repeat(24) })), None)]
-/// Covers: setting:crawl.payload.max_size, error:payload_invalid
+/// Covers: `setting:crawl.payload.max_size`, `error:payload_invalid`
 #[case::an_object_one_byte_more("untyped", Some(json!({ "a": "x".repeat(25) })), too_long())]
-/// Covers: setting:crawl.payload.max_size, error:payload_invalid
+/// Covers: `setting:crawl.payload.max_size`, `error:payload_invalid`
 #[case::too_long_for_a_typed_label_too("book", Some(json!({ "isbn": "x".repeat(30) })), too_long())]
 #[case::fitting_its_schema("book", Some(json!({ "isbn": "1" })), None)]
-/// Covers: error:payload_invalid
+/// Covers: `error:payload_invalid`
 #[case::a_wrong_type_by_its_path("book", Some(json!({ "isbn": 1 })), not_fitting(&["/isbn"]))]
-/// Covers: error:payload_invalid
+/// Covers: `error:payload_invalid`
 #[case::missing_its_field("book", Some(json!({})), not_fitting(&[""]))]
-/// Covers: error:payload_invalid
+/// Covers: `error:payload_invalid`
 #[case::missing_altogether("book", None, not_fitting(&[""]))]
 #[case::a_label_without_a_schema("untyped", Some(json!([1, "two"])), None)]
 fn a_payload_is_checked_against_the_cap_and_its_labels_schema(
@@ -115,7 +111,7 @@ fn a_payload_is_checked_against_the_cap_and_its_labels_schema(
 /// before its Payload is read, with or without one and even past the cap,
 /// naming the Label and those the crawl declares.
 ///
-/// Covers: error:label_unknown
+/// Covers: `error:label_unknown`
 #[rstest]
 #[case::with_a_payload(Some(json!(3)))]
 #[case::without_one(None)]
@@ -150,7 +146,7 @@ fn pending(pending: &[&str]) -> Vec<String> {
 /// declares is refused with `label_unknown`, naming the first such Label
 /// and those the crawl declares.
 ///
-/// Covers: error:label_unknown
+/// Covers: `error:label_unknown`
 #[test]
 fn a_resume_with_pending_requests_of_a_label_no_longer_declared_is_refused() {
     let resumed = rules(64, &[("book", None), ("review", None)]);
@@ -205,7 +201,7 @@ fn run_file(recorded: &PayloadRules, payloads: &[(&str, Value)]) -> Connection {
 /// first, and one they all fit, or a Label the Run did not begin with whose
 /// Label has nothing pending, goes on.
 ///
-/// Covers: story:6-223
+/// Covers: `story:6-223`
 #[test]
 fn a_resume_checks_pending_payloads_only_against_a_schema_whose_hash_changed() {
     let began = rules(64, &[("book", Some(isbn()))]);
@@ -274,7 +270,7 @@ fn a_resume_checks_pending_payloads_only_against_a_schema_whose_hash_changed() {
 /// with, so a new Label is declared from then on and one no longer
 /// declared is not, while the cap stays the one recorded.
 ///
-/// Covers: story:6-223
+/// Covers: `story:6-223`
 #[test]
 fn a_resume_records_its_labels_in_place_of_those_the_run_began_with() {
     let file = run_file(&rules(64, &[("book", Some(isbn())), ("old", None)]), &[]);

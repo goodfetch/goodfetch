@@ -1,10 +1,6 @@
 //! The storage level through its interface (spec #213's Seam 4): a
 //! filesystem's readings and the two settings in, its level out, with no
 //! clock and no filesystem (ADR 0122).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::storage::StorageLevel;
 use proptest::prelude::*;
@@ -47,7 +43,7 @@ const BOTH_OFF: Thresholds = Thresholds {
     critical_free: Some(0),
 };
 
-/// Covers: row:RT-03, setting:storage.low_free, setting:storage.critical_free
+/// Covers: `row:RT-03`, `setting:storage.low_free`, `setting:storage.critical_free`
 #[rstest]
 // On 100 GiB the fixed sizes are the smaller: `low` below 5 GiB, `critical`
 // below 1 GiB.
@@ -119,7 +115,7 @@ proptest! {
     /// More free space never makes a filesystem's level worse, so a level
     /// drops back at the first sample that finds the space again.
     ///
-    /// Covers: row:RT-03
+    /// Covers: `row:RT-03`
     #[test]
     fn more_room_never_makes_the_level_worse(
         reading in reading(),
@@ -135,7 +131,7 @@ proptest! {
 
     /// A filesystem with both levels off is always `normal`.
     ///
-    /// Covers: row:RT-03
+    /// Covers: `row:RT-03`
     #[test]
     fn with_both_levels_off_a_filesystem_is_always_normal(reading in reading()) {
         prop_assert_eq!(level(&reading, &BOTH_OFF), StorageLevel::Normal);
@@ -144,7 +140,7 @@ proptest! {
     /// Under the defaults, free space makes a filesystem `critical` only
     /// below both 1 GiB and 2 % of its size.
     ///
-    /// Covers: row:RT-03
+    /// Covers: `row:RT-03`
     #[test]
     fn under_the_defaults_a_filesystem_with_its_free_space_is_critical_only_below_both_values(
         size in 1_u64..=200 * GIB,

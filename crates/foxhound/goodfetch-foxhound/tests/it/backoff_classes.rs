@@ -12,13 +12,6 @@
 #![cfg_attr(
     unix,
     expect(
-        clippy::doc_markdown,
-        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-    )
-)]
-#![cfg_attr(
-    unix,
-    expect(
         clippy::disallowed_types,
         reason = "a test binds the refused case's address, outside the engine, only to see that no other program can take it (ADR 0060)"
     )
@@ -314,7 +307,7 @@ fn no_other_program_can_take_the_refused_cases_address() {
 /// past the crawl's end, whatever the handler made of the page; a 500
 /// holds it not at all.
 ///
-/// Covers: story:5-132, setting:politeness.backoff.initial, format:politeness-file, story:3-158
+/// Covers: `story:5-132`, `setting:politeness.backoff.initial`, `format:politeness-file`, `story:3-158`
 #[cfg(unix)]
 #[rstest]
 #[case::a_429(Page::Status(429), true)]
@@ -323,7 +316,7 @@ fn no_other_program_can_take_the_refused_cases_address() {
 #[case::a_504(Page::Status(504), true)]
 #[case::a_refused_connection(Page::Refused, true)]
 #[case::a_timed_out_connection(Page::TimedOut, true)]
-/// Covers: setting:tls.trusted_cas
+/// Covers: `setting:tls.trusted_cas`
 #[case::enhance_your_calm(Page::Calm, true)]
 #[case::a_500(Page::Status(500), false)]
 fn a_failing_site_backs_its_domain_off_and_a_500_does_not(
@@ -400,7 +393,7 @@ fn a_failing_site_backs_its_domain_off_and_a_500_does_not(
 /// `politeness.retry_after.max`, end `failed` with `response_unavailable` (the
 /// second never sent, ADR 0118).
 ///
-/// Covers: story:5-132, setting:politeness.retry_after.max, error:response_unavailable, story:3-159, story:3-160
+/// Covers: `story:5-132`, `setting:politeness.retry_after.max`, `error:response_unavailable`, `story:3-159`, `story:3-160`
 #[cfg(unix)]
 #[rstest]
 fn the_sites_retry_after_holds_its_domain_and_nothing_is_sent_before_it(
@@ -502,7 +495,7 @@ fn crawled_until_held(engine: &mut Attached, params: &Value, file: &Path, key: &
 /// proxy's learned ceiling unset (ADR 0053). The proxy's own 429 and 502
 /// are covered in the forward-proxy refusal test below.
 ///
-/// Covers: story:5-133, setting:proxy.server, format:politeness-file
+/// Covers: `story:5-133`, `setting:proxy.server`, `format:politeness-file`
 #[cfg(unix)]
 #[test]
 fn a_sites_429_through_a_proxy_backs_its_domain_off_and_lowers_no_ceiling() {
@@ -558,7 +551,7 @@ fn a_sites_429_through_a_proxy_backs_its_domain_off_and_lowers_no_ceiling() {
 /// route the document actually took, not by the Run's settings (ADR 0053,
 /// issue 1772).
 ///
-/// Covers: story:5-133, setting:proxy.server, setting:proxy.bypass, format:politeness-file
+/// Covers: `story:5-133`, `setting:proxy.server`, `setting:proxy.bypass`, `format:politeness-file`
 #[cfg(unix)]
 #[test]
 fn a_sites_429_on_a_bypassed_http_tier_fetch_backs_its_domain_off() {
@@ -731,7 +724,7 @@ fn proxy_refusal_case(
 /// a navigation on a paused request until `handler_lost` or past
 /// `timeout.navigation` (ADR 0053; tickets #1676 and #2383).
 ///
-/// Covers: story:5-133, setting:proxy.server, setting:proxy.username, error:proxy_unavailable, format:politeness-file
+/// Covers: `story:5-133`, `setting:proxy.server`, `setting:proxy.username`, `error:proxy_unavailable`, `format:politeness-file`
 #[cfg(unix)]
 #[rstest]
 #[case::its_own_429(true)]

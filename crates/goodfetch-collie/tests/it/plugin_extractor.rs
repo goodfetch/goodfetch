@@ -7,10 +7,6 @@
 //! of which a discarded Run leaves nowhere (ticket 819), as it leaves
 //! nowhere a Secret the Plugin's `net.fetch` names by reference (ticket
 //! 842).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -113,7 +109,7 @@ const INSTRUCTION: &str =
 /// names none reads it with the built-in; a page naming an Extractor no
 /// one installed is refused.
 ///
-/// Covers: story:7-87, story:7-38, story:7-39, story:7-41, setting:content.extractor, operation:page.formats, operation:run.usage, error:setting_invalid
+/// Covers: `story:7-87`, `story:7-38`, `story:7-39`, `story:7-41`, `setting:content.extractor`, `operation:page.formats`, `operation:run.usage`, `error:setting_invalid`
 #[test]
 fn a_page_reads_its_main_content_with_the_extractor_plugin_it_names() {
     let env = TestEnv::new();
@@ -224,7 +220,7 @@ const TOKEN: &str = "hunter22-token";
 /// `setting_invalid` naming the field, without the value; and `config
 /// explain` answers each installed Plugin's schema.
 ///
-/// Covers: story:7-79, setting:plugins, operation:config.explain, error:setting_invalid
+/// Covers: `story:7-79`, `setting:plugins`, `operation:config.explain`, `error:setting_invalid`
 #[test]
 fn a_plugins_settings_value_its_environment_and_a_literal_secret_is_refused() {
     let env = TestEnv::new();
@@ -341,7 +337,7 @@ fn found_in(folder: &Path, canaries: &Canaries) -> BTreeSet<(&'static str, Strin
 /// or in any of Goodfetch's encodings, and the Plugin's answer held it
 /// masked.
 ///
-/// Covers: story:7-28, story:7-30, story:7-45, story:3-39, operation:run.discard, setting:plugins
+/// Covers: `story:7-28`, `story:7-30`, `story:7-45`, `story:3-39`, `operation:run.discard`, `setting:plugins`
 #[test]
 fn a_secret_planted_through_a_plugin_is_found_nowhere_once_its_run_is_discarded() {
     let env = TestEnv::new();
@@ -520,7 +516,7 @@ fn install_fetching(home: &Path, record: &str) {
 /// finishes and is discarded the value is found nowhere in the home, raw or
 /// in any of Goodfetch's encodings.
 ///
-/// Covers: story:7-43, operation:run.discard, setting:secrets.placeholders
+/// Covers: `story:7-43`, `operation:run.discard`, `setting:secrets.placeholders`
 #[test]
 fn a_secret_a_plugin_fetches_with_by_reference_is_found_nowhere_once_its_run_is_discarded() {
     let env = TestEnv::new();
@@ -608,7 +604,7 @@ fn a_secret_a_plugin_fetches_with_by_reference_is_found_nowhere_once_its_run_is_
 /// Extractor kind's error (`extract_handler_failed` or `deadline_exceeded`),
 /// never with the built-in's output.
 ///
-/// Covers: story:6-11, setting:content.extractor, operation:page.formats, error:extract_handler_failed, error:deadline_exceeded
+/// Covers: `story:6-11`, `setting:content.extractor`, `operation:page.formats`, `error:extract_handler_failed`, `error:deadline_exceeded`
 #[test]
 fn an_extractor_plugin_keeps_links_and_metadata_and_surfaces_failures_and_timeouts() {
     let env = TestEnv::new();

@@ -252,12 +252,12 @@ fn called_in(
 /// params once: the guard finds the page in the pass that reads them into
 /// the handler's type.
 #[rstest]
-/// Covers: operation:page.goto
+/// Covers: `operation:page.goto`
 #[case::by_its_page_id(
     "page.goto",
     json!({ "page_id": SERVED, "url": "https://a.test/" }),
 )]
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[case::by_its_locator(
     "locator.click",
     json!({ "locator": { "selector": "#go", "page_id": SERVED } }),
@@ -271,7 +271,7 @@ fn a_call_on_a_served_page_decodes_its_params_once(#[case] method: &str, #[case]
 /// A call on a page a crawl handler's call encloses, which would wait for
 /// ever, ends at that call's end and names the handler call as `ended_by`
 /// (ADR 0080).
-/// Covers: story:11-41, story:11-43
+/// Covers: `story:11-41`, `story:11-43`
 #[rstest]
 #[case::by_its_page_id(
     "page.goto",

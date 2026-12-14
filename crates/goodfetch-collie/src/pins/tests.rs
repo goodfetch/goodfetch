@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use goodfetch_engine::browser_cache::{
     BuildPlatform, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, content_digest,
 };
@@ -17,7 +12,7 @@ use super::{pinned_artifacts, proving_ground_pins_with_digest};
 /// its own archive and digests (#3224), and the product also pins Cursory's
 /// mouse-movement recordings (#1018).
 ///
-/// Covers: setting:browser.headless_shell
+/// Covers: `setting:browser.headless_shell`
 #[test]
 fn each_platform_pins_the_full_build_and_the_headless_shell_of_one_release() {
     let pins = pinned_artifacts();

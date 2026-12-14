@@ -10,10 +10,6 @@
     clippy::disallowed_methods,
     reason = "a test writes the Operator policy itself; its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 
@@ -138,7 +134,7 @@ fn urls(urls: &[&str]) -> BTreeSet<String> {
 /// The heavy domain's requests wait for the small ones, which hold none in
 /// flight, so both orders give the turns.
 ///
-/// Covers: story:3-47, story:3-48, story:3-49, story:3-50, operation:crawl.start, setting:crawl.domain_order
+/// Covers: `story:3-47`, `story:3-48`, `story:3-49`, `story:3-50`, `operation:crawl.start`, `setting:crawl.domain_order`
 #[rstest]
 #[case::by_default(json!({
     "crawl": { "handler": { "concurrency": 3 } },
@@ -201,7 +197,7 @@ fn each_turn_leases_one_request_per_domain_key_under_the_global_cap(#[case] sett
     );
 }
 
-/// Covers: story:3-48, setting:crawl.domain_keys
+/// Covers: `story:3-48`, `setting:crawl.domain_keys`
 #[test]
 fn a_crawls_own_domain_keys_put_two_sites_in_one_queue() {
     let env = TestEnv::new();
@@ -235,7 +231,7 @@ fn a_crawls_own_domain_keys_put_two_sites_in_one_queue() {
 /// group naming the cap, the layer that set it and when its domain is next
 /// admitted (ADR 0102).
 ///
-/// Covers: story:3-51, story:3-162, setting:admission.max_requests_per_minute, operation:run.progress, operation:run.abort
+/// Covers: `story:3-51`, `story:3-162`, `setting:admission.max_requests_per_minute`, `operation:run.progress`, `operation:run.abort`
 #[test]
 fn an_operator_policy_cap_bounds_the_rate_of_a_crawl_that_set_none() {
     let env = TestEnv::new();
@@ -357,7 +353,7 @@ fn domain_order_explained(env: &TestEnv) -> Value {
 /// `setting_locked`, while one that leaves it unset starts (positive
 /// control).
 ///
-/// Covers: setting:crawl.domain_order, command:config.explain, error:setting_invalid, error:setting_locked, operation:crawl.start
+/// Covers: `setting:crawl.domain_order`, `command:config.explain`, `error:setting_invalid`, `error:setting_locked`, `operation:crawl.start`
 #[test]
 fn crawl_domain_order_is_explained_refused_when_invalid_and_locked_by_an_operator_policy() {
     let env = TestEnv::new();

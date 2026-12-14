@@ -16,7 +16,6 @@
 // function before the argument, or why there is none to hand (`unparsed`,
 // `missing`), answered as it is. CDP sends this one function, so its helpers
 // live inside it.
-/* eslint-disable unicorn/consistent-function-scoping -- CDP sends the function alone */
 // eslint-disable-next-line no-unused-vars -- the engine's expression calls it
 async function walk(thunk, argument, given, targets, wrap) {
   // What a thrown value says: an error of any realm by its name, message

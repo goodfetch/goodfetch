@@ -17,10 +17,6 @@
 //! client certificate, its key resolved at the first handshake, goes to
 //! its own hosts alone, never to one reached through an exception or
 //! stopped as a changed key.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -457,7 +453,7 @@ fn h03_fix(host: &str, failure: KnownCertificateFailure) -> String {
 /// answered and carries the exception, the extra handshake its decision
 /// took sending nothing. The verified host is the positive control:
 /// answered, with no exception.
-/// Covers: story:4-31, story:4-32, story:4-104, story:4-106, error:certificate_invalid, setting:tls.accept_invalid_certs
+/// Covers: `story:4-31`, `story:4-32`, `story:4-104`, `story:4-106`, `error:certificate_invalid`, `setting:tls.accept_invalid_certs`
 #[rstest]
 #[case::expired("expired.certificates.test", KnownCertificateFailure::Expired)]
 #[case::unknown_issuer(
@@ -525,7 +521,7 @@ fn an_invalid_certificate_ends_the_hop_unsent_and_passes_under_its_exception(
 /// Concurrent first hops to a host its exception covers each pass under
 /// it, on each transport: a verdict one handshake left for the host is
 /// never lost to another handshake to it at the same time (finding 565-5).
-/// Covers: story:4-104, setting:tls.accept_invalid_certs
+/// Covers: `story:4-104`, `setting:tls.accept_invalid_certs`
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]
@@ -565,7 +561,7 @@ fn concurrent_first_hops_to_an_excepted_host_each_pass(#[case] stack: Stack) {
 /// request. Every later hop to the host in the Run is refused too,
 /// whichever server it reaches; the pinned server answered first, and a
 /// host no exception covers is still reached.
-/// Covers: story:4-104, error:certificate_changed
+/// Covers: `story:4-104`, `error:certificate_changed`
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]
@@ -622,7 +618,7 @@ fn a_pinned_host_presenting_another_key_is_stopped_before_anything_is_sent(#[cas
 /// `tls.trusted_cas`, and one reached through its exception under the
 /// default roots) are each answered, and the JA4 fingerprints the Proving
 /// ground saw for them are one.
-/// Covers: story:4-105
+/// Covers: `story:4-105`
 #[test]
 fn every_trust_scope_of_a_stealth_session_presents_one_fingerprint() {
     let fixture = fixture();
@@ -677,7 +673,7 @@ fn every_trust_scope_of_a_stealth_session_presents_one_fingerprint() {
 /// per listed domain with the same profile, so its handshakes show one
 /// fingerprint whatever certificate they present (step 7 review, finding
 /// 563-565-3).
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[rstest]
 fn two_domains_with_different_client_certificates_are_routed_by_host(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -741,7 +737,7 @@ fn two_domains_with_different_client_certificates_are_routed_by_host(
 /// that requires one, and that would take the listed certificate, its
 /// authority being the Proving ground's own. So it refuses the handshake that
 /// presents none, and has seen no certificate.
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[rstest]
 fn a_host_no_listed_domain_covers_gets_no_client_certificate(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -771,7 +767,7 @@ fn a_host_no_listed_domain_covers_gets_no_client_certificate(
 /// listed for `scope.test`, makes that domain's certificates pass, its
 /// subdomains' too, and leaves another domain's certificate from the same
 /// authority refused as an unknown issuer's, nothing sent to it.
-/// Covers: story:4-33, setting:tls.trusted_cas
+/// Covers: `story:4-33`, `setting:tls.trusted_cas`
 #[rstest]
 fn a_domains_trusted_authority_passes_its_certificates_and_no_other_domains(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -842,7 +838,7 @@ fn key_used(entries: &[Value]) -> Vec<Value> {
 /// lists the Proving ground's; the key's reference is resolved when the
 /// first handshake starts, not when the transport is built, and held for
 /// the Run's next connection, so the Audit log records one use.
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[rstest]
 fn a_mutual_tls_hosts_key_is_resolved_at_its_first_handshake_and_held_for_the_run(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -882,7 +878,7 @@ fn a_mutual_tls_hosts_key_is_resolved_at_its_first_handshake_and_held_for_the_ru
 /// Story 4-34 on each transport: a key whose reference gives no value
 /// fails the hop with `secret_unavailable` before any handshake, and
 /// nothing reaches the host.
-/// Covers: story:4-34, error:secret_unavailable
+/// Covers: `story:4-34`, `error:secret_unavailable`
 #[rstest]
 fn a_key_reference_that_gives_no_value_fails_the_hop_before_any_handshake(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -917,7 +913,7 @@ fn a_key_reference_that_gives_no_value_fails_the_hop_before_any_handshake(
 /// the client certificate is sent, though its certificate verifies; once a
 /// person forgets the pin, the next Run's handshake presents the
 /// certificate (positive control).
-/// Covers: story:4-34, error:certificate_changed
+/// Covers: `story:4-34`, `error:certificate_changed`
 #[rstest]
 fn a_pinned_host_presenting_another_key_gets_no_client_certificate(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -974,7 +970,7 @@ fn a_pinned_host_presenting_another_key_gets_no_client_certificate(
 /// as it gets no Secret: the hop fails with `secret_input_refused` before
 /// the certificate is sent, while the same host whose authority is trusted
 /// gets it (positive control).
-/// Covers: story:4-34, error:secret_input_refused
+/// Covers: `story:4-34`, `error:secret_input_refused`
 #[rstest]
 fn a_host_reached_through_an_exception_gets_no_client_certificate(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -1026,7 +1022,7 @@ fn used(exception: Option<ExceptionUsed>) -> Option<(ExceptionKind, KeyHash, boo
 /// answer carries the exception's kind, the certificate's hash and that
 /// the Run pinned it, and the next connection is let through by the pin
 /// with no second pin or entry.
-/// Covers: story:4-35, setting:tls.accept_invalid_certs, format:known-certificates
+/// Covers: `story:4-35`, `setting:tls.accept_invalid_certs`, `format:known-certificates`
 #[rstest]
 fn a_listed_domains_invalid_certificate_is_pinned_on_first_use_and_recorded_in_the_audit_log(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -1101,7 +1097,7 @@ fn changed_fix() -> String {
 /// presented hashes and how a person accepts the new key, and the store
 /// keeps the new key waiting for that person; the next Run reaches the
 /// pinned server again (positive control).
-/// Covers: story:4-36, error:certificate_changed, format:known-certificates
+/// Covers: `story:4-36`, `error:certificate_changed`, `format:known-certificates`
 #[rstest]
 fn a_changed_key_waits_in_the_store_and_the_next_run_reaches_the_pinned_server(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -1156,7 +1152,7 @@ fn a_changed_key_waits_in_the_store_and_the_next_run_reaches_the_pinned_server(
 /// Story 4-36 on each transport: once a person accepted the key that
 /// stopped the host, the next Run reaches the server presenting it, and
 /// the old key's server is stopped instead.
-/// Covers: story:4-36
+/// Covers: `story:4-36`
 #[rstest]
 fn an_accepted_key_lets_the_host_through_in_the_next_run(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -1201,7 +1197,7 @@ fn an_accepted_key_lets_the_host_through_in_the_next_run(
 /// its certificate is reached with each key it presents and no pin is
 /// written; each Run that uses `any` records it once in the Audit log,
 /// which verifies, and the answer carries the exception's kind.
-/// Covers: story:4-37, setting:tls.accept_invalid_certs
+/// Covers: `story:4-37`, `setting:tls.accept_invalid_certs`
 #[rstest]
 fn any_accepts_a_regenerated_certificate_without_a_pin_and_is_recorded_once_per_run(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -1249,7 +1245,7 @@ fn any_accepts_a_regenerated_certificate_without_a_pin_and_is_recorded_once_per_
 /// Story 4-37 on each transport: `any` never overrides a pin: a pinned
 /// host listed with `any` still passes only with its pinned key, another
 /// key stops it with `certificate_changed`, and the pin stays.
-/// Covers: story:4-37, error:certificate_changed
+/// Covers: `story:4-37`, `error:certificate_changed`
 #[rstest]
 fn any_never_replaces_an_existing_pin(#[values(Stack::Reqwest, Stack::Wreq)] stack: Stack) {
     let fixture = fixture();
@@ -1286,7 +1282,7 @@ fn any_never_replaces_an_existing_pin(#[values(Stack::Reqwest, Stack::Wreq)] sta
 /// Story 4-37 on each transport: once a person forgot a host's pin, its
 /// next connection under trust on first use pins again, whatever key it
 /// presents.
-/// Covers: story:4-37
+/// Covers: `story:4-37`
 #[rstest]
 fn a_forgotten_host_is_pinned_on_first_use_again(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,

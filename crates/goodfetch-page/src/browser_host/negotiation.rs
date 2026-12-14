@@ -241,15 +241,11 @@ fn build_minor_tables() -> MinorTables {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 mod tests {
     use super::*;
     use goodfetch_protocol::catalog::ErrorGroup;
 
-    /// Covers: story:5-110, error:browser_host_outdated
+    /// Covers: `story:5-110`, `error:browser_host_outdated`
     #[test]
     fn browser_host_outdated_is_unavailable_and_not_retryable() {
         assert_eq!(BROWSER_HOST_OUTDATED.name, "browser_host_outdated");
@@ -257,7 +253,7 @@ mod tests {
         const { assert!(!BROWSER_HOST_OUTDATED.retryable) };
     }
 
-    /// Covers: story:5-110, error:browser_host_outdated
+    /// Covers: `story:5-110`, `error:browser_host_outdated`
     #[test]
     fn settles_on_lower_minor_refuses_newer_fields_nested_fields_and_settings() {
         let v1_1 = ProtocolVersion { major: 1, minor: 1 };
@@ -350,7 +346,7 @@ mod tests {
         assert!(!op_err.retryable());
     }
 
-    /// Covers: story:5-110
+    /// Covers: `story:5-110`
     #[test]
     fn catalog_param_field_minors_includes_nested_properties() {
         let tables = build_minor_tables();

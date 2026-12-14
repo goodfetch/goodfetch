@@ -1,10 +1,6 @@
 //! The verification helper through its interface (issue 1391): the shared
 //! Standard Webhooks vectors, which the TypeScript and Python helpers pass
 //! too, and Notification payloads that the engine's signer signs.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -107,7 +103,7 @@ fn reason(error: &Error) -> WebhookInvalidReason {
     error.details::<WebhookInvalidDetails>().unwrap().reason
 }
 
-/// Covers: story:11-271, error:webhook_invalid
+/// Covers: `story:11-271`, `error:webhook_invalid`
 #[test]
 fn each_vector_is_refused_for_its_reason_or_passes_its_signature() {
     for case in webhook_signatures().verifications {
@@ -143,7 +139,7 @@ fn each_vector_is_refused_for_its_reason_or_passes_its_signature() {
     }
 }
 
-/// Covers: story:11-271, format:notification-payload
+/// Covers: `story:11-271`, `format:notification-payload`
 #[rstest]
 #[case::full(full())]
 #[case::thin(NotificationPayload {
@@ -170,7 +166,7 @@ fn a_signed_payload_verifies_and_reads_back(#[case] payload: NotificationPayload
     assert_eq!(verified, payload);
 }
 
-/// Covers: story:11-271
+/// Covers: `story:11-271`
 #[rstest]
 #[case::the_current_secret(0)]
 #[case::the_previous_secret(1)]
@@ -193,7 +189,7 @@ fn a_rotation_list_accepts_either_secret(#[case] trusted: usize) {
     assert_eq!(listed.unwrap(), full());
 }
 
-/// Covers: story:11-271
+/// Covers: `story:11-271`
 #[test]
 fn a_v2a_signature_verifies_with_the_public_key_for_its_endpoint() {
     let signing = vector("v2a_published");
@@ -228,7 +224,7 @@ fn a_v2a_signature_verifies_with_the_public_key_for_its_endpoint() {
     );
 }
 
-/// Covers: story:11-271
+/// Covers: `story:11-271`
 #[rstest]
 #[case::forged_body(b"{\"type\":\"notification.run_finished\"}".as_slice(), SIGNED_AT, WebhookInvalidReason::Signature)]
 #[case::replayed_six_minutes_later(b"".as_slice(), SIGNED_AT + 6 * 60, WebhookInvalidReason::Timestamp)]
@@ -258,7 +254,7 @@ fn a_forged_or_replayed_call_is_refused(
     assert_eq!(reason(&error), expected);
 }
 
-/// Covers: story:11-271
+/// Covers: `story:11-271`
 #[test]
 fn a_wider_tolerance_accepts_an_older_call() {
     let v1 = vector("v1_published");
@@ -277,7 +273,7 @@ fn a_wider_tolerance_accepts_an_older_call() {
     assert_eq!(verified.unwrap(), full());
 }
 
-/// Covers: story:11-271
+/// Covers: `story:11-271`
 #[test]
 fn a_newer_minor_parses_and_keeps_an_unknown_event() {
     let v1 = vector("v1_published");
@@ -316,7 +312,7 @@ fn a_newer_minor_parses_and_keeps_an_unknown_event() {
     assert_eq!(data.product, Product::Foxhound);
 }
 
-/// Covers: story:11-271
+/// Covers: `story:11-271`
 #[rstest]
 #[case::another_major(serde_json::to_string(&NotificationPayload {
     format: ProtocolVersion { major: 1, minor: 0 },
@@ -339,7 +335,7 @@ fn a_body_of_no_payload_this_sdk_reads_is_malformed(#[case] body: String) {
     assert_eq!(reason(&error), WebhookInvalidReason::Malformed);
 }
 
-/// Covers: story:11-271
+/// Covers: `story:11-271`
 #[test]
 fn header_names_match_in_any_case() {
     let v1 = vector("v1_published");
@@ -359,7 +355,7 @@ fn header_names_match_in_any_case() {
     assert_eq!(verified.unwrap(), full());
 }
 
-/// Covers: story:11-271
+/// Covers: `story:11-271`
 #[test]
 fn the_system_clock_refuses_a_call_signed_long_ago() {
     let v1 = vector("v1_published");

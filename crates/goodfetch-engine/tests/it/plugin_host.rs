@@ -217,7 +217,7 @@ async fn answering_once(owner: &TaskOwner) -> String {
 /// credit with nothing dropped, and a Plugin at its limit can still call
 /// back into the engine without deadlocking.
 ///
-/// Covers: story:7-32
+/// Covers: `story:7-32`
 #[tokio::test(start_paused = true)]
 async fn calls_beyond_concurrency_wait_in_fifo_order_and_callbacks_never_deadlock() {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
@@ -311,7 +311,7 @@ async fn calls_beyond_concurrency_wait_in_fifo_order_and_callbacks_never_deadloc
 /// `deadline_exceeded` naming its kind's timeout setting, releases its
 /// credit, and its late result is refused as `late_result`.
 ///
-/// Covers: story:7-33
+/// Covers: `story:7-33`
 #[rstest]
 #[case::plugin(PluginKindName::EXTRACT, "timeout.plugin", 30_000)]
 #[case::hook(PluginKindName::HOOK, "timeout.hook", 10_000)]
@@ -395,7 +395,7 @@ async fn a_call_past_its_deadline_sends_cancel_fails_with_setting_and_refuses_la
 /// is reported uncertain at once, whereas an Effect-class call that timed
 /// out while still waiting for a credit (never sent) is not uncertain.
 ///
-/// Covers: story:7-33
+/// Covers: `story:7-33`
 #[tokio::test(start_paused = true)]
 async fn an_abandoned_effect_call_is_reported_uncertain_at_once_while_a_queued_effect_is_not() {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
@@ -478,7 +478,7 @@ async fn an_abandoned_effect_call_is_reported_uncertain_at_once_while_a_queued_e
 /// lease, and a call after the lease already ended is withheld without
 /// ever being sent.
 ///
-/// Covers: story:7-33
+/// Covers: `story:7-33`
 #[tokio::test(start_paused = true)]
 async fn inside_a_work_item_a_calls_deadline_never_outlives_the_lease() {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
@@ -630,7 +630,7 @@ async fn next_peer(rx: &mut tokio::sync::mpsc::Receiver<InMemoryPeer>) -> Peer {
 /// retries reads under their lease after backoff + `hello_ok`, and reports an
 /// unchecked in-flight Effect uncertain without retrying it blindly.
 ///
-/// Covers: story:7-34, error:plugin_crashed
+/// Covers: `story:7-34`, `error:plugin_crashed`
 #[tokio::test(start_paused = true)]
 async fn crash_fails_read_retried_under_lease_and_reports_unchecked_effect_uncertain() {
     let _env = TestEnv::new();
@@ -750,7 +750,7 @@ async fn crash_fails_read_retried_under_lease_and_reports_unchecked_effect_uncer
 /// Restart waits follow 1 s, 2 s, 4 s, 8 s, 16 s, 30 s, 30 s on `Clock::paused`
 /// when crashes stay outside the 10-minute quarantine window.
 ///
-/// Covers: story:7-34
+/// Covers: `story:7-34`
 #[tokio::test(start_paused = true)]
 async fn backoff_doubles_from_one_second_to_thirty_seconds_on_paused_clock() {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
@@ -791,7 +791,7 @@ async fn backoff_doubles_from_one_second_to_thirty_seconds_on_paused_clock() {
 /// later calls with `plugin_quarantined`, record the quarantine in the Audit
 /// log, and send exactly one Notification.
 ///
-/// Covers: story:7-35, error:plugin_quarantined
+/// Covers: `story:7-35`, `error:plugin_quarantined`
 #[tokio::test(start_paused = true)]
 async fn third_crash_in_ten_minutes_quarantines_with_audit_and_single_notification() {
     let env = TestEnv::new();
@@ -884,7 +884,7 @@ async fn third_crash_in_ten_minutes_quarantines_with_audit_and_single_notificati
 
 /// Three unanswered `$/ping` heartbeats restart the instance after backoff.
 ///
-/// Covers: story:7-36
+/// Covers: `story:7-36`
 #[tokio::test(start_paused = true)]
 async fn three_unanswered_pings_restart_instance() {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
@@ -920,7 +920,7 @@ async fn three_unanswered_pings_restart_instance() {
 /// Holding more abandoned calls than concurrency, or abandoning a call while a
 /// proxied stream is open, restarts the instance under the crash rules.
 ///
-/// Covers: story:7-36
+/// Covers: `story:7-36`
 #[tokio::test(start_paused = true)]
 async fn abandoned_overflow_and_open_proxied_stream_restart_instance() {
     let clock = Clock::paused(SystemTime::UNIX_EPOCH);
@@ -1013,7 +1013,7 @@ async fn abandoned_overflow_and_open_proxied_stream_restart_instance() {
 /// the instance with non-retryable `plugin_limit_exceeded` under the crash
 /// rules, restarting after backoff.
 ///
-/// Covers: story:7-37, error:plugin_limit_exceeded
+/// Covers: `story:7-37`, `error:plugin_limit_exceeded`
 #[rstest]
 #[case::memory(
     PluginResourceLimit::Memory,
@@ -1126,7 +1126,7 @@ async fn accept_hello_with_level(peer: &mut Peer, name: &str, level: &str) {
 /// (`plugin_crashed`), while a `none` instance that does not depend on the
 /// broker keeps running (ADR 0033, issue 879).
 ///
-/// Covers: story:7-112
+/// Covers: `story:7-112`
 #[tokio::test(start_paused = true)]
 async fn filter_broker_stop_ends_dependent_instances_under_crash_rules_while_none_keeps_running() {
     use tokio_util::sync::CancellationToken;

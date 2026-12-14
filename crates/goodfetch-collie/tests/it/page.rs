@@ -5,10 +5,6 @@
 //! its own Goodfetch home, a cleared environment, its own Proving ground and
 //! a Browser cache in its own folder (ADRs 0059 and 0094).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test reads the clock and the Run trace, lists processes and polls the Proving ground on its own thread, never an async worker"
 )]
@@ -286,7 +282,7 @@ pub(crate) fn secure(proving_ground: &ProvingGround, host: &str, path: &str) -> 
     format!("https://{host}:{}{path}", proving_ground.address().port())
 }
 
-/// Covers: story:5-61, operation:run.new_page, operation:page.goto
+/// Covers: `story:5-61`, `operation:run.new_page`, `operation:page.goto`
 #[test]
 fn a_program_opens_pages_in_the_runs_default_session_and_gets_a_documents_response() {
     let env = TestEnv::new();
@@ -337,7 +333,7 @@ fn a_program_opens_pages_in_the_runs_default_session_and_gets_a_documents_respon
 /// A program's `page.goto` charges its Run one `requests` Usage, as a
 /// crawl's request is charged, which the Run's Usage shows.
 ///
-/// Covers: operation:page.goto, operation:run.usage
+/// Covers: `operation:page.goto`, `operation:run.usage`
 #[test]
 fn a_page_goto_charges_one_request_to_its_runs_usage() {
     let env = TestEnv::new();
@@ -370,7 +366,7 @@ fn a_page_goto_charges_one_request_to_its_runs_usage() {
 /// `page.goto` is refused `limit_reached` and its Run stops on that Limit,
 /// the reason a crawl's Run stops with when its requests reach the Limit.
 ///
-/// Covers: operation:page.goto, error:limit_reached
+/// Covers: `operation:page.goto`, `error:limit_reached`
 #[test]
 fn a_requests_limit_refuses_the_page_goto_past_it_and_stops_the_run() {
     let env = TestEnv::new();
@@ -433,7 +429,7 @@ fn a_requests_limit_refuses_the_page_goto_past_it_and_stops_the_run() {
 /// with no debugging port: Chromium writes `DevToolsActivePort` into its data
 /// folder once its debugging server listens on a port, as a Borrowed
 /// browser's does, and never for the pipe (ADR 0017).
-/// Covers: story:5-61, operation:run.new_page
+/// Covers: `story:5-61`, `operation:run.new_page`
 #[test]
 fn a_sessions_page_opens_over_the_debugging_pipe_with_no_debugging_port() {
     let env = TestEnv::new();
@@ -470,7 +466,7 @@ fn a_sessions_page_opens_over_the_debugging_pipe_with_no_debugging_port() {
 /// browser and goes to a page: Chromium puts its own socket in its
 /// temporary folder and stops when that path is too long.
 ///
-/// Covers: operation:run.new_page, operation:page.goto
+/// Covers: `operation:run.new_page`, `operation:page.goto`
 #[cfg(unix)]
 #[test]
 fn an_engine_under_a_deep_temporary_folder_starts_its_browser_and_goes_to_a_page() {
@@ -508,7 +504,7 @@ fn an_engine_under_a_deep_temporary_folder_starts_its_browser_and_goes_to_a_page
 /// `page.formats` reads the main content of the page a program is on as
 /// Markdown, answers only the formats asked, and answers a page with no
 /// main content with empty Markdown and `none`, a value.
-/// Covers: story:6-1, story:6-8, story:6-12, operation:page.formats
+/// Covers: `story:6-1`, `story:6-8`, `story:6-12`, `operation:page.formats`
 #[test]
 fn a_program_reads_the_main_content_of_its_page_as_markdown() {
     let env = TestEnv::new();
@@ -573,7 +569,7 @@ fn a_program_reads_the_main_content_of_its_page_as_markdown() {
     );
 }
 
-/// Covers: error:browser_not_installed
+/// Covers: `error:browser_not_installed`
 #[cfg(unix)]
 #[test]
 fn a_launch_with_an_empty_browser_cache_fails_from_the_call_that_launches() {
@@ -686,7 +682,7 @@ const SIDE_EFFECTS: [&str; 2] = ["runtime_enable", "automation_bindings"];
 /// on a page of its own, which needs no `Runtime.enable`), and a page's own
 /// script sees neither `Runtime`'s side effect nor the guard's isolated
 /// world (ADRs 0017 and 0019).
-/// Covers: story:5-61
+/// Covers: `story:5-61`
 #[cfg(unix)]
 #[test]
 fn the_browser_runs_over_a_pipe_never_enables_runtime_and_hides_the_guards_world() {
@@ -811,7 +807,7 @@ fn the_cdp_probe_reports_runtime_enable_when_runtime_domain_is_enabled() {
 
 /// A launched browser holds a shared lock on its build until it exits, so
 /// the Browser cache's clean-up refuses to delete it meanwhile (ADR 0098).
-/// Covers: story:5-61
+/// Covers: `story:5-61`
 #[test]
 fn a_running_browser_keeps_its_build_from_the_clean_up_until_it_exits() {
     if skipped_without_gui_session(
@@ -863,7 +859,7 @@ fn a_running_browser_keeps_its_build_from_the_clean_up_until_it_exits() {
 /// `run new-page` through the command generated from the catalog: a Run
 /// the command's own Attached engine stopped as the command ended has no
 /// page to open, so the call fails typed (ADR 0099).
-/// Covers: command:run.new-page
+/// Covers: `command:run.new-page`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -893,7 +889,7 @@ fn run_new_page_on_a_run_an_earlier_command_stopped_fails_with_run_not_found(#[c
 
 /// `page goto` through the command generated from the catalog: no engine
 /// holds a page the command names, so the call fails with `closed`.
-/// Covers: command:page.goto
+/// Covers: `command:page.goto`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -926,7 +922,7 @@ fn page_goto_of_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode) {
 /// `page formats` through the command generated from the catalog, its
 /// request given as JSON: no engine holds a page the command names, so the
 /// call fails with `closed`.
-/// Covers: command:page.formats
+/// Covers: `command:page.formats`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -959,7 +955,7 @@ fn page_formats_of_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode) 
 /// `page read` through the command generated from the catalog, its fields
 /// given as JSON (ADR 0147): no engine holds a page the command names, so
 /// the call fails with `closed`.
-/// Covers: command:page.read
+/// Covers: `command:page.read`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -1007,7 +1003,7 @@ fn closed_page(command: &str, mode: Mode) -> (Option<i32>, Value, Value) {
 
 /// `page reload` through the command generated from the catalog (#698): no
 /// engine holds the page it names, so the call fails with `closed`.
-/// Covers: command:page.reload
+/// Covers: `command:page.reload`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -1020,7 +1016,7 @@ fn page_reload_of_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode) {
 
 /// `page close` through the command generated from the catalog (#719): no
 /// engine holds the page it names, so the call fails with `closed`.
-/// Covers: command:page.close
+/// Covers: `command:page.close`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -1033,7 +1029,7 @@ fn page_close_of_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode) {
 
 /// `page go-back` through the command generated from the catalog (#698):
 /// no engine holds the page it names, so the call fails with `closed`.
-/// Covers: command:page.go-back
+/// Covers: `command:page.go-back`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -1047,7 +1043,7 @@ fn page_go_back_of_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode) 
 /// `page go-forward` through the command generated from the catalog
 /// (#698): no engine holds the page it names, so the call fails with
 /// `closed`.
-/// Covers: command:page.go-forward
+/// Covers: `command:page.go-forward`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]

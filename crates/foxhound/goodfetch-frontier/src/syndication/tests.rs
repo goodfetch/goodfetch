@@ -479,7 +479,7 @@ fn syndication_read_reports_changed_on_new_or_updated_entry() {
 /// falls back to `<link rel="hub">` in Atom or RSS documents (ADR 0139,
 /// issue 1880).
 ///
-/// Covers: row:CO-102
+/// Covers: `row:CO-102`
 #[test]
 fn discovers_websub_hub_header_before_document_link() {
     use super::discover_hub;

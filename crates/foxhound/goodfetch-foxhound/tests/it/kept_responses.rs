@@ -11,10 +11,6 @@
 //!   fails `deadline_exceeded` naming `timeout.wait`, the matcher and
 //!   `fetch.kept_responses.urls`, and forcing `http` or `browser_fetch` fails
 //!   the crawl's start with `setting_not_applicable`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::{ProvingGround, TestEnv};
 use rstest::rstest;
@@ -129,7 +125,7 @@ fn open_popup_and_extra_page(inside: &mut Inside<'_>, handle: &Value, url: &str)
     let _ = inside.call("page.close", &json!({ "page_id": extra_page_id }));
 }
 
-/// Covers: story:6-262, setting:fetch.kept_responses.urls, error:setting_not_applicable
+/// Covers: `story:6-262`, `setting:fetch.kept_responses.urls`, `error:setting_not_applicable`
 #[rstest]
 #[case::on_its_own_forced_http(json!({}), keeping(Some("http")))]
 #[case::on_its_own_forced_browser_fetch(json!({}), keeping(Some("browser_fetch")))]
@@ -156,7 +152,7 @@ fn a_label_keeping_responses_on_a_tier_that_runs_no_script_fails_the_start(
 /// responses (Cache Storage and SW fetch) are kept with
 /// `from_service_worker: true` (ADRs 0110 and 0121).
 ///
-/// Covers: story:5-141, setting:fetch.kept_responses.urls, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:response.body
+/// Covers: `story:5-141`, `setting:fetch.kept_responses.urls`, `operation:crawl_request.kept_response`, `operation:crawl_request.kept_responses`, `operation:response.body`
 #[test]
 fn a_label_keeping_responses_reads_page_json_and_service_worker_responses_with_no_reload() {
     let env = TestEnv::new();
@@ -318,7 +314,7 @@ fn assert_capped_and_unkept_errors(
 /// waiter raises `deadline_exceeded` naming `timeout.wait`, the matcher, and
 /// `fetch.kept_responses.urls` (ADR 0110).
 ///
-/// Covers: story:5-141, setting:fetch.kept_responses.max_size, error:body_unavailable, error:responses_not_kept, operation:crawl_request.kept_response, operation:crawl_request.kept_responses
+/// Covers: `story:5-141`, `setting:fetch.kept_responses.max_size`, `error:body_unavailable`, `error:responses_not_kept`, `operation:crawl_request.kept_response`, `operation:crawl_request.kept_responses`
 #[test]
 fn kept_response_past_max_size_raises_body_unavailable_and_unkept_label_raises_responses_not_kept()
 {
@@ -454,7 +450,7 @@ fn wait_and_kept_feed(inside: &mut Inside<'_>, handle: &Value) -> (Value, Value)
 /// with readable body and matching Records, while the Proving ground receives
 /// the page and the API call once each (no reload).
 ///
-/// Covers: story:6-261, story:5-141, setting:fetch.tier, setting:fetch.kept_responses.urls, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:page.wait_for_response, operation:response.body
+/// Covers: `story:6-261`, `story:5-141`, `setting:fetch.tier`, `setting:fetch.kept_responses.urls`, `operation:crawl_request.kept_response`, `operation:crawl_request.kept_responses`, `operation:page.wait_for_response`, `operation:response.body`
 #[test]
 fn discovered_api_answers_kept_responses_on_the_scrolling_feed_with_one_page_and_one_call() {
     let env = TestEnv::new();
@@ -581,7 +577,7 @@ fn discovered_api_answers_kept_responses_on_the_scrolling_feed_with_one_page_and
 /// raises `body_unavailable` naming `fetch.kept_responses.max_size`, and
 /// records `crawl.kept_response_body_dropped` in the Run trace (ADR 0110).
 ///
-/// Covers: story:6-261, story:5-141, setting:fetch.tier, setting:fetch.kept_responses.max_size, error:body_unavailable, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:response.body
+/// Covers: `story:6-261`, `story:5-141`, `setting:fetch.tier`, `setting:fetch.kept_responses.max_size`, `error:body_unavailable`, `operation:crawl_request.kept_response`, `operation:crawl_request.kept_responses`, `operation:response.body`
 #[test]
 fn discovered_api_enforces_kept_responses_max_size_on_replayed_calls() {
     let env = TestEnv::new();

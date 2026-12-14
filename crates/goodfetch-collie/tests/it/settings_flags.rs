@@ -9,10 +9,6 @@
     clippy::disallowed_methods,
     reason = "the tests write the project's settings file themselves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::{Mode, TestEnv, assert_cli_snapshot, cli};
 use rstest::rstest;
@@ -30,7 +26,7 @@ fn project(env: &TestEnv) {
     .unwrap();
 }
 
-/// Covers: story:11-203, command:config.explain
+/// Covers: `story:11-203`, `command:config.explain`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -75,7 +71,7 @@ fn the_settings_flags_are_the_run_layers_flag_origin_above_the_project_file(#[ca
     );
 }
 
-/// Covers: story:11-203, command:config.explain
+/// Covers: `story:11-203`, `command:config.explain`
 #[test]
 fn config_explain_names_a_flags_origin() {
     let env = TestEnv::new();
@@ -97,7 +93,7 @@ fn config_explain_names_a_flags_origin() {
 /// A key a Durability level's preset gives names that level as its source
 /// (spec #2138).
 ///
-/// Covers: command:config.explain, setting:run_state.batch.sync
+/// Covers: `command:config.explain`, `setting:run_state.batch.sync`
 #[test]
 fn config_explain_names_the_preset_a_key_comes_from() {
     let env = TestEnv::new();
@@ -116,7 +112,7 @@ fn config_explain_names_the_preset_a_key_comes_from() {
     "#);
 }
 
-/// Covers: story:11-203, command:run.start
+/// Covers: `story:11-203`, `command:run.start`
 #[test]
 fn a_bad_duration_is_a_usage_error_before_any_engine_call() {
     let env = TestEnv::new();
@@ -142,7 +138,7 @@ fn a_bad_duration_is_a_usage_error_before_any_engine_call() {
     ");
 }
 
-/// Covers: story:11-203, command:engine.info
+/// Covers: `story:11-203`, `command:engine.info`
 #[test]
 fn set_on_a_command_that_takes_no_settings_is_a_usage_error_before_any_engine_call() {
     let env = TestEnv::new();
@@ -166,7 +162,7 @@ fn set_on_a_command_that_takes_no_settings_is_a_usage_error_before_any_engine_ca
 
 /// The run's settings reach the engine, which checks their keys.
 ///
-/// Covers: story:11-203, command:run.start, error:setting_unknown
+/// Covers: `story:11-203`, `command:run.start`, `error:setting_unknown`
 #[test]
 fn run_start_sends_the_settings_flags_as_the_runs_settings() {
     let env = TestEnv::new();
@@ -199,7 +195,7 @@ fn run_start_sends_the_settings_flags_as_the_runs_settings() {
     );
 }
 
-/// Covers: story:11-203, command:run.start, error:setting_not_applicable
+/// Covers: `story:11-203`, `command:run.start`, `error:setting_not_applicable`
 #[test]
 fn a_key_only_configuration_holds_is_not_applicable_and_names_the_configuration_file() {
     let env = TestEnv::new();

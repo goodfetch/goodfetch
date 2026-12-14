@@ -1,12 +1,8 @@
-//! J-169, "An unattended program meets a Challenge and gets challenge_unsolved
+//! J-169, "An unattended program meets a Challenge and gets `challenge_unsolved`
 //! at once, then a person completes one in the Live view", on the `sdk-rust`
 //! surface (ADRs 0006, 0035, 0063, 0092 and 0102; spec #599, ticket #1067).
 //! TypeScript's `tests/journeys/J-169.test.ts` and Python's
 //! `tests/journeys/test_j169.py` are its twins.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -24,7 +20,7 @@ impl<F: FnMut()> Drop for StopsTheDaemon<F> {
     }
 }
 
-/// Covers: story:8-72, story:8-73, story:8-74
+/// Covers: `story:8-72`, `story:8-73`, `story:8-74`
 #[test]
 fn sdk_rust() {
     let manifest = tools().expect("test tools manifest is set");

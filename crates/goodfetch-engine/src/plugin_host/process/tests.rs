@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -18,7 +13,7 @@ fn exited(code: i32) -> ExitStatus {
     ExitStatus::from_raw(code << 8)
 }
 
-/// Covers: story:7-105, error:plugin_limit_exceeded, error:executable_blocked_by_smart_app_control
+/// Covers: `story:7-105`, `error:plugin_limit_exceeded`, `error:executable_blocked_by_smart_app_control`
 #[rstest]
 #[case::the_host_cannot_confine_it(
     exited(i32::from(LaunchError::Unavailable(String::new()).status())),

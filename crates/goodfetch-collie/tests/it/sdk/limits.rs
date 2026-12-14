@@ -41,7 +41,7 @@ async fn listed(connection: &ClientConnection, kind: &str) -> Vec<(String, Optio
 
 /// The `limits-sent-in-millionths` case: a count goes as given, a price in
 /// millionths of its currency, at connect and at a Run's start.
-/// Covers: story:11-51
+/// Covers: `story:11-51`
 #[test]
 fn limits_reach_the_engine_at_connect_and_at_a_runs_start_with_each_price_in_millionths() {
     let _case = ClientCaseRun::start(
@@ -85,7 +85,7 @@ fn limits_reach_the_engine_at_connect_and_at_a_runs_start_with_each_price_in_mil
 /// A connection's Limit holds its Runs: with nothing left, a start is
 /// refused with `limit_reached` on the connection's scope, through
 /// `blocking` too.
-/// Covers: story:11-52, error:limit_reached
+/// Covers: `story:11-52`, `error:limit_reached`
 #[test]
 fn a_connection_limit_with_nothing_left_refuses_a_runs_start() {
     let env = TestEnv::new();
@@ -112,7 +112,7 @@ fn a_connection_limit_with_nothing_left_refuses_a_runs_start() {
 /// The `connect-limit-refused-closes` case: a Usage kind only Foxhound
 /// counts fails Collie's connect with `not_in_product`, and the engine it
 /// linked has stopped, so the next connect to the same home opens.
-/// Covers: story:11-51, error:not_in_product
+/// Covers: `story:11-51`, `error:not_in_product`
 #[test]
 fn a_connection_limit_the_engine_refuses_fails_the_connect() {
     let _case = ClientCaseRun::start(
@@ -138,7 +138,7 @@ fn a_connection_limit_the_engine_refuses_fails_the_connect() {
 /// The `limits-lowered-never-raised` case: the Run `nightly`, started with
 /// 5 requests and closed unfinished, resumes with 5, which changes nothing,
 /// and with 3, which lowers it; 8 is refused with `limit_raise_refused`.
-/// Covers: story:11-51, error:limit_raise_refused
+/// Covers: `story:11-51`, `error:limit_raise_refused`
 #[test]
 fn a_start_naming_a_run_again_lowers_its_limits_and_never_raises_them() {
     let _case = ClientCaseRun::start(

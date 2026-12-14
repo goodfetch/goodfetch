@@ -12,7 +12,7 @@ use crate::commands::{start, store_body};
 /// A body of 150 KiB: three chunks.
 const SIZE: usize = 150 * 1024;
 
-/// Covers: story:11-198, command:page.body
+/// Covers: `story:11-198`, `command:page.body`
 #[test]
 fn attached() {
     let env = TestEnv::new();

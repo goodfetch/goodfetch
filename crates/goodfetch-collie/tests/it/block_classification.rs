@@ -5,10 +5,6 @@
 //! reports the setting in `weakened`, warns with `block_classification_off`,
 //! ends with Verdict `needs_review` naming `browser.block_classification`, and
 //! records `feature_switched_off` in the Audit log.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 
@@ -104,7 +100,7 @@ fn assert_default_classifies_corpus(env: &TestEnv, cache: &Path, proving_ground:
 /// challenge rules, and 429 rate-limit rules) raises no `blocked` error and
 /// answers the page's response as served.
 ///
-/// Covers: setting:browser.block_classification
+/// Covers: `setting:browser.block_classification`
 #[rstest]
 #[case::captcha_document_markers("/corpus/captcha", 200)]
 #[case::cloudflare_block_body("/corpus/cloudflare-block", 403)]
@@ -147,7 +143,7 @@ fn browser_block_classification_off_raises_no_block_cause(
 /// records `feature_switched_off` in the Audit log; at default (`true`), the
 /// same corpus page raises `blocked` with no weakening.
 ///
-/// Covers: setting:browser.block_classification
+/// Covers: `setting:browser.block_classification`
 #[test]
 fn browser_block_classification_off_reports_weakening_and_audit_entry() {
     let env = TestEnv::new();

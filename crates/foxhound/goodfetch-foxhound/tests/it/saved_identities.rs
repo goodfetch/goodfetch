@@ -12,7 +12,7 @@ use crate::FOXHOUND;
 
 const FAKE_PASSPHRASE: &str = "gf-fake-foxhound-export-passphrase-0001";
 
-/// Covers: story:5-63, command:identity.import, command:identity.list, command:identity.export, command:identity.delete
+/// Covers: `story:5-63`, `command:identity.import`, `command:identity.list`, `command:identity.export`, `command:identity.delete`
 #[test]
 fn foxhound_cli_identity_commands_round_trip() {
     let env = TestEnv::new();

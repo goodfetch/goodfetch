@@ -2,10 +2,6 @@
 //! ground, plus the `identity list|import|delete|export` CLI commands (ADRs
 //! 0015, 0035 and 0056; ticket #736).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::too_many_lines,
     reason = "end-to-end Proving ground scenario walks login, save, canary scan, and headless reuse in one flow"
 )]
@@ -35,7 +31,7 @@ const FAKE_PASSPHRASE: &str = "gf-fake-cli-export-passphrase-0001";
 /// the Saved identity headless in a new Run and confirm the Proving ground
 /// observes the identical UA, Accept-Language, and login cookie.
 ///
-/// Covers: story:5-63, operation:session.save_identity, command:session.save-identity, operation:identity.list
+/// Covers: `story:5-63`, `operation:session.save_identity`, `command:session.save-identity`, `operation:identity.list`
 #[cfg(unix)]
 #[test]
 fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_disk_leaks() {
@@ -197,7 +193,7 @@ fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_
 /// default and clear-text `--format storage-state` refused under `--json`),
 /// and `identity delete`.
 ///
-/// Covers: story:5-63, command:identity.import, command:identity.list, command:identity.export, command:identity.delete, error:person_required
+/// Covers: `story:5-63`, `command:identity.import`, `command:identity.list`, `command:identity.export`, `command:identity.delete`, `error:person_required`
 #[test]
 fn cli_identity_commands_round_trip_and_refuse_clear_text_under_json() {
     let env = TestEnv::new();

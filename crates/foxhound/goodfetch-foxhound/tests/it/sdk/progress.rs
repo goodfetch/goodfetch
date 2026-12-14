@@ -36,7 +36,7 @@ fn fast_http_options(env: &TestEnv, site: &ProvingGround) -> ConnectOptions {
         .settings(settings)
 }
 
-/// Covers: story:3-162, story:11-129, story:11-1080, operation:run.progress
+/// Covers: `story:3-162`, `story:11-129`, `story:11-1080`, `operation:run.progress`
 #[test]
 fn progress_reports_default_politeness_waits_503_backoff_robots_txt_and_concurrency() {
     let env = TestEnv::new();
@@ -231,7 +231,7 @@ async fn verify_disallowing_robots_txt(env: &TestEnv, site: &ProvingGround) {
     foxhound.close().await.unwrap();
 }
 
-/// Covers: story:3-162, story:6-207, story:11-129, story:11-1080, operation:run.progress
+/// Covers: `story:3-162`, `story:6-207`, `story:11-129`, `story:11-1080`, `operation:run.progress`
 #[test]
 fn progress_reports_sitemaps_keep_alive_idle_coalescing_and_analysis_pending_bytes() {
     let env = TestEnv::new();

@@ -147,7 +147,7 @@ fn paths(records: &[Value]) -> Vec<String> {
 /// from the request as it committed, and the oracle verifies each page's
 /// Markdown.
 ///
-/// Covers: story:6-304, operation:crawl.start, operation:run.records, story:6-66
+/// Covers: `story:6-304`, `operation:crawl.start`, `operation:run.records`, `story:6-66`
 #[test]
 fn a_crawl_with_no_code_fills_pages_keyed_by_url_with_each_pages_markdown() {
     let env = TestEnv::new();
@@ -219,7 +219,7 @@ fn a_crawl_with_no_code_fills_pages_keyed_by_url_with_each_pages_markdown() {
 /// `follow: none` fetches only the seeds: the index's links are never
 /// requested, and `pages` holds the seeds' Records alone.
 ///
-/// Covers: story:6-304, operation:crawl.start
+/// Covers: `story:6-304`, `operation:crawl.start`
 #[test]
 fn follow_none_fetches_only_the_seeds() {
     let env = TestEnv::new();
@@ -260,7 +260,7 @@ fn follow_none_fetches_only_the_seeds() {
 /// own entry are fetched, each a Record, and the partner's entry, outside
 /// the scope, is not.
 ///
-/// Covers: story:6-304, operation:crawl.start
+/// Covers: `story:6-304`, `operation:crawl.start`
 #[test]
 fn follow_sitemap_reads_the_sitemap_the_sites_robots_txt_names() {
     let env = TestEnv::new();
@@ -302,7 +302,7 @@ fn follow_sitemap_reads_the_sitemap_the_sites_robots_txt_names() {
 /// A code-free crawl declares its own Dataset: a start that also declares
 /// one is refused with `invalid_params` before its Run begins.
 ///
-/// Covers: story:6-304, operation:crawl.start
+/// Covers: `story:6-304`, `operation:crawl.start`
 #[test]
 fn a_code_free_start_that_declares_a_dataset_is_refused() {
     let env = TestEnv::new();
@@ -412,7 +412,7 @@ fn fields_of(records: &[Value]) -> (Value, Value, Value) {
 /// locale and its zone; and a locator that finds nothing leaves its field
 /// null with its reason, not an error.
 ///
-/// Covers: story:6-304, operation:crawl.start, operation:run.records
+/// Covers: `story:6-304`, `operation:crawl.start`, `operation:run.records`
 #[test]
 fn a_crawl_with_fields_fills_each_by_its_value_transform_and_provenance_names_it() {
     let env = TestEnv::new();
@@ -442,7 +442,7 @@ fn a_crawl_with_fields_fills_each_by_its_value_transform_and_provenance_names_it
 /// same values and Provenance as the CSS fields' crawl, and names no call
 /// that escalated it.
 ///
-/// Covers: story:6-304, operation:crawl.start, operation:run.records
+/// Covers: `story:6-304`, `operation:crawl.start`, `operation:run.records`
 #[rstest]
 #[case::http("http", json!("http"))]
 #[case::auto_sampled_with_no_escalation("auto", json!("browser"))]
@@ -487,7 +487,7 @@ fn an_xpath_field_reads_alike_on_every_tier(#[case] tier: &str, #[case] read_on:
 /// keeping its name and price beside the blurb it lacks, which the Record's
 /// Provenance names unread.
 ///
-/// Covers: story:6-304, operation:crawl.start, operation:run.records
+/// Covers: `story:6-304`, `operation:crawl.start`, `operation:run.records`
 #[rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -559,7 +559,7 @@ fn a_crawls_fields_take_a_list_and_rows_alike_on_every_tier(#[case] tier: &str) 
 /// nothing before its one `fallbacks` rung does, read the values,
 /// Provenance and nulls of the crawl whose fields have one locator each.
 ///
-/// Covers: story:6-304, operation:crawl.start, operation:run.records
+/// Covers: `story:6-304`, `operation:crawl.start`, `operation:run.records`
 #[rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -606,7 +606,7 @@ fn a_fields_later_rung_supplies_its_value_when_the_earlier_ones_find_nothing(#[c
 /// a first rung that finds nothing, and a row field none of whose rungs
 /// finds an element is null with the reason it has today.
 ///
-/// Covers: story:6-304, operation:crawl.start, operation:run.records
+/// Covers: `story:6-304`, `operation:crawl.start`, `operation:run.records`
 #[rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -706,7 +706,7 @@ fn a_lists_and_a_row_fields_later_rung_supplies_their_values(#[case] tier: &str)
 /// every such run is recorded on `browser_fetch`, none on `http`, and how
 /// it was chosen stays `sample` or `compared`.
 ///
-/// Covers: story:5-116, story:6-304, operation:crawl.start
+/// Covers: `story:5-116`, `story:6-304`, `operation:crawl.start`
 #[test]
 fn a_document_sent_from_the_sessions_browser_under_auto_is_recorded_on_browser_fetch() {
     const HOST: &str = "tiers.test";
@@ -890,12 +890,8 @@ fn sampled_then_learned(cheaper: &str) -> Vec<Value> {
 /// browser run carries the cookie it set, every cheaper run is recorded on
 /// `browser_fetch`, and nothing is weakened.
 ///
-/// Covers: setting:fetch.http_from, story:5-116, operation:crawl.start
+/// Covers: `setting:fetch.http_from`, `story:5-116`, `operation:crawl.start`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn under_transport_a_samples_browser_run_carries_nothing_of_its_http_run() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -947,12 +943,8 @@ fn under_transport_a_samples_browser_run_carries_nothing_of_its_http_run() {
 /// wire, so only the cookies a Session keeps tell the two clients apart,
 /// which the case above reads.
 ///
-/// Covers: setting:fetch.http_from, setting:fetch.tier
+/// Covers: `setting:fetch.http_from`, `setting:fetch.tier`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn under_transport_a_label_learned_onto_http_sends_with_the_transports_tls_and_headers() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -1225,12 +1217,8 @@ fn proxy_tiers(env: &TestEnv, run_id: &str) -> BTreeMap<String, String> {
 /// run of such a sample is refused too, without a proxy ladder configured
 /// the domain stays at `none` and the request ends `blocked`.
 ///
-/// Covers: setting:fetch.http_from, story:6-251
+/// Covers: `setting:fetch.http_from`, `story:6-251`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn under_learned_a_refusal_of_the_transport_resamples_its_label_before_moving_the_proxy_tier() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -1463,12 +1451,8 @@ fn rung_runs_by_http_from(
 /// 0023's note of 2026-11-21), and the further runs of a sample add
 /// nothing to Usage.
 ///
-/// Covers: setting:fetch.http_from, setting:fetch.tier, story:5-116
+/// Covers: `setting:fetch.http_from`, `setting:fetch.tier`, `story:5-116`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn under_auto_each_kind_of_rung_page_is_served_on_the_cheapest_tier_that_reads_it() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -1574,11 +1558,7 @@ fn under_auto_each_kind_of_rung_page_is_served_on_the_cheapest_tier_that_reads_i
 /// 3106), and a default is not a weakening: neither `learned` nor `browser`
 /// is weakened; only `transport` is.
 ///
-/// Covers: setting:fetch.http_from, command:config.explain
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `setting:fetch.http_from`, `command:config.explain`
 #[rstest]
 #[case::by_default(&[], json!(["learned", "default", false]))]
 #[case::learned(&["--set", "fetch.http_from=learned"], json!(["learned", "run", false]))]
@@ -1614,11 +1594,7 @@ fn config_explain_lists_where_a_labels_http_leaves_from(
 /// `session.source`, or that sends from the browser, yields to nothing
 /// (#2418).
 ///
-/// Covers: setting:fetch.http_from, setting:session.source, command:config.explain
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `setting:fetch.http_from`, `setting:session.source`, `command:config.explain`
 #[rstest]
 #[case::learned_with_a_login(
     &["fetch.http_from=learned", SAVED_IDENTITY],
@@ -1696,11 +1672,7 @@ fn sitemap_index(proving_ground: &ProvingGround) -> Value {
 /// with the header set of a document a crawl forced onto `http` fetches,
 /// never with a browser page's.
 ///
-/// Covers: setting:fetch.http_from, setting:fetch.tier, setting:site_preferences.respect_robots_txt, setting:site_preferences.respect_use_signals
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `setting:fetch.http_from`, `setting:fetch.tier`, `setting:site_preferences.respect_robots_txt`, `setting:site_preferences.respect_use_signals`
 #[rstest]
 #[case::robots_txt_at_the_default(json!({}), edge_page, ("fetch-edge.test", "/robots.txt"))]
 #[case::robots_txt_on_a_forced_browser(
@@ -1768,11 +1740,7 @@ fn every_site_file_leaves_from_a_sessions_own_transport(
 /// Session. Under the `learned` default, the sample's transport Session
 /// reads it, with that Session's own jar.
 ///
-/// Covers: setting:fetch.http_from, setting:fetch.tier, setting:site_preferences.respect_use_signals
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `setting:fetch.http_from`, `setting:fetch.tier`, `setting:site_preferences.respect_use_signals`
 #[rstest]
 #[case::from_the_browser(json!({ "http_from": "browser" }))]
 #[case::on_a_forced_browser(json!({ "tier": "browser" }))]
@@ -1820,7 +1788,7 @@ fn a_site_file_read_after_a_document_carries_no_cookie_of_the_browsers(#[case] f
 /// handed its Run's pages over last, and its commands were withheld once
 /// that attempt ended).
 ///
-/// Covers: story:6-304, operation:crawl.start, operation:run.records
+/// Covers: `story:6-304`, `operation:crawl.start`, `operation:run.records`
 #[test]
 fn concurrent_browser_attempts_each_keep_their_own_lease() {
     let env = TestEnv::new();
@@ -1865,7 +1833,7 @@ fn concurrent_browser_attempts_each_keep_their_own_lease() {
 /// An `XPath` field the engine does not read to nodes fails the start
 /// with `invalid_params` before its Run begins.
 ///
-/// Covers: story:6-304, operation:crawl.start
+/// Covers: `story:6-304`, `operation:crawl.start`
 #[test]
 fn a_code_free_start_with_an_xpath_the_engine_refuses_is_refused() {
     let env = TestEnv::new();
@@ -1901,12 +1869,8 @@ fn a_code_free_start_with_an_xpath_the_engine_refuses_is_refused() {
 /// Proving ground's private ranges and no delay, and the Audit log records
 /// each new switch once.
 ///
-/// Covers: story:6-304, operation:crawl.start, setting:provenance.log, setting:dataset.records, setting:fetch.block_classification, setting:frontier.learning
+/// Covers: `story:6-304`, `operation:crawl.start`, `setting:provenance.log`, `setting:dataset.records`, `setting:fetch.block_classification`, `setting:frontier.learning`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn with_every_per_page_feature_off_the_crawl_fetches_and_follows_and_keeps_nothing_else() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();

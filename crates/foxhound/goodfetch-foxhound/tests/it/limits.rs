@@ -17,10 +17,6 @@
     clippy::disallowed_methods,
     reason = "each Client is a thread of the test's own, and the test reads the files the engines wrote; its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::Write as _;
 use std::path::Path;
@@ -181,7 +177,7 @@ fn journaled_and_committed(env: &TestEnv, run_id: &str) -> (i64, i64) {
     (journaled, committed)
 }
 
-/// Covers: story:3-67, story:3-69, story:3-71, story:3-72
+/// Covers: `story:3-67`, `story:3-69`, `story:3-71`, `story:3-72`
 #[rstest]
 #[case::seed_7(Some(7))]
 #[case::seed_11(Some(11))]
@@ -295,7 +291,7 @@ fn engines_of_one_user_never_charge_past_a_limit_through_a_killed_engine(
 /// engine to open the Usage ledger charges what each Slice held, never what
 /// the journal says (ADR 0142's note of G-11 Q3).
 ///
-/// Covers: story:3-72, setting:run_state.durability
+/// Covers: `story:3-72`, `setting:run_state.durability`
 #[rstest]
 #[case::batch("batch")]
 #[case::fast("fast")]

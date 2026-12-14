@@ -3,10 +3,6 @@
 //! SA-08; ticket #742) against Collie's executable with prepared Profile
 //! directories and a real/scripted Chrome.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "integration tests prepare Profile directories, start a local browser and TCP proxy on their own threads, and read the Run trace"
@@ -360,7 +356,7 @@ fn provenance(env: &TestEnv, run_id: &str) -> Vec<Value> {
 /// `session_not_savable` naming `installed_browser`, `setting_not_applicable`
 /// for `browser.viewport`), and closes its Session without closing the browser.
 ///
-/// Covers: story:5-69, error:session_not_savable, error:secret_input_refused, error:setting_not_applicable, error:egress_refused, operation:run.new_session, operation:session.save_identity, operation:session.close
+/// Covers: `story:5-69`, `error:session_not_savable`, `error:secret_input_refused`, `error:setting_not_applicable`, `error:egress_refused`, `operation:run.new_session`, `operation:session.save_identity`, `operation:session.close`
 #[test]
 fn running_browser_borrows_once_via_file_watcher_protects_persons_tab_and_enforces_shared_rules() {
     let env = TestEnv::new();
@@ -601,7 +597,7 @@ fn running_browser_borrows_once_via_file_watcher_protects_persons_tab_and_enforc
 /// remote debugging (`firefox`, `safari`, `brave`) raise
 /// `running_browser_unsupported`.
 ///
-/// Covers: story:5-69, error:remote_debugging_disabled_by_policy, error:running_browser_unsupported, operation:run.new_session
+/// Covers: `story:5-69`, `error:remote_debugging_disabled_by_policy`, `error:running_browser_unsupported`, `operation:run.new_session`
 #[test]
 fn running_browser_refuses_policy_disabled_and_unsupported_browsers() {
     let env = TestEnv::new();
@@ -674,7 +670,7 @@ fn running_browser_refuses_policy_disabled_and_unsupported_browsers() {
 /// `cdp_url_unreachable`, and dropping it while `Open` cancels in-flight calls
 /// with `closed: "browser"`.
 ///
-/// Covers: story:5-69, error:cdp_url_unreachable, error:call_cancelled, operation:run.new_session
+/// Covers: `story:5-69`, `error:cdp_url_unreachable`, `error:call_cancelled`, `operation:run.new_session`
 #[test]
 fn running_browser_drop_while_opening_is_cdp_url_unreachable_and_while_open_is_closed_browser() {
     let env = TestEnv::new();
@@ -779,7 +775,7 @@ fn running_browser_drop_while_opening_is_cdp_url_unreachable_and_while_open_is_c
 /// Never gates a merge; run manually on a desktop with
 /// `chrome://inspect/#remote-debugging` enabled.
 ///
-/// Covers: story:5-69
+/// Covers: `story:5-69`
 #[test]
 #[ignore = "live check (ADR 0064): requires desktop Chrome stable with chrome://inspect/#remote-debugging enabled on the default data directory"]
 fn live_check_chrome_stable_consented_remote_debugging_on_default_data_dir() {

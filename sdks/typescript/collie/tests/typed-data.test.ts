@@ -45,7 +45,6 @@ describe("Typed data on the Scripted engine as the Attached engine", { tags: ["h
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/typed-value-round-trip.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const run = await collie.start({ runId: "typed" });
       const store = run.keyValueStore;
@@ -107,7 +106,6 @@ describe("Typed data on the Scripted engine as the Attached engine", { tags: ["h
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/result-keeps-unknown-fields.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
 
       const run = await collie.start({ runId: "newer" });
@@ -129,7 +127,6 @@ describe("Typed data on the Scripted engine as the Attached engine", { tags: ["h
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/non-json-value-refused.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const run = await collie.start({ runId: "strict" });
       const store = run.keyValueStore;
@@ -184,7 +181,6 @@ describe("Typed data on the Scripted engine as the Attached engine", { tags: ["h
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/validator-throw-fails-at-once.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const run = await collie.start({ runId: "buggy" });
       const store = run.keyValueStore;

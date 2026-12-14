@@ -3,10 +3,6 @@
 //! or identified by a key of the program's own, and `Seed::sitemap`,
 //! whose rules give each entry the Label of the first that matches it.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "the handlers note what they saw on the test's own side, which loom does not model (ADR 0060)"
 )]
@@ -95,7 +91,7 @@ pub(super) fn ordered_field() -> BTreeMap<String, PageField> {
 /// that `POST` with that body, whose order page names the ordered
 /// product.
 ///
-/// Covers: story:11-1019, operation:crawl.start
+/// Covers: `story:11-1019`, `operation:crawl.start`
 #[test]
 fn seeds_with_and_without_a_payload_and_a_post_with_a_body_start_one_crawl() {
     let env = TestEnv::new();
@@ -172,7 +168,7 @@ fn seeds_with_and_without_a_payload_and_a_post_with_a_body_start_one_crawl() {
 /// program's key replaces the Frontier's identity of each, so the second
 /// is a duplicate of the first and only the first is handled.
 ///
-/// Covers: story:11-1023, operation:crawl.start
+/// Covers: `story:11-1023`, `operation:crawl.start`
 #[test]
 fn two_seeds_of_one_key_are_one_crawl_request() {
     let env = TestEnv::new();
@@ -220,7 +216,7 @@ fn two_seeds_of_one_key_are_one_crawl_request() {
 /// Label of the first rule whose pattern matches its URL: a book matches
 /// both `book`'s rule and the later `shelf`'s, and is a `book`.
 ///
-/// Covers: story:11-1019, operation:crawl.start
+/// Covers: `story:11-1019`, `operation:crawl.start`
 #[test]
 fn a_sitemap_seed_routes_each_entry_to_the_label_of_its_first_matching_rule() {
     let env = TestEnv::new();
@@ -283,7 +279,7 @@ fn a_sitemap_seed_routes_each_entry_to_the_label_of_its_first_matching_rule() {
 /// crawl's do, starts a `Crawl` that declares each of them: its entries
 /// are handled by the Labels so named.
 ///
-/// Covers: story:11-1069, operation:crawl.start
+/// Covers: `story:11-1069`, `operation:crawl.start`
 #[test]
 fn a_named_sitemap_seed_starts_a_crawl_declaring_its_labels() {
     let env = TestEnv::new();
@@ -348,7 +344,7 @@ fn one_label() -> (Crawl<'static>, Label<()>) {
 /// `invalid_params`, and a rule of another crawl's Label, held or named,
 /// with `label_unknown`, before anything is sent.
 ///
-/// Covers: story:11-1019, story:11-1069, error:label_unknown
+/// Covers: `story:11-1019`, `story:11-1069`, `error:label_unknown`
 #[test]
 fn a_sitemap_seed_given_a_request_option_or_another_crawls_label_is_refused() {
     let env = TestEnv::new();

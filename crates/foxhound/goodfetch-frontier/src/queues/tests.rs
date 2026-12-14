@@ -5,10 +5,6 @@
     clippy::disallowed_methods,
     reason = "pure rules' readings may start from any moment (ADR 0059); its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -71,7 +67,7 @@ fn admit_all(gate: &mut dyn Gate, now: Instant) -> Vec<String> {
 /// While no request ends, both of `crawl.domain_order`'s orders give each
 /// domain one request per turn.
 ///
-/// Covers: story:3-47, setting:crawl.domain_order
+/// Covers: `story:3-47`, `setting:crawl.domain_order`
 #[rstest]
 #[case::by_default(json!({}))]
 #[case::round_robin(json!({ "crawl": { "domain_order": "round_robin" } }))]
@@ -100,7 +96,7 @@ fn one_heavy_domain_and_two_small_ones_take_one_request_each_per_turn(#[case] ru
 /// turn comes later; under `round_robin`, to the domain whose turn comes
 /// first.
 ///
-/// Covers: setting:crawl.domain_order
+/// Covers: `setting:crawl.domain_order`
 #[rstest]
 #[case::by_default(json!({}), "fast.test", ["f2", "s2"])]
 #[case::fewest_in_flight(json!({ "crawl": { "domain_order": "fewest_in_flight" } }), "fast.test", ["f2", "s2"])]
@@ -138,7 +134,7 @@ fn a_free_slot_goes_to_the_domain_the_order_names(
     );
 }
 
-/// Covers: story:6-215
+/// Covers: `story:6-215`
 #[test]
 fn forefront_goes_ahead_of_its_domains_pending_requests_and_of_no_other_domain() {
     let now = Instant::now();
@@ -174,7 +170,7 @@ fn forefront_goes_ahead_of_its_domains_pending_requests_and_of_no_other_domain()
 /// waits outside instead; while one waits outside, a request that would go
 /// after it waits outside too, though the queue has room.
 ///
-/// Covers: story:6-215
+/// Covers: `story:6-215`
 #[test]
 fn a_full_queue_puts_out_its_last_request_for_one_that_goes_ahead() {
     let now = Instant::now();
@@ -200,7 +196,7 @@ fn a_full_queue_puts_out_its_last_request_for_one_that_goes_ahead() {
     );
 }
 
-/// Covers: story:3-50
+/// Covers: `story:3-50`
 #[test]
 fn a_domain_backing_off_holds_no_turn_while_the_others_go() {
     let now = Instant::now();
@@ -228,7 +224,7 @@ fn a_first_backoff(wait: Duration, initial: Duration) -> bool {
     (initial..=initial * 3).contains(&wait)
 }
 
-/// Covers: story:3-50
+/// Covers: `story:3-50`
 #[test]
 fn a_domain_waits_out_the_moment_its_response_named() {
     let now = Instant::now();
@@ -245,7 +241,7 @@ fn a_domain_waits_out_the_moment_its_response_named() {
     assert_eq!((early, on_time), (None, Some("h2".to_owned())));
 }
 
-/// Covers: story:3-47
+/// Covers: `story:3-47`
 #[test]
 fn a_domains_queue_holds_its_bound_and_refuses_more() {
     let mut queues = DomainQueues::new(DomainKeys::default(), 2, Entropy::seeded(1));
@@ -261,7 +257,7 @@ fn a_domains_queue_holds_its_bound_and_refuses_more() {
     assert_eq!(taken, [true, true, false, false, true]);
 }
 
-/// Covers: story:3-50
+/// Covers: `story:3-50`
 #[test]
 fn a_drained_domain_is_released_once_its_last_request_ended() {
     let now = Instant::now();
@@ -299,7 +295,7 @@ fn queues_under(settings: &goodfetch_engine::settings::Resolved, now: Instant) -
 /// domain with four in flight then admits a request only once fewer than
 /// two are (ADRs 0021 and 0086).
 ///
-/// Covers: story:3-80
+/// Covers: `story:3-80`
 #[test]
 fn a_429_halves_the_requests_a_domain_has_in_flight() {
     let now = Instant::now();
@@ -346,7 +342,7 @@ fn settings(run: Value) -> goodfetch_engine::settings::Resolved {
     resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap()
 }
 
-/// Covers: story:3-50
+/// Covers: `story:3-50`
 #[test]
 fn a_domains_wait_survives_a_resume_from_the_journal() {
     let wall = UNIX_EPOCH + Duration::from_hours(491_001);
@@ -382,7 +378,7 @@ fn a_domains_wait_survives_a_resume_from_the_journal() {
     );
 }
 
-/// Covers: story:3-50
+/// Covers: `story:3-50`
 #[test]
 fn a_released_domain_leaves_the_journal() {
     let wall = UNIX_EPOCH + Duration::from_hours(491_001);
@@ -417,7 +413,7 @@ fn a_released_domain_leaves_the_journal() {
     assert_eq!((held, released), (1, 0));
 }
 
-/// Covers: story:3-48, setting:crawl.domain_keys
+/// Covers: `story:3-48`, `setting:crawl.domain_keys`
 #[test]
 fn a_crawls_domain_keys_setting_overrides_its_queues_keys() {
     let file = run_file();
@@ -489,7 +485,7 @@ proptest! {
     /// admitted exactly once, and each domain's requests come highest
     /// priority first, then in the order they came.
     ///
-    /// Covers: story:3-47, story:3-49
+    /// Covers: `story:3-47`, `story:3-49`
     #[test]
     fn admission_is_round_robin_over_domains_and_priority_within_one(
         requests in proptest::collection::vec((0_usize..5, -2_i64..=2), 1..60),
@@ -545,7 +541,7 @@ proptest! {
     /// leaves requests outside, refilled from the run state when it
     /// drains. It admits nothing only when nothing is pending.
     ///
-    /// Covers: story:6-215, story:3-49
+    /// Covers: `story:6-215`, `story:3-49`
     #[test]
     fn each_domain_admits_its_requests_in_the_order_they_were_lined_up(
         steps in proptest::collection::vec(step(), 1..80),
@@ -619,7 +615,7 @@ proptest! {
     /// stays within the catalog's `politeness.backoff.initial` of 2 s and
     /// its `politeness.backoff.max` of a minute.
     ///
-    /// Covers: story:3-50
+    /// Covers: `story:3-50`
     #[test]
     fn a_backoff_is_a_pure_function_of_now(
         offsets in proptest::collection::vec(0_u64..100_000, 1..12),
@@ -644,7 +640,7 @@ proptest! {
 /// rule merged, leaves its domain's queue: the others are admitted in
 /// their order, and a domain left with none takes no more turns.
 ///
-/// Covers: story:6-222
+/// Covers: `story:6-222`
 #[test]
 fn a_withdrawn_request_is_never_admitted() {
     let now = Instant::now();
@@ -766,7 +762,7 @@ proptest! {
     /// every domain at that moment: each reason's requests and domains,
     /// with until when each waits, and the requests waiting in all.
     ///
-    /// Covers: story:3-131
+    /// Covers: `story:3-131`
     #[test]
     fn the_waits_kept_equal_a_full_walk_of_the_domains(
         changes in proptest::collection::vec(change(), 1..60),
@@ -920,7 +916,7 @@ proptest! {
     /// once it has none waiting. The key named next is the key admitted,
     /// and the first moment one is ready is the reference's.
     ///
-    /// Covers: setting:crawl.domain_order, story:3-47
+    /// Covers: `setting:crawl.domain_order`, `story:3-47`
     #[test]
     fn a_free_slot_goes_to_the_ready_domain_the_order_names(
         changes in proptest::collection::vec(change(), 1..80),
@@ -1065,7 +1061,7 @@ fn enqueue_lane(
 /// revisits, preserving ADR 0004's `forefront` and priority order within each
 /// kind (ADR 0004, ADR 0139).
 ///
-/// Covers: setting:crawl.revisit.order
+/// Covers: `setting:crawl.revisit.order`
 #[test]
 fn revisit_order_defaults_to_sources_first_visits_revisits_with_priority_and_forefront() {
     let now = Instant::now();
@@ -1176,7 +1172,7 @@ fn revisit_order_defaults_to_sources_first_visits_revisits_with_priority_and_for
 /// visits wait on the same domain, and lifts the cap once first visits drain
 /// (ADR 0004, ADR 0139).
 ///
-/// Covers: setting:crawl.revisit.domain_share
+/// Covers: `setting:crawl.revisit.domain_share`
 #[test]
 fn revisit_domain_share_caps_revisits_while_first_visits_wait() {
     let now = Instant::now();

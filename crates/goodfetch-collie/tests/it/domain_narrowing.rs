@@ -6,10 +6,6 @@
 //! hosts or drops a blocked one is `setting_locked` and starts nothing.
 //! The Proving ground's request record is the oracle: a refused page
 //! reaches no site.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 
@@ -87,7 +83,7 @@ fn locked(answered: &Value) -> (Value, Value, Value) {
 /// naming the key and the configured value that holds it, and starts no
 /// Run (the narrowing value is the positive control).
 ///
-/// Covers: story:4-2, story:4-3, story:4-4, error:egress_refused, error:setting_locked, setting:egress.allowed_domains, setting:egress.blocked_domains, operation:run.start, operation:page.goto
+/// Covers: `story:4-2`, `story:4-3`, `story:4-4`, `error:egress_refused`, `error:setting_locked`, `setting:egress.allowed_domains`, `setting:egress.blocked_domains`, `operation:run.start`, `operation:page.goto`
 #[test]
 fn a_client_acting_for_a_model_narrows_the_domain_policy_and_never_widens_it() {
     let env = TestEnv::new();

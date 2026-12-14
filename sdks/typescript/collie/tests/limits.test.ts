@@ -22,7 +22,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/limits-sent-in-millionths.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({
           env,
           logger,
@@ -55,7 +54,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/money-inexact-refused.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         const finer = await failure(
@@ -99,7 +97,6 @@ describe(
         const { logger, warned } = recordingLogger();
 
         const refused = await failure(
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           Collie.connect({
             env,
             logger,
@@ -122,7 +119,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/limits-lowered-never-raised.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         const startedAs: string[] = [];
@@ -158,7 +154,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/limit-reached-stops-the-run.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
         const run = await collie.start({
           runId: "capped",
@@ -207,7 +202,6 @@ describe("Limits in code on an Attached engine", { tags: ["hermetic"] }, () => {
     "holds a connection's Limits and lowers a resumed Run's, refusing a raise",
     { tags: ["story:11-51"] },
     async ({ env }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({
         env,
         limits: { modelCalls: 100, price: { paidSolves: { amount: "2.50", currency: "USD" } } },

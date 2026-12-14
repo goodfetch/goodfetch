@@ -2,10 +2,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
 use rstest::rstest;
@@ -39,7 +35,7 @@ fn run_file(count: u32) -> Connection {
 /// An Export of more Records than a page holds, compressed page after
 /// page, gives back the bytes of the same Export uncompressed.
 ///
-/// Covers: story:6-276
+/// Covers: `story:6-276`
 #[rstest]
 #[case::gzip(ExportCompression::Gzip)]
 #[case::zstd(ExportCompression::Zstd)]
@@ -120,7 +116,7 @@ fn holding(text: &str) -> Vec<String> {
 /// The rows' capacity is `write_export`'s test in `tests/it`, as a run file
 /// of a million Records outlasts the Quick suite.
 ///
-/// Covers: error:sheet_capacity_exceeded, format:export
+/// Covers: `error:sheet_capacity_exceeded`, `format:export`
 #[rstest]
 #[case::columns(fields(16_384), fields(16_385), "columns", 16_385, 16_384)]
 #[case::a_string(

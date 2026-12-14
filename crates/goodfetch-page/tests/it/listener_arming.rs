@@ -4,10 +4,6 @@
 //! answer to `Runtime.enable` back. The whole engine runs, over the Borrowed
 //! browser path.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "the relay and the silent site listen on their own sockets, and the relay dials the test's browser (ADR 0060)"
 )]
@@ -383,7 +379,7 @@ enum Behind {
 /// page log is read live, never from the 1,000 messages V8 keeps while
 /// `Runtime` is off; and it does though that `page.on` was cancelled
 /// meanwhile, whose `Runtime.enable` still goes on, once.
-/// Covers: operation:page.on, operation:page.evaluate
+/// Covers: `operation:page.on`, `operation:page.evaluate`
 #[rstest]
 #[case::while_it_listens(Behind::TheCall)]
 #[case::once_cancelled(Behind::ACancelThenTheCall)]
@@ -418,7 +414,7 @@ fn a_call_after_a_listener_acts_once_the_browser_answered_runtime_enable(#[case]
 /// on raises `deadline_exceeded` naming that limit, what it waited for being
 /// the browser's answer, and never reaches the page: the limit a program set
 /// is the one that holds.
-/// Covers: operation:page.on, error:deadline_exceeded
+/// Covers: `operation:page.on`, `error:deadline_exceeded`
 #[rstest]
 #[case::evaluate(
     "page.evaluate",
@@ -492,7 +488,7 @@ fn a_calls_limit_holds_while_its_page_turns_runtime_on(
 /// What a call spends waiting for its page's `Runtime` comes off what its work
 /// may take: its deadline passes `LIMIT` after it arrived, not after the
 /// browser answered, and the time it reports counts the wait.
-/// Covers: operation:page.on, error:deadline_exceeded
+/// Covers: `operation:page.on`, `error:deadline_exceeded`
 #[rstest]
 #[case::locator_action(
     "locator.click",

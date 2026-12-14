@@ -90,7 +90,6 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
         installSettingsHookPlugin(home, scriptedBin, "ts-order-probe", "settings_first");
       }
 
-      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point (ADR 0078).
       const foxhound = await Foxhound.connect({ env });
       try {
         // 1. Navigation Hook on a Label forcing `http` fails start with `hook_ineffective`
@@ -214,7 +213,6 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
       const childUrl = new URL("/catalog/99", base).href;
       const outOfScopeUrl = "https://out-of-scope.example/page";
 
-      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point (ADR 0078).
       const foxhound = await Foxhound.connect({
         env: {
           ...env,
@@ -421,7 +419,6 @@ describe("TypeScript Crawl Hooks on an Attached engine", { tags: ["browser"] }, 
     async ({ env, provingGround }) => {
       const start = await taskStartUrl(provingGround, "catalog/1");
       const base = new URL(start).origin;
-      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point (ADR 0078).
       const foxhound = await Foxhound.connect({ env });
       try {
         const crawl = new Crawl();

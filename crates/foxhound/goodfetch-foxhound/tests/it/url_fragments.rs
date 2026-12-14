@@ -7,10 +7,6 @@
 //! off they are one; and forcing a document tier on that Label fails the
 //! start with `setting_not_applicable`, the Proving ground receiving
 //! nothing.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::{ProvingGround, TestEnv};
 use rstest::rstest;
@@ -99,7 +95,7 @@ fn crawl_routes(label: &Value, run_id: &str) -> (Vec<Handled>, usize, Vec<String
 /// fragment navigation so the site receives `/routes` once with no fragment
 /// sent (the browser's own `/favicon.ico` aside).
 ///
-/// Covers: story:6-221, setting:crawl.keep_url_fragment, operation:page.evaluate
+/// Covers: `story:6-221`, `setting:crawl.keep_url_fragment`, `operation:page.evaluate`
 #[rstest]
 #[case::forced(json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "browser" } }))]
 #[case::under_auto(json!({ "crawl": { "keep_url_fragment": true } }))]
@@ -126,7 +122,7 @@ fn a_label_keeping_fragments_makes_each_route_a_request_the_browser_handles(#[ca
 /// With `crawl.keep_url_fragment` off, the default, the fragment is
 /// dropped from the key: the three routes are one request, handled once.
 ///
-/// Covers: story:6-221, setting:crawl.keep_url_fragment
+/// Covers: `story:6-221`, `setting:crawl.keep_url_fragment`
 #[test]
 fn a_label_dropping_fragments_makes_every_route_one_request() {
     let (seen, ended, _) = crawl_routes(
@@ -142,7 +138,7 @@ fn a_label_dropping_fragments_makes_every_route_one_request() {
 /// `crawl.keep_url_fragment`, before the Run begins: no handler runs and
 /// the Proving ground receives nothing.
 ///
-/// Covers: story:6-221, story:6-262, setting:crawl.keep_url_fragment, error:setting_not_applicable
+/// Covers: `story:6-221`, `story:6-262`, `setting:crawl.keep_url_fragment`, `error:setting_not_applicable`
 #[rstest]
 #[case::http(json!({}), json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "http" } }))]
 #[case::browser_fetch(json!({}), json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "browser_fetch" } }))]

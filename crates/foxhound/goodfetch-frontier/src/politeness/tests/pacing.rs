@@ -53,16 +53,16 @@ fn rated(rate: u64, burst: u64) -> Value {
 /// `politeness.backoff.max`: it lengthens as the responses slow, never
 /// below the delay; off, the latency adds nothing.
 ///
-/// Covers: story:6-247, setting:politeness.domain.adaptive_delay, setting:politeness.domain.delay
+/// Covers: `story:6-247`, `setting:politeness.domain.adaptive_delay`, `setting:politeness.domain.delay`
 #[rstest]
 #[case::no_response_yet(adaptive(1_000, 5_000), &[], 1_000)]
 #[case::a_slow_response(adaptive(1_000, 5_000), &[3_000], 3_000)]
 #[case::a_faster_one_after_it(adaptive(1_000, 5_000), &[3_000, 1_000], 2_400)]
 #[case::slowing_down(adaptive(1_000, 5_000), &[1_500, 2_000, 4_000], 2_355)]
-/// Covers: setting:politeness.backoff.max
+/// Covers: `setting:politeness.backoff.max`
 #[case::capped_at_the_backoff_max(adaptive(1_000, 5_000), &[10_000], 5_000)]
 #[case::never_below_the_delay(adaptive(1_000, 5_000), &[200, 100], 1_000)]
-/// Covers: setting:politeness.backoff.max
+/// Covers: `setting:politeness.backoff.max`
 #[case::a_delay_above_the_cap_stays(adaptive(6_000, 5_000), &[10_000], 6_000)]
 #[case::off(json!({ "politeness": { "domain": { "delay": 1_000 } } }), &[3_000], 1_000)]
 fn the_adaptive_delay_lengthens_with_the_keys_latency_within_its_bounds(
@@ -97,7 +97,7 @@ fn the_adaptive_delay_lengthens_with_the_keys_latency_within_its_bounds(
 /// `politeness.domain.burst` starts goes at once, the next waits until a
 /// token came back, one every minute divided by `politeness.domain.rate`.
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`, `setting:politeness.domain.burst`
 #[rstest]
 #[case::one_a_second(rated(60, 1), 1, at(11))]
 #[case::a_burst_of_three(rated(60, 3), 3, at(11))]
@@ -133,7 +133,7 @@ fn the_rate_lets_a_burst_go_then_one_start_per_interval(
 /// interval from the send, so a site never sees two starts closer than
 /// the rate; a send once the bucket is full again moves nothing.
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`
 #[rstest]
 #[case::sent_after_its_admission(at(10) + milliseconds(300), at(11) + milliseconds(300))]
 #[case::sent_once_the_bucket_is_full(at(20), at(11))]
@@ -167,7 +167,7 @@ fn a_start_counts_its_interval_from_its_send(#[case] sent: SystemTime, #[case] n
 /// is `(milliseconds after 10 s, rated)`, each answer the wait's end in
 /// milliseconds after 10 s, if any.
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`, `setting:politeness.domain.burst`
 #[rstest]
 #[case::an_interval_apart(1, &[(0, true), (1_000, true)], &[None, None])]
 #[case::within_the_interval(1, &[(0, true), (400, true)], &[None, Some(1_000)])]
@@ -176,7 +176,7 @@ fn a_start_counts_its_interval_from_its_send(#[case] sent: SystemTime, #[case] n
     &[(0, true), (100, true), (200, true), (1_000, true), (1_000, true)],
     &[None, Some(1_000), Some(1_000), None, Some(2_000)]
 )]
-/// Covers: setting:politeness.domain.burst
+/// Covers: `setting:politeness.domain.burst`
 #[case::a_burst_at_once(2, &[(0, true), (0, true), (0, true)], &[None, None, Some(1_000)])]
 #[case::unrated_between(
     1,
@@ -222,7 +222,7 @@ fn a_rated_send_waits_for_the_interval_after_the_sends_before_it(
 /// request's own)`, each answer the wait's end in milliseconds after 10 s,
 /// if any.
 ///
-/// Covers: story:6-247, setting:politeness.domain.delay
+/// Covers: `story:6-247`, `setting:politeness.domain.delay`
 #[rstest]
 #[case::a_delay_apart(delayed(100), &[], &[(0, true), (100, true)], &[None, None])]
 #[case::overtaken_within_the_delay(delayed(100), &[], &[(0, true), (28, true)], &[None, Some(100)])]
@@ -238,7 +238,7 @@ fn a_rated_send_waits_for_the_interval_after_the_sends_before_it(
     &[(0, true), (40, false), (110, true)],
     &[None, None, Some(140)]
 )]
-/// Covers: setting:politeness.domain.adaptive_delay
+/// Covers: `setting:politeness.domain.adaptive_delay`
 #[case::the_adaptive_delay_lengthened(adaptive(100, 400), &[400], &[(0, true), (150, true)], &[None, Some(400)])]
 #[case::a_delay_of_zero(delayed(0), &[], &[(0, true), (0, true)], &[None, None])]
 fn a_send_waits_for_the_delay_after_the_sends_before_it(
@@ -280,10 +280,10 @@ fn a_send_waits_for_the_delay_after_the_sends_before_it(
 /// millisecond before the delay after that stored millisecond, still
 /// within the delay of the first; it waits until the delay after it.
 ///
-/// Covers: story:6-247, setting:politeness.domain.delay
+/// Covers: `story:6-247`, `setting:politeness.domain.delay`
 #[rstest]
 #[case::the_delay(delayed(100), 100)]
-/// Covers: story:6-248, setting:politeness.domain.rate
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`
 #[case::the_rate(rated(60, 1), 1_000)]
 fn a_send_inside_the_last_millisecond_of_the_wait_still_waits(
     #[case] run: Value,
@@ -328,7 +328,7 @@ proptest! {
     /// then goes. Runs directly on pure Sans-IO [`DomainState`] with zero
     /// SQLite setup inside the property loop.
     ///
-    /// Covers: story:6-247, setting:politeness.domain.delay
+    /// Covers: `story:6-247`, `setting:politeness.domain.delay`
     #[test]
     fn a_send_never_starts_sooner_than_the_delay_after_the_last_at_any_microsecond(
         delay in 2_u64..2_000,
@@ -359,7 +359,7 @@ proptest! {
     /// longer than the larger of the delay and that max. Runs directly on
     /// pure Sans-IO [`DomainState`] with zero SQLite setup.
     ///
-    /// Covers: story:6-247, setting:politeness.domain.adaptive_delay
+    /// Covers: `story:6-247`, `setting:politeness.domain.adaptive_delay`
     #[test]
     fn the_adaptive_delay_follows_the_weighted_mean_within_the_delay_and_the_backoff_max(
         latencies in prop::collection::vec(0_u64..20_000, 1..12),
@@ -391,7 +391,7 @@ proptest! {
     /// that moment always admits. Runs directly on pure Sans-IO
     /// [`DomainState`] with zero SQLite setup.
     ///
-    /// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst
+    /// Covers: `story:6-248`, `setting:politeness.domain.rate`, `setting:politeness.domain.burst`
     #[test]
     fn the_rate_never_lets_more_than_the_burst_and_one_start_per_interval_into_any_span(
         tries in prop::collection::vec(0_u64..3_000, 1..40),
@@ -490,7 +490,7 @@ async fn run_until(
 /// paused clock, never two within 2 s, both runs among them and the rate
 /// nearly used up: the rate holds the key, not each run.
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate, format:politeness-file
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`, `format:politeness-file`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -534,7 +534,7 @@ async fn two_runs_sharing_a_key_are_held_to_its_rate_over_a_minute() {
 /// file's actor, a task here, runs the record only once the test yields,
 /// after the paused clock moved 300 ms.)
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate, format:politeness-file
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`, `format:politeness-file`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -603,7 +603,7 @@ enum Failing {
 /// its caller holds the request back (issue 2321): none of them reads as a
 /// send that may go.
 ///
-/// Covers: story:6-247, format:politeness-file
+/// Covers: `story:6-247`, `format:politeness-file`
 #[rstest]
 #[case::sqlite(Failing::Sqlite)]
 #[case::storage(Failing::Storage)]
@@ -662,7 +662,7 @@ async fn send_failing(failing: Failing) -> Result<Option<SystemTime>, Politeness
 /// answers the same send asked again: the send then goes, and the next one
 /// waits out the delay counted from it (issue 2321).
 ///
-/// Covers: story:6-247, setting:politeness.domain.delay, format:politeness-file
+/// Covers: `story:6-247`, `setting:politeness.domain.delay`, `format:politeness-file`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -726,7 +726,7 @@ enum OwnSend {
 /// later of the two, so the next reservation counts from a send that came
 /// late and never from an earlier one settled after it (#2171).
 ///
-/// Covers: story:6-247, setting:politeness.domain.delay, setting:politeness.sharing
+/// Covers: `story:6-247`, `setting:politeness.domain.delay`, `setting:politeness.sharing`
 #[rstest]
 #[case::the_delay(delayed(100), &[
     OwnSend::Reserved(0, 0),
@@ -736,7 +736,7 @@ enum OwnSend {
     OwnSend::Settled(0, 5),
     OwnSend::Reserved(240, 330),
 ])]
-/// Covers: story:6-248, setting:politeness.domain.rate
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`
 #[case::the_rate(rated(60, 1), &[
     OwnSend::Reserved(0, 0),
     OwnSend::Reserved(200, 1_000),
@@ -804,7 +804,7 @@ fn send_settled(
 /// store (#2171); a take beside a sent request, such as a hedge's second
 /// copy on another key, reserves nothing.
 ///
-/// Covers: story:6-247, setting:politeness.domain.delay, setting:politeness.sharing
+/// Covers: `story:6-247`, `setting:politeness.domain.delay`, `setting:politeness.sharing`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -879,7 +879,7 @@ enum PageSend {
 /// that note keeps the instant the page sent, not the one it ran: the
 /// next grant on the key is held the delay after the send (#2171).
 ///
-/// Covers: story:6-247, setting:politeness.domain.delay, setting:politeness.sharing
+/// Covers: `story:6-247`, `setting:politeness.domain.delay`, `setting:politeness.sharing`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -934,7 +934,7 @@ async fn a_send_on_a_runs_own_politeness_waits_for_no_one_and_keeps_its_own_inst
 /// `politeness.domain.adaptive_delay` on, the key's weighted mean latency
 /// capped at `politeness.backoff.max` (#1621).
 ///
-/// Covers: story:6-247, setting:politeness.domain.adaptive_delay, setting:politeness.backoff.max
+/// Covers: `story:6-247`, `setting:politeness.domain.adaptive_delay`, `setting:politeness.backoff.max`
 #[rstest]
 #[case::adaptive_lengthens(adaptive(1_000, 5_000), &[3_000], None, 3_000)]
 #[case::adaptive_capped(adaptive(1_000, 5_000), &[10_000], None, 5_000)]
@@ -978,7 +978,7 @@ fn a_paced_hop_start_honours_adaptive_delay_and_crawl_delay(
 /// shifts both buckets so the next hop and any concurrent crawl send count
 /// from the real send (#1621; ADR 0086).
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`, `setting:politeness.domain.burst`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -1065,7 +1065,7 @@ async fn paced_hop_starts_take_rate_tokens_and_shift_on_late_sends() {
 /// advances the send bucket too, so a sharing crawl request's own send
 /// waits a full interval after it (#1621).
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -1093,7 +1093,7 @@ async fn a_rated_cross_domain_start_holds_the_next_send() {
 /// bucket allow it to send and advances both buckets without double-shifting
 /// (#1621).
 ///
-/// Covers: story:6-247, story:6-248, setting:politeness.domain.adaptive_delay, setting:politeness.domain.rate
+/// Covers: `story:6-247`, `story:6-248`, `setting:politeness.domain.adaptive_delay`, `setting:politeness.domain.rate`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -1165,7 +1165,7 @@ async fn settle_late_send_waits_when_overtaken_under_delay_or_rate() {
 /// neither falsely hold an earlier burst sibling behind later siblings nor
 /// double-charge rate tokens (#1621).
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`, `setting:politeness.domain.burst`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -1247,7 +1247,7 @@ fn permit_send_at(permit: &goodfetch_engine::politeness::Permit) -> SystemTime {
 /// `politeness.domain.adaptive_delay` after the robots.txt fetch and the rate
 /// token in one Politeness step (#1621).
 ///
-/// Covers: story:6-247, story:6-248, setting:politeness.domain.adaptive_delay, setting:politeness.domain.rate
+/// Covers: `story:6-247`, `story:6-248`, `setting:politeness.domain.adaptive_delay`, `setting:politeness.domain.rate`
 #[expect(
     clippy::disallowed_methods,
     reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"
@@ -1316,7 +1316,7 @@ mod sqlite_adapter {
     /// creates the three `STRICT` tables and prepares every statement named in
     /// `TABLES.prepared`.
     ///
-    /// Covers: format:politeness-file
+    /// Covers: `format:politeness-file`
     #[test]
     fn schema_creates_strict_tables_and_prepares_every_statement() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
@@ -1362,7 +1362,7 @@ mod sqlite_adapter {
     /// [`Parts`] / [`Wrote`] masks write only their own tables without
     /// clobbering sibling columns.
     ///
-    /// Covers: story:6-247, story:6-248, format:politeness-file
+    /// Covers: `story:6-247`, `story:6-248`, `format:politeness-file`
     #[test]
     fn load_and_save_match_pure_domain_state_and_respect_partial_masks() {
         let connection = file();
@@ -1464,7 +1464,7 @@ mod sqlite_adapter {
     /// closing and reopening the SQLite file: the reopened engine still holds
     /// admissions and sends to the recorded adaptive delay and rate bucket.
     ///
-    /// Covers: story:6-247, story:6-248, format:politeness-file
+    /// Covers: `story:6-247`, `story:6-248`, `format:politeness-file`
     #[expect(
         clippy::disallowed_methods,
         reason = "the test runs on Tokio's paused clock and the test Clock (ADR 0059)"

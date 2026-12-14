@@ -2,10 +2,6 @@
 //! a Rust program names [`AiWorkResult`], how it [`Ended`], its Verdict and
 //! the model's claim, and reads `not_verified`'s [`NotVerifiedDetails`],
 //! with no `use` of the client crate or of the protocol crate.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_collie::{
     AiWorkResult, AxisReason, Claim, Ended, ErrorCode, NotVerifiedDetails, PartialOutput, Reported,
@@ -14,7 +10,7 @@ use goodfetch_collie::{
 use goodfetch_test_support::TestEnv;
 use serde_json::json;
 
-/// Covers: story:11-34, error:not_verified
+/// Covers: `story:11-34`, `error:not_verified`
 #[test]
 fn a_program_reads_ai_works_result_and_its_not_verified_details_through_collie_alone() {
     let _env = TestEnv::new();

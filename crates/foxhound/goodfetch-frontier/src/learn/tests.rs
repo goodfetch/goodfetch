@@ -337,7 +337,7 @@ fn pair(crawl: &mut Crawl, number: u32, reference: &str, text_with: Option<&str>
 /// admitted one carried `ref` or not, and the report lists the rule with
 /// its pairs and each URL it merged.
 ///
-/// Covers: story:6-216, story:6-310
+/// Covers: `story:6-216`, `story:6-310`
 #[test]
 fn three_matching_pairs_teach_a_parameter_with_no_effect() {
     let mut crawl = Crawl::new();
@@ -387,7 +387,7 @@ fn three_matching_pairs_teach_a_parameter_with_no_effect() {
 /// A parameter learned on one host merges nothing on another, though both
 /// share a registrable domain, nor on a host of another domain.
 ///
-/// Covers: story:6-216
+/// Covers: `story:6-216`
 #[test]
 fn a_learned_parameter_merges_only_on_its_host() {
     let mut crawl = Crawl::new();
@@ -445,7 +445,7 @@ fn crawl_calendar(crawl: &mut Crawl, months: u32, text: impl Fn(u32) -> String) 
 /// naming the count, and the report lists the rule with the URLs it
 /// refused. One page fewer closes nothing.
 ///
-/// Covers: story:6-216, story:6-310
+/// Covers: `story:6-216`, `story:6-310`
 #[test]
 fn a_trap_closes_after_a_hundred_pages_that_bring_nothing_new() {
     let mut closed = Crawl::new();
@@ -498,7 +498,7 @@ fn a_trap_closes_after_a_hundred_pages_that_bring_nothing_new() {
 /// A page under the pattern that brings a new page signature, or a URL
 /// outside the pattern, starts the count again.
 ///
-/// Covers: story:6-216
+/// Covers: `story:6-216`
 #[test]
 fn a_new_page_or_a_url_outside_the_pattern_starts_the_count_again() {
     let mut signed = Crawl::new();
@@ -600,7 +600,7 @@ fn rule_reason(code: &str, count: u64, message: &str) -> Vec<CompletenessReason>
 /// rule with its evidence and what it refused, and the Run is `unverified`
 /// by the count of those URLs.
 ///
-/// Covers: story:6-216, story:6-310
+/// Covers: `story:6-216`, `story:6-310`
 #[test]
 fn a_cursor_found_on_an_offset_listing_is_preferred() {
     let cursors = [20, 40, 60].map(|row| format!("{LIST}?after=r-{row}"));
@@ -652,7 +652,7 @@ fn a_cursor_found_on_an_offset_listing_is_preferred() {
 /// two pages link with one value. Each listing is paged
 /// on by its offset, whose next page is added.
 ///
-/// Covers: story:6-216
+/// Covers: `story:6-216`
 #[rstest::rstest]
 #[case::a_sort_every_page_links_alike(&[(0, "sort=price"), (1, "sort=price")])]
 #[case::a_filter_one_page_links_with_two_values(
@@ -689,7 +689,7 @@ fn a_parameter_that_does_not_change_from_page_to_page_is_no_cursor(#[case] links
 /// by its offset, the report lists no rule and no reason, and the learned
 /// rules' tables hold no row.
 ///
-/// Covers: story:6-216, setting:frontier.learning
+/// Covers: `story:6-216`, `setting:frontier.learning`
 #[test]
 fn with_learning_off_admission_keeps_no_evidence_and_refuses_nothing() {
     let mut crawl = Crawl::new();
@@ -720,7 +720,7 @@ fn with_learning_off_admission_keeps_no_evidence_and_refuses_nothing() {
 /// and a cursor link, each carrying a query, are admitted with no
 /// statement on them (#2169).
 ///
-/// Covers: story:6-216, setting:frontier.learning
+/// Covers: `story:6-216`, `setting:frontier.learning`
 #[test]
 fn with_learning_off_admission_reads_no_learned_rule_and_no_evidence() {
     let mut crawl = Crawl::new();
@@ -766,7 +766,7 @@ fn with_learning_off_admission_reads_no_learned_rule_and_no_evidence() {
 /// two offsets, or a parameter that steps by 1 as page numbers do, are no
 /// offset pagination, and a cursor link beside them is no rule.
 ///
-/// Covers: story:6-216, story:6-310
+/// Covers: `story:6-216`, `story:6-310`
 #[test]
 fn a_listing_paged_only_by_offset_leaves_the_run_unverified() {
     let cursor = format!("{LIST}?after=r-40");
@@ -800,7 +800,7 @@ fn a_listing_paged_only_by_offset_leaves_the_run_unverified() {
 /// A cursor-like link that a page of another path gives is no cursor of
 /// the listing.
 ///
-/// Covers: story:6-216
+/// Covers: `story:6-216`
 #[test]
 fn a_cursor_link_from_another_path_is_none() {
     let mut crawl = Crawl::new();
@@ -856,7 +856,7 @@ fn slash_pair(crawl: &mut Crawl, path: &str, text: &str) {
 /// requests admitted before, both pending, the later ends `skipped` with
 /// `duplicate`, listed with the rule.
 ///
-/// Covers: story:6-217, story:6-222, story:6-310
+/// Covers: `story:6-217`, `story:6-222`, `story:6-310`
 #[test]
 fn two_matching_pairs_teach_a_form_and_one_does_not() {
     let mut crawl = Crawl::new();
@@ -903,7 +903,7 @@ fn two_matching_pairs_teach_a_form_and_one_does_not() {
 /// once, for `www.` and the scheme alike; a redirect to another path
 /// teaches nothing.
 ///
-/// Covers: story:6-217
+/// Covers: `story:6-217`
 #[test]
 fn a_redirect_between_two_forms_teaches_the_form() {
     let mut crawl = Crawl::new();
@@ -953,7 +953,7 @@ fn a_redirect_between_two_forms_teaches_the_form() {
 /// fetched then is a `duplicate`, and one admitted before and pending
 /// ends `skipped` with `duplicate`.
 ///
-/// Covers: story:6-217, story:6-219, story:6-222
+/// Covers: `story:6-217`, `story:6-219`, `story:6-222`
 #[test]
 fn three_canonicals_teach_a_form_and_two_do_not() {
     let mut crawl = Crawl::new();
@@ -1003,7 +1003,7 @@ fn three_canonicals_teach_a_form_and_two_do_not() {
 /// on every page, or to another registrable domain, is no evidence: the
 /// site keeps every page.
 ///
-/// Covers: story:6-219
+/// Covers: `story:6-219`
 #[test]
 fn a_canonical_to_another_path_or_domain_is_ignored() {
     let mut crawl = Crawl::new();
@@ -1037,7 +1037,7 @@ fn a_canonical_to_another_path_or_domain_is_ignored() {
 /// form from being learned, whatever evidence follows: both are fetched
 /// and kept.
 ///
-/// Covers: story:6-217
+/// Covers: `story:6-217`
 #[test]
 fn a_site_whose_forms_differ_keeps_both() {
     let mut crawl = Crawl::new();
@@ -1067,7 +1067,7 @@ fn a_site_whose_forms_differ_keeps_both() {
 /// from then on, and the report gives the pair beside the URLs it had
 /// merged.
 ///
-/// Covers: story:6-218, story:6-310
+/// Covers: `story:6-218`, `story:6-310`
 #[test]
 fn a_contradicting_pair_stops_a_learned_form() {
     let mut crawl = Crawl::new();
@@ -1117,7 +1117,7 @@ fn a_contradicting_pair_stops_a_learned_form() {
 /// A learned parameter stops the same way once a pair of pages differing
 /// only by it differs.
 ///
-/// Covers: story:6-218
+/// Covers: `story:6-218`
 #[test]
 fn a_contradicting_pair_stops_a_learned_parameter() {
     let mut crawl = Crawl::new();
@@ -1159,7 +1159,7 @@ fn a_contradicting_pair_stops_a_learned_parameter() {
 /// admitted after it is a `duplicate` too: its key holds its fixed
 /// identity, and its learned one is made as it is admitted.
 ///
-/// Covers: story:6-216
+/// Covers: `story:6-216`
 #[test]
 fn a_rule_learned_or_stopped_changes_the_learned_identity_of_the_links_keyed_after_it() {
     let mut crawl = Crawl::new();
@@ -1235,7 +1235,7 @@ fn stopped_after_merging(keeps_ended: bool) -> Crawl {
 /// pending again. The URL it had refused as a `duplicate`, which no
 /// request holds, is counted in a Completeness reason naming the rule.
 ///
-/// Covers: story:6-218, story:6-310
+/// Covers: `story:6-218`, `story:6-310`
 #[test]
 fn a_stopped_rule_gives_back_the_requests_it_ended_and_counts_the_urls_it_lost() {
     let crawl = stopped_after_merging(false);
@@ -1259,7 +1259,7 @@ fn a_stopped_rule_gives_back_the_requests_it_ended_and_counts_the_urls_it_lost()
 /// The report still lists it, and the request given back, among the URLs
 /// the rule had merged.
 ///
-/// Covers: story:6-218
+/// Covers: `story:6-218`
 #[test]
 fn a_url_a_stopped_rule_refused_is_added_when_met_again_and_no_longer_counted() {
     let mut crawl = stopped_after_merging(false);
@@ -1283,7 +1283,7 @@ fn a_url_a_stopped_rule_refused_is_added_when_met_again_and_no_longer_counted() 
 /// A request the crawl cannot give back, its work item no longer as the
 /// stopped rule left it, is counted with the URLs the rule lost.
 ///
-/// Covers: story:6-218
+/// Covers: `story:6-218`
 #[test]
 fn a_request_a_stopped_rule_ended_that_is_not_given_back_is_counted() {
     let crawl = stopped_after_merging(true);
@@ -1404,7 +1404,7 @@ fn rule_reads(statements: &[String]) -> usize {
 /// rules once per event: a host holding ten times the rows reads the
 /// learned rules as often, and the rule merges the same.
 ///
-/// Covers: story:6-216, story:6-218
+/// Covers: `story:6-216`, `story:6-218`
 #[test]
 fn a_learned_or_contradicted_rule_rekeys_its_host_through_bounded_reads() {
     let (few, few_learning, few_contradicting) = rekeying(3);
@@ -1455,7 +1455,7 @@ fn count_visited_rows(event: rusqlite::trace::TraceEvent<'_>) {
 /// its first, its middle and its last slice are merged, then given their
 /// own identities back.
 ///
-/// Covers: story:6-216, story:6-218
+/// Covers: `story:6-216`, `story:6-218`
 #[test]
 fn a_rule_rekeys_a_large_host_a_slice_of_its_visited_set_at_a_time() {
     let rows = u32::try_from(2 * SLICE + 50).unwrap();

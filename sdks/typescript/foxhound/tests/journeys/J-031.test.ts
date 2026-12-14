@@ -104,7 +104,6 @@ test(
       await run.step(
         "Run a crawl from a program over a page the site's robots.txt allows and one it disallows, with `site_preferences.respect_robots_txt` turned off and `site_preferences.mark_robots_txt_ignored` turned on for the run, each page's handler pushing a Record",
         async () => {
-          // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
           foxhound = await Foxhound.connect({ env: run.env });
           crawlRun = await foxhound.startCrawl(crawl, {
             runId: RUN_ID,

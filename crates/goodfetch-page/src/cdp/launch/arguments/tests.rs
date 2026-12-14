@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::path::Path;
 
 use goodfetch_engine::dns::HostMapping;
@@ -61,7 +56,7 @@ fn stealth_launch(headless: bool) -> Launch<'static> {
     }
 }
 
-/// Covers: story:5-66
+/// Covers: `story:5-66`
 #[test]
 fn in_place_profile_omits_mock_keychain_and_basic_password_store_and_passes_profile_dir() {
     let built = arguments(&Launch {
@@ -93,7 +88,7 @@ fn every_launch_keeps_background_pages_unthrottled_headless_or_not() {
 
 /// Chromium's sandbox stays on unless the launch switched it off: only
 /// then is `--no-sandbox` on the command line (ADR 0017, SC-07).
-/// Covers: story:4-85, setting:security.browser_sandbox
+/// Covers: `story:4-85`, `setting:security.browser_sandbox`
 #[test]
 fn only_a_launch_with_the_sandbox_off_passes_no_sandbox() {
     let sandboxed = arguments(&launch(true, None));
@@ -114,7 +109,7 @@ fn only_a_launch_with_the_sandbox_off_passes_no_sandbox() {
 /// Chromium's `GlobalPrivacyControlApi` feature is passed only for a
 /// dedicated GPC browser launch, never for a stock browser (ADR 0048,
 /// issue 758).
-/// Covers: story:5-103, setting:consent.gpc
+/// Covers: `story:5-103`, `setting:consent.gpc`
 #[test]
 fn only_a_gpc_launch_enables_global_privacy_control_api_feature() {
     let stock = arguments(&launch(true, None));
@@ -306,7 +301,7 @@ fn every_launch_turns_the_back_forward_cache_off() {
 /// A page's `navigator.webdriver` reads false in every frame, headless or
 /// not: Blink's automation flag is off on every launch.
 ///
-/// Covers: story:8-1
+/// Covers: `story:8-1`
 #[test]
 fn every_launch_hides_navigator_webdriver() {
     assert_eq!(
@@ -407,7 +402,7 @@ fn a_launch_on_the_runs_profile_keeps_away_from_the_os_keychain() {
 /// Every entry of `pinned_download`'s background-traffic table (ADR 0043)
 /// is on the command line of a launch, headless or not: each flag as an
 /// argument, each feature in the launch's one `--disable-features`.
-/// Covers: story:4-83
+/// Covers: `story:4-83`
 #[test]
 fn every_launch_carries_every_entry_of_the_background_traffic_table() {
     let omitted = |built: &Arguments| {
@@ -440,7 +435,7 @@ fn every_launch_carries_every_entry_of_the_background_traffic_table() {
 /// Every Chromium launch disables Speculation Rules prerendering and its
 /// fallback prefetch inside its single `--disable-features` switch
 /// (ADR 0121, #730).
-/// Covers: story:5-25
+/// Covers: `story:5-25`
 #[test]
 fn every_launch_disables_prerendering_in_its_one_disable_features_switch() {
     let has_prerender_off = |built: &Arguments| {

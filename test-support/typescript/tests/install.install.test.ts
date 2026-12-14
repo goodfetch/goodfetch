@@ -28,7 +28,6 @@ const MANAGERS: readonly PackageManager[] =
   process.env["GOODFETCH_TEST_SUITE"] === "release" ? PACKAGE_MANAGERS : ["npm"];
 
 const test = base
-  // oxlint-disable-next-line no-empty-pattern -- Vitest reads a fixture's dependencies from its first parameter, which must be a destructuring pattern.
   .extend("registry", { scope: "file" }, async ({}, { onCleanup }): Promise<Registry> => {
     const folder = mkdtempSync(join(tmpdir(), "goodfetch-registry-"));
     const registry = await startRegistry(join(folder, "registry"));
@@ -41,7 +40,6 @@ const test = base
     await registry.publish({ packages: writeFixtureRelease(packages, PACKED) });
     return registry;
   })
-  // oxlint-disable-next-line no-empty-pattern -- Vitest reads a fixture's dependencies from its first parameter, which must be a destructuring pattern.
   .extend("folder", async ({}, { onCleanup }): Promise<string> => {
     const folder = mkdtempSync(join(tmpdir(), "goodfetch-install-"));
     onCleanup(() => rmSync(folder, { recursive: true, force: true }));

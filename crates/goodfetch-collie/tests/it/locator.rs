@@ -7,10 +7,6 @@
 //! Browser cache in its own folder (ADRs 0059 and 0094); the guard's
 //! window, `timeout.action`, is shortened through the Run's settings.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test polls the Proving ground's oracle and reads the Run trace on its own thread, never an async worker"
 )]
@@ -223,7 +219,7 @@ fn outcome(proving_ground: &ProvingGround, task: &str, status: ToolStatus) -> Va
 /// whose click is cancelled on the decoy and replayed; a locator survives
 /// a re-render that replaces its element; and the pointer opens a hover
 /// menu.
-/// Covers: story:5-2, story:5-3, story:5-10, story:5-18, operation:locator.click
+/// Covers: `story:5-2`, `story:5-3`, `story:5-10`, `story:5-18`, `operation:locator.click`
 #[rstest]
 #[case::overlay("actionability/2", &[Step::Click("#target")])]
 #[case::delayed("actionability/3", &[Step::Click("#target")])]
@@ -246,7 +242,7 @@ fn a_task_done_through_clicks_is_verified_by_the_oracle(
 /// Each task done through typed text is verified by the oracle: the text
 /// reaches a controlled field, which then saves, a contenteditable box, and
 /// a field taking text beyond ASCII.
-/// Covers: story:5-10, operation:locator.fill
+/// Covers: `story:5-10`, `operation:locator.fill`
 #[rstest]
 #[case::controlled_field("actionability/28", &[Step::Fill("#name", "Goodfetch"), Step::Click("#save")])]
 #[case::contenteditable("actionability/16", &[Step::Fill("#editor", "Goodfetch")])]
@@ -259,7 +255,7 @@ fn a_task_done_through_typed_text_is_verified_by_the_oracle(
 }
 
 /// Enter pressed in a field is verified by the oracle.
-/// Covers: story:5-10, operation:locator.press
+/// Covers: `story:5-10`, `operation:locator.press`
 #[test]
 fn enter_pressed_in_a_field_is_verified_by_the_oracle() {
     verified_by_the_oracle("actionability/15", &[Step::Press("#field", "Enter")]);
@@ -306,7 +302,7 @@ fn verified_by_the_oracle(task: &str, steps: &[Step]) {
 /// raises `target_not_unique`, listing every match with the locator that
 /// reaches it alone in the caller's language, its `limit` naming the
 /// setting and its layer; nothing was clicked.
-/// Covers: story:5-3, error:target_not_unique, setting:timeout.action, operation:locator.click
+/// Covers: `story:5-3`, `error:target_not_unique`, `setting:timeout.action`, `operation:locator.click`
 #[rstest]
 #[case::python(
     Surface::SdkPython,
@@ -377,7 +373,7 @@ fn a_target_still_ambiguous_at_the_deadline_raises_target_not_unique_listing_eve
 /// another control under the pointer raises `deadline_exceeded` when
 /// `timeout.action` passes, naming the step it waited for and the
 /// setting; nothing was carried out on the page.
-/// Covers: story:5-2, error:deadline_exceeded, setting:timeout.action, operation:locator.click
+/// Covers: `story:5-2`, `error:deadline_exceeded`, `setting:timeout.action`, `operation:locator.click`
 #[rstest]
 #[case::never_found("actionability/7", "#nothing", "target_attached", None)]
 #[case::never_enabled("actionability/7", "#target", "target_enabled", None)]
@@ -466,7 +462,7 @@ fn traced_counts(env: &TestEnv) -> BTreeMap<String, usize> {
 /// `goto` (`a1a3b4f1d3`), (4) guard check/arm, (5) guard disarm via the
 /// kept bundle handle (`C3` `8d3b435599`), and (6) `persist_page_state`'s
 /// `localStorage` read after `act` (`a1a3b4f1d3`).
-/// Covers: story:5-2, operation:locator.click
+/// Covers: `story:5-2`, `operation:locator.click`
 #[test]
 fn a_click_with_no_animation_running_checks_and_arms_in_one_round_trip() {
     let env = TestEnv::new();
@@ -509,7 +505,7 @@ fn a_click_with_no_animation_running_checks_and_arms_in_one_round_trip() {
 
 /// A composed locator built as `locator('li').filter({ hasText: 'Second' }).nth(0)`
 /// crosses the wire and clicks the matching item on a Proving ground page (#2329).
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[test]
 fn a_composed_locator_clicks_the_matching_element() {
     let env = TestEnv::new();
@@ -544,7 +540,7 @@ fn a_composed_locator_clicks_the_matching_element() {
 /// Composed locator steps (`and`, `or`, `filter` with text/regex/has/visible,
 /// `first`, `last`, negative `nth`, and nested `locator`) resolve in the engine as
 /// ADR 0085 specifies and click the target element (#2329).
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[rstest]
 #[case::and("li", json!([{ "kind": "and", "locator": { "selector": ".active" } }]))]
 #[case::or_fallback("#missing", json!([{ "kind": "or", "locator": { "selector": "#second-a" } }]))]
@@ -615,7 +611,7 @@ fn a_composed_locator_chain_resolves_and_clicks_the_target(
 /// pre-validate malformed nested selectors/regexes even when `current` is empty
 /// or short-circuited, preserve document order across open shadow roots, and
 /// collect `<slot>` text in slot order without unslotted light-DOM text (#2329).
-/// Covers: operation:locator.evaluate_all, operation:locator.wait_for, operation:locator.wait_for_count, operation:locator.click, error:pattern_unsupported
+/// Covers: `operation:locator.evaluate_all`, `operation:locator.wait_for`, `operation:locator.wait_for_count`, `operation:locator.click`, `error:pattern_unsupported`
 #[test]
 fn composed_locators_cover_waits_evaluate_all_has_not_validation_and_shadow_dom() {
     let env = TestEnv::new();
@@ -865,7 +861,7 @@ fn assert_composed_shadow_dom_order_and_slots(page: &mut OnTask) {
 /// A composed locator chain that still matches two elements at the deadline
 /// raises `target_not_unique`, rendering the composed locator and each match's
 /// `.nth(i)` locator in the caller's surface form (#2329).
-/// Covers: error:target_not_unique, operation:locator.click
+/// Covers: `error:target_not_unique`, `operation:locator.click`
 #[rstest]
 #[case::or_typescript(
     Surface::SdkTypescript,
@@ -954,7 +950,7 @@ fn a_composed_locator_matching_two_elements_raises_target_not_unique(
 
 /// A composed locator resolves in one page evaluation per check: the counted
 /// CDP commands of a composed click match a plain locator click's (#2329).
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[test]
 fn a_composed_locator_click_sends_the_same_cdp_commands_as_a_plain_locator() {
     let run_click = |composed: bool| -> BTreeMap<String, usize> {
@@ -1022,7 +1018,7 @@ fn a_composed_locator_click_sends_the_same_cdp_commands_as_a_plain_locator() {
 
 /// `locator click`, generated from the catalog: no engine holds the page
 /// it names, so it fails with `closed`.
-/// Covers: command:locator.click
+/// Covers: `command:locator.click`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -1032,7 +1028,7 @@ fn locator_click_on_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode)
 
 /// `locator fill`, generated from the catalog: no engine holds the page
 /// it names, so it fails with `closed`.
-/// Covers: command:locator.fill
+/// Covers: `command:locator.fill`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -1042,7 +1038,7 @@ fn locator_fill_on_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode) 
 
 /// `locator press`, generated from the catalog: no engine holds the page
 /// it names, so it fails with `closed`.
-/// Covers: command:locator.press
+/// Covers: `command:locator.press`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -1053,43 +1049,43 @@ fn locator_press_on_a_page_no_engine_holds_fails_with_closed(#[case] mode: Mode)
 /// All Playwright locator action and state-query CLI commands generated from
 /// the catalog reach the CLI and fail with `closed` on an unknown page.
 #[rstest]
-/// Covers: command:locator.aria-snapshot
+/// Covers: `command:locator.aria-snapshot`
 #[case::aria_snapshot(&["locator", "aria-snapshot"])]
-/// Covers: command:locator.blur
+/// Covers: `command:locator.blur`
 #[case::blur(&["locator", "blur"])]
-/// Covers: command:locator.check
+/// Covers: `command:locator.check`
 #[case::check(&["locator", "check"])]
-/// Covers: command:locator.clear
+/// Covers: `command:locator.clear`
 #[case::clear(&["locator", "clear"])]
-/// Covers: command:locator.count
+/// Covers: `command:locator.count`
 #[case::count(&["locator", "count"])]
-/// Covers: command:locator.dblclick
+/// Covers: `command:locator.dblclick`
 #[case::dblclick(&["locator", "dblclick"])]
-/// Covers: command:locator.drag-to
+/// Covers: `command:locator.drag-to`
 #[case::drag_to(&["locator", "drag-to", "--target", r##"{"page_id":"page-1","selector":"#dest"}"##])]
-/// Covers: command:locator.focus
+/// Covers: `command:locator.focus`
 #[case::focus(&["locator", "focus"])]
-/// Covers: command:locator.hover
+/// Covers: `command:locator.hover`
 #[case::hover(&["locator", "hover"])]
-/// Covers: command:locator.is-hidden
+/// Covers: `command:locator.is-hidden`
 #[case::is_hidden(&["locator", "is-hidden"])]
-/// Covers: command:locator.is-visible
+/// Covers: `command:locator.is-visible`
 #[case::is_visible(&["locator", "is-visible"])]
-/// Covers: command:locator.press-sequentially
+/// Covers: `command:locator.press-sequentially`
 #[case::press_sequentially(&["locator", "press-sequentially", "--text", "hi"])]
-/// Covers: command:locator.scroll-into-view-if-needed
+/// Covers: `command:locator.scroll-into-view-if-needed`
 #[case::scroll_into_view_if_needed(&["locator", "scroll-into-view-if-needed"])]
-/// Covers: command:locator.select-option
+/// Covers: `command:locator.select-option`
 #[case::select_option(&["locator", "select-option", "--values", r#"{"value":"a"}"#])]
-/// Covers: command:locator.select-text
+/// Covers: `command:locator.select-text`
 #[case::select_text(&["locator", "select-text"])]
-/// Covers: command:locator.set-checked
+/// Covers: `command:locator.set-checked`
 #[case::set_checked(&["locator", "set-checked", "--checked"])]
-/// Covers: command:locator.set-input-files
+/// Covers: `command:locator.set-input-files`
 #[case::set_input_files(&["locator", "set-input-files", "--files", r#"{"name":"a.txt","mime_type":"text/plain","content_base64":""}"#])]
-/// Covers: command:locator.tap
+/// Covers: `command:locator.tap`
 #[case::tap(&["locator", "tap"])]
-/// Covers: command:locator.uncheck
+/// Covers: `command:locator.uncheck`
 #[case::uncheck(&["locator", "uncheck"])]
 fn locator_commands_on_a_page_no_engine_holds_fail_with_closed(#[case] command: &[&str]) {
     fails_with_closed(command, Mode::Attached);

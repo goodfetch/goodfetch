@@ -138,10 +138,10 @@ struct Asked {
     operation: &'static str,
 }
 
-/// Covers: error:person_required, operation:certs.accept, operation:certs.forget,
-/// operation:needs_you.allow_consent_domain, operation:needs_you.remove_refetch_domain,
-/// operation:needs_you.deny_wall_domain, operation:usage.raise, operation:config.policy_read,
-/// operation:config.policy_write, operation:config.user_write
+/// Covers: `error:person_required`, `operation:certs.accept`, `operation:certs.forget`,
+/// `operation:needs_you.allow_consent_domain`, `operation:needs_you.remove_refetch_domain`,
+/// `operation:needs_you.deny_wall_domain`, `operation:usage.raise`, `operation:config.policy_read`,
+/// `operation:config.policy_write`, `operation:config.user_write`
 #[test]
 fn only_a_person_surface_on_a_local_carriage_gives_a_persons_answer() {
     let bare = engine(Product::Collie);

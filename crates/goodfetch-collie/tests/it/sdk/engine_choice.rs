@@ -180,7 +180,7 @@ pub(super) fn reached(kind: EngineKind, home: Option<PathBuf>, url: Option<Strin
 /// The `connect-finds-the-engine` case in `linked` mode: at `auto`, with no
 /// Daemon running in the home, the connection links its own engine, and
 /// logs that choice at info.
-/// Covers: story:11-2, story:11-4, story:11-8
+/// Covers: `story:11-2`, `story:11-4`, `story:11-8`
 #[test]
 fn auto_links_its_own_engine_when_no_daemon_runs_in_the_home() {
     let _case = ClientCaseRun::start(
@@ -217,7 +217,7 @@ fn auto_links_its_own_engine_when_no_daemon_runs_in_the_home() {
 }
 
 /// The blocking connection reports the engine it reached too.
-/// Covers: story:11-4
+/// Covers: `story:11-4`
 #[test]
 fn a_blocking_connection_reports_the_engine_it_reached() {
     let env = TestEnv::new();
@@ -236,7 +236,7 @@ fn a_blocking_connection_reports_the_engine_it_reached() {
 /// The `connect-finds-the-engine` case in `daemon` mode: at `auto` and at
 /// `daemon`, the connection reaches the Daemon running in the home with
 /// the token of its runtime file, and reports it.
-/// Covers: story:11-2, story:11-4, story:11-5
+/// Covers: `story:11-2`, `story:11-4`, `story:11-5`
 #[rstest]
 #[case::auto(EngineChoice::Auto)]
 #[case::daemon(EngineChoice::Daemon)]
@@ -277,7 +277,7 @@ fn the_daemon_running_in_the_home_is_reached(#[case] choice: EngineChoice) {
 /// At `auto`, the remote Daemon `GOODFETCH_URL` names is reached with
 /// `GOODFETCH_TOKEN`'s token, which no log, `Debug` or `engine()` holds
 /// (ADR 0067).
-/// Covers: story:11-2, story:11-4
+/// Covers: `story:11-2`, `story:11-4`
 #[test]
 fn auto_reaches_the_remote_daemon_goodfetch_url_names_and_shows_no_token() {
     let env = TestEnv::new();
@@ -313,7 +313,7 @@ fn auto_reaches_the_remote_daemon_goodfetch_url_names_and_shows_no_token() {
 }
 
 /// The engine `linked` names is reached whatever `GOODFETCH_URL` says.
-/// Covers: story:11-2
+/// Covers: `story:11-2`
 #[test]
 fn linked_wins_over_goodfetch_url() {
     let env = TestEnv::new();
@@ -343,7 +343,7 @@ fn linked_wins_over_goodfetch_url() {
 
 /// A remote Daemon given in code, `{url, token}`, is reached with its own
 /// token whatever `GOODFETCH_URL` and `GOODFETCH_TOKEN` say.
-/// Covers: story:11-2
+/// Covers: `story:11-2`
 #[test]
 fn a_remote_daemon_given_in_code_wins_over_goodfetch_url() {
     let env = TestEnv::new();
@@ -372,7 +372,7 @@ fn a_remote_daemon_given_in_code_wins_over_goodfetch_url() {
 
 /// A linked program never starts the Daemon (ADR 0098): `daemon` with none
 /// running fails with `daemon_unreachable`, whose fix starts it.
-/// Covers: story:11-5
+/// Covers: `story:11-5`
 #[test]
 fn daemon_fails_when_none_runs_and_its_fix_starts_one() {
     let env = TestEnv::new();
@@ -398,7 +398,7 @@ fn daemon_fails_when_none_runs_and_its_fix_starts_one() {
 
 /// Nothing listening where a remote Daemon's URL says fails the connect
 /// with `daemon_unreachable`.
-/// Covers: story:11-2
+/// Covers: `story:11-2`
 #[test]
 #[expect(
     clippy::disallowed_types,
@@ -427,7 +427,7 @@ fn a_remote_daemon_nothing_answers_for_is_unreachable() {
 /// A remote Daemon whose port takes the connection and never answers the
 /// WebSocket handshake fails the connect with `deadline_exceeded` once
 /// `timeout.connect` passes, as one that never answers `hello` does.
-/// Covers: story:11-5, setting:timeout.connect
+/// Covers: `story:11-5`, `setting:timeout.connect`
 #[test]
 #[expect(
     clippy::disallowed_types,
@@ -465,7 +465,7 @@ fn a_remote_daemon_silent_in_the_handshake_fails_past_the_connect_timeout() {
 /// A remote Daemon that answers no subprotocol the SDK offers, as one of
 /// another protocol major does, fails the connect with
 /// `daemon_unreachable` naming the subprotocol offered, before `hello`.
-/// Covers: story:11-5
+/// Covers: `story:11-5`
 #[test]
 fn a_remote_daemon_answering_no_offered_subprotocol_is_unreachable() {
     let env = TestEnv::new();
@@ -497,7 +497,7 @@ fn a_remote_daemon_answering_no_offered_subprotocol_is_unreachable() {
 /// A remote Daemon's URL is `ws://` on loopback with a port and nothing
 /// else; any other fails with `setting_invalid` naming where it came from,
 /// before anything is reached, and never shows a credential it holds.
-/// Covers: story:11-2
+/// Covers: `story:11-2`
 #[rstest]
 #[case::credentials("ws://user:canary-secret@127.0.0.1:7878")]
 #[case::query("ws://127.0.0.1:7878/?token=canary-secret")]
@@ -543,7 +543,7 @@ fn a_url_that_names_no_loopback_daemon_is_refused(#[case] url: &str) {
 
 /// `GOODFETCH_URL` without `GOODFETCH_TOKEN` fails with `setting_invalid`
 /// naming the token's variable.
-/// Covers: story:11-2
+/// Covers: `story:11-2`
 #[test]
 fn goodfetch_url_without_a_token_is_refused() {
     let env = TestEnv::new();
@@ -561,7 +561,7 @@ fn goodfetch_url_without_a_token_is_refused() {
 
 /// An empty deployment variable is refused, never taken for unset (ADR
 /// 0083), before any engine is reached.
-/// Covers: story:11-73
+/// Covers: `story:11-73`
 #[test]
 fn an_empty_goodfetch_url_is_refused() {
     let env = TestEnv::new();
@@ -585,7 +585,7 @@ fn an_empty_goodfetch_url_is_refused() {
 /// A deployment value the engine cannot parse fails `connect()` with
 /// `setting_invalid`, its `fix` naming what the variable takes, as the two
 /// other SDKs say it (ADR 0083).
-/// Covers: story:11-73
+/// Covers: `story:11-73`
 #[rstest]
 #[case::a_channel_in_capitals(
     "GOODFETCH_CHANNEL",
@@ -634,7 +634,7 @@ fn an_unparsable_deployment_value_is_refused(
 /// 0062). A `GOODFETCH_` variable off the list, an empty one and one the
 /// engine cannot parse fail `connect()` before any engine, which would have
 /// made its home.
-/// Covers: story:11-73
+/// Covers: `story:11-73`
 #[test]
 fn connect_takes_the_environment_map() {
     let _case = ClientCaseRun::start(
@@ -762,7 +762,7 @@ fn process_environment_host() {
 
 /// A `GOODFETCH_` variable off the closed list fails `connect()` with
 /// `setting_unknown` naming the closest deployment variable (ADR 0083).
-/// Covers: story:11-73, story:11-299
+/// Covers: `story:11-73`, `story:11-299`
 #[test]
 fn a_goodfetch_variable_off_the_list_is_refused_naming_the_closest() {
     let env = TestEnv::new();
@@ -792,7 +792,7 @@ fn a_goodfetch_variable_off_the_list_is_refused_naming_the_closest() {
 
 /// A `GOODFETCH_` variable close to none on the list names none, and its
 /// `fix` lists the deployment variables.
-/// Covers: story:11-73
+/// Covers: `story:11-73`
 #[test]
 fn a_goodfetch_variable_close_to_none_is_refused_naming_none() {
     let env = TestEnv::new();
@@ -820,7 +820,7 @@ fn a_goodfetch_variable_close_to_none_is_refused_naming_none() {
 
 /// Foxhound's engine-path variable is on the list, so Collie's `connect()`
 /// takes it, and never reads it: Collie links its own engine.
-/// Covers: story:11-73, story:11-299
+/// Covers: `story:11-73`, `story:11-299`
 #[test]
 fn foxhounds_engine_path_is_recognised_and_not_read() {
     let env = TestEnv::new();

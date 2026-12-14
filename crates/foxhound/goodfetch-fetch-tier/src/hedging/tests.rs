@@ -1,10 +1,6 @@
 //! The redundant requests' rules through their interface (spec #213's
 //! Seam 4, its module interfaces; pure, `proptest`): which requests are
 //! repeated, a route's threshold and a Run's hedge budget.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -16,7 +12,7 @@ use super::{Budget, Latencies, repeatable};
 /// Only a GET or a HEAD from a work item that declares no Effect, and
 /// never a Paid fetch, is hedged or coalesced (ADRs 0040, 0045 and 0106).
 ///
-/// Covers: story:3-63, story:3-64
+/// Covers: `story:3-63`, `story:3-64`
 #[rstest]
 #[case::get(http::Method::GET, false, false, true)]
 #[case::head(http::Method::HEAD, false, false, true)]
@@ -47,7 +43,7 @@ fn milliseconds(latencies: impl IntoIterator<Item = u64>) -> Latencies {
 /// after the 95th percentile of its latencies by nearest rank; another
 /// route's latencies say nothing of it.
 ///
-/// Covers: story:3-63
+/// Covers: `story:3-63`
 #[rstest]
 #[case::nineteen(1..=19, "page@shop.test", None)]
 #[case::twenty(1..=20, "page@shop.test", Some(19))]
@@ -69,7 +65,7 @@ fn a_route_hedges_after_the_95th_percentile_of_its_latencies(
 /// Only a route's latest 128 latencies count: a site that slowed down is
 /// hedged after its new latencies, not its old ones.
 ///
-/// Covers: story:3-63
+/// Covers: `story:3-63`
 #[test]
 fn a_route_s_threshold_follows_its_latest_latencies() {
     let recorded = milliseconds((0..200).map(|index| if index < 72 { 1_000 } else { 10 }));
@@ -83,7 +79,7 @@ fn a_route_s_threshold_follows_its_latest_latencies() {
 /// At the default 5 %, a Run that sent 19 requests may send no hedge, and
 /// one that sent 20 may send one, then none until it sent 40.
 ///
-/// Covers: story:3-63, setting:fetch.hedge.max_percent
+/// Covers: `story:3-63`, `setting:fetch.hedge.max_percent`
 #[test]
 fn a_run_hedges_at_most_five_percent_of_its_requests() {
     let mut budget = Budget::new(5);
@@ -104,7 +100,7 @@ proptest! {
     /// Whatever the share and however requests and hedges interleave,
     /// the hedges spent never pass the share of the requests sent.
     ///
-    /// Covers: story:3-63, setting:fetch.hedge.max_percent
+    /// Covers: `story:3-63`, `setting:fetch.hedge.max_percent`
     #[test]
     fn hedges_never_pass_their_share_of_the_requests(
         max_percent in 0_u64..=100,
@@ -126,7 +122,7 @@ proptest! {
     /// A route's threshold is one of its latest latencies, and at least
     /// 95 % of them are no longer.
     ///
-    /// Covers: story:3-63
+    /// Covers: `story:3-63`
     #[test]
     fn a_threshold_is_a_latency_no_shorter_than_95_percent_of_them(
         latencies in proptest::collection::vec(0_u64..=5_000, 20..300),

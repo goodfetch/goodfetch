@@ -11,10 +11,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
@@ -27,7 +23,7 @@ use goodfetch_test_client::{Attached, Hello, hello};
 
 use crate::COLLIE;
 
-/// Covers: story:3-26
+/// Covers: `story:3-26`
 #[test]
 fn a_run_acknowledged_before_a_power_cut_is_intact_and_taken_back_after_it() {
     let env = TestEnv::for_lazyfs();
@@ -92,7 +88,7 @@ fn a_run_acknowledged_before_a_power_cut_is_intact_and_taken_back_after_it() {
 /// commits, possibly all of them, but never damages its run file, which
 /// passes `integrity_check` (ADR 0002).
 ///
-/// Covers: story:3-27, setting:run_state.durability
+/// Covers: `story:3-27`, `setting:run_state.durability`
 #[test]
 fn a_power_cut_in_fast_durability_leaves_a_run_file_that_passes_its_integrity_check() {
     let env = TestEnv::for_lazyfs();

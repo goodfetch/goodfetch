@@ -4,10 +4,6 @@
 //! import, borrow, save, reuse, and deletion (ADRs 0056, 0092 and 0117;
 //! ticket #745).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "integration tests prepare Profile directories, start a local Chrome and HTTP server, and run concurrent Daemon clients"
@@ -248,7 +244,7 @@ fn wait_for_approval_item(
 /// - Every import, borrow, save, reuse, and deletion appears in the Audit log
 ///   with its caller actor.
 ///
-/// Covers: story:5-72, story:5-73, error:domain_not_allowed, error:setting_invalid, operation:run.new_session, operation:page.goto, operation:identity.import, operation:identity.delete, operation:session.save_identity, operation:audit.export
+/// Covers: `story:5-72`, `story:5-73`, `error:domain_not_allowed`, `error:setting_invalid`, `operation:run.new_session`, `operation:page.goto`, `operation:identity.import`, `operation:identity.delete`, `operation:session.save_identity`, `operation:audit.export`
 #[test]
 fn bound_sources_refuse_unlisted_domains_validate_registrable_domains_and_audit_login_lifecycle() {
     let env = TestEnv::new();
@@ -528,7 +524,7 @@ fn bound_sources_refuse_unlisted_domains_validate_registrable_domains_and_audit_
 /// - A model trying to call `needs_you.answer_approval` is refused with
 ///   `person_required`.
 ///
-/// Covers: story:5-72, story:5-73, operation:needs_you.answer_approval, operation:needs_you.list, error:human_pause_declined, error:person_required, setting:session.recovery.human_pause
+/// Covers: `story:5-72`, `story:5-73`, `operation:needs_you.answer_approval`, `operation:needs_you.list`, `error:human_pause_declined`, `error:person_required`, `setting:session.recovery.human_pause`
 #[test]
 fn model_and_recipe_login_actions_and_unlisted_navigations_wait_for_person_approval() {
     let env = TestEnv::new();

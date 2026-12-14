@@ -66,7 +66,6 @@ const remote = { url, token };
 
 // 1. SDK handlers (`fetchBackends` and `sinks`) fail locally before opening a WebSocket.
 const fetchBackends = await captureFailure(() =>
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
   Foxhound.connect({
     engine: remote,
     project: null,
@@ -78,7 +77,6 @@ const fetchBackends = await captureFailure(() =>
 );
 
 const sinks = await captureFailure(() =>
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
   Foxhound.connect({
     engine: remote,
     project: null,
@@ -90,7 +88,6 @@ const sinks = await captureFailure(() =>
 );
 
 // 2. Connect to the Daemon over WebSocket with no SDK handlers.
-// oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
 const foxhound = await Foxhound.connect({
   engine: remote,
   project: null,

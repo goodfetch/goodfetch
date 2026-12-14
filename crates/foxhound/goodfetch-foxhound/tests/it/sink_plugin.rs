@@ -17,10 +17,6 @@
     clippy::disallowed_methods,
     reason = "synchronous integration test laying out Plugin bundles, reading Run traces and running Product CLIs"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -211,7 +207,7 @@ fn audit_entries(env: &TestEnv) -> Vec<Value> {
 /// Proving ground; Records land once keyed by delivery ID and `sink.deliver`
 /// replay succeeds idempotently.
 ///
-/// Covers: story:7-212, operation:crawl.start, operation:sink.deliver
+/// Covers: `story:7-212`, `operation:crawl.start`, `operation:sink.deliver`
 #[test]
 fn toy_confined_sink_plugin_receives_crawl_deliveries_keyed_once_by_delivery_id() {
     let env = TestEnv::new();
@@ -350,7 +346,7 @@ fn assert_direct_crawl_finishes(
 /// approves `direct`, and running `direct` Sink Plugins are marked at `direct`
 /// in both the Audit log and the Run report.
 ///
-/// Covers: story:7-213, error:plugin_permission_denied
+/// Covers: `story:7-213`, `error:plugin_permission_denied`
 #[test]
 fn direct_sink_plugin_first_party_runs_by_default_and_third_party_requires_approval() {
     let env = TestEnv::new();
@@ -462,7 +458,7 @@ fn direct_sink_plugin_first_party_runs_by_default_and_third_party_requires_appro
 /// A hung `sink.deliver` fails with `deadline_exceeded` under
 /// `timeout.sink_write`, recorded in the Run's Plugin call trace.
 ///
-/// Covers: story:7-235, error:deadline_exceeded, setting:timeout.sink_write
+/// Covers: `story:7-235`, `error:deadline_exceeded`, `setting:timeout.sink_write`
 #[test]
 fn hung_sink_deliver_times_out_under_timeout_sink_write() {
     let env = TestEnv::new();
@@ -510,7 +506,7 @@ fn hung_sink_deliver_times_out_under_timeout_sink_write() {
 /// installed `sink` and `fetch` Plugins: Foxhound passes the Sink suite while
 /// Collie refuses both `sink` and `fetch` with `not_in_product` (exit code 10).
 ///
-/// Covers: story:7-230, plugin-kind:sink, error:not_in_product
+/// Covers: `story:7-230`, `plugin-kind:sink`, `error:not_in_product`
 #[test]
 fn sink_conformance_suite_passes_and_collie_refuses_foxhound_plugin_kinds() {
     let env = TestEnv::new();
@@ -574,7 +570,7 @@ fn sink_conformance_suite_passes_and_collie_refuses_foxhound_plugin_kinds() {
 /// `goodfetch-collie plugin test` refuses Foxhound-only Plugin kinds (`sink`
 /// and `fetch`) with `not_in_product` (exit code 10; ADR 0087, issue 1129).
 ///
-/// Covers: story:7-212, error:not_in_product
+/// Covers: `story:7-212`, `error:not_in_product`
 #[rstest::rstest]
 #[case::sink("toy-sink", "sink")]
 #[case::fetch("toy-fetch", "fetch")]
@@ -638,7 +634,7 @@ fn collie_plugin_test_refuses_foxhound_only_plugin_kinds(
 ///   container time in Run usage, and appears in `RunReport::plugins` with
 ///   `form: "bridge_sink"` and `confinement: "container"` (ADR 0033; issue 1134).
 ///
-/// Covers: story:7-214, story:7-215
+/// Covers: `story:7-214`, `story:7-215`
 #[cfg(unix)]
 fn install_fake_podman(env: &TestEnv) -> String {
     use std::os::unix::fs::PermissionsExt as _;

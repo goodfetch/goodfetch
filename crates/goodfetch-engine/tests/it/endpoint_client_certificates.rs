@@ -352,7 +352,7 @@ impl Fixture {
 /// it, so the request is answered; the key's reference is resolved when
 /// the handshake starts, not when the endpoint is built, and the Audit log
 /// records that use.
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[test]
 fn a_provider_endpoint_presents_the_client_certificate_listed_for_its_host() {
     let fixture = Fixture::new();
@@ -382,7 +382,7 @@ fn a_provider_endpoint_presents_the_client_certificate_listed_for_its_host() {
 /// presented to the endpoint, so the host that requires one refuses the
 /// handshake, nothing is requested and no key is resolved (the negative
 /// control of the test above).
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[test]
 fn a_provider_endpoint_presents_no_certificate_listed_for_another_host() {
     let fixture = Fixture::new();
@@ -404,7 +404,7 @@ fn a_provider_endpoint_presents_no_certificate_listed_for_another_host() {
 /// Issue 1648: an endpoint's key is read only through a provider every
 /// engine carries, never through one that itself reaches an endpoint, such
 /// as Vault's: the certificate cannot be used, and nothing is sent.
-/// Covers: setting:tls.client_certificates
+/// Covers: `setting:tls.client_certificates`
 #[test]
 fn an_endpoints_key_is_read_only_through_a_carried_provider() {
     let fixture = Fixture::new();
@@ -429,7 +429,7 @@ fn an_endpoints_key_is_read_only_through_a_carried_provider() {
 /// once the engine built the driver that reads its key, so the export is
 /// answered and the Audit log records the key's use; an export sent before
 /// then presents none, and the host refuses it.
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[test]
 fn the_collector_presents_the_client_certificate_listed_for_its_host_once_the_engine_runs() {
     let fixture = Fixture::new();
@@ -459,7 +459,7 @@ fn the_collector_presents_the_client_certificate_listed_for_its_host_once_the_en
 /// Issue 1648: a client certificate listed for another host is never
 /// presented to the collector, so the host that requires one refuses the
 /// export and no key is resolved (the negative control of the test above).
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[test]
 fn the_collector_presents_no_certificate_listed_for_another_host() {
     let fixture = Fixture::new();
@@ -484,7 +484,7 @@ fn the_collector_presents_no_certificate_listed_for_another_host() {
 /// mirror answers the GET (failing only on the synthetic pin's digest check);
 /// the key's reference is resolved when the handshake starts, not when
 /// `Fetching` is built, and the Audit log records that use.
-/// Covers: story:4-34, setting:tls.client_certificates, setting:browser.mirror
+/// Covers: `story:4-34`, `setting:tls.client_certificates`, `setting:browser.mirror`
 #[test]
 fn a_browser_mirror_presents_the_client_certificate_listed_for_its_host() {
     let fixture = Fixture::new();
@@ -522,7 +522,7 @@ fn a_browser_mirror_presents_the_client_certificate_listed_for_its_host() {
 /// Issue 3787: a client certificate listed for another host is never presented
 /// to `browser.mirror`, so the host that requires one refuses the handshake,
 /// nothing is requested and no key is resolved (the negative control).
-/// Covers: story:4-34, setting:tls.client_certificates, setting:browser.mirror
+/// Covers: `story:4-34`, `setting:tls.client_certificates`, `setting:browser.mirror`
 #[test]
 fn a_browser_mirror_presents_no_certificate_listed_for_another_host() {
     let fixture = Fixture::new();
@@ -554,7 +554,7 @@ fn a_browser_mirror_presents_no_certificate_listed_for_another_host() {
 /// a carried provider (`env:`, `keychain:`, `secretfile:`), never through a
 /// configured provider such as `vault:`: the certificate is refused before the
 /// handshake and nothing is sent.
-/// Covers: setting:tls.client_certificates, setting:browser.mirror
+/// Covers: `setting:tls.client_certificates`, `setting:browser.mirror`
 #[test]
 fn a_browser_mirrors_key_is_read_only_through_a_carried_provider() {
     let fixture = Fixture::new();
@@ -608,7 +608,7 @@ fn a_browser_mirrors_key_is_read_only_through_a_carried_provider() {
 /// presents the client certificate `tls.client_certificates` lists for it, so
 /// the request is answered; the key's reference is resolved when the handshake
 /// starts, not when `Fetching` is built, and the Audit log records that use.
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[test]
 fn a_clean_up_rules_source_presents_the_client_certificate_listed_for_its_host() {
     let fixture = Fixture::new();
@@ -638,7 +638,7 @@ fn a_clean_up_rules_source_presents_the_client_certificate_listed_for_its_host()
 /// to a Clean-up rules source, so the host that requires one refuses the
 /// handshake, nothing is requested and no key is resolved (the negative
 /// control).
-/// Covers: story:4-34, setting:tls.client_certificates
+/// Covers: `story:4-34`, `setting:tls.client_certificates`
 #[test]
 fn a_clean_up_rules_source_presents_no_certificate_listed_for_another_host() {
     let fixture = Fixture::new();
@@ -661,7 +661,7 @@ fn a_clean_up_rules_source_presents_no_certificate_listed_for_another_host() {
 /// through a carried provider (`env:`, `keychain:`, `secretfile:`), never
 /// through a configured provider such as `vault:`: the certificate is refused
 /// before the handshake and nothing is sent.
-/// Covers: setting:tls.client_certificates
+/// Covers: `setting:tls.client_certificates`
 #[test]
 fn a_clean_up_rules_sources_key_is_read_only_through_a_carried_provider() {
     let fixture = Fixture::new();
@@ -685,7 +685,7 @@ fn a_clean_up_rules_sources_key_is_read_only_through_a_carried_provider() {
 /// inherits Operator-endpoint `tls.client_certificates`: a `vault:` key listed
 /// for the host is not rejected as an unusable Operator-endpoint key and the
 /// request reaches the host without resolving any key.
-/// Covers: setting:tls.client_certificates, setting:filter_lists.extra
+/// Covers: `setting:tls.client_certificates`, `setting:filter_lists.extra`
 #[test]
 fn a_page_reachable_extra_filter_list_ignores_a_vault_client_certificate() {
     let fixture = Fixture::new();
@@ -704,7 +704,7 @@ fn a_page_reachable_extra_filter_list_ignores_a_vault_client_certificate() {
 /// presents an Operator-endpoint client certificate even when `tls.client_certificates`
 /// lists a carried key for the host: the mutual-TLS host refuses the handshake
 /// and no key is resolved or audited.
-/// Covers: setting:tls.client_certificates, setting:filter_lists.extra
+/// Covers: `setting:tls.client_certificates`, `setting:filter_lists.extra`
 #[test]
 fn a_page_reachable_extra_filter_list_presents_no_operator_client_certificate() {
     let fixture = Fixture::new();

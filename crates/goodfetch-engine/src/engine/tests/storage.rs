@@ -82,7 +82,7 @@ async fn samples() {
 /// that filesystem; once space is freed, a resume
 /// goes on and finishes.
 ///
-/// Covers: row:RT-03, setting:storage.critical_free, operation:run.resume
+/// Covers: `row:RT-03`, `setting:storage.critical_free`, `operation:run.resume`
 #[test]
 fn a_run_on_a_filesystem_past_critical_stops_resumably_and_resumes_once_space_is_freed() {
     let env = TestEnv::new();
@@ -129,7 +129,7 @@ fn a_run_on_a_filesystem_past_critical_stops_resumably_and_resumes_once_space_is
 /// its run file, a note that rode it included, and no Checkpoint copy
 /// beside it (ADRs 0122 and 0142).
 ///
-/// Covers: row:RT-03, story:3-35, setting:storage.critical_free, setting:run_state.batch.interval
+/// Covers: `row:RT-03`, `story:3-35`, `setting:storage.critical_free`, `setting:run_state.batch.interval`
 #[test]
 fn a_clean_stop_at_critical_writes_its_last_batch_and_no_checkpoint_copy() {
     let env = TestEnv::new();
@@ -190,7 +190,7 @@ fn a_clean_stop_at_critical_writes_its_last_batch_and_no_checkpoint_copy() {
 /// The governor reads on blocking threads, as in a Product, so the test
 /// can hold that sample's read past the resume.
 ///
-/// Covers: row:RT-03, setting:storage.critical_free, operation:run.resume
+/// Covers: `row:RT-03`, `setting:storage.critical_free`, `operation:run.resume`
 #[test]
 fn a_sample_read_before_a_resume_read_afresh_does_not_stop_the_resumed_run() {
     let env = TestEnv::new();
@@ -235,7 +235,7 @@ fn a_sample_read_before_a_resume_read_afresh_does_not_stop_the_resumed_run() {
 /// retryable, naming the folder, its free space and the setting, with a fix
 /// that names the folder; nothing is written for it.
 ///
-/// Covers: row:RT-03, error:resources_exhausted
+/// Covers: `row:RT-03`, `error:resources_exhausted`
 #[test]
 fn a_start_whose_run_file_would_go_to_a_filesystem_at_critical_is_resources_exhausted() {
     let env = TestEnv::new();
@@ -280,7 +280,7 @@ fn a_start_whose_run_file_would_go_to_a_filesystem_at_critical_is_resources_exha
 /// carries `storage_low`, and freeing space brings its progress back to
 /// `normal`.
 ///
-/// Covers: row:RT-03, setting:storage.low_free, event:run.progress
+/// Covers: `row:RT-03`, `setting:storage.low_free`, `event:run.progress`
 #[test]
 fn a_run_on_a_filesystem_past_low_goes_on_and_carries_storage_low() {
     let env = TestEnv::new();
@@ -336,7 +336,7 @@ fn a_run_on_a_filesystem_past_low_goes_on_and_carries_storage_low() {
 /// over no second warning for a folder its report already names (ADR
 /// 0122).
 ///
-/// Covers: row:RT-03, setting:storage.low_free, operation:run.resume
+/// Covers: `row:RT-03`, `setting:storage.low_free`, `operation:run.resume`
 #[test]
 fn a_run_resumed_on_a_filesystem_still_at_low_carries_storage_low_once() {
     let env = TestEnv::new();
@@ -397,7 +397,7 @@ async fn next_storage(client: &mut Client) -> Value {
 /// The run folders and the Goodfetch home are on one filesystem: each
 /// sample reads it once, however many of the sampled folders it holds.
 ///
-/// Covers: row:RT-03, event:engine.system_info
+/// Covers: `row:RT-03`, `event:engine.system_info`
 #[test]
 fn two_folders_on_one_filesystem_are_read_once_per_sample() {
     let env = TestEnv::new();
@@ -438,7 +438,7 @@ fn two_folders_on_one_filesystem_are_read_once_per_sample() {
 /// A level set to `0` is off, and the Run's report lists it in
 /// `weakened`.
 ///
-/// Covers: row:RT-03, setting:storage.low_free
+/// Covers: `row:RT-03`, `setting:storage.low_free`
 #[test]
 fn a_level_set_to_zero_is_listed_in_the_reports_weakened() {
     let env = TestEnv::new();
@@ -591,7 +591,7 @@ fn notes_and_integrity(env: &TestEnv, vfs: &CrashVfs, run_id: &str) -> (Vec<i64>
 /// "storage"` from its last acknowledged commit, and its resume redoes the
 /// write that was in flight, which is then in the file once.
 ///
-/// Covers: row:RT-03, operation:run.resume
+/// Covers: `row:RT-03`, `operation:run.resume`
 #[test]
 fn a_commit_that_fails_its_io_is_rolled_back_and_stops_the_run_resumably() {
     let env = TestEnv::new();
@@ -656,7 +656,7 @@ fn a_commit_that_fails_its_io_is_rolled_back_and_stops_the_run_resumably() {
 /// each waiting call raises `resources_exhausted`, and once space is freed
 /// each resumes, the ledger passing `PRAGMA integrity_check`.
 ///
-/// Covers: row:RT-03, error:resources_exhausted, operation:usage.set
+/// Covers: `row:RT-03`, `error:resources_exhausted`, `operation:usage.set`
 #[test]
 fn a_usage_ledger_transaction_that_meets_a_full_disk_stops_every_run_of_the_engine() {
     let env = TestEnv::new();
@@ -742,7 +742,7 @@ fn a_usage_ledger_transaction_that_meets_a_full_disk_stops_every_run_of_the_engi
 /// `resources_exhausted`, and once space is freed a resume goes on from its
 /// last acknowledged commit.
 ///
-/// Covers: row:RT-03, error:resources_exhausted, operation:run.resume
+/// Covers: `row:RT-03`, `error:resources_exhausted`, `operation:run.resume`
 #[test]
 fn when_the_commit_recording_the_stop_fails_too_the_waiting_call_raises_resources_exhausted() {
     let env = TestEnv::new();
@@ -806,7 +806,7 @@ fn when_the_commit_recording_the_stop_fails_too_the_waiting_call_raises_resource
 /// no live writer (ADR 0122), is no longer counted live: the runtime's
 /// `goodfetch.run.active` goes back down, as for an end that was recorded.
 ///
-/// Covers: story:3-103, row:RT-03
+/// Covers: `story:3-103`, `row:RT-03`
 #[test]
 fn a_run_whose_end_could_not_be_recorded_is_no_longer_counted_active() {
     let env = TestEnv::new();
@@ -861,7 +861,7 @@ fn a_run_whose_end_could_not_be_recorded_is_no_longer_counted_active() {
 /// the run file still holds the state; once space is freed the next one is
 /// written.
 ///
-/// Covers: row:RT-03, setting:checkpoint.interval
+/// Covers: `row:RT-03`, `setting:checkpoint.interval`
 #[test]
 fn a_periodic_checkpoint_onto_a_filesystem_at_low_is_skipped() {
     let env = TestEnv::new();
@@ -903,7 +903,7 @@ fn a_periodic_checkpoint_onto_a_filesystem_at_low_is_skipped() {
 /// `file_write_failed`, side `engine`, reason `storage_full`, writing
 /// nothing.
 ///
-/// Covers: row:RT-03, operation:run.checkpoint, error:file_write_failed
+/// Covers: `row:RT-03`, `operation:run.checkpoint`, `error:file_write_failed`
 #[test]
 fn a_checkpoint_onto_a_filesystem_at_critical_fails_and_writes_nothing() {
     let env = TestEnv::new();
@@ -1033,7 +1033,7 @@ impl crate::runs::RunEndHandler for RecordingRunEndStops {
 /// Run itself (whose run file is on a healthy filesystem) finishes cleanly
 /// (ADRs 0031 and 0122).
 ///
-/// Covers: row:RT-03, setting:storage.critical_free
+/// Covers: `row:RT-03`, `setting:storage.critical_free`
 #[test]
 fn a_run_trace_on_a_filesystem_at_critical_stops_with_no_trace_mark_and_shows_where_it_stopped() {
     let env = TestEnv::new();
@@ -1126,7 +1126,7 @@ fn a_run_trace_on_a_filesystem_at_critical_stops_with_no_trace_mark_and_shows_wh
 /// `file_write_failed`, side `engine`, reason `storage_full`, naming the
 /// folder, and leaves no trace copy; once space is freed, `run.trace` succeeds (ADR 0122).
 ///
-/// Covers: row:RT-03, error:file_write_failed, operation:run.trace
+/// Covers: `row:RT-03`, `error:file_write_failed`, `operation:run.trace`
 #[test]
 fn a_run_trace_copy_onto_a_filesystem_at_critical_fails_with_storage_full_and_writes_nothing() {
     let env = TestEnv::new();
@@ -1213,7 +1213,7 @@ fn a_run_trace_copy_onto_a_filesystem_at_critical_fails_with_storage_full_and_wr
 /// and observers could not run) dispatches `storage_critical_stop_notification`
 /// directly (ADRs 0027 and 0122).
 ///
-/// Covers: row:RT-03, setting:storage.critical_free
+/// Covers: `row:RT-03`, `setting:storage.critical_free`
 #[test]
 fn a_critical_storage_stop_raises_adr_0027_notification_once_per_stop() {
     assert_recorded_critical_storage_stops();
@@ -1407,7 +1407,7 @@ fn assert_unrecorded_critical_storage_stop() {
 /// attempts in flight (`batch`) or only those in flight (`full`), and the
 /// resumed report says how much it redid (ADRs 0122 and 0142).
 ///
-/// Covers: row:RT-03, operation:run.resume, setting:run_state.durability
+/// Covers: `row:RT-03`, `operation:run.resume`, `setting:run_state.durability`
 #[rstest]
 #[case::batch_full_disk("batch", IoFault::Full, vec![1], 2)]
 #[case::full_full_disk("full", IoFault::Full, vec![1, 2, 3], 0)]
@@ -1588,7 +1588,7 @@ fn a_full_disk_at_a_run_state_batch_stops_from_last_batch_and_resumed_report_say
 /// and `incomplete`, and an independent healthy Checkpoint destination stays
 /// usable (#4884).
 ///
-/// Covers: row:RT-03, operation:run.report, operation:run.checkpoint
+/// Covers: `row:RT-03`, `operation:run.report`, `operation:run.checkpoint`
 #[test]
 fn a_healthy_stop_record_after_storage_failure_reopens_stopped_incomplete_with_checkpoint_usable() {
     let env = TestEnv::new();
@@ -1673,8 +1673,8 @@ fn a_healthy_stop_record_after_storage_failure_reopens_stopped_incomplete_with_c
 /// call receives `resources_exhausted` and reopening in a fresh engine reports
 /// `run_interrupted` (#4884).
 ///
-/// Covers: row:RT-03, error:resources_exhausted, error:run_interrupted,
-/// operation:run.report
+/// Covers: `row:RT-03`, `error:resources_exhausted`, `error:run_interrupted`,
+/// `operation:run.report`
 #[test]
 fn a_failed_stop_record_gives_waiter_resources_exhausted_and_reopen_run_interrupted() {
     let env = TestEnv::new();

@@ -6,10 +6,6 @@
 //! disk image `hdiutil` attaches for the test and detaches after it, so the
 //! case runs on macOS; `storage` holds Linux's, each on a tmpfs.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "a test outside any async worker, which makes, fills and reads real filesystems (ADR 0062); its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
@@ -117,7 +113,7 @@ fn failure(reply: &Value, os_code: bool) -> Value {
     data
 }
 
-/// Covers: story:3-30, error:file_write_failed
+/// Covers: `story:3-30`, `error:file_write_failed`
 #[test]
 fn a_checkpoint_of_a_run_whose_folder_is_on_a_full_disk_fails_and_leaves_no_file() {
     let env = TestEnv::new();
@@ -152,7 +148,7 @@ fn a_checkpoint_of_a_run_whose_folder_is_on_a_full_disk_fails_and_leaves_no_file
     );
 }
 
-/// Covers: story:3-30, error:file_write_failed
+/// Covers: `story:3-30`, `error:file_write_failed`
 #[test]
 fn a_checkpoint_to_a_read_only_filesystem_fails_and_leaves_no_file() {
     let env = TestEnv::new();

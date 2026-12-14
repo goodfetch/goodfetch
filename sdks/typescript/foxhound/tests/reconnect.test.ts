@@ -33,7 +33,6 @@ describe(
           GOODFETCH_URL: `ws://${daemon.address}`,
           GOODFETCH_TOKEN: TOKEN,
         };
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const foxhound = await Foxhound.connect({ env });
         const run = await foxhound.startCrawl(crawl, {
           seeds: [seed("https://shop.test/a", listing)],

@@ -6,10 +6,6 @@
 //! the kernel has the per-process flag `/proc/<pid>/status` shows as
 //! `THP_enabled`.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test reads `/proc` on its own thread, never an async worker"
 )]
@@ -83,7 +79,7 @@ fn browsers_shown(env: &TestEnv) -> Vec<Vec<String>> {
 /// on, it has them on. Either way the browser it starts has the state the
 /// engine was started with, on a host that left them on and on one that
 /// turned them off.
-/// Covers: setting:governor.huge_pages
+/// Covers: `setting:governor.huge_pages`
 #[rstest]
 #[case::by_default_where_the_host_has_them("", true, false)]
 #[case::off_where_the_host_has_them("governor.huge_pages = false\n", true, false)]
@@ -125,7 +121,7 @@ fn the_engine_has_huge_pages_as_the_setting_says_and_its_browser_as_the_host(
 /// pages off for it, yet its browser gets the state the command line was
 /// started with, on a host that left them on and on one that turned them
 /// off.
-/// Covers: setting:governor.huge_pages
+/// Covers: `setting:governor.huge_pages`
 #[rstest]
 #[case::where_the_host_has_them(true)]
 #[case::where_the_host_has_none(false)]

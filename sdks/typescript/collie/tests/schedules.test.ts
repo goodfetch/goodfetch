@@ -31,7 +31,6 @@ describe("a Connection's Schedules on an Attached engine", { tags: ["hermetic"] 
       ],
     },
     async ({ env, clientCase }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const named = await collie.schedules.create({
         id: "nightly-prices",

@@ -424,7 +424,7 @@ fn run_settings(policy: Value, configuration: Value) -> Resolved {
 /// Each ambient source gives the access token that reads the secret, asked
 /// at its documented endpoint; the value read is held for the run, and
 /// neither it nor any credential is in any output.
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest]
 #[case::a_workload_identity(Ambient::WorkloadIdentity, AUTHORITY_TOKEN)]
 #[case::the_hosts_managed_identity(Ambient::HostIdentity, HOST_TOKEN)]
@@ -469,7 +469,7 @@ fn each_ambient_source_gives_the_token_and_no_credential_reaches_an_output(
 /// token file, an identity the virtual machine lacks, a host off Azure or
 /// whose metadata service is silent, an identity endpoint the egress
 /// policy refuses, no source and an unknown `AZURE_TOKEN_CREDENTIALS`.
-/// Covers: story:4-50, error:secret_unavailable, setting:egress.no_private_endpoints
+/// Covers: `story:4-50`, `error:secret_unavailable`, `setting:egress.no_private_endpoints`
 #[rstest]
 #[case::a_refused_federated_token(Ambient::ExpiredFederatedToken, Instance::WithIdentity, false, SecretFailure::ProviderFailed, &["Microsoft Entra ID", "workload identity of `AZURE_FEDERATED_TOKEN_FILE` was refused"])]
 #[case::a_missing_token_file(Ambient::MissingTokenFile, Instance::WithIdentity, false, SecretFailure::NotConfigured, &["AZURE_FEDERATED_TOKEN_FILE", "cannot be read"])]

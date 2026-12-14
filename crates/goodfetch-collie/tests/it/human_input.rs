@@ -7,10 +7,6 @@
 //! runtime-loaded replaceable recordings from the Browser cache with no
 //! fallback warning; and zero recording bytes embedded in the executable.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test writes replaceable cache recordings and reads the Run trace and executable on its own thread, never an async worker"
 )]
@@ -175,7 +171,7 @@ fn printable_key_count(text: &str) -> usize {
 /// via trusted wheel notches, Provenance marks `engine_actions_only`, and
 /// the Run report carries `human_input_fallback`.
 ///
-/// Covers: story:8-42, story:8-43, setting:stealth.human_input
+/// Covers: `story:8-42`, `story:8-43`, `setting:stealth.human_input`
 #[test]
 fn stealth_human_input_curves_types_scrolls_and_warns_when_recordings_absent() {
     let env = TestEnv::new();
@@ -291,7 +287,7 @@ fn stealth_human_input_curves_types_scrolls_and_warns_when_recordings_absent() {
 /// With `stealth.human_input` off, a click goes directly to its target with
 /// a single move and no fallback warning.
 ///
-/// Covers: story:8-42, setting:stealth.human_input
+/// Covers: `story:8-42`, `setting:stealth.human_input`
 #[test]
 fn stealth_with_human_input_off_clicks_directly_without_fallback_warning() {
     let env = TestEnv::new();
@@ -338,7 +334,7 @@ fn stealth_with_human_input_off_clicks_directly_without_fallback_warning() {
 /// them with no `human_input_fallback` warning, and Provenance names
 /// `cursory`.
 ///
-/// Covers: story:8-43, setting:stealth.human_input
+/// Covers: `story:8-43`, `setting:stealth.human_input`
 #[test]
 fn replaceable_cursory_recordings_in_cache_avoid_fallback_warning() {
     let env = TestEnv::new();
@@ -393,7 +389,7 @@ fn replaceable_cursory_recordings_in_cache_avoid_fallback_warning() {
 /// gzip-compressed `trajectories.json` archive header, and no recording
 /// archive exists in the repository source tree.
 ///
-/// Covers: story:8-43
+/// Covers: `story:8-43`
 #[test]
 fn collie_executable_carries_no_cursory_recording_bytes() {
     let marker_json = br#""start":[1004,150],"end":[1160,354]"#;

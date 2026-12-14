@@ -20,10 +20,6 @@
     clippy::disallowed_types,
     reason = "these tests spawn Browser host processes and loopback TCP forwarders outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -379,7 +375,7 @@ fn tcp_exchange(stream: &mut TcpStream, message: &Value) -> Option<Value> {
 /// AC1 + AC3: Page API conformance cases run through `browser-host` on loopback
 /// when only `browser.host` is configured in user configuration.
 ///
-/// Covers: story:5-108, setting:browser.host, command:browser-host
+/// Covers: `story:5-108`, `setting:browser.host`, `command:browser-host`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -545,7 +541,7 @@ fn a_session_driven_through_browser_host_passes_page_api_conformance_cases() {
 /// bound port, serves one Session, wipes its ephemeral profile folder after it
 /// ends, and exits 0.
 ///
-/// Covers: story:5-108, setting:browser.host, command:browser-host
+/// Covers: `story:5-108`, `setting:browser.host`, `command:browser-host`
 #[test]
 fn the_same_program_runs_locally_and_through_browser_host_and_wipes_its_profile() {
     let local_env = TestEnv::new();
@@ -601,7 +597,7 @@ fn the_same_program_runs_locally_and_through_browser_host_and_wipes_its_profile(
 /// AC3: A listening Browser host serves at most one Session and refuses a
 /// second `run.new_session` call.
 ///
-/// Covers: story:5-108, command:browser-host
+/// Covers: `story:5-108`, `command:browser-host`
 #[test]
 fn a_listening_browser_host_serves_one_session_and_refuses_a_second() {
     let host_env = TestEnv::new();
@@ -677,7 +673,7 @@ fn a_listening_browser_host_serves_one_session_and_refuses_a_second() {
 /// AC3: A non-loopback address without TLS is refused for both `--listen` and
 /// `--connect`.
 ///
-/// Covers: story:5-108, command:browser-host
+/// Covers: `story:5-108`, `command:browser-host`
 #[test]
 fn browser_host_refuses_non_loopback_address_without_tls() {
     let env = TestEnv::new();
@@ -717,7 +713,7 @@ fn browser_host_refuses_non_loopback_address_without_tls() {
 /// accepted as Collie; another protocol major is refused in the reply to
 /// `hello` before any other message.
 ///
-/// Covers: story:5-108, command:browser-host
+/// Covers: `story:5-108`, `command:browser-host`
 #[test]
 fn browser_host_accepts_hello_from_either_product_as_collie_and_refuses_another_major() {
     let env = TestEnv::new();
@@ -799,7 +795,7 @@ fn browser_host_accepts_hello_from_either_product_as_collie_and_refuses_another_
 /// AC5: Both executables (`goodfetch-collie` and `goodfetch-foxhound`) carry
 /// the `browser-host` command.
 ///
-/// Covers: story:5-108, command:browser-host
+/// Covers: `story:5-108`, `command:browser-host`
 #[test]
 fn both_executables_carry_browser_host_command() {
     let env = TestEnv::new();
@@ -829,7 +825,7 @@ fn both_executables_carry_browser_host_command() {
 /// Issue 638 soft dependency: A Session with `egress.local_addresses` on a
 /// Browser host is refused with `local_address_unavailable`.
 ///
-/// Covers: story:5-108, setting:browser.host, setting:egress.local_addresses, error:local_address_unavailable
+/// Covers: `story:5-108`, `setting:browser.host`, `setting:egress.local_addresses`, `error:local_address_unavailable`
 #[test]
 fn browser_host_session_refuses_egress_local_addresses() {
     let env = TestEnv::new();
@@ -918,7 +914,7 @@ fn browser_host_session_refuses_egress_local_addresses() {
 /// traffic, refuses `page.lend` unless `--allow-raw-cdp` is passed, allows
 /// `page.lend` once enabled, and serves no Daemon/HTTP listener/Run index.
 ///
-/// Covers: story:5-109, command:browser-host, operation:page.lend, error:egress_refused, error:capability_unavailable
+/// Covers: `story:5-109`, `command:browser-host`, `operation:page.lend`, `error:egress_refused`, `error:capability_unavailable`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1231,7 +1227,7 @@ fn assert_only_single_listening_socket(pid: u32, expected_addr: &str) {
 /// Issue 753 / D41: `goodfetch-foxhound browser-host` reports `Product::Foxhound`
 /// (never hardcoded `Product::Collie`) and serves a Collie engine Session cleanly.
 ///
-/// Covers: story:5-108, command:browser-host
+/// Covers: `story:5-108`, `command:browser-host`
 #[test]
 fn foxhound_browser_host_announces_foxhound_product_and_serves_session() {
     let host_env = TestEnv::new();
@@ -1268,7 +1264,7 @@ fn foxhound_browser_host_announces_foxhound_product_and_serves_session() {
 /// the engine and stops with `certificate_changed` when the server presents a
 /// different key.
 ///
-/// Covers: story:4-42, story:5-109, error:certificate_changed, setting:tls.accept_invalid_certs, operation:certs.list
+/// Covers: `story:4-42`, `story:5-109`, `error:certificate_changed`, `setting:tls.accept_invalid_certs`, `operation:certs.list`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1428,7 +1424,7 @@ fn browser_host_syncs_cert_pins_and_reports_first_pin_back_to_engine() {
 /// person's home, raises a `"your browser is offline"` Human pause when it
 /// disconnects, and clears the pause when it reconnects.
 ///
-/// Covers: story:5-111, command:browser-host, setting:browser.host
+/// Covers: `story:5-111`, `command:browser-host`, `setting:browser.host`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1661,7 +1657,7 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
 /// `0.1`), the engine refuses the handshake and sends NO `run.start` over the
 /// wire.
 ///
-/// Covers: story:5-110, error:browser_host_outdated
+/// Covers: `story:5-110`, `error:browser_host_outdated`
 #[test]
 fn lower_minor_browser_host_refuses_newer_calls_before_crossing_wire() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

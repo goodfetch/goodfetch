@@ -7,7 +7,7 @@ use super::{
 };
 use crate::run::{Completeness, Lifecycle, RunAxes, RunId, Verdict};
 
-/// Covers: story:11-262, story:11-263, setting:notifications.channels
+/// Covers: `story:11-262`, `story:11-263`, `setting:notifications.channels`
 #[test]
 fn a_webhook_channel_reads_its_url_and_signing_secret_as_secret_references() {
     let entry = json!({
@@ -43,7 +43,7 @@ fn a_webhook_channel_reads_its_url_and_signing_secret_as_secret_references() {
 /// A URL and every credential is a Secret reference, never the value
 /// itself, and the refusal never repeats what it was given (ADR 0015).
 ///
-/// Covers: story:11-263, setting:notifications.channels
+/// Covers: `story:11-263`, `setting:notifications.channels`
 #[rstest]
 #[case::url(json!({ "type": "slack", "url": "https://hooks.slack.example/hunter2" }), "url")]
 #[case::webhook_secret(
@@ -100,7 +100,7 @@ fn a_value_in_a_secret_references_place_is_refused_without_repeating_it(
     assert!(!refused.contains("hunter2"), "{refused}");
 }
 
-/// Covers: story:11-262, story:11-263, setting:notifications.channels
+/// Covers: `story:11-262`, `story:11-263`, `setting:notifications.channels`
 #[rstest]
 #[case::webhook_without_url(json!({ "type": "webhook", "webhook": { "secret": "env:S" } }))]
 #[case::webhook_without_secret(json!({ "type": "webhook", "url": "env:U" }))]
@@ -130,7 +130,7 @@ fn email(keys: Value) -> Value {
 /// provider needs to send: `smtp.host` for SMTP, `ses.region` for SES, an
 /// `api_key` for the HTTP API providers and `mailgun.domain` for Mailgun.
 ///
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::smtp(email(json!({
     "provider": "smtp",
@@ -179,7 +179,7 @@ fn an_email_channel_with_what_its_provider_needs_is_read(#[case] entry: Value) {
     (CHANNEL_SHAPE.check)(&entry).unwrap();
 }
 
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::no_email_keys(json!({ "type": "email" }), "email.provider")]
 #[case::no_provider(
@@ -231,7 +231,7 @@ fn an_email_channel_missing_what_its_provider_needs_is_refused(
     assert!(refused.contains(&format!("`{key}`")), "{refused}");
 }
 
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn each_example_is_a_channel_entry() {
     for example in (CHANNEL_SHAPE.examples)() {
@@ -252,7 +252,7 @@ fn axes(lifecycle: Lifecycle, verdict: Verdict, completeness: Completeness) -> R
 /// and nothing of a green Run: `run_finished` is not sent by default (ADRs
 /// 0027 and 0029).
 ///
-/// Covers: story:11-264, setting:notifications.channels
+/// Covers: `story:11-264`, `setting:notifications.channels`
 #[rstest]
 #[case::failed(
     axes(Lifecycle::Failed, Verdict::NeedsReview, Completeness::Unverified),
@@ -294,7 +294,7 @@ fn a_channel_with_no_events_receives_the_attention_set_of_a_runs_end(
 /// and a name a newer engine sends included, which it keeps as a string
 /// (ADR 0079).
 ///
-/// Covers: story:11-265, setting:notifications.channels
+/// Covers: `story:11-265`, `setting:notifications.channels`
 #[test]
 fn a_channel_that_names_its_events_receives_those_alone() {
     let channel =
@@ -338,7 +338,7 @@ fn collie_attention_set_is_collie_only() {
 /// references) and optional endpoint override, and resolves to
 /// [`ChannelTarget::Sns`].
 ///
-/// Covers: story:11-264, setting:notifications.channels
+/// Covers: `story:11-264`, `setting:notifications.channels`
 #[test]
 fn an_sns_channel_reads_its_topic_credentials_and_endpoint() {
     let entry = json!({
@@ -377,7 +377,7 @@ fn an_sns_channel_reads_its_topic_credentials_and_endpoint() {
     );
 }
 
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::no_sns_keys(json!({ "type": "sns" }), "sns.topic_arn")]
 #[case::missing_region(
@@ -399,7 +399,7 @@ fn an_sns_channel_missing_required_keys_is_refused(#[case] entry: Value, #[case]
 
 /// `notifications.channels` is no longer listed as unbuilt (#3955).
 ///
-/// Covers: story:11-264, setting:notifications.channels
+/// Covers: `story:11-264`, `setting:notifications.channels`
 #[test]
 fn notifications_channels_is_built() {
     assert_eq!(NOTIFICATIONS_CHANNELS.unbuilt, None);
@@ -416,7 +416,7 @@ fn schema_validator(schema: &Value) -> jsonschema::Validator {
 /// Valid `email.ses.endpoint` and `sns.endpoint` overrides: `https:` for any
 /// host and plain `http:` on loopback (`localhost`, `127.0.0.0/8`, `[::1]`).
 ///
-/// Covers: story:11-264, setting:notifications.channels
+/// Covers: `story:11-264`, `setting:notifications.channels`
 #[rstest]
 #[case::https_public("https://email.eu-west-1.amazonaws.com")]
 #[case::https_vpce_with_port_and_path("https://vpce-ses.eu-west-1.vpce.amazonaws.com:443/custom")]
@@ -462,7 +462,7 @@ fn valid_aws_channel_endpoints_are_accepted(#[case] endpoint: &str) {
 /// whitespace, empty host, invalid port, or overlong URIs) are refused without
 /// echoing the rejected text.
 ///
-/// Covers: story:11-263, story:11-264, setting:notifications.channels
+/// Covers: `story:11-263`, `story:11-264`, `setting:notifications.channels`
 #[rstest]
 #[case::file_scheme("file:///tmp/hunter2")]
 #[case::wss_scheme("wss://wss-ses.example.com:443/hunter2")]
@@ -516,7 +516,7 @@ fn invalid_aws_channel_endpoints_are_refused_without_echoing(#[case] endpoint: &
 /// bytes that would overflow `http::Uri`) are refused by both Rust validation
 /// and the generated JSON Schema without echoing the value.
 ///
-/// Covers: story:11-264, setting:notifications.channels
+/// Covers: `story:11-264`, `setting:notifications.channels`
 #[test]
 fn overlong_aws_channel_endpoints_are_refused_by_check_and_schema() {
     let overlong = format!("https://127.0.0.1:9/{}", "a".repeat(66_000));

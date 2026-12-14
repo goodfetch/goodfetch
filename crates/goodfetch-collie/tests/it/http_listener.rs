@@ -11,10 +11,6 @@
     clippy::disallowed_methods,
     reason = "the tests write temporary certificate files and read the Daemon's token files directly"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -137,7 +133,7 @@ fn daemon_http_listener(env: &TestEnv) -> Option<SocketAddr> {
 /// With default configuration, the HTTP listener is off and `daemon.status`
 /// reports no HTTP listener address.
 ///
-/// Covers: story:11-258, setting:http_listener.enabled
+/// Covers: `story:11-258`, `setting:http_listener.enabled`
 #[test]
 fn the_http_listener_is_off_by_default() {
     let env = TestEnv::new();
@@ -152,7 +148,7 @@ fn the_http_listener_is_off_by_default() {
 /// `POST /v1/rpc`, verifies refusals (`401`, `403`, `400`), and `daemon
 /// rotate-token` invalidates the old token.
 ///
-/// Covers: story:11-258, story:11-259, story:11-261, setting:http_listener.port, command:daemon.http-listener-token, command:daemon.rotate-token
+/// Covers: `story:11-258`, `story:11-259`, `story:11-261`, `setting:http_listener.port`, `command:daemon.http-listener-token`, `command:daemon.rotate-token`
 #[test]
 fn plain_http_client_starts_a_run_and_rotates_the_http_listener_token() {
     let env = TestEnv::new();
@@ -346,7 +342,7 @@ fn assert_http_refusals(address: SocketAddr, token: &str) {
 /// HTTP listener terminates TLS and passes every row of the endpoint table
 /// (#375), logging each refusal with its listener and reason.
 ///
-/// Covers: story:11-258, story:11-261
+/// Covers: `story:11-258`, `story:11-261`
 #[test]
 fn the_http_listener_terminates_exposed_daemon_tls_and_passes_the_endpoint_table() {
     let env = TestEnv::new();
@@ -465,7 +461,7 @@ fn first_sse_event(url: &str, token: &str, last_event_id: Option<&str>) -> (u64,
 /// resumes identically via `Last-Event-ID` and `after` after dropping, and
 /// refuses a token in the query string.
 ///
-/// Covers: story:11-260
+/// Covers: `story:11-260`
 #[test]
 fn get_events_streams_and_resumes_from_last_event_id_and_after() {
     let env = TestEnv::new();

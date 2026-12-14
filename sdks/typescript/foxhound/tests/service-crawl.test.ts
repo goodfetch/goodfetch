@@ -156,7 +156,6 @@ describe("a crawl inside a service", { tags: ["browser"] }, () => {
       const checkCallTwoCookie = cacheUrl(listingUrl, "/vary/call-two");
       const checkCallThreeCookie = cacheUrl(listingUrl, "/vary/call-three");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
       let resolveCookieSet!: () => void;
       const callOneCookieSet = new Promise<void>((resolve) => {
@@ -301,7 +300,6 @@ describe("a crawl inside a service", { tags: ["browser"] }, () => {
         crawl: { handler: { concurrency: 1 } },
       };
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
       try {
         const runId = "ts-service-disconnect";
@@ -361,7 +359,6 @@ describe("a crawl inside a service", { tags: ["browser"] }, () => {
       const listingUrl = await taskStartUrl(provingGround, "catalog/1");
       const productUrl = await taskStartUrl(provingGround, "catalog/2");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
       try {
         // Zero timeout is refused before anything is sent.
@@ -387,7 +384,6 @@ describe("a crawl inside a service", { tags: ["browser"] }, () => {
         expect(await liveRunCount(foxhound)).toBe(0);
 
         // Explicit `timeout: null` overrides a short finite connection `timeout.run` setting.
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const shortTimeoutFoxhound = await Foxhound.connect({
           env,
           settings: { timeout: { run: 100 } },
@@ -460,9 +456,7 @@ describe("a crawl inside a service", { tags: ["browser"] }, () => {
       let observer: Foxhound | undefined;
       let stopExit: { readonly code: number | null } | undefined;
       try {
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         service = await Foxhound.connect({ env, engine: "daemon" });
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         observer = await Foxhound.connect({ env, engine: "daemon" });
         expect(service.engine().kind).toBe("daemon");
         expect(observer.engine().kind).toBe("daemon");
@@ -511,7 +505,6 @@ describe("a crawl inside a service", { tags: ["browser"] }, () => {
       expect(stopExit).toMatchObject({ code: 0 });
 
       // 2. Attached connection close stops its Attached engine and its live Run.
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const attached = await Foxhound.connect({ env, engine: "attached" });
       const attachedRunId = "ts-service-attached-run";
       try {
@@ -528,7 +521,6 @@ describe("a crawl inside a service", { tags: ["browser"] }, () => {
       }
 
       // A fresh Attached engine reads the committed state of the closed engine's Run: stopped.
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const inspector = await Foxhound.connect({ env, engine: "attached" });
       try {
         const view = await inspector.openCrawlRun(attachedRunId);

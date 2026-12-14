@@ -10,10 +10,6 @@
 //! document's markup, a `TDMRep` `<meta>` or an RSL `Link` (the
 //! `markup.access-policy.test` host). A user who does not honour them, or
 //! whose Purpose is `search`, has every page handled.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 mod x402_wire;
 
@@ -132,7 +128,7 @@ fn owned(paths: &[&str]) -> Vec<String> {
 /// response reserves its text and data mining rights ends `skipped` with
 /// `use_signals`, and its handler is never run.
 ///
-/// Covers: setting:site_preferences.respect_use_signals, setting:site_preferences.purpose
+/// Covers: `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`
 #[test]
 fn a_page_whose_tdmrep_header_refuses_the_purpose_ends_skipped_with_use_signals() {
     let crawled = crawl(
@@ -161,7 +157,7 @@ fn a_page_whose_tdmrep_header_refuses_the_purpose_ends_skipped_with_use_signals(
 /// host's robots.txt says `Content-Signal: ai-train=no` is never sent: it
 /// ends `skipped` with `use_signals`, its handler never run.
 ///
-/// Covers: setting:site_preferences.respect_use_signals, setting:site_preferences.purpose
+/// Covers: `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`
 #[test]
 fn a_request_whose_robots_txt_content_signal_refuses_the_purpose_ends_skipped_unsent() {
     let crawled = crawl(
@@ -191,7 +187,7 @@ fn a_request_whose_robots_txt_content_signal_refuses_the_purpose_ends_skipped_un
 /// back in, and when none does it ends `skipped` with `use_signals`, its
 /// handler never run.
 ///
-/// Covers: setting:site_preferences.respect_use_signals, setting:site_preferences.purpose
+/// Covers: `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`
 #[test]
 fn a_request_whose_tdmrep_file_reserves_it_ends_skipped_unsent() {
     let crawled = crawl(
@@ -219,7 +215,7 @@ fn a_request_whose_tdmrep_file_reserves_it_ends_skipped_unsent() {
 /// a `Link` header or a `<link>` element, prohibits AI use, ends `skipped`
 /// with `use_signals`, unhandled; the page declaring nothing is handled.
 ///
-/// Covers: setting:site_preferences.respect_use_signals, setting:site_preferences.purpose
+/// Covers: `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`
 #[test]
 fn a_document_whose_markup_refuses_the_purpose_ends_skipped_unhandled() {
     let crawled = crawl(
@@ -247,7 +243,7 @@ fn a_document_whose_markup_refuses_the_purpose_ends_skipped_unhandled() {
 /// honoured, the default, and while the Purpose is `search`, which no
 /// signal is judged against (ADR 0086).
 ///
-/// Covers: setting:site_preferences.respect_use_signals, setting:site_preferences.purpose
+/// Covers: `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`
 #[rstest]
 #[case::tdmrep_header_unhonoured_for_ai_train(TDMREP_HOST, &["/catalog/1", "/catalog/2"], json!({ "purpose": "ai-train" }))]
 #[case::tdmrep_header_honoured_for_search(TDMREP_HOST, &["/catalog/1", "/catalog/2"], json!({ "respect_use_signals": true }))]

@@ -88,7 +88,7 @@ async fn require_password(valkey: &Valkey, password: &str) {
 /// Secret reference resolves to; without it, or with another, the store
 /// refuses the engine, which is told apart from a store out of reach.
 ///
-/// Covers: setting:politeness.store
+/// Covers: `setting:politeness.store`
 #[test]
 fn a_store_asking_for_a_password_is_reached_with_it_only() {
     let env = TestEnv::new();
@@ -124,7 +124,7 @@ fn a_store_asking_for_a_password_is_reached_with_it_only() {
 /// are a TLS handshake, never a command or its password in clear, and a
 /// server that does not answer the handshake leaves the store out of reach.
 ///
-/// Covers: setting:politeness.store
+/// Covers: `setting:politeness.store`
 #[test]
 fn a_tls_store_is_spoken_to_in_tls_only() {
     goodfetch_test_support::real_time_runtime().block_on(async {
@@ -160,7 +160,7 @@ fn a_tls_store_is_spoken_to_in_tls_only() {
 
 /// A key admits Permits up to its cap across every holder, and room given
 /// back is room another holder takes.
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn a_full_key_refuses_a_permit_until_one_is_given_back() {
     let env = TestEnv::new();
@@ -183,7 +183,7 @@ fn a_full_key_refuses_a_permit_until_one_is_given_back() {
 
 /// A lease renewed while its request lasts keeps its room; one left to
 /// expire frees it for another holder, and can no longer be renewed.
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn a_lease_holds_while_renewed_and_frees_its_room_when_it_expires() {
     let env = TestEnv::new();
@@ -215,7 +215,7 @@ fn a_lease_holds_while_renewed_and_frees_its_room_when_it_expires() {
 /// GCRA spaces a key's starts by its interval, every engine's together, and
 /// tells a refused start how long to sleep; a burst admits that many more
 /// at once.
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn a_paced_key_admits_one_start_per_interval_and_names_the_wait() {
     let env = TestEnv::new();
@@ -250,7 +250,7 @@ fn a_paced_key_admits_one_start_per_interval_and_names_the_wait() {
 }
 
 /// A Permit given back wakes whoever listens on its key, and only its key.
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn a_permit_given_back_wakes_the_keys_waiters() {
     let env = TestEnv::new();
@@ -274,7 +274,7 @@ fn a_permit_given_back_wakes_the_keys_waiters() {
 }
 
 /// Two namespaces on one server share nothing.
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn a_namespace_shares_nothing_with_another() {
     let env = TestEnv::new();
@@ -300,7 +300,7 @@ fn a_namespace_shares_nothing_with_another() {
 /// Permits send no script: each script is loaded once, when the store
 /// connects, and every call after is an `EVALSHA` (ADR 0140's
 /// `E6.script_sends`).
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn permits_call_scripts_loaded_once_by_their_digest() {
     let env = TestEnv::new();
@@ -494,7 +494,7 @@ fn layer_values(layer: SettingsLayer, value: Value) -> Values {
 /// (`E6.transactions = 0`), 0 script sends (`E6.script_sends = 0`), and
 /// 0 opens (`E6.opens = 0`).
 ///
-/// Covers: story:3-83, format:politeness-store
+/// Covers: `story:3-83`, `format:politeness-store`
 #[test]
 fn delegated_key_is_served_from_memory_with_zero_store_round_trips() {
     let env = TestEnv::new();
@@ -600,7 +600,7 @@ async fn open_store_pair(
 /// within 3 store round trips per attempt, and return to Delegation once
 /// one engine uses the key alone.
 ///
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn second_engine_recalls_delegation_through_pubsub_and_shares_permits() {
     let env = TestEnv::new();
@@ -691,7 +691,7 @@ fn second_engine_recalls_delegation_through_pubsub_and_shares_permits() {
 /// With `politeness.delegation: false`, every Permit goes straight to the
 /// store and no Delegation is acquired.
 ///
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn politeness_delegation_false_keeps_per_permit_store_calls() {
     let env = TestEnv::new();
@@ -743,7 +743,7 @@ fn politeness_delegation_false_keeps_per_permit_store_calls() {
 /// it: a live engine keeps renewing its Delegation past the TTL, while an
 /// engine that stops heartbeating loses it so another engine can take over.
 ///
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn delegation_expires_without_heartbeat_and_another_engine_takes_over() {
     let env = TestEnv::new();
@@ -908,7 +908,7 @@ fn secrets_with_env(env: &TestEnv, owner: &Arc<TaskOwner>, name: &str, value: &s
 /// Secret reference), `politeness.sharing: shared` uses the store,
 /// `per_daemon` uses the per-user file, and `run` stays in memory.
 ///
-/// Covers: story:3-83, setting:politeness.store
+/// Covers: `story:3-83`, `setting:politeness.store`
 #[test]
 fn store_precedence_routes_shared_to_store_per_daemon_to_file_and_run_to_memory() {
     let env = TestEnv::new();
@@ -1005,7 +1005,7 @@ fn store_precedence_routes_shared_to_store_per_daemon_to_file_and_run_to_memory(
 /// is written to the Politeness store and respected account-wide by another
 /// engine on another machine.
 ///
-/// Covers: story:3-66, story:3-83
+/// Covers: `story:3-66`, `story:3-83`
 #[test]
 fn provider_ceiling_learned_from_refusal_is_shared_across_engines_through_the_store() {
     let env = TestEnv::new();
@@ -1093,7 +1093,7 @@ fn provider_ceiling_learned_from_refusal_is_shared_across_engines_through_the_st
 /// Cluster slot across keys hashing to different slots, with leases, GCRA
 /// pacing and Delegations.
 ///
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[cfg(target_os = "linux")]
 #[test]
 fn cluster_store_shares_permits_rates_and_delegations_across_slots() {
@@ -1480,7 +1480,7 @@ async fn verify_stale_reservation_expiry(store: &PolitenessStore) {
 }
 
 ///
-/// Covers: story:3-84
+/// Covers: `story:3-84`
 #[test]
 fn granted_shares_property_tested_against_valkey_lua() {
     let env = TestEnv::new();
@@ -1536,7 +1536,7 @@ fn granted_shares_property_tested_against_valkey_lua() {
 /// `politeness.degraded_max` while keeping Runs live, ops metric updates, and
 /// automatic reconnection with backoff (ADRs 0053, 0060 and 0142).
 ///
-/// Covers: story:3-84, setting:politeness.degraded_max
+/// Covers: `story:3-84`, `setting:politeness.degraded_max`
 #[rstest]
 #[case::delegation_on(true)]
 #[case::delegation_off(false)]
@@ -1739,7 +1739,7 @@ fn mid_run_valkey_container_stop_and_restart_degrades_stops_and_reconnects(
 /// stop, and atomic registration of in-flight permits on reconnect BEFORE the
 /// store frees the reservation.
 ///
-/// Covers: story:3-84, setting:politeness.degraded_max
+/// Covers: `story:3-84`, `setting:politeness.degraded_max`
 #[rstest]
 #[case::delegation_on(true)]
 #[case::delegation_off(false)]
@@ -2050,7 +2050,7 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
 /// policy only, ADR 0086), and `SharedPoliteness` reads both
 /// `politeness.degraded_max` and `network.resolve` when opening a store.
 ///
-/// Covers: story:3-84, setting:politeness.degraded_max
+/// Covers: `story:3-84`, `setting:politeness.degraded_max`
 #[test]
 fn politeness_degraded_max_is_machine_scoped_and_read_by_shared_politeness() {
     let env = TestEnv::new();
@@ -2239,7 +2239,7 @@ async fn drive_degraded_shares_trace(env: &TestEnv, toxiproxy: &Toxiproxy, proxy
 }
 
 ///
-/// Covers: story:3-84
+/// Covers: `story:3-84`
 #[test]
 fn politeness_store_traces_degraded_shares_transitions() {
     const COMMITTED_TRACE: &str = include_str!("../trace/degraded-shares.ndjson");
@@ -2480,7 +2480,7 @@ async fn e2e_wait_for_event(
 /// `politeness_store_degraded` in the Run's finished report `warnings`
 /// (ADRs 0024, 0050 and 0053).
 ///
-/// Covers: story:3-84, setting:politeness.degraded_max, event:politeness.store_degraded
+/// Covers: `story:3-84`, `setting:politeness.degraded_max`, `event:politeness.store_degraded`
 #[test]
 fn degraded_period_emits_run_event_metric_and_result_warning() {
     let env = TestEnv::new();
@@ -2600,7 +2600,7 @@ fn degraded_period_emits_run_event_metric_and_result_warning() {
 /// `network.resolve`, supports `take`/`give_back`, and refuses plaintext
 /// addresses resolved off loopback (ADRs 0053 and 0059, issue 240).
 ///
-/// Covers: setting:politeness.store, story:3-83
+/// Covers: `setting:politeness.store`, `story:3-83`
 #[cfg(target_os = "linux")]
 #[test]
 fn sentinel_addressing_uses_network_resolve_and_refuses_off_loopback_plaintext() {
@@ -2717,7 +2717,7 @@ impl PermitRule for DelayedRule {
 /// `SCRIPT FLUSH` reloads scripts via `EVALSHA` and increments
 /// `Row::PolitenessScriptSends` (ADRs 0053, 0059 and 0140, issue 240).
 ///
-/// Covers: story:3-83, setting:politeness.store
+/// Covers: `story:3-83`, `setting:politeness.store`
 #[test]
 fn shared_delay_uses_server_time_and_script_flush_counts_script_sends() {
     let env = TestEnv::new();
@@ -2799,7 +2799,7 @@ fn shared_delay_uses_server_time_and_script_flush_counts_script_sends() {
 /// Delegation, and `SharedPoliteness::store` updates the cached store actor's
 /// reported timeout when a later Run has a longer timeout (issue 241).
 ///
-/// Covers: story:3-84, setting:politeness.store
+/// Covers: `story:3-84`, `setting:politeness.store`
 #[test]
 fn delegate_respects_registered_engines_and_heartbeat_recalls_delegation() {
     let env = TestEnv::new();
@@ -2885,9 +2885,9 @@ fn delegate_respects_registered_engines_and_heartbeat_recalls_delegation() {
 }
 
 /// `SharedPoliteness::store` updates the cached store actor's reported timeout
-/// when a later Run sets a longer navigation/first_byte/action timeout (issue 241).
+/// when a later Run sets a longer navigation/`first_byte`/action timeout (issue 241).
 ///
-/// Covers: story:3-84, setting:politeness.store
+/// Covers: `story:3-84`, `setting:politeness.store`
 #[test]
 fn shared_politeness_cache_hit_raises_reported_timeout() {
     let env = TestEnv::new();
@@ -3124,7 +3124,7 @@ async fn serve_fake_cluster_node(
 /// without returning `StoreError::Unrecognized(Server(NoScript))` (ADRs 0053
 /// and 0140).
 ///
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[test]
 fn cluster_store_recovers_from_noscript_after_moved_redirect_without_stale_script_load() {
     goodfetch_test_support::real_time_runtime().block_on(async {
@@ -3297,7 +3297,7 @@ async fn flush_cluster_scripts(urls: &[String]) {
 /// additional script sends once each primary caches the scripts again (ADRs
 /// 0053 and 0140).
 ///
-/// Covers: story:3-83
+/// Covers: `story:3-83`
 #[cfg(target_os = "linux")]
 #[test]
 fn cluster_store_recovers_across_all_primaries_after_script_flush() {

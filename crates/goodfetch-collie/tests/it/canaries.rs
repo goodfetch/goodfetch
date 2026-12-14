@@ -17,10 +17,6 @@
 //! `goodfetch-engine`'s `engine::tests::masking`; the redaction property
 //! tests in its `mask::tests` and in this crate's log formats.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests write the stand-ins' files and run the providers' stand-in server on a thread of its own"
 )]
@@ -149,7 +145,7 @@ fn body_of<'s>(source: &'s str, test: &str) -> Option<&'s str> {
 /// test plants fails here. Every other kind is pending a named ticket, or
 /// is Foxhound's alone.
 ///
-/// Covers: story:4-91
+/// Covers: `story:4-91`
 #[test]
 fn every_kind_registered_as_planted_is_planted_by_its_test() {
     let unplanted: Vec<String> = SecretKind::ALL
@@ -425,7 +421,7 @@ fn answer(target: &str, headers: &BTreeMap<String, String>, value: &str) -> (&'s
 /// The OS keychain's provider is searched the same way by `secrets.rs`'s
 /// test of it, which needs the host's Secret Service.
 ///
-/// Covers: story:4-91, story:11-212, command:doctor, setting:run_state.key_reference, setting:otlp.traces_endpoint
+/// Covers: `story:4-91`, `story:11-212`, `command:doctor`, `setting:run_state.key_reference`, `setting:otlp.traces_endpoint`
 #[rstest]
 #[case::env(Provider::Env)]
 #[case::secretfile(Provider::SecretFile)]
@@ -634,7 +630,7 @@ pub(crate) fn paths_but(folder: &Path, left_out: &Path) -> Vec<PathBuf> {
 /// finished, but the Chrome for Testing build the test copied in,
 /// Playwright's own files, which no engine writes.
 ///
-/// Covers: story:4-91, story:11-212, command:doctor
+/// Covers: `story:4-91`, `story:11-212`, `command:doctor`
 #[test]
 fn a_session_cookie_a_login_sets_is_in_no_output() {
     let env = TestEnv::new();
@@ -795,7 +791,7 @@ fn spawn_one_time_code_stand_in(
 /// domain without appearing in any reply, `doctor` output or file of the
 /// test's folder (#734, ADRs 0067 and 0092).
 ///
-/// Covers: story:5-85, setting:code_sources, setting:secrets.placeholders
+/// Covers: `story:5-85`, `setting:code_sources`, `setting:secrets.placeholders`
 #[test]
 fn a_one_time_code_from_a_code_source_is_in_no_output() {
     let env = TestEnv::new();

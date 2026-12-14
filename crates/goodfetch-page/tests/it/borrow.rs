@@ -15,7 +15,7 @@
 //! - Secret placeholders raise `secret_input_refused`, results are marked
 //!   `unguarded`, and `session.save_identity` raises `session_not_savable`.
 //!
-//! Covers: story:5-70, operation:run.borrow
+//! Covers: `story:5-70`, `operation:run.borrow`
 #![expect(
     clippy::disallowed_methods,
     reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"
@@ -23,10 +23,6 @@
 #![expect(
     clippy::disallowed_types,
     reason = "integration test opens a loopback WebSocket to real Chrome for Testing (ADR 0060)"
-)]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 #![expect(
     clippy::unwrap_used,
@@ -560,7 +556,7 @@ fn provenance_entries(home: &Path, run_id: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Covers: story:5-70, error:secret_input_refused, error:session_not_savable
+/// Covers: `story:5-70`, `error:secret_input_refused`, `error:session_not_savable`
 #[test]
 fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secrets_and_save() {
     let env = TestEnv::new();
@@ -795,7 +791,7 @@ fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secre
     let _ = debugged.process.stop();
 }
 
-/// Covers: story:5-70
+/// Covers: `story:5-70`
 #[test]
 fn run_borrow_ends_on_crawler_page_close_and_browser_retire_and_never_closes_on_run_end() {
     let home = tempfile::tempdir().unwrap();
@@ -896,7 +892,7 @@ fn run_borrow_ends_on_crawler_page_close_and_browser_retire_and_never_closes_on_
     });
 }
 
-/// Covers: story:5-70, error:borrow_requires_cdp
+/// Covers: `story:5-70`, `error:borrow_requires_cdp`
 #[test]
 fn run_borrow_refuses_firefox_and_webkit_and_holds_stream_without_credits() {
     let home = tempfile::tempdir().unwrap();
@@ -1018,7 +1014,7 @@ fn run_borrow_refuses_firefox_and_webkit_and_holds_stream_without_credits() {
 /// (`early === false`), an intercepted gesture fails closed with a
 /// non-retryable `deadline_exceeded` carrying `observed` and never retries
 /// automatically (#4783).
-/// Covers: story:5-70, operation:run.borrow, operation:locator.click, error:deadline_exceeded
+/// Covers: `story:5-70`, `operation:run.borrow`, `operation:locator.click`, `error:deadline_exceeded`
 #[test]
 fn borrowed_preloaded_page_fails_closed_without_retry_on_interception() {
     let env = TestEnv::new();

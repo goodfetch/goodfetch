@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "the tests lay out cache entries by hand, as a prepared GOODFETCH_BROWSERS_PATH copy holds them"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::fs;
 use std::path::Path;
@@ -58,7 +54,7 @@ fn removed(output: &BrowserCleaned) -> Vec<&str> {
 /// platform, in the cache `GOODFETCH_BROWSERS_PATH` names, which already
 /// holds them here: no test downloads a browser.
 ///
-/// Covers: row:SDK-08, story:11-214, command:browser.install
+/// Covers: `row:SDK-08`, `story:11-214`, `command:browser.install`
 #[test]
 fn browser_install_makes_sure_of_each_build_the_version_pins() {
     let env = TestEnv::new();
@@ -94,7 +90,7 @@ fn browser_install_makes_sure_of_each_build_the_version_pins() {
 /// release's headless shell alone, which `browser.headless_shell` launches
 /// and a bare `browser install` leaves out (#3224).
 ///
-/// Covers: command:browser.install, setting:browser.headless_shell
+/// Covers: `command:browser.install`, `setting:browser.headless_shell`
 #[test]
 fn browser_install_of_the_headless_shell_makes_sure_of_that_build_alone() {
     let env = TestEnv::new();
@@ -128,7 +124,7 @@ fn browser_install_of_the_headless_shell_makes_sure_of_that_build_alone() {
 /// executable of the other Product pins survives both, and so does one
 /// used within `browser_cache.max_unused_age` (ADR 0098).
 ///
-/// Covers: story:11-214, story:11-296, story:3-140, command:browser.clean
+/// Covers: `story:11-214`, `story:11-296`, `story:3-140`, `command:browser.clean`
 #[test]
 fn browser_clean_dry_run_lists_what_browser_clean_then_removes() {
     let env = TestEnv::new();
@@ -222,7 +218,7 @@ fn install_two_executables(env: &TestEnv) {
 /// even one only linking the engine, and deleted once that executable's
 /// entry stops counting (ADR 0098).
 ///
-/// Covers: story:3-139, story:3-140
+/// Covers: `story:3-139`, `story:3-140`
 #[test]
 fn browser_clean_keeps_what_an_installed_executable_pins() {
     let env = TestEnv::new();
@@ -249,7 +245,7 @@ fn browser_clean_keeps_what_an_installed_executable_pins() {
 /// 2020, and removes the build nothing pins; the program never runs the
 /// Daemon (ADR 0098).
 ///
-/// Covers: story:11-298
+/// Covers: `story:11-298`
 #[test]
 fn browser_clean_keeps_the_builds_a_linked_program_recorded_and_no_daemon_runs() {
     let env = TestEnv::new();
@@ -286,7 +282,7 @@ fn browser_clean_keeps_the_builds_a_linked_program_recorded_and_no_daemon_runs()
 /// clean-up: a build unused since 2020 is kept under an age of about 300
 /// years (ADR 0098).
 ///
-/// Covers: story:3-136, setting:browser_cache.max_unused_age
+/// Covers: `story:3-136`, `setting:browser_cache.max_unused_age`
 #[test]
 fn browser_clean_keeps_what_was_used_within_the_age_user_configuration_sets() {
     let env = TestEnv::new();
@@ -301,7 +297,7 @@ fn browser_clean_keeps_what_was_used_within_the_age_user_configuration_sets() {
     assert!(unused.join("entry.json").exists());
 }
 
-/// Covers: row:SDK-08
+/// Covers: `row:SDK-08`
 #[test]
 fn goodfetch_browsers_path_wins_over_goodfetch_home() {
     let env = TestEnv::new();
@@ -330,7 +326,7 @@ fn goodfetch_browsers_path_wins_over_goodfetch_home() {
     );
 }
 
-/// Covers: story:3-140
+/// Covers: `story:3-140`
 #[cfg(unix)]
 #[test]
 fn browser_clean_never_cleans_a_read_only_goodfetch_browsers_path() {
@@ -357,11 +353,11 @@ fn browser_clean_never_cleans_a_read_only_goodfetch_browsers_path() {
 /// exits by its code's row, `3` for `setting_invalid`, as `config explain`
 /// does for the same setting (ADR 0069).
 ///
-/// Covers: story:11-214, setting:browser_cache.max_unused_age, error:setting_invalid, exit:program
+/// Covers: `story:11-214`, `setting:browser_cache.max_unused_age`, `error:setting_invalid`, `exit:program`
 #[rstest::rstest]
-/// Covers: command:browser.install
+/// Covers: `command:browser.install`
 #[case::install("install")]
-/// Covers: command:browser.clean
+/// Covers: `command:browser.clean`
 #[case::clean("clean")]
 fn a_browser_command_fails_a_bad_setting_by_its_row(#[case] command: &str) {
     let env = TestEnv::new();

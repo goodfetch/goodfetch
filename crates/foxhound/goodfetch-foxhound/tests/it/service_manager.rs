@@ -85,7 +85,7 @@ fn status_through(env: &TestEnv, socket: &Path) -> Value {
     client.call(1, "daemon.status", &json!({}))["result"].clone()
 }
 
-/// Covers: story:3-21, story:3-137, command:daemon.install
+/// Covers: `story:3-21`, `story:3-137`, `command:daemon.install`
 #[test]
 fn a_service_collie_installed_starts_foxhound_once_foxhound_counts_as_installed() {
     let env = TestEnv::new();

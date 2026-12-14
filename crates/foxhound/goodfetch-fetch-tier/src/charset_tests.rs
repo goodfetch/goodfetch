@@ -30,7 +30,7 @@ const fn found(encoding: &'static Encoding, source: Source) -> Option<Read> {
 /// XML declaration), then UTF-8 for a valid UTF-8 body; anything else is
 /// only a guess, `None`.
 ///
-/// Covers: story:5-129, story:6-233, setting:fetch.encoding
+/// Covers: `story:5-129`, `story:6-233`, `setting:fetch.encoding`
 #[rstest]
 #[case::a_utf_8_bom_beats_the_charset(
     b"\xEF\xBB\xBF<p>x".to_vec(), Kind::Html, Some("Shift_JIS"), None,
@@ -130,7 +130,7 @@ fn a_documents_encoding_is_found_in_one_order(
 /// A document is decoded in the encoding the order found, its BOM left
 /// out, a byte that does not decode replaced by U+FFFD.
 ///
-/// Covers: story:5-129
+/// Covers: `story:5-129`
 #[rstest]
 #[case::without_its_bom(b"\xEF\xBB\xBFx\xFF".as_slice(), found(UTF_8, Source::Bom), "x\u{FFFD}")]
 #[case::shift_jis(NIHON, found(SHIFT_JIS, Source::Setting), "日本")]

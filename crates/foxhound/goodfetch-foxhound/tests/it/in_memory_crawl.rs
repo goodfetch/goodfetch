@@ -570,15 +570,11 @@ fn the_crawl_counts_its_parses_a_plant_adds_one_a_page_and_the_filter_lists_off_
 /// holding that host; at `0` each page builds its own and the Run holds
 /// none. Either way each page reads the same text (spec #2164).
 ///
-/// Covers: setting:filter_lists.host_cache
+/// Covers: `setting:filter_lists.host_cache`
 #[test]
 #[expect(
     clippy::disallowed_methods,
     reason = "two crawls of a dozen pages side by side, each on its own paused runtime, none waiting on another"
-)]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 fn the_host_cache_setting_bounds_the_rule_lists_a_crawl_builds_and_changes_no_text() {
     let crawled = |settings: Value| {
@@ -1129,7 +1125,7 @@ fn a_planted_unit_per_page_moves_its_politeness_row_by_a_page_each(
 /// `politeness.sqlite` created, while still seeing a planted `F1.file_opens`
 /// unit per page.
 ///
-/// Covers: story:6-249
+/// Covers: `story:6-249`
 #[test]
 fn the_recording_replay_cell_answers_every_page_with_zero_file_opens_and_zero_politeness() {
     let env = TestEnv::new();

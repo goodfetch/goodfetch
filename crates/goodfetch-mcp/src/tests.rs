@@ -237,7 +237,7 @@ async fn hello_only_engine(stream: tokio::io::DuplexStream) {
     let _ = lines.next_line().await;
 }
 
-/// Covers: story:11-222, story:11-229
+/// Covers: `story:11-222`, `story:11-229`
 #[test]
 fn initialize_names_collie_and_carries_instructions_without_sampling_or_elicitation() {
     let rt = test_runtime();
@@ -285,7 +285,7 @@ fn initialize_names_collie_and_carries_instructions_without_sampling_or_elicitat
     });
 }
 
-/// Covers: story:11-222, story:11-229
+/// Covers: `story:11-222`, `story:11-229`
 #[test]
 fn tool_call_returns_structured_content_json_text_and_error_code_as_is_error_with_fix_first() {
     let rt = test_runtime();
@@ -391,7 +391,7 @@ fn tool_call_returns_structured_content_json_text_and_error_code_as_is_error_wit
     });
 }
 
-/// Covers: story:11-229
+/// Covers: `story:11-229`
 #[test]
 fn cancellation_sends_dollar_cancel_to_engine() {
     let rt = test_runtime();
@@ -544,7 +544,7 @@ async fn play_progress_and_pause_engine(
     .await;
 }
 
-/// Covers: story:11-229
+/// Covers: `story:11-229`
 #[test]
 fn progress_token_receives_progress_warnings_and_human_pause_link_without_credentials() {
     let rt = test_runtime();
@@ -631,7 +631,7 @@ fn progress_token_receives_progress_warnings_and_human_pause_link_without_creden
     });
 }
 
-/// Covers: story:11-222
+/// Covers: `story:11-222`
 #[test]
 fn traceparent_and_tracestate_propagate_to_engine_meta_without_baggage() {
     let rt = test_runtime();
@@ -1035,7 +1035,7 @@ fn clean_link_strips_credentials_query_and_fragment() {
     );
 }
 
-/// Covers: story:11-222
+/// Covers: `story:11-222`
 #[test]
 fn first_profile_tools_list_is_a_snapshot() {
     let profile = ResolvedProfile::for_product(Product::Collie, ProfileName::Browser);
@@ -1092,7 +1092,7 @@ fn fixture_operation(
     }
 }
 
-/// Covers: story:11-183, story:11-226
+/// Covers: `story:11-183`, `story:11-226`
 #[test]
 fn projection_rejects_invalid_names_long_descriptions_and_live_view_grants() {
     use goodfetch_protocol::catalog::{OperationClass, Product};
@@ -1173,7 +1173,7 @@ fn projection_rejects_invalid_names_long_descriptions_and_live_view_grants() {
     );
 }
 
-/// Covers: story:11-226, story:11-232
+/// Covers: `story:11-226`, `story:11-232`
 #[test]
 fn annotations_follow_operation_class_and_open_world_rule() {
     use goodfetch_protocol::catalog::{OperationClass, Product};
@@ -1255,7 +1255,7 @@ fn annotations_follow_operation_class_and_open_world_rule() {
     });
 }
 
-/// Covers: story:11-226
+/// Covers: `story:11-226`
 #[test]
 fn deprecated_fixture_entry_sets_prefix_and_schema_flag() {
     use goodfetch_protocol::catalog::{Deprecation, Operation, OperationClass, ProtocolVersion};
@@ -1308,7 +1308,7 @@ fn deprecated_fixture_entry_sets_prefix_and_schema_flag() {
     });
 }
 
-/// Covers: story:11-185, story:11-232
+/// Covers: `story:11-185`, `story:11-232`
 #[test]
 fn per_profile_tools_list_bytes_and_named_workload_results_are_snapshots() {
     use crate::projection::tools_list_wire_bytes;
@@ -1607,7 +1607,7 @@ fn measure_named_mcp_workloads() -> serde_json::Map<String, Value> {
     })
 }
 
-/// Covers: story:11-223, story:11-224, story:11-225, mcp-profile:browser, mcp-profile:agent, mcp-profile:run, mcp-profile:code, mcp-profile:full
+/// Covers: `story:11-223`, `story:11-224`, `story:11-225`, `mcp-profile:browser`, `mcp-profile:agent`, `mcp-profile:run`, `mcp-profile:code`, `mcp-profile:full`
 #[test]
 fn every_profile_projection_is_a_snapshot_and_identical_in_foxhound() {
     use crate::projection::tools_list_wire_bytes;
@@ -1705,7 +1705,7 @@ fn every_profile_projection_is_a_snapshot_and_identical_in_foxhound() {
 
 /// `effect.open` and `effect.close` are SDK-only (ADR 0106) and must never
 /// appear on any MCP profile (including `code` mode).
-/// Covers: story:11-137
+/// Covers: `story:11-137`
 #[test]
 fn effect_open_and_close_never_appear_on_any_mcp_profile() {
     for product in [Product::Collie, Product::Foxhound] {
@@ -1730,7 +1730,7 @@ fn effect_open_and_close_never_appear_on_any_mcp_profile() {
 /// Cookies and page Web Storage operations are SDK-only (ADR 0092; issue 1317)
 /// and must never appear on any MCP profile (including Code mode), and
 /// `is_mcp_eligible` refuses them even if marked `Reach::AllSurfaces`.
-/// Covers: story:11-100
+/// Covers: `story:11-100`
 #[test]
 fn cookies_and_storage_never_appear_on_any_mcp_profile_or_code_mode() {
     use goodfetch_protocol::catalog::{Operation, OperationClass, OperationKind, Reach, Stability};
@@ -1802,7 +1802,7 @@ fn cookies_and_storage_never_appear_on_any_mcp_profile_or_code_mode() {
     }
 }
 
-/// Covers: story:11-225, story:11-230, story:11-235
+/// Covers: `story:11-225`, `story:11-230`, `story:11-235`
 #[test]
 fn no_kept_off_or_foxhound_operation_appears_and_classes_match_catalog() {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1913,7 +1913,7 @@ async fn read_text_resource(
     }
 }
 
-/// Covers: story:11-234
+/// Covers: `story:11-234`
 #[test]
 fn resources_and_skills_served_over_mcp_with_verified_digests() {
     use rmcp::model::{GetSkillRequestParams, SkillResources};
@@ -2171,7 +2171,7 @@ impl crate::engine::EngineConnector for ScriptedSessionConnector {
     }
 }
 
-/// Covers: story:11-220
+/// Covers: `story:11-220`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -2346,7 +2346,7 @@ fn streamable_http_refuses_missing_wrong_query_token_and_foreign_host_or_origin(
     });
 }
 
-/// Covers: story:11-231
+/// Covers: `story:11-231`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -2775,7 +2775,7 @@ impl crate::engine::EngineConnector for RecordingEngineConnector {
     }
 }
 
-/// Covers: story:11-221, setting:mcp.oauth.issuer, setting:mcp.oauth.audience
+/// Covers: `story:11-221`, `setting:mcp.oauth.issuer`, `setting:mcp.oauth.audience`
 #[test]
 fn oauth_config_validates_issuer_and_audience_and_builds_rfc9728_metadata() {
     use crate::oauth::OAuthConfig;
@@ -2811,7 +2811,7 @@ fn oauth_config_validates_issuer_and_audience_and_builds_rfc9728_metadata() {
     assert!(config.matches_metadata_path("/.well-known/oauth-protected-resource/mcp"));
 }
 
-/// Covers: story:11-221, setting:mcp.oauth.issuer, setting:mcp.oauth.audience
+/// Covers: `story:11-221`, `setting:mcp.oauth.issuer`, `setting:mcp.oauth.audience`
 #[test]
 #[expect(
     clippy::disallowed_types,
@@ -3529,7 +3529,7 @@ async fn post_forwarded_mcp_init(
         .status()
 }
 
-/// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
+/// Covers: `story:11-1134`, `mcp-profile:crawl`, `mcp-profile:data`
 #[expect(
     clippy::too_many_lines,
     reason = "verifies snapshots, invariants, and per-profile membership across crawl, data, and full"
@@ -3708,7 +3708,7 @@ fn foxhound_profiles_projection_snapshots_and_invariants() {
     }
 }
 
-/// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
+/// Covers: `story:11-1134`, `mcp-profile:crawl`, `mcp-profile:data`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end in-memory fake engine test snapshotting crawl_start, run_records, run_outcomes, and dataset_query"
@@ -3904,7 +3904,7 @@ fn foxhound_crawl_start_records_outcomes_and_dataset_query_results_snapshot() {
     );
 }
 
-/// Covers: story:11-1134, mcp-profile:crawl
+/// Covers: `story:11-1134`, `mcp-profile:crawl`
 #[test]
 fn crawl_start_rejects_handler_bearing_inputs_without_reaching_engine() {
     test_runtime().block_on(async {
@@ -3988,7 +3988,7 @@ fn crawl_start_rejects_handler_bearing_inputs_without_reaching_engine() {
     });
 }
 
-/// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
+/// Covers: `story:11-1134`, `mcp-profile:crawl`, `mcp-profile:data`
 #[expect(
     clippy::too_many_lines,
     reason = "verifies under-cap resource_link, export.stream read_resource, and over-cap omission"
@@ -4145,7 +4145,7 @@ fn run_export_returns_resource_link_under_cap_and_reads_via_export_stream() {
     });
 }
 
-/// Covers: story:11-1134, mcp-profile:crawl, mcp-profile:data
+/// Covers: `story:11-1134`, `mcp-profile:crawl`, `mcp-profile:data`
 #[expect(
     clippy::too_many_lines,
     reason = "verifies --code-mode tool registration, profile-trimmed declarations, and engine dispatch"
@@ -4333,7 +4333,7 @@ async fn exchange_single_mcp_request(request: &Value) -> Value {
     reply
 }
 
-/// Covers: story:11-233
+/// Covers: `story:11-233`
 #[test]
 fn supported_mcp_revisions_list_all_four_in_order() {
     use rmcp::ServerHandler as _;
@@ -4374,7 +4374,7 @@ fn initialize_request(requested: &str) -> Value {
     })
 }
 
-/// Covers: story:11-233
+/// Covers: `story:11-233`
 #[test]
 fn initialize_with_older_unsupported_revision_falls_back_to_default_handshake_version() {
     let reply = test_runtime().block_on(exchange_single_mcp_request(&initialize_request(
@@ -4387,7 +4387,7 @@ fn initialize_with_older_unsupported_revision_falls_back_to_default_handshake_ve
     );
 }
 
-/// Covers: story:11-233
+/// Covers: `story:11-233`
 #[test]
 fn initialize_with_unknown_newer_revision_falls_back_to_default_handshake_version() {
     let reply = test_runtime().block_on(exchange_single_mcp_request(&initialize_request(
@@ -4400,7 +4400,7 @@ fn initialize_with_unknown_newer_revision_falls_back_to_default_handshake_versio
     );
 }
 
-/// Covers: story:11-233
+/// Covers: `story:11-233`
 #[test]
 fn tools_list_without_meta_version_returns_invalid_params() {
     let reply = test_runtime().block_on(exchange_single_mcp_request(&json!({
@@ -4416,7 +4416,7 @@ fn tools_list_without_meta_version_returns_invalid_params() {
     );
 }
 
-/// Covers: story:11-233
+/// Covers: `story:11-233`
 #[test]
 fn tools_list_with_stale_meta_version_returns_unsupported_protocol_version() {
     let reply = test_runtime().block_on(exchange_single_mcp_request(&json!({

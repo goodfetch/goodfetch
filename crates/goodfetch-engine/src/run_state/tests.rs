@@ -7,10 +7,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 mod batch;
 mod batching;
@@ -99,7 +95,7 @@ fn with_writer_at<T>(
     })
 }
 
-/// Covers: story:3-25, story:3-26
+/// Covers: `story:3-25`, `story:3-26`
 #[test]
 fn a_run_file_opens_in_wal_mode_with_full_synchronous_commits() {
     let env = TestEnv::new();
@@ -118,7 +114,7 @@ fn a_run_file_opens_in_wal_mode_with_full_synchronous_commits() {
 /// ends: its switch of the file to WAL waits, as SQLite answers that switch
 /// busy at once (#1773's class).
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn a_writer_opens_a_new_run_file_beside_another_write_of_it() {
     let env = TestEnv::new();
@@ -147,7 +143,7 @@ fn a_writer_opens_a_new_run_file_beside_another_write_of_it() {
 /// `run_state.durability = fast` trades the power-cut guarantee for speed:
 /// the file commits with `synchronous=NORMAL`, still in WAL mode.
 ///
-/// Covers: story:3-27, setting:run_state.durability
+/// Covers: `story:3-27`, `setting:run_state.durability`
 #[test]
 fn a_run_file_in_fast_durability_commits_with_normal_synchronous() {
     let env = TestEnv::new();
@@ -171,7 +167,7 @@ fn a_run_file_in_fast_durability_commits_with_normal_synchronous() {
 /// while the writer runs, and its clean stop, the writer's last write,
 /// clears it.
 ///
-/// Covers: story:3-27, setting:run_state.durability
+/// Covers: `story:3-27`, `setting:run_state.durability`
 #[test]
 fn a_run_file_at_off_commits_unsynced_and_holds_its_unclean_mark_until_its_clean_stop() {
     let env = TestEnv::new();
@@ -198,7 +194,7 @@ fn a_run_file_at_off_commits_unsynced_and_holds_its_unclean_mark_until_its_clean
 /// A writer at `off` that ends without its clean stop, as a crash ends it,
 /// leaves the mark; a file below `off` never holds it (ADR 0138).
 ///
-/// Covers: story:3-27
+/// Covers: `story:3-27`
 #[rstest::rstest]
 #[case::off(Durability::OFF, true)]
 #[case::full(Durability::FULL, false)]
@@ -228,7 +224,7 @@ fn a_writer_that_ends_without_its_clean_stop_leaves_the_mark_only_at_off(
 /// syncs what it committed, and the next write commits unsynced again
 /// (ADR 0138).
 ///
-/// Covers: story:3-27, setting:run_state.durability, setting:run_state.commit_interval
+/// Covers: `story:3-27`, `setting:run_state.durability`, `setting:run_state.commit_interval`
 #[test]
 fn at_periodic_commits_sync_once_the_interval_passed_even_with_the_writer_idle() {
     let interval = Duration::from_secs(5);
@@ -365,7 +361,7 @@ fn a_clean_stop_leaves_the_wal_to_its_readers() {
     assert_eq!(items(&reader).unwrap(), vec![1]);
 }
 
-/// Covers: story:3-26
+/// Covers: `story:3-26`
 #[cfg(target_os = "macos")]
 #[test]
 fn a_run_file_syncs_with_fullfsync_on_macos() {
@@ -381,7 +377,7 @@ fn a_run_file_syncs_with_fullfsync_on_macos() {
     assert_eq!(fullfsync, ("1".to_owned(), "1".to_owned()));
 }
 
-/// Covers: format:run-state
+/// Covers: `format:run-state`
 #[test]
 fn a_run_file_records_its_format_version() {
     let env = TestEnv::new();
@@ -578,7 +574,7 @@ fn committed_through(env: &TestEnv, vfs: &CrashVfs) -> (Vec<i64>, String) {
 /// storage failure, and the writer reports it to whoever watches its storage
 /// failures, which stop its Run (ADR 0122).
 ///
-/// Covers: row:RT-03
+/// Covers: `row:RT-03`
 #[test]
 fn a_full_disk_at_a_statement_fails_its_whole_group_as_a_storage_failure() {
     let env = TestEnv::new();
@@ -617,7 +613,7 @@ fn a_full_disk_at_a_statement_fails_its_whole_group_as_a_storage_failure() {
 /// (its Unix VFS's `SQLITE_IOERR_CORRUPTFS`): a write that meets it fails
 /// its group as a storage failure, as a full disk does.
 ///
-/// Covers: row:RT-03
+/// Covers: `row:RT-03`
 #[test]
 fn a_write_whose_read_meets_a_damaged_disk_fails_its_group_as_a_storage_failure() {
     let env = TestEnv::new();
@@ -655,7 +651,7 @@ fn a_write_whose_read_meets_a_damaged_disk_fails_its_group_as_a_storage_failure(
 /// member, never runs the tail write, and leaves an independent reader
 /// seeing only prior committed rows (#4884).
 ///
-/// Covers: row:RT-03
+/// Covers: `row:RT-03`
 #[rstest::rstest]
 #[case::disk_full("full")]
 #[case::io_failure("io")]
@@ -753,7 +749,7 @@ fn a_per_attempt_group_interrupted_between_members_fails_every_member_and_runs_n
 /// still hold it: a write through one of them afterwards, or through a
 /// place one reserved before, is refused as `Closed`, and the file holds
 /// every write queued up to the last and nothing after it (#1763).
-/// Covers: story:3-153
+/// Covers: `story:3-153`
 #[test]
 fn a_last_write_stops_the_writer_while_other_handles_hold_it_and_refuses_later_writes() {
     let env = TestEnv::new();
@@ -828,11 +824,7 @@ fn a_writer_of_an_older_run_epoch_commits_nothing() {
 /// ADR 0030's default rule, each refusal's Error code and message
 /// snapshotted.
 ///
-/// Covers: story:3-95, format:run-state, error:format_version_unsupported
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `story:3-95`, `format:run-state`, `error:format_version_unsupported`
 #[rstest::rstest]
 fn each_generated_refusal_of_a_run_file_is_refused(
     #[files("../goodfetch-protocol/generated/refusals/run-state/*.json")]
@@ -1309,7 +1301,7 @@ async fn deferred(state: &RunState, value: i64) {
 /// without a sync, and the next group with a write that needs one syncs
 /// once, which covers them.
 ///
-/// Covers: story:3-25, setting:run_state.durability
+/// Covers: `story:3-25`, `setting:run_state.durability`
 #[test]
 fn at_full_deferred_writes_commit_unsynced_and_the_next_synced_group_syncs_once() {
     let added = with_counted_writer(Durability::FULL, async |state, vfs| {
@@ -1331,7 +1323,7 @@ fn at_full_deferred_writes_commit_unsynced_and_the_next_synced_group_syncs_once(
 /// One group, whatever it mixes, syncs once at `full` when any of its
 /// writes needs a sync, and never at `fast`.
 ///
-/// Covers: story:3-25, story:3-27, setting:run_state.durability
+/// Covers: `story:3-25`, `story:3-27`, `setting:run_state.durability`
 #[rstest::rstest]
 #[case::full(Durability::FULL, 1)]
 #[case::fast(Durability::FAST, 0)]
@@ -1360,7 +1352,7 @@ fn a_group_with_one_synced_write_syncs_once_at_full(
 /// of #1550), and a level that syncs no other write goes back to not
 /// syncing after it.
 ///
-/// Covers: story:3-34, setting:run_state.durability
+/// Covers: `story:3-34`, `setting:run_state.durability`
 #[rstest::rstest]
 #[case::full(Durability::FULL, [1, 1])]
 #[case::batch(Durability::BATCH, [1, 1])]
@@ -1388,7 +1380,7 @@ fn an_effects_sent_mark_syncs_at_every_level_but_off(
 /// first one syncs and declares [`DEFERRED_CHARGES`], the next ones commit
 /// unsynced until what they charged since the last sync would pass it.
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn deferred_charges_defer_only_within_the_bound_a_synced_commit_declared() {
     let half = DEFERRED_CHARGES / 2;
@@ -1415,7 +1407,7 @@ fn deferred_charges_defer_only_within_the_bound_a_synced_commit_declared() {
 /// `full`, and a power cut after them leaves the bound declared for the
 /// reclaim.
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn a_declaring_write_declares_the_bound_the_first_deferred_charges_defer_within() {
     let half = DEFERRED_CHARGES / 2;
@@ -1471,7 +1463,7 @@ fn a_declaring_write_declares_the_bound_the_first_deferred_charges_defer_within(
 /// at a level whose charges are synced as they are answered, `unsynced`
 /// at a `run_state.batch.sync` other than `each`, whatever writes it.
 ///
-/// Covers: story:3-25, setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `story:3-25`, `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[rstest::rstest]
 #[case::full(Durability::FULL, Charges::Synced)]
 #[case::batch(Durability::BATCH, Charges::Synced)]
@@ -1494,7 +1486,7 @@ fn a_run_file_declares_its_charges_unsynced_from_its_start_at_a_sync_other_than_
 /// charges unsynced declares them, answered once its batch is in the file;
 /// the charges after it ride the open batch (ADR 0142's note of G-11 Q3).
 ///
-/// Covers: story:3-25, setting:run_state.durability
+/// Covers: `story:3-25`, `setting:run_state.durability`
 #[test]
 fn at_batch_the_first_charge_declares_the_charges_unsynced_and_the_next_ride() {
     let found = with_counted_writer(Durability::BATCH, async |state, _| {
@@ -1522,7 +1514,7 @@ fn at_batch_the_first_charge_declares_the_charges_unsynced_and_the_next_ride() {
 /// unsynced at `batch` and resumes at `full` keeps them declared so, and
 /// its charges defer within [`DEFERRED_CHARGES`] without declaring again.
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn a_declaration_only_rises_when_the_run_resumes_at_another_level() {
     let env = TestEnv::new();
@@ -1585,7 +1577,7 @@ fn syncs_of_a_run(durability: Durability) -> [u64; 4] {
 /// leaves the WAL, which that sync covers, as it is: no checkpoint syncs
 /// the WAL and the file again.
 ///
-/// Covers: story:3-25, story:3-27, setting:run_state.durability
+/// Covers: `story:3-25`, `story:3-27`, `setting:run_state.durability`
 #[rstest::rstest]
 #[case::batch(Durability::BATCH, [2, 1, 1, 0])]
 #[case::full(Durability::FULL, [2, 1, 1, 0])]
@@ -1606,7 +1598,7 @@ fn a_run_file_syncs_its_switch_to_wal_what_it_acknowledges_and_its_clean_stop(
 /// whole and its "unclean" mark cleared, though no checkpoint copied the
 /// WAL into it.
 ///
-/// Covers: story:3-25, story:3-27, setting:run_state.durability
+/// Covers: `story:3-25`, `story:3-27`, `setting:run_state.durability`
 #[rstest::rstest]
 #[case::full_synced_write(Durability::FULL, false, vec![1])]
 #[case::full_clean_stop(Durability::FULL, true, vec![1, 2])]
@@ -1678,7 +1670,7 @@ fn deny_synchronous_full(connection: &Connection) -> rusqlite::Result<()> {
 /// without committing the mark, leaving ordinary writes on their chosen
 /// unsynced policy.
 ///
-/// Covers: story:3-34, setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `story:3-34`, `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[rstest::rstest]
 #[case::fast(Durability::FAST)]
 #[case::batched_never(Durability { sync: crate::run_state::BatchSync::Never, ..Durability::BATCH })]
@@ -1717,7 +1709,7 @@ fn a_sent_mark_fails_without_committing_when_transition_to_full_synchronous_fail
 /// Failing the transition into `synchronous=FULL` on a clean stop (`write_last`)
 /// fails the stop rather than committing unsynced or clearing the unclean mark.
 ///
-/// Covers: story:3-27, setting:run_state.durability
+/// Covers: `story:3-27`, `setting:run_state.durability`
 #[rstest::rstest]
 #[case::fast(Durability::FAST, false)]
 #[case::off(Durability::OFF, true)]
@@ -1749,7 +1741,7 @@ fn a_clean_stop_fails_without_clearing_unclean_mark_when_transition_to_full_fail
 /// committing the open batch fails before a `Syncing::Sent` group runs, the
 /// sent-mark group also fails instead of executing against rolled-back state.
 ///
-/// Covers: story:3-34, setting:run_state.batch.sync
+/// Covers: `story:3-34`, `setting:run_state.batch.sync`
 #[rstest::rstest]
 #[case::batched_never(Durability { sync: crate::run_state::BatchSync::Never, ..Durability::BATCH })]
 #[case::batched_interval(Durability { sync: crate::run_state::BatchSync::Interval(Duration::from_secs(3_600)), ..Durability::BATCH })]
@@ -1882,7 +1874,7 @@ fn find_sent_sync_offset(durability: Durability) -> u64 {
 /// and `periodic`, plus verifying `off` commits without syncing and still fails
 /// when its commit fails.
 ///
-/// Covers: story:3-34, setting:run_state.durability
+/// Covers: `story:3-34`, `setting:run_state.durability`
 #[rstest::rstest]
 #[case::fast(Durability::FAST)]
 #[case::periodic(Durability::periodic(Duration::from_secs(3_600)))]
@@ -1959,7 +1951,7 @@ fn a_sent_mark_fails_separately_on_commit_write_and_on_required_sync(
 /// its barrier so an independent reader observes it immediately, and fails when
 /// the commit itself fails.
 ///
-/// Covers: story:3-34, setting:run_state.durability
+/// Covers: `story:3-34`, `setting:run_state.durability`
 #[test]
 fn at_off_a_sent_mark_commits_without_syncing_and_fails_on_commit_error() {
     let env = TestEnv::new();
@@ -1998,7 +1990,7 @@ fn at_off_a_sent_mark_commits_without_syncing_and_fails_on_commit_error() {
 /// `discard_unsynced_wal_tail` restores the connection's prior `PRAGMA synchronous`
 /// level (`NORMAL` stays `NORMAL`, `FULL` stays `FULL`) rather than hardcoding `FULL`.
 ///
-/// Covers: story:3-25, story:3-27
+/// Covers: `story:3-25`, `story:3-27`
 #[rstest::rstest]
 #[case::normal("NORMAL", 1)]
 #[case::full("FULL", 2)]
@@ -2033,7 +2025,7 @@ fn discard_unsynced_wal_tail_restores_prior_synchronous_level(
 /// error matching: false with no `unclean` table, false with an empty table,
 /// and true once marked.
 ///
-/// Covers: story:3-27, story:3-34
+/// Covers: `story:3-27`, `story:3-34`
 #[test]
 fn has_unclean_mark_reports_absent_empty_and_marked_tables() {
     let connection = Connection::open_in_memory().unwrap();

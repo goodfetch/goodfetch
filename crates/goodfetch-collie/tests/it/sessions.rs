@@ -4,10 +4,6 @@
 //! cookies and `localStorage` no other Session of the Run shares, as the
 //! Proving ground's record of what each request sent shows (ADRs 0021 and
 //! 0092; ADR 0037 / SA-09, SA-10).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::page::{PageOpened, SessionId};
@@ -76,7 +72,7 @@ fn storage_requests(proving_ground: &ProvingGround, prefix: &str) -> Vec<(String
         .collect()
 }
 
-/// Covers: story:5-60, operation:run.new_session, operation:session.new_page
+/// Covers: `story:5-60`, `operation:run.new_session`, `operation:session.new_page`
 #[cfg(unix)]
 #[test]
 fn two_sessions_of_one_run_keep_their_own_cookies_and_storage_in_one_browser_process() {
@@ -150,7 +146,7 @@ fn code_of(answer: &Value) -> &Value {
     &answer["error"]["data"]["code"]
 }
 
-/// Covers: story:5-60, operation:session.close, operation:run.new_page, error:closed
+/// Covers: `story:5-60`, `operation:session.close`, `operation:run.new_page`, `error:closed`
 #[cfg(unix)]
 #[test]
 fn a_closed_session_closes_its_pages_gives_their_admissions_back_and_closes_again_as_a_no_op() {
@@ -217,7 +213,7 @@ fn a_closed_session_closes_its_pages_gives_their_admissions_back_and_closes_agai
 /// context it gave back in the same browser process (#697's criterion; the
 /// deep review's 577-2).
 ///
-/// Covers: story:5-60, operation:session.close, operation:session.new_page, setting:governor.browser.contexts_per_process
+/// Covers: `story:5-60`, `operation:session.close`, `operation:session.new_page`, `setting:governor.browser.contexts_per_process`
 #[cfg(unix)]
 #[test]
 fn a_page_asked_for_across_its_sessions_close_gives_its_browser_context_back() {
@@ -281,7 +277,7 @@ fn refusal_of(answer: &Value) -> (Value, Value, Value, Value) {
     )
 }
 
-/// Covers: story:5-62, operation:run.new_session, error:setting_not_applicable, error:capability_unavailable
+/// Covers: `story:5-62`, `operation:run.new_session`, `error:setting_not_applicable`, `error:capability_unavailable`
 #[cfg(unix)]
 #[test]
 fn session_source_is_refused_in_a_sessions_own_settings_and_the_runs_is_the_default_beneath() {
@@ -409,8 +405,8 @@ fn refused_naming(code: &str, key: &str, kind: Value) -> (Value, Value, Value, V
     (json!(code), json!(key), json!("run"), kind, true)
 }
 
-/// Covers: story:8-5, story:8-6, story:8-102, operation:run.new_session
-/// Covers: error:setting_not_applicable, error:setting_invalid
+/// Covers: `story:8-5`, `story:8-6`, `story:8-102`, `operation:run.new_session`
+/// Covers: `error:setting_not_applicable`, `error:setting_invalid`
 #[cfg(unix)]
 #[test]
 fn a_session_whose_settings_its_access_mode_cannot_take_is_refused_with_the_setting_that_cannot() {
@@ -437,8 +433,8 @@ fn a_session_whose_settings_its_access_mode_cannot_take_is_refused_with_the_sett
     );
 }
 
-/// Covers: story:8-2, story:8-9, story:8-10, operation:run.new_session
-/// Covers: error:setting_not_applicable, error:capability_unavailable
+/// Covers: `story:8-2`, `story:8-9`, `story:8-10`, `operation:run.new_session`
+/// Covers: `error:setting_not_applicable`, `error:capability_unavailable`
 #[cfg(unix)]
 #[test]
 fn a_session_opens_in_its_access_mode_only_where_its_browser_can_run_it() {
@@ -487,7 +483,7 @@ fn a_session_opens_in_its_access_mode_only_where_its_browser_can_run_it() {
     );
 }
 
-/// Covers: story:8-7, operation:session.new_page, error:setting_not_applicable
+/// Covers: `story:8-7`, `operation:session.new_page`, `error:setting_not_applicable`
 #[cfg(unix)]
 #[rstest]
 #[case::its_access_mode(json!({ "browser": { "access_mode": "identified" } }), "browser.access_mode")]
@@ -523,7 +519,7 @@ fn an_open_sessions_access_mode_identity_profile_and_proxy_are_refused_on_its_pa
     );
 }
 
-/// Covers: error:run_ended, operation:run.new_session, operation:run.new_page
+/// Covers: `error:run_ended`, `operation:run.new_session`, `operation:run.new_page`
 #[test]
 fn new_work_on_a_finished_run_raises_run_ended() {
     let env = TestEnv::new();
@@ -659,7 +655,7 @@ fn store_ok(
     assert_eq!(store(engine, id, proving_ground, page, mark), json!(200));
 }
 
-/// Covers: story:5-60, operation:run.resume, operation:session.new_page, operation:session.close
+/// Covers: `story:5-60`, `operation:run.resume`, `operation:session.new_page`, `operation:session.close`
 #[cfg(unix)]
 #[test]
 fn a_run_resumed_after_its_engine_was_killed_reopens_its_sessions_from_run_state() {
@@ -796,7 +792,7 @@ fn ads_loaded(
         .count()
 }
 
-/// Covers: story:5-94, operation:run.new_session, setting:filter_lists.ads
+/// Covers: `story:5-94`, `operation:run.new_session`, `setting:filter_lists.ads`
 #[cfg(unix)]
 #[test]
 fn a_sessions_own_filter_list_settings_choose_its_pages_clean_up_over_the_runs_and_survive_a_resume()
@@ -866,7 +862,7 @@ fn failed_command(env: &TestEnv, args: &[&str], mode: Mode) -> (Option<i32>, Val
 /// `run new-session` through the command generated from the catalog, on a
 /// Run the engine of an earlier command stopped as it exited: no live Run
 /// has its ID, so the call fails with `run_not_found`.
-/// Covers: command:run.new-session
+/// Covers: `command:run.new-session`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -889,7 +885,7 @@ fn run_new_session_on_a_run_an_earlier_command_stopped_fails_with_run_not_found(
 /// `session new-page`, `session close` and `session pages` (#719) through
 /// the commands generated from the catalog: no engine holds the Session
 /// they name, so each fails with `closed`.
-/// Covers: command:session.new-page, command:session.close, command:session.pages
+/// Covers: `command:session.new-page`, `command:session.close`, `command:session.pages`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]

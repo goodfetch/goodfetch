@@ -8,13 +8,6 @@
 //! browser the pool launched writes its crash dumps where the test's
 //! environment names (ADR 0074).
 #![cfg_attr(
-    unix,
-    expect(
-        clippy::doc_markdown,
-        reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-    )
-)]
-#![cfg_attr(
     not(unix),
     expect(
         dead_code,
@@ -119,7 +112,7 @@ fn is_dump(file: &std::path::Path) -> bool {
 /// test's environment names, where teardown would fail the test (#373),
 /// and the navigation it crashed under raises `page_crashed` (spec #594's
 /// P10), not the `navigation_failed` of the load the browser abandoned.
-/// Covers: operation:page.goto, story:5-27
+/// Covers: `operation:page.goto`, `story:5-27`
 #[cfg(unix)]
 #[test]
 fn a_crashed_renderer_of_a_pooled_browser_writes_its_dump_in_the_tests_crash_dump_folder() {
@@ -161,7 +154,7 @@ fn a_crashed_renderer_of_a_pooled_browser_writes_its_dump_in_the_tests_crash_dum
 /// answer with no document, raises `navigation_failed` with the browser's
 /// `net::ERR_ABORTED`, not the `page_crashed` of a renderer that crashed
 /// under it, and the page answers its next navigation.
-/// Covers: operation:page.goto, story:5-27
+/// Covers: `operation:page.goto`, `story:5-27`
 #[test]
 fn a_navigation_abandoned_on_a_live_renderer_raises_navigation_failed_and_the_page_goes_on() {
     let env = TestEnv::new();
@@ -249,7 +242,7 @@ fn storage_requests(proving_ground: &ProvingGround, prefix: &str) -> Vec<(String
 /// `run.new_session` answers once the Session's browser context is made, in
 /// a browser launched for it when none of its Run had room, so the browsers
 /// are counted as each Run's last answer leaves them, with no wait (#2115).
-/// Covers: story:3-61, setting:governor.browser.contexts_per_process, operation:run.new_session
+/// Covers: `story:3-61`, `setting:governor.browser.contexts_per_process`, `operation:run.new_session`
 #[cfg(unix)]
 #[test]
 fn sessions_of_one_run_share_a_browser_process_up_to_its_contexts_and_never_another_runs() {
@@ -288,7 +281,7 @@ fn sessions_of_one_run_share_a_browser_process_up_to_its_contexts_and_never_anot
 /// Session kept without sending any request to the site during the move,
 /// while the page it left behind stays open there until the Session
 /// closes, when the recycled browser closes too.
-/// Covers: story:3-62, setting:governor.browser.recycle_pages, setting:governor.browser.memory_cap, operation:session.new_page, operation:session.close
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `setting:governor.browser.memory_cap`, `operation:session.new_page`, `operation:session.close`
 #[cfg(unix)]
 #[rstest]
 #[case::after_its_pages(json!({ "recycle_pages": 1 }))]
@@ -578,7 +571,7 @@ const VERIFY_RICH_IDB: &str = r#"async () => {
 /// autoIncrement, unique and multiEntry indexes, binary/Date/RegExp/Map/Set/
 /// BigInt/Blob/undefined values) without any request reaching the site during
 /// the move, while leaving `sessionStorage` behind.
-/// Covers: story:3-62, setting:governor.browser.recycle_pages, operation:session.new_page
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `operation:session.new_page`
 #[cfg(unix)]
 #[test]
 fn a_recycled_browser_carries_indexed_db_schemas_and_types_while_leaving_session_storage_behind() {
@@ -687,7 +680,7 @@ fn a_recycled_browser_carries_indexed_db_schemas_and_types_while_leaving_session
 /// the page that is still loading, so what that page writes once the
 /// reading reached the site is written before the Session's next page moves
 /// it, and is carried.
-/// Covers: story:3-62, setting:governor.browser.recycle_pages, setting:governor.browser.memory_cap, operation:session.new_page
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `setting:governor.browser.memory_cap`, `operation:session.new_page`
 #[cfg(unix)]
 #[rstest]
 #[case::after_its_pages(json!({ "recycle_pages": 1 }))]
@@ -750,7 +743,7 @@ fn storage_written_after_the_engines_own_page_read_robots_txt_is_carried(#[case]
 /// is held to its browser's limits all the same, the pages the engine opens
 /// for it counting: past them its requests go out of a replacement, with the
 /// cookie it kept, while the program's page stays open in the recycled browser.
-/// Covers: story:3-62, setting:governor.browser.recycle_pages, setting:governor.browser.memory_cap, operation:page.request
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `setting:governor.browser.memory_cap`, `operation:page.request`
 #[cfg(unix)]
 #[rstest]
 #[case::after_its_pages(json!({ "recycle_pages": 1 }))]
@@ -811,7 +804,7 @@ fn a_session_that_only_sends_requests_moves_off_its_recycled_browser(#[case] lim
 /// a move then would capture the Session's storage before that navigation's
 /// document wrote it. The stalled-robots host never sends the rest of its
 /// robots.txt, so its navigation is still in flight when the request answers.
-/// Covers: story:3-62, setting:governor.browser.recycle_pages, operation:page.request
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `operation:page.request`
 #[cfg(unix)]
 #[test]
 fn a_request_while_a_navigation_is_in_flight_moves_no_session() {
@@ -862,7 +855,7 @@ fn a_request_while_a_navigation_is_in_flight_moves_no_session() {
 
 /// A browser with no open page past `governor.browser.recycle_idle` closes,
 /// and the Run's next Session gets a browser launched again.
-/// Covers: story:3-62, setting:governor.browser.recycle_idle, operation:session.close
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_idle`, `operation:session.close`
 #[cfg(unix)]
 #[test]
 fn an_idle_browser_closes_and_the_next_session_gets_a_new_one() {
@@ -917,7 +910,7 @@ fn traced_once(env: &TestEnv, run_id: &str, method: &str) -> bool {
 /// stalled-robots host never sends its robots.txt's body, so the read is
 /// still waiting on it when the Session closes, far short of its
 /// `timeout.navigation`.
-/// Covers: story:3-62, setting:governor.browser.recycle_idle, operation:session.close
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_idle`, `operation:session.close`
 #[cfg(unix)]
 #[test]
 fn a_session_closed_while_its_robots_txt_read_waits_leaves_its_browser_idle() {
@@ -961,7 +954,7 @@ fn a_session_closed_while_its_robots_txt_read_waits_leaves_its_browser_idle() {
 /// command of opening the Session's browser context and its page, but not
 /// the browser's launch, which `timeout.launch` bounds (issue 2813), nor
 /// the program's own navigation, which takes its own `timeout`.
-/// Covers: setting:timeout.navigation
+/// Covers: `setting:timeout.navigation`
 #[cfg(unix)]
 #[test]
 fn a_robots_txt_read_that_stalls_past_the_navigation_timeout_is_unreachable() {
@@ -1008,7 +1001,7 @@ fn a_robots_txt_read_that_stalls_past_the_navigation_timeout_is_unreachable() {
 /// there: with `governor.browser.recycle_idle` shorter than any launch,
 /// each Session still gets its page instead of a browser recycled before
 /// the page opens, again and again.
-/// Covers: story:3-62, setting:governor.browser.recycle_idle, operation:session.new_page
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_idle`, `operation:session.new_page`
 #[cfg(unix)]
 #[test]
 fn a_browser_launching_for_a_session_is_not_idle_before_its_page_opens() {
@@ -1040,7 +1033,7 @@ fn a_browser_launching_for_a_session_is_not_idle_before_its_page_opens() {
 /// `run.new_page` raises `deadline_exceeded` naming it, never
 /// `timeout.navigation`, which bounds no launch (issue 2813), and no browser
 /// is left.
-/// Covers: operation:run.new_page, error:deadline_exceeded, setting:timeout.launch
+/// Covers: `operation:run.new_page`, `error:deadline_exceeded`, `setting:timeout.launch`
 #[cfg(unix)]
 #[test]
 fn a_browser_that_does_not_come_up_in_time_is_closed_before_the_next_launch() {
@@ -1101,7 +1094,7 @@ fn identity_seeds(env: &TestEnv, run_id: &str) -> Vec<(u32, i64)> {
 
 /// Each Session draws its own identity seed when it opens, kept in run
 /// state, and a recycle leaves it as it was (ADR 0059).
-/// Covers: story:3-62, operation:run.new_session
+/// Covers: `story:3-62`, `operation:run.new_session`
 #[cfg(unix)]
 #[test]
 fn each_session_keeps_its_own_identity_seed_in_run_state_across_a_recycle() {

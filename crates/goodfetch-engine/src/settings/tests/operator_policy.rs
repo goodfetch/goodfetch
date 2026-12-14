@@ -5,10 +5,6 @@
 //! whether a program's code, the project file, a CLI flag or a Recipe,
 //! gets past the lock or the cap. The cases are generated from the keys
 //! the catalog registers, so a key added later is checked too.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::{Product, ValueKind};
 use goodfetch_protocol::settings::{RunOrigin, SettingsLayer};
@@ -161,7 +157,7 @@ fn refused(layers: &Layers, name: &str) -> Result<SettingsError, String> {
 /// locks it sets it, says it locked it, and refuses a different value from
 /// every layer above it with `setting_locked` naming the lock.
 ///
-/// Covers: story:6-314, error:setting_locked, setting:sinks
+/// Covers: `story:6-314`, `error:setting_locked`, `setting:sinks`
 #[test]
 fn an_operator_policy_locks_every_crawl_key_against_every_higher_layer() {
     let keys = crawl_keys();
@@ -224,7 +220,7 @@ const CAP: u64 = 7;
 /// to no bound where the key can be cleared, with `setting_locked` naming
 /// the cap.
 ///
-/// Covers: story:6-314, error:setting_locked
+/// Covers: `story:6-314`, `error:setting_locked`
 #[test]
 fn an_operator_policy_caps_every_crawl_count_and_duration_against_every_higher_layer() {
     let capped: Vec<Key> = crawl_keys()
@@ -304,7 +300,7 @@ fn an_operator_policy_caps_every_crawl_count_and_duration_against_every_higher_l
 /// naming the cap, and one within it bounds the Run; with none set, the cap
 /// is the Run's bound, set by the policy, which `config explain` names.
 ///
-/// Covers: story:6-314, setting:crawl.max_requests, error:setting_locked
+/// Covers: `story:6-314`, `setting:crawl.max_requests`, `error:setting_locked`
 #[test]
 fn a_cap_on_crawl_max_requests_bounds_a_run_asking_for_more() {
     let cap = policy(

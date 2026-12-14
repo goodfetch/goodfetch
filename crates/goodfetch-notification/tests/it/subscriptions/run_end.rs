@@ -360,7 +360,7 @@ fn verify_signed_events(
 /// deliveries for a Run that fails, stops, is rejected, and one that ends
 /// `incomplete`, and none for a green Run; `runs: tagged:<tag>` filters by tag.
 ///
-/// Covers: story:11-264, story:11-269, setting:notifications.channels
+/// Covers: `story:11-264`, `story:11-269`, `setting:notifications.channels`
 #[test]
 fn webhook_channel_with_no_events_receives_signed_attention_events_and_none_for_green_run() {
     let env = TestEnv::new();
@@ -547,7 +547,7 @@ fn assert_email_api_request(
 /// `sendgrid`, `mailgun`) is built from its `notifications.channels` entry,
 /// resolves its Secrets, and delivers a Run's failure to a local stand-in.
 ///
-/// Covers: story:11-264, story:11-269, setting:notifications.channels
+/// Covers: `story:11-264`, `story:11-269`, `setting:notifications.channels`
 #[test]
 fn email_channel_of_each_provider_resolves_secrets_and_delivers_run_failure_to_stand_in() {
     let env = TestEnv::new();
@@ -745,7 +745,7 @@ async fn drive_sdk_notification_client(
 /// `notification` handler channel are each built from their entries, resolve
 /// their Secrets, and deliver a Run's failure to a local stand-in.
 ///
-/// Covers: story:11-264, story:11-269, setting:notifications.channels
+/// Covers: `story:11-264`, `story:11-269`, `setting:notifications.channels`
 #[test]
 fn chat_sns_and_sdk_handler_channels_deliver_run_failure_to_stand_in() {
     let env = TestEnv::new();
@@ -840,7 +840,7 @@ fn chat_sns_and_sdk_handler_channels_deliver_run_failure_to_stand_in() {
 /// AC 4: A resumed or replayed Run sends no event twice — the delivery ledger
 /// keyed by `(event_id, channel)` in the Run's state suppresses duplicates.
 ///
-/// Covers: story:11-264, story:11-269, setting:notifications.channels
+/// Covers: `story:11-264`, `story:11-269`, `setting:notifications.channels`
 #[test]
 fn resumed_or_replayed_run_sends_no_event_twice() {
     let env = TestEnv::new();
@@ -1029,7 +1029,7 @@ async fn drive_failed_run_epoch(
 /// counted failure (`ops`, `server_error`) in `trace/notifications.jsonl` and
 /// its `run.trace` archive next to the settled `delivered` ledger row.
 ///
-/// Covers: story:11-270
+/// Covers: `story:11-270`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -1145,7 +1145,7 @@ secret = "env:HOOK_SECRET"
 /// Issue #3892 AC 2: A permanent Notification failure (HTTP 410 `gone`) is
 /// counted once in `trace/notifications.jsonl` and is not recounted on resume.
 ///
-/// Covers: story:11-270
+/// Covers: `story:11-270`
 #[test]
 fn permanent_run_end_delivery_failure_is_counted_once_across_resume() {
     let env = TestEnv::new();
@@ -1214,7 +1214,7 @@ secret = "env:HOOK_SECRET"
 /// Issue #3892: A delivery failure on a `notification.subscribe` webhook
 /// subscription is counted in the Run trace alongside its settled ledger row.
 ///
-/// Covers: story:11-270
+/// Covers: `story:11-270`
 #[test]
 fn subscribed_webhook_delivery_failure_is_counted_in_run_trace() {
     let env = TestEnv::new();

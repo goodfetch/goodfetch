@@ -27,7 +27,7 @@ use super::{
 /// is drawn in the one Session the first opened, which has room again
 /// (#2178): no draw opened another.
 ///
-/// Covers: story:3-41, setting:crawl.retry.engine_panicked, error:engine_panicked
+/// Covers: `story:3-41`, `setting:crawl.retry.engine_panicked`, `error:engine_panicked`
 #[rstest]
 #[case::retried_by_default(json!({}), 3)]
 #[case::not_retried_when_switched_off(json!({ "retry": { "engine_panicked": false } }), 1)]

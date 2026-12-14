@@ -2,10 +2,6 @@
 //! (spec #2138's Seam 1, ADR 0142): at `batch`, the default, an answer
 //! comes once the call's change is in a written batch, so a `SIGKILL` that
 //! follows it takes none of them.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::cell::{Cell, RefCell};
 
@@ -72,7 +68,7 @@ fn retry_the_failed_request(engine: &mut Attached) -> Value {
 /// set, and lists none of the requests `run.retry_failed` re-admitted as
 /// failed.
 ///
-/// Covers: story:3-25, setting:run_state.durability, operation:run.add_seeds, operation:run.retry_failed, operation:key_value_store.set
+/// Covers: `story:3-25`, `setting:run_state.durability`, `operation:run.add_seeds`, `operation:run.retry_failed`, `operation:key_value_store.set`
 #[test]
 fn at_batch_a_kill_right_after_an_answer_loses_no_call_that_no_page_will_make_again() {
     let env = TestEnv::new();

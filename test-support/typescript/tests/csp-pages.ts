@@ -105,7 +105,6 @@ export const cspPagesFixture: [
   (fixtures: object, use: (pages: CspPages) => Promise<void>) => Promise<void>,
   { scope: "worker" },
 ] = [
-  // oxlint-disable-next-line no-empty-pattern -- Playwright reads a fixture's dependencies from its first parameter, which must be a destructuring pattern.
   async ({}, use) => {
     const pages = await serveCspPages();
     await use(pages);

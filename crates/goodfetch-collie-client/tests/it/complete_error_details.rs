@@ -15,10 +15,6 @@
 //! and `limit`. The Scripted engine fails on a message it does not expect and
 //! on a step left unused, so its clean exit says the crate sent exactly what
 //! the script holds. This is Rust's `daemon` mode play.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::{Duration, SystemTime};
 
@@ -277,7 +273,7 @@ fn check_model_effect_artifact_and_redirects(played: &Played) {
 /// `artifact_unavailable_offline` with `pinned_by` as a list, and
 /// `too_many_redirects`, each read through its code's typed details.
 ///
-/// Covers: story:11-38, story:11-39, story:11-191, error:secret_unavailable, error:page_navigated_during_call, error:blocked, error:model_unavailable, error:effect_uncertain, error:artifact_unavailable_offline, error:too_many_redirects, block-cause:rate_limit
+/// Covers: `story:11-38`, `story:11-39`, `story:11-191`, `error:secret_unavailable`, `error:page_navigated_during_call`, `error:blocked`, `error:model_unavailable`, `error:effect_uncertain`, `error:artifact_unavailable_offline`, `error:too_many_redirects`, `block-cause:rate_limit`
 #[test]
 fn each_failure_reads_every_detail_its_code_declares() {
     let _case = ClientCaseRun::start(

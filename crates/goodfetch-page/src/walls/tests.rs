@@ -1,9 +1,5 @@
 //! Unit tests for the Wall allowance policy, withholds-content test, refetch
 //! eligibility/stops, and `setting_locked` refusals (ADR 0052; ticket #757).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_clean_up_rules::walls::{WITHHOLDS_CONTENT_MIN_WORDS, withholds_content};
 use goodfetch_engine::settings::{Layers, Policy, Resolved, Values, resolve as resolve_settings};
@@ -34,7 +30,7 @@ fn resolved(operator_policy: &Value, user_configuration: &Value) -> Resolved {
     resolve_settings(&layers, Product::Collie, Product::Collie).expect("valid settings")
 }
 
-/// Covers: story:5-102, setting:wall.domains, setting:wall.refetch_domains, setting:wall.denied_domains, setting:wall.on_wall
+/// Covers: `story:5-102`, `setting:wall.domains`, `setting:wall.refetch_domains`, `setting:wall.denied_domains`, `setting:wall.on_wall`
 #[test]
 fn denied_domains_always_win_over_wall_domains_and_refetch_domains_including_star() {
     let settings = resolved(
@@ -60,7 +56,7 @@ fn denied_domains_always_win_over_wall_domains_and_refetch_domains_including_sta
     assert_eq!(policy.on_wall_for("blocked.test"), OnWall::Report);
 }
 
-/// Covers: story:5-102, setting:wall.refetch_domains
+/// Covers: `story:5-102`, `setting:wall.refetch_domains`
 #[test]
 fn refetch_runs_at_most_once_per_page_and_respects_logged_in_identified_exit_and_stop() {
     let walls = RunWalls::default();
@@ -132,7 +128,7 @@ fn refetch_runs_at_most_once_per_page_and_respects_logged_in_identified_exit_and
     assert!(!walls.mark_audited("news.test"));
 }
 
-/// Covers: story:5-102, error:setting_locked, setting:wall.refetch_domains
+/// Covers: `story:5-102`, `error:setting_locked`, `setting:wall.refetch_domains`
 #[test]
 fn widening_wall_refetch_domains_by_answer_is_refused_with_setting_locked() {
     let err = refuse_refetch_answer_widening(SettingsLayer::Run);

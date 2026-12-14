@@ -168,6 +168,49 @@ fn scan_reads_a_covers_declaration_wrapped_over_several_doc_lines() {
     );
 }
 
+/// Feature IDs on `Covers:` lines may be wrapped in Markdown code backticks
+/// (satisfying `clippy::doc_markdown`) or written bare, including across
+/// continuation lines and mixed on the same line.
+#[test]
+fn scan_reads_backticked_and_bare_covers_feature_ids() {
+    let workspace = Workspace::from_fixture("features");
+    workspace.append("crates/sample/src/store/tests.rs", "mod backticks;\n");
+    workspace.write(
+        "crates/sample/src/store/tests/backticks.rs",
+        b"//! Covers: `story:1-1`\n\
+          \n\
+          /// Covers: `operation:sample.echo`, story:1-2,\n\
+          /// `operation:sample.crawl`\n\
+          #[test]\n\
+          fn reads_backticked_and_bare() {}\n\
+          \n\
+          /// Covers: `story:1-2`\n\
+          /// It keeps `operation:sample.echo` in prose apart.\n\
+          /// `operation:sample.crawl`\n\
+          #[test]\n\
+          fn stops_at_backticked_prose() {}\n",
+    );
+
+    let outcome = workspace.xtask(&["features", "scan", "--package", "sample"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        outcome
+            .stdout
+            .lines()
+            .filter(|line| line.contains("store::tests::backticks::") && !line.starts_with("event:"))
+            .collect::<Vec<_>>(),
+        vec![
+            "operation:sample.crawl\tunit\tnextest\tsample store::tests::backticks::reads_backticked_and_bare",
+            "operation:sample.echo\tunit\tnextest\tsample store::tests::backticks::reads_backticked_and_bare",
+            "story:1-1\tunit\tnextest\tsample store::tests::backticks::reads_backticked_and_bare",
+            "story:1-1\tunit\tnextest\tsample store::tests::backticks::stops_at_backticked_prose",
+            "story:1-2\tunit\tnextest\tsample store::tests::backticks::reads_backticked_and_bare",
+            "story:1-2\tunit\tnextest\tsample store::tests::backticks::stops_at_backticked_prose",
+        ]
+    );
+}
+
 /// `prop_state_machine!` and `proptest!` each turn the `fn` items written
 /// inside them into tests of the module that invokes them, under the same
 /// names: a `Covers:` line on such an item declares for that test, as on a

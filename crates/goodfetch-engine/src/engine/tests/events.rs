@@ -208,7 +208,7 @@ async fn next_unheld(client: &mut Client) -> Option<Value> {
         .flatten()
 }
 
-/// Covers: story:3-8, operation:events.subscribe, event:run.axes_changed, event:events.resync
+/// Covers: `story:3-8`, `operation:events.subscribe`, `event:run.axes_changed`, `event:events.resync`
 #[test]
 fn a_subscriber_that_grants_no_credits_falls_behind_to_a_resync_and_holds_back_no_run_or_subscriber()
  {
@@ -292,7 +292,7 @@ fn a_subscriber_that_grants_no_credits_falls_behind_to_a_resync_and_holds_back_n
     );
 }
 
-/// Covers: story:3-8
+/// Covers: `story:3-8`
 #[test]
 fn telemetry_never_waits_and_coalesces_per_scope_counting_what_it_dropped() {
     let env = TestEnv::new();
@@ -354,7 +354,7 @@ async fn start_runs(client: &mut Client, id: i64, run_ids: &[&str]) -> (Value, V
     (instance, events)
 }
 
-/// Covers: story:3-9
+/// Covers: `story:3-9`
 #[test]
 fn a_subscription_resumes_after_the_position_its_client_last_read() {
     let env = TestEnv::new();
@@ -381,7 +381,7 @@ fn a_subscription_resumes_after_the_position_its_client_last_read() {
     );
 }
 
-/// Covers: story:3-9, event:events.resync
+/// Covers: `story:3-9`, `event:events.resync`
 #[test]
 fn a_position_the_engine_no_longer_holds_starts_with_a_resync_then_the_stream() {
     let env = TestEnv::new();
@@ -439,7 +439,7 @@ fn a_position_the_engine_no_longer_holds_starts_with_a_resync_then_the_stream() 
 /// A resync gives the axes of the live Runs alone: one that ended, whose
 /// axes the Run index keeps, is left out, so an engine that runs Run after
 /// Run keeps no axes of each for its life (#1768).
-/// Covers: story:3-9, event:events.resync
+/// Covers: `story:3-9`, `event:events.resync`
 #[test]
 fn a_resync_gives_the_axes_of_the_live_runs_and_leaves_out_those_that_ended() {
     let env = TestEnv::new();
@@ -470,7 +470,7 @@ fn a_resync_gives_the_axes_of_the_live_runs_and_leaves_out_those_that_ended() {
     );
 }
 
-/// Covers: story:3-9, event:events.resync
+/// Covers: `story:3-9`, `event:events.resync`
 #[test]
 fn after_a_restart_a_position_the_previous_engine_instance_gave_starts_with_a_resync() {
     let env = TestEnv::new();
@@ -521,7 +521,7 @@ fn after_a_restart_a_position_the_previous_engine_instance_gave_starts_with_a_re
     );
 }
 
-/// Covers: story:3-10, operation:page.body
+/// Covers: `story:3-10`, `operation:page.body`
 #[test]
 fn a_page_body_is_a_file_in_its_runs_folder_and_page_body_sends_one_chunk_per_credit() {
     const SIZE: usize = 150 * 1024;
@@ -600,7 +600,7 @@ fn a_page_body_is_a_file_in_its_runs_folder_and_page_body_sends_one_chunk_per_cr
     );
 }
 
-/// Covers: error:body_not_found
+/// Covers: `error:body_not_found`
 #[test]
 fn page_body_of_an_unknown_body_or_run_fails_with_body_not_found() {
     let env = TestEnv::new();
@@ -650,7 +650,7 @@ fn page_body_of_an_unknown_body_or_run_fails_with_body_not_found() {
 /// engine's own failure, never as `body_not_found`, which would say the
 /// Run holds no such body.
 ///
-/// Covers: operation:page.body
+/// Covers: `operation:page.body`
 #[cfg(unix)]
 #[test]
 fn page_body_of_a_body_that_cannot_be_read_fails_as_internal_not_body_not_found() {
@@ -697,7 +697,7 @@ fn page_body_of_a_body_that_cannot_be_read_fails_as_internal_not_body_not_found(
 /// takes, so a run would replay by the host's load, not its seed (issue
 /// 2106).
 ///
-/// Covers: operation:page.body
+/// Covers: `operation:page.body`
 #[test]
 fn page_body_under_inline_blocking_takes_no_thread_of_the_runtime() {
     const SIZE: usize = 150 * 1024;
@@ -748,7 +748,7 @@ fn page_body_under_inline_blocking_takes_no_thread_of_the_runtime() {
     );
 }
 
-/// Covers: event:run.axes_changed
+/// Covers: `event:run.axes_changed`
 #[test]
 fn dispatch_records_each_event_it_sends_with_its_name() {
     let env = TestEnv::new();

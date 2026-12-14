@@ -229,7 +229,6 @@ test(
               },
             },
           };
-          // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
           foxhound = await Foxhound.connect({ env: run.env });
           crawlRun = await foxhound.startCrawl(
             { extraction },

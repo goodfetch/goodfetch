@@ -107,7 +107,7 @@ fn lock_file(folder: &Path) -> File {
         .unwrap()
 }
 
-/// Covers: story:6-28, operation:key_value_store.get
+/// Covers: `story:6-28`, `operation:key_value_store.get`
 #[test]
 fn get_on_an_absent_key_answers_null() {
     let got = attached_on(&collie(), &TestEnv::new(), |client| async move {
@@ -124,7 +124,7 @@ fn get_on_an_absent_key_answers_null() {
     assert_eq!(got["result"], json!({ "value": null }));
 }
 
-/// Covers: story:6-28, operation:key_value_store.set
+/// Covers: `story:6-28`, `operation:key_value_store.set`
 #[test]
 fn a_set_value_comes_back_from_get_with_its_nested_nulls() {
     let value = json!({ "page": 3, "seen": [1, null], "next": null });
@@ -158,7 +158,7 @@ fn a_set_value_comes_back_from_get_with_its_nested_nulls() {
 }
 
 /// The later of two sets of one key wins.
-/// Covers: story:6-28
+/// Covers: `story:6-28`
 #[test]
 fn the_last_set_of_a_key_wins() {
     let got = attached_on(&collie(), &TestEnv::new(), |client| async move {
@@ -184,7 +184,7 @@ fn the_last_set_of_a_key_wins() {
     assert_eq!(got["result"], json!({ "value": 2 }));
 }
 
-/// Covers: story:6-29, error:value_invalid
+/// Covers: `story:6-29`, `error:value_invalid`
 #[test]
 fn set_of_null_fails_with_value_invalid_naming_delete_and_stores_nothing() {
     let (set, got) = attached_on(&collie(), &TestEnv::new(), |client| async move {
@@ -229,7 +229,7 @@ fn set_of_null_fails_with_value_invalid_naming_delete_and_stores_nothing() {
     );
 }
 
-/// Covers: story:6-31, operation:key_value_store.delete
+/// Covers: `story:6-31`, `operation:key_value_store.delete`
 #[test]
 fn delete_answers_whether_the_key_existed() {
     let (first, second, got) = attached_on(&collie(), &TestEnv::new(), |client| async move {
@@ -280,7 +280,7 @@ async fn keys_read(client: &mut Client, id: i64, until: usize) -> Vec<Value> {
 /// No key is sent before a credit is granted; then one per credit, in the
 /// order of their Unicode scalar values, only those with the prefix, and
 /// the call answers how many it sent.
-/// Covers: story:6-31, operation:key_value_store.keys
+/// Covers: `story:6-31`, `operation:key_value_store.keys`
 #[test]
 fn keys_sends_a_prefixs_keys_in_scalar_order_one_per_credit() {
     let (before_credit, first_two, rest) = attached_on(
@@ -325,7 +325,7 @@ fn keys_sends_a_prefixs_keys_in_scalar_order_one_per_credit() {
     );
 }
 
-/// Covers: story:6-31
+/// Covers: `story:6-31`
 #[test]
 fn keys_of_an_empty_store_answers_at_once_with_none() {
     let read = attached_on(&collie(), &TestEnv::new(), |client| async move {
@@ -336,7 +336,7 @@ fn keys_of_an_empty_store_answers_at_once_with_none() {
     assert_eq!(read["result"], json!({ "count": 0 }));
 }
 
-/// Covers: story:6-34, error:value_invalid
+/// Covers: `story:6-34`, `error:value_invalid`
 #[rstest]
 #[case::empty("", "key_empty")]
 #[case::longer_than_512_scalar_values(&"é".repeat(513), "key_too_long")]
@@ -373,7 +373,7 @@ fn a_key_out_of_shape_fails_with_value_invalid_naming_it(#[case] key: &str, #[ca
 }
 
 /// A key of exactly 512 scalar values, each two bytes in UTF-8, is kept.
-/// Covers: story:6-34
+/// Covers: `story:6-34`
 #[test]
 fn a_key_of_512_scalar_values_is_kept() {
     let key = "é".repeat(512);
@@ -401,7 +401,7 @@ fn a_key_of_512_scalar_values_is_kept() {
     assert_eq!(got["result"], json!({ "value": "kept" }));
 }
 
-/// Covers: story:6-32
+/// Covers: `story:6-32`
 #[test]
 fn a_run_killed_and_resumed_by_its_id_finds_every_value_it_committed() {
     let env = TestEnv::new();
@@ -449,7 +449,7 @@ fn a_run_killed_and_resumed_by_its_id_finds_every_value_it_committed() {
 /// A Run resumed in another Goodfetch home, which stands for another
 /// machine, from a Checkpoint finds what it committed before it, and its
 /// writes go on there.
-/// Covers: story:6-32
+/// Covers: `story:6-32`
 #[test]
 fn a_run_resumed_on_another_machine_from_a_checkpoint_finds_every_value_it_committed() {
     let (first, second) = (TestEnv::new(), TestEnv::new());
@@ -508,7 +508,7 @@ fn a_run_resumed_on_another_machine_from_a_checkpoint_finds_every_value_it_commi
 /// A view of a Run no engine holds reads its store while another holds the
 /// Run's writer lock, so it never takes the lock; the Run stays as it was,
 /// unresumed, and a write to it is refused.
-/// Covers: story:6-35
+/// Covers: `story:6-35`
 #[test]
 fn a_run_no_engine_holds_is_read_without_its_writer_lock_and_never_resumed() {
     let env = TestEnv::new();

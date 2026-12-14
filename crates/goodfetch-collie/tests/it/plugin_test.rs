@@ -20,10 +20,6 @@
     clippy::disallowed_methods,
     reason = "integration tests set up local manifests, prepared caches and mirrors outside async workers"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -76,7 +72,7 @@ fn write_local_manifest(dir: &Path, name: &str, kind: &str, entrypoint: &str) {
 /// `not_in_product`, naming Collie and its version in details and Foxhound and
 /// its install command in `fix`, with exit code 10 (ADRs 0069, 0087 and 0094).
 ///
-/// Covers: story:2-51, command:plugin.test, error:not_in_product, exit:not_in_product
+/// Covers: `story:2-51`, `command:plugin.test`, `error:not_in_product`, `exit:not_in_product`
 #[rstest]
 #[case::sink("sink")]
 #[case::fetch_backend("fetch_backend")]
@@ -116,7 +112,7 @@ fn collie_plugin_test_refuses_foxhound_plugin_kinds_with_not_in_product(#[case] 
 /// test` fails with `artifact_unavailable_offline`, which is not retryable
 /// (ADRs 0043 and 0115).
 ///
-/// Covers: story:2-77, command:plugin.test, error:artifact_unavailable_offline
+/// Covers: `story:2-77`, `command:plugin.test`, `error:artifact_unavailable_offline`
 #[test]
 fn plugin_test_offline_without_proving_ground_fails_with_artifact_unavailable_offline() {
     let env = TestEnv::new();
@@ -155,7 +151,7 @@ fn plugin_test_offline_without_proving_ground_fails_with_artifact_unavailable_of
 /// any download (verified with `egress.offline = true`), producing a valid
 /// conformance document (ADRs 0033 and 0043).
 ///
-/// Covers: story:2-51, story:2-77, command:plugin.test
+/// Covers: `story:2-51`, `story:2-77`, `command:plugin.test`
 #[test]
 fn plugin_test_uses_proving_ground_from_goodfetch_browsers_path_without_download() {
     let env = TestEnv::new();
@@ -377,7 +373,7 @@ fn assert_digest_mismatch(
 /// refused with `artifact_download_failed` (`digest_mismatch`) (ADRs 0033,
 /// 0043 and 0115).
 ///
-/// Covers: story:2-77, error:artifact_download_failed
+/// Covers: `story:2-77`, `error:artifact_download_failed`
 #[test]
 fn first_use_downloads_proving_ground_binary_and_seed_and_refuses_wrong_digest() {
     let env = TestEnv::new();
@@ -497,7 +493,7 @@ fn first_use_downloads_proving_ground_binary_and_seed_and_refuses_wrong_digest()
 /// with zstd, embed only Collie-product suites (no Foxhound-only suites), and
 /// decompress to valid `PluginSuite`s (ADRs 0057 and 0087).
 ///
-/// Covers: story:2-78
+/// Covers: `story:2-78`
 #[test]
 fn collie_embeds_only_collie_suites_compressed_with_zstd() {
     let suites = PluginSuites::COLLIE.suites();

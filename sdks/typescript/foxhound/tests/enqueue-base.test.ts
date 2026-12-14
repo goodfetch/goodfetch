@@ -37,7 +37,6 @@ describe("a relative enqueue on an Attached engine", { tags: ["hermetic"] }, () 
         });
         handled.push(String(values["id"]));
       });
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env, settings: served(provingGround) });
 
       const run = await foxhound.startCrawl(crawl, {

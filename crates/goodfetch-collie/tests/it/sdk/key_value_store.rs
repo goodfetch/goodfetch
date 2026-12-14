@@ -56,8 +56,8 @@ fn refused(details: &ValueInvalidDetails) -> (&str, Refused, ValueInvalidReason,
     )
 }
 
-/// Covers: story:6-28, story:6-31, operation:key_value_store.get,
-/// operation:key_value_store.delete
+/// Covers: `story:6-28`, `story:6-31`, `operation:key_value_store.get`,
+/// `operation:key_value_store.delete`
 #[test]
 fn get_answers_none_for_an_absent_key_a_set_value_and_delete_whether_the_key_existed() {
     let mut case = ClientCaseRun::start(
@@ -90,7 +90,7 @@ fn get_answers_none_for_an_absent_key_a_set_value_and_delete_whether_the_key_exi
     });
 }
 
-/// Covers: story:6-29, operation:key_value_store.set, error:value_invalid
+/// Covers: `story:6-29`, `operation:key_value_store.set`, `error:value_invalid`
 #[test]
 fn a_null_value_is_refused_naming_delete() {
     let mut case = ClientCaseRun::start(
@@ -123,8 +123,8 @@ fn a_null_value_is_refused_naming_delete() {
     case.check("nothing was stored", || assert_eq!(after, None));
 }
 
-/// Covers: story:6-30, operation:key_value_store.get_bytes,
-/// operation:key_value_store.set_bytes
+/// Covers: `story:6-30`, `operation:key_value_store.get_bytes`,
+/// `operation:key_value_store.set_bytes`
 #[test]
 fn get_bytes_answers_the_bytes_and_content_type_set_bytes_stored() {
     let mut case = ClientCaseRun::start(
@@ -156,7 +156,7 @@ fn get_bytes_answers_the_bytes_and_content_type_set_bytes_stored() {
     );
 }
 
-/// Covers: story:6-30, error:value_invalid
+/// Covers: `story:6-30`, `error:value_invalid`
 #[test]
 fn neither_reader_answers_the_other_type() {
     let mut case = ClientCaseRun::start(
@@ -215,7 +215,7 @@ struct Draft {
 /// A value comes back in the program's type, and one that is not JSON, that
 /// its type does not read back as given, or that the type it is read with
 /// does not read, is refused, the stored value unchanged.
-/// Covers: story:11-66, story:11-68, story:11-69, error:value_invalid
+/// Covers: `story:11-66`, `story:11-68`, `story:11-69`, `error:value_invalid`
 #[test]
 fn a_type_reads_its_value_back_and_what_it_does_not_read_is_refused() {
     let mut case = ClientCaseRun::start(
@@ -295,7 +295,7 @@ fn a_type_reads_its_value_back_and_what_it_does_not_read_is_refused() {
 
 /// Non-JSON values are refused before sending, naming their JSON Pointer path,
 /// while `__proto__` and `constructor` keys cross untouched (ADR 0082).
-/// Covers: story:11-68, error:value_invalid
+/// Covers: `story:11-68`, `error:value_invalid`
 #[test]
 fn non_json_values_are_refused_before_sending_and_proto_keys_cross() {
     let mut case = ClientCaseRun::start(
@@ -340,7 +340,7 @@ fn non_json_values_are_refused_before_sending_and_proto_keys_cross() {
 }
 
 /// A store's calls are its Run's, so a closed Run's fail with `closed`.
-/// Covers: story:11-17
+/// Covers: `story:11-17`
 #[test]
 fn the_store_of_a_closed_run_is_closed() {
     let env = TestEnv::new();
@@ -361,7 +361,7 @@ fn the_store_of_a_closed_run_is_closed() {
 }
 
 /// A program without async uses the same store.
-/// Covers: story:6-28, story:6-30
+/// Covers: `story:6-28`, `story:6-30`
 #[test]
 fn a_program_without_async_reads_and_writes_the_store() {
     let env = TestEnv::new();

@@ -10,10 +10,6 @@
     clippy::disallowed_methods,
     reason = "a test reads the files its commands write"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
@@ -110,7 +106,7 @@ fn exports_kept(env: &TestEnv, run_id: &str) -> bool {
 /// fetches its file by the Export's handle: the file it writes is the
 /// Export's size and SHA-256, and holds the run's one Record.
 ///
-/// Covers: story:12-213, command:run.export
+/// Covers: `story:12-213`, `command:run.export`
 #[test]
 fn an_export_starts_from_the_command_line_in_each_format_and_is_fetched_by_handle() {
     let env = TestEnv::new();
@@ -153,7 +149,7 @@ fn an_export_starts_from_the_command_line_in_each_format_and_is_fetched_by_handl
 /// so a page of the Dataset, `run records` and a search all find none, and
 /// the run's kept Exports go with them; a no erases nothing.
 ///
-/// Covers: story:12-214, command:dataset.erase
+/// Covers: `story:12-214`, `command:dataset.erase`
 #[rstest::rstest]
 #[case::answered_yes("y", [0, 0, 0], false)]
 #[case::answered_no("n", [1, 1, 1], true)]
@@ -241,7 +237,7 @@ fn refusal(output: &CliOutput, json: bool) -> (Value, Value, String) {
 /// `person_required`, not retryable, and exits `4` before any engine call,
 /// its `fix` naming the interactive command; the Dataset keeps its Record.
 ///
-/// Covers: story:12-214, command:dataset.erase, exit:refused
+/// Covers: `story:12-214`, `command:dataset.erase`, `exit:refused`
 #[test]
 fn erasing_a_dataset_is_refused_where_no_person_answers() {
     let env = TestEnv::new();
@@ -323,7 +319,7 @@ fn erase(run_id: &str, dataset: &str) -> Value {
 /// `run_not_found` and `dataset_unknown`, and on the ended run by erasing
 /// every Record, which a later read finds gone.
 ///
-/// Covers: story:12-214, operation:dataset.erase, error:person_required, error:run_live, error:run_not_found, error:dataset_unknown
+/// Covers: `story:12-214`, `operation:dataset.erase`, `error:person_required`, `error:run_live`, `error:run_not_found`, `error:dataset_unknown`
 #[test]
 fn dataset_erase_is_refused_to_every_surface_but_a_persons() {
     let env = TestEnv::new();
@@ -437,7 +433,7 @@ fn dataset_erase_is_refused_to_every_surface_but_a_persons() {
 /// matching Records, deletes kept Exports and records a `run_data_erased`
 /// Audit log entry (ADR 0016; ticket 694).
 ///
-/// Covers: story:4-120, command:run.erase, exit:refused
+/// Covers: `story:4-120`, `command:run.erase`, `exit:refused`
 #[test]
 fn run_erase_cli_prompt_applies_at_terminal_and_refuses_non_person_calls() {
     let env = TestEnv::new();

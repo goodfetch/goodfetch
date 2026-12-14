@@ -4,10 +4,6 @@
 //! `partition_handoff`, and `seeds` so T2 `hermetic` stays fast while T3 keeps
 //! full coverage).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "synchronous integration tests inspect files, SQLite state, tmpfs mounts, and Proving ground observations"
 )]
@@ -58,7 +54,7 @@ const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 /// and the Run is `unverified`, naming the count. The agenda's 100 months,
 /// one short of it, close nothing, and the Run is `complete`.
 ///
-/// Covers: story:6-216, story:6-310, operation:crawl_request.enqueue
+/// Covers: `story:6-216`, `story:6-310`, `operation:crawl_request.enqueue`
 #[test]
 fn a_calendar_trap_closes_after_a_hundred_months_and_leaves_the_run_unverified() {
     let no_delay = json!({ "politeness": { "domain": { "delay": 0 } } });
@@ -143,7 +139,7 @@ fn a_calendar_trap_closes_after_a_hundred_months_and_leaves_the_run_unverified()
 /// write leaving at most a hidden temporary file; the same Export made there
 /// has the same SHA-256.
 ///
-/// Covers: story:6-280, operation:run.export, operation:export.save_as
+/// Covers: `story:6-280`, `operation:run.export`, `operation:export.save_as`
 #[test]
 fn an_export_answered_is_whole_after_the_engine_is_killed_during_the_next_call() {
     let env = TestEnv::new();
@@ -222,7 +218,7 @@ fn crawled_on_a_tmpfs((env, site): (&TestEnv, &Site), settings: &str, run_id: &s
 /// Run's folder, and leaves no unfinished file there, hidden or not; once
 /// space is freed the same call writes the Export.
 ///
-/// Covers: story:6-280, operation:run.export, error:file_write_failed
+/// Covers: `story:6-280`, `operation:run.export`, `error:file_write_failed`
 #[cfg(target_os = "linux")]
 #[test]
 fn a_write_the_full_filesystem_refuses_fails_with_file_write_failed_and_leaves_no_file() {
@@ -279,7 +275,7 @@ fn a_write_the_full_filesystem_refuses_fails_with_file_write_failed_and_leaves_n
 /// reason `storage_full`, before writing a byte: the Run's folder holds no
 /// Exports folder at all (ADR 0122).
 ///
-/// Covers: story:6-280, operation:run.export, error:file_write_failed, setting:storage.critical_free
+/// Covers: `story:6-280`, `operation:run.export`, `error:file_write_failed`, `setting:storage.critical_free`
 #[cfg(target_os = "linux")]
 #[test]
 fn an_export_at_the_critical_storage_level_fails_before_writing() {
@@ -388,7 +384,7 @@ fn log_in_and_plant_storage(
 /// Dataset as JSON, JSONL and CSV; searching every Export finds zero canary
 /// leaks.
 ///
-/// Covers: story:4-114, operation:run.export, operation:export.save_as
+/// Covers: `story:4-114`, `operation:run.export`, `operation:export.save_as`
 #[test]
 fn an_export_of_a_logged_in_crawl_carries_no_session_cookie_or_storage() {
     let env = TestEnv::new();
@@ -497,7 +493,7 @@ const OUTCOMES_PAGES: u64 = 200;
 /// outcomes, fill its socket many times over.
 const STALLED_READS: usize = 64;
 
-/// Covers: story:3-149, operation:run.outcomes
+/// Covers: `story:3-149`, `operation:run.outcomes`
 #[test]
 fn a_reader_that_stalls_does_not_hold_back_a_crawl_of_the_proving_ground() {
     let env = TestEnv::new();
@@ -606,7 +602,7 @@ fn runs(flying: &[(String, String)]) -> Vec<String> {
 /// waits; once the first gives them back, they go to each crawl in turn,
 /// and once the first is done, both to the second.
 ///
-/// Covers: story:3-55
+/// Covers: `story:3-55`
 #[test]
 fn two_crawls_take_the_governors_http_admissions_in_turn() {
     let env = TestEnv::new();
@@ -671,10 +667,10 @@ fn two_crawls_take_the_governors_http_admissions_in_turn() {
 /// reserves each send, and each send and latency it notes hold the next
 /// (#2171).
 ///
-/// Covers: story:6-247, setting:politeness.domain.adaptive_delay, setting:politeness.backoff.max, format:politeness-file
+/// Covers: `story:6-247`, `setting:politeness.domain.adaptive_delay`, `setting:politeness.backoff.max`, `format:politeness-file`
 #[rstest]
 #[case::shared("shared")]
-/// Covers: setting:politeness.sharing
+/// Covers: `setting:politeness.sharing`
 #[case::the_runs_own("run")]
 fn the_adaptive_delay_lengthens_as_the_host_slows_within_the_delay_and_the_backoff_max(
     #[case] sharing: &str,
@@ -739,7 +735,7 @@ fn wait_for_observations(proving_ground: &ProvingGround, min_count: usize) {
 ///   `finished` (never `stopped` or `incomplete`), and
 /// - all three sites produce their Dataset records.
 ///
-/// Covers: story:3-118
+/// Covers: `story:3-118`
 #[test]
 fn membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches() {
     let lead = TestEnv::new();
@@ -1073,7 +1069,7 @@ fn resident_bytes(env: &TestEnv, pid: u32) -> Option<u64> {
 /// covers it beside the credits' share, where the default 64 MiB budget
 /// alone would fill the bound.
 ///
-/// Covers: story:6-209, operation:run.add_seeds
+/// Covers: `story:6-209`, `operation:run.add_seeds`
 #[test]
 fn a_million_seeds_stream_through_add_seeds_with_the_engines_memory_bounded_by_its_credits() {
     let env = TestEnv::new();

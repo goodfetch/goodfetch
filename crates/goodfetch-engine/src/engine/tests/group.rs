@@ -17,7 +17,7 @@ async fn called(client: &mut Client, id: i64, method: &str) -> Value {
     owed(client).await.expect("the engine answers the call")
 }
 
-/// Covers: operation:group.init, error:group_exists
+/// Covers: `operation:group.init`, `error:group_exists`
 #[test]
 fn group_init_forms_one_group_at_lead_epoch_one_and_refuses_a_second() {
     let env = TestEnv::new();
@@ -36,7 +36,7 @@ fn group_init_forms_one_group_at_lead_epoch_one_and_refuses_a_second() {
     assert_eq!(again["error"]["data"]["code"], json!("group_exists"));
 }
 
-/// Covers: error:not_lead_daemon
+/// Covers: `error:not_lead_daemon`
 #[test]
 fn group_token_is_refused_before_a_group_is_formed() {
     let env = TestEnv::new();
@@ -50,7 +50,7 @@ fn group_token_is_refused_before_a_group_is_formed() {
     assert_eq!(refused["error"]["data"]["code"], json!("not_lead_daemon"));
 }
 
-/// Covers: operation:group.token
+/// Covers: `operation:group.token`
 #[test]
 fn group_token_mints_a_thirty_minute_token_for_the_groups_authority() {
     let env = TestEnv::new();

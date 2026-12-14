@@ -16,10 +16,6 @@
 //! Each crawl's Label samples one request (`fetch.sample.count: 1`) on a
 //! page the tiers serve alike, so its later requests run on `http` under
 //! `auto`, not as samples, whose browser run would hide the move.
-#![expect(
-    clippy::doc_markdown,
-    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
-)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, TestEnv};
@@ -121,7 +117,7 @@ fn fetched(proving_ground: &ProvingGround, path: &str) -> usize {
 /// requests reached the page: the HTTP tier's and the browser's), and the
 /// domain's next request starts on the browser.
 ///
-/// Covers: story:8-209
+/// Covers: `story:8-209`
 #[test]
 fn a_challenge_met_over_http_moves_its_request_to_the_browser_and_its_domain_starts_there() {
     let env = TestEnv::new();
@@ -189,7 +185,7 @@ fn a_challenge_met_over_http_moves_its_request_to_the_browser_and_its_domain_sta
 /// request `blocked` with its cause, and nothing moves it: the browser
 /// never loads it, and the domain's next request stays on `http`.
 ///
-/// Covers: story:8-210
+/// Covers: `story:8-210`
 #[test]
 fn a_challenge_under_a_forced_http_tier_ends_its_request_blocked_and_never_moves_it() {
     let env = TestEnv::new();
@@ -251,12 +247,8 @@ fn a_challenge_under_a_forced_http_tier_ends_its_request_blocked_and_never_moves
 /// handler is given it as the page it is, and its request succeeds, fetched
 /// once (ADR 0138).
 ///
-/// Covers: story:8-210, setting:fetch.block_classification
+/// Covers: `story:8-210`, `setting:fetch.block_classification`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn with_block_classification_off_a_challenge_page_is_handled_as_it_is() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -310,12 +302,8 @@ fn with_block_classification_off_a_challenge_page_is_handled_as_it_is() {
 /// short-circuit on a non-consent Challenge block: the forced `http` tier
 /// still serves the page to its handler and the request succeeds.
 ///
-/// Covers: story:8-210, setting:fetch.block_classification
+/// Covers: `story:8-210`, `setting:fetch.block_classification`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn with_block_classification_off_forced_probe_does_not_block_a_challenge_page() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -365,7 +353,7 @@ fn with_block_classification_off_forced_probe_does_not_block_a_challenge_page() 
 /// browser, in the same Session, where its page passes, and the domain's
 /// next request starts on the browser.
 ///
-/// Covers: story:8-216, story:8-209
+/// Covers: `story:8-216`, `story:8-209`
 #[test]
 fn a_challenge_the_programs_code_names_moves_its_request_to_the_browser_as_a_detected_one_does() {
     let env = TestEnv::new();
@@ -434,7 +422,7 @@ fn a_challenge_the_programs_code_names_moves_its_request_to_the_browser_as_a_det
 /// HTTP run discarded, and the domain's next request starts on the browser
 /// (spec #600; #1130).
 ///
-/// Covers: story:8-209, operation:page.goto
+/// Covers: `story:8-209`, `operation:page.goto`
 #[test]
 fn a_challenge_a_handlers_goto_meets_over_http_moves_its_request_to_the_browser() {
     let env = TestEnv::new();
@@ -505,7 +493,7 @@ fn a_challenge_a_handlers_goto_meets_over_http_moves_its_request_to_the_browser(
 /// the Challenge's cause, and a handler that lets it escape ends its
 /// request `blocked`, never moved: the browser never loads the page.
 ///
-/// Covers: story:8-210, error:blocked, operation:page.goto
+/// Covers: `story:8-210`, `error:blocked`, `operation:page.goto`
 #[test]
 fn a_challenge_a_handlers_goto_meets_under_a_forced_http_tier_raises_blocked() {
     let env = TestEnv::new();
@@ -598,12 +586,8 @@ fn seen_marked(handle: &Value) -> (String, Value, Value) {
 /// (#2416). Two Sessions at a time make the transport's second request
 /// reuse the Session its first one's answer set the cookie in.
 ///
-/// Covers: story:8-209, setting:fetch.http_from, operation:page.evaluate
+/// Covers: `story:8-209`, `setting:fetch.http_from`, `operation:page.evaluate`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn under_transport_a_call_only_the_browser_serves_runs_again_in_a_browser_session() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -698,11 +682,7 @@ fn under_transport_a_call_only_the_browser_serves_runs_again_in_a_browser_sessio
 /// takes that place: with one place in the engine, the sample's page gave
 /// it back, and the escalated request runs on it (#2178).
 ///
-/// Covers: story:8-216, story:8-209, setting:fetch.http_from, setting:governor.browser_page.ceiling
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `story:8-216`, `story:8-209`, `setting:fetch.http_from`, `setting:governor.browser_page.ceiling`
 #[rstest]
 #[case::with_the_default_places(None)]
 #[case::with_one_place(Some(1))]
@@ -784,7 +764,7 @@ fn under_transport_a_challenge_moves_its_request_to_a_browser_session(#[case] pl
 /// Frontier nothing: pending pages on the Label are not merged on the
 /// discarded lesson (issue 1775).
 ///
-/// Covers: story:6-216, setting:fetch.tier, setting:run_state.batch.per_attempt
+/// Covers: `story:6-216`, `setting:fetch.tier`, `setting:run_state.batch.per_attempt`
 #[test]
 fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
     let env = TestEnv::new();
@@ -886,7 +866,7 @@ fn a_discarded_escalated_http_run_teaches_the_frontier_nothing() {
     );
 }
 
-/// Covers: story:8-240
+/// Covers: `story:8-240`
 #[rstest::rstest]
 #[case::base_trial_due(
     goodfetch_session_pool::escalation::State::Base,

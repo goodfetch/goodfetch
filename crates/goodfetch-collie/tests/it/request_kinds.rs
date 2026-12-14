@@ -11,10 +11,6 @@
 //! table's runner for these kinds (ADR 0067) makes each kind's requests to
 //! the table's hosts from one page.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests poll the Proving ground and read the Run trace on their own thread, never an async worker"
 )]
@@ -382,7 +378,7 @@ fn assert_refused_and_recorded(attempts: &Attempts, exact_one: bool) {
     }
 }
 
-/// Covers: story:4-1, error:egress_refused, operation:page.goto
+/// Covers: `story:4-1`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn a_navigation_the_page_sends_itself_to_a_refused_host_is_refused() {
     let attempts = attempt(PAGES, kind_page("navigation"), reached_target("navigation"));
@@ -396,7 +392,7 @@ fn a_navigation_the_page_sends_itself_to_a_refused_host_is_refused() {
 /// `rule: "domain_policy"`, and sends no UDP a policy could not judge
 /// (ticket 2366).
 ///
-/// Covers: story:4-1, error:egress_refused, operation:page.goto
+/// Covers: `story:4-1`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn a_webrtc_connection_to_a_refused_host_reaches_nothing() {
     let attempts = attempt(PAGES, kind_page("webrtc"), target_connections);
@@ -411,14 +407,14 @@ fn a_webrtc_connection_to_a_refused_host_reaches_nothing() {
 /// while the paired open Run reaches the Proving ground through that proxy
 /// (ticket 2366).
 ///
-/// Covers: story:4-1, error:egress_refused, setting:proxy.server, operation:run.new_session, operation:page.goto
+/// Covers: `story:4-1`, `error:egress_refused`, `setting:proxy.server`, `operation:run.new_session`, `operation:page.goto`
 #[cfg(unix)]
 #[rstest]
 #[case::http_websocket("http", "open", false, "websocket")]
 #[case::http_webrtc("http", "open", false, "webrtc")]
-/// Covers: setting:proxy.username, setting:proxy.password
+/// Covers: `setting:proxy.username`, `setting:proxy.password`
 #[case::socks5_websocket("socks5", "socks5", true, "websocket")]
-/// Covers: setting:proxy.username, setting:proxy.password
+/// Covers: `setting:proxy.username`, `setting:proxy.password`
 #[case::socks5_webrtc("socks5", "socks5", true, "webrtc")]
 fn a_session_with_its_own_proxy_holds_websocket_and_webrtc_to_the_domain_policy(
     #[case] scheme: &str,
@@ -534,7 +530,7 @@ fn reached_from(proving_ground: &ProvingGround, kind: &str, from: usize) -> (usi
 /// cases a kind never brings to the engine ([`Unjudged`]) reach nothing,
 /// with no refusal recorded.
 ///
-/// Covers: story:4-1, story:4-7, story:4-89, error:egress_refused, operation:page.goto
+/// Covers: `story:4-1`, `story:4-7`, `story:4-89`, `error:egress_refused`, `operation:page.goto`
 #[rstest]
 #[case::subresource("fetch", PAGES, Unjudged::Unspecified)]
 #[case::out_of_process_frame("frame", PAGES, Unjudged::Unparsed)]

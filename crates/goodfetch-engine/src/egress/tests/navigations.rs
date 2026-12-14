@@ -7,11 +7,7 @@
 //! everyone's; and every hop of a page's own requests to `file:` is
 //! refused.
 //!
-//! Covers: story:4-5, story:4-6, error:egress_refused
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:4-5`, `story:4-6`, `error:egress_refused`
 
 use goodfetch_protocol::egress::EgressRule;
 use rstest::rstest;

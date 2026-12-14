@@ -67,7 +67,7 @@ fn metered() -> (
 /// domain, admitted one at a time to a handler of concurrency 1, leave two,
 /// then one, then none queued, and the crawl that ended counts none.
 ///
-/// Covers: story:3-103
+/// Covers: `story:3-103`
 #[test]
 fn a_crawl_counts_the_work_items_its_domain_queues_hold() {
     let env = TestEnv::new();
@@ -106,7 +106,7 @@ fn a_crawl_counts_the_work_items_its_domain_queues_hold() {
 /// 2026-11-23): a hundred pages of one domain, admitted one at a time,
 /// leave 99 queued as the first is handled and 98 as the second is.
 ///
-/// Covers: story:3-103
+/// Covers: `story:3-103`
 #[test]
 fn a_crawl_counts_every_work_item_its_frontier_holds_past_its_domain_queue() {
     let env = TestEnv::new();
@@ -137,7 +137,7 @@ fn a_crawl_counts_every_work_item_its_frontier_holds_past_its_domain_queue() {
     assert_eq!(during.get(..2), Some(&[Some(99.0), Some(98.0)][..]));
 }
 
-/// Covers: story:3-103
+/// Covers: `story:3-103`
 #[test]
 fn a_crawl_counts_each_attempt_while_it_runs_and_each_retry() {
     let env = TestEnv::new();
@@ -285,7 +285,7 @@ fn pages_and_lease_reads(budget: u64) -> (usize, Option<f64>) {
 /// from its opening on, so its leases read nothing of the run file
 /// (#2169).
 ///
-/// Covers: setting:run_state.memory.budget
+/// Covers: `setting:run_state.memory.budget`
 #[test]
 fn within_the_memory_budget_a_crawls_leases_read_nothing_of_the_run_file() {
     let (pages, reads) = pages_and_lease_reads(64 << 20);
@@ -297,7 +297,7 @@ fn within_the_memory_budget_a_crawls_leases_read_nothing_of_the_run_file() {
 /// them from the run file, each read counted as `F3.lease_reads`, at most
 /// one read transaction a lease (ADR 0140's F3 contract past the budget).
 ///
-/// Covers: setting:run_state.memory.budget
+/// Covers: `setting:run_state.memory.budget`
 #[test]
 fn at_a_memory_budget_of_0_each_lease_reads_the_run_file_at_most_once() {
     let (pages, reads) = pages_and_lease_reads(0);
@@ -314,7 +314,7 @@ fn at_a_memory_budget_of_0_each_lease_reads_the_run_file_at_most_once() {
 /// (ADR 0142): five pages, three at a time, cost five round trips, counted
 /// as `F3.actor_round_trips`.
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn each_attempt_costs_the_run_states_actor_one_round_trip() {
     assert_eq!(pages_and_round_trips(&seeds(5), &json!([])), (5, Some(5.0)));
@@ -324,7 +324,7 @@ fn each_attempt_costs_the_run_states_actor_one_round_trip() {
 /// a crawl from one sitemap seed whose sitemap lists three pages handles
 /// the three and costs four round trips.
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn a_sitemap_attempt_costs_the_run_states_actor_one_round_trip() {
     assert_eq!(
@@ -346,7 +346,7 @@ fn sitemap_seed() -> Value {
 /// owner's decision of 2026-11-07 on #1546): each attempt costs two, a
 /// sitemap's too, though it runs no Hook.
 ///
-/// Covers: story:3-168, setting:politeness.domain.concurrency
+/// Covers: `story:3-168`, `setting:politeness.domain.concurrency`
 #[rstest]
 #[case::pages(seeds(5), (5, Some(10.0)))]
 #[case::sitemap(sitemap_seed(), (3, Some(8.0)))]
@@ -367,7 +367,7 @@ fn a_before_request_hook_costs_each_attempt_a_second_round_trip_for_its_permit(
 /// `F3.transactions.sitemap`, the row of the last admission that asked
 /// for one.
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn a_work_item_left_with_no_domain_key_is_keyed_once_its_crawl_is_idle_and_its_keys_write_counts() {
     let env = TestEnv::new();
@@ -469,7 +469,7 @@ fn in_flight_serializations(registry: &prometheus::Registry) -> Option<f64> {
 /// value of their crawl's progress serialize no request in flight: three
 /// pages, handled to the crawl's end, count none.
 ///
-/// Covers: story:3-162
+/// Covers: `story:3-162`
 #[test]
 fn attempts_whose_crawls_progress_no_reader_takes_serialize_no_request_in_flight() {
     let env = TestEnv::new();
@@ -506,7 +506,7 @@ fn attempts_whose_crawls_progress_no_reader_takes_serialize_no_request_in_flight
 /// `run.progress` events it publishes, and the three attempts of a crawl
 /// started after the cancellation serialize none.
 ///
-/// Covers: story:3-162, event:run.progress, operation:events.subscribe
+/// Covers: `story:3-162`, `event:run.progress`, `operation:events.subscribe`
 #[test]
 fn attempts_after_a_subscription_to_the_engines_events_ended_serialize_no_request_in_flight() {
     const SUBSCRIPTION: i64 = 1000;
@@ -585,7 +585,7 @@ fn attempts_after_a_subscription_to_the_engines_events_ended_serialize_no_reques
 /// `run.progress` read counts one more serialization, and its value lists
 /// that request.
 ///
-/// Covers: story:3-162, operation:run.progress
+/// Covers: `story:3-162`, `operation:run.progress`
 #[test]
 fn a_reader_that_takes_one_value_of_a_crawls_progress_serializes_its_requests_in_flight_once() {
     let env = TestEnv::new();
@@ -679,7 +679,7 @@ fn titles() -> [Value; 3] {
 /// pushes three Records from inside its attempt costs the writer as many
 /// jobs as a page whose handler pushes none, and commits all three.
 ///
-/// Covers: story:6-267, operation:crawl_request.push
+/// Covers: `story:6-267`, `operation:crawl_request.push`
 #[test]
 fn a_pushed_record_costs_the_run_states_writer_no_job_of_its_own() {
     let baseline = records_and_writer_jobs(|_| Reply::Records(Vec::new()));
@@ -769,7 +769,7 @@ fn memory_while_a_link_is_enqueued(level: &str, budget: u64) -> (Option<f64>, Op
 /// crawl opens and holds the link's: memory holds bytes, and no lookup
 /// reads the run file.
 ///
-/// Covers: setting:run_state.memory.budget
+/// Covers: `setting:run_state.memory.budget`
 #[test]
 fn within_the_memory_budget_memory_holds_the_visits_and_no_lookup_reads_the_run_file() {
     let (bytes, spilled) = memory_while_a_link_is_enqueued("batch", 64 << 20);
@@ -783,7 +783,7 @@ fn within_the_memory_budget_memory_holds_the_visits_and_no_lookup_reads_the_run_
 /// keeps no visit the file holds, so the link's duplicate check reads the
 /// run file and counts as a spilled lookup.
 ///
-/// Covers: setting:run_state.memory.budget, setting:run_state.durability
+/// Covers: `setting:run_state.memory.budget`, `setting:run_state.durability`
 #[rstest]
 #[case::batch("batch")]
 #[case::off("off")]
@@ -799,7 +799,7 @@ fn at_a_memory_budget_of_0_a_batching_level_reads_the_link_s_visit_from_the_run_
 /// memory holds no visit at all and every lookup reads the run file, as
 /// before ADR 0142, so neither gauge moves.
 ///
-/// Covers: setting:run_state.memory.budget, setting:run_state.durability
+/// Covers: `setting:run_state.memory.budget`, `setting:run_state.durability`
 #[rstest]
 #[case::full("full")]
 #[case::fast("fast")]

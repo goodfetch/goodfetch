@@ -142,7 +142,7 @@ impl AttachedRpc {
     }
 }
 
-/// Covers: story:5-109, row:V3-05, row:SA-08, command:browser-host
+/// Covers: `story:5-109`, `row:V3-05`, `row:SA-08`, `command:browser-host`
 #[test]
 #[expect(
     clippy::too_many_lines,

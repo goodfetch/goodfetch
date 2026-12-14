@@ -101,7 +101,7 @@ fn ids(served: &[ServingSession]) -> Vec<&str> {
     served.iter().map(|session| session.id.0.as_str()).collect()
 }
 
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[rstest]
 #[case::three_failed_page_checks(
     vec![Effect::PageCheckFailed, Effect::PageCheckFailed, Effect::PageCheckFailed],
@@ -159,7 +159,7 @@ fn a_session_is_retired_once_its_error_score_reaches_the_maximum(
     assert_eq!(session.id.0, next);
 }
 
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[test]
 fn a_session_is_retired_after_its_uses() {
     let settings = PoolSettings { max_uses: 3, ..ONE };
@@ -183,7 +183,7 @@ fn a_session_is_retired_after_its_uses() {
     );
 }
 
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[rstest]
 #[case::just_before(Duration::from_millis(2_999_999), "session-1")]
 #[case::at_its_age(Duration::from_mins(50), "session-2")]
@@ -208,7 +208,7 @@ fn a_session_is_retired_at_its_age(#[case] later: Duration, #[case] next: &str) 
     assert_eq!(session.id.0, next);
 }
 
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[test]
 fn requests_rotate_across_the_sessions_open_once_the_pool_is_full() {
     let settings = PoolSettings {
@@ -317,7 +317,7 @@ fn a_draw_reusing_retires_no_session_to_make_room() {
     assert_eq!((reader, next.id), (None, browser.id));
 }
 
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[rstest]
 #[case::the_same_seed(7, true)]
 #[case::another_seed(8, false)]
@@ -352,7 +352,7 @@ fn which_session_serves_a_request_is_drawn_from_the_entropy_seed(
     assert_eq!(first == second, same);
 }
 
-/// Covers: story:6-251
+/// Covers: `story:6-251`
 #[rstest]
 #[case::ip_block(BlockCause::IpBlock, ProxyTier::Isp)]
 #[case::rate_limit(BlockCause::RateLimit, ProxyTier::Isp)]
@@ -393,7 +393,7 @@ fn a_block_that_escalates_retires_its_session_and_the_replacement_opens_at_its_t
     );
 }
 
-/// Covers: story:6-251
+/// Covers: `story:6-251`
 #[test]
 fn each_escalation_moves_its_domain_one_proxy_tier_up_to_the_top() {
     let mut pool = pool(1).with_ladder(Ladder::from_kinds(ProxyKind::ALL.to_vec()));
@@ -442,7 +442,7 @@ fn each_escalation_moves_its_domain_one_proxy_tier_up_to_the_top() {
 /// With no paid proxy pool configured (empty ladder), a 403 retires the
 /// Session and keeps the domain at `ProxyTier::None`, spending nothing.
 ///
-/// Covers: story:8-221
+/// Covers: `story:8-221`
 #[test]
 fn without_a_configured_proxy_ladder_a_block_retires_the_session_and_spends_nothing() {
     let mut pool = pool(1);
@@ -480,7 +480,7 @@ fn without_a_configured_proxy_ladder_a_block_retires_the_session_and_spends_noth
 /// late row (`block_on_retired_session`): it does not double-escalate the
 /// domain.
 ///
-/// Covers: story:8-240
+/// Covers: `story:8-240`
 #[test]
 fn a_late_block_on_a_block_retired_session_does_not_double_escalate() {
     let settings = PoolSettings {
@@ -546,7 +546,7 @@ fn a_late_block_on_a_block_retired_session_does_not_double_escalate() {
 /// (#2419), retires that Session and leaves its domain's proxy tier where
 /// it was; a browser Session refused after it moves the domain up.
 ///
-/// Covers: story:6-251
+/// Covers: `story:6-251`
 #[test]
 fn a_refused_transport_retires_its_session_without_moving_the_proxy_tier() {
     let mut pool = pool(1).with_ladder(Ladder::from_kinds(ProxyKind::ALL.to_vec()));
@@ -596,7 +596,7 @@ fn a_refused_transport_retires_its_session_without_moving_the_proxy_tier() {
     );
 }
 
-/// Covers: story:6-251
+/// Covers: `story:6-251`
 #[rstest]
 #[case::payment_required(BlockCause::PaymentRequired)]
 #[case::consent_required(BlockCause::ConsentRequired)]
@@ -633,7 +633,7 @@ fn a_block_that_never_rotates_leaves_its_session_serving(#[case] cause: BlockCau
     assert_eq!(next, serving("session-1", ProxyTier::None, false));
 }
 
-/// Covers: story:6-251
+/// Covers: `story:6-251`
 #[test]
 fn a_block_on_a_session_already_retired_still_moves_its_domain_up() {
     let settings = PoolSettings { max_uses: 1, ..ONE };
@@ -671,7 +671,7 @@ fn a_block_on_a_session_already_retired_still_moves_its_domain_up() {
     assert_eq!(next, serving("session-3", ProxyTier::Isp, false));
 }
 
-/// Covers: story:6-255
+/// Covers: `story:6-255`
 #[test]
 fn a_pool_read_again_from_run_state_keeps_its_sessions_and_revalidates_each_on_its_first_page() {
     let settings = PoolSettings { max_size: 2, ..ONE };
@@ -751,7 +751,7 @@ fn label(name: &str) -> PoolKey {
     PoolKey::Label(name.to_owned())
 }
 
-/// Covers: story:5-136
+/// Covers: `story:5-136`
 #[test]
 fn a_labels_own_pool_keeps_its_sessions_apart_from_the_runs() {
     let mut pool = pool(1);
@@ -806,7 +806,7 @@ fn a_labels_own_pool_keeps_its_sessions_apart_from_the_runs() {
     );
 }
 
-/// Covers: story:5-138
+/// Covers: `story:5-138`
 #[rstest]
 #[case::the_runs_pool(PoolKey::Run, "session-2")]
 #[case::a_labels_pool(label("account"), "account.session-2")]
@@ -829,7 +829,7 @@ fn a_block_on_a_pools_session_retires_it_and_the_replacement_is_a_new_session(
     assert_eq!(next, serving(replacement, ProxyTier::Isp, false));
 }
 
-/// Covers: story:5-138
+/// Covers: `story:5-138`
 #[rstest]
 #[case::challenge(BlockCause::Challenge, true)]
 #[case::captcha(BlockCause::Captcha, true)]
@@ -855,7 +855,7 @@ fn a_challenge_moves_its_domain_to_the_browser_tier(
     assert_eq!(moved, (browser, false));
 }
 
-/// Covers: story:5-138
+/// Covers: `story:5-138`
 #[test]
 fn a_retired_session_closes_once_no_attempt_holds_it() {
     let mut pool = pool(1);
@@ -898,7 +898,7 @@ fn a_retired_session_closes_once_no_attempt_holds_it() {
     );
 }
 
-/// Covers: story:5-136, story:5-138
+/// Covers: `story:5-136`, `story:5-138`
 #[test]
 fn the_pools_read_again_from_run_state_keep_each_labels_sessions_and_the_browser_tier() {
     let file = run_file();
@@ -1033,7 +1033,7 @@ fn served(pool: &mut SessionPool, domain: &str, effect: Effect) -> [u8; 4] {
 /// every /30 blocked on its domain during the run, where round robin
 /// would have gone back into one; another domain keeps round robin.
 ///
-/// Covers: story:4-109
+/// Covers: `story:4-109`
 #[rstest]
 #[case::ip_block(BlockCause::IpBlock)]
 #[case::rate_limit(BlockCause::RateLimit)]
@@ -1070,7 +1070,7 @@ fn a_replacement_after_a_block_takes_an_address_outside_every_block_blocked_on_i
 /// With every block blocked on the domain, the replacement rotates within
 /// a block, and the pool says which Session did, for the Run report.
 ///
-/// Covers: story:4-109
+/// Covers: `story:4-109`
 #[test]
 fn with_every_block_blocked_a_replacement_rotates_within_a_block_and_says_so() {
     let mut pool = pool(1).with_local_addresses(local(&[[127, 0, 0, 2], [127, 0, 0, 4]], false));
@@ -1097,7 +1097,7 @@ fn with_every_block_blocked_a_replacement_rotates_within_a_block_and_says_so() {
 /// With a proxy, whose exit rotates instead (ADR 0021), the replacement
 /// keeps the local address of the Session the block retired.
 ///
-/// Covers: story:4-109
+/// Covers: `story:4-109`
 #[test]
 fn with_a_proxy_the_replacement_keeps_the_retired_sessions_address() {
     let mut pool = pool(1).with_local_addresses(local(&[[127, 0, 0, 2], [127, 0, 0, 4]], true));
@@ -1117,7 +1117,7 @@ fn with_a_proxy_the_replacement_keeps_the_retired_sessions_address() {
 /// A pool read again from run state keeps each Session's address and the
 /// blocks blocked on each domain.
 ///
-/// Covers: story:4-109
+/// Covers: `story:4-109`
 #[test]
 fn a_pool_read_again_from_run_state_keeps_its_addresses_and_blocked_blocks() {
     let addresses = [[127, 0, 0, 2], [127, 0, 0, 3], [127, 0, 0, 4]];
@@ -1153,7 +1153,7 @@ fn a_pool_read_again_from_run_state_keeps_its_addresses_and_blocked_blocks() {
 /// domain: the replacement for the domain skips the address round robin
 /// would give it there.
 ///
-/// Covers: story:4-109
+/// Covers: `story:4-109`
 #[test]
 fn a_block_met_after_its_session_was_retired_still_blocks_its_block() {
     let settings = PoolSettings {
@@ -1219,7 +1219,7 @@ fn clients_by_session(
 /// request from its own HTTP transport never serves one its browser sends,
 /// and the reverse, whichever client the pool met first.
 ///
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[rstest]
 #[case::the_transport_first(SendsFrom::Transport, SendsFrom::Browser)]
 #[case::the_browser_first(SendsFrom::Browser, SendsFrom::Transport)]
@@ -1262,7 +1262,7 @@ fn stored_sessions(file: &Connection) -> Vec<(i64, String, Option<String>)> {
 /// client: a pool full of one kind retires one of its Sessions to open
 /// one of the other, recorded as `pool_full`.
 ///
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[test]
 fn the_pools_size_bounds_both_clients_together_and_a_full_pool_makes_room_for_the_other() {
     let file = run_file();
@@ -1310,7 +1310,7 @@ fn the_pools_size_bounds_both_clients_together_and_a_full_pool_makes_room_for_th
 /// With room for both, a pool keeps a Session of each client open, and
 /// each request goes to the one of its own client.
 ///
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[test]
 fn a_pool_with_room_for_both_keeps_one_session_of_each_client() {
     let settings = PoolSettings { max_size: 2, ..ONE };
@@ -1332,7 +1332,7 @@ fn a_pool_with_room_for_both_keeps_one_session_of_each_client() {
 
 /// A resumed crawl's Sessions come back with the client they had.
 ///
-/// Covers: story:6-255
+/// Covers: `story:6-255`
 #[test]
 fn a_sessions_client_reads_back_from_the_run_file_after_a_resume() {
     let settings = PoolSettings { max_size: 2, ..ONE };
@@ -1384,7 +1384,7 @@ fn a_sessions_client_reads_back_from_the_run_file_after_a_resume() {
 /// A run file whose pool table predates the Sessions' client is not
 /// resumed: opening its pool says why and what to do.
 ///
-/// Covers: story:6-255
+/// Covers: `story:6-255`
 #[test]
 fn a_run_file_whose_pool_table_predates_the_sessions_client_is_not_resumed() {
     let file = Connection::open_in_memory().unwrap();
@@ -1418,11 +1418,7 @@ fn a_run_file_whose_pool_table_predates_the_sessions_client_is_not_resumed() {
 /// next trial; `escalation.trial_interval: null` (`None`) runs no trial
 /// (#1141).
 ///
-/// Covers: story:8-220, setting:escalation.trial_interval
-#[expect(
-    clippy::doc_markdown,
-    reason = "Covers: line follows ADR 0072 syntax without backticks"
-)]
+/// Covers: `story:8-220`, `setting:escalation.trial_interval`
 #[test]
 fn periodic_trial_steps_down_on_success_stays_up_on_block_and_none_runs_no_trial() {
     let ladder = Ladder::from_kinds(vec![
@@ -1534,7 +1530,7 @@ fn periodic_trial_steps_down_on_success_stays_up_on_block_and_none_runs_no_trial
 /// With `escalation.trial_interval: null` (`None`), no periodic trial ever
 /// runs (#1141).
 ///
-/// Covers: story:8-220
+/// Covers: `story:8-220`
 #[test]
 fn trial_interval_none_runs_no_trial() {
     let ladder = Ladder::from_kinds(vec![
@@ -1580,7 +1576,7 @@ fn trial_interval_none_runs_no_trial() {
 /// fresh Session on the next draw; once the budget is spent, `should_re_admit`
 /// returns `false` (#1141).
 ///
-/// Covers: story:8-222
+/// Covers: `story:8-222`
 #[test]
 fn rotation_within_a_provider_retires_and_opens_a_fresh_session_until_budget_is_spent() {
     let ladder = Ladder::build(
@@ -1636,7 +1632,7 @@ fn rotation_within_a_provider_retires_and_opens_a_fresh_session_until_budget_is_
 /// `payment_required`, `consent_required`, `decoy` and a Wall allowance
 /// refetch's refusal never escalate, rotate or retire the Session (#1145).
 ///
-/// Covers: story:8-223
+/// Covers: `story:8-223`
 #[rstest]
 #[case::payment_required(Effect::Blocked(BlockCause::PaymentRequired))]
 #[case::consent_required(Effect::Blocked(BlockCause::ConsentRequired))]
@@ -1695,7 +1691,7 @@ fn the_four_stopping_causes_never_escalate_rotate_or_retire(#[case] effect: Effe
 /// `session.pool.sources` rotation, skipping transport-only Sessions and
 /// preserving ordinals across run-state reopen (#1081).
 ///
-/// Covers: story:6-252
+/// Covers: `story:6-252`
 #[test]
 fn source_ordinal_counts_only_browser_sessions_and_survives_resume() {
     let file = run_file();
@@ -1761,7 +1757,7 @@ fn source_ordinal_counts_only_browser_sessions_and_survives_resume() {
 /// `PoolFull` (even when a transport site-file reader opens under `max_size: 1`),
 /// while non-exempt pools in the same crawl still rotate, retire, and escalate.
 ///
-/// Covers: story:6-254
+/// Covers: `story:6-254`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1898,7 +1894,7 @@ fn exempt_pool_never_rotates_retires_or_escalates_while_other_pools_still_rotate
 /// so the next draw opens a fresh replacement, while an exempt Session never
 /// retires (ADR 0006, ADR 0056; #2393).
 ///
-/// Covers: story:6-255
+/// Covers: `story:6-255`
 #[test]
 fn logged_out_retires_non_exempt_session_and_opens_replacement_while_exempt_stays_open() {
     use std::collections::BTreeSet;

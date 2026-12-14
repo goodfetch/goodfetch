@@ -517,7 +517,7 @@ impl Fixture {
 /// through the provider the crate's contribution builds for the Run, is
 /// held for the run and is in no output; a secret the service does not
 /// hold is `missing`.
-/// Covers: story:4-50, setting:secret_providers.aws_sm.region, setting:secret_providers.aws_sm.endpoint, setting:secret_providers.gcp_sm.endpoint, setting:secret_providers.azure_kv.endpoint, setting:secret_providers.azure_kv.authority
+/// Covers: `story:4-50`, `setting:secret_providers.aws_sm.region`, `setting:secret_providers.aws_sm.endpoint`, `setting:secret_providers.gcp_sm.endpoint`, `setting:secret_providers.azure_kv.endpoint`, `setting:secret_providers.azure_kv.authority`
 #[rstest]
 #[case::aws_secrets_manager(Cloud::Aws)]
 #[case::gcp_secret_manager(Cloud::Gcp)]
@@ -590,7 +590,7 @@ fn no_other_program_can_take_the_unreachable_services_address() {
 /// A denied access, refused credentials and an unreachable service are
 /// each `secret_unavailable`, `provider_failed`, the message naming the
 /// reference, the service and the failure, never a value.
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[rstest]
 fn a_denied_refused_or_unreachable_cloud_fails_naming_it_and_no_value(
     #[values(Cloud::Aws, Cloud::Gcp, Cloud::Azure)] cloud: Cloud,
@@ -656,7 +656,7 @@ fn a_denied_refused_or_unreachable_cloud_fails_naming_it_and_no_value(
 /// endpoint, so on loopback it is reached by default, and under an Operator
 /// policy that sets `egress.no_private_endpoints` it is refused before any
 /// request, the failure naming the setting and no value.
-/// Covers: story:4-50, setting:egress.no_private_endpoints
+/// Covers: `story:4-50`, `setting:egress.no_private_endpoints`
 #[rstest]
 fn each_cloud_endpoint_is_refused_on_loopback_only_under_no_private_endpoints(
     #[values(Cloud::Aws, Cloud::Gcp, Cloud::Azure)] cloud: Cloud,
@@ -700,7 +700,7 @@ fn each_cloud_endpoint_is_refused_on_loopback_only_under_no_private_endpoints(
 /// With no credentials in the engine's environment, or no AWS Region,
 /// each provider is `not_configured` before any request, its fix naming
 /// what to set.
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[rstest]
 #[case::aws_without_credentials(Cloud::Aws, None, "AWS_ACCESS_KEY_ID")]
 #[case::aws_without_a_region(Cloud::Aws, Some(json!({ "secret_providers": { "aws_sm": { "endpoint": "http://127.0.0.1:9" } } })), "secret_providers.aws_sm.region")]

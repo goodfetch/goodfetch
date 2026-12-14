@@ -119,7 +119,7 @@ fn served(label: &str, session: &str, tier: &str, cookies: &str) -> Served {
 /// set is in its own Session only, while the two Labels that set none
 /// share the Run's pool and its cookies.
 ///
-/// Covers: story:5-136, setting:session.source
+/// Covers: `story:5-136`, `setting:session.source`
 #[test]
 fn a_label_with_a_session_source_keeps_its_cookies_in_its_own_pool_and_labels_without_one_share_the_runs()
  {
@@ -167,7 +167,7 @@ fn a_label_with_a_session_source_keeps_its_cookies_in_its_own_pool_and_labels_wi
 /// `none`, whose browser context holds none of the cookies the blocked one
 /// held.
 ///
-/// Covers: story:5-138
+/// Covers: `story:5-138`
 #[test]
 fn a_blocked_pool_session_is_retired_and_its_replacement_is_a_new_session_without_its_cookies() {
     let env = TestEnv::new();
@@ -227,7 +227,7 @@ fn a_blocked_pool_session_is_retired_and_its_replacement_is_a_new_session_withou
 /// each Session ID the handlers are given goes with the requests of one
 /// Label only, though the pool holds one Session at a time.
 ///
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[test]
 fn each_pool_session_serves_one_client_when_a_forced_http_label_and_an_engine_label_mix() {
     let env = TestEnv::new();
@@ -327,7 +327,7 @@ fn import_saved_identity(engine: &mut Attached, id: &str, name: &str, cookie: &s
 /// (`#2422`), each newly opened browser Session draws from the next Saved
 /// identity in turn, spreading requests across both accounts.
 ///
-/// Covers: story:6-252, setting:session.pool.sources
+/// Covers: `story:6-252`, `setting:session.pool.sources`
 #[test]
 fn account_rotation_over_two_saved_identities_spreads_requests_across_both() {
     let env = TestEnv::new();
@@ -384,7 +384,7 @@ fn account_rotation_over_two_saved_identities_spreads_requests_across_both() {
 /// `session.pool.sources`) and an anonymous Label keeps them in separate
 /// pools so anonymous pages never receive the logged-in cookies (#1081).
 ///
-/// Covers: story:6-253, setting:session.pool.sources
+/// Covers: `story:6-253`, `setting:session.pool.sources`
 #[test]
 fn an_anonymous_label_and_a_logged_in_label_do_not_share_sessions() {
     let env = TestEnv::new();
@@ -599,7 +599,7 @@ fn crawl_answering_pauses(
 /// raises a Human pause — while a non-exempt Label in the same crawl still
 /// rotates and retires on block.
 ///
-/// Covers: story:6-254
+/// Covers: `story:6-254`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -707,7 +707,7 @@ fn profile_directory_session_is_never_rotated_and_raises_human_pause_while_other
 /// raises a Human pause — while a non-exempt Label in the same crawl still
 /// rotates and retires on block.
 ///
-/// Covers: story:6-254
+/// Covers: `story:6-254`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -817,7 +817,7 @@ fn borrowed_browser_session_is_never_rotated_and_raises_human_pause_while_other_
 /// browser and raises a `challenge_ladder` Human pause with zero rotation or
 /// retirement (ADR 0056).
 ///
-/// Covers: story:6-254
+/// Covers: `story:6-254`
 #[test]
 #[expect(
     clippy::disallowed_methods,

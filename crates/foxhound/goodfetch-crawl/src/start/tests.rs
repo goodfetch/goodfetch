@@ -10,10 +10,6 @@
     clippy::disallowed_methods,
     reason = "tests run on the test Clock and Entropy (ADR 0059); its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 mod admission;
 mod analysis_budget;
@@ -974,7 +970,7 @@ pub(super) async fn paused_after_its_first_page(
     }
 }
 
-/// Covers: story:3-41, operation:crawl.start, operation:run.finish
+/// Covers: `story:3-41`, `operation:crawl.start`, `operation:run.finish`
 #[test]
 fn a_crawls_seeds_reach_the_handler_and_their_records_commit_once() {
     let env = TestEnv::new();
@@ -1046,7 +1042,7 @@ fn a_crawls_seeds_reach_the_handler_and_their_records_commit_once() {
     );
 }
 
-/// Covers: story:3-41
+/// Covers: `story:3-41`
 #[test]
 fn a_handler_failure_that_is_retryable_is_tried_again_and_commits_once() {
     let env = TestEnv::new();
@@ -1089,7 +1085,7 @@ fn a_handler_failure_that_is_retryable_is_tried_again_and_commits_once() {
 /// A handler's own failure is a bug that fails the same way each time, so
 /// it is not retried by default (ADR 0093).
 ///
-/// Covers: error:handler_failed
+/// Covers: `error:handler_failed`
 #[test]
 fn a_handlers_own_failure_commits_nothing_and_is_not_retried() {
     let env = TestEnv::new();
@@ -1129,7 +1125,7 @@ fn a_handlers_own_failure_commits_nothing_and_is_not_retried() {
 /// A handler that never answers loses its lease; the work item is tried
 /// again, and the late answer of the lost attempt commits nothing.
 ///
-/// Covers: story:3-41
+/// Covers: `story:3-41`
 #[test]
 fn a_handler_that_never_answers_loses_its_lease_and_its_late_answer_commits_nothing() {
     let env = TestEnv::new();
@@ -1194,7 +1190,7 @@ fn a_handler_that_never_answers_loses_its_lease_and_its_late_answer_commits_noth
 /// `batch`, the default, whose claims reach the run file in batches, and at
 /// `full`, which writes each claim (#2174).
 ///
-/// Covers: story:3-40, story:3-41, error:lease_lost, setting:run_state.durability
+/// Covers: `story:3-40`, `story:3-41`, `error:lease_lost`, `setting:run_state.durability`
 #[rstest::rstest]
 fn a_late_commit_after_a_default_lease_ended_is_refused_and_the_retry_commits(
     #[values("batch", "full")] level: &str,
@@ -1294,7 +1290,7 @@ fn a_late_commit_after_a_default_lease_ended_is_refused_and_the_retry_commits(
 /// `handler_lost` once `crawl.retry.max`'s 2 retries are spent. The Error
 /// code is the work item's, never a reply's, so the run file shows it.
 ///
-/// Covers: error:handler_lost
+/// Covers: `error:handler_lost`
 #[test]
 fn a_handler_that_never_answers_any_attempt_fails_its_work_item_with_handler_lost() {
     let env = TestEnv::new();
@@ -1335,7 +1331,7 @@ fn a_handler_that_never_answers_any_attempt_fails_its_work_item_with_handler_los
 /// At each Durability level (ADR 0142), the file an abort leaves holds its
 /// work items pending, as a resume reads them.
 ///
-/// Covers: operation:run.abort, setting:run_state.durability
+/// Covers: `operation:run.abort`, `setting:run_state.durability`
 #[rstest::rstest]
 fn an_aborted_crawl_stops_incomplete_and_its_work_items_return_to_pending(
     #[values("batch", "full", "fast", "periodic", "off")] level: &str,
@@ -1394,8 +1390,8 @@ fn an_aborted_crawl_stops_incomplete_and_its_work_items_return_to_pending(
 /// Records are not in the file while the crawl runs, and its clean stop
 /// writes every one.
 ///
-/// Covers: setting:run_state.durability, setting:run_state.batch.pages,
-/// setting:run_state.batch.interval, setting:run_state.batch.bytes
+/// Covers: `setting:run_state.durability`, `setting:run_state.batch.pages`,
+/// `setting:run_state.batch.interval`, `setting:run_state.batch.bytes`
 #[test]
 fn a_crawl_at_off_with_no_threshold_writes_its_records_only_as_it_stops() {
     let env = TestEnv::new();
@@ -1450,7 +1446,7 @@ fn a_crawl_at_off_with_no_threshold_writes_its_records_only_as_it_stops() {
 /// `run_conflict` listing each difference, and one with the same inputs
 /// `run_in_use`, the crawl being live in this engine (ADR 0102).
 ///
-/// Covers: error:run_conflict, error:run_in_use, story:3-167
+/// Covers: `error:run_conflict`, `error:run_in_use`, `story:3-167`
 #[test]
 fn a_start_under_a_live_crawls_run_id_with_other_inputs_conflicts_and_one_with_the_same_is_in_use()
 {
@@ -1511,7 +1507,7 @@ fn a_start_under_a_live_crawls_run_id_with_other_inputs_conflicts_and_one_with_t
 /// The Run index lists the crawl as Foxhound's, with its tags, and the
 /// Run's own state records the Product it needs (ADR 0098).
 ///
-/// Covers: story:3-28
+/// Covers: `story:3-28`
 #[test]
 fn a_crawl_needs_foxhound_in_its_run_state_and_its_run_index_row() {
     let env = TestEnv::new();
@@ -1569,7 +1565,7 @@ fn a_crawl_needs_foxhound_in_its_run_state_and_its_run_index_row() {
 
 /// A crawl's own settings, the run layer, shape its attempts.
 ///
-/// Covers: story:3-86, setting:crawl.retry.max
+/// Covers: `story:3-86`, `setting:crawl.retry.max`
 #[test]
 fn a_crawls_settings_shape_its_attempts() {
     let env = TestEnv::new();
@@ -1614,7 +1610,7 @@ fn a_crawls_settings_shape_its_attempts() {
 /// retrying under the tightened cap, and a crawl started after also runs under
 /// it.
 ///
-/// Covers: story:3-88, story:12-98, setting:crawl.retry.max, setting:crawl.handler.concurrency, setting:crawl.retry.handler_failed, setting:timeout.handler
+/// Covers: `story:3-88`, `story:12-98`, `setting:crawl.retry.max`, `setting:crawl.handler.concurrency`, `setting:crawl.retry.handler_failed`, `setting:timeout.handler`
 #[test]
 fn an_operator_policy_cap_tightened_during_a_crawl_reaches_the_running_crawl() {
     use goodfetch_counted_work::Row;
@@ -1745,7 +1741,7 @@ fn tighten_retry_cap_on_first_attempt(digest: Value) -> impl FnMut(&Value) -> Re
 /// Run report names the version of the policy it began under, while a crawl
 /// started after the change takes the loosened cap (ADR 0031).
 ///
-/// Covers: story:12-98, setting:crawl.retry.max
+/// Covers: `story:12-98`, `setting:crawl.retry.max`
 #[test]
 fn an_operator_policy_loosened_cap_applies_to_a_new_crawl_only() {
     let env = TestEnv::new();
@@ -1800,30 +1796,30 @@ fn an_operator_policy_loosened_cap_applies_to_a_new_crawl_only() {
 /// the Run's own `timeout.run`, which only the Connection sets (ADR 0083);
 /// the conformance fetch suite starts one under `http`.
 ///
-/// Covers: story:5-128, story:5-118, setting:fetch.tier
+/// Covers: `story:5-128`, `story:5-118`, `setting:fetch.tier`
 #[rstest::rstest]
 /// The light-browser tier is built, but only a Run that switches
 /// `fetch.light_browser` on takes it (ADR 0020).
 ///
-/// Covers: error:capability_unavailable, setting:fetch.light_browser, story:5-120
+/// Covers: `error:capability_unavailable`, `setting:fetch.light_browser`, `story:5-120`
 #[case::light_browser_the_run_does_not_allow(
     json!({ "fetch": { "tier": "light_browser" } }),
     json!({}),
     json!(["capability_unavailable", "fetch.light_browser", "light_browser"])
 )]
-/// Covers: error:capability_unavailable, setting:fetch.light_browser
+/// Covers: `error:capability_unavailable`, `setting:fetch.light_browser`
 #[case::light_browser_by_a_label(
     json!({}),
     json!({ "list": { "settings": { "fetch": { "tier": "light_browser" } } } }),
     json!(["capability_unavailable", "fetch.light_browser", "light_browser"])
 )]
-/// Covers: error:setting_not_applicable
+/// Covers: `error:setting_not_applicable`
 #[case::a_key_a_label_does_not_take(
     json!({}),
     json!({ "list": { "settings": { "crawl": { "max_depth": 2 } } } }),
     json!(["setting_not_applicable", "crawl.max_depth", null])
 )]
-/// Covers: story:11-70, setting:timeout.run, error:setting_not_applicable
+/// Covers: `story:11-70`, `setting:timeout.run`, `error:setting_not_applicable`
 #[case::a_run_timeout_of_the_runs_own(
     json!({ "timeout": { "run": 60_000 } }),
     json!({}),
@@ -1874,31 +1870,31 @@ fn a_crawl_forcing_a_fetch_tier_not_built_is_refused_with_capability_unavailable
 /// is no list of media ranges (ADR 0119), are refused with
 /// `setting_invalid`.
 #[rstest::rstest]
-/// Covers: story:6-263, setting:fetch.tier_race, error:setting_not_applicable
+/// Covers: `story:6-263`, `setting:fetch.tier_race`, `error:setting_not_applicable`
 #[case::a_race_one_request_at_a_time(
     json!({ "fetch": { "tier_race": true }, "politeness": { "domain": { "concurrency": 1 } } }),
     json!({}),
     json!(["setting_not_applicable", "fetch.tier_race", null])
 )]
-/// Covers: error:setting_not_applicable
+/// Covers: `error:setting_not_applicable`
 #[case::a_race_for_a_label(
     json!({}),
     json!({ "list": { "settings": { "fetch": { "tier_race": true } } } }),
     json!(["setting_not_applicable", "fetch.tier_race", null])
 )]
-/// Covers: setting:fetch.encoding, error:setting_invalid
+/// Covers: `setting:fetch.encoding`, `error:setting_invalid`
 #[case::an_unknown_encoding_for_the_run(
     json!({ "fetch": { "encoding": "klingon" } }),
     json!({}),
     json!(["setting_invalid", "fetch.encoding", null])
 )]
-/// Covers: story:6-264, setting:crawl.content_types, error:setting_invalid
+/// Covers: `story:6-264`, `setting:crawl.content_types`, `error:setting_invalid`
 #[case::content_types_that_are_no_media_ranges_for_the_run(
     json!({ "crawl": { "content_types": ["*/html"] } }),
     json!({}),
     json!(["setting_invalid", "crawl.content_types", null])
 )]
-/// Covers: story:6-264, setting:crawl.content_types, error:setting_invalid
+/// Covers: `story:6-264`, `setting:crawl.content_types`, `error:setting_invalid`
 #[case::content_types_that_are_no_media_ranges_for_a_label(
     json!({}),
     json!({ "pdf": { "settings": { "crawl": { "content_types": ["pdf"] } } } }),
@@ -1924,45 +1920,45 @@ fn a_crawl_setting_a_fetch_key_it_cannot_apply_is_refused_before_it_begins(
 /// could serve them are refused with `capability_unavailable` until the
 /// engine keeps them.
 ///
-/// Covers: story:6-262
+/// Covers: `story:6-262`
 #[rstest::rstest]
-/// Covers: setting:fetch.kept_responses.urls, error:setting_not_applicable
+/// Covers: `setting:fetch.kept_responses.urls`, `error:setting_not_applicable`
 #[case::responses_kept_on_a_labels_forced_http(
     json!({}),
     json!({ "api": { "settings": { "fetch": { "tier": "http", "kept_responses": { "urls": ["**/api/*"] } } } } }),
     json!(["setting_not_applicable", "fetch.kept_responses.urls", null])
 )]
-/// Covers: setting:fetch.kept_responses.urls, error:setting_not_applicable
+/// Covers: `setting:fetch.kept_responses.urls`, `error:setting_not_applicable`
 #[case::responses_kept_on_a_labels_forced_browser_fetch(
     json!({}),
     json!({ "api": { "settings": { "fetch": { "tier": "browser_fetch", "kept_responses": { "urls": ["**/api/*"] } } } } }),
     json!(["setting_not_applicable", "fetch.kept_responses.urls", null])
 )]
-/// Covers: setting:fetch.kept_responses.urls, error:setting_not_applicable
+/// Covers: `setting:fetch.kept_responses.urls`, `error:setting_not_applicable`
 #[case::responses_kept_by_a_label_on_the_runs_forced_http(
     json!({ "fetch": { "tier": "http" } }),
     json!({ "api": { "settings": { "fetch": { "kept_responses": { "urls": ["**/api/*"] } } } } }),
     json!(["setting_not_applicable", "fetch.kept_responses.urls", null])
 )]
-/// Covers: story:6-221, setting:crawl.keep_url_fragment, error:setting_not_applicable
+/// Covers: `story:6-221`, `setting:crawl.keep_url_fragment`, `error:setting_not_applicable`
 #[case::fragments_kept_on_a_labels_forced_http(
     json!({}),
     json!({ "app": { "settings": { "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "http" } } } }),
     json!(["setting_not_applicable", "crawl.keep_url_fragment", null])
 )]
-/// Covers: story:6-221, setting:crawl.keep_url_fragment, error:setting_not_applicable
+/// Covers: `story:6-221`, `setting:crawl.keep_url_fragment`, `error:setting_not_applicable`
 #[case::fragments_kept_on_a_labels_forced_discovered_api(
     json!({}),
     json!({ "app": { "settings": { "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "discovered_api" } } } }),
     json!(["setting_not_applicable", "crawl.keep_url_fragment", null])
 )]
-/// Covers: story:6-221, setting:crawl.keep_url_fragment, error:setting_not_applicable
+/// Covers: `story:6-221`, `setting:crawl.keep_url_fragment`, `error:setting_not_applicable`
 #[case::fragments_kept_by_the_run_on_a_labels_forced_browser_fetch(
     json!({ "crawl": { "keep_url_fragment": true } }),
     json!({ "app": { "settings": { "fetch": { "tier": "browser_fetch" } } } }),
     json!(["setting_not_applicable", "crawl.keep_url_fragment", null])
 )]
-/// Covers: story:6-221, setting:crawl.keep_url_fragment, error:setting_not_applicable
+/// Covers: `story:6-221`, `setting:crawl.keep_url_fragment`, `error:setting_not_applicable`
 #[case::fragments_kept_by_the_run_on_its_forced_http(
     json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "http" } }),
     json!({}),
@@ -1982,7 +1978,7 @@ fn a_label_whose_settings_can_never_be_served_is_refused_at_the_runs_start(
 /// `fetch.kept_responses.max_size` on the browser tier, and rejects an
 /// unsupported regex at `crawl.start` with `pattern_unsupported` (ADR 0110).
 ///
-/// Covers: story:5-141, setting:fetch.kept_responses.urls, setting:fetch.kept_responses.max_size
+/// Covers: `story:5-141`, `setting:fetch.kept_responses.urls`, `setting:fetch.kept_responses.max_size`
 #[test]
 fn a_label_keeping_responses_on_the_browser_starts_and_rejects_unsupported_patterns() {
     let env = TestEnv::new();
@@ -2095,7 +2091,7 @@ fn shop_pool() -> Value {
 /// `settings` or the Label's, a scope's `settings` option (ADRs 0083 and
 /// 0093).
 ///
-/// Covers: setting:fetch.http_from, setting:session.source, setting:session.pool.sources, error:setting_locked
+/// Covers: `setting:fetch.http_from`, `setting:session.source`, `setting:session.pool.sources`, `error:setting_locked`
 #[rstest::rstest]
 #[case::a_labels_own_login_pool(
     json!({}),
@@ -2163,7 +2159,7 @@ fn transport_on_a_pool_that_holds_a_login_is_refused_at_the_runs_start(
 /// login pool under `learned`, start, their requests sent from the
 /// browser (#2418).
 ///
-/// Covers: setting:fetch.http_from, setting:session.source
+/// Covers: `setting:fetch.http_from`, `setting:session.source`
 #[rstest::rstest]
 #[case::a_labels_login_pool_under_the_runs_transport(
     json!({ "fetch": { "http_from": "transport" } }),
@@ -2205,7 +2201,7 @@ fn a_login_pool_under_a_value_that_yields_starts(#[case] settings: Value, #[case
 /// scripts, forced or chosen by the engine, starts, as does a Label
 /// dropping them on a forced `http` tier (ADR 0120).
 ///
-/// Covers: story:6-221, setting:crawl.keep_url_fragment
+/// Covers: `story:6-221`, `setting:crawl.keep_url_fragment`
 #[rstest::rstest]
 #[case::on_a_forced_browser(json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "browser" } }))]
 #[case::under_auto(json!({ "crawl": { "keep_url_fragment": true }, "fetch": { "tier": "auto" } }))]
@@ -2239,7 +2235,7 @@ fn a_label_keeping_fragments_on_a_tier_that_serves_them_starts(#[case] label: Va
 /// `setting_not_applicable` naming the key, while one that keeps it passes
 /// that check to find the Run live in this engine, `run_in_use`.
 ///
-/// Covers: story:6-221, setting:crawl.keep_url_fragment, error:setting_not_applicable
+/// Covers: `story:6-221`, `setting:crawl.keep_url_fragment`, `error:setting_not_applicable`
 #[test]
 fn a_start_under_a_runs_id_that_changes_keep_url_fragment_is_refused() {
     let env = TestEnv::new();
@@ -2301,7 +2297,7 @@ fn a_start_under_a_runs_id_that_changes_keep_url_fragment_is_refused() {
 /// redirects as the browser follows, is refused before its Run begins
 /// (ADR 0118): following none is `crawl.handle_statuses`'s to say.
 ///
-/// Covers: story:5-124, setting:fetch.redirect.max, error:setting_invalid
+/// Covers: `story:5-124`, `setting:fetch.redirect.max`, `error:setting_invalid`
 #[rstest::rstest]
 #[case::none(0)]
 #[case::one_past_the_browsers(20)]
@@ -2403,7 +2399,7 @@ fn retention_seed_reply(params: &Value, second_url: &str) -> Reply {
     )
 }
 
-/// Covers: story:4-120, setting:datasets, error:setting_not_applicable
+/// Covers: `story:4-120`, `setting:datasets`, `error:setting_not_applicable`
 #[test]
 fn dataset_retention_wired_through_crawl_run_started_prunes_expired_records_and_refuses_label_scope()
  {

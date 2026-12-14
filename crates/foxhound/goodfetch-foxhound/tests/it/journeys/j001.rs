@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "the person's wait is measured in real time, from the Daemon's start to its stop, which the test waits on through the Daemon's own lock file"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -51,7 +47,7 @@ pub(crate) fn wait_until_stopped(env: &TestEnv) {
     lock.lock().unwrap();
 }
 
-/// Covers: story:3-18, setting:daemon.idle_timeout
+/// Covers: `story:3-18`, `setting:daemon.idle_timeout`
 #[test]
 fn foxhound_cli() {
     let mut run = JourneyRun::start(

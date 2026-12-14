@@ -1,10 +1,6 @@
 //! The Proxy-provider driver's cases in process (ADR 0129; spec #599's
 //! Driver cases), with a fake provider that fills the two primitives, and
 //! the `list` provider read from configuration.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 mod ahead;
 
@@ -84,7 +80,7 @@ fn wanted(kind: Option<ProxyKind>, country_code: Option<&str>) -> Wanted {
     }
 }
 
-/// Covers: story:8-106, setting:proxy.kind, setting:proxy.country
+/// Covers: `story:8-106`, `setting:proxy.kind`, `setting:proxy.country`
 #[rstest]
 #[case::a_kind_it_lacks(
     wanted(Some(ProxyKind::Mobile), None),
@@ -110,7 +106,7 @@ fn the_driver_refuses_a_kind_or_a_country_the_provider_lacks(
     assert_eq!(fake().choose(&wanted, "run.session-1", 1), Err(refusal));
 }
 
-/// Covers: story:8-106, setting:proxy.kind, setting:proxy.country, setting:proxy.sticky_lifetime
+/// Covers: `story:8-106`, `setting:proxy.kind`, `setting:proxy.country`, `setting:proxy.sticky_lifetime`
 #[rstest]
 #[case::the_providers_default_kind_and_longest_lifetime(
     wanted(None, None),
@@ -145,7 +141,7 @@ fn the_provider_builds_the_sessions_sticky_username_and_lifetime(
     );
 }
 
-/// Covers: story:8-106, setting:proxy.sticky_lifetime
+/// Covers: `story:8-106`, `setting:proxy.sticky_lifetime`
 #[rstest]
 #[case::within_its_lifetime(29 * 60, None)]
 #[case::past_its_lifetime(31 * 60, Some(vec!["run.session-1".to_owned()]))]
@@ -186,7 +182,7 @@ fn given(chosen: &Chosen) -> (String, ProxyKind, Option<String>) {
     )
 }
 
-/// Covers: story:8-88, story:8-106, setting:proxy.provider, setting:proxy.providers
+/// Covers: `story:8-88`, `story:8-106`, `setting:proxy.provider`, `setting:proxy.providers`
 #[test]
 fn the_list_provider_gives_each_session_one_of_the_users_servers_of_its_kind_in_turn() {
     let driver = listed(&json!([
@@ -269,7 +265,7 @@ fn the_list_provider_gives_each_session_one_of_the_users_servers_of_its_kind_in_
     );
 }
 
-/// Covers: story:8-92, setting:proxy.providers
+/// Covers: `story:8-92`, `setting:proxy.providers`
 #[rstest]
 #[case::no_currency_limit(&[], None, Ok(None))]
 #[case::priced_without_a_currency_limit(&[], Some("5 USD"), Ok(Some("5 USD")))]
@@ -296,7 +292,7 @@ fn a_metered_price_is_needed_under_a_currency_limit(
 /// Proxy provider credentials can traverse the network inside TLS; unsupported
 /// schemes such as `socks4://` and `ftp://` stay refused.
 ///
-/// Covers: setting:proxy.providers
+/// Covers: `setting:proxy.providers`
 #[rstest]
 #[case::https("https://brd.superproxy.io:33335", true)]
 #[case::http("http://brd.superproxy.io:33335", true)]
@@ -353,7 +349,7 @@ fn sticky_given(chosen: &Chosen) -> (String, ProxyKind, Option<String>, Option<u
     )
 }
 
-/// Covers: story:8-89, story:8-90, setting:proxy.provider, setting:proxy.providers, setting:proxy.kind, setting:proxy.country, setting:proxy.sticky_lifetime
+/// Covers: `story:8-89`, `story:8-90`, `setting:proxy.provider`, `setting:proxy.providers`, `setting:proxy.kind`, `setting:proxy.country`, `setting:proxy.sticky_lifetime`
 #[rstest]
 #[case::bright_data_by_default(
     "bright_data",
@@ -442,7 +438,7 @@ fn each_adapter_builds_its_providers_sticky_username_and_lifetime(
     );
 }
 
-/// Covers: story:8-89, story:8-106, setting:proxy.kind
+/// Covers: `story:8-89`, `story:8-106`, `setting:proxy.kind`
 #[rstest]
 #[case::oxylabs("oxylabs", ProxyKind::Datacenter, vec![ProxyKind::Residential])]
 #[case::apify("apify", ProxyKind::Mobile, vec![ProxyKind::Datacenter, ProxyKind::Residential])]
@@ -461,7 +457,7 @@ fn an_adapter_refuses_a_kind_its_provider_lacks(
     );
 }
 
-/// Covers: story:8-89, setting:proxy.providers
+/// Covers: `story:8-89`, `setting:proxy.providers`
 #[rstest]
 #[case::bright_data("bright_data")]
 #[case::oxylabs("oxylabs")]
@@ -483,7 +479,7 @@ fn an_adapter_whose_username_names_the_account_needs_one(#[case] name: &str) {
 /// offer it (`bright_data`, `apify`, `list`), while `sticky_ip_lock = false`
 /// stays accepted on every provider (spec #4615, ticket #4626).
 ///
-/// Covers: setting:proxy.providers
+/// Covers: `setting:proxy.providers`
 #[rstest]
 #[case::oxylabs_locked("oxylabs", true, Ok(()))]
 #[case::oxylabs_unlocked("oxylabs", false, Ok(()))]
@@ -539,7 +535,7 @@ fn translated(name: &str, answer: &ProviderAnswer) -> ProviderFailure {
 /// Text no known failure carries, which must reach no accessor.
 const UNKNOWN_TEXT: &str = "zq-unheard-of-refusal";
 
-/// Covers: story:8-89, story:8-108
+/// Covers: `story:8-89`, `story:8-108`
 #[rstest]
 #[case::bright_data_wrong_password("bright_data", answer(407, &[("x-brd-err-code", "client_10000"), ("x-brd-error", "Authentication failed")]), "bad_credentials")]
 #[case::bright_data_no_credentials("bright_data", answer(407, &[("x-brd-err-code", "client_10010")]), "bad_credentials")]
@@ -578,7 +574,7 @@ fn each_adapter_reads_its_providers_failures(
     assert_eq!(variant(&translated(name, &answer)), expected);
 }
 
-/// Covers: story:8-108, error:proxy_provider_unavailable
+/// Covers: `story:8-108`, `error:proxy_provider_unavailable`
 #[rstest]
 #[case::bright_data("bright_data", answer(502, &[("x-brd-err-code", "client_19999"), ("x-brd-error", UNKNOWN_TEXT)]))]
 #[case::oxylabs("oxylabs", answer(500, &[("x-error-description", UNKNOWN_TEXT)]))]
@@ -617,7 +613,7 @@ fn an_unknown_failure_keeps_its_text_out_and_is_proxy_provider_unavailable(
     );
 }
 
-/// Covers: story:8-108, error:proxy_provider_unavailable
+/// Covers: `story:8-108`, `error:proxy_provider_unavailable`
 #[rstest]
 #[case::quota_exhausted(ProviderFailure::QuotaExhausted, Some("quota_exhausted"))]
 #[case::sticky_session_expired(
@@ -643,7 +639,7 @@ fn a_known_failure_is_proxy_provider_unavailable_naming_it_but_bad_credentials(
 /// when only one exit matches; hosted providers serve any country and stay
 /// rotatable (spec #600).
 ///
-/// Covers: story:8-221, story:8-222, setting:proxy.country
+/// Covers: `story:8-221`, `story:8-222`, `setting:proxy.country`
 #[test]
 fn offered_kinds_filters_by_country_and_computes_rotatable_per_matching_exits() {
     let driver = listed(&json!([

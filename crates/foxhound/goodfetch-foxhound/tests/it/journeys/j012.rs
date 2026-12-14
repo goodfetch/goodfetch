@@ -96,7 +96,7 @@ fn order_once(engine: &mut Attached, proving_ground: &ProvingGround) -> Value {
     opened
 }
 
-/// Covers: story:3-34, row:RT-10, operation:run.migrate, operation:run.resume, operation:effect.open
+/// Covers: `story:3-34`, `row:RT-10`, `operation:run.migrate`, `operation:run.resume`, `operation:effect.open`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -302,7 +302,7 @@ async fn sdk_order_once(
     opened
 }
 
-/// Covers: story:3-34, row:RT-10, operation:run.migrate, operation:effect.open
+/// Covers: `story:3-34`, `row:RT-10`, `operation:run.migrate`, `operation:effect.open`
 #[test]
 #[expect(
     clippy::too_many_lines,

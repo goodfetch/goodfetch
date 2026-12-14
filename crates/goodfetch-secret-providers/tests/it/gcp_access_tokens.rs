@@ -440,7 +440,7 @@ fn run_settings(policy: Value, configuration: Value) -> Resolved {
 /// version, asked at its documented endpoint; the value read is held for
 /// the run, and neither it nor any credential, the key file's private key
 /// included, is in any output.
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest]
 #[case::the_environments_token(Ambient::Token, &[])]
 #[case::a_service_accounts_key_file(Ambient::KeyFile, &["POST /token"])]
@@ -480,7 +480,7 @@ fn each_ambient_source_gives_the_token_and_no_credential_reaches_an_output(
 /// plain-HTTP rule refuses, a metadata server the egress policy refuses,
 /// and a host whose metadata server lacks an account, is not Google's or
 /// is silent.
-/// Covers: story:4-50, error:secret_unavailable, setting:egress.no_private_endpoints
+/// Covers: `story:4-50`, `error:secret_unavailable`, `setting:egress.no_private_endpoints`
 #[rstest]
 #[case::a_refused_token(Ambient::WrongToken, Instance::WithAccount, false, SecretFailure::ProviderFailed, &["access token from `GOOGLE_OAUTH_ACCESS_TOKEN` was refused"])]
 #[case::a_refused_key(Ambient::RevokedKeyFile, Instance::WithAccount, false, SecretFailure::ProviderFailed, &["Google's token endpoint", "GOOGLE_APPLICATION_CREDENTIALS"])]

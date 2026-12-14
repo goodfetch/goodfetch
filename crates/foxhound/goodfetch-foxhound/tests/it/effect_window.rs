@@ -74,7 +74,7 @@ fn journal(env: &TestEnv, run_id: &str) -> Vec<JournalRow> {
 /// `uncertain` with its first command and crawl request reference, and
 /// `other`, never sent, is dropped.
 ///
-/// Covers: operation:effect.open, operation:page.goto
+/// Covers: `operation:effect.open`, `operation:page.goto`
 #[test]
 fn an_attempts_fetch_hop_marks_its_own_body_sent_and_not_another_attempts() {
     let env = TestEnv::new();

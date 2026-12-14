@@ -206,7 +206,7 @@ fn engine_with_use_kettle_op() -> crate::Engine {
 /// keeping them untouched across Collie operations, and marks them available
 /// in Foxhound on the same Goodfetch home.
 ///
-/// Covers: story:7-13, story:7-14, operation:plugin.list
+/// Covers: `story:7-13`, `story:7-14`, `operation:plugin.list`
 #[test]
 fn plugin_list_shows_all_fields_settings_schema_and_marks_foxhound_plugins_on_collie() {
     let env = TestEnv::new();
@@ -299,7 +299,7 @@ fn plugin_list_shows_all_fields_settings_schema_and_marks_foxhound_plugins_on_co
 /// A Collie Run asking for a Sink or Fetch backend Plugin fails with
 /// `not_in_product` and keeps both Plugins untouched in the shared store.
 ///
-/// Covers: story:7-14
+/// Covers: `story:7-14`
 #[test]
 fn collie_run_asking_for_sink_or_fetch_backend_plugin_fails_with_not_in_product() {
     let env = TestEnv::new();
@@ -454,7 +454,7 @@ fn collie_recipe_run_refuses_foxhound_plugin_from_hello_or_recipe_settings() {
 /// non-person surfaces with `person_required`, and is refused with `run_live`
 /// while a live Run is using the Plugin.
 ///
-/// Covers: story:7-15, operation:plugin.remove
+/// Covers: `story:7-15`, `operation:plugin.remove`
 #[test]
 fn plugin_remove_deletes_store_lockfile_and_approvals_and_refuses_while_live_run_uses_it() {
     let env = TestEnv::new();

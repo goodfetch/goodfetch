@@ -4,10 +4,6 @@
     clippy::disallowed_methods,
     reason = "tests run on the test Clock and Entropy (ADR 0059) and write the bundle the store reads"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -167,7 +163,7 @@ fn refusal(started: Result<(), StartError>) -> (&'static str, Map<String, Value>
 /// is refused with `confinement_unavailable` before any of its settings is
 /// read: the reference of its secret field is never resolved.
 ///
-/// Covers: story:7-27, error:confinement_unavailable
+/// Covers: `story:7-27`, `error:confinement_unavailable`
 #[test]
 fn a_host_that_cannot_confine_refuses_the_start_before_resolving_a_secret() {
     let env = TestEnv::new();
@@ -187,7 +183,7 @@ fn a_host_that_cannot_confine_refuses_the_start_before_resolving_a_secret() {
 /// `plugin_not_allowed` naming the reason and the entry that lifts it,
 /// before the host is probed.
 ///
-/// Covers: story:7-16, story:7-17, error:plugin_not_allowed
+/// Covers: `story:7-16`, `story:7-17`, `error:plugin_not_allowed`
 #[rstest]
 #[case::left_out(Value::Null, "not_allowed", "allow", None)]
 #[case::denied(json!({ "allow": false }), "denied", "allow", None)]
@@ -230,7 +226,7 @@ fn a_plugin_the_policy_does_not_allow_is_refused(
 /// refused with `plugin_permission_denied`, naming the permission, and the
 /// Secret's value is never resolved.
 ///
-/// Covers: story:7-18, story:7-45, error:plugin_permission_denied
+/// Covers: `story:7-18`, `story:7-45`, `error:plugin_permission_denied`
 #[test]
 fn a_secret_value_not_approved_is_refused() {
     let env = TestEnv::new();
@@ -258,7 +254,7 @@ fn a_secret_value_not_approved_is_refused() {
 /// environment, and the release is in the Audit log, naming the Plugin and
 /// the reference and never the value.
 ///
-/// Covers: story:7-18, story:7-20, story:7-45
+/// Covers: `story:7-18`, `story:7-20`, `story:7-45`
 #[test]
 fn an_approved_secret_value_released_is_audited() {
     let env = TestEnv::new();
@@ -459,7 +455,7 @@ fn start_direct(
 /// `plugin_permission_denied` naming `Permission::Direct` unless Operator
 /// policy explicitly approves `direct`.
 ///
-/// Covers: story:7-56, error:plugin_permission_denied
+/// Covers: `story:7-56`, `error:plugin_permission_denied`
 #[test]
 fn a_third_party_direct_plugin_is_refused_unless_operator_policy_approves_direct() {
     let env = TestEnv::new();
@@ -489,7 +485,7 @@ fn a_third_party_direct_plugin_is_refused_unless_operator_policy_approves_direct
 /// `egress.no_private_endpoints`, and unconfigured Run-layer private hosts for
 /// a third-party Plugin all stop the start with `egress_refused`.
 ///
-/// Covers: story:7-111, error:egress_refused
+/// Covers: `story:7-111`, `error:egress_refused`
 #[rstest]
 #[case::cloud_metadata_literal(
     json!({ "plugins": { "pager": { "allow": true, "approved": { "direct": true } } } }),
@@ -552,7 +548,7 @@ fn a_direct_plugin_with_a_disallowed_destination_stops_the_start_before_secrets(
 /// (audited and masked), and is marked at `direct` in both the Audit log and
 /// the Run report.
 ///
-/// Covers: story:7-56, story:7-111
+/// Covers: `story:7-56`, `story:7-111`
 #[test]
 fn a_first_party_direct_plugin_runs_by_default_receives_cloud_credentials_as_secrets_and_is_marked()
 {
@@ -637,7 +633,7 @@ fn a_first_party_direct_plugin_runs_by_default_receives_cloud_credentials_as_sec
 /// An Operator-approved third-party Plugin at `direct` starts and is marked at
 /// `direct` in both the Audit log and the Run report.
 ///
-/// Covers: story:7-56
+/// Covers: `story:7-56`
 #[test]
 fn an_approved_third_party_direct_plugin_is_marked_in_audit_and_run_report() {
     use goodfetch_protocol::plugin::approvals::PLUGIN_DIRECT_STARTED;
@@ -812,7 +808,7 @@ fn start_on_unconfining_host(
 /// start, audit `plugin_reduced_confinement`, and record `confinement: reduced`
 /// with the missing confinement parts in `run_plugins`.
 ///
-/// Covers: story:7-25, story:7-21, error:confinement_unavailable
+/// Covers: `story:7-25`, `story:7-21`, `error:confinement_unavailable`
 #[test]
 fn reduced_confinement_allows_only_first_party_and_reports_what_was_not_confined() {
     use goodfetch_protocol::plugin::approvals::Origin;
@@ -942,7 +938,7 @@ fn assert_reduced_confinement_recorded(
 /// the engine without requiring `approved.secret_values` in Operator policy
 /// (ADR 0033, issue 855).
 ///
-/// Covers: story:7-56, story:7-111
+/// Covers: `story:7-56`, `story:7-111`
 #[test]
 fn first_party_direct_plugin_receives_cloud_secret_without_approved_secret_values() {
     use goodfetch_protocol::plugin::approvals::Origin;

@@ -31,7 +31,6 @@ describe("a Run's Key-value store on an Attached engine", { tags: ["hermetic"] }
       ],
     },
     async ({ env, clientCase }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const run = await collie.start({ runId: "stored" });
 
@@ -64,7 +63,6 @@ describe("a Run's Key-value store on an Attached engine", { tags: ["hermetic"] }
       ],
     },
     async ({ env, clientCase }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const run = await collie.start({ runId: "nulled" });
 
@@ -95,7 +93,6 @@ describe("a Run's Key-value store on an Attached engine", { tags: ["hermetic"] }
       tags: ["client_case/key-value-store-bytes-round-trip", "attached", "story:6-30"],
     },
     async ({ env, clientCase }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const run = await collie.start({ runId: "blobs" });
       const logo = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff]);
@@ -126,7 +123,6 @@ describe("a Run's Key-value store on an Attached engine", { tags: ["hermetic"] }
       ],
     },
     async ({ env, clientCase }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const run = await collie.start({ runId: "typed" });
 

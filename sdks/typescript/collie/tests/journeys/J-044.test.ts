@@ -211,7 +211,6 @@ async function runProgram(
   seedUrl: string,
   logger: Logger,
 ): Promise<{ readonly engine: EngineInfo; readonly result: ProgramResult }> {
-  // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
   const collie = await Collie.connect({ env, logger });
   try {
     const engine = collie.engine();
@@ -296,7 +295,6 @@ test(
         if (daemon === undefined) {
           throw new TypeError("the Exposed Daemon started");
         }
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const stopConn = await Collie.connect({
           env: { ...run.env, GOODFETCH_URL: daemon.url, GOODFETCH_TOKEN: TOKEN_CANARY.value },
         });

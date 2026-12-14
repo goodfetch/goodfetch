@@ -191,7 +191,7 @@ fn deliver(signer: Signer, payload: Payload) -> (Result<(), Failure>, Vec<Delive
 /// A delivery is a Standard Webhooks body whose `webhook-id` is the event
 /// ID, signed so that the reference verifier accepts it under the key's
 /// own scheme, `v1` HMAC by default or `v2a` ed25519 for an endpoint.
-/// Covers: story:11-269, story:11-272
+/// Covers: `story:11-269`, `story:11-272`
 #[rstest]
 #[case::v1(&[V1_SECRET], None)]
 #[case::v2a(&[V2A_SECRET], Some(V2A_ENDPOINT))]
@@ -257,7 +257,7 @@ fn a_delivery_is_a_standard_webhook_the_reference_verifier_accepts(
 
 /// The thin payload Integrations' triggers take holds the IDs and the
 /// link only, never the title or text.
-/// Covers: story:11-269
+/// Covers: `story:11-269`
 #[test]
 fn the_thin_payload_holds_the_ids_and_link_only() {
     let (sent, delivered, _) = deliver(signer(&[V1_SECRET], None), Payload::Thin);
@@ -285,7 +285,7 @@ fn the_thin_payload_holds_the_ids_and_link_only() {
 /// A delivery carries neither the channel's signing secret, in any form
 /// the canary search knows, nor a cookie: it goes through the engine's own
 /// client, never a Session's (ADR 0088).
-/// Covers: story:11-270
+/// Covers: `story:11-270`
 #[test]
 fn a_delivery_carries_no_secret_and_no_cookie() {
     let mut canaries = Canaries::new(1385);
@@ -356,7 +356,7 @@ fn summary(failure: &Failure) -> (&'static str, bool, Option<Duration>) {
 /// The webhook's translation table: each answer the driver knows maps to
 /// its failure, retried or not, with the wait a `Retry-After` asks for;
 /// an answer it does not know is `unrecognized` and retried.
-/// Covers: story:11-269
+/// Covers: `story:11-269`
 #[rstest]
 #[case::request_timeout(408, &[], 0, ("timeout", true, None))]
 #[case::rate_limited_with_retry_after(429, &[("retry-after", "60")], 0, ("rate_limited", true, Some(Duration::from_mins(1))))]
@@ -386,7 +386,7 @@ fn each_answer_maps_to_its_failure(
 
 /// A success whose answer runs past the endpoint's limit delivered the
 /// Notification: it is not sent again.
-/// Covers: story:11-269
+/// Covers: `story:11-269`
 #[test]
 fn a_success_with_a_long_answer_is_delivered() {
     let (server, delivered) = receiver(200, &[], 65 * 1024);
@@ -405,7 +405,7 @@ fn a_success_with_a_long_answer_is_delivered() {
 }
 
 /// A receiver nobody listens on is `unreachable`, retried.
-/// Covers: story:11-269
+/// Covers: `story:11-269`
 #[test]
 fn a_closed_port_is_unreachable() {
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -432,7 +432,7 @@ fn a_closed_port_is_unreachable() {
 
 /// A receiver on a private address under `egress.no_private_endpoints` is
 /// refused at construction before any ledger claim or request (ADR 0017).
-/// Covers: story:11-269, setting:egress.no_private_endpoints
+/// Covers: `story:11-269`, `setting:egress.no_private_endpoints`
 #[test]
 fn a_private_receiver_refused_by_the_policy_is_rejected() {
     let (server, delivered) = receiver(204, &[], 0);
@@ -459,7 +459,7 @@ fn a_private_receiver_refused_by_the_policy_is_rejected() {
 
 /// Non-HTTP(S) webhook URLs (`file://`, `wss://`, `ftp://`) are refused at
 /// construction before any ledger claim or connection.
-/// Covers: story:11-269, setting:notifications.channels
+/// Covers: `story:11-269`, `setting:notifications.channels`
 #[rstest]
 #[case::file("file:///tmp/x")]
 #[case::wss("wss://hooks.example.com/hook")]
@@ -495,7 +495,7 @@ fn non_http_webhook_urls_are_refused_at_construction(#[case] raw_url: &str) {
 /// positive control (see `crates/goodfetch-collie/tests/it/advisories.rs` for
 /// the full bypass-regression and fuzz-seed contributing note).
 ///
-/// Covers: story:4-92, setting:egress.no_private_endpoints
+/// Covers: `story:4-92`, `setting:egress.no_private_endpoints`
 #[test]
 fn cve_2025_57818_a_webhook_url_to_metadata_or_an_intranet_is_refused_under_no_private_endpoints() {
     let (server, delivered) = receiver(204, &[], 0);
@@ -559,7 +559,7 @@ fn cve_2025_57818_a_webhook_url_to_metadata_or_an_intranet_is_refused_under_no_p
 
 /// A receiver that takes the delivery and never answers is a `timeout`,
 /// retried, once the channel's wait has passed on the paused clock.
-/// Covers: story:11-269
+/// Covers: `story:11-269`
 #[test]
 fn a_receiver_that_never_answers_times_out() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

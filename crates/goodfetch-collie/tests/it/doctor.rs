@@ -6,10 +6,6 @@
     clippy::disallowed_methods,
     reason = "the test reads the bug-report file `doctor` wrote, outside any async worker"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::doctor::{BugReportFile, DoctorReport, FindingId, FindingStatus};
@@ -38,7 +34,7 @@ fn statuses(report: &DoctorReport) -> Vec<(FindingId, FindingStatus)> {
 /// `egress.offline` on, has a failing `browsers` finding with its fix;
 /// `doctor` still exits `0`, under `--json` and for people.
 ///
-/// Covers: story:11-212, command:doctor
+/// Covers: `story:11-212`, `command:doctor`
 #[test]
 fn doctor_exits_0_and_prints_a_fix_for_each_failing_finding() {
     let env = TestEnv::new();
@@ -79,7 +75,7 @@ fn doctor_exits_0_and_prints_a_fix_for_each_failing_finding() {
 /// The build a Run launches, laid out in the home's Browser cache, makes
 /// the `browsers` finding `ok`, with no fix.
 ///
-/// Covers: story:11-212, command:doctor
+/// Covers: `story:11-212`, `command:doctor`
 #[test]
 fn doctor_finds_the_build_a_run_launches_in_the_browser_cache() {
     let env = TestEnv::new();
@@ -133,7 +129,7 @@ fn setting<'r>(report: &'r Value, key: &str) -> Option<&'r Value> {
 /// failed before. It sends nothing: the OTLP collector the settings name
 /// records no connection.
 ///
-/// Covers: story:4-84, command:doctor, setting:otlp.traces_endpoint
+/// Covers: `story:4-84`, `command:doctor`, `setting:otlp.traces_endpoint`
 #[test]
 fn doctor_writes_a_bug_report_file_and_sends_nothing() {
     let env = TestEnv::new();

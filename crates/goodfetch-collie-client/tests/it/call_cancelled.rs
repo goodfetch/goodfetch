@@ -3,10 +3,6 @@
 //! who stopped it, what closed under it and whom the stopping Client acts
 //! for (the protocol's own tests keep a value a newer engine names, ADR
 //! 0079). Over a peer the test plays on the in-memory network.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_collie_client::transport::Endpoint;
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, Error, ErrorCode};
@@ -80,7 +76,7 @@ fn stopped_with(details: &Value) -> Error {
 /// with `call_cancelled`, unavailable and not retryable, whose details
 /// name who, what closed and for whom.
 ///
-/// Covers: story:11-48, error:call_cancelled
+/// Covers: `story:11-48`, `error:call_cancelled`
 #[test]
 fn a_call_stopped_under_it_reads_who_stopped_it_what_closed_and_for_whom() {
     let error = stopped_with(&json!({ "by": "person", "closed": "run", "person": "ada" }));
@@ -107,7 +103,7 @@ fn a_call_stopped_under_it_reads_who_stopped_it_what_closed_and_for_whom() {
 /// A call stopped with nothing closed under it reads who stopped it and
 /// no closed value.
 ///
-/// Covers: story:11-48
+/// Covers: `story:11-48`
 #[test]
 fn a_call_stopped_with_nothing_closed_reads_who_and_no_closed_value() {
     let error = stopped_with(&json!({ "by": "client" }));

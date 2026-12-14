@@ -46,7 +46,6 @@ test(
 
       try {
         await run.step(STEP_SETUP, async () => {
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
           collie = await Collie.connect({ env: run.env });
           tools = collieTools(collie, { profile: "browser" });
         });

@@ -1,4 +1,4 @@
-//! A page's WebSockets (ADRs 0081 and 0085), played by the Scripted engine
+//! A page's `WebSockets` (ADRs 0081 and 0085), played by the Scripted engine
 //! as the Attached engine: `page.events(events::WebSocket)` hands one
 //! `WebSocket` per socket the page opens, and each socket's own events,
 //! which the same `page.on` call carries, reach that socket's own stream
@@ -11,10 +11,6 @@
 //! with it. Dropping the page's stream cancels the call, and a failed call
 //! ends the page's stream with its error; either way each socket's stream
 //! hands what it holds, then ends.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_collie_client::transport::Endpoint;
 use goodfetch_collie_client::transport::Network;
@@ -191,7 +187,7 @@ fn second_socket() -> Vec<String> {
 /// Each socket's stream hands its own frames in order and its close once,
 /// then ends; the frame the engine sent after the first socket's close
 /// reaches no one.
-/// Covers: story:5-48, story:11-62, story:11-63
+/// Covers: `story:5-48`, `story:11-62`, `story:11-63`
 #[test]
 fn each_socket_hands_its_own_frames_in_order_and_its_close_once() {
     let env = TestEnv::new();
@@ -245,7 +241,7 @@ fn each_socket_hands_its_own_frames_in_order_and_its_close_once() {
 
 /// A socket whose stream is dropped gets nothing more: the page's stream
 /// still hands the next socket, which hands its own events.
-/// Covers: story:5-48, story:11-62, story:11-63
+/// Covers: `story:5-48`, `story:11-62`, `story:11-63`
 #[test]
 fn dropping_a_sockets_stream_stops_its_events_alone() {
     let env = TestEnv::new();
@@ -280,7 +276,7 @@ fn dropping_a_sockets_stream_stops_its_events_alone() {
 /// A socket's event a newer engine adds is passed over, as a stream passes
 /// over the events it does not read (ADR 0079): the socket's stream hands
 /// its known events around it, its close last.
-/// Covers: story:5-48, story:11-63
+/// Covers: `story:5-48`, `story:11-63`
 #[test]
 fn a_sockets_event_this_client_does_not_know_is_passed_over() {
     let env = TestEnv::new();
@@ -321,7 +317,7 @@ fn a_sockets_event_this_client_does_not_know_is_passed_over() {
 
 /// The same script through `blocking`: each socket's `events` iterates
 /// its own frames and its close.
-/// Covers: story:5-48, story:11-62, story:11-63
+/// Covers: `story:5-48`, `story:11-62`, `story:11-63`
 #[test]
 fn each_socket_iterates_its_own_frames_through_blocking() {
     let env = TestEnv::new();
@@ -378,7 +374,7 @@ fn each_socket_iterates_its_own_frames_through_blocking() {
 /// call with `$/cancel`: that read ends, and the other socket's stream
 /// hands every event it holds, then ends. What they settle after the
 /// cancel grants no credits to a call that is over.
-/// Covers: story:5-48, story:11-63
+/// Covers: `story:5-48`, `story:11-63`
 #[test]
 fn dropping_the_pages_stream_cancels_the_call_and_each_socket_hands_what_it_holds() {
     let env = TestEnv::new();
@@ -427,7 +423,7 @@ fn dropping_the_pages_stream_cancels_the_call_and_each_socket_hands_what_it_hold
 /// A `page.on` call the engine fails ends the page's stream with that
 /// error, once, and each socket's stream after what it held, here when a
 /// socket's stream heard the failure first.
-/// Covers: story:5-48, story:11-63
+/// Covers: `story:5-48`, `story:11-63`
 #[test]
 fn a_failed_call_ends_the_pages_stream_with_its_error_once_and_every_sockets_stream() {
     let env = TestEnv::new();
@@ -474,7 +470,7 @@ fn a_failed_call_ends_the_pages_stream_with_its_error_once_and_every_sockets_str
 /// enough are, the call's next credits go and the others resume. The
 /// strict script proves the wait: it sends the others' next events only
 /// after those credits.
-/// Covers: story:5-48, story:11-63
+/// Covers: `story:5-48`, `story:11-63`
 #[test]
 fn a_socket_left_unread_past_the_credits_stalls_the_others_until_it_is_read() {
     let env = TestEnv::new();

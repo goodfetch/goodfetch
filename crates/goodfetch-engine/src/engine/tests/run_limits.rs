@@ -40,7 +40,7 @@ fn run_limits(listed: &Value) -> Vec<(Value, Value)> {
         .collect()
 }
 
-/// Covers: error:limit_reached
+/// Covers: `error:limit_reached`
 #[test]
 fn a_limit_given_at_a_runs_start_refuses_the_call_that_finds_it_used_up_and_stops_the_run() {
     let env = TestEnv::new();
@@ -147,7 +147,7 @@ fn a_start_naming_the_run_again_with_a_lower_value_lowers_its_limit() {
     );
 }
 
-/// Covers: error:limit_raise_refused
+/// Covers: `error:limit_raise_refused`
 #[test]
 fn a_start_naming_the_run_again_above_its_limit_is_refused_with_limit_raise_refused() {
     let env = TestEnv::new();
@@ -185,7 +185,7 @@ fn a_start_naming_the_run_again_above_its_limit_is_refused_with_limit_raise_refu
 /// `limit_reached` naming that Limit while it stays used up, and resumes
 /// the Run once a person raised it (ADR 0102's start table).
 ///
-/// Covers: error:limit_reached, story:3-166, story:3-167
+/// Covers: `error:limit_reached`, `story:3-166`, `story:3-167`
 #[test]
 fn a_start_naming_a_run_its_limit_stopped_is_refused_until_a_person_raises_the_limit() {
     let env = TestEnv::new();
@@ -245,7 +245,7 @@ fn start_refusal(limits: &Value) -> (Value, Value) {
     (error["data"]["code"].clone(), error["code"].clone())
 }
 
-/// Covers: error:not_in_product
+/// Covers: `error:not_in_product`
 #[test]
 fn a_collie_start_refuses_a_limit_on_a_usage_kind_only_foxhound_carries() {
     assert_eq!(

@@ -175,7 +175,6 @@ describe("a Collie Connection on an Attached engine", { tags: ["hermetic"] }, ()
     "starts a Run, finishes it and answers its Run report",
     { tags: ["story:11-2"] },
     async ({ env, testEnv }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const engine = collie.engine();
 
@@ -208,7 +207,6 @@ describe("a Collie Connection on an Attached engine", { tags: ["hermetic"] }, ()
     "stops a Run its program closes unfinished, so a start under its Run ID resumes it",
     { tags: ["story:11-17", "story:11-18"] },
     async ({ env }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env });
       const run = await collie.start({ runId: "closed-unfinished" });
       await run.close();
@@ -274,7 +272,6 @@ describe("a Collie Connection on an Attached engine", { tags: ["hermetic"] }, ()
     "reaches the engine through the members generated from the catalog",
     { tags: ["client_case/catalog-mapping", "attached", "story:11-178"] },
     async ({ env, clientCase }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
 
@@ -320,7 +317,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "connect/accepted-by-foxhound.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         const engine = collie.engine();
@@ -351,7 +347,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/closed-while-running.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
         const run = await collie.start({ runId: "nightly", tags: ["shop"] });
 
@@ -383,7 +378,6 @@ describe(
         // null and with 2 ms (ADR 0080).
         const env = scriptedEngineEnv(testEnv, "collie", "run/call-timeout-three-states.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         const omitted = await (await collie.start()).finish();
@@ -423,7 +417,6 @@ describe(
         // The script's one `run.finish` has no `timeout`: the refused one sends nothing.
         const env = scriptedEngineEnv(testEnv, "collie", "run/started-and-finished.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         const run = await collie.start();
@@ -463,10 +456,8 @@ describe(
         // The first engine never answers `hello`; the second, whose script
         // replaces the first's in the home once the first has ended, answers it.
         const silent = scriptedEngineEnv(testEnv, "collie", "connect/hello-never-answered.json");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const late = await failure(Collie.connect({ env: silent, logger, timeout: 200 }));
         const answering = scriptedEngineEnv(testEnv, "collie", "connect/reached-attached.json");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const none = await Collie.connect({ env: answering, logger, timeout: null });
         await none.close();
 
@@ -504,7 +495,6 @@ describe(
       async ({ timeout }, { testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "connect/hello-never-answered.json");
 
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const refused = await failure(Collie.connect({ env, timeout }));
 
         await clientCase.check(
@@ -527,7 +517,6 @@ describe(
         // The second Connection alone sets a Limit: its own engine expects the
         // `usage.set`, and the first's would fail on it.
         const [first, second] = await Promise.all([
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           Collie.connect({
             env: scriptedEngineEnv(
               testEnv,
@@ -537,7 +526,6 @@ describe(
             ),
             logger,
           }),
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           Collie.connect({
             env: scriptedEngineEnv(
               testEnv,
@@ -573,7 +561,6 @@ describe(
           "connect/accepted-by-foxhound.json",
           join(testEnv.folder, "first"),
         );
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         await (await Collie.connect({ env: firstEnv, logger })).close();
 
         const secondEnv = scriptedEngineEnv(
@@ -582,7 +569,6 @@ describe(
           "run/started-and-finished.json",
           join(testEnv.folder, "second"),
         );
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const traced = await startAndFinish(await Collie.connect({ env: secondEnv, logger }));
 
         await clientCase.check("the second Connection's Run finished", () =>
@@ -603,7 +589,6 @@ describe(
       async ({ testEnv, processes, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "connect/exit-during-a-call.json");
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
         const error = await failure(collie.start());
         await collie.close();
@@ -663,7 +648,6 @@ describe(
           "attached-engine/garbage-during-a-start.json",
         );
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         const error = await failure(collie.start());
@@ -695,7 +679,6 @@ describe(
           PATH: dirname(process.execPath),
         };
 
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const error = await failure(Collie.connect({ env, logger }));
 
         expect(error).toMatchObject({
@@ -722,7 +705,6 @@ describe(
       const aborting = new AbortController();
       const reason = new Error("the program gave up");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const connecting = failure(Collie.connect({ env, signal: aborting.signal }));
       // oxlint-disable-next-line no-restricted-properties -- another process writes the pid file, with no in-process event.
       await expect.poll(() => existsSync(pidFile)).toBe(true);

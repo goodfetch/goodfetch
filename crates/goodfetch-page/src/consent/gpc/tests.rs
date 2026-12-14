@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use super::{GpcMode, GpcPlan, GpcWarning, PresentedBrowser};
 
-/// Covers: story:5-103, setting:consent.gpc
+/// Covers: `story:5-103`, `setting:consent.gpc`
 #[rstest]
 #[case::chrome(PresentedBrowser::Chrome, false)]
 #[case::edge(PresentedBrowser::Edge, false)]
@@ -26,7 +26,7 @@ fn auto_sends_gpc_only_when_the_presented_browser_would(
     assert_eq!(plan.warning(), None);
 }
 
-/// Covers: story:5-103, setting:consent.gpc
+/// Covers: `story:5-103`, `setting:consent.gpc`
 #[rstest]
 #[case::chrome(PresentedBrowser::Chrome, true)]
 #[case::edge(PresentedBrowser::Edge, true)]
@@ -50,7 +50,7 @@ fn on_forces_own_browser_and_warns_only_when_contradicting_identity(
     }
 }
 
-/// Covers: story:5-103, setting:consent.gpc
+/// Covers: `story:5-103`, `setting:consent.gpc`
 #[test]
 fn off_never_sends_gpc_even_for_browsers_that_send_it_by_default() {
     for browser in [
@@ -70,7 +70,7 @@ fn off_never_sends_gpc_even_for_browsers_that_send_it_by_default() {
     }
 }
 
-/// Covers: story:5-103, setting:consent.gpc
+/// Covers: `story:5-103`, `setting:consent.gpc`
 #[test]
 fn borrowed_browser_uses_header_only_when_forced_and_warns_that_js_property_is_absent() {
     assert_eq!(

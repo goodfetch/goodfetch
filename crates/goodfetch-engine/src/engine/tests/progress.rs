@@ -74,7 +74,7 @@ async fn reply_and_progress(client: &mut Client, id: i64) -> (Value, Value) {
     (reply.unwrap(), progress.unwrap())
 }
 
-/// Covers: story:3-129, operation:run.set_progress_message, event:run.progress
+/// Covers: `story:3-129`, `operation:run.set_progress_message`, `event:run.progress`
 #[test]
 fn a_progress_message_is_kept_in_run_state_carried_on_progress_and_in_the_run_index_row() {
     let env = TestEnv::new();
@@ -118,7 +118,7 @@ fn a_progress_message_is_kept_in_run_state_carried_on_progress_and_in_the_run_in
     );
 }
 
-/// Covers: story:3-129
+/// Covers: `story:3-129`
 #[rstest]
 #[case::at_most_512_characters(512, true, None)]
 #[case::longer(513, false, Some("invalid_params"))]
@@ -157,7 +157,7 @@ fn a_progress_message_holds_at_most_512_characters(
     );
 }
 
-/// Covers: story:3-129, error:run_not_found
+/// Covers: `story:3-129`, `error:run_not_found`
 #[test]
 fn a_progress_message_of_a_run_this_engine_does_not_run_fails_with_run_not_found() {
     let answer = attached_on(
@@ -182,7 +182,7 @@ fn a_progress_message_of_a_run_this_engine_does_not_run_fails_with_run_not_found
 /// A pause stops the Run; the resume reads its progress message back from
 /// its state, so its Run index row, written again, still shows it.
 ///
-/// Covers: story:3-129
+/// Covers: `story:3-129`
 #[test]
 fn a_resumed_run_keeps_its_progress_message() {
     let env = TestEnv::new();

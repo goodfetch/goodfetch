@@ -8,11 +8,7 @@
 //! parses no JSON, so the table's JSON depth case is read as a crawl's site
 //! preferences read it: the host's `TDMRep` file, fetched through the driver.
 //!
-//! Covers: row:SC-05, error:response_limit_exceeded
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `row:SC-05`, `error:response_limit_exceeded`
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
@@ -154,7 +150,7 @@ fn judged(
 /// raised past it, and JSON 128 deep, which the parser alone would refuse,
 /// passes the default.
 ///
-/// Covers: setting:network.max_json_depth
+/// Covers: `setting:network.max_json_depth`
 #[rstest]
 #[case::past_the_default("body-limits/4", 128, "network.max_json_depth=128")]
 #[case::under_a_raised_depth("body-limits/4", 129, "allowed")]
@@ -181,7 +177,7 @@ fn the_runs_json_depth_decides_on_each_transport(
 /// fails. The cases come from the table alone, so a case it gains runs here
 /// too; the test only checks that each setting is among them.
 ///
-/// Covers: setting:network.max_body_size, setting:network.max_decompression_ratio, setting:network.max_json_depth
+/// Covers: `setting:network.max_body_size`, `setting:network.max_decompression_ratio`, `setting:network.max_json_depth`
 #[rstest]
 fn every_body_of_the_limits_table_ends_in_response_limit_exceeded_naming_its_setting(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -261,7 +257,7 @@ fn a_normal_compressed_page_is_read(#[values(Stack::Reqwest, Stack::Wreq)] stack
 /// default refuses whole on each transport: the ratio is the Run's, not a
 /// fixed cap.
 ///
-/// Covers: setting:network.max_decompression_ratio
+/// Covers: `setting:network.max_decompression_ratio`
 #[rstest]
 fn a_bomb_is_read_whole_under_a_raised_ratio(#[values(Stack::Reqwest, Stack::Wreq)] stack: Stack) {
     let env = TestEnv::new();
@@ -297,7 +293,7 @@ fn sent_to(proving_ground: &ProvingGround, host: &str) -> Vec<u64> {
 /// An endless body is stopped at the size the Run sets: the driver stops
 /// reading there, so the Proving ground sends little more than it.
 ///
-/// Covers: setting:network.max_body_size
+/// Covers: `setting:network.max_body_size`
 #[rstest]
 fn an_endless_body_is_stopped_at_the_size_the_run_sets(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,

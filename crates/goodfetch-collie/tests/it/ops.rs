@@ -15,10 +15,6 @@
     clippy::disallowed_types,
     reason = "the collector stand-in listens outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -100,7 +96,7 @@ pub(crate) fn with_ops(env: &TestEnv, browsers: Browsers) -> (Foreground, Socket
 /// revoked, and the Daemon's own protocol token, which has no read scope on
 /// `/metrics`, is both another listener's and scoped elsewhere.
 ///
-/// Covers: story:3-101, story:13-44, command:daemon.run, setting:ops.address, story:4-21, story:4-24, story:4-29, story:4-90
+/// Covers: `story:3-101`, `story:13-44`, `command:daemon.run`, `setting:ops.address`, `story:4-21`, `story:4-24`, `story:4-29`, `story:4-90`
 #[test]
 fn the_ops_listener_passes_its_endpoint_table_rows() {
     let env = TestEnv::new();
@@ -129,7 +125,7 @@ fn the_ops_listener_passes_its_endpoint_table_rows() {
 /// while the Daemon runs, ready only while the browser its configuration
 /// uses is installed.
 ///
-/// Covers: story:3-101, story:3-102, story:13-44
+/// Covers: `story:3-101`, `story:3-102`, `story:13-44`
 #[rstest]
 #[case::browsers_installed(Browsers::Installed, (200, 200))]
 #[case::browsers_missing(Browsers::Missing, (200, 503))]
@@ -184,7 +180,7 @@ fn bucket_bound(name: &str, key: &str) -> bool {
 /// protocol declares, each label one of its declared values or a
 /// histogram's bucket bound.
 ///
-/// Covers: story:3-101, story:3-103
+/// Covers: `story:3-101`, `story:3-103`
 #[test]
 fn metrics_answer_the_ops_token_with_the_runtimes_metrics_under_bounded_labels() {
     let env = TestEnv::new();
@@ -256,7 +252,7 @@ fn unlabelled(address: SocketAddr, token: &str, name: &str) -> Option<f64> {
 /// counts with the reason `pages`; and once the Resource governor measured
 /// the Run's browser, `goodfetch.browser.memory` holds what it uses.
 ///
-/// Covers: story:3-103, story:3-62, setting:governor.browser.recycle_pages
+/// Covers: `story:3-103`, `story:3-62`, `setting:governor.browser.recycle_pages`
 #[test]
 fn metrics_count_each_browser_recycled_and_what_the_browsers_use() {
     let env = TestEnv::new();
@@ -413,7 +409,7 @@ fn sampled(address: SocketAddr, token: &str) -> BTreeSet<&'static str> {
 /// `SIGTERM`: its last export holds every metric it had a series of. Its
 /// ops listener tells the test when the governor's samples reached them.
 ///
-/// Covers: story:3-103, setting:otlp.metrics_endpoint
+/// Covers: `story:3-103`, `setting:otlp.metrics_endpoint`
 #[test]
 fn with_otlp_metrics_endpoint_set_the_collector_receives_the_runtimes_metrics() {
     let env = TestEnv::new();
@@ -475,7 +471,7 @@ fn health(env: &TestEnv, arguments: &[&str]) -> (Option<i32>, Value) {
 /// at `daemon.address`, for `exec` probes and systemd: it exits 0 when the
 /// answer is yes, and 1 when it is no.
 ///
-/// Covers: story:3-104, command:daemon.health
+/// Covers: `story:3-104`, `command:daemon.health`
 #[rstest]
 #[case::ready(Browsers::Installed, &[], 0, json!({ "live": true, "ready": true, "unready": [] }))]
 #[case::not_ready(Browsers::Missing, &[], 1, json!({ "live": true, "ready": false, "unready": ["browsers_missing"] }))]
@@ -514,7 +510,7 @@ fn daemon_health_answers_whether_the_foreground_daemon_is_ready_or_live(
 
 /// With no Daemon of the major running, `daemon health` says so and fails.
 ///
-/// Covers: story:3-104, command:daemon.health
+/// Covers: `story:3-104`, `command:daemon.health`
 #[test]
 fn daemon_health_fails_when_no_daemon_answers() {
     let env = TestEnv::new();
@@ -550,7 +546,7 @@ fn free_port() -> u16 {
 /// paused, counted on the same connection's Counted work (a clean relayed
 /// Session with Filter lists off pauses none; #1895).
 ///
-/// Covers: setting:ops.attached_address, story:3-101
+/// Covers: `setting:ops.attached_address`, `story:3-101`
 #[test]
 fn an_attached_engine_serves_its_counted_work_at_ops_attached_address() {
     let env = TestEnv::new();
@@ -597,7 +593,7 @@ fn an_attached_engine_serves_its_counted_work_at_ops_attached_address() {
 /// Attached engine before it serves, its Client reading no message, and
 /// its log names the refusal's Error code and the key.
 ///
-/// Covers: setting:ops.attached_address
+/// Covers: `setting:ops.attached_address`
 #[test]
 fn an_attached_engine_refuses_an_ops_attached_address_off_loopback() {
     let env = TestEnv::new();

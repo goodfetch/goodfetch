@@ -6,10 +6,6 @@
 //! look-around and back-references fail start (crawl-wide) or the
 //! `enqueue_links` call with `pattern_unsupported` naming the construct.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "handlers record observed URLs and answers on the test side"
 )]
@@ -69,7 +65,7 @@ fn enqueue_kind(answer: &Enqueued) -> &'static str {
 /// admits and refuses the same URLs on `scope.test` as globs of the same
 /// reach.
 ///
-/// Covers: setting:crawl.scope.include, setting:crawl.scope.exclude
+/// Covers: `setting:crawl.scope.include`, `setting:crawl.scope.exclude`
 #[test]
 fn regex_scope_include_and_exclude_match_glob_reach_in_rust_sdk() {
     let env = TestEnv::new();
@@ -168,7 +164,7 @@ fn regex_scope_include_and_exclude_match_glob_reach_in_rust_sdk() {
 /// A regular expression in `crawl.path_budgets` admits and refuses the same
 /// listings and products on `facets.test` as the equivalent globs.
 ///
-/// Covers: setting:crawl.path_budgets
+/// Covers: `setting:crawl.path_budgets`
 #[test]
 fn regex_path_budgets_match_glob_reach_in_rust_sdk() {
     let env = TestEnv::new();
@@ -269,7 +265,7 @@ fn regex_path_budgets_match_glob_reach_in_rust_sdk() {
 /// `include` / `exclude` admits and refuses the same URLs as globs of the
 /// same reach on the Proving ground.
 ///
-/// Covers: operation:crawl.start, operation:crawl_request.enqueue_links
+/// Covers: `operation:crawl.start`, `operation:crawl_request.enqueue_links`
 #[test]
 fn regex_sitemap_rules_and_enqueue_links_match_glob_reach_in_rust_sdk() {
     let env = TestEnv::new();
@@ -414,7 +410,7 @@ fn regex_sitemap_rules_and_enqueue_links_match_glob_reach_in_rust_sdk() {
 /// `Seed::sitemap`) and fail `ctx.enqueue_links` with `pattern_unsupported`
 /// naming the construct.
 ///
-/// Covers: setting:crawl.scope.include, setting:crawl.scope.exclude, setting:crawl.path_budgets, error:pattern_unsupported
+/// Covers: `setting:crawl.scope.include`, `setting:crawl.scope.exclude`, `setting:crawl.path_budgets`, `error:pattern_unsupported`
 #[test]
 fn lookaround_and_backreference_fail_start_and_enqueue_links_in_rust_sdk() {
     let env = TestEnv::new();

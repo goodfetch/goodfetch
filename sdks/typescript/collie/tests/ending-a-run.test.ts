@@ -155,7 +155,6 @@ describe("Ending a Run on the Scripted engine", { tags: ["hermetic"] }, () => {
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/finish-stop-and-progress.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const answered = await played(await Collie.connect({ env, logger }));
 
       await checkPlayed(clientCase, answered);
@@ -179,7 +178,6 @@ describe("Ending a Run on the Scripted engine", { tags: ["hermetic"] }, () => {
         "socket",
       );
       const { logger } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: testEnv.env, engine: "daemon", logger });
       const answered = await played(collie);
       const exit = await daemon.exit;

@@ -2,10 +2,6 @@
 //! Lead Daemon behavior, 10-minute token check cache, and group erasure
 //! broadcasts over loopback mutual TLS (ADRs 0041, 0046 and 0055, issue 258).
 #![expect(
-    clippy::doc_markdown,
-    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "loopback tests write Lead Daemon files and run blocking Charging calls on test threads"
 )]
@@ -404,7 +400,7 @@ async fn wait_for_cached_limits(node: &GroupNode, expected: usize) {
 /// statements (`E3`), while taking a Slice costs 1 SQLite transaction on the
 /// Lead Daemon.
 ///
-/// Covers: story:3-112, story:3-115
+/// Covers: `story:3-112`, `story:3-115`
 #[test]
 fn group_wide_limits_and_redirect_enforce_with_zero_in_memory_round_trips() {
     let runtime = real_time_runtime();
@@ -602,7 +598,7 @@ fn group_wide_limits_and_redirect_enforce_with_zero_in_memory_round_trips() {
 /// - the last pushed Operator policy still applies;
 /// - `group.lead_reachability_changed` is published on transitions.
 ///
-/// Covers: story:3-112, story:3-115, event:group.lead_reachability_changed
+/// Covers: `story:3-112`, `story:3-115`, `event:group.lead_reachability_changed`
 #[test]
 fn unreachable_lead_spends_held_slices_caches_tokens_and_emits_event() {
     let runtime = real_time_runtime();
@@ -796,7 +792,7 @@ fn unreachable_lead_spends_held_slices_caches_tokens_and_emits_event() {
 /// the Lead Daemon to every Group member's local Response cache, collecting
 /// acknowledgements and recording offline members as pending.
 ///
-/// Covers: story:3-112
+/// Covers: `story:3-112`
 #[test]
 fn erasure_broadcast_clears_caches_across_group_and_tracks_offline_members() {
     let runtime = real_time_runtime();
@@ -922,7 +918,7 @@ fn erasure_broadcast_clears_caches_across_group_and_tracks_offline_members() {
 /// applies, and acknowledges every pending erasure on rejoin before serving
 /// cached entries (ADRs 0046 and 0055, issue 821).
 ///
-/// Covers: story:6-45
+/// Covers: `story:6-45`
 #[test]
 fn rejoining_group_member_syncs_pending_erasures_before_serving() {
     let runtime = real_time_runtime();
@@ -1032,7 +1028,7 @@ fn rejoining_group_member_syncs_pending_erasures_before_serving() {
 /// `group.erasure.sync` propagates the error instead of falsely answering
 /// `pending: []` to a rejoining Group member (ADR 0055, issue 821).
 ///
-/// Covers: story:6-45
+/// Covers: `story:6-45`
 #[test]
 fn erasure_sync_propagates_pending_erasures_store_read_error() {
     let runtime = real_time_runtime();
@@ -1133,7 +1129,7 @@ fn erasure_sync_propagates_pending_erasures_store_read_error() {
 /// than the Group member has durably recorded with `lead_epoch_stale`
 /// (ADR 0055, issue 821).
 ///
-/// Covers: story:6-45
+/// Covers: `story:6-45`
 #[test]
 fn erasure_sync_rejects_stale_lead_epoch_from_peer() {
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -1228,7 +1224,7 @@ fn erasure_sync_rejects_stale_lead_epoch_from_peer() {
 /// finishes, non-erased entries are served again while erased entries stay
 /// gone (ADRs 0046 and 0055, issue 821).
 ///
-/// Covers: story:6-45
+/// Covers: `story:6-45`
 #[test]
 fn deferred_erasure_sync_pauses_cache_reads_until_sync_completes() {
     let runtime = real_time_runtime();

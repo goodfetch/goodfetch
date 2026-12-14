@@ -5,10 +5,6 @@
 //! text, invalid parameter refusals before the browser, and Provenance's
 //! `unguarded_input` entries for every operation.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::too_many_lines,
     reason = "each integration test drives one multi-step input sequence on real Chrome"
 )]
@@ -68,7 +64,7 @@ fn cdp_log_settings() -> Map<String, Value> {
 /// Keyboard calls carry held modifiers across calls, split ASCII keys and
 /// non-ASCII inserts when typing, honour delays, and mark each call
 /// unguarded in Provenance on real Chrome for Testing.
-/// Covers: story:5-9, operation:page.keyboard.down, operation:page.keyboard.up, operation:page.keyboard.press, operation:page.keyboard.type, operation:page.keyboard.insert_text
+/// Covers: `story:5-9`, `operation:page.keyboard.down`, `operation:page.keyboard.up`, `operation:page.keyboard.press`, `operation:page.keyboard.type`, `operation:page.keyboard.insert_text`
 #[test]
 fn keyboard_carries_held_modifiers_types_mixed_text_and_marks_provenance() {
     let gate = RecordingGate::new();
@@ -181,7 +177,7 @@ fn keyboard_carries_held_modifiers_types_mixed_text_and_marks_provenance() {
 /// Mouse and touchscreen calls carry held buttons and keyboard modifiers
 /// across calls, interpolate stepped moves, and mark every call unguarded
 /// in Provenance on real Chrome for Testing.
-/// Covers: story:5-9, operation:page.mouse.move, operation:page.mouse.down, operation:page.mouse.up, operation:page.mouse.click, operation:page.mouse.dblclick, operation:page.mouse.wheel, operation:page.touchscreen.tap
+/// Covers: `story:5-9`, `operation:page.mouse.move`, `operation:page.mouse.down`, `operation:page.mouse.up`, `operation:page.mouse.click`, `operation:page.mouse.dblclick`, `operation:page.mouse.wheel`, `operation:page.touchscreen.tap`
 #[test]
 fn mouse_and_touchscreen_carry_state_and_mark_provenance() {
     let gate = RecordingGate::new();

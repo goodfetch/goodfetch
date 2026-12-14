@@ -617,10 +617,18 @@ fn doc_text(attribute: &syn::Attribute) -> Option<String> {
     }
 }
 
-/// The comma-separated Feature IDs of a declaration's line.
+/// The comma-separated Feature IDs of a declaration's line, stripping optional
+/// surrounding Markdown code backticks so `Covers:` lines satisfy
+/// `clippy::doc_markdown`.
 fn feature_ids(line: &str) -> impl Iterator<Item = String> + '_ {
     line.split(',')
-        .map(str::trim)
+        .map(|feature| {
+            let trimmed = feature.trim();
+            trimmed
+                .strip_prefix('`')
+                .and_then(|inner| inner.strip_suffix('`'))
+                .unwrap_or(trimmed)
+        })
         .filter(|feature| !feature.is_empty())
         .map(str::to_owned)
 }

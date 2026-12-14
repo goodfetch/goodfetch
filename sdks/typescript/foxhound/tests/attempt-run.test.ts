@@ -69,7 +69,6 @@ describe("a handler's `ctx.run` on an Attached engine", { tags: ["browser"] }, (
       shop.handle(decoy, () => {
         decoys += 1;
       });
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
 
       const run = await foxhound.startCrawl(shop, { seeds: [seed(start, listing)], settings });
@@ -140,7 +139,6 @@ describe("a handler's `ctx.run` on an Attached engine", { tags: ["browser"] }, (
         });
         if (attempt === 1) throw new Error("the first attempt fails after its writes");
       });
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
 
       const run = await foxhound.startCrawl(crawl, { seeds: [seed(start, page)], settings });
@@ -190,7 +188,6 @@ describe("a handler's `ctx.run` on an Attached engine", { tags: ["browser"] }, (
         read.push([values, rejections]);
         if (first) await context.enqueue(start, page, { key: "second" });
       });
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
 
       const run = await foxhound.startCrawl(crawl, {

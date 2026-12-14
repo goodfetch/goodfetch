@@ -359,7 +359,7 @@ where
     })
 }
 
-/// Covers: story:3-30, operation:run.checkpoint, event:run.checkpointing
+/// Covers: `story:3-30`, `operation:run.checkpoint`, `event:run.checkpointing`
 #[test]
 fn a_checkpoint_is_complete_at_its_location_when_answered_and_announced_first() {
     let env = TestEnv::new();
@@ -400,7 +400,7 @@ fn a_checkpoint_is_complete_at_its_location_when_answered_and_announced_first() 
 /// A pause checkpoints and stops the Run, resumable; after a restart of
 /// its engine, the resume takes the next run epoch and the Run goes on to
 /// its end.
-/// Covers: story:3-35, operation:run.pause, operation:run.resume, event:run.stopping
+/// Covers: `story:3-35`, `operation:run.pause`, `operation:run.resume`, `event:run.stopping`
 #[test]
 fn a_paused_run_survives_a_restart_and_resumes_at_the_next_run_epoch() {
     let env = TestEnv::new();
@@ -464,7 +464,7 @@ fn a_paused_run_survives_a_restart_and_resumes_at_the_next_run_epoch() {
 /// that Checkpoint in another home at the next run epoch and redoes what
 /// the first committed after it. The fencing of the first copy's writes
 /// is conformance's two-copies case (`conformance/two-copies/cases.toml`).
-/// Covers: story:3-34, operation:run.resume
+/// Covers: `story:3-34`, `operation:run.resume`
 #[test]
 fn a_run_resumed_on_another_machine_redoes_the_work_since_its_checkpoint() {
     let (first, second) = (TestEnv::new(), TestEnv::new());
@@ -532,7 +532,7 @@ fn migrated_then_resumed(params: Value) -> (Value, TestEnv) {
     (resumed, second)
 }
 
-/// Covers: story:3-36, error:session_bound_to_machine
+/// Covers: `story:3-36`, `error:session_bound_to_machine`
 #[test]
 fn a_run_bound_to_its_machine_is_refused_on_another_machine() {
     let (resumed, second) = migrated_then_resumed(json!({ "run_id": "bound", "machine": true }));
@@ -547,7 +547,7 @@ fn a_run_bound_to_its_machine_is_refused_on_another_machine() {
     );
 }
 
-/// Covers: story:3-36
+/// Covers: `story:3-36`
 #[test]
 fn a_run_behind_a_browser_host_resumes_on_another_machine() {
     let (resumed, _second) =
@@ -556,7 +556,7 @@ fn a_run_behind_a_browser_host_resumes_on_another_machine() {
     assert_eq!(resumed["result"]["started_as"], json!("resumed"));
 }
 
-/// Covers: story:3-37
+/// Covers: `story:3-37`
 #[test]
 fn a_resumed_run_keeps_the_clean_up_rules_digest_it_recorded() {
     let digest = "6c8abc7a55f570dbb19512bdf4a9321337d1cb2c9b507c105b01b87fabbcc34b";
@@ -574,7 +574,7 @@ fn a_resumed_run_keeps_the_clean_up_rules_digest_it_recorded() {
 
 /// A real Checkpoint whose run-state version is fabricated newer than this
 /// engine's: refused before anything is written, the message snapshotted.
-/// Covers: story:3-38, error:format_version_unsupported
+/// Covers: `story:3-38`, `error:format_version_unsupported`
 #[rstest::rstest]
 #[case::a_newer_minor("0.2")]
 #[case::a_newer_major("1.0")]
@@ -622,7 +622,7 @@ fn a_checkpoint_of_a_newer_version_is_refused_with_a_message_to_upgrade(#[case] 
 /// A file of an older major than the reader's names `upgrade-files`: the
 /// reader's own version fabricated a major ahead, since run state is at
 /// major 0.
-/// Covers: story:3-38, error:format_version_unsupported
+/// Covers: `story:3-38`, `error:format_version_unsupported`
 #[test]
 fn a_file_of_an_older_major_is_refused_naming_upgrade_files() {
     let reader = Format {
@@ -635,7 +635,7 @@ fn a_file_of_an_older_major_is_refused_naming_upgrade_files() {
     insta::assert_debug_snapshot!(refused);
 }
 
-/// Covers: story:3-30, setting:checkpoint.interval
+/// Covers: `story:3-30`, `setting:checkpoint.interval`
 #[test]
 fn a_run_checkpoints_every_interval_of_the_engines_clock() {
     let env = TestEnv::new();
@@ -686,13 +686,13 @@ enum Taken {
 /// it is asked (ADR 0142): a note that rode the open batch, in no commit
 /// yet, is in the copy, whether `run.checkpoint`, `run.migrate`, a clean
 /// stop or `checkpoint.interval` took it.
-/// Covers: story:3-30, setting:run_state.batch.interval, setting:checkpoint.interval
+/// Covers: `story:3-30`, `setting:run_state.batch.interval`, `setting:checkpoint.interval`
 #[rstest::rstest]
-/// Covers: operation:run.checkpoint
+/// Covers: `operation:run.checkpoint`
 #[case::asked(Taken::Asked)]
-/// Covers: operation:run.migrate
+/// Covers: `operation:run.migrate`
 #[case::migrated(Taken::Migrated)]
-/// Covers: operation:run.pause
+/// Covers: `operation:run.pause`
 #[case::paused(Taken::Paused)]
 #[case::periodic(Taken::Periodic)]
 fn every_checkpoint_first_writes_the_open_run_state_batch(#[case] taken: Taken) {
@@ -778,7 +778,7 @@ fn every_checkpoint_first_writes_the_open_run_state_batch(#[case] taken: Taken) 
     );
 }
 
-/// Covers: story:3-131, operation:run.abort, event:run.aborting, event:run.stopping
+/// Covers: `story:3-131`, `operation:run.abort`, `event:run.aborting`, `event:run.stopping`
 #[test]
 fn an_abort_announces_itself_and_its_clean_stop_writes_a_checkpoint() {
     let env = TestEnv::new();
@@ -806,7 +806,7 @@ fn an_abort_announces_itself_and_its_clean_stop_writes_a_checkpoint() {
     );
 }
 
-/// Covers: story:3-131, story:3-30, operation:run.migrate, event:run.migrating
+/// Covers: `story:3-131`, `story:3-30`, `operation:run.migrate`, `event:run.migrating`
 #[test]
 fn a_migration_announces_itself_and_stops_with_its_checkpoint_where_asked() {
     let env = TestEnv::new();
@@ -849,7 +849,7 @@ fn a_migration_announces_itself_and_stops_with_its_checkpoint_where_asked() {
 
 /// A location whose folder refuses the write: `file_write_failed` with the
 /// OS's reason, and no file there.
-/// Covers: story:3-30, error:file_write_failed
+/// Covers: `story:3-30`, `error:file_write_failed`
 #[cfg(unix)]
 #[test]
 fn a_checkpoint_that_cannot_be_written_fails_and_leaves_no_file() {
@@ -897,7 +897,7 @@ fn a_checkpoint_that_cannot_be_written_fails_and_leaves_no_file() {
 /// those its record states, and an engine of today resumes the Run it holds
 /// at the next run epoch, keeping its Clean-up rules digest and the
 /// Download's file it carries, which saves whole.
-/// Covers: story:3-37, story:3-38, story:6-17
+/// Covers: `story:3-37`, `story:3-38`, `story:6-17`
 #[test]
 fn the_head_sets_checkpoint_matches_its_record_and_resumes() {
     let head = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compat/run-state/head");
@@ -957,7 +957,7 @@ fn the_head_sets_checkpoint_matches_its_record_and_resumes() {
 /// are in none of its Checkpoint's bytes nor its run folder's, in any
 /// encoding (ADR 0067). A Checkpoint has no encrypted field yet: Sessions
 /// and their run key are area 4's.
-/// Covers: story:3-30
+/// Covers: `story:3-30`
 #[test]
 fn secret_canaries_planted_in_a_run_are_absent_from_its_checkpoint() {
     let env = TestEnv::new();

@@ -13,10 +13,6 @@
 //! its URL and why and never stop the rest (pitfall U19); and an entry
 //! robots.txt disallows ends `skipped` with `robots_txt`, unsent and
 //! unhandled (ADR 0086).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv};
 use rstest::rstest;
@@ -229,7 +225,7 @@ fn handled(requests: &[(&str, &str)]) -> Vec<(String, String)> {
 /// scope `out_of_scope` and never fetched, and one listed twice
 /// `duplicate`, each in its sitemap's counts.
 ///
-/// Covers: story:4-99, story:6-203, story:6-205, operation:crawl.start, operation:run.seeds
+/// Covers: `story:4-99`, `story:6-203`, `story:6-205`, `operation:crawl.start`, `operation:run.seeds`
 #[test]
 fn a_sitemap_index_seeds_its_entries_with_the_first_matching_rules_label() {
     let env = TestEnv::new();
@@ -280,7 +276,7 @@ fn a_sitemap_index_seeds_its_entries_with_the_first_matching_rules_label() {
 /// the seed's report keeps each with `max_sitemap_nesting`, no entry is
 /// seeded and the Run ends `incomplete`, the bound named.
 ///
-/// Covers: story:6-204, setting:crawl.max_sitemap_nesting
+/// Covers: `story:6-204`, `setting:crawl.max_sitemap_nesting`
 #[test]
 fn a_sitemap_nested_deeper_than_crawl_max_sitemap_nesting_is_not_fetched() {
     let env = TestEnv::new();
@@ -338,10 +334,10 @@ fn a_sitemap_nested_deeper_than_crawl_max_sitemap_nesting_is_not_fetched() {
 /// crawl asked for, and the partner's robots.txt is never fetched (ADR
 /// 0138).
 ///
-/// Covers: story:4-99, story:6-205, story:6-203, operation:crawl.start
+/// Covers: `story:4-99`, `story:6-205`, `story:6-203`, `operation:crawl.start`
 #[rstest]
 #[case::respected(true, &["/cross.xml", "/robots.txt"])]
-/// Covers: setting:site_preferences.respect_robots_txt
+/// Covers: `setting:site_preferences.respect_robots_txt`
 #[case::not_respected(false, &["/cross.xml"])]
 fn a_robots_txt_seed_admits_its_own_hosts_entries_from_the_sitemap_it_cross_submits(
     #[case] respected: bool,
@@ -387,7 +383,7 @@ fn a_robots_txt_seed_admits_its_own_hosts_entries_from_the_sitemap_it_cross_subm
 /// sitemap is not fetched, is reported as a `domain_policy` failure and
 /// yields no requests (ADR 0120, U15 and U20).
 ///
-/// Covers: story:4-99, setting:egress.blocked_domains, operation:crawl.start
+/// Covers: `story:4-99`, `setting:egress.blocked_domains`, `operation:crawl.start`
 #[test]
 fn a_robots_txt_seed_refuses_a_cross_submitted_sitemap_on_a_policy_refused_host() {
     let env = TestEnv::new();
@@ -433,7 +429,7 @@ fn a_robots_txt_seed_refuses_a_cross_submitted_sitemap_on_a_policy_refused_host(
 /// Proving ground's connection record shows zero connections beyond the
 /// observations request itself (ADR 0120, U20).
 ///
-/// Covers: story:4-99, setting:egress.blocked_domains, setting:egress.private_ranges, operation:crawl.start, operation:run.seeds
+/// Covers: `story:4-99`, `setting:egress.blocked_domains`, `setting:egress.private_ranges`, `operation:crawl.start`, `operation:run.seeds`
 #[rstest]
 #[case::blocked_domain(
     json!({ "egress": { "blocked_domains": [BLOCKED] } }),
@@ -507,7 +503,7 @@ fn a_sitemap_on_a_host_the_policy_refuses_is_not_fetched_with_no_connection(
 /// site receives, the sitemaps' and the pages' alike, waits its turn under
 /// `politeness.domain.delay` after robots.txt; no handler is given a sitemap.
 ///
-/// Covers: story:6-204, setting:politeness.domain.delay, setting:egress.blocked_domains, setting:fetch.tier
+/// Covers: `story:6-204`, `setting:politeness.domain.delay`, `setting:egress.blocked_domains`, `setting:fetch.tier`
 #[test]
 fn a_sitemaps_own_fetches_obey_the_domain_policy_politeness_and_robots_txt() {
     let env = TestEnv::new();
@@ -571,7 +567,7 @@ fn a_sitemaps_own_fetches_obey_the_domain_policy_politeness_and_robots_txt() {
 /// A sitemap index past sitemaps.org's 50,000 URLs is not read: its seed's
 /// report keeps it with why, and none of the sitemaps it lists is fetched.
 ///
-/// Covers: story:6-207
+/// Covers: `story:6-207`
 #[test]
 fn a_sitemap_index_past_fifty_thousand_sitemaps_is_reported_unread() {
     let env = TestEnv::new();
@@ -614,7 +610,7 @@ fn a_sitemap_index_past_fifty_thousand_sitemaps_is_reported_unread() {
 /// the seed's counts give the sitemaps read, those that failed, with
 /// their status, and the entries added, never listing one.
 ///
-/// Covers: story:6-206, story:6-207, setting:network.max_decompression_ratio, operation:run.progress
+/// Covers: `story:6-206`, `story:6-207`, `setting:network.max_decompression_ratio`, `operation:run.progress`
 #[test]
 fn a_gzip_and_a_plain_sitemap_seed_and_a_bad_one_never_stops_the_rest() {
     let env = TestEnv::new();
@@ -682,7 +678,7 @@ fn a_gzip_and_a_plain_sitemap_seed_and_a_bad_one_never_stops_the_rest() {
 /// `skipped` with `robots_txt`: it is never sent and no handler is run for
 /// it, while its sitemap's other entry is fetched and handled.
 ///
-/// Covers: story:6-239, setting:fetch.tier
+/// Covers: `story:6-239`, `setting:fetch.tier`
 #[test]
 fn a_sitemap_entry_robots_txt_disallows_ends_skipped_unsent() {
     let env = TestEnv::new();
@@ -737,7 +733,7 @@ fn plain_sitemap(proving_ground: &ProvingGround) -> Value {
 /// as a start's sitemap seed is, its entries handled with their rule's
 /// Label and counted in the Run's report (ticket #914, CO-03).
 ///
-/// Covers: story:6-208, story:6-203, operation:run.add_seed
+/// Covers: `story:6-208`, `story:6-203`, `operation:run.add_seed`
 #[test]
 fn a_sitemap_seed_added_to_a_running_crawl_is_committed_at_once_and_read() {
     let env = TestEnv::new();
@@ -800,7 +796,7 @@ fn a_sitemap_seed_added_to_a_running_crawl_is_committed_at_once_and_read() {
 /// commits with that attempt, its entries each handled once (ticket #914,
 /// ADR 0093).
 ///
-/// Covers: story:6-208, story:6-236, operation:run.add_seed
+/// Covers: `story:6-208`, `story:6-236`, `operation:run.add_seed`
 #[test]
 fn a_sitemap_seed_staged_by_a_failed_attempt_is_discarded_and_its_retry_commits_its_own() {
     let env = TestEnv::new();
@@ -888,7 +884,7 @@ fn a_sitemap_seed_staged_by_a_failed_attempt_is_discarded_and_its_retry_commits_
 /// look-around or a back-reference fails `crawl.start` with
 /// `pattern_unsupported` naming the construct (#3707).
 ///
-/// Covers: operation:crawl.start, error:pattern_unsupported
+/// Covers: `operation:crawl.start`, `error:pattern_unsupported`
 #[test]
 fn a_sitemap_seed_with_regex_rules_matches_glob_reach_and_refuses_unsupported_regex() {
     let env = TestEnv::new();

@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::fmt;
 use std::time::Duration;
 
@@ -77,7 +72,7 @@ impl std::error::Error for Wrapping {
     }
 }
 
-/// Covers: story:11-30, story:11-36, story:11-187, error:hook_failed
+/// Covers: `story:11-30`, `story:11-36`, `story:11-187`, `error:hook_failed`
 #[test]
 fn an_answer_keeps_its_code_group_flag_and_fields_and_reads_its_details_by_type() {
     let error = answer("hook_failed", ErrorGroup::Program, &hook_failed_details());
@@ -93,7 +88,7 @@ fn an_answer_keeps_its_code_group_flag_and_fields_and_reads_its_details_by_type(
     assert_eq!(error.details::<PathNotWritableDetails>(), None);
 }
 
-/// Covers: story:11-36, block-cause:decoy
+/// Covers: `story:11-36`, `block-cause:decoy`
 #[test]
 fn a_blocked_answer_with_foxhounds_decoy_cause_reads_it_as_unknown() {
     let error = answer(
@@ -117,7 +112,7 @@ fn a_blocked_answer_with_foxhounds_decoy_cause_reads_it_as_unknown() {
 /// ADRs 0080 and 0101: how long a Model provider asks to wait reads as a
 /// `Duration`, never a point in time, and as none when it asks for no wait.
 ///
-/// Covers: error:model_unavailable
+/// Covers: `error:model_unavailable`
 #[test]
 fn a_model_unavailable_answer_reads_its_retry_after_as_a_duration() {
     let waiting = answer(
@@ -146,7 +141,7 @@ fn a_model_unavailable_answer_reads_its_retry_after_as_a_duration() {
     );
 }
 
-/// Covers: story:11-36, error:page_navigated_during_call
+/// Covers: `story:11-36`, `error:page_navigated_during_call`
 #[test]
 fn a_navigation_during_an_ai_verb_reads_both_documents_by_type() {
     let error = answer(
@@ -169,7 +164,7 @@ fn a_navigation_during_an_ai_verb_reads_both_documents_by_type() {
     );
 }
 
-/// Covers: story:11-36, error:secret_unavailable
+/// Covers: `story:11-36`, `error:secret_unavailable`
 #[test]
 fn a_secret_provider_that_made_no_code_reads_as_no_code() {
     let error = answer(
@@ -188,7 +183,7 @@ fn a_secret_provider_that_made_no_code_reads_as_no_code() {
     assert_eq!(details.failure, SecretFailure::NoCode);
 }
 
-/// Covers: story:11-36, story:11-187
+/// Covers: `story:11-36`, `story:11-187`
 #[test]
 fn a_code_this_program_does_not_know_stays_a_value_of_its_group() {
     let error = answer("brand_new", ErrorGroup::Unavailable, &json!({}));
@@ -200,7 +195,7 @@ fn a_code_this_program_does_not_know_stays_a_value_of_its_group() {
 /// A program written for Collie that meets a Foxhound engine (ADRs 0079
 /// and 0095): each Error code only Foxhound carries reaches it as a value
 /// of the code's group, with the code and retryable flag the engine sent.
-/// Covers: story:11-1143
+/// Covers: `story:11-1143`
 #[test]
 fn each_code_only_foxhound_carries_reaches_a_collie_program_as_its_groups_value() {
     let foxhounds: Vec<_> = MODULES
@@ -246,7 +241,7 @@ fn each_code_only_foxhound_carries_reaches_a_collie_program_as_its_groups_value(
     assert_eq!(read, sent);
 }
 
-/// Covers: story:11-36, error:handler_failed
+/// Covers: `story:11-36`, `error:handler_failed`
 #[test]
 fn a_programs_own_error_fails_with_the_places_code_and_its_source_chain() {
     let own = parse_count("ten").unwrap_err();
@@ -265,7 +260,7 @@ fn a_programs_own_error_fails_with_the_places_code_and_its_source_chain() {
     assert!(std::error::Error::source(&error).is_some());
 }
 
-/// Covers: story:11-36, error:handler_failed
+/// Covers: `story:11-36`, `error:handler_failed`
 #[test]
 fn an_error_that_wraps_the_sdks_own_is_the_programs_own() {
     let wrapping: BoxError = Box::new(Wrapping(answer(
@@ -283,7 +278,7 @@ fn an_error_that_wraps_the_sdks_own_is_the_programs_own() {
     );
 }
 
-/// Covers: error:hook_failed
+/// Covers: `error:hook_failed`
 #[test]
 fn a_box_holding_the_sdks_own_error_keeps_its_code_and_flag() {
     let sdk: BoxError = answer("hook_failed", ErrorGroup::Program, &hook_failed_details()).into();
@@ -295,7 +290,7 @@ fn a_box_holding_the_sdks_own_error_keeps_its_code_and_flag() {
     assert_eq!(error.to_object().data.code, "hook_failed");
 }
 
-/// Covers: story:11-30
+/// Covers: `story:11-30`
 #[test]
 fn an_answers_limit_names_the_setting_its_value_layer_and_origin() {
     let error = answer(

@@ -9,10 +9,6 @@
     reason = "a test opens its own WebSocket to the Daemon, outside the engine (ADR 0060)"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test waits for the Daemon's Audit log from its own thread"
 )]
@@ -135,7 +131,7 @@ fn refusals(env: &TestEnv, count: usize) -> Vec<Value> {
 /// `Origin` with its token open; and the Audit log records the choice with
 /// the address and the proxies it trusts.
 ///
-/// Covers: story:4-25, story:4-26, setting:daemon.tls.upstream, setting:daemon.trusted_proxies, command:daemon.run
+/// Covers: `story:4-25`, `story:4-26`, `setting:daemon.tls.upstream`, `setting:daemon.trusted_proxies`, `command:daemon.run`
 #[test]
 fn behind_tls_terminated_upstream_the_daemon_still_requires_its_token_host_and_origin() {
     let env = TestEnv::new();
@@ -198,7 +194,7 @@ fn behind_tls_terminated_upstream_the_daemon_still_requires_its_token_host_and_o
 /// from any other peer its `X-Forwarded-*` headers are not read, and its
 /// `Host` is foreign.
 ///
-/// Covers: story:4-26, setting:daemon.tls.upstream, setting:daemon.trusted_proxies
+/// Covers: `story:4-26`, `setting:daemon.tls.upstream`, `setting:daemon.trusted_proxies`
 #[rstest]
 #[case::from_an_unlisted_address("[\"192.0.2.1\"]", Err(403))]
 #[case::from_a_listed_address("[\"127.0.0.0/8\"]", Ok(Some(json!("collie"))))]

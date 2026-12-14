@@ -8,10 +8,6 @@
 //! `enqueue-base.test.ts` and `test_link_payload_attached.py` of Foxhound's
 //! packages.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "the handlers note what they saw on the test's own side, which loom does not model (ADR 0060)"
 )]
@@ -73,7 +69,7 @@ fn taken<T: Clone>(noted: &Noted<T>) -> Vec<T> {
 /// `skipped_by_payload`, and the others take their text, as the Frontier
 /// judges each.
 ///
-/// Covers: story:11-1021, operation:crawl_request.enqueue_links
+/// Covers: `story:11-1021`, `operation:crawl_request.enqueue_links`
 #[test]
 fn enqueue_links_gives_each_link_the_payload_its_function_answers() {
     let env = TestEnv::new();
@@ -180,7 +176,7 @@ fn enqueue_links_gives_each_link_the_payload_its_function_answers() {
 /// `/old/shelf` moved to, `/new/shelf/`. Neither request reaches a wrong
 /// base's `404`.
 ///
-/// Covers: story:11-1022, operation:crawl_request.enqueue
+/// Covers: `story:11-1022`, `operation:crawl_request.enqueue`
 #[test]
 fn a_relative_enqueue_resolves_against_its_documents_base_url() {
     let env = TestEnv::new();
@@ -251,7 +247,7 @@ fn a_relative_enqueue_resolves_against_its_documents_base_url() {
 /// whose order page names the ordered product, and two URLs enqueued under
 /// one `key` are one Crawl request, the second answered `duplicate`.
 ///
-/// Covers: story:11-1020, story:11-1023, operation:crawl_request.enqueue
+/// Covers: `story:11-1020`, `story:11-1023`, `operation:crawl_request.enqueue`
 #[test]
 fn a_blocking_enqueue_sends_its_method_body_and_key() {
     let env = TestEnv::new();

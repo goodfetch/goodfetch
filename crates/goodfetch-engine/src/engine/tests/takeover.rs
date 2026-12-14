@@ -169,7 +169,7 @@ fn lock_file(folder: &Path) -> File {
         .unwrap()
 }
 
-/// Covers: operation:run.abort
+/// Covers: `operation:run.abort`
 #[test]
 fn an_abort_takes_the_writer_role_of_a_run_whose_engine_died_at_the_next_run_epoch() {
     let env = TestEnv::new();
@@ -208,7 +208,7 @@ fn an_abort_takes_the_writer_role_of_a_run_whose_engine_died_at_the_next_run_epo
 
 /// A reader's test that holds the lock as the writer first tries it, then
 /// lets go, never fails the takeover: the writer retries.
-/// Covers: story:3-46, operation:run.abort
+/// Covers: `story:3-46`, `operation:run.abort`
 #[test]
 fn a_readers_test_at_the_moment_of_a_takeover_never_fails_it() {
     let env = TestEnv::new();
@@ -243,11 +243,11 @@ fn a_readers_test_at_the_moment_of_a_takeover_never_fails_it() {
 /// A reader's test that holds the lock as a start or a resume first tries
 /// it, then lets go, never fails it with `run_in_use`: the writer retries,
 /// as every writer that takes the lock does (ADR 0031).
-/// Covers: story:3-46
+/// Covers: `story:3-46`
 #[rstest]
-/// Covers: operation:run.start
+/// Covers: `operation:run.start`
 #[case::start("run.start", "fresh")]
-/// Covers: operation:run.resume
+/// Covers: `operation:run.resume`
 #[case::resume("run.resume", "orphan")]
 fn a_readers_test_at_the_moment_of_a_start_or_a_resume_never_fails_it(
     #[case] method: &str,
@@ -284,7 +284,7 @@ fn a_readers_test_at_the_moment_of_a_start_or_a_resume_never_fails_it(
     );
 }
 
-/// Covers: error:run_busy, operation:run.abort
+/// Covers: `error:run_busy`, `operation:run.abort`
 #[test]
 fn a_writer_lock_another_engine_keeps_fails_the_abort_as_busy_once_retried() {
     let env = TestEnv::new();
@@ -306,7 +306,7 @@ fn a_writer_lock_another_engine_keeps_fails_the_abort_as_busy_once_retried() {
     );
 }
 
-/// Covers: error:run_not_owned, operation:run.abort
+/// Covers: `error:run_not_owned`, `operation:run.abort`
 #[test]
 fn a_forwarded_abort_of_a_run_this_engine_does_not_own_answers_run_not_owned() {
     let env = TestEnv::new();
@@ -334,7 +334,7 @@ fn a_forwarded_abort_of_a_run_this_engine_does_not_own_answers_run_not_owned() {
 
 /// A Collie engine reads a Run that needs Foxhound like any other, and
 /// refuses to take its writer role, leaving its run file as it was (ADR 0098).
-/// Covers: story:3-141, error:not_in_product, operation:run.abort
+/// Covers: `story:3-141`, `error:not_in_product`, `operation:run.abort`
 #[test]
 fn a_collie_engine_refuses_the_writer_role_of_a_run_that_needs_foxhound() {
     assert_eq!(
@@ -349,7 +349,7 @@ fn a_collie_engine_refuses_the_writer_role_of_a_run_that_needs_foxhound() {
 
 /// A Foxhound engine takes the writer role of a Run that needs Foxhound and
 /// stops it at the next epoch (ADR 0098).
-/// Covers: story:3-141, operation:run.abort
+/// Covers: `story:3-141`, `operation:run.abort`
 #[test]
 fn a_foxhound_engine_takes_the_writer_role_of_a_run_that_needs_foxhound() {
     assert_eq!(

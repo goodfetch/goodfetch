@@ -205,7 +205,6 @@ test(
         "Start a run that orders the product of the catalog's order page once, then crawls the catalog",
         async () => {
           const start = await taskStartUrl(provingGround, CATALOG_TASK);
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           firstClient = await Foxhound.connect({ env: run.env });
           firstRun = await firstClient.startCrawl(
             { extraction: catalogExtraction() },
@@ -260,7 +259,6 @@ test(
             throw new Error("second home not started");
           }
           const start = await taskStartUrl(provingGround, CATALOG_TASK);
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           secondClient = await Foxhound.connect({
             env: productEnv(secondEnv.description, run.product),
           });

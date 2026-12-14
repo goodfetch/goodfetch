@@ -140,7 +140,7 @@ fn beyond_the_site(observations: &Value, site: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Covers: story:4-80, story:4-81, row:SC-10
+/// Covers: `story:4-80`, `story:4-81`, `row:SC-10`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start_downloading_browser(

@@ -2,10 +2,6 @@
 //! #666): the shared vectors, which the TypeScript and Python packages
 //! pass too, the header checks of ADR 0067's hostile-input table, and the
 //! signing key's canary.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::{
     Canaries, HeaderSource, HostileTables, Output, SecretKind, SignedVector, VerificationCase,
@@ -83,7 +79,7 @@ fn outcome(case: &VerificationCase) -> (VerificationOutcome, Option<u64>) {
 /// `v1` and `v2a` ones among them, is what the signer sends, and each of
 /// its keys verifies it on its own, a rotation's old key as its new one.
 ///
-/// Covers: story:4-88
+/// Covers: `story:4-88`
 #[test]
 fn every_signed_vector_is_what_the_signer_sends_and_each_key_verifies() {
     let vectors = webhook_signatures();
@@ -134,7 +130,7 @@ fn every_signed_vector_is_what_the_signer_sends_and_each_key_verifies() {
 /// the past or the future is refused, and a verified delivery gives its
 /// run epoch.
 ///
-/// Covers: story:4-88
+/// Covers: `story:4-88`
 #[test]
 fn every_verification_case_gets_its_outcome() {
     let vectors = webhook_signatures();
@@ -154,7 +150,7 @@ fn every_verification_case_gets_its_outcome() {
 /// A delivery's body puts the run epoch beside its data, byte for byte as
 /// the shared rotation vector signs it.
 ///
-/// Covers: story:4-88
+/// Covers: `story:4-88`
 #[test]
 fn a_delivery_body_carries_the_run_epoch_beside_its_data() {
     let vectors = webhook_signatures();
@@ -189,7 +185,7 @@ fn rotation_signer() -> Signer {
 /// a delivery is signed, naming the header and never its value; a plain
 /// header goes first, before the three Standard Webhooks headers.
 ///
-/// Covers: story:4-88, error:header_value_invalid
+/// Covers: `story:4-88`, `error:header_value_invalid`
 #[test]
 fn a_webhook_header_holding_a_cr_an_lf_or_a_nul_is_refused() {
     let tables = HostileTables::committed().unwrap();
@@ -306,7 +302,7 @@ fn a_signer_takes_a_key_and_a_v2a_key_its_endpoint() {
 /// the keys, the signer or the verifier, nor in a refusal's text: its
 /// value, the key's bytes, shows only in the signature it makes.
 ///
-/// Covers: story:4-88
+/// Covers: `story:4-88`
 #[test]
 fn a_webhook_signing_secret_shows_in_no_debug_form_or_refusal() {
     let mut canaries = Canaries::new(666);

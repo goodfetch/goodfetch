@@ -8,10 +8,6 @@
 //! with `connection_overloaded`. Over a peer the test plays on the
 //! in-memory network, on the paused clock, which moves only once the
 //! Client has nothing left to do.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::VecDeque;
 use std::future::{Future, IntoFuture as _};
@@ -218,7 +214,7 @@ fn queued_calls_leave_the_queue_in_the_order_they_were_made() {
 /// `deadline_exceeded`, waiting for `calls_in_flight`, its limit the call's
 /// `timeout`, and is never sent (AC 2).
 ///
-/// Covers: error:deadline_exceeded
+/// Covers: `error:deadline_exceeded`
 #[test]
 fn a_queued_call_past_its_timeout_fails_with_it_and_is_never_sent() {
     let (network, lines, writer) = scripted();
@@ -312,7 +308,7 @@ fn a_cancelled_queued_call_is_never_sent() {
 /// `connection.max_pending_calls`: the call made after it is taken and
 /// sent in its place (AC 2).
 ///
-/// Covers: setting:connection.max_pending_calls
+/// Covers: `setting:connection.max_pending_calls`
 #[test]
 fn a_dropped_queued_call_the_engine_cannot_cancel_is_never_sent_nor_held() {
     let (network, lines, writer) = scripted();
@@ -345,7 +341,7 @@ fn a_dropped_queued_call_the_engine_cannot_cancel_is_never_sent_nor_held() {
 /// counts against `connection.max_pending_calls`, though it keeps its
 /// place in flight until the engine answers it: the next call is taken.
 ///
-/// Covers: setting:connection.max_pending_calls
+/// Covers: `setting:connection.max_pending_calls`
 #[test]
 fn a_cancelled_sent_call_no_longer_counts_against_the_pending_calls_bound() {
     let (network, lines, writer) = scripted();
@@ -383,7 +379,7 @@ fn a_cancelled_sent_call_no_longer_counts_against_the_pending_calls_bound() {
 /// the bound `pending_calls` and its value, unsent, while the calls made
 /// before it go on (AC 3).
 ///
-/// Covers: setting:connection.max_pending_calls, error:connection_overloaded
+/// Covers: `setting:connection.max_pending_calls`, `error:connection_overloaded`
 #[test]
 fn a_call_past_the_pending_calls_bound_fails_at_once_overloaded() {
     let (network, lines, writer) = scripted();
@@ -422,7 +418,7 @@ fn a_call_past_the_pending_calls_bound_fails_at_once_overloaded() {
 /// `connection_overloaded` and the bound `queued_write_bytes`, while one
 /// message larger than the bound is still taken when nothing waits.
 ///
-/// Covers: setting:connection.max_queued_write_bytes, error:connection_overloaded
+/// Covers: `setting:connection.max_queued_write_bytes`, `error:connection_overloaded`
 #[test]
 fn a_call_past_the_queued_write_bytes_bound_fails_at_once_overloaded() {
     // The in-memory link holds 64 KiB the engine has not read, so the
@@ -487,7 +483,7 @@ async fn serve_answered(mut lines: PeerLines, mut writer: PeerWriter) -> Vec<Opt
 /// refuses the opening with `setting_invalid`, its key and the run layer,
 /// before the engine is reached.
 ///
-/// Covers: setting:connection.max_pending_calls, setting:connection.max_queued_write_bytes, error:setting_invalid
+/// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `error:setting_invalid`
 #[rstest::rstest]
 #[case::no_call_at_all("max_pending_calls", json!(0))]
 #[case::a_fraction_of_a_byte("max_queued_write_bytes", json!(1.5))]

@@ -93,7 +93,7 @@ fn found_in_home(env: &TestEnv, canaries: &Canaries) -> BTreeSet<&'static str> {
         .collect()
 }
 
-/// Covers: story:3-39, operation:run.discard
+/// Covers: `story:3-39`, `operation:run.discard`
 #[test]
 fn a_run_discarded_in_the_per_run_layout_leaves_none_of_its_secrets_in_the_home() {
     let env = TestEnv::new();
@@ -127,7 +127,7 @@ fn a_run_discarded_in_the_per_run_layout_leaves_none_of_its_secrets_in_the_home(
 /// database nor its `-wal` and `-shm` files hold any of the Run's secrets,
 /// while the Run kept beside it is still listed and found (ADR 0002).
 ///
-/// Covers: story:3-39, operation:run.discard, setting:run_state.layout
+/// Covers: `story:3-39`, `operation:run.discard`, `setting:run_state.layout`
 #[test]
 fn a_run_discarded_in_the_per_install_layout_leaves_none_of_its_secrets_in_the_install_database() {
     let env = TestEnv::new();
@@ -200,7 +200,7 @@ fn index_row(index: &Path, run_id: &str) -> (String, String, Option<String>) {
 /// status line; discarding it again changes nothing; and a start under its
 /// Run ID begins a new Run that finds none of its Key-value store (ADRs
 /// 0001 and 0036).
-/// Covers: story:3-39, operation:run.discard
+/// Covers: `story:3-39`, `operation:run.discard`
 #[test]
 fn a_start_under_a_discarded_runs_id_begins_a_new_run_that_finds_none_of_its_state() {
     let env = TestEnv::new();
@@ -268,7 +268,7 @@ fn a_start_under_a_discarded_runs_id_begins_a_new_run_that_finds_none_of_its_sta
 /// progress read and a start of the Run being discarded are refused with
 /// `run_in_use`; once the reader lets go, the discard ends and the Run is
 /// gone.
-/// Covers: story:3-39, story:3-102, operation:run.discard, operation:daemon.health, error:run_in_use
+/// Covers: `story:3-39`, `story:3-102`, `operation:run.discard`, `operation:daemon.health`, `error:run_in_use`
 #[test]
 fn a_discard_leaves_the_registry_answering_and_refuses_a_resume_of_its_run() {
     let env = TestEnv::new();
@@ -356,13 +356,13 @@ fn request(id: i64, method: &str, params: &Value) -> Value {
 /// A Run this engine runs is not discarded, failing with `run_live`; one
 /// another engine holds the writer lock of with `run_in_use`; a Run ID no
 /// Run has with `run_not_found`. Each leaves the Runs as they were.
-/// Covers: story:3-39, operation:run.discard
+/// Covers: `story:3-39`, `operation:run.discard`
 #[rstest]
-/// Covers: error:run_live
+/// Covers: `error:run_live`
 #[case::live("live", "run_live")]
-/// Covers: error:run_in_use
+/// Covers: `error:run_in_use`
 #[case::held("held", "run_in_use")]
-/// Covers: error:run_not_found
+/// Covers: `error:run_not_found`
 #[case::unknown("unknown", "run_not_found")]
 fn a_live_run_one_another_engine_writes_and_an_unknown_one_are_not_discarded(
     #[case] run_id: &str,

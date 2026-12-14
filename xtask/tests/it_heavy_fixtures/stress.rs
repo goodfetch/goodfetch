@@ -738,8 +738,19 @@ fn a_test_with_earned_passes_runs_only_what_its_count_still_owes(
 #[test]
 fn a_merged_range_notes_what_is_gone_and_stresses_the_rest() {
     let (workspace, base) = base();
-    move_unchanged(&workspace);
-    workspace.commit_all_with("test: move a test, with no trailer");
+    // Rename across files with a distinct leaf name so it is a real deletion
+    // rather than a 1-for-1 cross-file leaf-name move.
+    workspace.edit(
+        "src/steady.rs",
+        "    #[test]\n    fn unchanged() {}\n\n",
+        "",
+    );
+    workspace.edit(
+        "src/changed.rs",
+        "    #[test]\n    fn kept() {}",
+        "    #[test]\n    fn kept() {}\n\n    #[test]\n    fn unchanged_renamed() {}",
+    );
+    workspace.commit_all_with("test: rename a test across files, with no trailer");
 
     let refused = workspace.xtask(&["stress", "select", "--base", &base, "--within", "stressed"]);
     let noted = workspace.xtask(&[
@@ -760,7 +771,7 @@ fn a_merged_range_notes_what_is_gone_and_stresses_the_rest() {
         noted
             .stdout
             .lines()
-            .any(|line| line == "20\tnextest\tstressed changed::tests::unchanged"),
+            .any(|line| line == "20\tnextest\tstressed changed::tests::unchanged_renamed"),
         "{}",
         noted.stdout
     );

@@ -397,6 +397,7 @@ pub(crate) const GLOBAL_CI_FILES: &[&str] = &[
     "ci/pgo",
     "ci/postgres",
     "ci/pre-merge.sh",
+    "ci/protected-files.toml",
     "ci/pypiserver",
     "ci/quick-nextest.sh",
     "ci/quick-targets.sh",

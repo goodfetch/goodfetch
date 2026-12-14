@@ -155,6 +155,21 @@ fuzz-check:
 notices *arguments:
     {{ _xtask }} notices {{ arguments }}
 
+# Installs locked dependencies for every competitor adapter under
+# `goodfetch-bench/competitors/` (on-demand; outside routine `just lint`).
+competitors-install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for d in goodfetch-bench/competitors/*; do
+      [[ -f "$d/competitor.toml" ]] || continue
+      if [[ -f "$d/pnpm-lock.yaml" ]]; then
+        pnpm install --frozen-lockfile --reporter=silent --dir "$d"
+      fi
+      if [[ -f "$d/uv.lock" ]]; then
+        uv sync --frozen --quiet --directory "$d"
+      fi
+    done
+
 # The security advisories of the Cargo, pnpm and uv lockfiles (the workspace's
 # and external competitor adapters discovered declaratively from
 # `goodfetch-bench/competitors/*/competitor.toml`), against the advisory

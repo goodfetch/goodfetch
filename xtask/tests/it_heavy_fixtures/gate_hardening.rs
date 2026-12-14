@@ -879,12 +879,7 @@ fn every_lint_check_class_turns_red_on_a_real_planted_break() {
             expected_failed_check: "cargo-lock",
             expected_log_needle: "BROKEN_LOCK",
             expected_passing_sibling: "oxlint",
-            expected_skipped_dependents: &[
-                "clippy",
-                "clippy-excluded",
-                "xtask-quarantine",
-                "xtask-chromium-surfaces",
-            ],
+            expected_skipped_dependents: &["clippy", "clippy-excluded", "xtask-quarantine"],
         },
     ];
 

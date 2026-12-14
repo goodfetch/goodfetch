@@ -1377,7 +1377,7 @@ impl HostedBrowserHost {
             let _ = reader.read_to_string(&mut sink);
         });
         Self {
-            address: ready.address.to_string(),
+            address: ready.address.clone(),
             token_path,
             child,
             stderr,
@@ -1726,62 +1726,11 @@ fn assert_model_lend_refuses_file_history(
     drop(ws);
 }
 
-/// On a Daemon where a program visited `file:` then `http:`, a model client's
-/// raw CDP session (`page.new_cdp_session`) and lent endpoint (`page.lend`)
-/// refuse `Page.navigateToHistoryEntry` and `Page.reload` targeting the `file:`
-/// entry while allowing `Page.reload` on the `http:` entry (ADRs 0085, 0089, #2365).
-///
-/// Covers: story:4-6, error:cdp_command_refused, operation:page.new_cdp_session, operation:cdp_session.send, operation:page.lend
-#[test]
-fn cdp_session_and_lend_refuse_file_history_navigation_for_model_client() {
-    let env = TestEnv::new();
-    env.user_configuration("daemon.idle_timeout = 60000\naccounts.enabled = false\n");
-    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
-    let cache = browser_cache(&env).unwrap();
-    let file = local_file(&env, REPORT);
-    let _stops = StopsTheDaemon::of(&env, COLLIE);
-    let started = cli(&env, COLLIE)
-        .env(BROWSERS_PATH_VARIABLE, &cache)
-        .args(["daemon", "start", "--json"])
-        .run()
-        .unwrap();
-    assert_eq!(started.exit, Some(0), "{}", started.stderr);
-    let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
-
-    let mut program = daemon_client(&found);
-    let mut model = DaemonClient::opened(
-        &found.endpoint,
-        &Hello::needing(Product::Collie)
-            .surface(Surface::Mcp)
-            .token(&found.token),
-    );
-    let run = program.call(
-        1,
-        "run.start",
-        &json!({
-            "run_id": "cdp-history-files",
-            "settings": proving_ground_settings(&proving_ground),
-        }),
-    );
-    assert!(run.get("result").is_some(), "{run}");
-    let page = opened(&program.call(2, "run.new_page", &json!({ "run_id": "cdp-history-files" })))
-        .page_id
-        .0;
-
-    let page_a = proving_ground.url("catalog.test", "/catalog/1");
-    assert!(
-        program
-            .call(3, "page.goto", &json!({ "page_id": page, "url": file }))
-            .get("error")
-            .is_none()
-    );
-    assert!(
-        program
-            .call(4, "page.goto", &json!({ "page_id": page, "url": page_a }))
-            .get("error")
-            .is_none()
-    );
-
+fn assert_model_cdp_session_refuses_file_history(
+    program: &mut DaemonClient,
+    model: &mut DaemonClient,
+    page: &str,
+) -> i64 {
     let cdp = model.call(1, "page.new_cdp_session", &json!({ "page_id": page }));
     let cdp_sid = cdp["result"]["cdp_session_id"].as_str().unwrap().to_owned();
     let history = model.call(
@@ -1859,7 +1808,67 @@ fn cdp_session_and_lend_refuse_file_history_navigation_for_model_client() {
         "cdp_session.close",
         &json!({ "cdp_session_id": cdp_sid2 }),
     );
+    file_entry_id
+}
 
+/// On a Daemon where a program visited `file:` then `http:`, a model client's
+/// raw CDP session (`page.new_cdp_session`) and lent endpoint (`page.lend`)
+/// refuse `Page.navigateToHistoryEntry` and `Page.reload` targeting the `file:`
+/// entry while allowing `Page.reload` on the `http:` entry (ADRs 0085, 0089, #2365).
+///
+/// Covers: story:4-6, error:cdp_command_refused, operation:page.new_cdp_session, operation:cdp_session.send, operation:page.lend
+#[test]
+fn cdp_session_and_lend_refuse_file_history_navigation_for_model_client() {
+    let env = TestEnv::new();
+    env.user_configuration("daemon.idle_timeout = 60000\naccounts.enabled = false\n");
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let file = local_file(&env, REPORT);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+    let started = cli(&env, COLLIE)
+        .env(BROWSERS_PATH_VARIABLE, &cache)
+        .args(["daemon", "start", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(started.exit, Some(0), "{}", started.stderr);
+    let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
+
+    let mut program = daemon_client(&found);
+    let mut model = DaemonClient::opened(
+        &found.endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Mcp)
+            .token(&found.token),
+    );
+    let run = program.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "cdp-history-files",
+            "settings": proving_ground_settings(&proving_ground),
+        }),
+    );
+    assert!(run.get("result").is_some(), "{run}");
+    let page = opened(&program.call(2, "run.new_page", &json!({ "run_id": "cdp-history-files" })))
+        .page_id
+        .0;
+
+    let page_a = proving_ground.url("catalog.test", "/catalog/1");
+    assert!(
+        program
+            .call(3, "page.goto", &json!({ "page_id": page, "url": file }))
+            .get("error")
+            .is_none()
+    );
+    assert!(
+        program
+            .call(4, "page.goto", &json!({ "page_id": page, "url": page_a }))
+            .get("error")
+            .is_none()
+    );
+
+    let file_entry_id =
+        assert_model_cdp_session_refuses_file_history(&mut program, &mut model, &page);
     assert_model_lend_refuses_file_history(&mut model, &page, file_entry_id);
 
     let _ = program.call(6, "run.finish", &json!({ "run_id": "cdp-history-files" }));

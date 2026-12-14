@@ -5174,6 +5174,33 @@ mod tests {
         assert_eq!(obj.get("page_id").and_then(Value::as_str), Some("page-1"));
     }
 
+    async fn capture_remote_run_start(host_link: &Arc<BrowserHostLink>, peer: Connection) -> Value {
+        let (peer_reader, mut peer_writer) = peer.split();
+        let mut peer_lines = BufReader::new(peer_reader).lines();
+        let start_fut = host_link.start_remote_run();
+        let peer_fut = async {
+            let line = peer_lines
+                .next_line()
+                .await
+                .expect("read run.start")
+                .expect("run.start line");
+            let msg: Value = serde_json::from_str(&line).expect("json");
+            let mut reply = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": {}
+            }))
+            .expect("encode reply");
+            reply.push(b'\n');
+            peer_writer.write_all(&reply).await.expect("write reply");
+            peer_writer.flush().await.expect("flush reply");
+            msg
+        };
+        let (started, req) = tokio::join!(start_fut, peer_fut);
+        started.expect("start_remote_run succeeds");
+        req
+    }
+
     #[test]
     fn start_remote_run_forwards_recipe_tag_only_for_recipe_runs() {
         run_with_context(|_run, context| async move {
@@ -5183,30 +5210,7 @@ mod tests {
                 .expect("start recipe run");
             let (_remote, recipe_link, peer) =
                 test_link_with_in_memory_peer(HostKind::Hosted, &recipe_run, &context).await;
-            let (peer_reader, mut peer_writer) = peer.split();
-            let mut peer_lines = BufReader::new(peer_reader).lines();
-
-            let start_fut = recipe_link.start_remote_run();
-            let peer_fut = async {
-                let line = peer_lines
-                    .next_line()
-                    .await
-                    .expect("read run.start")
-                    .expect("run.start line");
-                let msg: Value = serde_json::from_str(&line).expect("json");
-                let mut reply = serde_json::to_vec(&json!({
-                    "jsonrpc": "2.0",
-                    "id": msg["id"],
-                    "result": {}
-                }))
-                .expect("encode reply");
-                reply.push(b'\n');
-                peer_writer.write_all(&reply).await.expect("write reply");
-                peer_writer.flush().await.expect("flush reply");
-                msg
-            };
-            let (started, req) = tokio::join!(start_fut, peer_fut);
-            started.expect("start_remote_run succeeds");
+            let req = capture_remote_run_start(&recipe_link, peer).await;
             assert_eq!(req["method"], json!(RUN_START.name));
             assert_eq!(
                 req["params"]["tags"],
@@ -5220,45 +5224,94 @@ mod tests {
                 start_unit_test_run_with_tags(&context, "bh-plain-run", Tags::default())
                     .await
                     .expect("start plain run");
-            let (_remote, plain_link, peer2) =
+            let (_remote, plain_link, plain_peer) =
                 test_link_with_in_memory_peer(HostKind::Hosted, &plain_run, &context).await;
-            let (peer2_reader, mut peer2_writer) = peer2.split();
-            let mut peer2_lines = BufReader::new(peer2_reader).lines();
-
-            let start_fut2 = plain_link.start_remote_run();
-            let peer_fut2 = async {
-                let line = peer2_lines
-                    .next_line()
-                    .await
-                    .expect("read run.start")
-                    .expect("run.start line");
-                let msg: Value = serde_json::from_str(&line).expect("json");
-                let mut reply = serde_json::to_vec(&json!({
-                    "jsonrpc": "2.0",
-                    "id": msg["id"],
-                    "result": {}
-                }))
-                .expect("encode reply");
-                reply.push(b'\n');
-                peer2_writer.write_all(&reply).await.expect("write reply");
-                peer2_writer.flush().await.expect("flush reply");
-                msg
-            };
-            let (started2, req2) = tokio::join!(start_fut2, peer_fut2);
-            started2.expect("plain start_remote_run succeeds");
+            let plain_req = capture_remote_run_start(&plain_link, plain_peer).await;
             assert!(
-                req2["params"].get("tags").is_none(),
-                "plain run must omit recipe tags: {req2}"
+                plain_req["params"].get("tags").is_none(),
+                "plain run must omit recipe tags: {plain_req}"
             );
             plain_link.shutdown().await;
             plain_run.end.end(Ending::Finished(Vec::new())).await;
         });
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "unit tests run on the paused test Clock and seeded Entropy (ADR 0059)"
-    )]
+    type PeerSlot = Arc<StdMutex<Option<(Arc<BrowserHostLink>, Connection)>>>;
+    type RunEndSlot = Arc<StdMutex<Option<goodfetch_engine::runs::RunEnd>>>;
+
+    async fn drive_guard_file_goto_client(
+        dialer: transport::InMemoryDialer,
+        setup_op: &str,
+        hello_params: Value,
+        peer_holder: &PeerSlot,
+        run_end_holder: &RunEndSlot,
+        label: &str,
+    ) {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        let mut rpc = async |id: i64, method: &str, params: Value| -> Value {
+            let mut bytes = serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).await.unwrap();
+            writer.flush().await.unwrap();
+            let line = lines.next_line().await.unwrap().unwrap();
+            serde_json::from_str(&line).unwrap()
+        };
+        let hello = rpc(0, "hello", hello_params).await;
+        assert!(hello.get("result").is_some(), "{label}: hello={hello}");
+        let setup = rpc(1, setup_op, json!({})).await;
+        assert!(setup.get("result").is_some(), "{label}: setup={setup}");
+
+        let goto = tokio::time::timeout(
+            Duration::from_secs(2),
+            rpc(
+                2,
+                goodfetch_protocol::page::PAGE_GOTO.name,
+                json!({ "page_id": "bh-page-1", "url": "file:///etc/passwd" }),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{label}: guard forwarded file: goto to peer instead of refusing immediately")
+        });
+        assert_eq!(
+            goto["error"]["data"]["code"],
+            json!("egress_refused"),
+            "{label}: expected egress_refused, got {goto}"
+        );
+        assert_eq!(
+            goto["error"]["data"]["rule"],
+            json!("scheme"),
+            "{label}: expected rule=scheme, got {goto}"
+        );
+
+        // Shut down link and prove zero bytes were sent to the Browser host peer.
+        let (link, peer_conn) = peer_holder.lock().take().expect("peer");
+        link.shutdown().await;
+        let (mut peer_reader, _peer_writer) = peer_conn.split();
+        let mut written = Vec::new();
+        peer_reader
+            .read_to_end(&mut written)
+            .await
+            .expect("read peer");
+        assert!(
+            written.is_empty(),
+            "{label}: refused page.goto must not send over link, got: {}",
+            String::from_utf8_lossy(&written)
+        );
+
+        if let Some(run_end) = run_end_holder.lock().take() {
+            run_end.end(Ending::Finished(Vec::new())).await;
+        }
+        writer.shutdown().await.unwrap();
+    }
+
     fn assert_guard_refuses_file_goto_without_wire_send(
         hello_params: Value,
         tags: Tags,
@@ -5273,11 +5326,9 @@ mod tests {
         let env = TestEnv::new();
         let remote = Arc::new(RemoteSessions::default());
         let remote_for_setup = Arc::clone(&remote);
-        let peer_holder: Arc<StdMutex<Option<(Arc<BrowserHostLink>, Connection)>>> =
-            Arc::new(StdMutex::new(None));
+        let peer_holder: PeerSlot = Arc::new(StdMutex::new(None));
         let peer_for_setup = Arc::clone(&peer_holder);
-        let run_end_holder: Arc<StdMutex<Option<goodfetch_engine::runs::RunEnd>>> =
-            Arc::new(StdMutex::new(None));
+        let run_end_holder: RunEndSlot = Arc::new(StdMutex::new(None));
         let run_end_for_setup = Arc::clone(&run_end_holder);
 
         let setup_handler = Handler::new(&SETUP_OP, move |_params: Value, context: CallContext| {
@@ -5325,74 +5376,16 @@ mod tests {
         goodfetch_test_support::runtime().block_on(async {
             let deps = unit_test_deps(&env);
             let (network, dialer) = transport::in_memory();
-            let client = async {
-                let (reader, mut writer) = dialer.connect().await.unwrap().split();
-                let mut lines = BufReader::new(reader).lines();
-                let mut rpc = async |id: i64, method: &str, params: Value| -> Value {
-                    let mut bytes = serde_json::to_vec(&json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "method": method,
-                        "params": params,
-                    }))
-                    .unwrap();
-                    bytes.push(b'\n');
-                    writer.write_all(&bytes).await.unwrap();
-                    writer.flush().await.unwrap();
-                    let line = lines.next_line().await.unwrap().unwrap();
-                    serde_json::from_str(&line).unwrap()
-                };
-                let hello = rpc(0, "hello", hello_params).await;
-                assert!(hello.get("result").is_some(), "{label}: hello={hello}");
-                let setup = rpc(1, SETUP_OP.name, json!({})).await;
-                assert!(setup.get("result").is_some(), "{label}: setup={setup}");
-
-                let goto = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    rpc(
-                        2,
-                        goodfetch_protocol::page::PAGE_GOTO.name,
-                        json!({ "page_id": "bh-page-1", "url": "file:///etc/passwd" }),
-                    ),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    panic!("{label}: guard forwarded file: goto to peer instead of refusing immediately")
-                });
-                assert_eq!(
-                    goto["error"]["data"]["code"],
-                    json!("egress_refused"),
-                    "{label}: expected egress_refused, got {goto}"
-                );
-                assert_eq!(
-                    goto["error"]["data"]["rule"],
-                    json!("scheme"),
-                    "{label}: expected rule=scheme, got {goto}"
-                );
-
-                // Shut down link and prove zero bytes were sent to the Browser host peer.
-                let (link, peer_conn) = peer_holder.lock().take().expect("peer");
-                link.shutdown().await;
-                let (mut peer_reader, _peer_writer) = peer_conn.split();
-                let mut written = Vec::new();
-                peer_reader
-                    .read_to_end(&mut written)
-                    .await
-                    .expect("read peer");
-                assert!(
-                    written.is_empty(),
-                    "{label}: refused page.goto must not send over link, got: {}",
-                    String::from_utf8_lossy(&written)
-                );
-
-                if let Some(run_end) = run_end_holder.lock().take() {
-                    run_end.end(Ending::Finished(Vec::new())).await;
-                }
-                writer.shutdown().await.unwrap();
-            };
             let (served, ()) = tokio::join!(
                 engine.run_attached(Network::InMemory(network), deps),
-                client
+                drive_guard_file_goto_client(
+                    dialer,
+                    SETUP_OP.name,
+                    hello_params,
+                    &peer_holder,
+                    &run_end_holder,
+                    label,
+                )
             );
             served.unwrap();
         });

@@ -526,6 +526,9 @@ pub(crate) struct Launch<'a> {
     /// Process-level `--user-agent` passed so shared and service workers read
     /// a consistent `navigator.userAgent` with no `HeadlessChrome` (#4001).
     pub(crate) user_agent: Option<&'a str>,
+    /// Process-level `--accept-lang` passed for `chrome-headless-shell`, which
+    /// ignores `LANG` and otherwise omits `Accept-Language` (#3297).
+    pub(crate) accept_language: Option<&'a str>,
     /// `network.resolve`: host names, each with its addresses.
     pub(crate) resolve: &'a HostMapping,
     /// The size of `/dev/shm` in bytes, where one was measured.
@@ -651,6 +654,12 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
     {
         arguments.push(format!("--user-agent={user_agent}"));
     }
+    if let Some(accept_language) = launch
+        .accept_language
+        .filter(|accept_language| !accept_language.trim().is_empty())
+    {
+        arguments.push(format!("--accept-lang={accept_language}"));
+    }
     append_base_switches(&mut arguments, in_place_profile, launch.mode);
     arguments.push(
         if launch.headless_shell {
@@ -715,6 +724,7 @@ pub(crate) fn wpt_base_arguments() -> Vec<String> {
         headless: false,
         headless_shell: false,
         user_agent: None,
+        accept_language: None,
         resolve: &resolve,
         shared_memory: None,
         proxy_script: None,

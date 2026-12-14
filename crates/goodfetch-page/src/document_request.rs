@@ -525,22 +525,35 @@ fn version_in(printed: &str) -> Option<&str> {
     })
 }
 
+/// The `(brand, version)` pairs of Chromium `major`, as its
+/// `GenerateBrandVersionList` orders and spells them for a build with no
+/// brand of its own: the made-up brand first on an even major.
+pub(crate) fn brand_versions(major: usize) -> Vec<(String, String)> {
+    let made_up = (
+        format!(
+            "Not{}A{}Brand",
+            BRAND_SEPARATORS[major % BRAND_SEPARATORS.len()],
+            BRAND_SEPARATORS[(major + 1) % BRAND_SEPARATORS.len()],
+        ),
+        BRAND_VERSIONS[major % BRAND_VERSIONS.len()].to_owned(),
+    );
+    let chromium = ("Chromium".to_owned(), major.to_string());
+    if major.is_multiple_of(2) {
+        vec![made_up, chromium]
+    } else {
+        vec![chromium, made_up]
+    }
+}
+
 /// The `Sec-CH-UA` brands of Chromium `major`, as its
 /// `GenerateBrandVersionList` orders and spells them for a build with no
 /// brand of its own: the made-up brand first on an even major.
 fn brands(major: usize) -> String {
-    let made_up = format!(
-        "\"Not{}A{}Brand\";v=\"{}\"",
-        BRAND_SEPARATORS[major % BRAND_SEPARATORS.len()],
-        BRAND_SEPARATORS[(major + 1) % BRAND_SEPARATORS.len()],
-        BRAND_VERSIONS[major % BRAND_VERSIONS.len()],
-    );
-    let chromium = format!("\"Chromium\";v=\"{major}\"");
-    if major.is_multiple_of(2) {
-        format!("{made_up}, {chromium}")
-    } else {
-        format!("{chromium}, {made_up}")
-    }
+    brand_versions(major)
+        .into_iter()
+        .map(|(brand, version)| format!("\"{brand}\";v=\"{version}\""))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Whether `url`'s origin is potentially trustworthy (Secure Contexts):

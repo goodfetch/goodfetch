@@ -1,4 +1,5 @@
-//! Unit tests for `Browser::retry_when_active` deadline bounding (#2328).
+//! Unit tests for `Browser::retry_when_active` deadline bounding (#2328)
+//! and `chrome-headless-shell` download event enablement (#3298).
 #![expect(
     clippy::disallowed_methods,
     reason = "unit tests run on Tokio's paused clock and Clock::paused (ADR 0059)"
@@ -123,5 +124,54 @@ async fn retry_when_active_bounds_retry_send_by_remaining_limit() {
     assert!(
         elapsed <= limit + Duration::from_millis(50),
         "cumulative time {elapsed:?} must stay within caller limit {limit:?}"
+    );
+}
+
+/// `enable_shell_download_events` sends `Browser.setDownloadBehavior` with
+/// `behavior: "deny"` and `eventsEnabled: true`, scoped to `browserContextId`
+/// when provided and omitting `downloadPath` (#3298).
+#[tokio::test]
+async fn enable_shell_download_events_sends_deny_with_events_enabled() {
+    let ((connection, driver), mut played) = replay::connected();
+    let browser = Browser::played(connection);
+    let call = browser.opening();
+
+    let (_, (first_res, second_res), (first_cmd, second_cmd)) = tokio::join!(
+        driver.run(),
+        async {
+            let first = browser
+                .enable_shell_download_events(Some("ctx-shell".to_owned()), &call)
+                .await;
+            let second = browser.enable_shell_download_events(None, &call).await;
+            drop(browser);
+            (first, second)
+        },
+        async {
+            let first = played.command().await;
+            played.send(&[replay::answer(&first, json!({}))]).await;
+            let second = played.command().await;
+            played.send(&[replay::answer(&second, json!({}))]).await;
+            (first, second)
+        },
+    );
+
+    first_res.expect("context-scoped setDownloadBehavior succeeds");
+    second_res.expect("default-context setDownloadBehavior succeeds");
+    assert_eq!(first_cmd["method"], json!("Browser.setDownloadBehavior"));
+    assert_eq!(
+        first_cmd["params"],
+        json!({
+            "behavior": "deny",
+            "browserContextId": "ctx-shell",
+            "eventsEnabled": true,
+        })
+    );
+    assert_eq!(second_cmd["method"], json!("Browser.setDownloadBehavior"));
+    assert_eq!(
+        second_cmd["params"],
+        json!({
+            "behavior": "deny",
+            "eventsEnabled": true,
+        })
     );
 }

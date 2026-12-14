@@ -42,6 +42,7 @@ fn launch(headless: bool, shared_memory: Option<u64>) -> Launch<'static> {
         headless,
         headless_shell: false,
         user_agent: None,
+        accept_language: None,
         resolve: Box::leak(Box::default()),
         shared_memory,
         proxy_script: None,
@@ -156,6 +157,33 @@ fn only_a_launch_with_a_user_agent_passes_user_agent_flag() {
             .command_line
             .iter()
             .any(|arg| arg.starts_with("--user-agent="))
+    );
+}
+
+#[test]
+fn only_a_launch_with_an_accept_language_passes_accept_lang_flag() {
+    let with_lang = arguments(&Launch {
+        accept_language: Some("en-US,en;q=0.9"),
+        ..launch(true, None)
+    });
+    let without_lang = arguments(&launch(true, None));
+    let blank_lang = arguments(&Launch {
+        accept_language: Some("   "),
+        ..launch(true, None)
+    });
+
+    assert!(has(&with_lang, "--accept-lang=en-US,en;q=0.9"));
+    assert!(
+        !without_lang
+            .command_line
+            .iter()
+            .any(|arg| arg.starts_with("--accept-lang="))
+    );
+    assert!(
+        !blank_lang
+            .command_line
+            .iter()
+            .any(|arg| arg.starts_with("--accept-lang="))
     );
 }
 

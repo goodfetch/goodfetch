@@ -148,11 +148,13 @@ pub(crate) struct Launched {
     pub(crate) exit: watch::Receiver<Option<BrowserExit>>,
     /// Its executable.
     pub(crate) executable: PathBuf,
-    /// Whether it runs the full build headless, so its pages need the
-    /// identity it shows with a window. The headless shell has no window
-    /// and no secure page of its own to read its client hints on, and
-    /// shows its own identity (#3224).
+    /// Whether it runs headless (`browser.headless`), so its pages need the
+    /// full build's window identity (#3224, #3297).
     pub(crate) headless: bool,
+    /// Whether it runs `chrome-headless-shell` (`browser.headless_shell`),
+    /// which rejects `chrome://version/` and defaults downloads to `deny`
+    /// with events disabled (#3297, #3298).
+    pub(crate) headless_shell: bool,
     /// Its process's ID, by which its memory is read.
     pub(crate) process: Option<u32>,
     /// Cancelled once its process exited and its data folder is gone, so
@@ -431,13 +433,14 @@ async fn probe_browser_major(executable: &Path, clock: &Clock) -> Option<u32> {
 
 /// Computes the process-level `--user-agent` argument for a Chromium launch so
 /// shared and service workers read one `navigator.userAgent` with no
-/// `HeadlessChrome` (#4001): a Session's custom identity user agent (refreshed
-/// to the launched browser's major version) when one is requested, else the
-/// host's reduced window user agent for `kind` on a headless full-build launch.
+/// `HeadlessChrome` (#4001, #3297): a Session's custom identity user agent
+/// (refreshed to the launched browser's major version) when one is requested,
+/// else the host's reduced window user agent for `kind` on any headless launch
+/// (full build or `chrome-headless-shell`).
 async fn launch_user_agent(
     (executable, kind, pinned_major): (&Path, &str, Option<u32>),
     clock: &Clock,
-    (headless, headless_shell): (bool, bool),
+    headless: bool,
     custom_user_agent: Option<&str>,
 ) -> Option<String> {
     if let Some(template) = custom_user_agent.filter(|text| !text.trim().is_empty()) {
@@ -450,7 +453,7 @@ async fn launch_user_agent(
             |major| goodfetch_identity_profile::refresh_chromium_user_agent(template, major),
         ));
     }
-    if headless && !headless_shell {
+    if headless {
         let major = match pinned_major {
             Some(major) => Some(major),
             None => probe_browser_major(executable, clock).await,
@@ -576,15 +579,24 @@ pub(crate) async fn launch(
     let user_agent = launch_user_agent(
         (&executable, kind, pinned_major),
         &on.clock(),
-        (headless, shell.is_some()),
+        headless,
         custom_user_agent,
     )
     .await;
+    let accept_language = shell.is_some().then(|| {
+        crate::document_request::DocumentRequest::accept_language_for(None, run.engine.host_lang())
+    });
     let (arguments, environment) = command_line(
         on,
         settings,
         &data_folder,
-        (headless, shell.is_some(), user_agent.as_deref(), mode),
+        (
+            headless,
+            shell.is_some(),
+            user_agent.as_deref(),
+            accept_language.as_deref(),
+            mode,
+        ),
         (sandbox, gpc_feature),
         relay_authority,
         profile,
@@ -648,7 +660,8 @@ pub(crate) async fn launch(
         connection,
         exit,
         executable,
-        headless: headless && shell.is_none(),
+        headless,
+        headless_shell: shell.is_some(),
         process,
         released,
     })
@@ -738,6 +751,7 @@ async fn launch_cdp_endpoint(
         exit,
         executable: executable.to_path_buf(),
         headless: window == Window::Headless,
+        headless_shell: false,
         process: endpoint.process(),
         released,
     })
@@ -830,7 +844,13 @@ async fn command_line(
     on: &RunIdentity,
     settings: Option<&Resolved>,
     data_folder: &Path,
-    (headless, headless_shell, user_agent, mode): (bool, bool, Option<&str>, LaunchMode),
+    (headless, headless_shell, user_agent, accept_language, mode): (
+        bool,
+        bool,
+        Option<&str>,
+        Option<&str>,
+        LaunchMode,
+    ),
     (sandbox, gpc_feature): (bool, bool),
     relay_authority: Option<&str>,
     profile: Option<&crate::profile_directory::ProfileDirectory>,
@@ -849,6 +869,7 @@ async fn command_line(
         headless,
         headless_shell,
         user_agent,
+        accept_language,
         resolve: &resolve,
         shared_memory: shared_memory(on).await,
         proxy_script: proxy_script.as_deref(),
@@ -1501,7 +1522,7 @@ mod tests {
             let headless = launch_user_agent(
                 (missing, "chrome_for_testing", Some(156)),
                 &clock,
-                (true, false),
+                true,
                 None,
             )
             .await;
@@ -1509,7 +1530,7 @@ mod tests {
             let headless_edge = launch_user_agent(
                 (missing, "edge", Some(156)),
                 &clock,
-                (true, false),
+                true,
                 None,
             )
             .await;
@@ -1524,7 +1545,17 @@ mod tests {
                 launch_user_agent(
                     (missing, "chrome_headless_shell", Some(156)),
                     &clock,
-                    (true, true),
+                    true,
+                    None,
+                )
+                .await,
+                Some(arguments::host_window_user_agent(156))
+            );
+            assert_eq!(
+                launch_user_agent(
+                    (missing, "chrome_for_testing", Some(156)),
+                    &clock,
+                    false,
                     None,
                 )
                 .await,
@@ -1534,17 +1565,7 @@ mod tests {
                 launch_user_agent(
                     (missing, "chrome_for_testing", Some(156)),
                     &clock,
-                    (false, false),
-                    None,
-                )
-                .await,
-                None
-            );
-            assert_eq!(
-                launch_user_agent(
-                    (missing, "chrome_for_testing", Some(156)),
-                    &clock,
-                    (false, false),
+                    false,
                     Some("   "),
                 )
                 .await,
@@ -1554,7 +1575,7 @@ mod tests {
                 launch_user_agent(
                     (missing, "chrome_for_testing", Some(156)),
                     &clock,
-                    (true, false),
+                    true,
                     Some(""),
                 )
                 .await,
@@ -1563,7 +1584,7 @@ mod tests {
             let custom = launch_user_agent(
                 (missing, "chrome_for_testing", Some(156)),
                 &clock,
-                (false, false),
+                false,
                 Some(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
                 ),

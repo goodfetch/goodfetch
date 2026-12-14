@@ -1,5 +1,7 @@
 """The edit distance that finds the known name closest to a misspelled one."""
 
+__all__ = ["edit_distance"]
+
 
 def edit_distance(left: str, right: str) -> int:
     """Levenshtein's distance between `left` and `right`, by code points."""

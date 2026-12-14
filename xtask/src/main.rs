@@ -347,6 +347,13 @@ enum Command {
     KennelManifest,
     /// LazyFS, built from pinned source archives, which power-cuts a real
     /// executable on Linux (ADR 0060).
+    /// The Known-failure ratchet (`ci/known-failures.toml`, ADR 0135): validates
+    /// the manifest and fails if any recorded known failure unexpectedly passes.
+    KnownFailures {
+        #[command(subcommand)]
+        command: known_failures::Command,
+    },
+    /// LazyFS fault injection harnesses.
     Lazyfs {
         #[command(subcommand)]
         command: lazyfs::Command,
@@ -925,6 +932,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         }
         Command::JunitSummary(arguments) => junit_summary::run(&arguments, environment),
         Command::KennelManifest => Ok(check::report(&kennel::check(root)?)),
+        Command::KnownFailures { command } => known_failures::run(&command, root),
         Command::Lazyfs { command } => lazyfs::run(&command, environment),
         Command::Lint(arguments) => lint::run(&arguments, environment),
         Command::MaskWriters => Ok(check::report(&mask_writers::check(root)?)),

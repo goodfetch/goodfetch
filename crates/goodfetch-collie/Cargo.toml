@@ -61,8 +61,8 @@ schemars = { workspace = true, optional = true }
 # would otherwise hold the value a Mask replaced.
 secrecy = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
-# The pinned builds' digests, `src/pins.json`.
-serde_json.workspace = true
+# The pinned builds' digests and the exact envelope ID in CLI protocol counts.
+serde_json = { workspace = true, features = ["raw_value"] }
 # The Browser cache's write check before a Daemon's copy goes in it.
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }

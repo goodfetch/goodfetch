@@ -6,7 +6,8 @@
 //! which may hold the Daemon's token, and with `trace` off nothing is
 //! parsed, redacted or compiled.
 //!
-//! The redactions are the patterns of the one committed file the snapshot
+//! Each non-null JSON-RPC envelope ID counts as `0`. Other redactions use
+//! the patterns of the one committed file the snapshot
 //! tools read, `test-support/fixtures/snapshot-filters.json`, compiled once,
 //! on the first record. Its run values (the test's folder, the Product
 //! version, the commit) are a test's own and are not applied here.
@@ -15,7 +16,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// The `tracing` target of the records, from which a test counts them.
 const WIRE_TARGET: &str = "goodfetch::cli::wire";
@@ -42,6 +43,17 @@ struct PatternFilter {
     replacement: String,
 }
 
+/// Keep the ID's exact span so normalizing it leaves the payload's original
+/// whitespace, escapes, numbers and nested IDs intact.
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    method: Option<String>,
+    #[serde(borrow)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
+}
+
 /// The committed patterns, compiled on the first record.
 static PATTERNS: OnceLock<Vec<(Regex, String)>> = OnceLock::new();
 
@@ -53,32 +65,41 @@ pub(super) fn record_wire(direction: &str, line: &[u8]) {
     if !tracing::enabled!(target: WIRE_TARGET, tracing::Level::TRACE) {
         return;
     }
-    let Ok(message) = serde_json::from_slice::<Value>(line) else {
+    let Ok(mut text) = String::from_utf8(line.to_vec()) else {
         return;
     };
-    let method = message["method"].as_str().unwrap_or_default();
-    let kind = match (method.is_empty(), message.get("id").is_some()) {
+    let Ok(Envelope { method, id, error }) = serde_json::from_str(&text) else {
+        return;
+    };
+    let method = method.as_deref().unwrap_or_default();
+    let kind = match (method.is_empty(), id.is_some()) {
         (false, true) => "request",
         (false, false) => "notification",
-        (true, _) if message.get("error").is_some() => "error",
+        (true, _) if error.is_some() => "error",
         (true, _) => "response",
     };
+    if let Some(id) = id {
+        // RawValue borrows this exact token from the line passed to from_str.
+        let token = id.get();
+        let start = token.as_ptr().addr() - text.as_ptr().addr();
+        text.replace_range(start..start + token.len(), "0");
+    }
     tracing::trace!(
         target: WIRE_TARGET,
         direction,
         kind,
         method,
-        bytes = redacted_len(&String::from_utf8_lossy(line)),
+        bytes = redacted_len(text),
         "message"
     );
 }
 
 /// The length in bytes of `text` once each committed pattern, in the
 /// file's order, has replaced its matches.
-fn redacted_len(text: &str) -> usize {
+fn redacted_len(text: impl Into<String>) -> usize {
     patterns()
         .iter()
-        .fold(text.to_owned(), |text, (pattern, replacement)| {
+        .fold(text.into(), |text, (pattern, replacement)| {
             pattern
                 .replace_all(&text, replacement.as_str())
                 .into_owned()

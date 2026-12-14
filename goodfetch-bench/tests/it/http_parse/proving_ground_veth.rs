@@ -474,6 +474,7 @@ fn compare_rtt20_netem_resets_observations_over_veth_peer() {
         campaign: "veth-reset-regression".to_owned(),
         tier: CampaignTier::Core,
         competitors: vec!["mock-veth-cold".to_owned()],
+        exclude_competitors: Vec::new(),
         scenarios: vec!["raw".to_owned()],
         blocks: 2,
         warmup_iterations: 0,

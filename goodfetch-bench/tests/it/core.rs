@@ -988,6 +988,7 @@ mod wan_network_shaping {
                 campaign: "wan-fail-closed".to_owned(),
                 tier: CampaignTier::Core,
                 competitors: vec!["foxhound".to_owned()],
+                exclude_competitors: Vec::new(),
                 scenarios: vec!["raw".to_owned()],
                 blocks: 1,
                 warmup_iterations: 0,

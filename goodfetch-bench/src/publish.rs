@@ -5114,7 +5114,7 @@ pub fn regenerate_benchmarks_page(repo_root: &Path) -> Result<PathBuf, PublishEr
     let _ = writeln!(md, "## How to send a correction\n");
     let _ = writeln!(
         md,
-        "Competitor configurations are announced on each competitor's repository and held for 14 days for maintainers' review before figures appear. If you maintain a compared tool or spot a configuration or harness error after publication, [open an issue or pull request]({CORRECTION_ISSUES_URL}) referencing the report's version or commit and the tool's documented configuration. Documented corrections requested by a competitor's maintainer are applied and published as a dated harness correction without starting a new 14-day hold.\n"
+        "Competitor configurations are announced on each competitor's repository and held for 14 days for maintainers' review before figures appear. If you maintain a compared tool or spot a configuration or harness error after publication, [open an issue or pull request]({CORRECTION_ISSUES_URL}) referencing the report's version or commit and the tool's documented configuration. Documented corrections requested by a competitor's maintainer are applied and published as a dated harness correction without starting a new 14-day hold."
     );
 
     if let Some(attr) = entries.iter().find_map(|e| e.crawl4ai_attribution.as_ref()) {
@@ -5130,7 +5130,7 @@ fn render_benchmarks_entries_table(md: &mut String, entries: &[PublishedSummary]
     if entries.is_empty() {
         let _ = writeln!(
             md,
-            "No benchmark results or comparison reports are published yet. The first report publishes after the repository is public and the 14-day maintainer review window closes.\n"
+            "No benchmark results or comparison reports are published yet. The first report publishes after the 14-day maintainer review window closes.\n"
         );
         return;
     }
@@ -5555,5 +5555,40 @@ mod tests {
             validate_active_trials(&[&refuted_ok]),
             Err(PublishError::FailedSameWork { .. })
         ));
+    }
+
+    #[test]
+    fn regenerate_benchmarks_page_empty_matches_committed_doc_without_stale_public_repo_gate() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let generated_path =
+            regenerate_benchmarks_page(tmp.path()).expect("regenerate empty benchmarks page");
+        let generated = std::fs::read_to_string(&generated_path).expect("read generated page");
+
+        assert!(
+            generated.contains(
+                "No benchmark results or comparison reports are published yet. The first report publishes after the 14-day maintainer review window closes."
+            ),
+            "empty benchmarks page must state the 14-day review window condition"
+        );
+        assert!(
+            !generated.contains("after the repository is public"),
+            "repository is already public; empty benchmarks page must not claim otherwise"
+        );
+        assert!(
+            generated.ends_with('\n') && !generated.ends_with("\n\n"),
+            "generated benchmarks page must end with a single trailing newline"
+        );
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        if !repo_root.join("bench").join("results").is_dir() {
+            let committed = std::fs::read_to_string(repo_root.join(BENCHMARKS_DOC_REL_PATH))
+                .expect("read committed docs/root/benchmarks.md");
+            assert_eq!(
+                generated, committed,
+                "regenerate_benchmarks_page on an empty repo must reproduce docs/root/benchmarks.md byte-for-byte"
+            );
+        }
     }
 }

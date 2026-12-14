@@ -1,29 +1,25 @@
 //! `xtask sdk-manifests`, in the Quick suite: every member an SDK's manifest
-//! of hand-written public members lists serves a catalog operation or none
-//! (ADR 0099), and never one only a person may call (`reach =
-//! "person_only"`, ADR 0041), such as `usage.raise`: no SDK member raises a
-//! Limit (ADR 0080). It also fails, as ADR 0099's "Generated and
-//! hand-written" lists:
+//! lists serves a catalog operation (or, when explicitly bound by
+//! `sdks/doc-obligations.toml`, `entry = "none"`), and never one only a person
+//! may call (`reach = "person_only"`, ADR 0041), such as `usage.raise`: no SDK
+//! member raises a Limit (ADR 0080). It also fails on:
 //!
 //! - two members of one receiver listed for the same entry;
-//! - a member with no entry not spelled from the words and form its line
+//! - a listed member with no entry not spelled from the words and form its line
 //!   declares, by its language's rule for a catalog name;
 //! - a line naming a member the generator writes on that receiver for that
-//!   entry, which is generated instead;
-//! - a member whose words are missing from the same receiver in another
-//!   SDK's manifest, unless its line's `only` says why that SDK lacks it.
+//!   entry, which is generated instead.
 //!
-//! A receiver is the same across SDKs within the same package, the
-//! `@goodfetch/` or `goodfetch-` prefix aside; a Python package is its import
-//! name, `goodfetch_collie_client` as `collie-client` and a submodule such as
-//! `goodfetch_collie.testing` as the subpath `collie/testing`. A Rust
-//! `blocking::` twin is its async receiver, a Python `Async<Name>` twin is
-//! `<Name>` (ADR 0081), and a Rust crate's root is a TypeScript module's.
-//! `xtask sdk-exports` matches a manifest to the members its SDK exports
-//! ([`exports`]), TypeScript's, Rust's and Python's, checks that each
-//! listed member carries its entry's doc text and markers, and that each
-//! entry reaches a public member of every SDK or an `[[unreached]]` line
-//! says why it does not.
+//! Non-operation language plumbing (helpers, types, constructors, base-class
+//! methods) does not require `entry = "none"` manifest lines, and cross-language
+//! per-receiver parity is not enforced on hand-written members; catalog-operation
+//! parity across Rust, TypeScript, and Python is enforced by `xtask sdk-exports`.
+//! `xtask sdk-exports` verifies that every listed line names a real hand-written
+//! export ([`exports`]), that each listed catalog-operation member carries its
+//! entry's doc text and `experimental`/`deprecated` markers, that no public
+//! export leaks `_meta`, that `sdks/doc-obligations.toml` holds, and that every
+//! catalog operation reaches a public member of every SDK or an `[[unreached]]`
+//! line says why it does not.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -190,9 +186,6 @@ struct Member {
     entry: MemberEntry,
     words: Vec<String>,
     form: String,
-    /// Why the other SDKs that have its receiver lack it.
-    #[serde(default)]
-    only: Option<String>,
 }
 
 impl Member {
@@ -213,11 +206,6 @@ impl Member {
     /// Its words joined as a catalog name's, `start_crawl`.
     fn joined(&self) -> String {
         self.words.join("_")
-    }
-
-    /// Whether other SDKs with the same receiver are expected to have this member too.
-    fn is_shared(&self) -> bool {
-        self.only.is_none()
     }
 
     /// Its package and receiver as every SDK names them, the line being
@@ -342,7 +330,6 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     for manifest in &listed {
         check_entries(manifest, &reach, &generated, &mut findings);
-        check_others(manifest, &listed, &mut findings);
     }
     Ok(findings)
 }
@@ -437,41 +424,6 @@ fn check_entries(
                     format!(
                         "the generator writes `{}` on `{receiver}` for `{entry}`; remove the hand-written member and its line (ADR 0099)",
                         member.name
-                    ),
-                ));
-            }
-        }
-    }
-}
-
-/// Fails each member of `manifest` whose words another SDK's manifest lacks
-/// on the same receiver, unless its line says why.
-fn check_others(manifest: &Listed, listed: &[Listed], findings: &mut Vec<Finding>) {
-    for other in listed
-        .iter()
-        .filter(|other| other.language != manifest.language)
-    {
-        let mut words: BTreeMap<(String, &str), BTreeSet<&[String]>> = BTreeMap::new();
-        for member in &other.members {
-            words
-                .entry(member.shared_receiver(other.language))
-                .or_default()
-                .insert(&member.words);
-        }
-        for member in manifest.members.iter().filter(|member| member.is_shared()) {
-            let shared = member.shared_receiver(manifest.language);
-            let Some(held) = words.get(&shared) else {
-                continue;
-            };
-            if !held.contains(member.words.as_slice()) {
-                findings.push(Finding::new(
-                    "missing-in-other-sdk",
-                    subject(manifest.path, member),
-                    format!(
-                        "{} lists no member of the words {:?} on `{}`; add it there, or say why only this SDK has it in the line's `only` (ADR 0099)",
-                        other.path,
-                        member.words,
-                        shared.1
                     ),
                 ));
             }

@@ -438,8 +438,6 @@ impl Crate {
                 receiver,
                 member,
                 id,
-                home: krate.to_owned(),
-                package: Some(krate.to_owned()),
                 generated,
                 library: false,
                 doc: doc.text.clone(),

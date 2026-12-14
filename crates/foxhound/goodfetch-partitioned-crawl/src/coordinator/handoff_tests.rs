@@ -46,7 +46,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use super::handoff::{
     ListDomainsHandler, PartitionMembershipHook, RemoveMemberMapHandler, ResolveForwardOwnerHandler,
 };
-use super::{HOST_HANDLES_UNINITIALIZED, PendingAddedHandoff, PreparedPartition, State};
+use super::{HOST_HANDLES_UNINITIALIZED, PendingRebalance, PreparedPartition, State};
 use crate::handoff::{
     ActivateDomainRequest, DomainMove, DrainDomainsRequest, DrainDomainsResponse,
     HandoffDomainRequest, HandoffDomainResponse, ListDomainsRequest, ListDomainsResponse,
@@ -930,7 +930,7 @@ async fn removing_a_member_after_restart_retries_the_refused_map_write() {
         .await
         .unwrap();
     let unavailable = remove().await.unwrap_err();
-    assert!(unavailable.to_string().contains(HOST_HANDLES_UNINITIALIZED));
+    assert_eq!(unavailable.code(), ProtocolFailure::InternalError.name());
     let saved = crate::store::load_record(&store, &id)
         .await
         .unwrap()
@@ -1167,11 +1167,10 @@ async fn cancelling_publication_cannot_open_an_unfenced_domain() {
             let admitted = session.runtime
                 .admit_forwarded(&run_id, vec![seed("https://moving.test/late")])
                 .await;
-            match observed["map_epoch"].as_u64().unwrap() {
-                1 => assert_eq!(admitted.unwrap(), 1),
-                2 => assert_eq!(admitted.unwrap_err().code(), "run_busy"),
-                epoch => panic!("unexpected epoch {epoch}"),
-            }
+            assert!(matches!(
+                (observed["map_epoch"].as_u64(), admitted.as_ref().map_err(CallError::code)),
+                (Some(1), Ok(&1)) | (Some(2), Err("run_busy"))
+            ));
             session.abort_run(&run_id).await;
         },
     ).await;
@@ -1634,16 +1633,17 @@ async fn start_member_addition(
 }
 
 #[rstest::rstest]
-#[case::source("publish-p0", true, None)]
-#[case::destination("publish-p1", true, None)]
-#[case::no_moves("publish-p0", false, None)]
-#[case::negative_ack("publish-p0", true, Some(json!({"ok":false})))]
-#[case::malformed_epoch("publish-p0", true, Some(json!({"ok":true,"map_epoch":"two"})))]
+#[case::source("publish-p0", &["moving.test"], None, &["publish", "publish", "publish", "drain"])]
+#[case::destination("publish-p1", &["moving.test"], None, &["publish", "publish", "publish", "drain"])]
+#[case::no_moves("publish-p0", &[], None, &["publish", "publish", "publish"])]
+#[case::negative_ack("publish-p0", &["moving.test"], Some(json!({"ok":false})), &["publish", "publish", "publish", "drain"])]
+#[case::malformed_epoch("publish-p0", &["moving.test"], Some(json!({"ok":true,"map_epoch":"two"})), &["publish", "publish", "publish", "drain"])]
 #[tokio::test(start_paused = true)]
 async fn added_partition_waits_for_publication_before_drain(
     #[case] refusing_run: &'static str,
-    #[case] moves: bool,
+    #[case] domains: &'static [&'static str],
     #[case] refusal: Option<Value>,
+    #[case] expected: &'static [&'static str],
 ) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&events);
@@ -1652,19 +1652,10 @@ async fn added_partition_waits_for_publication_before_drain(
         move |method, payload| {
             assert_ne!(method, super::PEER_UNPREPARE_MEMBER);
             if method == PEER_LIST_DOMAINS {
-                return Ok(
-                    json!({ "domains": if moves { vec!["moving.test"] } else { Vec::new() } }),
-                );
+                return Ok(json!({ "domains": domains }));
             }
             if method == super::PEER_PREPARE_MEMBER {
-                assert_eq!(
-                    payload["initial_held_domains"],
-                    if moves {
-                        json!(["moving.test"])
-                    } else {
-                        json!([])
-                    }
-                );
+                assert_eq!(payload["initial_held_domains"], json!(domains));
             }
             if method == PEER_PUBLISH_MAP && payload["target_run_id"] == refusing_run {
                 let map: PartitionMap = serde_json::from_value(payload["map"].clone()).unwrap();
@@ -1702,18 +1693,98 @@ async fn added_partition_waits_for_publication_before_drain(
     assert_eq!(events.lock().as_slice(), ["publish"]);
     tokio::time::sleep(Duration::from_secs(2)).await;
     owner.stop().await;
-    assert_eq!(
-        events.lock().as_slice(),
-        if moves {
-            vec!["publish", "publish", "publish", "drain"]
-        } else {
-            vec!["publish", "publish", "publish"]
-        }
-    );
+    assert_eq!(events.lock().as_slice(), expected);
 }
 
 #[tokio::test]
-async fn restart_after_refused_addition_publishes_then_drains_the_original_source() {
+async fn withdrawing_an_unpublished_addition_leaves_the_original_run_open() {
+    let published = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&published);
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            if method == PEER_LIST_DOMAINS {
+                return Ok(json!({ "domains": ["moving.test"] }));
+            }
+            if method == PEER_PUBLISH_MAP {
+                if payload["map"]["map_epoch"] == 2 {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "offline",
+                    ));
+                }
+                if payload["target_run_id"] == "publish-p0" {
+                    *observed.lock() = Some(payload.clone());
+                }
+            }
+            Ok(json!({ "ok": true, "handed_off": ["moving.test"] }))
+        },
+        |method, params| {
+            if method == RUN_PROGRESS_READ.name {
+                return Ok(running_progress_json(params["run_id"].as_str().unwrap()));
+            }
+            Ok(json!({ "ok": true }))
+        },
+    ));
+    let (state, crawl_id, owner, _env) =
+        start_member_addition("publish", "publish-p0", Arc::clone(&peer)).await;
+    let removed = RemoveMemberMapHandler(state)
+        .handle(
+            "worker-b".to_owned(),
+            LeadEpoch::new(1),
+            json!({
+                "crawl_id": crawl_id,
+                "member": "worker-b",
+                "from_removal_drain": true,
+                "moving_domains": ["moving.test"]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed["map"]["map_epoch"], 3);
+    owner.stop().await;
+    let request = published
+        .lock()
+        .take()
+        .expect("Lead must publish to the surviving owner");
+    let run_id = RunId::parse("publish-p0").unwrap();
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4521,
+            crawl_id,
+            partition: 0,
+            member: "worker-a",
+            run_id: run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        Arc::new(ScriptedPeer::ok("worker-a")),
+        move |mut session| async move {
+            let handler = session.extension(PEER_PUBLISH_MAP);
+            handler
+                .handle("lead".to_owned(), LeadEpoch::new(1), request)
+                .await
+                .unwrap();
+            let admitted = session
+                .runtime
+                .admit_forwarded(&run_id, vec![seed("https://moving.test/late")])
+                .await;
+            session.abort_run(&run_id).await;
+            assert_eq!(admitted.unwrap(), 1);
+        },
+    )
+    .await;
+}
+
+#[rstest::rstest]
+#[case::publication(PEER_PUBLISH_MAP, &["publish-p0", "publish-p1", "publish-p0"])]
+#[case::drain(PEER_DRAIN_DOMAINS, &["publish-p0"])]
+#[tokio::test]
+async fn restart_after_refused_addition_publishes_then_drains_the_original_source(
+    #[case] refused: &'static str,
+    #[case] expected: &'static [&'static str],
+) {
     let drained = Arc::new(tokio::sync::Notify::new());
     let signal = Arc::clone(&drained);
     let accepting = Arc::new(Mutex::new(false));
@@ -1726,17 +1797,19 @@ async fn restart_after_refused_addition_publishes_then_drains_the_original_sourc
             if method == PEER_LIST_DOMAINS {
                 return Ok(json!({ "domains": ["moving.test"] }));
             }
-            if method == PEER_PUBLISH_MAP {
-                if !*ready.lock() {
-                    return Err(CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        "offline",
-                    ));
-                }
-                seen.lock().push(payload["target_run_id"].clone());
+            if !*ready.lock() && method == refused {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "offline",
+                ));
+            }
+            if method == PEER_PUBLISH_MAP && *ready.lock() {
+                seen.lock()
+                    .push(payload["target_run_id"].as_str().unwrap().to_owned());
             }
             if method == PEER_DRAIN_DOMAINS {
-                seen.lock().push(payload["source_run_id"].clone());
+                seen.lock()
+                    .push(payload["source_run_id"].as_str().unwrap().to_owned());
                 assert_eq!(payload["moves"][0]["domain_key"], "moving.test");
                 signal.notify_one();
                 return Ok(json!({ "handed_off": ["moving.test"] }));
@@ -1766,14 +1839,7 @@ async fn restart_after_refused_addition_publishes_then_drains_the_original_sourc
         wait
     );
     served.unwrap();
-    assert_eq!(
-        *events.lock(),
-        [
-            json!("publish-p0"),
-            json!("publish-p1"),
-            json!("publish-p0")
-        ]
-    );
+    assert_eq!(*events.lock(), expected);
     replay.expect("the Lead must retry the interrupted transfer after publication");
 }
 
@@ -2434,8 +2500,8 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
         None,
         Arc::clone(&owner),
     );
+    state.bind_store(store);
     state.remember_host_handles(
-        Some(store),
         || owner.blocking_threads(),
         Some(&peer),
         || run_index.clone(),
@@ -2844,22 +2910,24 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
     });
-    let pending_item = PendingAddedHandoff {
+    let pending_item = DomainMove {
+        domain_key: "alpha.test".to_owned(),
+        from_partition: 0,
+        from_member: "lead".to_owned(),
+        from_run_id: p0.clone(),
+        to_partition: 1,
+        to_member: "worker-b".to_owned(),
+        to_run_id: p1.clone(),
+        to_peer_address: "worker-b:9672".to_owned(),
         map_epoch: 2,
-        source_peer_address: "lead:9671".to_owned(),
-        mv: DomainMove {
-            domain_key: "alpha.test".to_owned(),
-            from_partition: 0,
-            from_member: "lead".to_owned(),
-            from_run_id: p0.clone(),
-            to_partition: 1,
-            to_member: "worker-b".to_owned(),
-            to_run_id: p1.clone(),
-            to_peer_address: "worker-b:9672".to_owned(),
-            map_epoch: 2,
-        },
     };
-    state.record_pending_added_handoffs(&crawl_id, vec![pending_item]);
+    state.cache_rebalance(
+        &crawl_id,
+        PendingRebalance {
+            publication: None,
+            domains: vec![pending_item],
+        },
+    );
     super::handoff::ensure_added_handoff_reconciler(Arc::clone(&state), crawl_id.clone(), &ctx);
 
     // Advance paused virtual time long enough for all 40 attempts to exhaust.
@@ -2934,20 +3002,16 @@ async fn try_finish_reconciler_refuses_retire_when_new_work_or_wake_arrives() {
     let crawl_id = RunId::parse("reconcile-race-crawl").unwrap();
     let p0 = RunId::parse("reconcile-race-crawl-p0").unwrap();
     let p1 = RunId::parse("reconcile-race-crawl-p1").unwrap();
-    let pending = PendingAddedHandoff {
+    let pending = DomainMove {
+        domain_key: "beta.test".to_owned(),
+        from_partition: 0,
+        from_member: "lead".to_owned(),
+        from_run_id: p0,
+        to_partition: 1,
+        to_member: "worker-b".to_owned(),
+        to_run_id: p1,
+        to_peer_address: "worker-b:9672".to_owned(),
         map_epoch: 2,
-        source_peer_address: "lead:9671".to_owned(),
-        mv: DomainMove {
-            domain_key: "beta.test".to_owned(),
-            from_partition: 0,
-            from_member: "lead".to_owned(),
-            from_run_id: p0,
-            to_partition: 1,
-            to_member: "worker-b".to_owned(),
-            to_run_id: p1,
-            to_peer_address: "worker-b:9672".to_owned(),
-            map_epoch: 2,
-        },
     };
 
     let (reconciler_id, rx) = state
@@ -2960,7 +3024,13 @@ async fn try_finish_reconciler_refuses_retire_when_new_work_or_wake_arrives() {
     // Case 1: New pending handoff recorded BEFORE `ensure_reconciler_channel`
     // wakes the channel (`seq` is still `seq1`), non-exhausted retire MUST NOT
     // remove the active reconciler.
-    state.record_pending_added_handoffs(&crawl_id, vec![pending.clone()]);
+    state.cache_rebalance(
+        &crawl_id,
+        PendingRebalance {
+            publication: None,
+            domains: vec![pending.clone()],
+        },
+    );
     assert!(
         !state.try_finish_reconciler(&crawl_id, reconciler_id, seq1, false),
         "must not retire while new pending_added_handoffs exist"
@@ -3717,7 +3787,7 @@ async fn adopt_activate_and_assert_fetched_moving(
 /// Regression for #4512 (Disprove R3 #2a): if epoch-2 `A -> B` reached
 /// `PendingActivate`, `B` withdraws at epoch 3 returning `moving.test` to `A`,
 /// and the removal `PublishMap` (carrying `hold_incoming_domains: ["moving.test"]`)
-/// is dropped before `run_added_drain_batch` sends `PublishMap(epoch 3, hold: [])`
+/// is dropped before `reconcile_drain_batch` sends `PublishMap(epoch 3, hold: [])`
 /// + `DrainDomains(epoch 2, reconcile_withdrawn_target: true)`:
 /// 1. `A` MUST commit-drain stale epoch-2 pending `page-1` and MUST place/preserve
 ///    a `held_incoming` fence so `A` never unfences or fetches before `runs adopt`.
@@ -4143,7 +4213,7 @@ async fn reconcile_unacked_withdrawn_move(
 /// `None` branch, a fence with `fence.map_epoch <= map_epoch` can never belong
 /// to `withdrawn_member`'s later withdrawal (it belongs to an earlier unactivated
 /// incoming handoff, e.g. epoch 2 `worker-b -> lead`). Even when epoch-4
-/// `on_member_removed("worker-c")`'s `PublishMap` drops and `run_added_drain_batch`
+/// `on_member_removed("worker-c")`'s `PublishMap` drops and `reconcile_drain_batch`
 /// follows up with `PublishMap(epoch 4, hold_incoming_domains: [])` +
 /// `DrainDomains(map_epoch: 3, reconcile_withdrawn_target: true)`, `lead` MUST
 /// NEVER lift `worker-b`'s epoch-2 fence.
@@ -4196,7 +4266,7 @@ async fn reconcile_withdrawn_target_unacked_never_lifts_older_epoch_fence(
             }
 
             // Step 2: Epoch 3 `worker-c` joined (unacked) and withdrew at epoch 4;
-            // `on_member_removed`'s hold PublishMap dropped, so `run_added_drain_batch`
+            // `on_member_removed`'s hold PublishMap dropped, so `reconcile_drain_batch`
             // sends bare PublishMap(epoch 4) + epoch-3 withdrawn-target reconcile.
             publish_single_slot_map_without_holds(&session, &crawl_id, &source_run_id, 4).await;
             let reconciled = reconcile_unacked_withdrawn_move(

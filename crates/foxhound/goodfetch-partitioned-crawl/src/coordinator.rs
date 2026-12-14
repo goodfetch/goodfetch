@@ -89,8 +89,8 @@ use crate::handoff::{
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
-    self, FailedStartGuard, ForwardingIncompleteRecord, PartitionedCrawlRecord, RUN_STATE_TABLES,
-    STORE, read_partition_limit_scopes, write_partition_membership,
+    self, FailedStartGuard, ForwardingIncompleteRecord, PartitionedCrawlRecord, PendingRebalance,
+    RUN_STATE_TABLES, STORE, read_partition_limit_scopes, write_partition_membership,
 };
 use crate::sync::{AsyncMutex, AtomicU64, Mutex, Ordering, RwLock};
 use crate::validation::{
@@ -337,15 +337,6 @@ enum OutboundHandoffPhase {
     Completed,
 }
 
-/// Unconfirmed member-addition domain handoff awaiting bounded retry or
-/// membership-generation reconciliation on Lead (#4512).
-#[derive(Clone, Debug)]
-struct PendingAddedHandoff {
-    map_epoch: u64,
-    source_peer_address: String,
-    mv: crate::handoff::DomainMove,
-}
-
 /// Prepared outside the writer. Enqueuing the hold and exposing the map
 /// happen in the same post-commit callback, independent of the caller.
 struct Incoming {
@@ -378,20 +369,6 @@ impl Incoming {
         state.record_held_incoming_fences(&self.target, epoch, domains, false);
         self.reserved
             .map(|hold| Box::pin(hold.commit(keys)) as HoldReceipt)
-    }
-}
-
-/// Publication and transfer are separate obligations. An added Partition
-/// may not own any known domains yet must receive the new routing map.
-#[derive(Clone, Default)]
-struct PendingRebalance {
-    publication: Option<store::PendingPublication>,
-    domains: Vec<PendingAddedHandoff>,
-}
-
-impl PendingRebalance {
-    fn is_empty(&self) -> bool {
-        self.publication.is_none() && self.domains.is_empty()
     }
 }
 
@@ -1006,57 +983,18 @@ impl State {
             .clone()
     }
 
-    fn set_pending_publication(
-        &self,
-        crawl_id: &RunId,
-        publication: Option<store::PendingPublication>,
-    ) {
+    fn cache_rebalance(&self, crawl_id: &RunId, pending: PendingRebalance) {
         let mut registry = self.registry.write();
         let CrawlRegistry {
             known,
             pending_added_handoffs,
             ..
         } = &mut *registry;
-        if let Some(item) = publication {
+        if pending.is_empty() {
+            pending_added_handoffs.remove(crawl_id);
+        } else {
             CrawlRegistry::bound_crawl_map(pending_added_handoffs, known, crawl_id);
-            pending_added_handoffs
-                .entry(crawl_id.clone())
-                .or_default()
-                .publication = Some(item);
-        } else if let Some(entry) = pending_added_handoffs.get_mut(crawl_id) {
-            entry.publication = None;
-            if entry.domains.is_empty() {
-                pending_added_handoffs.remove(crawl_id);
-            }
-        }
-    }
-
-    fn record_pending_added_handoffs(&self, crawl_id: &RunId, items: Vec<PendingAddedHandoff>) {
-        if items.is_empty() {
-            return;
-        }
-        let mut registry = self.registry.write();
-        let CrawlRegistry {
-            known,
-            pending_added_handoffs,
-            ..
-        } = &mut *registry;
-        CrawlRegistry::bound_crawl_map(pending_added_handoffs, known, crawl_id);
-        let pending = pending_added_handoffs.entry(crawl_id.clone()).or_default();
-        let entry = &mut pending.domains;
-        for item in items {
-            if entry.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
-                break;
-            }
-            let duplicate = entry.iter().any(|existing| {
-                existing.map_epoch == item.map_epoch
-                    && existing.mv.from_partition == item.mv.from_partition
-                    && existing.mv.to_partition == item.mv.to_partition
-                    && existing.mv.domain_key == item.mv.domain_key
-            });
-            if !duplicate {
-                entry.push(item);
-            }
+            pending_added_handoffs.insert(crawl_id.clone(), pending);
         }
     }
 
@@ -1067,23 +1005,6 @@ impl State {
             .get(crawl_id)
             .cloned()
             .unwrap_or_default()
-    }
-
-    fn retain_pending_added_handoffs(
-        &self,
-        crawl_id: &RunId,
-        mut keep: impl FnMut(&PendingAddedHandoff) -> bool,
-    ) -> bool {
-        let mut registry = self.registry.write();
-        let Some(entries) = registry.pending_added_handoffs.get_mut(crawl_id) else {
-            return false;
-        };
-        entries.domains.retain(|item| keep(item));
-        let has_remaining = !entries.is_empty();
-        if !has_remaining {
-            registry.pending_added_handoffs.remove(crawl_id);
-        }
-        has_remaining
     }
 
     fn clear_pending_added_handoffs(&self, crawl_id: &RunId) {
@@ -1849,7 +1770,7 @@ impl State {
         crawl_id: &RunId,
         change: impl FnOnce(
             Option<PartitionedCrawlRecord>,
-            &mut Option<store::PendingPublication>,
+            &mut PendingRebalance,
         ) -> Result<(R, PartitionedCrawlRecord), CallError>
         + Send
         + 'static,
@@ -1861,12 +1782,10 @@ impl State {
         + 'static,
     ) -> Result<(R, PartitionedCrawlRecord), CallError> {
         let publisher = Arc::clone(self);
-        let publish = move |result,
-                            record: PartitionedCrawlRecord,
-                            pending: Option<store::PendingPublication>| {
-            let ack = fence(&record, pending.as_ref())
+        let publish = move |result, record: PartitionedCrawlRecord, pending: PendingRebalance| {
+            let ack = fence(&record, pending.publication.as_ref())
                 .and_then(|incoming| incoming.install(&publisher, record.map.map_epoch));
-            publisher.set_pending_publication(&record.crawl_id, pending);
+            publisher.cache_rebalance(&record.crawl_id, pending);
             (result, publisher.cache_record(record), ack)
         };
         let store = self.host.lock().store.clone();
@@ -1891,7 +1810,7 @@ impl State {
             .await
             .map_err(|error| store_error(&error))??
         } else {
-            let mut pending = self.pending_publication(crawl_id);
+            let mut pending = self.pending_added_handoffs(crawl_id);
             let (outcome, record) = change(self.get_known(crawl_id), &mut pending)?;
             publish(outcome, record, pending)
         };
@@ -1904,9 +1823,7 @@ impl State {
     async fn commit_known_record<R: Send + 'static>(
         self: &Arc<Self>,
         crawl_id: &RunId,
-        change: impl FnOnce(&mut PartitionedCrawlRecord, &mut Option<store::PendingPublication>) -> R
-        + Send
-        + 'static,
+        change: impl FnOnce(&mut PartitionedCrawlRecord, &mut PendingRebalance) -> R + Send + 'static,
     ) -> Result<(R, PartitionedCrawlRecord), CallError> {
         let id = crawl_id.clone();
         self.commit_record(
@@ -1960,11 +1877,35 @@ impl State {
                     )
                 })?;
                 let epoch = record.map.map_epoch;
-                let outstanding = pending.is_some();
-                let mut sources = pending.take().map(|item| item.sources).unwrap_or_default();
+                let outstanding = pending.publication.is_some();
+                let mut sources = pending
+                    .publication
+                    .take()
+                    .map(|item| item.sources)
+                    .unwrap_or_default();
                 let result = change(&mut record, &mut sources);
                 if outstanding || record.map.map_epoch != epoch {
-                    *pending = Some(store::PendingPublication {
+                    // An unacknowledged addition cannot have started a drain.
+                    // If its target left and the exact source now owns the
+                    // domain again, neither the Lead nor a peer must fence it.
+                    sources.retain(|domain, source| {
+                        let owner = record.map.owner_of(domain);
+                        source.drain.as_ref() != Some(&owner.run_id)
+                            || source.member != owner.member
+                    });
+                    let drains = sources
+                        .values()
+                        .filter(|source| source.drain.is_some())
+                        .count();
+                    if pending.domains.len() + drains > MAX_KNOWN_DOMAINS_PER_CRAWL {
+                        return Err(CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            format!(
+                                "too many unconfirmed domain transfers for Partitioned crawl `{id}`"
+                            ),
+                        ));
+                    }
+                    pending.publication = Some(store::PendingPublication {
                         epoch: record.map.map_epoch,
                         sources,
                     });
@@ -2035,7 +1976,6 @@ impl State {
 
     fn remember_host_handles(
         &self,
-        store: Option<UserStore>,
         blocking: impl FnOnce() -> BlockingThreads,
         peer: Option<&Arc<dyn GroupPeer>>,
         run_index: impl FnOnce() -> RunIndex,
@@ -2043,9 +1983,6 @@ impl State {
         task_starter: impl FnOnce() -> TaskStarter,
     ) {
         let mut host = self.host.lock();
-        if host.store.is_none() {
-            host.store = store;
-        }
         if host.blocking.is_none() {
             host.blocking = Some(blocking());
         }
@@ -2068,7 +2005,6 @@ impl State {
     fn remember_engine(&self, engine: &goodfetch_engine::EngineContext) {
         let peer = engine.group_peer();
         self.remember_host_handles(
-            engine.user_store(&STORE).cloned(),
             || engine.task_starter().blocking_threads(),
             peer.as_ref(),
             || engine.run_index().clone(),
@@ -2082,7 +2018,6 @@ impl State {
         ctx: &GroupMembershipContext,
     ) -> Result<(), CallError> {
         self.remember_host_handles(
-            None,
             || ctx.task_starter.blocking_threads(),
             Some(&ctx.peer),
             || ctx.run_index.clone(),
@@ -2092,7 +2027,6 @@ impl State {
         self.hydrate().await
     }
 
-    #[cfg(test)]
     fn bind_store(&self, store: UserStore) {
         self.host.lock().store = Some(store);
     }
@@ -2110,30 +2044,7 @@ impl State {
                     .await
                     .map_err(|error| store_error(&error))?;
                 for stored in records {
-                    if let Some(publication) = stored.publication {
-                        let map = &stored.record.map;
-                        // Never send an outstanding drain to a replacement Run
-                        // that happens to have the original member's name.
-                        let domains = publication
-                            .sources
-                            .iter()
-                            .filter_map(|(domain, source)| {
-                                let slot = map.slot_by_run(source.drain.as_ref()?)?;
-                                Some(PendingAddedHandoff {
-                                    map_epoch: map.map_epoch,
-                                    source_peer_address: slot.peer_address.clone(),
-                                    mv: crate::handoff::DomainMove::from_source(domain, slot, map)?,
-                                })
-                            })
-                            .collect();
-                        self.registry.write().pending_added_handoffs.insert(
-                            stored.record.crawl_id.clone(),
-                            PendingRebalance {
-                                publication: Some(publication),
-                                domains,
-                            },
-                        );
-                    }
+                    self.cache_rebalance(&stored.record.crawl_id, stored.pending);
                     self.cache_record(stored.record);
                 }
                 Ok::<_, CallError>(())
@@ -5101,13 +5012,13 @@ mod tests {
             None,
             Arc::clone(&owner),
         );
+        state.bind_store(UserStore::open(
+            env.home().join("0.1").join(STORE.file()),
+            &STORE,
+            None,
+            Arc::clone(&owner),
+        ));
         state.remember_host_handles(
-            Some(UserStore::open(
-                env.home().join("0.1").join(STORE.file()),
-                &STORE,
-                None,
-                Arc::clone(&owner),
-            )),
             || owner.blocking_threads(),
             Some(&peer),
             || run_index,
@@ -5555,8 +5466,8 @@ mod tests {
             Arc::clone(&owner),
         );
         let state = Arc::new(State::new(CrawlRuntime::default()));
+        state.bind_store(user_store.clone());
         state.remember_host_handles(
-            Some(user_store.clone()),
             || owner.blocking_threads(),
             None,
             || run_index,
@@ -6388,13 +6299,13 @@ mod tests {
             None,
             Arc::clone(&owner),
         );
+        state.bind_store(UserStore::open(
+            env.home().join("0.1").join(STORE.file()),
+            &STORE,
+            None,
+            Arc::clone(&owner),
+        ));
         state.remember_host_handles(
-            Some(UserStore::open(
-                env.home().join("0.1").join(STORE.file()),
-                &STORE,
-                None,
-                Arc::clone(&owner),
-            )),
             || owner.blocking_threads(),
             None,
             || run_index,
@@ -6484,12 +6395,11 @@ mod tests {
         // 2e: pending_added_handoffs
         let added_rec = make_record("prot-added-handoff", 5);
         state.cache_record(added_rec.clone());
-        state.record_pending_added_handoffs(
+        state.cache_rebalance(
             &added_rec.crawl_id,
-            vec![PendingAddedHandoff {
-                map_epoch: 2,
-                source_peer_address: "lead:9671".to_owned(),
-                mv: DomainMove {
+            PendingRebalance {
+                publication: None,
+                domains: vec![DomainMove {
                     domain_key: "alpha.test".to_owned(),
                     from_partition: 0,
                     from_member: "lead".to_owned(),
@@ -6499,8 +6409,8 @@ mod tests {
                     to_run_id: added_rec.map.slots[1].run_id.clone(),
                     to_peer_address: "worker-a:9671".to_owned(),
                     map_epoch: 2,
-                },
-            }],
+                }],
+            },
         );
 
         // 2f: pending_ended_owner_handoffs

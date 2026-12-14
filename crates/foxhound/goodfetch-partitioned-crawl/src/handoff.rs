@@ -29,6 +29,7 @@ use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use crate::rendezvous::DomainMove;
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::read_partition_membership;
 
@@ -151,29 +152,6 @@ impl TransferredRefetchStop {
             project_file: self.project_file,
         }
     }
-}
-
-/// One domain moving from `from` to `to` under `map_epoch`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DomainMove {
-    /// Moving domain key.
-    pub domain_key: String,
-    /// Old owning Partition index.
-    pub from_partition: u32,
-    /// Old owning Group member name.
-    pub from_member: String,
-    /// Old owning Partition Run ID.
-    pub from_run_id: RunId,
-    /// New owning Partition index.
-    pub to_partition: u32,
-    /// New owning Group member name.
-    pub to_member: String,
-    /// New owning Partition Run ID.
-    pub to_run_id: RunId,
-    /// New owning Group member peer address.
-    pub to_peer_address: String,
-    /// Partition-map epoch that caused this move.
-    pub map_epoch: u64,
 }
 
 /// Payload for `partition.publish_map`.
@@ -691,27 +669,6 @@ pub fn compute_moves(
         .iter()
         .filter_map(|domain| DomainMove::from_source(domain, old_map.owner_of(domain), new_map))
         .collect()
-}
-
-impl DomainMove {
-    pub(crate) fn from_source(
-        domain_key: &str,
-        old_owner: &PartitionSlot,
-        new_map: &PartitionMap,
-    ) -> Option<Self> {
-        let new_owner = new_map.owner_of(domain_key);
-        (old_owner.member != new_owner.member).then(|| Self {
-            domain_key: domain_key.to_owned(),
-            from_partition: old_owner.partition,
-            from_member: old_owner.member.clone(),
-            from_run_id: old_owner.run_id.clone(),
-            to_partition: new_owner.partition,
-            to_member: new_owner.member.clone(),
-            to_run_id: new_owner.run_id.clone(),
-            to_peer_address: new_owner.peer_address.clone(),
-            map_epoch: new_map.map_epoch,
-        })
-    }
 }
 
 /// Attaches per-domain state for `area` under `domain_key` in a Partition's

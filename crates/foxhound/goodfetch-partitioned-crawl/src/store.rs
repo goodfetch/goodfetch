@@ -22,7 +22,7 @@ use goodfetch_protocol::run::{LimitScope, RunId, RunReport, RunUsage};
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 
-use crate::rendezvous::PartitionMap;
+use crate::rendezvous::{DomainMove, PartitionMap};
 
 /// The Partitioned crawl store's format (ADR 0054 and ADR 0098).
 const PARTITIONED_CRAWL_STORE: Format = Format {
@@ -361,12 +361,48 @@ pub(crate) struct PendingPublication {
     pub(crate) sources: BTreeMap<String, PublicationSource>,
 }
 
+/// A map update and its subsequent drains have independent lifetimes.
+/// A new map may supersede a publication while older drains are still owed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingRebalance {
+    pub(crate) publication: Option<PendingPublication>,
+    /// Keep both original Runs until confirmed. A lost reply can follow activation.
+    pub(crate) domains: Vec<DomainMove>,
+}
+
+impl PendingRebalance {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.publication.is_none() && self.domains.is_empty()
+    }
+
+    /// The map acknowledgement and the obligation to drain must commit
+    /// together. A duplicate or superseded acknowledgement starts no work.
+    pub(crate) fn acknowledge(
+        &mut self,
+        publication: &PendingPublication,
+        map: &PartitionMap,
+    ) -> bool {
+        if map.map_epoch != publication.epoch {
+            return false;
+        }
+        if self.publication.as_ref() == Some(publication) {
+            self.domains
+                .extend(publication.sources.iter().filter_map(|(domain, source)| {
+                    let slot = map.slot_for(source.drain.as_ref()?, &source.member)?;
+                    DomainMove::from_source(domain, slot, map)
+                }));
+            self.publication = None;
+        }
+        self.publication.is_none()
+    }
+}
+
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredRecord {
     #[serde(flatten)]
     pub(crate) record: PartitionedCrawlRecord,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) publication: Option<PendingPublication>,
+    #[serde(default, skip_serializing_if = "PendingRebalance::is_empty")]
+    pub(crate) pending: PendingRebalance,
 }
 
 fn decode_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
@@ -444,7 +480,10 @@ pub(crate) async fn save_current(
             {
                 return Ok(());
             }
-            let pending = existing.as_ref().and_then(|row| row.publication.clone());
+            let pending = existing
+                .as_ref()
+                .map(|row| row.pending.clone())
+                .unwrap_or_default();
             write_record(connection, existing.as_ref(), record, pending).map(drop)
         })
         .await
@@ -454,15 +493,12 @@ fn write_record(
     connection: &Connection,
     existing: Option<&StoredRecord>,
     record: PartitionedCrawlRecord,
-    pending: Option<PendingPublication>,
+    mut pending: PendingRebalance,
 ) -> rusqlite::Result<StoredRecord> {
-    let stored = StoredRecord {
-        publication: pending.map(|mut item| {
-            item.epoch = record.map.map_epoch;
-            item
-        }),
-        record,
-    };
+    if let Some(item) = &mut pending.publication {
+        item.epoch = record.map.map_epoch;
+    }
+    let stored = StoredRecord { record, pending };
     if existing == Some(&stored) {
         return Ok(stored);
     }
@@ -489,22 +525,25 @@ pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static, T: Send 
     crawl_id: RunId,
     change: impl FnOnce(
         Option<&PartitionedCrawlRecord>,
-        &mut Option<PendingPublication>,
+        &mut PendingRebalance,
     ) -> Result<(R, PartitionedCrawlRecord), E>
     + Send
     + 'static,
-    publish: impl FnOnce(R, PartitionedCrawlRecord, Option<PendingPublication>) -> T + Send + 'static,
+    publish: impl FnOnce(R, PartitionedCrawlRecord, PendingRebalance) -> T + Send + 'static,
 ) -> Result<Result<T, E>, UserStoreError> {
     store
         .write_then(
             move |connection| {
                 let previous = read_record(connection, crawl_id.as_str())?;
-                let mut pending = previous.as_ref().and_then(|row| row.publication.clone());
+                let mut pending = previous
+                    .as_ref()
+                    .map(|row| row.pending.clone())
+                    .unwrap_or_default();
                 let current = previous.as_ref().map(|row| &row.record);
                 match change(current, &mut pending) {
                     Ok((outcome, record)) => {
                         let stored = write_record(connection, previous.as_ref(), record, pending)?;
-                        Ok(Ok((outcome, stored.record, stored.publication)))
+                        Ok(Ok((outcome, stored.record, stored.pending)))
                     }
                     Err(error) => Ok(Err(error)),
                 }

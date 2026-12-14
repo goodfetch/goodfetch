@@ -110,7 +110,7 @@ pub fn build_wall_metrics(
     // Aggregate process-tree CPU time across multiple threads cannot be
     // subtracted from wall time to derive off-CPU blocking time without
     // per-thread kernel scheduler instrumentation (#4697).
-    let off_cpu_ns = Metric::Missing(MissingReason::NotInstrumented);
+    let off_cpu_ns = Metric::Missing(MissingReason::NotInstrumented {});
     let on_cpu_share = cpu_total_ns
         .clone()
         .map(|total| (total as f64 / wall_ns as f64).max(0.0));
@@ -154,7 +154,7 @@ pub fn snapshot_counted_work(work: &CountedWork) -> Metric<BTreeMap<String, u64>
 /// instrumented with [`CountedWork`].
 #[must_use]
 pub const fn unmeasured_counted_work() -> Metric<BTreeMap<String, u64>> {
-    Metric::Missing(MissingReason::NotInstrumented)
+    Metric::Missing(MissingReason::NotInstrumented {})
 }
 
 /// Merges multiple [`CountedWork`] metric maps while preserving coverage status.
@@ -230,7 +230,7 @@ mod tests {
         assert!(cpu_bound.on_cpu_share.copied_value().expect("measured") > 0.95);
         assert_eq!(
             cpu_bound.off_cpu_ns,
-            Metric::Missing(MissingReason::NotInstrumented)
+            Metric::Missing(MissingReason::NotInstrumented {})
         );
 
         let async_wait = build_wall_metrics(
@@ -251,7 +251,7 @@ mod tests {
         assert!(async_wait.on_cpu_share.copied_value().expect("measured") < 0.05);
         assert_eq!(
             async_wait.off_cpu_ns,
-            Metric::Missing(MissingReason::NotInstrumented)
+            Metric::Missing(MissingReason::NotInstrumented {})
         );
     }
 
@@ -279,7 +279,7 @@ mod tests {
         );
         assert_eq!(
             multicore.off_cpu_ns,
-            Metric::Missing(MissingReason::NotInstrumented),
+            Metric::Missing(MissingReason::NotInstrumented {}),
             "off_cpu_ns must never be fabricated by saturating wall - cpu subtraction"
         );
     }
@@ -289,8 +289,8 @@ mod tests {
         use crate::types::{MemorySample, Metric, MissingReason};
 
         let non_value_states: [Metric<u64>; 5] = [
-            Metric::Missing(MissingReason::NotInstrumented),
-            Metric::Missing(MissingReason::NoSamplesCollected),
+            Metric::Missing(MissingReason::NotInstrumented {}),
+            Metric::Missing(MissingReason::NoSamplesCollected {}),
             Metric::Denied,
             Metric::Unsupported,
             Metric::NotApplicable,
@@ -352,7 +352,10 @@ mod tests {
         let unmeasured = unmeasured_counted_work();
 
         assert_eq!(measured_empty, Metric::Measured(BTreeMap::new()));
-        assert_eq!(unmeasured, Metric::Missing(MissingReason::NotInstrumented));
+        assert_eq!(
+            unmeasured,
+            Metric::Missing(MissingReason::NotInstrumented {})
+        );
         assert_ne!(measured_empty, unmeasured);
 
         let measured_json = serde_json::to_string(&measured_empty).expect("serialize measured");

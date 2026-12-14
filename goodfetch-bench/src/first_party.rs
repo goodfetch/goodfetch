@@ -1650,7 +1650,7 @@ impl FoxhoundWarmRunner {
         }
         let bytes_read = match (bytes_before, bytes_after) {
             (Some(before), Some(after)) => Metric::Measured(after.saturating_sub(before)),
-            _ => Metric::Missing(MissingReason::NoSamplesCollected),
+            _ => Metric::Missing(MissingReason::NoSamplesCollected {}),
         };
         parsed.rendered_lifetime = Some(RenderedLifetimeEvidence {
             driver_process: self.driver_process.clone(),
@@ -1670,12 +1670,12 @@ impl FoxhoundWarmRunner {
             applied_browser_cache_verify: BrowserCacheVerifyMode::Changed,
             opening_metrics: BrowserOpeningMetrics {
                 cpu_seconds: opening_cpu_seconds.map_or(
-                    Metric::Missing(MissingReason::NoSamplesCollected),
+                    Metric::Missing(MissingReason::NoSamplesCollected {}),
                     Metric::Measured,
                 ),
                 bytes_read,
                 elapsed_opening_ms: opening_elapsed_ms.map_or(
-                    Metric::Missing(MissingReason::NoSamplesCollected),
+                    Metric::Missing(MissingReason::NoSamplesCollected {}),
                     Metric::Measured,
                 ),
                 cache_verify_mode: BrowserCacheVerifyMode::Changed,
@@ -1897,14 +1897,14 @@ fn build_foxhound_lifetime_evidence(
     };
     let bytes_read = match (bytes_before, bytes_after) {
         (Some(before), Some(after)) => Metric::Measured(after.saturating_sub(before)),
-        _ => Metric::Missing(MissingReason::NoSamplesCollected),
+        _ => Metric::Missing(MissingReason::NoSamplesCollected {}),
     };
     let cpu_seconds = opening_cpu_seconds.map_or(
-        Metric::Missing(MissingReason::NoSamplesCollected),
+        Metric::Missing(MissingReason::NoSamplesCollected {}),
         Metric::Measured,
     );
     let elapsed_opening_ms = opening_elapsed_ms.map_or(
-        Metric::Missing(MissingReason::NoSamplesCollected),
+        Metric::Missing(MissingReason::NoSamplesCollected {}),
         Metric::Measured,
     );
     let chrome_version = spec

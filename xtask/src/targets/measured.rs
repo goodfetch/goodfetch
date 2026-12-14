@@ -118,57 +118,30 @@ pub(crate) enum Sizes {
 /// Expected `schema_version` of a unified `goodfetch-bench compare` JSON report.
 const UNIFIED_BENCH_REPORT_SCHEMA_VERSION: &str = "goodfetch-bench.layer3.report.v1";
 
-/// Tagged missing reason matching `goodfetch_bench::types::MissingReason`.
+/// Project only the measured value. The benchmark validates the diagnostic
+/// fields on partial and missing measurements when reading the full report.
 #[derive(Debug, Deserialize)]
-#[serde(tag = "reason", rename_all = "snake_case", deny_unknown_fields)]
-enum TaggedMissingReason {
-    NotInstrumented,
-    ProcessExitedBeforeSample,
-    NoSamplesCollected,
-    SourceUnavailable {
-        #[expect(
-            dead_code,
-            reason = "deserialized to enforce deny_unknown_fields against goodfetch-bench schema"
-        )]
-        detail: String,
-    },
-}
-
-/// Tagged telemetry measurement matching `goodfetch_bench::types::Metric<T>` (#4659, #4449).
-#[derive(Debug, Deserialize)]
-#[serde(
-    tag = "status",
-    content = "data",
-    rename_all = "snake_case",
-    deny_unknown_fields
-)]
+#[serde(tag = "status", rename_all = "snake_case")]
 enum TaggedMetric<T> {
-    Measured(T),
-    Partial {
-        value: T,
-        #[expect(
-            dead_code,
-            reason = "deserialized to enforce deny_unknown_fields against goodfetch-bench schema"
-        )]
-        reason: String,
-    },
-    Missing(
-        #[expect(
-            dead_code,
-            reason = "validates tagged MissingReason payload via deny_unknown_fields against goodfetch-bench schema"
-        )]
-        TaggedMissingReason,
-    ),
+    Measured { data: T },
+    Partial { data: PartialMeasurement<T> },
+    Missing,
     Denied,
     Unsupported,
     NotApplicable,
 }
 
+#[derive(Debug, Deserialize)]
+struct PartialMeasurement<T> {
+    value: T,
+}
+
 impl<T: Copy> TaggedMetric<T> {
     const fn copied_value(&self) -> Option<T> {
         match self {
-            Self::Measured(value) | Self::Partial { value, .. } => Some(*value),
-            Self::Missing(_) | Self::Denied | Self::Unsupported | Self::NotApplicable => None,
+            Self::Measured { data } => Some(*data),
+            Self::Partial { data } => Some(data.value),
+            Self::Missing | Self::Denied | Self::Unsupported | Self::NotApplicable => None,
         }
     }
 }
@@ -541,6 +514,29 @@ mod tests {
         assert_target_figures(&payload.to_string());
     }
 
+    #[rstest::rstest]
+    #[case::measured(json!({"status": "measured", "data": 120.0, "evidence": "trial"}))]
+    #[case::partial(json!({"status": "partial", "data": {"value": 120.0, "reason": "coverage", "extra": 1}}))]
+    #[case::only_value(json!({"status": "partial", "data": {"value": 120.0}}))]
+    fn throughput_uses_the_measurement_independently_of_diagnostics(#[case] metric: Value) {
+        let mut payload = target_inputs(10, 4, &json!([]));
+        payload["targets_summary"]["foxhound_pages_per_sec"] = metric;
+
+        assert_target_figures(&payload.to_string());
+    }
+
+    #[rstest::rstest]
+    #[case::missing(json!({"status": "missing", "data": {"reason": "source_unavailable", "extra": 1}}))]
+    #[case::denied(json!({"status": "denied"}))]
+    #[case::unsupported(json!({"status": "unsupported"}))]
+    #[case::not_applicable(json!({"status": "not_applicable"}))]
+    fn unavailable_throughput_does_not_report_a_zero_rate(#[case] metric: Value) {
+        let mut payload = target_inputs(10, 4, &json!([]));
+        payload["targets_summary"]["foxhound_pages_per_sec"] = metric;
+
+        assert!(read_targets(&payload.to_string()).unwrap().is_none());
+    }
+
     #[test]
     fn into_spider_report_propagates_non_default_site_pages_and_concurrency_without_fallbacks() {
         let payload = target_inputs(
@@ -574,6 +570,12 @@ mod tests {
     })]
     #[case::untagged(|payload: &mut Value| {
         payload["targets_summary"]["foxhound_pages_per_sec"] = json!(120.5);
+    })]
+    #[case::missing_partial_value(|payload: &mut Value| {
+        payload["targets_summary"]["foxhound_pages_per_sec"] = json!({"status":"partial","data":{"reason":"offline"}});
+    })]
+    #[case::unknown_status(|payload: &mut Value| {
+        payload["targets_summary"]["foxhound_pages_per_sec"] = json!({"status":"unknown"});
     })]
     #[case::zero_pages(|payload: &mut Value| {
         payload["targets_summary"]["spider_size_points"][0]["site_pages"] = json!(0);

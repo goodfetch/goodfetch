@@ -126,9 +126,9 @@ pub struct BrowserOpeningMetrics {
 impl Default for BrowserOpeningMetrics {
     fn default() -> Self {
         Self {
-            cpu_seconds: Metric::Missing(MissingReason::NoSamplesCollected),
-            bytes_read: Metric::Missing(MissingReason::NoSamplesCollected),
-            elapsed_opening_ms: Metric::Missing(MissingReason::NoSamplesCollected),
+            cpu_seconds: Metric::Missing(MissingReason::NoSamplesCollected {}),
+            bytes_read: Metric::Missing(MissingReason::NoSamplesCollected {}),
+            elapsed_opening_ms: Metric::Missing(MissingReason::NoSamplesCollected {}),
             cache_verify_mode: BrowserCacheVerifyMode::Changed,
             cache_digests: None,
         }

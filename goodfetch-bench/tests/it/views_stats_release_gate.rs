@@ -3964,7 +3964,7 @@ mod peak_memory_cost_and_pacing {
         for rec in &mut rows {
             if rec.key.arm == "foxhound" {
                 rec.usage.memory_sample.sum_pss_bytes =
-                    Metric::Missing(MissingReason::NoSamplesCollected);
+                    Metric::Missing(MissingReason::NoSamplesCollected {});
             }
         }
 
@@ -3975,7 +3975,7 @@ mod peak_memory_cost_and_pacing {
             .expect("fox view");
         assert_eq!(
             fox_v.view2_per_verified.peak_sum_pss_bytes,
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         );
         assert_eq!(
             fox_v.view2_per_verified.cgroup_peak_bytes,
@@ -4035,7 +4035,7 @@ mod peak_memory_cost_and_pacing {
                 rec.client_usage = Some(client_process_usage(
                     0.2,
                     0.1,
-                    Metric::Missing(MissingReason::NoSamplesCollected),
+                    Metric::Missing(MissingReason::NoSamplesCollected {}),
                 ));
             }
         }
@@ -4047,7 +4047,7 @@ mod peak_memory_cost_and_pacing {
             .expect("fox view");
         assert_eq!(
             fox_v.view2_per_verified.peak_sum_pss_bytes,
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         );
 
         let mut cfg = PairedStatsConfig::confirmatory("foxhound");
@@ -7614,7 +7614,7 @@ mod adversarial_disproval_regressions {
                 crw.usage.memory_sample.sum_pss_bytes = Metric::Measured(10 * 1024 * 1024);
             } else {
                 crw.usage.memory_sample.sum_pss_bytes =
-                    Metric::Missing(MissingReason::NoSamplesCollected);
+                    Metric::Missing(MissingReason::NoSamplesCollected {});
             }
             planned_blocks.push(fox.planned_block_join_key());
             trials.extend([fox, crw]);

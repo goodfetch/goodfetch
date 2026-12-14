@@ -64,7 +64,7 @@ fn build_windows_process_tree_usage(parts: WindowsUsageParts) -> crate::types::P
     let ram_metric = if parts.memory_samples > 0 {
         Metric::Measured(parts.ram_gb_seconds)
     } else {
-        Metric::Missing(MissingReason::NoSamplesCollected)
+        Metric::Missing(MissingReason::NoSamplesCollected {})
     };
     ProcessTreeUsage {
         cpu: parts.cpu,
@@ -145,15 +145,15 @@ impl WindowsWarmTrialTracker {
                 .max(0);
             Metric::Measured(job_cpu_usage(delta_user, delta_kernel))
         } else {
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         };
         let private_working_set_bytes = if self.memory_samples > 0 {
             Metric::Measured(self.peak_private_working_set_bytes)
         } else {
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         };
         let max_rss_bytes = self.peak_job_memory_bytes.map_or(
-            Metric::Missing(MissingReason::NoSamplesCollected),
+            Metric::Missing(MissingReason::NoSamplesCollected {}),
             Metric::Measured,
         );
         let peak_memory_bytes = if self.memory_samples > 0 {
@@ -468,15 +468,15 @@ mod native {
             let cpu = if self.saw_cpu {
                 Metric::Measured(self.cpu)
             } else {
-                Metric::Missing(MissingReason::NoSamplesCollected)
+                Metric::Missing(MissingReason::NoSamplesCollected {})
             };
             let private_working_set_bytes = if self.memory_samples > 0 {
                 Metric::Measured(self.peak_private_working_set_bytes)
             } else {
-                Metric::Missing(MissingReason::NoSamplesCollected)
+                Metric::Missing(MissingReason::NoSamplesCollected {})
             };
             let max_rss_bytes = self.peak_job_memory_bytes.map_or(
-                Metric::Missing(MissingReason::NoSamplesCollected),
+                Metric::Missing(MissingReason::NoSamplesCollected {}),
                 Metric::Measured,
             );
             let peak_opt = match (
@@ -488,7 +488,7 @@ mod native {
                 (None, None) => None,
             };
             let peak_memory_bytes = peak_opt.map_or(
-                Metric::Missing(MissingReason::NoSamplesCollected),
+                Metric::Missing(MissingReason::NoSamplesCollected {}),
                 Metric::Measured,
             );
             super::build_windows_process_tree_usage(super::WindowsUsageParts {

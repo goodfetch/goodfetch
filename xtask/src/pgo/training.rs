@@ -129,13 +129,6 @@ pub(crate) const HELD_OUT: [Workload; 2] =
 
 /// Foxhound training crawls mapped for symbol ordering (`TOUCHING ⊆ TRAINING`,
 /// strictly disjoint from [`HELD_OUT`]).
-#[cfg_attr(
-    not(target_os = "linux"),
-    expect(
-        dead_code,
-        reason = "touch mapping runs on Linux; TOUCHING is still verified by disjointness checks on all platforms"
-    )
-)]
 pub(crate) const TOUCHING: [Workload; 2] = [Workload::HttpMesh, Workload::ExtractCorpus];
 
 impl Workload {

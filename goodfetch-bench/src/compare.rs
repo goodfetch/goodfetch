@@ -611,10 +611,10 @@ impl Default for TargetsSummary {
     fn default() -> Self {
         Self {
             cell: TargetsCell::default(),
-            foxhound_pages_per_sec: Metric::Missing(MissingReason::NoSamplesCollected),
-            spider_pages_per_sec: Metric::Missing(MissingReason::NoSamplesCollected),
-            spider_peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected),
-            foxhound_peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected),
+            foxhound_pages_per_sec: Metric::Missing(MissingReason::NoSamplesCollected {}),
+            spider_pages_per_sec: Metric::Missing(MissingReason::NoSamplesCollected {}),
+            spider_peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected {}),
+            foxhound_peak_memory_bytes: Metric::Missing(MissingReason::NoSamplesCollected {}),
             spider_size_points: Vec::new(),
         }
     }
@@ -4897,7 +4897,7 @@ done\n",
         let inv_summary = compute_targets_summary(&invalidated_views, &cell);
         assert_eq!(
             inv_summary.foxhound_pages_per_sec,
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         );
         assert_eq!(inv_summary.spider_peak_memory_bytes, Metric::Denied);
         assert_eq!(inv_summary.spider_size_points, Vec::new());
@@ -4910,6 +4910,7 @@ done\n",
     #[case::report("", "unexpected_top")]
     #[case::summary("/targets_summary", "extra_field")]
     #[case::cell("/targets_summary/cell", "bogus")]
+    #[case::metric("/targets_summary/foxhound_pages_per_sec", "extra")]
     #[case::size_point("/targets_summary/spider_size_points/0", "bogus")]
     #[case::warmup("", "warmup_iterations_configured")]
     fn competitive_report_rejects_unknown_fields_and_invalid_warmup(
@@ -4920,6 +4921,38 @@ done\n",
         report.pointer_mut(object).unwrap()[field] = serde_json::json!("two");
 
         assert!(serde_json::from_value::<CompetitiveReport>(report).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::partial_extra(serde_json::json!({"status": "partial", "data": {"value": 120.0, "reason": "coverage", "extra": 1}}))]
+    #[case::partial_missing_reason(serde_json::json!({"status": "partial", "data": {"value": 120.0}}))]
+    #[case::missing_extra(serde_json::json!({"status": "missing", "data": {"reason": "source_unavailable", "detail": "offline", "extra": 1}}))]
+    #[case::missing_detail(serde_json::json!({"status": "missing", "data": {"reason": "source_unavailable"}}))]
+    #[case::unexpected_detail(serde_json::json!({"status": "missing", "data": {"reason": "not_instrumented", "detail": "unknown"}}))]
+    #[case::unexpected_exited_detail(serde_json::json!({"status": "missing", "data": {"reason": "process_exited_before_sample", "detail": "unknown"}}))]
+    #[case::unexpected_no_samples_detail(serde_json::json!({"status": "missing", "data": {"reason": "no_samples_collected", "detail": "unknown"}}))]
+    fn competitive_report_requires_the_complete_tagged_metric(#[case] metric: serde_json::Value) {
+        let mut report: serde_json::Value = serde_json::from_str(COMPETITIVE_REPORT).unwrap();
+        report["targets_summary"]["foxhound_pages_per_sec"] = metric;
+
+        assert!(serde_json::from_value::<CompetitiveReport>(report).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::uninstrumented("not_instrumented")]
+    #[case::exited("process_exited_before_sample")]
+    #[case::no_samples("no_samples_collected")]
+    fn missing_metrics_with_no_detail_round_trip_the_reason_alone(#[case] reason: &str) {
+        let mut report: serde_json::Value = serde_json::from_str(COMPETITIVE_REPORT).unwrap();
+        let metric = serde_json::json!({"status": "missing", "data": {"reason": reason}});
+        report["targets_summary"]["foxhound_pages_per_sec"] = metric.clone();
+
+        let parsed: CompetitiveReport = serde_json::from_value(report).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["targets_summary"]["foxhound_pages_per_sec"],
+            metric
+        );
     }
 
     #[test]

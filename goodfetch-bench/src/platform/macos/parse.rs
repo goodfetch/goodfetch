@@ -134,20 +134,20 @@ impl MacOsTreeAccumulator {
     pub fn into_usage(self, wall_seconds: f64) -> ProcessTreeUsage {
         let (cpu_raw, _) = aggregate_tree_rusage(&self.per_pid, &[]);
         let cpu = if self.per_pid.is_empty() {
-            Metric::Missing(MissingReason::ProcessExitedBeforeSample)
+            Metric::Missing(MissingReason::ProcessExitedBeforeSample {})
         } else {
             Metric::Measured(cpu_raw)
         };
         let phys_footprint_bytes = if self.memory_samples > 0 {
             Metric::Measured(self.peak_footprint_bytes)
         } else {
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         };
         let peak_memory_bytes = phys_footprint_bytes.clone();
         let ram_gb_seconds = if self.memory_samples > 0 {
             Metric::Measured(self.ram_gb_seconds)
         } else {
-            Metric::Missing(MissingReason::NoSamplesCollected)
+            Metric::Missing(MissingReason::NoSamplesCollected {})
         };
         ProcessTreeUsage {
             cpu,

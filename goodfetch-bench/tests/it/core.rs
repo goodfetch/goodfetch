@@ -108,7 +108,7 @@ fn synthetic_async_wait_reports_high_off_cpu_and_nonzero_worker_parks() {
     );
     assert_eq!(
         wall.off_cpu_ns,
-        Metric::Missing(MissingReason::NotInstrumented),
+        Metric::Missing(MissingReason::NotInstrumented {}),
         "off_cpu_ns must never be fabricated by saturating wall_ns - cpu_total_ns"
     );
     let tokio_metrics = wall
@@ -391,7 +391,7 @@ fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
         .expect("counted metrics");
     assert_eq!(
         unmeasured_counted.counted_work,
-        Metric::Missing(MissingReason::NotInstrumented)
+        Metric::Missing(MissingReason::NotInstrumented {})
     );
     assert_eq!(unmeasured_counted.counting_vfs, Metric::NotApplicable);
 
@@ -411,7 +411,7 @@ fn micro_cli_distinguishes_unmeasured_counted_work_from_measured_zero_counts() {
         .expect("counted metrics");
     assert_eq!(
         synthetic_counted.counted_work,
-        Metric::Missing(MissingReason::NotInstrumented)
+        Metric::Missing(MissingReason::NotInstrumented {})
     );
 
     let measured_artifact = run_and_parse(&[

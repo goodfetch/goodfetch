@@ -206,7 +206,7 @@ fn module_from_a_path_attribute_is_checked_from_its_file() {
     let workspace = Workspace::from_fixture("modules");
     workspace.write(
         "crates/goodfetch-engine/src/dispatch.rs",
-        b"//! Dispatch.\n\n#[path = \"../shared/route.rs\"]\nmod route;\n\npub fn dispatch() -> u64 {\n    route::route()\n}\n",
+        b"//! Dispatch.\n\n#[path = \"../shared/route.rs\"]\nmod route;\n\npub fn dispatch() -> u64 {\n    crate::retry::retry() + route::route()\n}\n",
     );
     workspace.add_fixture_file(
         "modules-cases/route-reaches-clock-through-super.rs",
@@ -232,7 +232,7 @@ fn module_a_path_attributes_file_declares_is_found_beside_that_file() {
     let workspace = Workspace::from_fixture("modules");
     workspace.write(
         "crates/goodfetch-engine/src/dispatch.rs",
-        b"//! Dispatch.\n\n#[path = \"../shared/route.rs\"]\nmod route;\n\npub fn dispatch() -> u64 {\n    route::route()\n}\n",
+        b"//! Dispatch.\n\n#[path = \"../shared/route.rs\"]\nmod route;\n\npub fn dispatch() -> u64 {\n    crate::retry::retry() + route::route()\n}\n",
     );
     workspace.write(
         "crates/goodfetch-engine/shared/route.rs",
@@ -252,18 +252,33 @@ fn module_a_path_attributes_file_declares_is_found_beside_that_file() {
 #[rstest]
 #[case::module_missing_from_the_file(
     "unlisted-module.toml",
+    None,
     "module-not-listed",
     "goodfetch-engine/dispatch"
 )]
-#[case::name_that_is_no_module("unknown-module.toml", "unknown-module", "goodfetch-engine/cache")]
-#[case::cycle_among_allowed_imports("cycle.toml", "import-cycle", "goodfetch-engine")]
+#[case::name_that_is_no_module(
+    "unknown-module.toml",
+    None,
+    "unknown-module",
+    "goodfetch-engine/cache"
+)]
+#[case::cycle_among_allowed_imports(
+    "cycle.toml",
+    Some((CLOCK, "//! Time.\n\npub(crate) fn now() -> u64 {\n    crate::dispatch::dispatch()\n}\n\npub struct Tick;\n")),
+    "import-cycle",
+    "goodfetch-engine"
+)]
 fn modules_file_that_does_not_match_the_crate_fails(
     #[case] case: &str,
+    #[case] extra: Option<(&str, &str)>,
     #[case] kind: &str,
     #[case] subject: &str,
 ) {
     let workspace = Workspace::from_fixture("modules");
     workspace.add_fixture_file(&format!("modules-cases/{case}"), MODULES_FILE);
+    if let Some((path, text)) = extra {
+        workspace.write(path, text.as_bytes());
+    }
 
     let outcome = workspace.xtask(&["modules"]);
 
@@ -457,26 +472,33 @@ fn parent_that_re_exports_a_submodule_with_a_glob_fails() {
 #[rstest]
 #[case::submodule_missing_from_the_table(
     "unlisted-submodule.toml",
+    None,
     "module-not-listed",
     "goodfetch-engine/retry::policy"
 )]
 #[case::name_that_is_no_submodule(
     "unknown-submodule.toml",
+    None,
     "unknown-module",
     "goodfetch-engine/retry::jitter"
 )]
 #[case::cycle_among_allowed_submodule_imports(
     "submodule-cycle.toml",
+    Some((POLICY, "//! How many attempts a call gets.\n\npub(super) fn attempts() -> u64 {\n    super::backoff::delay()\n}\n")),
     "import-cycle",
     "goodfetch-engine/retry"
 )]
 fn submodule_table_that_does_not_match_the_module_fails(
     #[case] case: &str,
+    #[case] extra: Option<(&str, &str)>,
     #[case] kind: &str,
     #[case] subject: &str,
 ) {
     let workspace = Workspace::from_fixture("modules");
     workspace.add_fixture_file(&format!("modules-cases/{case}"), MODULES_FILE);
+    if let Some((path, text)) = extra {
+        workspace.write(path, text.as_bytes());
+    }
 
     let outcome = workspace.xtask(&["modules"]);
 
@@ -591,7 +613,7 @@ fn clock_with(naming: &str) -> String {
 )]
 #[case::from_a_submodule(
     "crates/goodfetch-engine/src/dispatch/route.rs",
-    "//! Routes.\n\npub(crate) fn route() -> u64 {\n    wire::LIMIT\n}\n".to_owned(),
+    "//! Routes.\n\npub(crate) fn route() -> u64 {\n    super::super::retry::retry() + wire::LIMIT\n}\n".to_owned(),
     "goodfetch-engine/dispatch->wire"
 )]
 #[case::from_the_root(
@@ -769,7 +791,7 @@ fn forbidden_import_in_generated_module_fails() {
     );
     workspace.write(
         MODULES_FILE,
-        b"[modules]\nclock = []\ngenerated = [\"clock\"]\nretry = [\"clock\"]\ndispatch = [\"retry\"]\n\n[submodules.retry]\nbackoff = [\"policy\"]\npolicy = []\n",
+        b"[modules]\nclock = []\ngenerated = []\nretry = [\"clock\"]\ndispatch = [\"retry\"]\n\n[submodules.retry]\nbackoff = [\"policy\"]\npolicy = []\n",
     );
     workspace.write(
         "crates/goodfetch-engine/src/generated.rs",
@@ -789,6 +811,130 @@ fn forbidden_import_in_generated_module_fails() {
         vec![finding(
             "forbidden-import",
             "goodfetch-engine/generated->dispatch"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn bin_target_under_src_bin_is_checked_for_walled_crates_and_size() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        MODULES_FILE,
+        modules_file_with_wire_crate("\"clock\"").as_bytes(),
+    );
+    workspace.write(CLOCK, clock_with("use wire::Frame;").as_bytes());
+    let mut tool = module_of(1001, "//!");
+    tool.push_str("fn main() { let _ = wire::Frame::default(); }\n");
+    workspace.write("crates/goodfetch-engine/src/bin/tool.rs", tool.as_bytes());
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![
+            finding("oversized-file", "crates/goodfetch-engine/src/bin/tool.rs"),
+            finding("forbidden-crate", "goodfetch-engine/tool.rs->wire"),
+        ]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn inline_top_level_module_is_checked_for_imports_and_out_of_line_children() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        ROOT,
+        b"//! A fixture engine crate.\n\nmod clock;\nmod dispatch;\nmod retry;\nmod helper {\n    mod leaf;\n    pub(crate) fn run() -> u64 {\n        crate::clock::now() + leaf::val()\n    }\n}\n\npub use clock::Tick;\npub use dispatch::dispatch;\n",
+    );
+    workspace.write(
+        "crates/goodfetch-engine/src/helper/leaf.rs",
+        b"//! Leaf.\n\npub(super) fn val() -> u64 {\n    crate::retry::retry()\n}\n",
+    );
+    workspace.write(
+        MODULES_FILE,
+        b"[modules]\nclock = []\nhelper = []\nretry = [\"clock\"]\ndispatch = [\"retry\"]\n\n[submodules.retry]\nbackoff = [\"policy\"]\npolicy = []\n",
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![
+            finding("forbidden-import", "goodfetch-engine/helper->clock"),
+            finding("forbidden-import", "goodfetch-engine/helper->retry"),
+        ]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn inline_submodule_is_checked_against_submodules_table() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        MODULES_FILE,
+        b"[modules]\nclock = []\nretry = [\"clock\"]\ndispatch = [\"retry\"]\n\n[submodules.retry]\nbackoff = [\"policy\"]\npolicy = []\ninline_sub = []\n",
+    );
+    workspace.write(
+        RETRY,
+        retry_with(
+            "mod inline_sub {\n    pub(super) fn bad() -> u64 {\n        super::backoff::delay()\n    }\n}\n",
+        )
+        .as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/retry::inline_sub->backoff"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn unused_import_edge_at_top_level_fails() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        MODULES_FILE,
+        b"[modules]\nclock = []\nretry = [\"clock\"]\ndispatch = [\"retry\", \"clock\"]\n\n[submodules.retry]\nbackoff = [\"policy\"]\npolicy = []\n",
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "unused-import-edge",
+            "goodfetch-engine/dispatch->clock"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn unused_import_edge_at_submodule_level_fails() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(RETRY, retry_with("mod extra;\n").as_bytes());
+    workspace.write(
+        "crates/goodfetch-engine/src/retry/extra.rs",
+        b"//! Extra.\n\npub(super) fn extra() -> u64 { 0 }\n",
+    );
+    workspace.write(
+        MODULES_FILE,
+        b"[modules]\nclock = []\nretry = [\"clock\"]\ndispatch = [\"retry\"]\n\n[submodules.retry]\nbackoff = [\"policy\"]\npolicy = []\nextra = [\"policy\"]\n",
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "unused-import-edge",
+            "goodfetch-engine/retry::extra->policy"
         )]
     );
     assert_eq!(outcome.code, 1);

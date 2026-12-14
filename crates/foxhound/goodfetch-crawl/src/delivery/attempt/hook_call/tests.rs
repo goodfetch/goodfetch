@@ -1,12 +1,13 @@
 use goodfetch_protocol::foxhound::crawl::{CrawlRequest, PushedRecord};
 use goodfetch_protocol::foxhound::dataset::RecordData;
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
-use goodfetch_protocol::foxhound::hook::{CrawlHookHandleParams, CrawlHookStage};
+use goodfetch_protocol::foxhound::hook::{CrawlHookHandleParams, CrawlHookStage, HookPageRef};
+use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::RunId;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
-use super::{Answer, Calling, classify_rewrite_hop, raised};
+use super::{Answer, Calling, CallingPage, classify_rewrite_hop, raised};
 use crate::delivery::failure::Why;
 
 /// What a call sends, borrowed from the attempt, is written as
@@ -38,11 +39,20 @@ fn a_hook_call_sends_crawl_hook_handles_params() {
         tier: None,
         previous_error: None,
         response: None,
-        page_id: None,
+        page: None,
     };
     let at_request_stage = CrawlHookHandleParams {
         stage: CrawlHookStage::BeforeRequest,
         record: None,
+        ..at_record_stage.clone()
+    };
+    let at_page_stage = CrawlHookHandleParams {
+        stage: CrawlHookStage::PageReady,
+        record: None,
+        page: Some(HookPageRef {
+            page_id: PageId("p-1".to_owned()),
+            session_id: SessionId("s-1".to_owned()),
+        }),
         ..at_record_stage.clone()
     };
     let calling = |params: &CrawlHookHandleParams| {
@@ -58,16 +68,24 @@ fn a_hook_call_sends_crawl_hook_handles_params() {
             tier: params.tier.as_ref(),
             previous_error: params.previous_error.as_ref(),
             response: params.response.as_ref(),
-            page_id: params.page_id.as_ref(),
+            page: params
+                .page
+                .as_ref()
+                .map(|page| CallingPage::new(&page.page_id, &page.session_id)),
         })
         .unwrap()
     };
 
     assert_eq!(
-        (calling(&at_record_stage), calling(&at_request_stage)),
+        (
+            calling(&at_record_stage),
+            calling(&at_request_stage),
+            calling(&at_page_stage),
+        ),
         (
             serde_json::to_value(&at_record_stage).unwrap(),
-            serde_json::to_value(&at_request_stage).unwrap()
+            serde_json::to_value(&at_request_stage).unwrap(),
+            serde_json::to_value(&at_page_stage).unwrap(),
         )
     );
 }

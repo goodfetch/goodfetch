@@ -39,7 +39,7 @@ use goodfetch_protocol::hook::{
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
-use goodfetch_protocol::page::{BLOCKED, PageId, PageResponse};
+use goodfetch_protocol::page::{BLOCKED, PageId, PageResponse, SessionId};
 use goodfetch_protocol::plugin::HookStageName;
 use goodfetch_protocol::plugin::hook::{HOOKS, HookCallParams, HookEntry};
 use goodfetch_protocol::run::RunId;
@@ -80,13 +80,30 @@ pub(super) struct BeforeRequestChanges {
     pub(super) secret_headers: BTreeMap<String, SecretHeader>,
 }
 
+/// Borrowed page and owning Session sent in `crawl_hook.handle`'s `page`
+/// field (matching [`goodfetch_protocol::foxhound::hook::HookPageRef`]).
+#[derive(Clone, Copy, Serialize)]
+pub(super) struct CallingPage<'a> {
+    pub(super) page_id: &'a PageId,
+    pub(super) session_id: &'a SessionId,
+}
+
+impl<'a> CallingPage<'a> {
+    pub(super) const fn new(page_id: &'a PageId, session_id: &'a SessionId) -> Self {
+        Self {
+            page_id,
+            session_id,
+        }
+    }
+}
+
 /// Stage-specific context passed to `crawl_hook.handle` (ADR 0104).
 #[derive(Clone, Copy, Default)]
 pub(super) struct StageContext<'a> {
     pub(super) tier: Option<&'a FetchTier>,
     pub(super) previous_error: Option<&'a AttemptError>,
     pub(super) response: Option<&'a PageResponse>,
-    pub(super) page_id: Option<&'a PageId>,
+    pub(super) page: Option<CallingPage<'a>>,
     /// Whether `goodfetch-page` already dispatched settings-named Hooks for
     /// this stage (browser navigations run `before_navigation`,
     /// `after_navigation`, and `page_ready` settings Hooks inside
@@ -105,13 +122,13 @@ impl<'a> StageContext<'a> {
     pub(super) fn after_fetch(
         tier: &'a FetchTier,
         response: Option<&'a PageResponse>,
-        page_id: &'a PageId,
+        page: CallingPage<'a>,
         settings_hooks_already_ran: bool,
     ) -> Self {
         Self {
             tier: Some(tier),
             response,
-            page_id: Some(page_id),
+            page: Some(page),
             settings_hooks_already_ran,
             ..Self::default()
         }
@@ -139,7 +156,7 @@ struct Calling<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     response: Option<&'a PageResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    page_id: Option<&'a PageId>,
+    page: Option<CallingPage<'a>>,
 }
 
 /// Maps a [`CrawlHookStage`] to its catalog [`HookStageName`].
@@ -658,7 +675,7 @@ pub(super) async fn after_response(
             .hooks
             .settings_on_request(&CrawlHookStage::AfterResponse, label),
         effective_url,
-        stage_ctx.page_id,
+        stage_ctx.page.map(|page| page.page_id),
     )
     .await?;
     let hooks: Vec<&CrawlHookDeclaration> = target
@@ -690,14 +707,14 @@ pub(super) async fn after_response(
             });
         }
         if let Some(body) = handled.body
-            && let Some(page_id) = stage_ctx.page_id
+            && let Some(page) = stage_ctx.page
         {
             let bytes = body.bytes().to_vec();
             let new_len = bytes.len();
             let request_id = current_response.as_ref().map(|r| r.request_id.as_str());
             if let Some(facts) = target
                 .run
-                .replace_body(tiers, page_id, request_id, bytes)
+                .replace_body(tiers, page.page_id, request_id, bytes)
                 .await
             {
                 if let Some(response) = facts.response.clone() {
@@ -755,7 +772,7 @@ pub(super) async fn ended_in_stage(
             stage,
             target.hooks.settings_on_request(stage, label),
             effective_url,
-            stage_ctx.page_id,
+            stage_ctx.page.map(|page| page.page_id),
         )
         .await
     {
@@ -835,7 +852,7 @@ async fn call_hook(
         tier: stage_ctx.tier,
         previous_error: stage_ctx.previous_error,
         response: stage_ctx.response,
-        page_id: stage_ctx.page_id,
+        page: stage_ctx.page,
     };
     let deadline = target.hooks.deadline(label);
     target

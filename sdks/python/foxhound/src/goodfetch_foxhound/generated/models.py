@@ -1708,6 +1708,29 @@ class HookIneffectiveDetails(BaseModel):
     """Its stage."""
 
 
+class HookPageRef(BaseModel):
+    """
+    The page and owning Session passed to a Hook call that operates on a
+    page (`after_response`, `before_navigation`, `after_navigation`, and
+    `page_ready`; ADR 0104).
+
+    Pairing `page_id` and `session_id` in one struct keeps a page reference
+    from reaching a Hook without its Session so `page.session()` always names
+    the real Session without an extra RPC.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    page_id: PageId
+    """Collie's page ID for this attempt."""
+    session_id: SessionId
+    """The Session that owns the page."""
+
+
 class HookUndeclaredDetails(BaseModel):
     """What `hook_undeclared` details."""
 
@@ -5747,10 +5770,11 @@ class CrawlHookHandleParams(BaseModel):
     """The Hook's name, as the crawl declared it."""
     lease_epoch: Annotated[int, Field(ge=0)]
     """The lease's epoch, which only goes up (ADR 0003)."""
-    page_id: PageId | None = None
+    page: HookPageRef | None = None
     """
-    At `before_navigation`, `after_navigation` and `page_ready`, Collie's
-    page ID for this attempt (ADR 0104).
+    At `after_response`, `before_navigation`, `after_navigation` and
+    `page_ready`, Collie's page and owning Session for this attempt
+    (ADR 0104).
 
     Experimental: outside semver until it is promoted (ADR 0030).
     """

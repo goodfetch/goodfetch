@@ -140,6 +140,7 @@ from goodfetch_foxhound.generated.models import (
     ExportCompression,
     ExportFormat,
     FailedRequests,
+    HookPageRef,
     Now,
     OutcomesAfter,
     OutcomesAfter1,
@@ -1165,8 +1166,6 @@ class AsyncCrawlRun(AsyncRun):
         kv_attempt = KeyValueStoreAttempt(
             crawl_request_id=wire_req.id, lease_epoch=request.lease_epoch
         )
-        page_id = request.page_id or PageId("")
-        session_id = SessionId("")
         page_response = request.response or PageResponse(
             url=wire_req.url,
             status=0,
@@ -1185,7 +1184,10 @@ class AsyncCrawlRun(AsyncRun):
                     crawl_request, run, request.tier, request.previous_error, ending
                 )
             elif stage == "after_response":
-                page_host, _ = self._page_of(page_id, session_id, page_attempt)
+                page_ref = _require_hook_page(request)
+                page_host, _ = self._page_of(
+                    page_ref.page_id, page_ref.session_id, page_attempt
+                )
                 ctx = AsyncAfterResponseContext(
                     crawl_request,
                     run,
@@ -1194,7 +1196,10 @@ class AsyncCrawlRun(AsyncRun):
                     ending,
                 )
             elif stage in ("before_navigation", "after_navigation", "page_ready"):
-                _, page = self._page_of(page_id, session_id, page_attempt)
+                page_ref = _require_hook_page(request)
+                _, page = self._page_of(
+                    page_ref.page_id, page_ref.session_id, page_attempt
+                )
                 ctx = AsyncPageHookContext(
                     crawl_request, run, request.tier, stage, page
                 )
@@ -1241,7 +1246,10 @@ class AsyncCrawlRun(AsyncRun):
                 crawl_request, sync_run, request.tier, request.previous_error, ending
             )
         elif stage == "after_response":
-            sync_page_host, _ = threaded.page_of(page_id, session_id, page_attempt)
+            page_ref = _require_hook_page(request)
+            sync_page_host, _ = threaded.page_of(
+                page_ref.page_id, page_ref.session_id, page_attempt
+            )
             sync_ctx = AfterResponseContext(
                 crawl_request,
                 sync_run,
@@ -1250,7 +1258,10 @@ class AsyncCrawlRun(AsyncRun):
                 ending,
             )
         elif stage in ("before_navigation", "after_navigation", "page_ready"):
-            _, sync_page = threaded.page_of(page_id, session_id, page_attempt)
+            page_ref = _require_hook_page(request)
+            _, sync_page = threaded.page_of(
+                page_ref.page_id, page_ref.session_id, page_attempt
+            )
             sync_ctx = PageHookContext(
                 crawl_request, sync_run, request.tier, stage, sync_page
             )
@@ -2746,6 +2757,29 @@ class CrawlRuns:
             raise RunNotFoundError(message, details={"run_id": run_id})
         _, _, handle_hook = held
         return await handle_hook(request, attempt)
+
+
+def _require_hook_page(request: CrawlHookHandleParams) -> HookPageRef:
+    """Returns `request.page`, or fails with `hook_failed`/`invalid_params`."""
+    page = request.page
+    if page is None:
+        stage = str(request.stage)
+        message = f"a `{stage}` Hook call carried no `page`"
+        error = HookFailedError(
+            message,
+            details={
+                "stage": stage,
+                "hook": request.hook,
+                "label": request.crawl_request.label,
+                "exception_type": "HookFailedError",
+                "exception_message": message,
+                "exception_stack": "",
+                "wrapped_code": "invalid_params",
+            },
+        )
+        error.retryable = False
+        raise error
+    return page
 
 
 def _hook_failed(

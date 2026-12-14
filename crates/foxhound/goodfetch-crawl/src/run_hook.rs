@@ -30,7 +30,8 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::foxhound::hook::{
     CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookEnding, CrawlHookHandleParams,
-    CrawlHookHandled, CrawlHookStage, HOOK_UNKNOWN, HookUnknownDetails, closest_hook_name,
+    CrawlHookHandled, CrawlHookStage, HOOK_UNKNOWN, HookPageRef, HookUnknownDetails,
+    closest_hook_name,
 };
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
@@ -483,7 +484,7 @@ async fn execute_hook(
 
     let mut page_guard: Option<PageGuard> = None;
     let mut response_for_hook: Option<PageResponse> = None;
-    let mut page_id_for_hook: Option<PageId> = None;
+    let mut page_for_hook: Option<HookPageRef> = None;
     let _attempt_pages_hold;
 
     if let Some((doc_status, doc_headers, doc_body, doc_origin)) = doc_parts {
@@ -575,7 +576,10 @@ async fn execute_hook(
         if hook_decl.stage == CrawlHookStage::AfterResponse {
             response_for_hook = response;
         }
-        page_id_for_hook = Some(page_id.clone());
+        page_for_hook = Some(HookPageRef {
+            page_id: page_id.clone(),
+            session_id: session_id.clone(),
+        });
         page_guard = Some(PageGuard {
             tiers: tiers.clone(),
             staging: opened.staging.clone(),
@@ -606,7 +610,7 @@ async fn execute_hook(
             None
         },
         response: response_for_hook,
-        page_id: page_id_for_hook,
+        page: page_for_hook,
     };
 
     let clock = run.identity().clock();
@@ -787,7 +791,7 @@ fn build_pre_nav_handle_params(
     crawl_request: &CrawlRequest,
     params: &CrawlRunHookParams,
     attempt_num: u32,
-    page_id: PageId,
+    page: HookPageRef,
 ) -> CrawlHookHandleParams {
     CrawlHookHandleParams {
         run_id: run_id.clone(),
@@ -801,7 +805,7 @@ fn build_pre_nav_handle_params(
         tier: Some(FetchTier::Browser),
         previous_error: None,
         response: None,
-        page_id: Some(page_id),
+        page: Some(page),
     }
 }
 
@@ -865,7 +869,10 @@ async fn execute_before_navigation_browser(
             crawl_request,
             params,
             attempt_num,
-            page_id.clone(),
+            HookPageRef {
+                page_id: page_id.clone(),
+                session_id: session_id.clone(),
+            },
         );
         Box::pin(async move {
             staging.set_active_page(

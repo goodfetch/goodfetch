@@ -2776,6 +2776,7 @@ impl Runs {
             product: self.limits.product,
             product_version: &rules.product_version,
             owner: &self.limits.owner,
+            secrets: self.engine.secret_driver(),
         }
     }
 
@@ -2792,12 +2793,14 @@ impl Runs {
         let product = self.limits.product;
         let product_version = rules.product_version.clone();
         let owner = Arc::clone(&self.limits.owner);
+        let secrets = self.engine.secret_driver().clone();
         Some(CleanUpRefresher::new(move || {
             let versions = Arc::clone(&versions);
             let run = run.clone();
             let home = home.clone();
             let product_version = product_version.clone();
             let owner = Arc::clone(&owner);
+            let secrets = secrets.clone();
             Box::pin(async move {
                 let context = RulesContext {
                     settings: run.identity.settings(),
@@ -2807,6 +2810,7 @@ impl Runs {
                     product,
                     product_version: &product_version,
                     owner: &owner,
+                    secrets: &secrets,
                 };
                 versions.refresh(&run, context).await
             })

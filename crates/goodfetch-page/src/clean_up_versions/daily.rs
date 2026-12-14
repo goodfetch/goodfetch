@@ -14,7 +14,7 @@
 
 use goodfetch_engine::browser_cache::HeldArtifact;
 use goodfetch_engine::pinned_download::Digest;
-use goodfetch_engine::response_limits::{JsonFailure, LimitExceeded};
+use goodfetch_engine::response_limits::JsonFailure;
 use goodfetch_engine::rule_sources::Fetched;
 use goodfetch_protocol::clean_up_rules::RulesSource;
 
@@ -137,8 +137,7 @@ async fn get(
     let challenge = fetched.authenticate.as_deref().ok_or_else(refused)?;
     *token = Some(
         anonymous_token(sources, challenge)
-            .await
-            .map_err(Unobtained::PastALimit)?
+            .await?
             .ok_or_else(refused)?,
     );
     send(token.as_ref()).await
@@ -150,11 +149,9 @@ async fn get(
 ///
 /// # Errors
 ///
-/// The answer nests past `network.max_json_depth`.
-async fn anonymous_token(
-    sources: &Sources,
-    challenge: &str,
-) -> Result<Option<String>, LimitExceeded> {
+/// The token realm's client certificate cannot be presented, or the answer
+/// nests past `network.max_json_depth`.
+async fn anonymous_token(sources: &Sources, challenge: &str) -> Result<Option<String>, Unobtained> {
     let Some(parameters) = challenge.strip_prefix("Bearer ") else {
         return Ok(None);
     };
@@ -174,16 +171,107 @@ async fn anonymous_token(
     let Some(url) = realm.and_then(|realm| url::Url::parse_with_params(realm, &query).ok()) else {
         return Ok(None);
     };
-    let Ok(answer) = sources.get_source(url.as_str(), &[], SMALL_LIMIT).await else {
-        return Ok(None);
+    let answer = match sources.get_source(url.as_str(), &[], SMALL_LIMIT).await {
+        Ok(answer) => answer,
+        Err(failure @ Unobtained::ClientCertificate(_)) => return Err(failure),
+        Err(_) => return Ok(None),
     };
     let token = match sources.parse_json(url.as_str(), &answer.body) {
         Ok(token) => token,
-        Err(JsonFailure::Limit(limit)) => return Err(limit),
+        Err(JsonFailure::Limit(limit)) => return Err(Unobtained::PastALimit(limit)),
         Err(JsonFailure::Malformed(_)) => return Ok(None),
     };
     Ok(token["token"]
         .as_str()
         .or_else(|| token["access_token"].as_str())
         .map(str::to_owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use goodfetch_engine::browser_cache::VerifyMode;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::pinned_download::Fetching;
+    use goodfetch_engine::response_limits::Limits;
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::{Value, json};
+
+    use super::anonymous_token;
+    use crate::clean_up_versions::extra::tests::test_driver_slot;
+    use crate::clean_up_versions::{Kept, Sources};
+
+    #[tokio::test]
+    async fn anonymous_token_surfaces_client_certificate_refusal_instead_of_returning_none() {
+        let env = TestEnv::new();
+        #[expect(
+            clippy::disallowed_types,
+            reason = "the test binds a loopback listener so the TCP handshake opens before TLS client-certificate resolution"
+        )]
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let home = Home::new(env.home().to_path_buf());
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let keys = test_driver_slot(&home, &owner);
+        let Value::Object(user) = json!({
+            "network": { "resolve": { "auth.test": ["127.0.0.1"] } },
+            "tls": {
+                "client_certificates": {
+                    "auth.test": {
+                        "certificate": env.folder().join("unused.pem").display().to_string(),
+                        "key": "vault:secret/endpoint#key",
+                    }
+                }
+            }
+        }) else {
+            unreachable!("a JSON object");
+        };
+        let layers = Layers {
+            user_configuration: Values::read(
+                SettingsLayer::UserConfiguration,
+                &user,
+                Product::Collie,
+            )
+            .unwrap(),
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+        let fetching = Fetching::of(&resolved, Clock::system(), &owner, Some(&keys)).await;
+        let sources = Sources {
+            fetching,
+            kept: Kept::in_home(&home, owner, VerifyMode::Changed),
+            state: env.folder().join("clean-up-rules.json"),
+            channel: String::new(),
+            lists: BTreeMap::new(),
+            limits: Limits::default(),
+        };
+        let challenge = format!(
+            "Bearer realm=\"https://auth.test:{port}/token\",service=\"registry.test\",scope=\"repository:rules:pull\""
+        );
+
+        let token = anonymous_token(&sources, &challenge).await;
+
+        let Err(crate::clean_up_versions::failures::Unobtained::ClientCertificate(error)) = token
+        else {
+            panic!("client-certificate refusal must be propagated loudly, got {token:?}");
+        };
+        assert_eq!(
+            (
+                error.code(),
+                error
+                    .details()
+                    .and_then(|details| details.get("key"))
+                    .and_then(Value::as_str),
+            ),
+            ("setting_invalid", Some("tls.client_certificates")),
+            "{error:?}"
+        );
+        drop(listener);
+    }
 }

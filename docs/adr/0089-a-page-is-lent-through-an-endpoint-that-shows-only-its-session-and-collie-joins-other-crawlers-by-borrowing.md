@@ -165,3 +165,5 @@ Decided in [Third-party automation on Foxhound pages, and Collie inside other cr
   - the error a library sees when the navigation gate refuses its navigation, and how a wait for a permit meets the library's own navigation timeout;
   - that no passed command removes the engine's interception;
   - each supported library's connect, close and reconnect against the endpoint, at its floor and its newest release, and how each helper sends the token (Puppeteer 25.13 deprecates its top-level `headers` for `wsOptions.headers`).
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

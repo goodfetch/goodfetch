@@ -72,3 +72,5 @@ Opening a Session on a `cdp_url` (ADR 0056's Session source for any browser reac
 - **Area 3 (Engine runtime)** builds the build checks, the download's `failure` and the launch failure's own code. **Area 5 (Site access)** builds the `cdp_url` probe that tells the four cases apart. **Area 11 (Client surfaces)** builds the classes and their details per language. Each lists this ADR.
 - **ADR 0037's matrix:** browser provisioning (SDK-08) and attaching to a running or remote browser (SA-08) cite this ADR; no status changes.
 - **The `prototype/sdk-api` sketch** holds the codes, their classes and their details in the `results` and `sessions` files for each language; golden scenario 09's failure point 4 is typed for Rust with `cdp_url_unreachable`, and the pain coverage matrix's P20 and P24 cite this ADR.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

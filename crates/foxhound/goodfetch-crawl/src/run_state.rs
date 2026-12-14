@@ -716,6 +716,16 @@ impl RunState {
         self.stored.partition_router()
     }
 
+    /// The crawl's shared [`crate::invariants::Invariants`].
+    pub(crate) fn invariants(&self) -> &crate::invariants::Invariants {
+        self.stored.invariants()
+    }
+
+    /// How this crawl keys request URLs into per-domain queues.
+    pub(crate) fn keys(&self) -> &goodfetch_engine::admission::Keys {
+        self.stored.keys()
+    }
+
     /// Exports and removes moving `domains` from the sealed run file and
     /// re-reads the exact post-handoff [`Tally`] (ADR 0054 and ADR 0142).
     pub(crate) async fn export_and_remove_domains(
@@ -730,7 +740,7 @@ impl RunState {
     pub(crate) async fn install_domain_handoff(
         &self,
         snapshot: crate::partition::DomainHandoffSnapshot,
-    ) -> Result<stored::Given, StateError> {
+    ) -> Result<crate::work_items::InstalledHandoff, StateError> {
         self.stored.install_domain_handoff(snapshot).await
     }
 
@@ -797,6 +807,16 @@ impl RunState {
         for delta in deltas {
             tally.apply_drained_domain(delta.deleted_pending, &delta.outcome_decrements);
         }
+    }
+
+    /// Subtracts pending work items purged during incoming Partition handoff
+    /// installation because their identities were already present in
+    /// `seen_fingerprints` (#4512).
+    pub(crate) fn apply_purged_pending(&mut self, purged_pending: i64) {
+        if purged_pending <= 0 {
+            return;
+        }
+        Arc::make_mut(&mut self.tally).apply_drained_domain(purged_pending, &[]);
     }
 
     /// The pending work items of `key`, or of every key when `None`, at

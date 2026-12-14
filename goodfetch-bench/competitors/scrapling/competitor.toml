@@ -1,0 +1,71 @@
+name = "scrapling"
+display_name = "Scrapling"
+ecosystem = "python"
+tier = "full"
+version = "0.5.3"
+lockfile = "uv.lock"
+license = "BSD-3-Clause"
+homepage = "https://github.com/D4Vinci/Scrapling"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["uv", "sync", "--locked", "--project", "{dir}"]
+
+[run_cmd]
+default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+
+[profiles.base_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Scrapling 0.5.3 AsyncFetcher + Adaptor HTTP crawl and extraction with native defaults."
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Scrapling 0.5.3 AsyncFetcher + Adaptor HTTP crawl and extraction with matched concurrency and robots policy."
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Scrapling 0.5.3 AsyncFetcher + Adaptor with native defaults."
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Scrapling 0.5.3 AsyncFetcher + Adaptor tuned for matched guarantees."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.realistic]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.handled]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.extraction]
+supported = true
+guarantees = ["no-browser-on-http", "extracts-main-content"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Scrapling core HTTP/extraction adapter uses curl_cffi AsyncFetcher without launching a browser; browser arms run separately."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Single-page CDP browser automation is benchmarked against dedicated browser and MCP arms."

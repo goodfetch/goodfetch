@@ -401,7 +401,8 @@ impl ConfiguredEndpoint<'_> {
 
     /// Sends `request` once `gate` allows its URL and resolved addresses
     /// (ADR 0017): used by `filter_lists.extra` URLs set in a Recipe or Run
-    /// with [`Gate::Session`] (ADR 0047).
+    /// with [`Gate::Session`] (ADR 0047), to which no Operator-endpoint client
+    /// certificate is presented.
     ///
     /// # Cancel safety
     ///
@@ -469,10 +470,14 @@ impl ConfiguredEndpoint<'_> {
             kind = self.kind.classed().name,
             "connecting to a configured destination"
         );
+        let presenting = match gate {
+            Gate::Session { .. } => None,
+            Gate::Endpoint(_) | Gate::PluginEndpoint(_) => self.presenting,
+        };
         let network = Network {
             resolve: self.resolve,
             trust: self.trust,
-            presenting: self.presenting,
+            presenting,
             clock: self.clock,
             delays: self.delays,
         };

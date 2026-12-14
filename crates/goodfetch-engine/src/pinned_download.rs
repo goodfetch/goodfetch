@@ -33,9 +33,10 @@ use crate::dns::HostMapping;
 use crate::egress::{ConfiguredKind, EndpointPolicy, Gate, Refused};
 use crate::happy_eyeballs::Delays;
 use crate::http_client::{self, ConfiguredEndpoint, EndpointFailure, Server};
+use crate::secrets::{DriverSlot, lists_client_certificates};
 use crate::settings::Resolved;
 use crate::tasks::{BlockingThreads, TaskStarter};
-use crate::tls::Trust;
+use crate::tls::{ClientCertificateFailure, ClientCertificates, Trust};
 
 /// The user agent of every pinned download: the same for every install and
 /// version (ADR 0043).
@@ -220,6 +221,10 @@ pub struct Fetching {
     /// What a host's certificate may chain to beside Mozilla's roots: the
     /// authorities `tls.trusted_cas` lists for its domain.
     pub trust: Trust,
+    /// The client certificates `tls.client_certificates` lists for
+    /// Operator-configured endpoints (`browser.mirror`, Clean-up rules'
+    /// sources), with carried-only key resolution (ADR 0042, issue 3787).
+    pub client_certificates: ClientCertificates,
     /// What the Happy Eyeballs race waits on (ADR 0118).
     pub clock: Clock,
     /// `resolver.resolution_delay` and `resolver.attempt_delay`.
@@ -268,6 +273,7 @@ impl Fetching {
             endpoints: EndpointPolicy::default(),
             resolve: HostMapping::default(),
             trust: Trust::default_roots(),
+            client_certificates: ClientCertificates::default(),
             clock,
             delays: Delays::default(),
         }
@@ -276,13 +282,20 @@ impl Fetching {
     /// What a download may do under resolved `settings`, a Run's or the
     /// machine's, on `clock`: `egress.offline`, `browser.mirror`,
     /// `egress.no_private_endpoints`, `network.resolve`, the resolver's
-    /// delays, and the files of `tls.trusted_cas` read on `owner`'s
-    /// blocking work.
+    /// delays, the files of `tls.trusted_cas` read on `owner`'s blocking
+    /// work, and the client certificates `tls.client_certificates` lists
+    /// for Operator-configured endpoints when `keys` supplies a filled
+    /// [`DriverSlot`] (ADR 0042, issue 3787).
     ///
     /// # Cancel safety
     ///
     /// Dropping the future loses only the answer.
-    pub async fn of(settings: &Resolved, clock: Clock, owner: &TaskStarter) -> Self {
+    pub async fn of(
+        settings: &Resolved,
+        clock: Clock,
+        owner: &TaskStarter,
+        keys: Option<&DriverSlot>,
+    ) -> Self {
         // Its shape was checked when the layer was read.
         let mirror = settings
             .value(&BROWSER_MIRROR)
@@ -290,6 +303,13 @@ impl Fetching {
             .map(|mirror| mirror.trim_end_matches('/'))
             .filter(|mirror| *mirror != CHROME_FOR_TESTING_STORAGE)
             .map(str::to_owned);
+        let client_certificates = if lists_client_certificates(settings) {
+            keys.and_then(|slot| slot.endpoint_keys(settings))
+                .map(|secrets| ClientCertificates::for_endpoints(settings, secrets))
+                .unwrap_or_default()
+        } else {
+            ClientCertificates::default()
+        };
         Self {
             offline: settings
                 .effective(&EGRESS_OFFLINE)
@@ -299,6 +319,7 @@ impl Fetching {
             endpoints: EndpointPolicy::of(settings),
             resolve: HostMapping::of(settings),
             trust: Trust::of(settings, owner).await,
+            client_certificates,
             delays: Delays::of(settings),
             clock,
         }
@@ -320,14 +341,14 @@ impl Fetching {
     }
 
     /// The Operator-configured endpoint of `kind` this fetching reaches:
-    /// its endpoint policy, mapping, trust and race.
+    /// its endpoint policy, mapping, trust, client certificates and race.
     pub(crate) fn endpoint(&self, kind: ConfiguredKind) -> ConfiguredEndpoint<'_> {
         ConfiguredEndpoint {
             kind,
             gate: Gate::Endpoint(self.endpoints),
             resolve: &self.resolve,
             trust: &self.trust,
-            presenting: None,
+            presenting: Some(&self.client_certificates),
             clock: self.clock,
             delays: self.delays,
         }
@@ -393,6 +414,9 @@ pub(crate) enum Failure {
     /// `egress.no_private_endpoints` refused the mirror before it
     /// connected.
     Refused(Refused),
+    /// The client certificate `tls.client_certificates` lists for the
+    /// mirror's host cannot be presented, so nothing was sent.
+    ClientCertificate(ClientCertificateFailure),
     /// An answer other than `200 OK`.
     Status(u16),
     /// What it received is not the pinned bytes.
@@ -585,6 +609,9 @@ async fn send_mirrored(
         .await
         .map_err(|failure| match failure {
             EndpointFailure::Refused(refused) => Failure::Refused(refused),
+            EndpointFailure::Failed(http_client::Failure::ClientCertificate(failure)) => {
+                Failure::ClientCertificate(failure)
+            }
             EndpointFailure::Failed(_) => Failure::Network,
         })
 }

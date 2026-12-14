@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 Keep Goodfetch current against upstream browser, TLS/QUIC, CDP/BiDi, WAF/PoW, proxy-network, tooling, and legal/standards changes—and turn deltas into exact, actionable Goodfetch measures.
 
-**Single source of truth:** [`SOURCES.md`](../../../rnd/research/anti-bot-and-web-access/wiki/SOURCES.md) holds all verified URLs, feeds, handles, queries, and Do-Not-Poll/Impersonation traps (never duplicate URLs here); [`CHANGELOG.md`](../../../rnd/research/anti-bot-and-web-access/wiki/CHANGELOG.md) tracks per-domain freshness dates and every watch cycle.
+**Single source of truth:** The Anti-Bot Reference Wiki lives in the private repository `goodfetch/research` under `anti-bot-and-web-access/wiki/` (default local path `../research-private/anti-bot-and-web-access/wiki`, overridable via `GOODFETCH_ANTIBOT_WIKI`). `SOURCES.md` holds all verified URLs, feeds, handles, queries, and Do-Not-Poll/Impersonation traps (never duplicate URLs here); `CHANGELOG.md` tracks per-domain freshness dates and every watch cycle.
 
 ## Scope Modes
 
@@ -27,10 +27,10 @@ Execute the helper script to fetch live zero-auth browser/OSS/standards/legal ba
 .agents/skills/antibot-watch/scripts/poll-fast.sh
 ```
 
-Then read:
-- [`rnd/research/anti-bot-and-web-access/wiki/CHANGELOG.md`](../../../rnd/research/anti-bot-and-web-access/wiki/CHANGELOG.md) (Per-Domain Freshness Matrix + latest watch entry) to get the exact `Last Verified Watch` anchor for each domain in scope;
-- [`rnd/research/anti-bot-and-web-access/wiki/README.md`](../../../rnd/research/anti-bot-and-web-access/wiki/README.md) (`Master Goodfetch Repository & ADR Reassessment Register`);
-- [`SOURCES.md` Part 5 (Calendar Watch Schedule)](../../../rnd/research/anti-bot-and-web-access/wiki/SOURCES.md#5-exact-calendar-watch-dates--trigger-schedule-2026-12-08--2027-03-22).
+Then read from the private `goodfetch/research` wiki (`$WIKI_DIR`, defaulting to `../research-private/anti-bot-and-web-access/wiki` or `GOODFETCH_ANTIBOT_WIKI`):
+- `$WIKI_DIR/CHANGELOG.md` (Per-Domain Freshness Matrix + latest watch entry) to get the exact `Last Verified Watch` anchor for each domain in scope;
+- `$WIKI_DIR/README.md` (`Master Goodfetch Repository & ADR Reassessment Register`);
+- `$WIKI_DIR/SOURCES.md` Part 5 (Calendar Watch Schedule).
 
 **Done when:** Every upstream-vs-local pin delta, stale domain anchor, and watch date reached since the last run is listed.
 
@@ -64,10 +64,10 @@ Separate **agent-actionable engineering tasks** (exact files + minimal change + 
 
 ### 4. Deliver Action Brief & Update `CHANGELOG.md` / Wiki
 
-1. **Always log the run in [`rnd/research/anti-bot-and-web-access/wiki/CHANGELOG.md`](../../../rnd/research/anti-bot-and-web-access/wiki/CHANGELOG.md)** (even when zero material deltas occur, so freshness stays auditable):
+1. **Always log the run in `$WIKI_DIR/CHANGELOG.md`** (in private `goodfetch/research`, even when zero material deltas occur, so freshness stays auditable):
    - Prepend a `### [<YYYY-MM-DDTHH:MMZ>] — <Mode> Watch Cycle #<N>` entry summarizing feed health, deltas found (with primary URLs), negative checks, Wiki updates, and open P0/P1 measures.
    - Refresh `Last Verified Watch (UTC)` and `Last Mode` in the Per-Domain Freshness Matrix **only** for domains actually checked in this run (update `Last Deep Audit` only after a full `deep` pass; update `Goodfetch Commit Audited` if `HEAD` advanced).
-2. **Sync Wiki chapters on material deltas:** When substantive upstream changes or resolved drifts occurred, update the affected chapter(s) and their top `Verification anchor`, refresh `Snapshot date` and `Master Goodfetch Repository & ADR Reassessment Register` in [`README.md`](../../../rnd/research/anti-bot-and-web-access/wiki/README.md), and keep all repo prose strictly in English with zero AI attribution (`AGENTS.md`).
+2. **Sync Wiki chapters on material deltas:** When substantive upstream changes or resolved drifts occurred, update the affected chapter(s) and their top `Verification anchor`, refresh `Snapshot date` and `Master Goodfetch Repository & ADR Reassessment Register` in `$WIKI_DIR/README.md`, and keep all repo prose strictly in English with zero AI attribution (`AGENTS.md`).
 3. **Return a concise Watch Brief** containing:
    - `Date Window` (`<prev-watch> -> <now UTC>`) and `Mode` (`quick`/`deep`/`<topic>`).
    - `Pin & Feed Diff Summary` (from Step 1).

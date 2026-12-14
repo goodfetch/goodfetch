@@ -57,6 +57,11 @@ impl Home {
         self.0.join(INSTALLED_EXECUTABLES)
     }
 
+    /// Whether the home folder exists on disk. Blocks.
+    pub fn exists(&self) -> bool {
+        folder_exists(&self.0)
+    }
+
     /// The running Daemon's runtime file. Each per-major folder may hold a
     /// Daemon (ADR 0098); a Daemon runs only while its runtime file exists
     /// and its serving lock is held, as the Products' Clients judge it, so
@@ -96,15 +101,18 @@ pub(crate) fn major_folders(home: &Path) -> Vec<(VersionLine, PathBuf)> {
         .collect()
 }
 
+/// Whether `name` is a per-major folder's name (`0.4`, `1`, …).
+pub(crate) fn names_a_major_folder(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| VersionLine::parse(name).is_some())
+}
+
 /// Whether a change to the entry `name` of the home or of a per-major
 /// folder can change which Daemon runs: a per-major folder, or a runtime
 /// file, which a Daemon writes when it starts, by rename, and removes
 /// when it stops.
 pub(crate) fn names_a_daemons_file(name: &OsStr) -> bool {
-    name == DaemonFile::RuntimeFile.name()
-        || name
-            .to_str()
-            .is_some_and(|name| VersionLine::parse(name).is_some())
+    name == DaemonFile::RuntimeFile.name() || names_a_major_folder(name)
 }
 
 /// Whether a Daemon holds the serving lock in `folder`: taking it fails
@@ -119,6 +127,42 @@ fn serving_lock_held(folder: &Path) -> bool {
 /// `folder`'s canonical path, or `folder` when it has none. Blocks.
 pub(crate) fn canonical(folder: &Path) -> PathBuf {
     fs::canonicalize(folder).unwrap_or_else(|_| folder.to_owned())
+}
+
+/// Whether `folder` exists as a directory. Blocks.
+pub(crate) fn folder_exists(folder: &Path) -> bool {
+    folder.is_dir()
+}
+
+/// The identity of an existing folder on disk, so a watch notices when a
+/// folder is removed and replaced by a new one at the same path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FolderIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+/// The identity of `folder` when it exists as a directory; none otherwise.
+/// Blocks.
+pub(crate) fn folder_identity(folder: &Path) -> Option<FolderIdentity> {
+    let metadata = fs::metadata(folder).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(FolderIdentity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FolderIdentity {})
+    }
 }
 
 /// Reads the file at `path`, or none when it does not exist. Blocks.

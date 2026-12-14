@@ -150,3 +150,5 @@ When an extracted field is a number, an amount's currency or a date, and the pag
 Under [#4879](https://github.com/goodfetch/goodfetch/issues/4879), Records from one observation share request evidence. Each carries only its own field paths, masked inputs, parameters, outcomes and unread reasons, even when two extracts target the same Dataset. Preserve every Value transform actually attempted in order, including a failed conversion after a successful match. Never invent a skipped step. A failed scalar is null with a reason. Keep neighboring values.
 
 Prefer an invariant machine value. For human text use the resolved locale, applicable zone and original observation time where required. Preserve exact precision. Commit time cannot supply a missing observation time and cache origin alone cannot establish independent corroboration.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

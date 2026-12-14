@@ -87,6 +87,21 @@ pub const PEER_ARCHIVE_PARTITION: &str = "partition.archive_partition";
 /// when no live Partition remains (#4501).
 pub const PEER_REROUTE_ADOPTED_DOMAIN: &str = "partition.reroute_adopted_domain";
 
+/// Peer extension method on the Lead Daemon used by a link forwarder after
+/// consecutive `run_not_found` replies to re-resolve the live owner of a
+/// domain (transferring seen fingerprints and ADR 0052 site-access decisions
+/// from an ended Partition without reopening it, ADR 0054, Q22, #4478).
+pub const PEER_RESOLVE_FORWARD_OWNER: &str = "partition.resolve_owner";
+
+/// Peer extension method on the Lead Daemon recording a structured terminal
+/// forwarding failure so `run.report` surfaces `Completeness::Incomplete` with
+/// structured error details (ADR 0054, Q22, #4478).
+pub const PEER_REPORT_INCOMPLETE_FORWARD: &str = "partition.report_incomplete_forward";
+
+/// Peer extension method querying a Partition member's active link forwarder
+/// for pending outbound count and any terminal incomplete error (#4478).
+pub const PEER_FORWARD_STATUS: &str = "partition.forward_status";
+
 /// Serializable representation of a Wall allowance [`RefetchStopped`] entry
 /// moved with its domain key during Partition handoff or `runs adopt`
 /// (ADRs 0052 and 0054).
@@ -174,6 +189,12 @@ pub struct PublishMapRequest {
     /// acknowledgement).
     #[serde(default)]
     pub hold_incoming_domains: Vec<String>,
+    /// Source member (`domain_key -> from_member`) whose removal or handoff
+    /// placed each `hold_incoming_domains` fence, so stale withdrawn-target
+    /// reconciliation only lifts holds placed by that same withdrawn member
+    /// (#4512).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hold_incoming_from: BTreeMap<String, String>,
     /// Target Partition Run ID on this member, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_run_id: Option<RunId>,
@@ -192,6 +213,11 @@ pub struct DrainDomainsRequest {
     pub map_epoch: u64,
     /// Moving domains and their target Partition slots.
     pub moves: Vec<DomainMove>,
+    /// `true` when Lead is reconciling an unconfirmed member-addition move
+    /// whose destination member was withdrawn from the cluster map before
+    /// handoff completed (#4512).
+    #[serde(default)]
+    pub reconcile_withdrawn_target: bool,
 }
 
 /// Response for `partition.drain_domains`.
@@ -277,6 +303,10 @@ pub struct ActivateDomainRequest {
     pub domain_key: String,
     /// Partition-map epoch of the completed handoff.
     pub map_epoch: u64,
+    /// `true` when Lead is reconciling a stuck `held_incoming` domain whose
+    /// source member was withdrawn from the cluster map (#4512).
+    #[serde(default)]
+    pub reconcile_withdrawn_source: bool,
 }
 
 /// A domain handoff already fenced during `on_removal_drain` for a specific
@@ -382,6 +412,89 @@ pub struct RerouteAdoptedDomainResponse {
     /// Live target Partition chosen by the reroute, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<PartitionSlot>,
+}
+
+/// Payload for `partition.resolve_owner` (ADR 0054, Q22, #4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveForwardOwnerRequest {
+    /// Partitioned crawl ID.
+    pub crawl_id: RunId,
+    /// Domain key whose forwarded links repeatedly received `run_not_found`.
+    pub domain_key: String,
+    /// Partition index that answered `run_not_found` (must never be reopened).
+    pub ended_partition: u32,
+    /// Sender's current `partition_map_epoch`.
+    pub known_map_epoch: u64,
+}
+
+/// Machine-readable reason returned by `partition.resolve_owner` when no live
+/// owner slot is immediately ready (ADR 0054, Q22, #4478).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolveForwardOwnerReason {
+    /// No live Partition remains in the crawl to accept forwarded links.
+    NoLiveOwner,
+    /// A candidate live Partition exists, but draining state from the ended
+    /// Partition is transiently unavailable; retry under the delivery deadline.
+    HandoffUnavailable,
+}
+
+impl ResolveForwardOwnerReason {
+    /// Snake-case wire representation of this reason.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoLiveOwner => "no_live_owner",
+            Self::HandoffUnavailable => "handoff_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for ResolveForwardOwnerReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Response for `partition.resolve_owner` (ADR 0054, Q22, #4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResolveForwardOwnerResponse {
+    /// Authoritative [`PartitionMap`] from Lead (may carry a higher epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map: Option<PartitionMap>,
+    /// Resolved live owner Partition slot for `domain_key`, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<PartitionSlot>,
+    /// Machine-readable reason when `owner` is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<ResolveForwardOwnerReason>,
+}
+
+/// Payload for `partition.report_incomplete_forward` (ADR 0054, Q22, #4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ReportIncompleteForwardRequest {
+    /// Partitioned crawl ID.
+    pub crawl_id: RunId,
+    /// Structured terminal forwarding failure to persist on the crawl record.
+    pub record: crate::store::ForwardingIncompleteRecord,
+}
+
+/// Payload for `partition.forward_status` (#4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForwardStatusRequest {
+    /// Partition Run ID whose forwarder status is being queried.
+    pub run_id: RunId,
+}
+
+/// Response for `partition.forward_status` (#4478).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ForwardStatusResponse {
+    /// Number of unacked forwarded links currently queued, in flight, or spilled.
+    pub pending: u64,
+    /// Terminal incomplete forwarding record, if the forwarder ended with
+    /// undelivered links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<crate::store::ForwardingIncompleteRecord>,
 }
 
 /// Emits an `assign_initial` transition for `PartitionHandoff.tla`.
@@ -997,6 +1110,7 @@ async fn activate_adopted_domain(
         member: owner.member.clone(),
         domain_key,
         map_epoch,
+        reconcile_withdrawn_source: false,
     };
     let _ = target
         .peer

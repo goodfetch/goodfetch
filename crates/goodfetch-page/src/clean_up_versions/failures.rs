@@ -44,6 +44,10 @@ pub(crate) enum Unobtained {
     /// The fetches took longer than `clean_up.fetch_timeout`.
     #[error("was not fetched within `clean_up.fetch_timeout`, {} ms", .0.as_millis())]
     TimedOut(Duration),
+    /// The client certificate `tls.client_certificates` lists for a source's
+    /// host cannot be presented (ADR 0042).
+    #[error("cannot be fetched: {}", .0.message())]
+    ClientCertificate(CallError),
     /// A source did not answer, broke the connection or redirected too
     /// often.
     #[error("cannot be fetched: {host} did not answer")]
@@ -98,6 +102,7 @@ impl Unobtained {
             Self::NotHere => "not_here",
             Self::Offline { .. } => "offline",
             Self::TimedOut(_) => "timed_out",
+            Self::ClientCertificate(_) => "client_certificate",
             Self::Unreachable { .. } => "unreachable",
             Self::Refused { .. } => "refused",
             Self::Tampered { .. } => "tampered",
@@ -119,6 +124,9 @@ impl Unobtained {
                     .err()
                     .unwrap_or(SettingsLayer::Default),
             },
+            SourceFailure::ClientCertificate(failure) => {
+                Self::ClientCertificate(failure.to_call_error())
+            }
             SourceFailure::Network { host } | SourceFailure::Redirects { host } => {
                 Self::Unreachable { host }
             }
@@ -190,6 +198,7 @@ pub(super) fn refusal(
     };
     match failure {
         Unobtained::PastALimit(limit) => limit.error(),
+        Unobtained::ClientCertificate(error) => error.clone(),
         Unobtained::NotADigest => CallError::new(
             &SETTING_INVALID,
             message.clone(),
@@ -238,4 +247,122 @@ fn registry(context: &RulesContext<'_>) -> String {
         .split_once('/')
         .map_or(channel, |(registry, _)| registry)
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::pinned_download::Fetching;
+    use goodfetch_engine::rule_sources::SourceFailure;
+    use goodfetch_engine::runs::RulesContext;
+    use goodfetch_engine::secrets::{DriverSlot, SecretError};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_engine::tls::ClientCertificateFailure;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::run::RunKind;
+    use goodfetch_protocol::secret_reference::SecretReference;
+    use goodfetch_protocol::secrets::SecretFailure;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::Value;
+
+    use super::{Unobtained, refusal};
+
+    fn context<'a>(
+        home: &'a Home,
+        version: &'a ProductVersion,
+        owner: &'a TaskOwner,
+        secrets: &'a DriverSlot,
+    ) -> RulesContext<'a> {
+        RulesContext {
+            settings: None,
+            kind: RunKind::Collie,
+            home,
+            clock: Clock::system(),
+            product: Product::Collie,
+            product_version: version,
+            owner,
+            secrets,
+        }
+    }
+
+    #[test]
+    fn unusable_client_certificate_maps_to_setting_invalid_not_digest_mismatch() {
+        let env = TestEnv::new();
+        let home = Home::new(env.home().to_path_buf());
+        let version = ProductVersion::parse("1.4.0").unwrap();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let secrets = DriverSlot::default();
+        let ctx = context(&home, &version, &owner, &secrets);
+        let fetching = Fetching::new(Clock::system());
+        let failure = SourceFailure::ClientCertificate(ClientCertificateFailure::Unusable {
+            domain: "rules.test".to_owned(),
+            layer: Some(SettingsLayer::UserConfiguration),
+            reason: "vault keys are refused on Operator-configured endpoints".to_owned(),
+        });
+
+        let unobtained = Unobtained::of(failure, &fetching);
+        let call_error = refusal(
+            (
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                SettingsLayer::Run,
+            ),
+            &unobtained,
+            &ctx,
+        );
+
+        assert_eq!(
+            (
+                unobtained.reason(),
+                call_error.code(),
+                call_error
+                    .details()
+                    .and_then(|details| details.get("key"))
+                    .and_then(Value::as_str),
+            ),
+            (
+                "client_certificate",
+                "setting_invalid",
+                Some("tls.client_certificates"),
+            ),
+            "{call_error:?}"
+        );
+    }
+
+    #[test]
+    fn missing_client_certificate_secret_maps_to_secret_unavailable_not_digest_mismatch() {
+        let env = TestEnv::new();
+        let home = Home::new(env.home().to_path_buf());
+        let version = ProductVersion::parse("1.4.0").unwrap();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let secrets = DriverSlot::default();
+        let ctx = context(&home, &version, &owner, &secrets);
+        let fetching = Fetching::new(Clock::system());
+        let failure = SourceFailure::ClientCertificate(ClientCertificateFailure::Secret(
+            SecretError::Unavailable {
+                placeholder: "tls.client_certificates".to_owned(),
+                reference: SecretReference::parse("env:MISSING_KEY").unwrap(),
+                failure: SecretFailure::Missing,
+                fix: "Set MISSING_KEY in the environment.".to_owned(),
+            },
+        ));
+
+        let unobtained = Unobtained::of(failure, &fetching);
+        let call_error = refusal(
+            (
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                SettingsLayer::Run,
+            ),
+            &unobtained,
+            &ctx,
+        );
+
+        assert_eq!(
+            (unobtained.reason(), call_error.code()),
+            ("client_certificate", "secret_unavailable"),
+            "{call_error:?}"
+        );
+    }
 }

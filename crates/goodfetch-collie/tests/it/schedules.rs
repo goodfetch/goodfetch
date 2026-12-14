@@ -355,11 +355,7 @@ fn env_with_schedule_policy_and_user_config() -> TestEnv {
         "operator-policy.toml",
         "version = \"0.1\"\n\n[settings.schedule]\nmax_count = 10\n\n[lock.schedule]\noverlap = \"skip\"\n\n[cap.schedule]\njitter = 10000\n",
     );
-    write_home_file(
-        &env,
-        "configuration.toml",
-        "version = \"0.1\"\n\n[settings.schedule]\ntick = 30000\nwake_threshold = 90000\n",
-    );
+    env.append_user_configuration("schedule.tick = 30000\nschedule.wake_threshold = 90000\n");
     env
 }
 
@@ -482,11 +478,7 @@ fn schedule_create_refuses_restricted_keys_in_schedule_settings(#[case] settings
 fn schedule_create_refuses_operator_policy_only_key_in_user_configuration() {
     let env = TestEnv::new();
     short_idle(&env, 60_000);
-    write_home_file(
-        &env,
-        "configuration.toml",
-        "version = \"0.1\"\n\n[settings.schedule]\nmax_count = 5\n",
-    );
+    env.append_user_configuration("schedule.max_count = 5\n");
     let _stops = StopsTheDaemon::of(&env, COLLIE);
 
     assert_create_refused(&env, DEFINITION, 3, "setting_not_applicable");

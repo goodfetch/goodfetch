@@ -99,6 +99,7 @@ fn a_source_trusts_only_the_authorities_listed_for_its_own_domain() {
         &settings,
         Clock::system(),
         &TaskOwner::root(BlockingPolicy::Inline),
+        None,
     ));
 
     let trust = fetching.network().trust;

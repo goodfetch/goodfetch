@@ -66,3 +66,5 @@ Decided in [Separation of concerns inside a crate is unchecked](https://github.c
   > Note (owner's decision, 2026-11-29): `just deslop-please` is suspended for implementers, fixers and verifiers until further notice and runs only on demand by the owner (`AGENTS.md`, `docs/testing/checks-by-role.md`).
 - **ADR 0061** carries a note: the Quick suite runs this check.
 - **ADR 0037.** Area 1 (Repository, CI and release) lists this ADR: [Workspace skeleton and the "all green" pull-request check](https://github.com/goodfetch/goodfetch/issues/132) builds the `xtask` check. Every area's crates follow it, as they follow ADR 0038.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

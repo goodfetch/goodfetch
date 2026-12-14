@@ -1276,6 +1276,9 @@ fn execute_live_baseline_0_layers(
         seed: DEFAULT_CORPUS_SEED,
         pages_per_template: DEFAULT_PAGES_PER_TEMPLATE,
         local_corpus: None,
+        webmainbench: None,
+        wcxb_manifest: None,
+        include_article_paragraphs: true,
         proving_ground_bin: None,
         proving_ground_addr: None,
         include_naive_baseline: true,
@@ -1367,6 +1370,7 @@ pub fn build_baseline_0_layer3_compare_request(
         redo_ledger: None,
         redo_reason: None,
         collie_ablation: None,
+        online_config: None,
         base_bin: req.base_bin.clone(),
         peak_bin: req.peak_bin.clone(),
         registry_dir: None,
@@ -1621,6 +1625,7 @@ fn synthesize_baseline_0_layer3_trials(
                         version_track: Some(ComparisonVersionTrack::Functional),
                         ..TrialProvenance::default()
                     }),
+                    antibot_w8: None,
                 });
             }
         }

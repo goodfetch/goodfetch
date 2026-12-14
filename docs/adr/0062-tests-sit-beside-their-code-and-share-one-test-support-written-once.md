@@ -167,3 +167,5 @@ Decided in [Test layout, naming, shared helpers and the test-first process](http
 > Corrected on 2026-10-19 in [#370](https://github.com/goodfetch/goodfetch/issues/370): the line on flaky tests did not stay unchanged: ADR 0064 replaced it in place with its rule that a test is never retried, and `TESTING.md`'s attribution of its sections now says so.
 
 > Corrected on 2026-10-19 in [#370](https://github.com/goodfetch/goodfetch/issues/370): `TID251` also bans `_pytest.monkeypatch`, the module `pytest.MonkeyPatch` comes from, since importing it from there escapes a ban on `pytest.MonkeyPatch` alone.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

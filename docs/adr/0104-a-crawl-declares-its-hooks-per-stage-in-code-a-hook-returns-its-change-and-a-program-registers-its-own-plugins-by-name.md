@@ -273,3 +273,5 @@ They join `goodfetch-protocol`'s list in the `program` group (ADR 0079).
   - [Testing a user's crawl or automation](https://github.com/goodfetch/goodfetch/issues/482) ([PR #522](https://github.com/goodfetch/goodfetch/pull/522)): building a Hook's context to call a Hook in a test.
     > Amended by [ADR 0105](0105-a-programs-tests-replay-a-response-recording-in-a-test-engine-that-reaches-no-site.md): a test builds no Hook context; the testing kit's `runHook(crawl, name, input)` builds the stage's context from the input, runs that one Hook, and returns its change, the call that ended the work, or `hook_failed`.
   - [API sketch: type-checked stubs and golden scenarios](https://github.com/goodfetch/goodfetch/issues/483): placing a before-request Hook in golden scenario 05 or 08.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

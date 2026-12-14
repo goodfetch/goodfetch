@@ -40,6 +40,9 @@ use crate::competitor::{
     CompetitorTier, CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor,
     default_registry_dir, default_workspace_root, discover_competitors,
 };
+use crate::container_pod::{
+    BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, ContainerRunLabelGuard, validate_container_pod_evidence,
+};
 use crate::gate::{
     GateDecision, GateRequest, QuietThresholds, evaluate_block_start_with_topology,
     evaluate_mid_block_breach,
@@ -66,7 +69,9 @@ use crate::types::{
     CoreAssignment, ExecutionClass, HostError, HostFailureStatus, HostProbe, Metric, MissingReason,
     NetworkLatencyProfile, NetworkShaperMode, PageCacheMode, RunTermination, WorkloadKind,
 };
-use crate::validate::{build_smoke_spec, matches_scenario_host, matches_scenario_host_name};
+use crate::validate::{
+    build_smoke_spec_with_w8_options, matches_scenario_host, matches_scenario_host_name,
+};
 use crate::views::{CellThreePlusOneViews, ComputeRateCard, build_views};
 
 /// Schema version stamped on every Layer 3 unified competitive report.
@@ -664,6 +669,9 @@ pub struct CompareRequest {
     /// Optional Layer 2 Collie ablation JSON report (`#2319`) supplying
     /// `/plain` Interception and Egress relay costs for the Collie price table (`#2440`).
     pub collie_ablation: Option<PathBuf>,
+    /// Optional Proving ground Rung 2 online-challenge configuration file
+    /// (`--copy online --online-config <path>`, `#4675`).
+    pub online_config: Option<PathBuf>,
     /// Optional explicit shipped `Base` executable verified via `--build-info-json` (#4717).
     pub base_bin: Option<PathBuf>,
     /// Optional explicit shipped `Peak` executable verified via `--build-info-json` (#4717).
@@ -1048,6 +1056,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
         pinned_cores: session_core_assignment
             .as_ref()
             .map_or_else(Vec::new, |c| c.proving_ground_cores.clone()),
+        online_config: req.online_config.clone(),
     };
     let pg = ProvingGroundHandle::start_for_execution_class_with_options(
         req.seed,
@@ -1122,6 +1131,9 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 continue;
             }
             let scenario_uses_chrome = |comp: &LoadedCompetitor| -> bool {
+                if comp.manifest.container.is_some() {
+                    return false;
+                }
                 scenario_requires_canonical_chrome(scenario)
                     || (scenario == "extraction" && comp.manifest.name == "collie")
                     || (scenario == "handled"
@@ -1132,6 +1144,11 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
             // Maintain one persistent warm session per eligible (competitor, allocator)
             // variant across all blocks of this (axis, scenario) cell so warm trials reuse
             // the process instead of restarting on every trial (F5, #4790).
+            // Declare container run-label guards BEFORE warm_sessions so Rust's
+            // reverse drop order closes adapter processes first and then
+            // force-removes any surviving containers/pods on early `?` or panic.
+            let mut warm_container_labels: BTreeMap<String, (String, ContainerRunLabelGuard)> =
+                BTreeMap::new();
             let mut warm_sessions: BTreeMap<String, WarmAdapterSession> = BTreeMap::new();
             let mut warm_start_errors: BTreeMap<String, String> = BTreeMap::new();
             if req.lifecycle == LifecycleKind::Warm {
@@ -1152,13 +1169,38 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         {
                             inject_canonical_chrome_env(&mut effective_profile.env, chrome);
                         }
+                        let container_scope = format!(
+                            "warm-{scenario}-{}-{}-{}",
+                            compile.label(),
+                            guarantee.label(),
+                            effective_profile.allocator
+                        );
+                        if let Some(run_label) = inject_compare_container_run_label(
+                            comp,
+                            &mut effective_profile,
+                            pg.address().port(),
+                            &container_scope,
+                        ) {
+                            warm_container_labels.insert(
+                                session_key.clone(),
+                                (
+                                    comp.manifest.name.clone(),
+                                    ContainerRunLabelGuard::new(run_label),
+                                ),
+                            );
+                        }
+                        let warm_startup_timeout = if comp.manifest.container.is_some() {
+                            Duration::from_secs(120)
+                        } else {
+                            Duration::from_secs(30)
+                        };
                         match WarmAdapterSession::start_with_class(
                             backend,
                             comp,
                             &effective_profile,
                             &session_tool_cores,
                             PageCacheMode::Unchanged,
-                            Duration::from_secs(30),
+                            warm_startup_timeout,
                             execution_class,
                         ) {
                             Ok(warm) => {
@@ -1202,6 +1244,13 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             collie::expand_collie_competitor_rows(&comp.manifest.name)
                         {
                             scheduled_rows.push((comp, arm, Some(mode), profile.clone()));
+                        }
+                    } else if crate::antibot_w8::is_w8_scenario(scenario) {
+                        for arm in crate::antibot_w8::expand_w8_competitor_rows(
+                            &comp.manifest.name,
+                            &req.competitors,
+                        ) {
+                            scheduled_rows.push((comp, arm, None, profile.clone()));
                         }
                     } else {
                         scheduled_rows.push((comp, comp.manifest.name.clone(), None, profile));
@@ -1294,6 +1343,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             compile,
                             guarantee,
                             comp,
+                            arm_name,
                             profile,
                             *guard_mode,
                             scenario_uses_chrome(comp),
@@ -1376,7 +1426,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         close_warm_sessions(warm_sessions);
                         return Err(err);
                     }
-                    let (spec, effective_profile) = build_compare_trial_inputs(
+                    let (spec, mut effective_profile) = build_compare_trial_inputs(
                         req,
                         &pg,
                         &shipped_binaries,
@@ -1385,6 +1435,7 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         compile,
                         guarantee,
                         comp,
+                        arm_name,
                         profile,
                         guard_mode,
                         scenario_uses_chrome(comp),
@@ -1403,6 +1454,19 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                             guarantee.label()
                         )
                     };
+                    let cold_container_guard = if req.lifecycle == LifecycleKind::Cold
+                        || !comp.manifest.lifecycles.contains(&LifecycleKind::Warm)
+                    {
+                        inject_compare_container_run_label(
+                            comp,
+                            &mut effective_profile,
+                            pg.address().port(),
+                            &attempt_id,
+                        )
+                        .map(ContainerRunLabelGuard::new)
+                    } else {
+                        None
+                    };
                     let exec = execute_trial_symmetric(
                         backend,
                         comp,
@@ -1415,7 +1479,21 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &spec,
                     );
                     let obs = pg.observations().ok();
-                    let record = build_trial_record_with_allocator(
+                    let w8_oracle_answers =
+                        crate::antibot_w8::is_w8_scenario(scenario).then(|| {
+                            let exited_ok = matches!(
+                                exec.termination,
+                                RunTermination::Exited { code: Some(0) }
+                            );
+                            let (adapter_ok, items) =
+                                exec.output.as_ref().map_or((false, &[][..]), |o| {
+                                    (exited_ok && o.ok, o.items.as_slice())
+                                });
+                            crate::witness::antibot_w8::query_live_proving_ground_w8_oracle(
+                                &pg, arm_name, &spec, adapter_ok, items,
+                            )
+                        });
+                    let mut record = build_trial_record_with_allocator(
                         req,
                         &commit_sha,
                         &host_identity,
@@ -1430,9 +1508,18 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                         &exec,
                         obs.as_ref(),
                         extraction_answers.as_ref(),
+                        w8_oracle_answers.as_ref(),
                         &block_invalidation,
                         Some(&effective_profile.allocator),
                     );
+                    if let Some(guard) = cold_container_guard {
+                        verify_and_propagate_surviving_containers(
+                            std::slice::from_mut(&mut record),
+                            &comp.manifest.name,
+                            LifecycleKind::Cold,
+                            guard,
+                        );
+                    }
                     new_records.push(record);
 
                     let done_in_block = pos + 1;
@@ -1478,15 +1565,40 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
                 }
             }
 
-            for (comp_name, warm) in warm_sessions {
+            for (session_key, warm) in warm_sessions {
                 let survivors = warm.close();
                 if survivors > 0 {
+                    let product_name = warm_container_labels.get(&session_key).map_or_else(
+                        || {
+                            session_key
+                                .rsplit_once("::")
+                                .map_or(session_key.as_str(), |(name, _)| name)
+                                .to_owned()
+                        },
+                        |(name, _)| name.clone(),
+                    );
                     propagate_warm_close_orphans(
                         &mut new_records[cell_records_start..],
-                        &comp_name,
+                        &product_name,
                         survivors,
                     );
                 }
+                if let Some((product, guard)) = warm_container_labels.remove(&session_key) {
+                    verify_and_propagate_surviving_containers(
+                        &mut new_records[cell_records_start..],
+                        &product,
+                        LifecycleKind::Warm,
+                        guard,
+                    );
+                }
+            }
+            for (_session_key, (product, guard)) in warm_container_labels {
+                verify_and_propagate_surviving_containers(
+                    &mut new_records[cell_records_start..],
+                    &product,
+                    LifecycleKind::Warm,
+                    guard,
+                );
             }
             if invalidate_mislabeled_lifecycle_records(&mut new_records[cell_records_start..]) {
                 any_invalidation = true;
@@ -1524,11 +1636,9 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     let stats_cfg = PairedStatsConfig::confirmatory("foxhound")
         .with_execution_class(execution_class)
         .with_rate_card(rate_card.clone());
-    let standings = compare_campaign_arms(
-        &final_records,
-        &["foxhound", "collie", collie::COLLIE_GUARD_OFF_ARM],
-        &stats_cfg,
-    );
+    let mut candidate_arms: Vec<&str> = vec!["foxhound", "collie", collie::COLLIE_GUARD_OFF_ARM];
+    candidate_arms.extend(crate::antibot_w8::W8_FIRST_PARTY_ARMS);
+    let standings = compare_campaign_arms(&final_records, &candidate_arms, &stats_cfg);
     let targets_cell = TargetsCell {
         family: "raw".to_owned(),
         compile_axis: CompileAxis::Peak,
@@ -1594,17 +1704,19 @@ fn build_compare_trial_inputs(
     compile: CompileAxis,
     guarantee: GuaranteeAxis,
     comp: &LoadedCompetitor,
+    arm_name: &str,
     profile: &crate::competitor::ProfileMapping,
     guard_mode: Option<collie::CollieGuardMode>,
     uses_chrome: bool,
 ) -> (AdapterTrialSpec, crate::competitor::ProfileMapping) {
-    let mut spec = build_smoke_spec(
+    let mut spec = build_smoke_spec_with_w8_options(
         scenario,
         pg,
         req.pages.max(1),
         compile,
         guarantee,
         req.trial_timeout,
+        req.online_config.is_some(),
     );
     spec.concurrency = req.concurrency.max(1);
     if matches!(comp.manifest.name.as_str(), "foxhound" | "collie")
@@ -1622,6 +1734,18 @@ fn build_compare_trial_inputs(
     }
     if let Some(mode) = guard_mode {
         apply_collie_scenario_spec(&mut spec, mode);
+    }
+    if crate::antibot_w8::is_w8_scenario(scenario) {
+        spec.extra.insert(
+            "w8_arm".to_owned(),
+            serde_json::Value::String(arm_name.to_owned()),
+        );
+        let dims =
+            crate::antibot_w8::resolve_dimensions_from_extra(arm_name, guarantee, &spec.extra);
+        if let Ok(dims_json) = serde_json::to_value(&dims) {
+            spec.extra
+                .insert("w8_access_dimensions".to_owned(), dims_json);
+        }
     }
     (spec, effective_profile)
 }
@@ -1759,7 +1883,13 @@ fn filter_competitors(
     if !explicit.is_empty() {
         return all
             .into_iter()
-            .filter(|c| explicit.iter().any(|name| name == &c.manifest.name))
+            .filter(|c| {
+                explicit.iter().any(|name| {
+                    let base =
+                        crate::antibot_w8::w8_arm_base_competitor(name).unwrap_or(name.as_str());
+                    base == c.manifest.name
+                })
+            })
             .collect();
     }
     all.into_iter()
@@ -2022,9 +2152,104 @@ pub(crate) fn invalidate_mislabeled_lifecycle_records(
     any_invalidated
 }
 
-/// Propagates any non-zero surviving-child count returned by
-/// [`WarmAdapterSession::close`] into every warm trial recorded for `product`
-/// in the current cell, failing those blocks and the cell (#4719).
+/// Injects a unique per-run `GOODFETCH_BENCH_RUN_LABEL` environment variable
+/// into container-scaffold profiles so post-trial verification can detect and
+/// clean up surviving containers/pods/volumes belonging to this run (#4744).
+pub(crate) fn inject_compare_container_run_label(
+    competitor: &LoadedCompetitor,
+    profile: &mut crate::competitor::ProfileMapping,
+    pg_port: u16,
+    scope: &str,
+) -> Option<String> {
+    competitor.manifest.container.as_ref()?;
+    let label = format!(
+        "compare-{}-{}-{pg_port}-{scope}",
+        competitor.manifest.name,
+        std::process::id()
+    );
+    profile
+        .env
+        .insert(BENCH_POD_RUN_ENV.to_owned(), label.clone());
+    Some(label)
+}
+
+pub(crate) fn propagate_surviving_containers_to_records(
+    records: &mut [Layer3TrialRecord],
+    product: &str,
+    lifecycle: LifecycleKind,
+    leaked_count: u32,
+    reason: &str,
+) {
+    for rec in records {
+        if rec.product == product && rec.lifecycle == lifecycle {
+            rec.surviving_children = rec.surviving_children.saturating_add(leaked_count);
+            rec.same_work_ok = false;
+            rec.oracle_ok = false;
+            rec.verified_results = 0;
+            append_failed_reason(&mut rec.failed_reason, reason);
+        }
+    }
+}
+
+fn verify_and_propagate_surviving_containers(
+    records: &mut [Layer3TrialRecord],
+    product: &str,
+    lifecycle: LifecycleKind,
+    guard: ContainerRunLabelGuard,
+) {
+    let run_label = guard.run_label().to_owned();
+    match guard.verify_and_cleanup() {
+        Ok(0) => {}
+        Ok(leaked) => {
+            let reason = format!(
+                "container scaffold left {leaked} surviving container(s) matching {BENCH_POD_RUN_LABEL}={run_label}"
+            );
+            propagate_surviving_containers_to_records(records, product, lifecycle, leaked, &reason);
+        }
+        Err(err) => {
+            let reason = format!(
+                "failed verifying surviving containers for {BENCH_POD_RUN_LABEL}={run_label}: {err}"
+            );
+            propagate_surviving_containers_to_records(records, product, lifecycle, 1, &reason);
+        }
+    }
+}
+
+fn append_failed_reason(slot: &mut Option<String>, addition: &str) {
+    match slot {
+        Some(existing) => {
+            existing.push_str("; ");
+            existing.push_str(addition);
+        }
+        None => *slot = Some(addition.to_owned()),
+    }
+}
+
+fn evaluate_container_pod_contract(
+    comp: &LoadedCompetitor,
+    exec: &AdapterTrialExecution,
+) -> (Vec<String>, u32) {
+    let Some(container_manifest) = &comp.manifest.container else {
+        return (Vec::new(), 0);
+    };
+    let Some(output) = &exec.output else {
+        return (Vec::new(), 0);
+    };
+    match &output.container_pod {
+        None => (
+            vec![
+                "container scaffold trial did not emit `container_pod` telemetry and completeness evidence"
+                    .to_owned(),
+            ],
+            0,
+        ),
+        Some(evidence) => {
+            let violations = validate_container_pod_evidence(container_manifest, evidence);
+            (violations, evidence.surviving_containers)
+        }
+    }
+}
+
 pub(crate) fn propagate_warm_close_orphans(
     cell_records: &mut [Layer3TrialRecord],
     product: &str,
@@ -2098,6 +2323,7 @@ struct ScenarioWitnessResults {
     extraction_rouge_lsum: Option<f64>,
     collie_actions: Option<collie::CollieActionSummary>,
     action_witness: Option<collie::ActionTrialVerdict>,
+    antibot_w8: Option<crate::antibot_w8::AntibotW8TrialEvidence>,
 }
 
 fn evaluate_scenario_witnesses(
@@ -2107,14 +2333,16 @@ fn evaluate_scenario_witnesses(
     exec: &AdapterTrialExecution,
     observations: Option<&serde_json::Value>,
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
+    w8_oracle_answers: Option<&BTreeMap<String, serde_json::Value>>,
 ) -> ScenarioWitnessResults {
     let observed_200 = count_observed_200_requests(scenario, observations);
+    let exited_ok = matches!(exec.termination, RunTermination::Exited { code: Some(0) });
     let (adapter_ok, adapter_reported, adapter_items, collie_actions, handler_calls) = exec
         .output
         .as_ref()
         .map_or((false, 0, &[][..], None, None), |o| {
             (
-                o.ok,
+                exited_ok && o.ok,
                 o.pages_fetched,
                 o.items.as_slice(),
                 o.collie_actions.clone(),
@@ -2136,7 +2364,86 @@ fn evaluate_scenario_witnesses(
             handler_calls,
         )
     });
-    let rendered_verdict = (scenario == "rendered").then(|| {
+    let rendered_verdict = evaluate_rendered_if_applicable(
+        scenario,
+        spec,
+        exec,
+        adapter_ok,
+        adapter_reported,
+        adapter_items,
+        observations,
+    );
+    let raw_visit_verdict = evaluate_raw_visit_if_applicable(
+        scenario,
+        spec,
+        adapter_ok,
+        adapter_reported,
+        adapter_items,
+        observations,
+    );
+    let action_verdict = (scenario == collie::COLLIE_SCENARIO_NAME).then(|| {
+        evaluate_collie_action_witness(arm_name, spec, adapter_ok, collie_actions.as_ref())
+    });
+    let w8_verdict = evaluate_w8_if_applicable(
+        arm_name,
+        scenario,
+        spec,
+        exec,
+        adapter_ok,
+        adapter_items,
+        observations,
+        w8_oracle_answers,
+    );
+    let witness_eligibility = handled_verdict
+        .as_ref()
+        .map(|v| v.eligibility.clone())
+        .or_else(|| rendered_verdict.as_ref().map(|v| v.eligibility.clone()))
+        .or_else(|| raw_visit_verdict.as_ref().map(|v| v.eligibility.clone()))
+        .or_else(|| action_verdict.as_ref().map(|v| v.eligibility.clone()))
+        .or_else(|| w8_verdict.as_ref().map(|v| v.eligibility.clone()))
+        .unwrap_or(crate::types::WitnessEligibility::Eligible);
+    let (verified, false_success, same_work_ok, oracle_ok, verification_err) =
+        evaluate_trial_verification(
+            arm_name,
+            scenario,
+            spec,
+            adapter_ok,
+            adapter_reported,
+            observed_200,
+            action_verdict.as_ref(),
+            extraction_verdict.as_ref(),
+            handled_verdict.as_ref(),
+            rendered_verdict.as_ref(),
+            raw_visit_verdict.as_ref(),
+            w8_verdict.as_ref(),
+        );
+    let (extraction_f1, extraction_rouge_lsum) =
+        extraction_verdict.map_or((None, None), |v| (v.mean_f1, v.mean_rouge_lsum));
+    ScenarioWitnessResults {
+        verified,
+        false_success,
+        same_work_ok,
+        oracle_ok,
+        verification_err,
+        witness_eligibility,
+        extraction_f1,
+        extraction_rouge_lsum,
+        collie_actions,
+        action_witness: action_verdict,
+        antibot_w8: w8_verdict.map(|v| v.evidence),
+    }
+}
+
+fn evaluate_rendered_if_applicable(
+    scenario: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    adapter_ok: bool,
+    adapter_reported: u64,
+    adapter_items: &[crate::adapter::AdapterItem],
+    observations: Option<&serde_json::Value>,
+) -> Option<crate::witness::rendered::RenderedTrialVerdict> {
+    (scenario == "rendered").then(|| {
         let contract = crate::witness::rendered::RenderedExpectedContract::from_spec(spec);
         let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
         let rendered_lifetime = exec
@@ -2155,53 +2462,36 @@ fn evaluate_scenario_witnesses(
                 contract: &contract,
             },
         )
-    });
-    let raw_visit_verdict = evaluate_raw_visit_if_applicable(
-        scenario,
-        spec,
-        adapter_ok,
-        adapter_reported,
-        adapter_items,
-        observations,
-    );
-    let action_verdict = (scenario == collie::COLLIE_SCENARIO_NAME).then(|| {
-        evaluate_collie_action_witness(arm_name, spec, adapter_ok, collie_actions.as_ref())
-    });
-    let witness_eligibility = handled_verdict
-        .as_ref()
-        .map(|v| v.eligibility.clone())
-        .or_else(|| rendered_verdict.as_ref().map(|v| v.eligibility.clone()))
-        .or_else(|| raw_visit_verdict.as_ref().map(|v| v.eligibility.clone()))
-        .or_else(|| action_verdict.as_ref().map(|v| v.eligibility.clone()))
-        .unwrap_or(crate::types::WitnessEligibility::Eligible);
-    let (verified, false_success, same_work_ok, oracle_ok, verification_err) =
-        evaluate_trial_verification(
-            arm_name,
-            scenario,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "W8 witness evaluation threads arm name, scenario, trial spec, execution output, observations, and oracle answers"
+)]
+fn evaluate_w8_if_applicable(
+    arm_name: &str,
+    scenario: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    adapter_ok: bool,
+    adapter_items: &[crate::adapter::AdapterItem],
+    observations: Option<&serde_json::Value>,
+    w8_oracle_answers: Option<&BTreeMap<String, serde_json::Value>>,
+) -> Option<crate::witness::antibot_w8::W8TrialVerdict> {
+    let empty_w8_answers = BTreeMap::new();
+    crate::antibot_w8::is_w8_scenario(scenario).then(|| {
+        let browser_launched = exec.output.as_ref().is_some_and(|o| o.browser_launched);
+        crate::witness::antibot_w8::evaluate_w8_trial(&crate::witness::antibot_w8::W8TrialInput {
+            arm: arm_name,
             spec,
             adapter_ok,
-            adapter_reported,
-            observed_200,
-            action_verdict.as_ref(),
-            extraction_verdict.as_ref(),
-            handled_verdict.as_ref(),
-            rendered_verdict.as_ref(),
-            raw_visit_verdict.as_ref(),
-        );
-    let (extraction_f1, extraction_rouge_lsum) =
-        extraction_verdict.map_or((None, None), |v| (v.mean_f1, v.mean_rouge_lsum));
-    ScenarioWitnessResults {
-        verified,
-        false_success,
-        same_work_ok,
-        oracle_ok,
-        verification_err,
-        witness_eligibility,
-        extraction_f1,
-        extraction_rouge_lsum,
-        collie_actions,
-        action_witness: action_verdict,
-    }
+            browser_launched,
+            items: adapter_items,
+            observations,
+            oracle_answers: w8_oracle_answers.unwrap_or(&empty_w8_answers),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -2241,6 +2531,7 @@ pub(crate) fn build_trial_record(
         exec,
         observations,
         extraction_answers,
+        None,
         invalidation,
         None,
     )
@@ -2265,6 +2556,7 @@ fn build_trial_record_with_allocator(
     exec: &AdapterTrialExecution,
     observations: Option<&serde_json::Value>,
     extraction_answers: Option<&goodfetch_test_support::ArticleAnswers>,
+    w8_oracle_answers: Option<&BTreeMap<String, serde_json::Value>>,
     invalidation: &InvalidationState,
     allocator_override: Option<&str>,
 ) -> Layer3TrialRecord {
@@ -2275,6 +2567,7 @@ fn build_trial_record_with_allocator(
         exec,
         observations,
         extraction_answers,
+        w8_oracle_answers,
     );
     let delivery_timing = exec
         .output
@@ -2298,6 +2591,19 @@ fn build_trial_record_with_allocator(
         allocator_override,
     );
 
+    let (container_violations, container_survivors) = evaluate_container_pod_contract(comp, exec);
+    let mut verified_results = w.verified;
+    let mut same_work_ok = w.same_work_ok;
+    let mut oracle_ok = w.oracle_ok;
+    let mut failed_reason = resolve_trial_failed_reason(exec, w.verification_err);
+    let surviving_children = exec.surviving_children.saturating_add(container_survivors);
+    if !container_violations.is_empty() {
+        verified_results = 0;
+        same_work_ok = false;
+        oracle_ok = false;
+        append_failed_reason(&mut failed_reason, &container_violations.join("; "));
+    }
+
     Layer3TrialRecord {
         schema_version: LAYER3_TRIAL_SCHEMA_VERSION.to_owned(),
         key,
@@ -2307,16 +2613,16 @@ fn build_trial_record_with_allocator(
         network_profile: req.network_profile,
         window_ms: wall_ms,
         wall_ms,
-        verified_results: w.verified,
+        verified_results,
         false_success_count: w.false_success,
-        same_work_ok: w.same_work_ok,
-        oracle_ok: w.oracle_ok,
+        same_work_ok,
+        oracle_ok,
         timed_out: matches!(exec.termination, RunTermination::TimedOut),
-        failed_reason: resolve_trial_failed_reason(exec, w.verification_err),
+        failed_reason,
         usage: exec.usage.clone(),
         client_usage: None,
         external_service_charge_usd: None,
-        surviving_children: exec.surviving_children,
+        surviving_children,
         open_loop: None,
         latency_histogram: None,
         invalidation: invalidation.clone(),
@@ -2346,6 +2652,7 @@ fn build_trial_record_with_allocator(
             exec,
             allocator_override,
         )),
+        antibot_w8: w.antibot_w8,
     }
 }
 
@@ -2659,7 +2966,26 @@ fn evaluate_trial_verification(
     handled_verdict: Option<&crate::witness::handled::HandledTrialVerdict>,
     rendered_verdict: Option<&crate::witness::rendered::RenderedTrialVerdict>,
     raw_visit_verdict: Option<&crate::witness::raw_visit::RawVisitTrialVerdict>,
+    w8_verdict: Option<&crate::witness::antibot_w8::W8TrialVerdict>,
 ) -> (u64, u64, bool, bool, Option<String>) {
+    if let Some(v) = w8_verdict {
+        let err = v.failure_reason.clone();
+        if !v.eligibility.is_eligible() {
+            return (0, 0, false, false, err);
+        }
+        let verified_tasks = if adapter_ok && v.same_work_ok {
+            v.verified_tasks
+        } else {
+            0
+        };
+        return (
+            verified_tasks,
+            v.false_success_count,
+            adapter_ok && v.same_work_ok,
+            adapter_ok && v.ok,
+            err,
+        );
+    }
     if let Some(v) = handled_verdict {
         return project_witness_verdict(
             adapter_ok,
@@ -2691,30 +3017,13 @@ fn evaluate_trial_verification(
         );
     }
     if let Some(verdict) = extraction_verdict {
-        let verified = if adapter_ok {
-            observed_200
-                .min(adapter_reported)
-                .min(verdict.verified_pages)
-        } else {
-            0
-        };
-        let false_success = if adapter_ok {
-            adapter_reported.saturating_sub(verified)
-        } else {
-            0
-        };
-        let same_work_ok = adapter_ok && verdict.ok && verified >= spec.expected_pages;
-        let oracle_ok = adapter_ok
-            && verdict.ok
-            && observed_200 >= spec.expected_pages
-            && verdict.verified_pages >= spec.expected_pages
-            && false_success == 0;
-        let err = if adapter_ok {
-            verdict.failure_reason.clone()
-        } else {
-            None
-        };
-        return (verified, false_success, same_work_ok, oracle_ok, err);
+        return project_extraction_verdict(
+            adapter_ok,
+            adapter_reported,
+            observed_200,
+            spec.expected_pages,
+            verdict,
+        );
     }
     if let Some(v) = action_verdict {
         let err = adapter_ok.then(|| v.failure_reason.clone()).flatten();
@@ -2754,6 +3063,35 @@ fn evaluate_trial_verification(
         false,
         Some("collie scenario trial missing independent action witness verdict".to_owned()),
     )
+}
+
+fn project_extraction_verdict(
+    adapter_ok: bool,
+    adapter_reported: u64,
+    observed_200: u64,
+    expected_pages: u64,
+    verdict: &ExtractionOracleVerdict,
+) -> (u64, u64, bool, bool, Option<String>) {
+    let verified = if adapter_ok {
+        observed_200
+            .min(adapter_reported)
+            .min(verdict.verified_pages)
+    } else {
+        0
+    };
+    let false_success = if adapter_ok {
+        adapter_reported.saturating_sub(verified)
+    } else {
+        0
+    };
+    let same_work_ok = adapter_ok && verdict.ok && verified >= expected_pages;
+    let oracle_ok = adapter_ok
+        && verdict.ok
+        && observed_200 >= expected_pages
+        && verdict.verified_pages >= expected_pages
+        && false_success == 0;
+    let err = adapter_ok.then(|| verdict.failure_reason.clone()).flatten();
+    (verified, false_success, same_work_ok, oracle_ok, err)
 }
 
 fn apply_collie_scenario_spec(spec: &mut AdapterTrialSpec, mode: collie::CollieGuardMode) {
@@ -2964,6 +3302,7 @@ mod tests {
             redo_ledger: None,
             redo_reason: None,
             collie_ablation: None,
+            online_config: None,
             json_out: None,
         }
     }
@@ -3027,6 +3366,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         };
@@ -3166,6 +3506,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         };
@@ -3254,6 +3595,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         }
@@ -3383,6 +3725,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         };
@@ -3626,6 +3969,7 @@ mod tests {
                     handler_calls: None,
                     handled_mode: None,
                     rendered_lifetime: None,
+                    container_pod: None,
                 };
                 let encoded = serde_json::to_vec(&payload).expect("encode mock output");
                 std::fs::write(out_path, encoded).expect("write mock out.json");
@@ -4389,6 +4733,7 @@ done\n",
             external_service_charges: crate::views::ExternalServiceChargesView::not_applicable(),
             mean_extraction_f1: None,
             mean_extraction_rouge_lsum: None,
+            antibot_w8: None,
         }
     }
 
@@ -4653,6 +4998,7 @@ done\n",
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         }
@@ -5332,6 +5678,7 @@ done\n",
                     handler_calls: None,
                     handled_mode: None,
                     rendered_lifetime: None,
+                    container_pod: None,
                 }),
                 diagnostic: None,
             };
@@ -5723,6 +6070,7 @@ done\n",
                     sandbox: crate::types::SandboxCondition::Full,
                     chrome_version: None,
                 }),
+                container_pod: None,
             }),
             diagnostic: None,
         }
@@ -5907,6 +6255,7 @@ done\n",
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         };
@@ -6180,5 +6529,513 @@ done\n",
             start_err,
             MicroError::Host(crate::types::HostError::QuietWindowExpired { .. })
         ));
+    }
+
+    fn eval_w8_verdict(
+        arm: &str,
+        spec: &AdapterTrialSpec,
+        adapter_ok: bool,
+        pages: u64,
+        verdict: &crate::witness::antibot_w8::W8TrialVerdict,
+    ) -> (u64, u64, bool, bool, Option<String>) {
+        evaluate_trial_verification(
+            arm,
+            crate::antibot_w8::W8_SCENARIO_NAME,
+            spec,
+            adapter_ok,
+            pages,
+            pages,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(verdict),
+        )
+    }
+
+    #[test]
+    fn evaluate_trial_verification_zeros_w8_verified_results_on_failure_and_preserves_reason() {
+        use crate::antibot_w8::{
+            AntibotW8TrialEvidence, W8_SCENARIO_NAME, default_dimensions_for_arm,
+        };
+        use crate::types::WitnessEligibility;
+        use crate::witness::antibot_w8::W8TrialVerdict;
+
+        let spec = AdapterTrialSpec {
+            scenario: W8_SCENARIO_NAME.to_owned(),
+            seed_url: "http://2.access.test:18080/probe".to_owned(),
+            proving_ground_addr: "127.0.0.1:18080".to_owned(),
+            expected_pages: 3,
+            concurrency: 1,
+            compile_axis: CompileAxis::Base,
+            guarantee_axis: GuaranteeAxis::Default,
+            profile_name: "base-default".to_owned(),
+            respect_robots: false,
+            render_js: true,
+            extract_main_content: false,
+            timeout_ms: 30_000,
+            extra: BTreeMap::new(),
+        };
+        let dims = default_dimensions_for_arm("collie", GuaranteeAxis::Default, Some(159));
+        let empty_ev = AntibotW8TrialEvidence::from_task_outcomes(dims, Vec::new());
+
+        // 1. `!adapter_ok` must zero verified_results and preserve failure_reason.
+        let crashed_verdict = W8TrialVerdict {
+            ok: false,
+            same_work_ok: true,
+            verified_tasks: 3,
+            false_success_count: 0,
+            eligibility: WitnessEligibility::Eligible,
+            evidence: empty_ev.clone(),
+            failure_reason: Some("arm `collie` reported ok=false".to_owned()),
+            same_work_failure_reason: None,
+        };
+        let (verified, false_succ, same_work, oracle_ok, err) =
+            eval_w8_verdict("collie", &spec, false, 3, &crashed_verdict);
+        assert_eq!(
+            (verified, false_succ, same_work, oracle_ok),
+            (0, 0, false, false)
+        );
+        assert_eq!(err.as_deref(), Some("arm `collie` reported ok=false"));
+
+        // 2. `!same_work_ok` with `adapter_ok == true` must zero verified_results.
+        let partial_verdict = W8TrialVerdict {
+            ok: false,
+            same_work_ok: false,
+            verified_tasks: 2,
+            false_success_count: 1,
+            eligibility: WitnessEligibility::Eligible,
+            evidence: empty_ev.clone(),
+            failure_reason: Some("missing task".to_owned()),
+            same_work_failure_reason: Some("probe_not_run".to_owned()),
+        };
+        let (verified, false_succ, same_work, oracle_ok, err) =
+            eval_w8_verdict("collie", &spec, true, 2, &partial_verdict);
+        assert_eq!(
+            (verified, false_succ, same_work, oracle_ok),
+            (0, 1, false, false)
+        );
+        assert_eq!(err.as_deref(), Some("missing task"));
+
+        // 3. ADR 0150 Ineligible with `!adapter_ok` must still preserve failure_reason.
+        let ineligible_verdict = W8TrialVerdict {
+            ok: false,
+            same_work_ok: false,
+            verified_tasks: 1,
+            false_success_count: 0,
+            eligibility: WitnessEligibility::Ineligible {
+                reason: "ADR 0150 wording violation".to_owned(),
+            },
+            evidence: empty_ev,
+            failure_reason: Some("ADR 0150 wording violation on arm `rogue`".to_owned()),
+            same_work_failure_reason: None,
+        };
+        let (verified, false_succ, same_work, oracle_ok, err) =
+            eval_w8_verdict("rogue", &spec, false, 1, &ineligible_verdict);
+        assert_eq!(
+            (verified, false_succ, same_work, oracle_ok),
+            (0, 0, false, false)
+        );
+        assert!(
+            err.as_deref()
+                .is_some_and(|r| r.contains("ADR 0150 wording violation"))
+        );
+    }
+
+    fn sample_firecrawl_local_raw_fixture()
+    -> (AdapterTrialSpec, serde_json::Value, AdapterTrialExecution) {
+        let spec = AdapterTrialSpec {
+            scenario: "raw".to_owned(),
+            seed_url: "http://realistic.localhost:8080/sites/1/1".to_owned(),
+            proving_ground_addr: "127.0.0.1:8080".to_owned(),
+            expected_pages: 1,
+            concurrency: 1,
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Matched,
+            profile_name: "peak-matched".to_owned(),
+            respect_robots: false,
+            render_js: false,
+            extract_main_content: false,
+            timeout_ms: 10_000,
+            extra: BTreeMap::new(),
+        };
+        let obs = serde_json::json!({
+            "requests": [{"path": "/sites/1/1", "status": 200}],
+            "robots_requests": 0
+        });
+        let exec = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            termination: RunTermination::Exited { code: Some(0) },
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 0.5,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                error: None,
+                pages_fetched: 1,
+                items: vec![crate::adapter::AdapterItem {
+                    url: spec.seed_url.clone(),
+                    status: 200,
+                    title: Some("ok".to_owned()),
+                    main_text: None,
+                    format: None,
+                    fields: None,
+                    script_marker: None,
+                    rendered_page: None,
+                    bytes: 128,
+                }],
+                browser_launched: false,
+                elapsed_ms: 500.0,
+                collie_actions: None,
+                delivery_timing: None,
+                handler_calls: None,
+                handled_mode: None,
+                rendered_lifetime: None,
+                container_pod: None,
+            }),
+            diagnostic: None,
+        };
+        (spec, obs, exec)
+    }
+
+    fn sample_invalid_pod_evidence(
+        manifest: &crate::competitor::ContainerScaffoldManifest,
+    ) -> crate::container_pod::ContainerPodEvidence {
+        crate::container_pod::ContainerPodEvidence {
+            deployment_shape: manifest.deployment_shape.clone(),
+            pod_name: "gf-bad-pod".to_owned(),
+            executable: manifest.executable.clone(),
+            image_digest: manifest.image_digest.clone(),
+            effective_options: BTreeMap::new(),
+            unavailable_hosted_features: Vec::new(),
+            accounted_containers: vec!["firecrawl-local".to_owned()],
+            omitted_children: vec!["rogue-sidecar".to_owned()],
+            missing_required_services: Vec::new(),
+            per_container: BTreeMap::new(),
+            total_peak_sum_pss_bytes: 1024,
+            total_ram_gb_seconds: 0.01,
+            total_cpu_user_seconds: 0.05,
+            total_cpu_system_seconds: 0.01,
+            total_cpu_total_seconds: 0.06,
+            total_processes_observed: 1,
+            memory_samples: 1,
+            surviving_containers: 2,
+        }
+    }
+
+    #[test]
+    fn compare_container_trial_rejects_missing_or_invalid_pod_evidence() {
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("firecrawl-local"), &ws)
+            .expect("load firecrawl-local");
+        let req = test_compare_request(ws, "firecrawl-local", "raw", 1, 42);
+        let host = test_host_identity();
+        let (spec, obs, exec_missing_pod) = sample_firecrawl_local_raw_fixture();
+        let build_rec = |attempt: &str, exec: &AdapterTrialExecution| {
+            build_trial_record_with_allocator(
+                &req,
+                "0000000",
+                &host,
+                &comp,
+                "firecrawl-local",
+                "raw",
+                CompileAxis::Peak,
+                GuaranteeAxis::Matched,
+                0,
+                attempt,
+                &spec,
+                exec,
+                Some(&obs),
+                None,
+                None,
+                &InvalidationState::Valid,
+                Some("mimalloc"),
+            )
+        };
+
+        let rec = build_rec("firecrawl-local-b0", &exec_missing_pod);
+        assert!(
+            !rec.same_work_ok,
+            "container competitor missing container_pod evidence must fail same_work_ok in compare"
+        );
+        assert!(
+            !rec.oracle_ok,
+            "container competitor missing container_pod evidence must fail oracle_ok in compare"
+        );
+        assert_eq!(rec.verified_results, 0);
+        assert!(
+            rec.failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("container_pod")),
+            "expected container_pod failure reason, got {:?}",
+            rec.failed_reason
+        );
+
+        // Inject run label only for container competitors.
+        let mut profile = comp
+            .manifest
+            .profiles
+            .get(CompileAxis::Peak, GuaranteeAxis::Matched)
+            .expect("firecrawl-local profile")
+            .clone();
+        let injected = inject_compare_container_run_label(&comp, &mut profile, 8080, "b0");
+        assert!(injected.is_some());
+        assert_eq!(profile.env.get(BENCH_POD_RUN_ENV), injected.as_ref());
+
+        // Container pod with omitted child and surviving containers must fail closed.
+        let manifest = comp
+            .manifest
+            .container
+            .as_ref()
+            .expect("container manifest");
+        let mut bad_exec = exec_missing_pod;
+        bad_exec.output.as_mut().expect("output").container_pod =
+            Some(sample_invalid_pod_evidence(manifest));
+        let mut bad_rec = build_rec("firecrawl-local-b1", &bad_exec);
+        assert!(!bad_rec.same_work_ok);
+        assert!(!bad_rec.oracle_ok);
+        assert_eq!(bad_rec.verified_results, 0);
+        assert_eq!(bad_rec.surviving_children, 2);
+        assert!(
+            bad_rec
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("rogue-sidecar")),
+            "expected omitted child diagnostic, got {:?}",
+            bad_rec.failed_reason
+        );
+
+        // Surviving container propagation from post-teardown label scan.
+        propagate_surviving_containers_to_records(
+            std::slice::from_mut(&mut bad_rec),
+            "firecrawl-local",
+            LifecycleKind::Cold,
+            1,
+            "container scaffold left 1 surviving container(s)",
+        );
+        assert_eq!(bad_rec.surviving_children, 3);
+    }
+
+    #[cfg(unix)]
+    fn run_compare_container_guard_child() {
+        use crate::container_pod::ContainerRunLabelGuard;
+
+        let ws = default_workspace_root();
+        let comp = load_competitor_dir(&default_registry_dir(&ws).join("firecrawl-local"), &ws)
+            .expect("load firecrawl-local");
+        let req = test_compare_request(ws, "firecrawl-local", "raw", 1, 42);
+        let host = test_host_identity();
+        let (spec, obs, exec_missing_pod) = sample_firecrawl_local_raw_fixture();
+        let mut guarded_rec = build_trial_record_with_allocator(
+            &req,
+            "0000000",
+            &host,
+            &comp,
+            "firecrawl-local",
+            "raw",
+            CompileAxis::Peak,
+            GuaranteeAxis::Matched,
+            0,
+            "firecrawl-local-b0",
+            &spec,
+            &exec_missing_pod,
+            Some(&obs),
+            None,
+            None,
+            &InvalidationState::Valid,
+            Some("mimalloc"),
+        );
+        guarded_rec.same_work_ok = true;
+        guarded_rec.oracle_ok = true;
+        guarded_rec.verified_results = 5;
+        guarded_rec.surviving_children = 0;
+        guarded_rec.failed_reason = None;
+
+        let guard = ContainerRunLabelGuard::new("compare-firecrawl-local-99-8080-b0");
+        verify_and_propagate_surviving_containers(
+            std::slice::from_mut(&mut guarded_rec),
+            "firecrawl-local",
+            LifecycleKind::Cold,
+            guard,
+        );
+        assert!(!guarded_rec.same_work_ok);
+        assert!(!guarded_rec.oracle_ok);
+        assert_eq!(guarded_rec.verified_results, 0);
+        assert_eq!(guarded_rec.surviving_children, 1);
+        assert!(
+            guarded_rec
+                .failed_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("compare-firecrawl-local-99-8080-b0")),
+            "expected run label in failed_reason, got {:?}",
+            guarded_rec.failed_reason
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_container_guard_cleans_up_leaked_containers_and_fails_records() {
+        use crate::container_pod::tests::run_test_with_fake_podman_on_path;
+
+        const CHILD_ENV: &str = "GF_TEST_COMPARE_CONTAINER_GUARD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            run_compare_container_guard_child();
+            return;
+        }
+
+        let calls = run_test_with_fake_podman_on_path(
+            "compare::tests::compare_container_guard_cleans_up_leaked_containers_and_fails_records",
+            (CHILD_ENV, "1"),
+            &["cid-cmp-1"],
+            "pod-cmp-1",
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|line| line == "rm -f --volumes -t 0 cid-cmp-1"),
+            "compare must force-remove leaked containers with --volumes; calls={calls:?}"
+        );
+        assert!(
+            calls.iter().any(|line| line == "pod rm -f -t 0 pod-cmp-1"),
+            "compare must force-remove leaked pods; calls={calls:?}"
+        );
+    }
+
+    #[test]
+    fn w8_first_party_arms_and_stock_headful_chrome_resolve_and_cohort_declares_w8() {
+        let ws = default_workspace_root();
+        let all = discover_competitors(&default_registry_dir(&ws), &ws).expect("discover");
+
+        // Explicit W8 first-party arms + stock-headful-chrome must resolve against real registry.
+        let matched = filter_competitors(
+            all.clone(),
+            CampaignTier::Full,
+            &[
+                "collie-stealth-engine".to_owned(),
+                "foxhound-identified".to_owned(),
+                "stock-headful-chrome".to_owned(),
+            ],
+        );
+        let names: BTreeSet<&str> = matched.iter().map(|c| c.manifest.name.as_str()).collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["collie", "foxhound", "playwright"]),
+            "W8 arm aliases must map to their underlying manifests"
+        );
+
+        // lightpanda and firecrawl must explicitly declare [scenarios.w8-antibot].
+        for slug in ["lightpanda", "firecrawl"] {
+            let comp = all
+                .iter()
+                .find(|c| c.manifest.name == slug)
+                .unwrap_or_else(|| panic!("missing competitor `{slug}`"));
+            assert!(
+                comp.manifest
+                    .scenarios
+                    .contains_key(crate::antibot_w8::W8_SCENARIO_NAME),
+                "`{slug}` must declare `[scenarios.w8-antibot]` in competitor.toml"
+            );
+        }
+    }
+
+    #[test]
+    fn timed_out_cold_trial_with_ok_json_never_passes_oracle_or_same_work() {
+        let ws = default_workspace_root();
+        let all = discover_competitors(&default_registry_dir(&ws), &ws).expect("discover");
+        let comp = all
+            .into_iter()
+            .find(|c| c.manifest.name == "collie")
+            .expect("collie manifest");
+        let plan = crate::antibot_w8::rung1_core_browser_tasks();
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            crate::witness::antibot_w8::W8_PLAN_SPEC_KEY.to_owned(),
+            serde_json::to_value(&plan).expect("serialize plan"),
+        );
+        let spec = AdapterTrialSpec {
+            scenario: crate::antibot_w8::W8_SCENARIO_NAME.to_owned(),
+            seed_url: "http://2.access.test:18080/probe".to_owned(),
+            proving_ground_addr: "127.0.0.1:18080".to_owned(),
+            expected_pages: 3,
+            concurrency: 1,
+            compile_axis: CompileAxis::Peak,
+            guarantee_axis: GuaranteeAxis::Default,
+            profile_name: "peak-default".to_owned(),
+            respect_robots: false,
+            render_js: true,
+            extract_main_content: false,
+            timeout_ms: 1000,
+            extra,
+        };
+        let items: Vec<crate::adapter::AdapterItem> = plan
+            .iter()
+            .map(|t| {
+                let mut fields = BTreeMap::new();
+                fields.insert("task_id".to_owned(), serde_json::json!(t.task_id));
+                crate::adapter::AdapterItem {
+                    url: format!("http://{}:18080{}", t.host, t.path),
+                    status: 200,
+                    title: Some(t.task_id.clone()),
+                    main_text: None,
+                    format: None,
+                    fields: Some(fields),
+                    script_marker: None,
+                    rendered_page: None,
+                    bytes: 64,
+                }
+            })
+            .collect();
+        let mut answers = BTreeMap::new();
+        for t in &plan {
+            answers.insert(
+                t.task_id.clone(),
+                serde_json::json!({ "task": t.task_id, "outcome": "verified", "findings": [] }),
+            );
+        }
+        let exec = AdapterTrialExecution {
+            lifecycle: LifecycleKind::Cold,
+            termination: RunTermination::TimedOut,
+            usage: crate::types::ProcessTreeUsage {
+                wall_seconds: 1.0,
+                ..crate::types::ProcessTreeUsage::default()
+            },
+            surviving_children: 0,
+            output: Some(AdapterTrialOutput {
+                ok: true,
+                pages_fetched: 3,
+                browser_launched: true,
+                elapsed_ms: 1000.0,
+                items,
+                error: None,
+                collie_actions: None,
+                handler_calls: None,
+                handled_mode: None,
+                delivery_timing: None,
+                rendered_lifetime: None,
+                container_pod: None,
+            }),
+            diagnostic: Some("timed out".to_owned()),
+        };
+        let results = evaluate_scenario_witnesses(
+            "collie-stealth-engine",
+            crate::antibot_w8::W8_SCENARIO_NAME,
+            &spec,
+            &exec,
+            None,
+            None,
+            Some(&answers),
+        );
+        assert!(
+            !results.oracle_ok,
+            "timed-out cold trial with ok=true out.json must never set oracle_ok=true"
+        );
+        assert!(
+            !results.same_work_ok,
+            "timed-out cold trial with ok=true out.json must never set same_work_ok=true"
+        );
+        let _ = comp;
     }
 }

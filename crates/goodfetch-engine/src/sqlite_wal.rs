@@ -5,8 +5,8 @@
 //! rather than wait on the busy timeout, which would risk a deadlock. So
 //! engines opening a new file at once wait here for each other's switch,
 //! up to the file's own busy timeout. Its calls block: callers run them
-//! under their owner's blocking policy. Only `sqlite_store`, which opens
-//! every store's file, calls it.
+//! under their owner's blocking policy. `sqlite_store` and sidecar SQLite
+//! stores (such as the partitioned-crawl forwarder outbox) call it.
 
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ use rusqlite::Connection;
 /// # Errors
 ///
 /// SQLite's error, `SQLITE_BUSY` once `timeout` passed.
-pub(crate) fn enter(connection: &Connection, timeout: Duration) -> rusqlite::Result<()> {
+pub fn enter(connection: &Connection, timeout: Duration) -> rusqlite::Result<()> {
     let pause = crate::waits::wal_switch_pause(timeout);
     let mut waited = Duration::ZERO;
     loop {

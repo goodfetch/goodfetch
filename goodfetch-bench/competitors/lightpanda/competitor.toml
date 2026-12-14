@@ -1,0 +1,91 @@
+name = "lightpanda"
+display_name = "Lightpanda"
+ecosystem = "http"
+tier = "full"
+version = "1.0.9-rc1"
+lockfile = "stdlib"
+license = "AGPL-3.0-only"
+homepage = "https://github.com/lightpanda-io/browser"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["python3", "{dir}/adapter.py"]
+windows = ["python", "{dir}/adapter.py"]
+
+[profiles.base_default]
+allocator = "zig-gpa"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Unmodified upstream Lightpanda container image (AGPL-3.0-only) driven out-of-process over loopback HTTP/CDP with telemetry disabled."
+
+[profiles.base_matched]
+allocator = "zig-gpa"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Unmodified upstream Lightpanda container image (AGPL-3.0-only) with matched viewport and Proving ground forward-proxy resolution."
+
+[profiles.peak_default]
+allocator = "zig-gpa"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Unmodified upstream Lightpanda container image with native defaults."
+
+[profiles.peak_matched]
+allocator = "zig-gpa"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Unmodified upstream Lightpanda container image tuned for matched guarantees."
+
+[container]
+deployment_shape = "single-container-cdp"
+executable = "lightpanda"
+image = "docker.io/lightpanda/browser@sha256:e248b793d605a6e4e155b9dbb178574f285e413f87f277b9c44c6a5227582b5b"
+image_digest = "sha256:e248b793d605a6e4e155b9dbb178574f285e413f87f277b9c44c6a5227582b5b"
+unavailable_hosted_features = [
+    "lightpanda-cloud-hosted-api",
+    "lightpanda-enterprise-multi-context-sandboxing",
+]
+
+[container.effective_options]
+LIGHTPANDA_DISABLE_TELEMETRY = "true"
+cdp_host = "127.0.0.1"
+disable_metrics = "true"
+
+[[container.services]]
+name = "lightpanda"
+role = "primary"
+image = "docker.io/lightpanda/browser@sha256:e248b793d605a6e4e155b9dbb178574f285e413f87f277b9c44c6a5227582b5b"
+image_digest = "sha256:e248b793d605a6e4e155b9dbb178574f285e413f87f277b9c44c6a5227582b5b"
+executable = "lightpanda"
+required = true
+
+[container.services.effective_options]
+LIGHTPANDA_DISABLE_TELEMETRY = "true"
+disable_metrics = "true"
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Lightpanda is a headless JavaScript browser over CDP, not a non-browser static HTTP crawler."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Lightpanda does not ship a multi-domain crawler frontier; only browser/rendered CDP cells apply."
+
+[scenarios.w8-antibot]
+supported = false
+not_supported_reason = "Unmodified upstream Lightpanda container adapter exposes single-page CDP rendering only and does not implement the W8 Proving ground detector/challenge protocol."

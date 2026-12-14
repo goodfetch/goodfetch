@@ -1,0 +1,63 @@
+name = "patchright"
+display_name = "Patchright"
+ecosystem = "python"
+tier = "full"
+version = "1.64.4"
+lockfile = "uv.lock"
+license = "Apache-2.0"
+homepage = "https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["uv", "sync", "--locked", "--project", "{dir}"]
+
+[run_cmd]
+default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+
+[profiles.base_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Patchright 1.64.4 stealth-patched Playwright Chromium runtime on canonical CHROME_BIN with native defaults."
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Patchright 1.64.4 stealth-patched Playwright Chromium runtime on canonical CHROME_BIN with matched viewport and sandbox."
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Patchright 1.64.4 stealth-patched Playwright Chromium runtime with native defaults."
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Patchright 1.64.4 stealth-patched Playwright Chromium runtime tuned for matched guarantees."
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.w8-antibot]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Patchright is a stealth Chromium browser automation driver, not a static HTTP crawler."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Patchright has no built-in multi-domain crawler frontier or robots.txt engine."

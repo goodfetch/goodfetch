@@ -12,21 +12,23 @@ use std::time::Duration;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::checkpoint::{RunBinding, SESSION_BOUND_TO_MACHINE};
 use goodfetch_protocol::group::{
-    GROUP_RUN_INDEX_LIST_ASSIGNED, LeadEpoch, PEER_PROTOCOL_VERSION,
-    PeerRunIndexListAssignedParams, PeerRunIndexListAssignedResult, PeerRunIndexReportParams,
-    PeerRunIndexReportResult, RUN_INDEX_REPORT,
+    GROUP_LEAD_UNREACHABLE, GROUP_MEMBER_UNREACHABLE, GROUP_RUN_INDEX_LIST_ASSIGNED, LeadEpoch,
+    PEER_PROTOCOL_VERSION, PeerRunIndexListAssignedParams, PeerRunIndexListAssignedResult,
+    PeerRunIndexReportParams, PeerRunIndexReportResult, PlacementRequest, RUN_INDEX_REPORT,
 };
 use goodfetch_protocol::run::{Lifecycle, Presence, RunId, RunIndexRow, RunKind, RunOwner, Tags};
 use goodfetch_test_support::TestEnv;
 
 use super::super::loopback::{self, clock_at, identity, now};
 use super::super::{PeerServices, ask_lead};
-use super::{adopt_runs, prepare_checkpoint};
+use super::{KeptAdoptPeerClient, adopt_runs, place_for_adopt, prepare_checkpoint};
+use crate::engine_context::AdoptPeerClient as _;
 use crate::group::store;
 use crate::home::Home;
 use crate::run_index::RunIndex;
 use crate::run_state::{RunState, RunStateOptions};
 use crate::tasks::{BlockingPolicy, TaskOwner};
+use crate::transport::listen_peer;
 use crate::user_store::UserStore;
 
 fn row_for(run_id: &str, owner: &str, lifecycle: Lifecycle) -> RunIndexRow {
@@ -245,5 +247,145 @@ fn adopt_runs_refuses_machine_bound_run_with_session_bound_to_machine() {
         .await
         .expect_err("machine-bound run must be refused by runs adopt");
         assert_eq!(err.code(), SESSION_BOUND_TO_MACHINE.name);
+    });
+}
+
+async fn dead_peer_address() -> String {
+    let listener = listen_peer("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_address().unwrap().to_string();
+    drop(listener);
+    addr
+}
+
+fn assert_unreachable(
+    err: &crate::call_error::CallError,
+    expected_code: &str,
+    expected_prefix: &str,
+    context: &str,
+) {
+    assert_eq!(err.code(), expected_code, "unexpected {context} error code");
+    assert!(
+        err.message().starts_with(expected_prefix),
+        "unexpected {context} error: {}",
+        err.message()
+    );
+}
+
+async fn seed_adopter_home(kept: &crate::group::identity::KeptIdentity) -> TestEnv {
+    let adopter_env = TestEnv::new();
+    let adopter_home = Home::new(adopter_env.home().to_owned());
+    let adopter_store_path = adopter_home
+        .per_major(&identity().product_version)
+        .join(store::STORE.file());
+    std::fs::create_dir_all(adopter_store_path.parent().unwrap()).unwrap();
+    let adopter_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let adopter_store = UserStore::open(
+        adopter_store_path,
+        &store::STORE,
+        None,
+        Arc::clone(&adopter_owner),
+    );
+    assert!(
+        store::joined(&adopter_store, kept.clone(), LeadEpoch::new(1))
+            .await
+            .unwrap()
+    );
+    drop(adopter_store);
+    adopter_owner.wait().await;
+    adopter_env
+}
+
+/// Offline `runs adopt` dials keep `group_lead_unreachable` + Lead Daemon prose
+/// for Lead Daemon RPCs (`adopt_runs` lookup, `place_for_adopt`, and
+/// `KeptAdoptPeerClient::call_lead_extension`) while `call_member_extension`
+/// emits `group_member_unreachable` + Group member prose for non-Lead dials.
+#[test]
+fn adopt_peer_dials_distinguish_lead_daemon_and_group_member_unreachable() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = clock_at(now());
+        let lead = loopback::lead(clock, now() + Duration::from_hours(12)).await;
+        let dead_lead_addr = dead_peer_address().await;
+        let dead_member_addr = dead_peer_address().await;
+
+        let (mut kept_b, cert_b) = lead.member("worker-b", now() + Duration::from_hours(12));
+        lead.admit("worker-b", cert_b).await;
+        kept_b.lead_address = dead_lead_addr.clone();
+        let adopter_env = seed_adopter_home(&kept_b).await;
+
+        let timeout = crate::waits::Waits::catalog_defaults().peer_opening_timeout;
+        let client = KeptAdoptPeerClient {
+            kept: kept_b.clone(),
+            identity: identity(),
+            clock,
+            opening_timeout: timeout,
+            lead_epoch: LeadEpoch::new(1),
+        };
+        let lead_prefix = format!("No Lead Daemon answered at `{dead_lead_addr}`:");
+        let member_prefix = format!("No Group member answered at `{dead_member_addr}`:");
+
+        let lead_ext_err = client
+            .call_lead_extension("ext.lead".to_owned(), serde_json::json!({}))
+            .await
+            .expect_err("call_lead_extension to unreachable Lead must fail");
+        assert_unreachable(
+            &lead_ext_err,
+            GROUP_LEAD_UNREACHABLE.name,
+            &lead_prefix,
+            "call_lead_extension",
+        );
+
+        let member_ext_err = client
+            .call_member_extension(
+                "worker-a".to_owned(),
+                dead_member_addr,
+                "ext.member".to_owned(),
+                serde_json::json!({}),
+            )
+            .await
+            .expect_err("call_member_extension to unreachable member must fail");
+        assert_unreachable(
+            &member_ext_err,
+            GROUP_MEMBER_UNREACHABLE.name,
+            &member_prefix,
+            "call_member_extension",
+        );
+
+        let place_err = place_for_adopt(
+            &kept_b,
+            &identity(),
+            (clock, timeout),
+            LeadEpoch::new(1),
+            PlacementRequest {
+                receiving_member: "worker-b".to_owned(),
+                ..PlacementRequest::default()
+            },
+        )
+        .await
+        .expect_err("place_for_adopt to unreachable Lead must fail");
+        assert_unreachable(
+            &place_err,
+            GROUP_LEAD_UNREACHABLE.name,
+            &lead_prefix,
+            "place_for_adopt",
+        );
+
+        let kept_vol = TestEnv::new();
+        let adoptable_folder =
+            create_run_state_folder(&kept_vol, "run-adopt-offline-lead", None).await;
+        let adopt_err = adopt_runs(
+            &Home::new(adopter_env.home().to_owned()),
+            &identity(),
+            clock,
+            &[adoptable_folder],
+            Some("worker-a"),
+        )
+        .await
+        .expect_err("adopt_runs lookup against unreachable Lead must fail");
+        assert_unreachable(
+            &adopt_err,
+            GROUP_LEAD_UNREACHABLE.name,
+            &lead_prefix,
+            "adopt_runs",
+        );
     });
 }

@@ -14,6 +14,20 @@
 //! Size: one concern, the Layer 2 HTML extraction corpus loader, token F1 and
 //! ROUGE-LSum scorer, Pareto frontier computation, and real extractor driver.
 
+mod datasets;
+
+pub use datasets::{
+    ARTICLE_HOST, DatasetExclusionNote, DatasetLicenseManifest, LicenseExclusionReason,
+    MIN_ARTICLE_PARAGRAPH_COVERAGE, MIN_PARAGRAPH_TOKEN_RECALL, MultiParagraphOracleReport,
+    MultiParagraphPageVerdict, PROVING_GROUND_ARTICLES_DATASET_ID,
+    PROVING_GROUND_CORPUS_DATASET_ID, SpdxGateDecision, WCXB_DATASET_ID, WEBMAINBENCH_DATASET_ID,
+    WcxbCandidate, approved_osi_dataset_licenses, gate_optional_wcxb_ingestion,
+    load_dataset_license_manifest, load_proving_ground_article_corpus, load_webmainbench_corpus,
+    proving_ground_dataset_manifest, score_webmainbench_page, split_markdown_paragraphs,
+    verify_dataset_license_manifest, verify_multi_paragraph_dataset,
+    verify_spdx_expression_osi_commercial,
+};
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -78,6 +92,13 @@ pub struct ExtractionCorpusPage {
     /// Ground-truth boilerplate snippets that should be excluded from main content.
     #[serde(default)]
     pub boilerplate: Vec<String>,
+    /// Origin dataset identifier (for example `proving-ground-corpus`, `proving-ground-articles`, `webmainbench`).
+    #[serde(default = "default_page_dataset")]
+    pub dataset: String,
+}
+
+fn default_page_dataset() -> String {
+    PROVING_GROUND_CORPUS_DATASET_ID.to_owned()
 }
 
 /// Real extraction paths evaluated on the corpus.
@@ -142,18 +163,30 @@ pub struct PageQualityScore {
     pub pred_tokens: u64,
     /// Total tokens in ground-truth main content.
     pub gold_tokens: u64,
+    /// Number of non-empty gold paragraphs/blocks evaluated.
+    #[serde(default)]
+    pub gold_paragraphs: u64,
+    /// Number of gold paragraphs whose token recall meets [`MIN_PARAGRAPH_TOKEN_RECALL`].
+    #[serde(default)]
+    pub covered_paragraphs: u64,
+    /// Fraction of gold paragraphs covered (`covered_paragraphs / gold_paragraphs`).
+    #[serde(default)]
+    pub paragraph_coverage: f64,
 }
 
 impl PageQualityScore {
-    /// Returns whether this page score satisfies the Layer 3 full-body
+    /// Returns whether this page score satisfies the multi-paragraph
     /// extraction oracle thresholds (`gold_tokens > 0`,
-    /// `recall >= MIN_ARTICLE_EXTRACTION_RECALL`, and
-    /// `f1 >= MIN_ARTICLE_EXTRACTION_F1`).
+    /// `recall >= MIN_ARTICLE_EXTRACTION_RECALL`,
+    /// `f1 >= MIN_ARTICLE_EXTRACTION_F1`, and for multi-paragraph pages
+    /// `paragraph_coverage >= MIN_ARTICLE_PARAGRAPH_COVERAGE`).
     #[must_use]
     pub fn meets_article_oracle(&self) -> bool {
         self.gold_tokens > 0
             && self.recall >= MIN_ARTICLE_EXTRACTION_RECALL
             && self.f1 >= MIN_ARTICLE_EXTRACTION_F1
+            && (self.gold_paragraphs <= 1
+                || self.paragraph_coverage >= MIN_ARTICLE_PARAGRAPH_COVERAGE)
     }
 }
 
@@ -245,6 +278,12 @@ pub struct ExtractionReport {
     pub evaluations: Vec<ExtractorEvaluation>,
     /// Extractor identifiers lying on the non-dominated speed–quality Pareto frontier.
     pub pareto_frontier: Vec<String>,
+    /// Verified OSI license manifests for every ingested extraction dataset (`#4673`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingested_datasets: Vec<DatasetLicenseManifest>,
+    /// Recorded exclusion notes for optional datasets (such as non-OSI/NC `WCXB`) skipped before download/vendoring (`#4673`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_datasets: Vec<DatasetExclusionNote>,
 }
 
 impl ExtractionReport {
@@ -275,6 +314,28 @@ impl ExtractionReport {
                 mark,
             );
         }
+        if !self.ingested_datasets.is_empty() {
+            out.push_str("\n## Ingested Extraction Datasets (Verified OSI Allowlist)\n\n");
+            for ds in &self.ingested_datasets {
+                let _ = writeln!(
+                    out,
+                    "- `{}`: `{}` (version `{}`)",
+                    ds.dataset_id, ds.spdx_license, ds.version
+                );
+            }
+        }
+        if !self.excluded_datasets.is_empty() {
+            out.push_str("\n## Excluded Optional Datasets (SPDX Gate)\n\n");
+            for note in &self.excluded_datasets {
+                let _ = writeln!(
+                    out,
+                    "- `{}` (declared `{}`): {}",
+                    note.dataset_id,
+                    note.declared_spdx.as_deref().unwrap_or("missing"),
+                    note.detail
+                );
+            }
+        }
         out
     }
 }
@@ -288,6 +349,12 @@ pub struct ExtractionRequest {
     pub pages_per_template: u64,
     /// Optional out-of-Git local open-license corpus directory.
     pub local_corpus: Option<PathBuf>,
+    /// Optional `WebMainBench` (`Apache-2.0`) dataset directory or `.jsonl` file (`#4673`).
+    pub webmainbench: Option<PathBuf>,
+    /// Optional `WCXB` license manifest or directory gated on SPDX OSI verification prior to download/vendoring (`#4673`).
+    pub wcxb_manifest: Option<PathBuf>,
+    /// Include Proving ground `article.localhost` `answer.paragraphs` multi-paragraph gold pages alongside `corpus.localhost`.
+    pub include_article_paragraphs: bool,
     /// Optional path to an already built `goodfetch-proving-ground` binary.
     pub proving_ground_bin: Option<PathBuf>,
     /// Optional address of an already running `goodfetch-proving-ground` server.
@@ -316,6 +383,9 @@ impl Default for ExtractionRequest {
             seed: DEFAULT_CORPUS_SEED,
             pages_per_template: DEFAULT_PAGES_PER_TEMPLATE,
             local_corpus: None,
+            webmainbench: None,
+            wcxb_manifest: None,
+            include_article_paragraphs: true,
             proving_ground_bin: None,
             proving_ground_addr: None,
             include_naive_baseline: false,
@@ -358,10 +428,17 @@ pub(crate) fn run_extraction_with_backend_locked(
     lock_already_held: bool,
 ) -> Result<ExtractionReport, MicroError> {
     if request.local_corpus.is_none()
+        && request.webmainbench.is_none()
         && (request.pages_per_template == 0 || request.pages_per_template > 1000)
     {
         return Err(MicroError::InvalidArgument(format!(
             "--pages must be in 1..=1000, got {}",
+            request.pages_per_template
+        )));
+    }
+    if request.pages_per_template > 1000 {
+        return Err(MicroError::InvalidArgument(format!(
+            "--pages must be in 0..=1000, got {}",
             request.pages_per_template
         )));
     }
@@ -383,40 +460,138 @@ pub(crate) fn run_extraction_with_backend_locked(
         backend,
     )?;
 
-    let (corpus_source, seed, pages_per_template, pages) =
-        if let Some(dir) = request.local_corpus.as_deref() {
-            let pages = load_local_corpus(dir)?;
-            (format!("local-corpus:{}", dir.display()), None, None, pages)
-        } else {
-            let handle = match request.proving_ground_addr {
-                Some(addr) => ProvingGroundHandle::connect(addr),
-                None => {
-                    ProvingGroundHandle::start(request.seed, request.proving_ground_bin.as_deref())?
-                }
-            };
-            let pages = load_proving_ground_corpus(&handle, request.pages_per_template)?;
-            (
-                format!("proving-ground:{CORPUS_HOST}"),
-                Some(request.seed),
-                Some(request.pages_per_template),
-                pages,
-            )
-        };
+    let loaded = load_extraction_datasets(request)?;
 
     let mut extractors = ExtractorKind::default_suite().to_vec();
     if request.include_naive_baseline {
         extractors.push(ExtractorKind::NaiveMainSelector);
     }
 
-    let mut report = evaluate_corpus(corpus_source, seed, pages_per_template, &pages, &extractors)?;
+    let mut report = evaluate_corpus(
+        loaded.corpus_source,
+        loaded.seed,
+        loaded.pages_per_template,
+        &loaded.pages,
+        &extractors,
+    )?;
     report.publishable = session.host_identity.is_publishable();
     report.host_identity = Some(session.host_identity);
     report.execution_class = Some(request.execution_class);
     report.host_warnings = session.host_warnings;
+    report.ingested_datasets = loaded.ingested_datasets;
+    report.excluded_datasets = loaded.excluded_datasets;
 
     write_pretty_json(request.json_out.as_deref(), &report, "ExtractionReport")?;
 
     Ok(report)
+}
+
+struct LoadedExtractionDatasets {
+    corpus_source: String,
+    seed: Option<u64>,
+    pages_per_template: Option<u64>,
+    pages: Vec<ExtractionCorpusPage>,
+    ingested_datasets: Vec<DatasetLicenseManifest>,
+    excluded_datasets: Vec<DatasetExclusionNote>,
+}
+
+fn load_extraction_datasets(
+    request: &ExtractionRequest,
+) -> Result<LoadedExtractionDatasets, MicroError> {
+    let mut ingested_datasets: Vec<DatasetLicenseManifest> = Vec::new();
+    let mut excluded_datasets: Vec<DatasetExclusionNote> = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    let mut pages: Vec<ExtractionCorpusPage> = Vec::new();
+    let mut seed: Option<u64> = None;
+    let mut pages_per_template: Option<u64> = None;
+
+    // 1. Optional WCXB ingestion is gated strictly on SPDX OSI verification BEFORE
+    //    any download, vendoring, or payload file read (#4673).
+    if let Some(wcxb_path) = request.wcxb_manifest.as_deref() {
+        match gate_optional_wcxb_ingestion(&WcxbCandidate::Path(wcxb_path.to_path_buf())) {
+            SpdxGateDecision::Excluded(note) => {
+                excluded_datasets.push(note);
+            }
+            SpdxGateDecision::Approved(manifest) => {
+                if wcxb_path.is_dir() {
+                    let (_, wcxb_pages) = load_webmainbench_corpus(wcxb_path)?;
+                    pages.extend(wcxb_pages);
+                    sources.push(format!("wcxb:{}", wcxb_path.display()));
+                }
+                ingested_datasets.push(manifest);
+            }
+        }
+    }
+
+    // 2. Local open-license corpus hook (verify license manifest if present).
+    if let Some(dir) = request.local_corpus.as_deref() {
+        if let Some(manifest_path) = datasets::resolve_license_manifest_path(dir) {
+            let manifest = load_dataset_license_manifest(&manifest_path)?;
+            if let Err(exclusion) = verify_dataset_license_manifest(&manifest) {
+                return Err(MicroError::InvalidArgument(format!(
+                    "refusing to ingest local corpus `{}`: {}",
+                    dir.display(),
+                    exclusion.detail
+                )));
+            }
+            ingested_datasets.push(manifest);
+        }
+        pages.extend(load_local_corpus(dir)?);
+        sources.push(format!("local-corpus:{}", dir.display()));
+    } else if request.pages_per_template > 0 {
+        let handle = match request.proving_ground_addr {
+            Some(addr) => ProvingGroundHandle::connect(addr),
+            None => {
+                ProvingGroundHandle::start(request.seed, request.proving_ground_bin.as_deref())?
+            }
+        };
+        pages.extend(load_proving_ground_corpus(
+            &handle,
+            request.pages_per_template,
+        )?);
+        ingested_datasets.push(proving_ground_dataset_manifest(
+            PROVING_GROUND_CORPUS_DATASET_ID,
+        ));
+        sources.push(format!("proving-ground:{CORPUS_HOST}"));
+        if request.include_article_paragraphs {
+            pages.extend(load_proving_ground_article_corpus(
+                &handle,
+                request.pages_per_template,
+            )?);
+            ingested_datasets.push(proving_ground_dataset_manifest(
+                PROVING_GROUND_ARTICLES_DATASET_ID,
+            ));
+            sources.push(format!("proving-ground:{ARTICLE_HOST}"));
+        }
+        seed = Some(request.seed);
+        pages_per_template = Some(request.pages_per_template);
+    }
+
+    // 3. WebMainBench (Apache-2.0) multi-paragraph gold corpus (#4673).
+    if let Some(wmb_path) = request.webmainbench.as_deref() {
+        let (manifest, wmb_pages) = load_webmainbench_corpus(wmb_path)?;
+        ingested_datasets.push(manifest);
+        pages.extend(wmb_pages);
+        sources.push(format!("webmainbench:{}", wmb_path.display()));
+    }
+
+    for ds in &ingested_datasets {
+        if let Err(exclusion) = verify_dataset_license_manifest(ds) {
+            return Err(MicroError::InvalidArgument(format!(
+                "ingested dataset `{}` failed OSI license allowlist verification: {}",
+                exclusion.dataset_id, exclusion.detail
+            )));
+        }
+    }
+
+    Ok(LoadedExtractionDatasets {
+        corpus_source: sources.join("+"),
+        seed,
+        pages_per_template,
+        pages,
+        ingested_datasets,
+        excluded_datasets,
+    })
 }
 
 /// Loads the deterministic 5-template extraction corpus and its seed-derived
@@ -451,6 +626,7 @@ pub fn load_proving_ground_corpus(
             html,
             blocks: answer.blocks,
             boilerplate: answer.boilerplate,
+            dataset: PROVING_GROUND_CORPUS_DATASET_ID.to_owned(),
         })
         .collect();
     Ok(pages)
@@ -565,6 +741,7 @@ fn load_local_manifest(
             html,
             blocks,
             boilerplate: entry.boilerplate,
+            dataset: "local-corpus".to_owned(),
         });
     }
     Ok(pages)
@@ -630,6 +807,7 @@ fn load_local_paired_files(dir: &Path) -> Result<Vec<ExtractionCorpusPage>, Micr
                 html,
                 blocks,
                 boilerplate: sidecar.boilerplate,
+                dataset: "local-corpus".to_owned(),
             });
         } else if txt_path.is_file() {
             let main_text =
@@ -645,6 +823,7 @@ fn load_local_paired_files(dir: &Path) -> Result<Vec<ExtractionCorpusPage>, Micr
                 html,
                 blocks,
                 boilerplate: Vec::new(),
+                dataset: "local-corpus".to_owned(),
             });
         } else {
             return Err(MicroError::InvalidArgument(format!(
@@ -734,6 +913,8 @@ pub fn evaluate_corpus(
         templates,
         evaluations,
         pareto_frontier,
+        ingested_datasets: Vec::new(),
+        excluded_datasets: Vec::new(),
     })
 }
 
@@ -1108,6 +1289,8 @@ pub fn score_page(predicted_text: &str, gold_blocks: &[CorpusBlock]) -> PageQual
         .filter(|toks| !toks.is_empty())
         .collect();
     let rouge_lsum = compute_rouge_lsum(&gold_sentences, &pred_sentences);
+    let (gold_paragraphs, covered_paragraphs, paragraph_coverage) =
+        compute_paragraph_coverage(&pred_tokens_vec, gold_blocks);
 
     PageQualityScore {
         precision,
@@ -1117,14 +1300,62 @@ pub fn score_page(predicted_text: &str, gold_blocks: &[CorpusBlock]) -> PageQual
         matched_tokens: matched,
         pred_tokens: pred_count,
         gold_tokens: gold_count,
+        gold_paragraphs,
+        covered_paragraphs,
+        paragraph_coverage,
     }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "paragraph and token counts per page fit well within f64 mantissa"
+)]
+fn compute_paragraph_coverage(
+    pred_tokens: &[String],
+    gold_blocks: &[CorpusBlock],
+) -> (u64, u64, f64) {
+    let mut pred_counts: BTreeMap<&str, u64> = BTreeMap::new();
+    for tok in pred_tokens {
+        *pred_counts.entry(tok.as_str()).or_insert(0) += 1;
+    }
+
+    let mut gold_paragraphs = 0u64;
+    let mut covered_paragraphs = 0u64;
+    for block in gold_blocks {
+        let block_tokens = tokenize(&block.text);
+        if block_tokens.is_empty() {
+            continue;
+        }
+        gold_paragraphs = gold_paragraphs.saturating_add(1);
+        let mut remaining = pred_counts.clone();
+        let mut block_matched = 0u64;
+        for tok in &block_tokens {
+            if let Some(count) = remaining.get_mut(tok.as_str())
+                && *count > 0
+            {
+                *count -= 1;
+                block_matched = block_matched.saturating_add(1);
+            }
+        }
+        let block_recall = block_matched as f64 / block_tokens.len() as f64;
+        if block_recall >= MIN_PARAGRAPH_TOKEN_RECALL {
+            covered_paragraphs = covered_paragraphs.saturating_add(1);
+        }
+    }
+
+    let coverage = if gold_paragraphs == 0 {
+        0.0
+    } else {
+        covered_paragraphs as f64 / gold_paragraphs as f64
+    };
+    (gold_paragraphs, covered_paragraphs, coverage)
 }
 
 #[expect(
     clippy::cast_precision_loss,
     reason = "token counts per page/corpus fit well within f64 mantissa"
 )]
-fn precision_recall_f1(matched: u64, pred: u64, gold: u64) -> (f64, f64, f64) {
+pub(crate) fn precision_recall_f1(matched: u64, pred: u64, gold: u64) -> (f64, f64, f64) {
     if pred == 0 && gold == 0 {
         return (1.0, 1.0, 1.0);
     }

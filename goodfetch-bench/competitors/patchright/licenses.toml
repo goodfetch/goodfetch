@@ -1,0 +1,11 @@
+# License exceptions for the isolated Patchright competitor side
+# (`patchright==1.64.4`, Apache-2.0; spec #4667, ticket #4671).
+# Every other package in `uv.lock` satisfies ADR 0018's allowlist directly.
+# This side runs only on the benchmark host and never ships in a Product.
+
+[[package]]
+ecosystem = "python"
+name = "greenlet"
+version = "3.5.6"
+license = "MIT AND PSF-2.0"
+reason = "stated as `MIT AND PSF-2.0` (LICENSE and LICENSE.PSF); PSF-2.0 is permissive, and the isolated competitor side never ships"

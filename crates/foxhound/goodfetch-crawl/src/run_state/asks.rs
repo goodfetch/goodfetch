@@ -147,6 +147,7 @@ pub(crate) enum PartitionCommand {
     /// an emptied Partition finishes cleanly (#4475).
     FinishDrained {
         domain_key: String,
+        preserve_held_incoming: bool,
         answer: oneshot::Sender<Result<(), StateError>>,
     },
     /// Seals the open Run-state batch and lists every distinct domain key known
@@ -155,6 +156,14 @@ pub(crate) enum PartitionCommand {
     /// discovered or unsealed domains (ADRs 0054 and 0142).
     SealAndListDomains {
         answer: oneshot::Sender<Result<Vec<String>, StateError>>,
+    },
+    /// Admits forwarded seeds on the delivery loop only when none of their
+    /// domains are fenced (`held_incoming`, `draining_out`, or in
+    /// `pending_drains`), refusing fenced domains with retryable `RUN_BUSY`
+    /// (ADR 0054, #4478).
+    AdmitForwarded {
+        seeds: Vec<Seed>,
+        answer: oneshot::Sender<Result<Result<usize, CallError>, StateError>>,
     },
 }
 
@@ -544,11 +553,16 @@ impl Asking {
     /// Removes post-ack drained `domain_key` from `Admission` and in-memory
     /// pending caches, applies its tally delta, and wakes the delivery loop
     /// (#4475).
-    pub(crate) async fn finish_drained_domain(&self, domain_key: String) -> Result<(), StateError> {
+    pub(crate) async fn finish_drained_domain(
+        &self,
+        domain_key: String,
+        preserve_held_incoming: bool,
+    ) -> Result<(), StateError> {
         let (answer, answered) = oneshot::channel();
         self.mailbox
             .send(Message::Partition(PartitionCommand::FinishDrained {
                 domain_key,
+                preserve_held_incoming,
                 answer,
             }))
             .await
@@ -562,6 +576,24 @@ impl Asking {
         let (answer, answered) = oneshot::channel();
         self.mailbox
             .send(Message::Partition(PartitionCommand::SealAndListDomains {
+                answer,
+            }))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)?
+    }
+
+    /// Admits forwarded `seeds` through the delivery loop while refusing any
+    /// domain fenced as `held_incoming`, `draining_out`, or in `pending_drains`
+    /// with retryable `RUN_BUSY` (ADR 0054, #4478).
+    pub(crate) async fn admit_forwarded(
+        &self,
+        seeds: Vec<Seed>,
+    ) -> Result<Result<usize, CallError>, StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::Partition(PartitionCommand::AdmitForwarded {
+                seeds,
                 answer,
             }))
             .await

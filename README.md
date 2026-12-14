@@ -4,7 +4,7 @@ The repository of Goodfetch's two Products: Goodfetch Collie, for browser automa
 
 Collie drives Chromium-family browsers only for now (Chrome, Chromium, and Edge on a best-effort basis). Firefox and WebKit are planned and not built yet. Today the engine launches Chrome for Testing, or the distribution's Chromium where that build does not exist; it reaches another Chromium-family browser, Edge among them, only when you start it yourself and give its address as a Borrowed browser's `cdp_url`.
 
-The [`rnd/`](rnd/) folder holds R&D material kept for inspiration only: the original proposals, the plan, the proposed ADRs, the sourced research, the [lab](rnd/lab/README.md) that measured each choice, and the [R&D report](rnd/README.md), which compares the stack proposed before the tests with the stack recommended after them, along with the evidence and the questions still open. Nothing in it is an adopted decision.
+The [`rnd/`](rnd/) folder holds R&D material kept for inspiration only: the original proposals, the plan, the proposed ADRs, the [lab](rnd/lab/README.md) that measured each choice, and the [R&D report](rnd/README.md), which compares the stack proposed before the tests with the stack recommended after them, along with the evidence and the questions still open. Nothing in it is an adopted decision. The sourced research archive moved to the private repository `goodfetch/research` (#4594).
 
 `docs/` is reserved for the Products' final documentation. `docs/agents/` configures the engineering skills.
 

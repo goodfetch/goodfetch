@@ -2778,6 +2778,17 @@
       ]
     },
     {
+      "id": "error:group_member_unreachable",
+      "kind": "error",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:group_politeness_unshared",
       "kind": "error",
       "area": 3,
@@ -3315,6 +3326,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:partition_forward_incomplete",
+      "kind": "error",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },

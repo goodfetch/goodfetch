@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_conformance::{
@@ -28,7 +29,7 @@ use goodfetch_engine::pinned_download::Fetching;
 use goodfetch_engine::plugin_store::{PluginStore, StoreError};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::{BlockingPolicy, BlockingThreads, TaskOwner};
-use goodfetch_engine::{Identity, Requested};
+use goodfetch_engine::{Dependencies, Identity, Requested};
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::cli::{CommandError, CommandFailed};
@@ -160,6 +161,7 @@ fn url_file_name(url: &str, fallback: &str) -> String {
 /// Runs `plugin test` from the CLI.
 pub(super) fn run(
     options: Options,
+    dependencies: Dependencies,
     machine: &Machine<'_>,
     suites: PluginSuites,
     human: &Human,
@@ -187,7 +189,7 @@ pub(super) fn run(
         Ok(suite) => suite,
         Err((failure, message)) => return fail_protocol(failure, message, options.json, human),
     };
-    let prepared = match prepare_for_cli(settings, machine, options.json, human) {
+    let prepared = match prepare_for_cli(settings, machine, dependencies, options.json, human) {
         Ok(prepared) => prepared,
         Err(code) => return code,
     };
@@ -257,6 +259,7 @@ fn load_embedded_suite(
 fn prepare_for_cli(
     settings: &Resolved,
     machine: &Machine<'_>,
+    dependencies: Dependencies,
     json: bool,
     human: &Human,
 ) -> Result<PreparedProvingGround, ExitCode> {
@@ -266,7 +269,8 @@ fn prepare_for_cli(
         product_version: identity.product_version.clone(),
     };
     let pins = proving_ground_pins(&identity.product_version);
-    let owner = TaskOwner::root(BlockingPolicy::Threads);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let keys = super::carried_driver_slot(dependencies, Arc::clone(&owner));
     let blocking = owner.blocking_threads();
     let cache = BrowserCache::new(&machine.cache_location(), blocking.clone()).with_verify(
         VerifyMode::of(settings.get(&goodfetch_protocol::browser_cache::VERIFY)),
@@ -285,7 +289,7 @@ fn prepare_for_cli(
         })?;
     runtime
         .block_on(async {
-            let fetching = Fetching::of(settings, machine.clock, &owner).await;
+            let fetching = Fetching::of(settings, machine.clock, &owner, Some(&keys)).await;
             prepare_proving_ground(&cache, &blocking, &pins, &pinned_by, &fetching, now).await
         })
         .map_err(|error| output::fail(error.to_call_error().to_error_object(), None, json, human))

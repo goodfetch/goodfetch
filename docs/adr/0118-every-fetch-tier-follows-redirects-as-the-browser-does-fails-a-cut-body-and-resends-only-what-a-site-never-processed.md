@@ -249,3 +249,5 @@ These decisions set the requirements for [#4880](https://github.com/goodfetch/go
 The observing Run judges the delay when requested, using dispatch time for a handler-reported deadline. With backoff enabled the bound is the larger of its effective ceiling and `politeness.retry_after.max`. An excessive delay holds unsent work on that key until expiry. Other sharing Runs assess the remaining wait on admission. A redirect's requested wait stays local to its chain.
 
 Before retrying the original Crawl request, prove consumption of the allowance through the existing durable batch. If that cannot happen in time, keep the block with its reason. Never force a flush or replace an uncertain send after interruption. Recheck cancellation, deadline, retry budget, Limits and ordinary admission at every applicable hop. No redirect renews the allowance.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -21,8 +21,9 @@ use goodfetch_protocol::connection::{DaemonEndpoint, EngineInstance, Form, Surfa
 use goodfetch_protocol::events::EventsSubscribeParams;
 use goodfetch_protocol::governor::GovernorLevel;
 use goodfetch_protocol::group::{
-    GROUP_HEADROOM_REPORT, LeadEpoch, MemberCapabilities, MemberHeadroom, PEER_PROTOCOL_VERSION,
-    PeerHeadroomReportParams, PeerHeadroomReportResult, PlacementRequest, RUN_MOVED,
+    GROUP_HEADROOM_REPORT, GROUP_MEMBER_UNREACHABLE, LeadEpoch, MemberCapabilities, MemberHeadroom,
+    PEER_PROTOCOL_VERSION, PeerHeadroomReportParams, PeerHeadroomReportResult, PlacementRequest,
+    RUN_MOVED,
 };
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::live_view::{LiveViewEngineMessage, LiveViewScreen, LiveViewTier};
@@ -1080,6 +1081,115 @@ domains = ["example.com"]
 
         drop(member_a);
         owner.stop().await;
+        lead_owner.stop().await;
+    });
+}
+
+/// Dialing an unreachable non-Lead Group member across unary routing,
+/// `invoke_member_extension`, event-stream forwarding, and Live view peer relay
+/// emits `group_member_unreachable` with member-scoped prose rather than
+/// `group_lead_unreachable`.
+///
+/// Covers: error:group_member_unreachable
+#[test]
+fn unreachable_group_member_dials_emit_group_member_unreachable() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let member_a_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let member_a = spawn_member(
+            &lead,
+            "member-a",
+            clock,
+            PeerServices {
+                owner: Some(Arc::clone(&member_a_owner)),
+                ..PeerServices::default()
+            },
+        )
+        .await;
+
+        let listener = listen_peer("127.0.0.1:0").await.unwrap();
+        let dead_addr = listener.local_address().unwrap().to_string();
+        drop(listener);
+        let (_, dead_cert) = lead.member("dead-member", now() + Duration::from_hours(12));
+        lead.admit_at("dead-member", &dead_addr, dead_cert).await;
+
+        let run_id = RunId::parse("run-on-dead-member").unwrap();
+        lead_index
+            .write(index_row(run_id.as_str(), "dead-member"))
+            .await
+            .unwrap();
+
+        let expected_prefix = format!("No Group member answered at `{dead_addr}`:");
+        let assert_member_unreachable = |label: &str, err: crate::call_error::CallError| {
+            assert_eq!(
+                err.code(),
+                GROUP_MEMBER_UNREACHABLE.name,
+                "{label}: expected group_member_unreachable, got {err}"
+            );
+            assert!(err.retryable(), "{label}: error must be retryable");
+            assert!(
+                err.message().starts_with(&expected_prefix),
+                "{label}: expected message starting with `{expected_prefix}`, got `{}`",
+                err.message()
+            );
+        };
+
+        let call = sample_progress_call(
+            &run_id,
+            "00-11111111111111111111111111111111-2222222222222222-01",
+        );
+        let err = member_a
+            .peering
+            .route_unary_call(call, Some(run_id.clone()), None)
+            .await
+            .err()
+            .expect("route_unary_call to unreachable Group member must fail");
+        assert_member_unreachable("route_unary_call", err);
+
+        let err = member_a
+            .peering
+            .invoke_member_extension("dead-member", &dead_addr, "ext.ping".to_owned(), json!({}))
+            .await
+            .expect_err("invoke_member_extension to unreachable Group member must fail");
+        assert_member_unreachable("invoke_member_extension", err);
+
+        let err = member_a
+            .peering
+            .open_events_peer_stream(
+                "dead-member",
+                &dead_addr,
+                &EventsSubscribeParams {
+                    after: None,
+                    system_info: false,
+                    run_id: Some(run_id),
+                },
+                false,
+            )
+            .await
+            .expect_err("open_events_peer_stream to unreachable Group member must fail");
+        assert_member_unreachable("open_events_peer_stream", err);
+
+        let err = member_a
+            .peering
+            .open_live_view_relay_stream(
+                "dead-member".to_owned(),
+                dead_addr.clone(),
+                SessionId("s-dead-member".to_owned()),
+                LiveViewScreen {
+                    width: 800,
+                    height: 600,
+                    device_pixel_ratio: 1.0,
+                },
+            )
+            .await
+            .err()
+            .expect("open_live_view_relay_stream to unreachable Group member must fail");
+        assert_member_unreachable("open_live_view_relay_stream", err);
+
+        drop(member_a);
+        member_a_owner.stop().await;
         lead_owner.stop().await;
     });
 }

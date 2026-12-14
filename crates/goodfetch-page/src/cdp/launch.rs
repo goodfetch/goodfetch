@@ -580,7 +580,9 @@ pub(crate) async fn launch(
     )
     .await;
     let accept_language = shell.is_some().then(|| {
-        crate::document_request::DocumentRequest::accept_language_for(None, run.engine.host_lang())
+        crate::document_request::DocumentRequest::accept_language_list_for_host(
+            run.engine.host_lang(),
+        )
     });
     let (arguments, environment) = command_line(
         on,

@@ -320,6 +320,15 @@ impl DocumentRequest {
             accept_language_from_host_lang(host_lang)
         }
     }
+
+    /// Plain comma-separated BCP-47 language tags derived from the host's
+    /// `LANG` (`host_lang`) with no `;q=` weights, for Chromium's
+    /// `--accept-lang` launch switch (which populates `navigator.languages` by
+    /// splitting on commas and adds HTTP `q=` weights itself; #3297).
+    #[must_use]
+    pub fn accept_language_list_for_host(host_lang: Option<&str>) -> String {
+        accept_language_tags_from_host_lang(host_lang).join(",")
+    }
 }
 
 /// Formats a non-empty list of language tags as Chromium's
@@ -367,13 +376,10 @@ fn accept_language_from_locale(locale: &str) -> String {
     }
 }
 
-/// The `Accept-Language` header value Chromium sends when launched with no
-/// `browser.locale` override under host `LANG`: the normalized POSIX locale
-/// (plus its primary subtag if it has a region/script), followed by
-/// Chromium's `en-US,en` fallback, deduplicated and weighted with descending
-/// `q` values.
+/// Ordered, deduplicated BCP-47 language tags derived from the host's `LANG`
+/// (with Chromium's `en-US,en` fallback) and no `;q=` weights.
 #[must_use]
-fn accept_language_from_host_lang(lang: Option<&str>) -> String {
+fn accept_language_tags_from_host_lang(lang: Option<&str>) -> Vec<String> {
     let normalized = lang
         .map(str::trim)
         .map(|raw| raw.split('@').next().unwrap_or_default())
@@ -401,7 +407,17 @@ fn accept_language_from_host_lang(lang: Option<&str>) -> String {
     }
     push_unique("en-US");
     push_unique("en");
-    format_accept_language(&tags)
+    tags
+}
+
+/// The `Accept-Language` header value Chromium sends when launched with no
+/// `browser.locale` override under host `LANG`: the normalized POSIX locale
+/// (plus its primary subtag if it has a region/script), followed by
+/// Chromium's `en-US,en` fallback, deduplicated and weighted with descending
+/// `q` values.
+#[must_use]
+fn accept_language_from_host_lang(lang: Option<&str>) -> String {
+    format_accept_language(&accept_language_tags_from_host_lang(lang))
 }
 
 /// Why an installed browser's document request could not be read.

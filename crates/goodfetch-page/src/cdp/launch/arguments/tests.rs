@@ -163,6 +163,10 @@ fn only_a_launch_with_a_user_agent_passes_user_agent_flag() {
 #[test]
 fn only_a_launch_with_an_accept_language_passes_accept_lang_flag() {
     let with_lang = arguments(&Launch {
+        accept_language: Some("en-US,en"),
+        ..launch(true, None)
+    });
+    let with_weighted_lang = arguments(&Launch {
         accept_language: Some("en-US,en;q=0.9"),
         ..launch(true, None)
     });
@@ -172,7 +176,8 @@ fn only_a_launch_with_an_accept_language_passes_accept_lang_flag() {
         ..launch(true, None)
     });
 
-    assert!(has(&with_lang, "--accept-lang=en-US,en;q=0.9"));
+    assert!(has(&with_lang, "--accept-lang=en-US,en"));
+    assert!(has(&with_weighted_lang, "--accept-lang=en-US,en"));
     assert!(
         !without_lang
             .command_line

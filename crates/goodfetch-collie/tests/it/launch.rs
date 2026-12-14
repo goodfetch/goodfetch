@@ -114,8 +114,16 @@ fn a_run_under_the_headless_shell_setting_launches_the_headless_shell() {
         "page.goto",
         &json!({ "page_id": page.page_id, "url": proving_ground.url("access.localhost", "/identity") }),
     );
+    let languages_eval = engine.ask(
+        4,
+        "page.evaluate",
+        &json!({
+            "page_id": page.page_id,
+            "function": "() => ({ languages: Array.from(navigator.languages), locales: Array.from(navigator.languages).map((tag) => new Intl.Locale(tag).toString()) })",
+        }),
+    );
     let browsers = launched(&env);
-    let _ = engine.ask(4, "run.finish", &json!({ "run_id": "shell" }));
+    let _ = engine.ask(5, "run.finish", &json!({ "run_id": "shell" }));
     let _ = engine.finish();
 
     let shell = chrome_headless_shell(&cache).display().to_string();
@@ -131,6 +139,15 @@ fn a_run_under_the_headless_shell_setting_launches_the_headless_shell() {
     };
     let user_agents = headers_named("user-agent");
     let sec_ch_ua = headers_named("sec-ch-ua");
+    let accept_languages = headers_named("accept-language");
+    let nav_languages: Vec<&str> = languages_eval["result"]["value"]["languages"]
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let intl_locales: Vec<&str> = languages_eval["result"]["value"]["locales"]
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     assert_eq!(
         (
             went["result"]["response"]["status"].clone(),
@@ -145,9 +162,18 @@ fn a_run_under_the_headless_shell_setting_launches_the_headless_shell() {
                     .iter()
                     .all(|brands| brands.contains("\"Chromium\"")
                         && !brands.contains("HeadlessChrome")),
+            !accept_languages.is_empty()
+                && accept_languages.iter().all(|value| value.contains("en-US")
+                    && value.contains("en")
+                    && !value.contains(";q=")),
+            !nav_languages.is_empty()
+                && nav_languages.contains(&"en-US")
+                && nav_languages.contains(&"en")
+                && nav_languages.iter().all(|tag| !tag.contains(';'))
+                && intl_locales.len() == nav_languages.len(),
         ),
-        (json!(200), 1, true, true, true),
-        "{went}\n{browsers:#?}\nua={user_agents:?}\nsec-ch-ua={sec_ch_ua:?}"
+        (json!(200), 1, true, true, true, true, true),
+        "{went}\n{languages_eval}\n{browsers:#?}\nua={user_agents:?}\nsec-ch-ua={sec_ch_ua:?}\naccept-language={accept_languages:?}"
     );
 }
 

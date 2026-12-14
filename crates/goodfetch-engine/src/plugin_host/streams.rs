@@ -6,14 +6,9 @@
 //! stream's child cancellation token fires, closing the TCP socket, emitting
 //! `net.stream.close`, and accounting total bytes and duration once through
 //! [`StreamAccountant`].
-#![expect(
-    clippy::disallowed_types,
-    reason = "`net.connect` bridges validated TCP streams opened behind `PluginFetch::connect` (ADRs 0033 and 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::plugin::net::{
@@ -21,6 +16,10 @@ use goodfetch_protocol::plugin::net::{
     NetStreamCreditsParams, NetStreamDataParams,
 };
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+#[expect(
+    clippy::disallowed_types,
+    reason = "`net.connect` bridges validated TCP streams opened behind `PluginFetch::connect` (ADRs 0033 and 0060)"
+)]
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -30,7 +29,7 @@ use crate::clock::Clock;
 use crate::plugin_gate::proxy::{
     StreamAccountant, StreamRecord, StreamTransport, format_destination,
 };
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 use crate::tasks::TaskOwner;
 use crate::wire;
 
@@ -46,6 +45,10 @@ const CHUNK_BYTES: usize = 16 * 1024;
 pub(super) const STREAM_EVENTS: usize = 64;
 
 /// Events delivered from spawned stream tasks back to the instance loop.
+#[expect(
+    clippy::disallowed_types,
+    reason = "`net.connect` delivers a validated TCP stream opened behind `PluginFetch::connect` (ADRs 0033 and 0060)"
+)]
 pub(super) enum StreamEvent {
     /// A `net.connect` request completed (connected TCP stream or refusal).
     Connected {
@@ -136,6 +139,10 @@ impl StreamRegistry {
     /// Registers a newly connected TCP stream bound to `lease_token` (child of
     /// the call's serving token), spawns its reader and writer tasks on
     /// `owner`, and returns its unique `stream_id`.
+    #[expect(
+        clippy::disallowed_types,
+        reason = "`net.connect` splits a validated TCP stream opened behind `PluginFetch::connect` (ADRs 0033 and 0060)"
+    )]
     #[expect(
         clippy::too_many_arguments,
         reason = "binds all stream resources (owner, plugin name, destination, socket, lease token, clock, accountant) once at open"

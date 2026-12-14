@@ -821,6 +821,69 @@ fn broker_service_stop_notifies_engines_refuses_new_instances_and_drains_cleanly
     );
 }
 
+#[test]
+fn service_stop_coordinator_signals_active_and_pending_runs_and_resets_on_exit() {
+    use std::sync::atomic::Ordering;
+
+    use goodfetch_filter_broker::service_stop::ServiceStopCoordinator;
+
+    let coordinator = ServiceStopCoordinator::new();
+
+    // Stop arriving while the service loop is running flips its shared flag immediately.
+    let active = coordinator.begin_run();
+    assert!(!active.load(Ordering::Acquire));
+    coordinator.request_stop();
+    assert!(active.load(Ordering::Acquire));
+    coordinator.end_run();
+
+    // After end_run, a subsequent run starts un-stopped.
+    let fresh = coordinator.begin_run();
+    assert!(!fresh.load(Ordering::Acquire));
+    coordinator.end_run();
+
+    // Stop arriving before begin_run is inherited immediately when the loop starts.
+    coordinator.request_stop();
+    let pre_stopped = coordinator.begin_run();
+    assert!(pre_stopped.load(Ordering::Acquire));
+    coordinator.end_run();
+}
+
+#[test]
+fn run_service_loop_logs_fatal_pipe_error_and_reports_nonzero_scm_exit_status() {
+    use goodfetch_filter_broker::events::{EVENT_SERVICE_FAILED, EventSeverity};
+    use goodfetch_filter_broker::service_stop::{
+        SERVICE_SPECIFIC_ERROR_CODE, ServiceExitStatus, ServiceStopCoordinator, run_service_loop,
+    };
+
+    let coordinator = ServiceStopCoordinator::new();
+    let mut events = MemoryEventLog::default();
+
+    let ok_status = run_service_loop(&coordinator, &mut events, |_stop| Ok(()));
+    assert_eq!(ok_status, ServiceExitStatus::OK);
+    assert_eq!(events.snapshot(), Vec::<BrokerEvent>::new());
+
+    let fail_status = run_service_loop(&coordinator, &mut events, |_stop| {
+        Err("CreateNamedPipeW failed: access denied".to_owned())
+    });
+    assert_eq!(
+        fail_status,
+        ServiceExitStatus {
+            win32_exit_code: SERVICE_SPECIFIC_ERROR_CODE,
+            service_specific_exit_code: 1,
+        }
+    );
+    let logged = events.snapshot();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].event_id(), EVENT_SERVICE_FAILED);
+    assert_eq!(logged[0].severity(), EventSeverity::Error);
+    assert_eq!(
+        logged[0],
+        BrokerEvent::ServiceFailed {
+            error: "CreateNamedPipeW failed: access denied".to_owned(),
+        }
+    );
+}
+
 #[cfg(windows)]
 mod windows_release {
     use goodfetch_confinement::attestation::{AttestationSigner, release_signer, sha256_digest};

@@ -2648,7 +2648,7 @@ async fn accepted_browser_socket_enables_tcp_nodelay_on_serve() {
 /// `serve::answer` coalesces response headers + small bodies into a single write.
 struct CountingStream {
     inner: DuplexStream,
-    writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    writes: std::sync::Arc<crate::sync::AtomicUsize>,
 }
 
 impl AsyncRead for CountingStream {
@@ -2669,8 +2669,7 @@ impl tokio::io::AsyncWrite for CountingStream {
     ) -> std::task::Poll<io::Result<usize>> {
         let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         if matches!(polled, std::task::Poll::Ready(Ok(n)) if n > 0) {
-            self.writes
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.writes.fetch_add(1, crate::sync::Ordering::Relaxed);
         }
         polled
     }
@@ -2727,7 +2726,8 @@ impl Network for OwnedResponseNetwork {
 /// number of non-empty `poll_write` calls made to the browser stream.
 fn run_counting_plain_response(response: Vec<u8>) -> (String, Served, usize) {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::sync::{AtomicUsize, Ordering};
 
     let network = OwnedResponseNetwork { response };
     let told = Told::default();

@@ -35,6 +35,13 @@ pub type AtomicU64 = loom::sync::atomic::AtomicU64;
 #[cfg(not(all(test, goodfetch_loom)))]
 pub type AtomicU64 = std::sync::atomic::AtomicU64;
 
+/// An atomic `usize`, loom's under `goodfetch_loom`.
+#[cfg(all(test, goodfetch_loom))]
+pub type AtomicUsize = loom::sync::atomic::AtomicUsize;
+/// An atomic `usize`, loom's under `goodfetch_loom`.
+#[cfg(not(all(test, goodfetch_loom)))]
+pub type AtomicUsize = std::sync::atomic::AtomicUsize;
+
 #[cfg(all(test, goodfetch_loom))]
 pub use loom::sync::atomic::Ordering;
 #[cfg(not(all(test, goodfetch_loom)))]
@@ -719,13 +726,6 @@ impl<T> Drop for AsyncMutexGuard<'_, T> {
         }
     }
 }
-
-/// An atomic counter, loom's under `goodfetch_loom`.
-#[cfg(all(test, goodfetch_loom))]
-pub(crate) type AtomicUsize = loom::sync::atomic::AtomicUsize;
-/// An atomic counter, loom's under `goodfetch_loom`.
-#[cfg(all(test, not(goodfetch_loom)))]
-pub(crate) type AtomicUsize = std::sync::atomic::AtomicUsize;
 
 /// In-memory count of declared Effect bodies currently running for one Run,
 /// read with a single atomic load and no I/O on the Response cache hot path

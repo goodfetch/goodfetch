@@ -467,3 +467,104 @@ fn a_runs_tags_and_inputs_are_masked_in_what_the_engine_keeps() {
         "{answers:?}"
     );
 }
+
+/// Stores a response body through `RunFiles::store_body` (`body::store`), as
+/// `page.request` and `response.body` do.
+const STORE_BODY: Operation = Operation {
+    name: "test.store_body",
+    description: "Stores a response body in the Run's folder and returns its BodyHandle.",
+    ..REFLECT
+};
+
+async fn store_body(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let text = params["text"].as_str().unwrap().to_owned();
+    let run = context.runs().live(run_id).await.unwrap();
+    let handle = run
+        .files
+        .store_body(text.into_bytes().into())
+        .await
+        .unwrap();
+    Ok(serde_json::to_value(handle).unwrap())
+}
+
+/// A response body stored on disk through `RunFiles::store_body` (`body::store`)
+/// passes through `Masks` at `Scope::Returned` before writing to
+/// `<run_folder>/bodies/<sha256>`, so neither disk contents nor local
+/// `ClientConnection::read_body` ever observe raw or encoded Secret values
+/// (ADR 0092, BUG-05).
+/// Covers: story:4-56, setting:run_state.key_reference
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test reads back the stored body file directly from disk to verify local client reads"
+)]
+fn a_stored_response_body_masks_resolved_secrets_before_writing_to_disk() {
+    let env = TestEnv::new();
+    let mut canaries = Canaries::new(env.seed());
+    let key = canaries.plant(SecretKind::RunDataKey).value().to_owned();
+    let engine = engine_with(
+        Product::Collie,
+        Some(
+            Contribution::new("test-store-body")
+                .with_handler(Handler::new(&STORE_BODY, store_body)),
+        ),
+    );
+    let body_text = reflecting(&key);
+
+    let handle_value = attached_with(
+        &engine,
+        || keyed(&env, &key),
+        |mut client: Client| async move {
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "hello",
+                    "params": {
+                        "protocol_version": "0.1", "surface": "sdk_typescript",
+                        "needs": "collie", "product_version": "1.4.0",
+                    },
+                })])
+                .await;
+            client.next().await;
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "run.start",
+                    "params": { "run_id": "body-masked" },
+                })])
+                .await;
+            loop {
+                let message = client.next().await.expect("run.start replies");
+                if message["id"] == json!(1) {
+                    break;
+                }
+            }
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "test.store_body",
+                    "params": { "run_id": "body-masked", "text": body_text },
+                })])
+                .await;
+            loop {
+                let message = client.next().await.expect("test.store_body replies");
+                if message["id"] == json!(2) {
+                    break message["result"].clone();
+                }
+            }
+        },
+    );
+
+    let path = handle_value["path"].as_str().expect("BodyHandle.path");
+    let size = handle_value["size"].as_u64().expect("BodyHandle.size");
+    let disk_bytes = std::fs::read(path).expect("stored body exists on disk");
+    assert_eq!(disk_bytes.len() as u64, size);
+    let disk_text = String::from_utf8(disk_bytes.clone()).expect("masked body is valid UTF-8");
+    assert!(
+        disk_text.contains("%run_state.key_reference%"),
+        "expected placeholder in stored body, got: {disk_text}"
+    );
+    assert_eq!(
+        leaks(&canaries, &env, &[]),
+        Vec::<String>::new(),
+        "canary leaked into stored body or run folder"
+    );
+}

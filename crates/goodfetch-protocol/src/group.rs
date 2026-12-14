@@ -479,6 +479,16 @@ pub const GROUP_LEAD_UNREACHABLE: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
+/// A Group member's peer listener cannot be reached.
+pub const GROUP_MEMBER_UNREACHABLE: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "group_member_unreachable",
+    description: "Nothing answered at the Group member's peer address, or the peer link closed before its answer: check the address and that the Group member runs, then try again.",
+    group: ErrorGroup::Unavailable,
+    retryable: true,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `group.leave` or `group.revoke` of the Lead Daemon.
 pub const LEAD_CANNOT_LEAVE: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "lead_cannot_leave",
@@ -1011,6 +1021,7 @@ pub const ENTRIES: Entries = Entries {
         GROUP_MEMBER_EXISTS,
         AUTHORITY_KEY_MISMATCH,
         GROUP_LEAD_UNREACHABLE,
+        GROUP_MEMBER_UNREACHABLE,
         LEAD_UNREACHABLE,
         LEAD_CANNOT_LEAVE,
         GROUP_MEMBER_UNKNOWN,

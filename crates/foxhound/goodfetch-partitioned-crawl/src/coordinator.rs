@@ -8,6 +8,7 @@
 //! `partition.read_records`); handoff RPC handlers, membership rebalancing,
 //! removal drain, and archival live in `coordinator::handoff`.
 
+mod forwarder;
 mod handoff;
 #[cfg(test)]
 mod handoff_tests;
@@ -20,14 +21,12 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_crawl::CrawlRuntime;
-use goodfetch_crawl::partition::{
-    DomainHandoffSnapshot, ForwardedItem, PartitionRouter, PartitionStartOptions,
-};
+use goodfetch_crawl::partition::{DomainHandoffSnapshot, PartitionRouter, PartitionStartOptions};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run::{run_id, run_layer, settings_error};
 use goodfetch_engine::settings::Opening;
-use goodfetch_engine::tasks::BlockingThreads;
+use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
 use goodfetch_engine::{
     Answered, CallContext, CallError, Contribution, GroupMembershipContext, GroupPeer, Guard,
     PeerExtensionAnswer, PeerExtensionHandler, RunIndex, give_scoped_limits,
@@ -53,40 +52,45 @@ use goodfetch_protocol::home::{RUN_FILE, RUNS};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::run::{
-    Checkpoint, Lifecycle, LimitScope, RUN_ABORT, RUN_NOT_FOUND, RUN_PROGRESS_READ, RUN_REPORT,
-    RUN_STOP, RUN_USAGE, RunAbortParams, RunId, RunParams, RunProgress, RunProgressParams,
-    RunReport, RunStarted, RunStopParams, RunUsage, StartedAs,
+    AxisReason, Checkpoint, Completeness, EndingError, Lifecycle, LimitScope, RUN_ABORT, RUN_BUSY,
+    RUN_NOT_FOUND, RUN_PROGRESS_READ, RUN_REPORT, RUN_STOP, RUN_USAGE, RunAbortParams, RunDetails,
+    RunId, RunParams, RunProgress, RunProgressParams, RunReport, RunStarted, RunStopParams,
+    RunUsage, StartedAs,
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE, TIMEOUT_RUN};
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc;
 
+use self::forwarder::{
+    DEFAULT_FORWARD_DELIVERY_DEADLINE, ForwardDurabilityPolicy, ForwarderHandle, ForwarderTarget,
+    prepare_forwarder,
+};
 use self::handoff::{
-    ActivateDomainHandler, ArchivePartitionHandler, DrainDomainsHandler, HandoffDomainHandler,
-    HandoffInstall, ListDomainsHandler, PartitionMembershipHook, PublishMapHandler,
-    RemoveMemberMapHandler, RerouteAdoptedDomainHandler,
+    ActivateDomainHandler, ArchivePartitionHandler, DrainDomainsHandler, ForwardStatusHandler,
+    HandoffDomainHandler, HandoffInstall, ListDomainsHandler, PartitionMembershipHook,
+    PublishMapHandler, RemoveMemberMapHandler, ReportIncompleteForwardHandler,
+    RerouteAdoptedDomainHandler, ResolveForwardOwnerHandler, SourceCleanup,
 };
 use crate::aggregation::{aggregate_lifecycle, aggregate_reports, running_placeholder, sum_usage};
 use crate::forwarding::{
-    CreditWindow, ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, PEER_FORWARD_LINKS,
-    classify_incoming,
+    ForwardLinksRequest, ForwardLinksResponse, ForwardedLink, PEER_FORWARD_LINKS, classify_incoming,
 };
 use crate::handoff::{
-    FencedDomainMove, PEER_ACTIVATE_DOMAIN, PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS,
-    PEER_HANDOFF_DOMAIN, PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP,
-    PEER_REROUTE_ADOPTED_DOMAIN, PartitionAdoptHook, lookup_run_folder_in_index,
-    read_partition_dataset_records_offline, trace_assign_initial, trace_finish_fetch,
-    trace_reroute_forward, trace_start_fetch, try_distinct_domains_in_run_file,
+    FencedDomainMove, ForwardStatusRequest, ForwardStatusResponse, PEER_ACTIVATE_DOMAIN,
+    PEER_ARCHIVE_PARTITION, PEER_DRAIN_DOMAINS, PEER_FORWARD_STATUS, PEER_HANDOFF_DOMAIN,
+    PEER_LIST_DOMAINS, PEER_PUBLISH_MAP, PEER_REMOVE_MEMBER_MAP, PEER_REPORT_INCOMPLETE_FORWARD,
+    PEER_REROUTE_ADOPTED_DOMAIN, PEER_RESOLVE_FORWARD_OWNER, PartitionAdoptHook,
+    lookup_run_folder_in_index, read_partition_dataset_records_offline, trace_assign_initial,
+    trace_reroute_forward, try_distinct_domains_in_run_file,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
-    self, PartitionedCrawlRecord, RUN_STATE_TABLES, STORE, read_partition_limit_scopes,
-    write_partition_membership,
+    self, FailedStartGuard, ForwardingIncompleteRecord, PartitionedCrawlRecord, RUN_STATE_TABLES,
+    STORE, read_partition_limit_scopes, write_partition_membership,
 };
-use crate::sync::{AsyncMutex, Mutex, RwLock};
+use crate::sync::{AsyncMutex, AtomicU64, Mutex, Ordering, RwLock};
 use crate::validation::{
     PartitionedStartCheck, ValidatedPartitions, check_session_source_for_partitions,
     validate_and_select,
@@ -94,9 +98,61 @@ use crate::validation::{
 
 /// Peer extension method that persists & caches a [`PartitionedCrawlRecord`].
 const PEER_REGISTER: &str = "partition.register";
+/// Peer extension method that reclaims a failed-start [`PartitionedCrawlRecord`]
+/// from memory and `partitioned-crawls.sqlite` (ADR 0055, #4426). Older minor
+/// peers that do not register this handler return `MethodNotFound`, which
+/// callers treat as a clean no-op downgrade.
+const PEER_UNREGISTER: &str = "partition.unregister";
 /// Peer extension method that prepares a target Group member to start a
 /// Partition Run with its own `PartitionMap` and initial seeds.
 const PEER_PREPARE_MEMBER: &str = "partition.prepare_member";
+/// Peer extension method that removes a pending [`PreparedPartition`] on a
+/// target Group member when Phase 1, Phase 2, or scale-up fails (ADR 0055,
+/// #4426). Older minor peers that do not register this handler return
+/// `MethodNotFound`, which callers treat as a clean no-op downgrade.
+const PEER_UNPREPARE_MEMBER: &str = "partition.unprepare_member";
+/// Capability field returned by `partition.prepare_member` advertising support
+/// for the Phase 2 `crawl.start` partition-start marker (ADR 0055, #4426).
+const PREPARED_MARKER_CAPABILITY: &str = "prepared_marker";
+/// Internal marker injected into `CrawlStartParams::settings` by Phase 2
+/// `launch_partitions` and scale-up `prepare_and_start_added_partition` (when
+/// the worker advertised [`PREPARED_MARKER_CAPABILITY`]) and stripped by
+/// `build_crawl_start_guard` before settings resolution so a missing/expired
+/// `PreparedPartition` fails closed instead of launching an unpartitioned
+/// crawl (#4426).
+const PARTITION_MEMBER_START_MARKER: &str = "__goodfetch_partition_member_start";
+/// Monotonic TTL for pending [`PreparedPartition`] entries before lazy sweep
+/// reclaims abandoned preparations. Strictly exceeds the 10 s default peer
+/// opening RPC timeout so valid in-flight Phase 1 -> Phase 2 handoffs never
+/// expire prematurely (#4426).
+const PREPARED_TTL: Duration = Duration::from_secs(60);
+/// Monotonic TTL for pending Partition-start fail-closed markers recorded on
+/// fresh registration so delayed Phase 2 `crawl.start` calls from older minor
+/// coordinators (without [`PARTITION_MEMBER_START_MARKER`], ADR 0055) still
+/// fail closed past [`PREPARED_TTL`] without blocking unrelated historical or
+/// remote `run_id` collisions forever (#4426).
+const PENDING_PARTITION_START_TTL: Duration = PREPARED_TTL.saturating_mul(2);
+/// Hard cap on concurrent in-flight [`PreparedPartition`] entries per Daemon
+/// (`STYLE.md` collection bound). Full tables fail closed with retryable
+/// `run_busy` rather than silently evicting in-flight preparations (#4426).
+const MAX_PREPARED_ENTRIES: usize = 64;
+/// Hard cap on in-memory `CrawlRegistry::known` records per Daemon
+/// (`STYLE.md` collection bound). Oldest inactive crawls are evicted from the
+/// in-memory cache while persisted rows remain in `partitioned-crawls.sqlite`
+/// (#4426).
+const MAX_KNOWN_CRAWLS: usize = 1024;
+/// Hard cap on per-Partition-Run in-memory caches (`run_folders`,
+/// `domain_keys`, `durability_policies`, `active_forwarders`,
+/// `pending_partition_starts`) (`STYLE.md` collection bound, #4426).
+const MAX_PARTITION_RUN_ENTRIES: usize = 4096;
+/// Hard cap on cached domain-key entries per Partitioned crawl
+/// (`known_domains`, `fenced_removals`, `pending_added_handoffs`) (`STYLE.md`
+/// collection bound, #4426).
+const MAX_KNOWN_DOMAINS_PER_CRAWL: usize = 65_536;
+/// Hard cap on handoff deduplication/tracking collections (`acked_domains`,
+/// `activated_domains`, `outbound_handoffs`, `pending_ended_owner_handoffs`)
+/// (`STYLE.md` collection bound, #4426).
+const MAX_HANDOFF_HISTORY_ENTRIES: usize = 16_384;
 /// Peer extension method that reads committed Dataset Records from a local
 /// Partition's run file so `run.records` returns the union across Partitions.
 const PEER_READ_RECORDS: &str = "partition.read_records";
@@ -144,13 +200,6 @@ const PARTITIONED_RUN_OPS: &[&str] = &[
     DATASET_LIST.name,
 ];
 
-/// Retry backoff when forwarding links to a peer fails transiently.
-const FORWARD_RETRY_DELAY: Duration = Duration::from_millis(50);
-
-/// Bounded channel capacity between Run-state admission and the per-Partition
-/// peer-link forwarder task (`STYLE.md` bounded channels).
-const FORWARDER_CHANNEL_CAPACITY: usize = 128;
-
 /// Pending Partition preparation delivered to a member right before its
 /// `crawl.start` RPC arrives.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -162,6 +211,45 @@ struct PreparedPartition {
     initial_seeds: Vec<Seed>,
     #[serde(default)]
     initial_held_domains: Vec<String>,
+}
+
+/// Time-bounded [`PreparedPartition`] entry stored in `CrawlRegistry::prepared`
+/// until consumed by Phase 2 `crawl.start`, removed by
+/// `partition.unprepare_member`, or swept past `expires_at` (#4426).
+#[derive(Clone, Debug)]
+struct PreparedEntry {
+    prepared: PreparedPartition,
+    expires_at: tokio::time::Instant,
+}
+
+/// Short-lived fail-closed marker for a freshly registered Partition Run ID
+/// awaiting Phase 2 `crawl.start` (#4426).
+#[derive(Clone, Debug)]
+struct PendingPartitionStart {
+    crawl_id: RunId,
+    member: String,
+    expires_at: tokio::time::Instant,
+}
+
+/// Request payload for `partition.unprepare_member` (#4426).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UnprepareMemberRequest {
+    run_id: RunId,
+}
+
+/// Request payload for `partition.unregister` (#4426).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct UnregisterCrawlRequest {
+    crawl_id: RunId,
+    /// When set, deletion only applies if the stored record matches this
+    /// `created_at` timestamp at `map_epoch == 1`, preventing failed-start
+    /// cleanup from touching a pre-existing or already-rebalanced crawl.
+    #[serde(default)]
+    expected_created_at: Option<i64>,
+    /// Optional per-attempt start token distinguishing start attempts created
+    /// within the same wall-clock millisecond (ADR 0055, #4426).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_start_token: Option<String>,
 }
 
 /// Request payload for `partition.read_records`.
@@ -201,6 +289,10 @@ struct HostHandles {
     run_index: Option<RunIndex>,
     /// Engine clock for deterministic retry and commit-wait sleeps (ADR 0059).
     clock: Option<Clock>,
+    /// Tracked task starter from the engine's task owner so peer-extension
+    /// handlers (`RemoveMemberMapHandler`) can respawn the member-addition
+    /// handoff reconciler without holding `EngineContext` or `Runs` (#4512).
+    task_starter: Option<TaskStarter>,
 }
 
 /// Identity of one source-to-target domain handoff activation on a receiver,
@@ -216,6 +308,100 @@ struct ActivatedHandoffKey {
     map_epoch: u64,
 }
 
+/// Source-side identity of one outbound domain handoff so repeated
+/// `partition.drain_domains` calls after a lost drain or activate reply stay
+/// idempotent without re-fencing, re-exporting, or duplicating trace events
+/// (#4512).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OutboundHandoffKey {
+    source_run_id: RunId,
+    to_run_id: RunId,
+    domain_key: String,
+    map_epoch: u64,
+}
+
+/// Source-side progress for an outbound domain handoff (#4512).
+#[derive(Clone)]
+enum OutboundHandoffPhase {
+    /// `partition.handoff_domain` was acked by the destination and durable
+    /// `__goodfetch_draining_out` (if live) was persisted on the source; only
+    /// `partition.activate_domain` and source cleanup remain.
+    PendingActivate {
+        had_refetch_stops: bool,
+        cleanup: SourceCleanup,
+        transferred_areas: Vec<String>,
+    },
+    /// Destination activation and source cleanup both succeeded.
+    Completed,
+}
+
+/// Unconfirmed member-addition domain handoff awaiting bounded retry or
+/// membership-generation reconciliation on Lead (#4512).
+#[derive(Clone, Debug)]
+struct PendingAddedHandoff {
+    map_epoch: u64,
+    source_peer_address: String,
+    mv: crate::handoff::DomainMove,
+}
+
+/// Control signal for a crawl's tracked member-addition handoff reconciler
+/// (#4512).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconcileControl {
+    Active(u64),
+    Cancelled,
+}
+
+#[derive(Default)]
+struct ReconcilerTable {
+    next_id: u64,
+    active: BTreeMap<RunId, (u64, tokio::sync::watch::Sender<ReconcileControl>)>,
+}
+
+/// Unactivated source provenance accumulated across `held_incoming` fence
+/// placements on `(partition_run_id, domain_key)` until the fence is lifted
+/// or activated (#4512).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FenceSourceProvenance {
+    /// Every still-unactivated fence placement came from this single member.
+    Single(String),
+    /// At least one still-unactivated fence placement had an unknown source
+    /// (`None`) or multiple distinct members placed unactivated fences.
+    MultipleOrUnknown,
+}
+
+impl FenceSourceProvenance {
+    fn from_option(from_member: Option<String>) -> Self {
+        match from_member {
+            Some(member) => Self::Single(member),
+            None => Self::MultipleOrUnknown,
+        }
+    }
+
+    fn merge(&mut self, incoming: Option<String>) {
+        match (&*self, incoming) {
+            (Self::Single(existing), Some(member)) if *existing == member => {}
+            _ => *self = Self::MultipleOrUnknown,
+        }
+    }
+
+    fn is_sole_member(&self, member: &str) -> bool {
+        matches!(self, Self::Single(sole) if sole == member)
+    }
+}
+
+/// Tracked `held_incoming` fence metadata for `(partition_run_id, domain_key)`
+/// so delayed activations, older-epoch drained-source cleanups, and unacked
+/// withdrawn-target reconciliations never lift a newer epoch's or different
+/// source's `held_incoming` fence (#4512).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldIncomingFence {
+    map_epoch: u64,
+    earliest_epoch: u64,
+    sources: FenceSourceProvenance,
+    snapshot_installed_epoch: Option<u64>,
+}
+
 /// Logically coupled in-memory Partitioned crawl and local Partition metadata,
 /// kept under one `RwLock` so `cache_record`, reverse lookups, and domain
 /// queries observe a single consistent snapshot without nested locks.
@@ -225,21 +411,26 @@ struct CrawlRegistry {
     known: BTreeMap<RunId, PartitionedCrawlRecord>,
     /// Reverse lookup from a Partition's Run ID to `(crawl_id, partition_index)`.
     by_partition_run: BTreeMap<RunId, (RunId, u32)>,
-    /// Pending Partition start preparations keyed by Partition Run ID.
-    prepared: BTreeMap<RunId, PreparedPartition>,
+    /// Pending Partition start preparations keyed by Partition Run ID, bounded
+    /// by [`PREPARED_TTL`] and [`MAX_PREPARED_ENTRIES`] (#4426).
+    prepared: BTreeMap<RunId, PreparedEntry>,
+    /// Short-lived fail-closed markers for freshly registered Partition Run
+    /// IDs awaiting Phase 2 `crawl.start`, bounded by
+    /// [`PENDING_PARTITION_START_TTL`] and [`MAX_PARTITION_RUN_ENTRIES`]
+    /// (#4426).
+    pending_partition_starts: BTreeMap<RunId, PendingPartitionStart>,
     /// Local Partition run folders keyed by Partition Run ID (for read-only
     /// Dataset reads after a Partition finishes).
     run_folders: BTreeMap<RunId, PathBuf>,
     /// Domain-key settings cached per Partition Run ID so resume preserves them.
     domain_keys: BTreeMap<RunId, Arc<DomainKeys>>,
     /// Shared live `PartitionMap` handles per Partitioned crawl ID so
-    /// membership changes atomically update every live router and forwarder.
+    /// membership changes atomically update every live router and forwarder,
+    /// bounded by [`MAX_KNOWN_CRAWLS`] and unreferenced-handle pruning (#4426).
     live_maps: BTreeMap<RunId, Arc<RwLock<Arc<PartitionMap>>>>,
-    /// Start parameters cached on the Lead Daemon so a newly added Group
-    /// member can start a new Partition for any running Partitioned crawl.
-    start_params: BTreeMap<RunId, CrawlStartParams>,
     /// Known domain keys seen/seeded for each Partitioned crawl (used when a
-    /// Group member joins to hold incoming moving domains on the new Partition).
+    /// Group member joins to hold incoming moving domains on the new Partition),
+    /// bounded by [`MAX_KNOWN_CRAWLS`] x [`MAX_KNOWN_DOMAINS_PER_CRAWL`] (#4426).
     known_domains: BTreeMap<RunId, BTreeSet<String>>,
     /// Source-scoped handoff keys already acknowledged via `trace_ack_handoff`
     /// during live/removal-drain handoff (`handoffState[d] = "acked"`), so a
@@ -256,9 +447,251 @@ struct CrawlRegistry {
     /// Partitioned crawl ID, so a later `runs adopt` emits `adopt_handoff`
     /// directly without duplicating `fence_domain` (ADRs 0054 and 0060).
     fenced_removals: BTreeMap<RunId, BTreeSet<FencedDomainMove>>,
+    /// Source-side outbound handoff phases so repeated `partition.drain_domains`
+    /// calls after a lost drain or activate reply resume idempotently (#4512).
+    outbound_handoffs: BTreeMap<OutboundHandoffKey, OutboundHandoffPhase>,
+    /// Unconfirmed member-addition domain handoffs awaiting Lead reconciliation
+    /// (#4512).
+    pending_added_handoffs: BTreeMap<RunId, Vec<PendingAddedHandoff>>,
+    /// Unconfirmed ended-owner forwarding reroute handoffs keyed by
+    /// `(crawl_id, domain_key)` -> `(ended_slot, target_slot, map_epoch)` so
+    /// retries finish draining seen fingerprints + ADR 0052 refetch stops
+    /// before exposing `target_slot` (#4478).
+    pending_ended_owner_handoffs: BTreeMap<(RunId, String), (PartitionSlot, PartitionSlot, u64)>,
+    /// Effective forwarding durability policy cached per Partition Run ID so
+    /// `run.resume` and auto-resume preserve the Run's durability/spill policy
+    /// (#4478), bounded by [`MAX_PARTITION_RUN_ENTRIES`] (#4426).
+    durability_policies: BTreeMap<RunId, ForwardDurabilityPolicy>,
+    /// Highest `map_epoch` and source metadata for an active `held_incoming`
+    /// fence on `(partition_run_id, domain_key)`, bounded by
+    /// [`MAX_HANDOFF_HISTORY_ENTRIES`], so delayed activations, older-epoch
+    /// drained-source cleanups, and unacked withdrawn-target reconciliations
+    /// never lift a newer epoch's `held_incoming` fence (#4512).
+    held_incoming_fences: BTreeMap<(RunId, String), HeldIncomingFence>,
+    /// Highest `map_epoch` that placed a `draining_out` fence on
+    /// `(partition_run_id, domain_key)`, bounded by
+    /// [`MAX_HANDOFF_HISTORY_ENTRIES`], so delayed activations never clear a
+    /// newer epoch's outbound drain and newer activations safely clear stale
+    /// older-epoch `draining_out` fences (#4512).
+    draining_out_epochs: BTreeMap<(RunId, String), u64>,
+}
+
+impl CrawlRegistry {
+    /// Removes all in-memory state associated with `crawl_id`. When `guard` is
+    /// `Some`, refuses to remove any record failing
+    /// [`PartitionedCrawlRecord::matches_failed_start`] so failed-start cleanup
+    /// never touches a pre-existing, same-millisecond racing, or rebalanced
+    /// crawl (#4426).
+    fn remove_crawl(
+        &mut self,
+        crawl_id: &RunId,
+        guard: Option<&FailedStartGuard>,
+    ) -> Option<Vec<RunId>> {
+        if let Some(failed_guard) = guard {
+            let record = self.known.get(crawl_id)?;
+            if !record.matches_failed_start(failed_guard) {
+                return None;
+            }
+        }
+        let removed_record = self.known.remove(crawl_id);
+        let mut part_ids = BTreeSet::new();
+        if let Some(ref record) = removed_record {
+            for slot in &record.map.slots {
+                part_ids.insert(slot.run_id.clone());
+            }
+            for archived in &record.departed {
+                part_ids.insert(archived.run_id.clone());
+            }
+        }
+        self.by_partition_run.retain(|part_id, (cid, _)| {
+            if cid == crawl_id {
+                part_ids.insert(part_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.prepared
+            .retain(|_, entry| entry.prepared.crawl_id != *crawl_id);
+        self.pending_partition_starts
+            .retain(|_, entry| entry.crawl_id != *crawl_id);
+        for part_id in &part_ids {
+            self.run_folders.remove(part_id);
+            self.domain_keys.remove(part_id);
+            self.durability_policies.remove(part_id);
+        }
+        self.live_maps.remove(crawl_id);
+        self.known_domains.remove(crawl_id);
+        self.fenced_removals.remove(crawl_id);
+        self.pending_added_handoffs.remove(crawl_id);
+        self.pending_ended_owner_handoffs
+            .retain(|(cid, _), _| cid != crawl_id);
+        if !part_ids.is_empty() {
+            self.acked_domains
+                .retain(|key| !part_ids.contains(&key.target_run_id));
+            self.activated_domains
+                .retain(|key| !part_ids.contains(&key.target_run_id));
+            self.outbound_handoffs.retain(|key, _| {
+                !part_ids.contains(&key.source_run_id) && !part_ids.contains(&key.to_run_id)
+            });
+            self.held_incoming_fences
+                .retain(|(run_id, _), _| !part_ids.contains(run_id));
+            self.draining_out_epochs
+                .retain(|(run_id, _), _| !part_ids.contains(run_id));
+        }
+        if removed_record.is_some() || !part_ids.is_empty() {
+            Some(part_ids.into_iter().collect())
+        } else {
+            None
+        }
+    }
+
+    fn evict_oldest_known_if_full(
+        &mut self,
+        incoming_crawl_id: &RunId,
+        protected_crawls: &BTreeSet<RunId>,
+        now: tokio::time::Instant,
+    ) -> Vec<RunId> {
+        if self.known.contains_key(incoming_crawl_id) || self.known.len() < MAX_KNOWN_CRAWLS {
+            return Vec::new();
+        }
+        State::sweep_expired_prepared(&mut self.prepared, now);
+        State::sweep_expired_pending_partition_starts(&mut self.pending_partition_starts, now);
+
+        let mut registry_protected: BTreeSet<RunId> = BTreeSet::new();
+        for entry in self.prepared.values() {
+            registry_protected.insert(entry.prepared.crawl_id.clone());
+        }
+        for entry in self.pending_partition_starts.values() {
+            registry_protected.insert(entry.crawl_id.clone());
+        }
+        for (cid, items) in &self.pending_added_handoffs {
+            if !items.is_empty() {
+                registry_protected.insert(cid.clone());
+            }
+        }
+        for (cid, _) in self.pending_ended_owner_handoffs.keys() {
+            registry_protected.insert(cid.clone());
+        }
+        for (key, phase) in &self.outbound_handoffs {
+            if !matches!(phase, OutboundHandoffPhase::Completed) {
+                if let Some((cid, _)) = self.by_partition_run.get(&key.source_run_id) {
+                    registry_protected.insert(cid.clone());
+                }
+                if let Some((cid, _)) = self.by_partition_run.get(&key.to_run_id) {
+                    registry_protected.insert(cid.clone());
+                }
+            }
+        }
+        for (cid, handle) in &self.live_maps {
+            if Arc::strong_count(handle) > 1 {
+                registry_protected.insert(cid.clone());
+            }
+        }
+
+        let mut evicted_parts = Vec::new();
+        while self.known.len() >= MAX_KNOWN_CRAWLS {
+            let candidate = self
+                .known
+                .iter()
+                .filter(|(cid, _)| {
+                    *cid != incoming_crawl_id
+                        && !protected_crawls.contains(*cid)
+                        && !registry_protected.contains(*cid)
+                })
+                .min_by_key(|(cid, rec)| (rec.created_at, (*cid).clone()))
+                .map(|(cid, _)| cid.clone());
+            let Some(victim) = candidate else {
+                break;
+            };
+            if let Some(parts) = self.remove_crawl(&victim, None) {
+                evicted_parts.extend(parts);
+            }
+        }
+        evicted_parts
+    }
+
+    fn bound_crawl_map<V>(
+        map: &mut BTreeMap<RunId, V>,
+        known: &BTreeMap<RunId, PartitionedCrawlRecord>,
+        incoming: &RunId,
+    ) {
+        if map.contains_key(incoming) || map.len() < MAX_KNOWN_CRAWLS {
+            return;
+        }
+        map.retain(|cid, _| known.contains_key(cid));
+        while map.len() >= MAX_KNOWN_CRAWLS {
+            let Some(oldest) = map.keys().next().cloned() else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+
+    fn bound_partition_run_map<V>(
+        map: &mut BTreeMap<RunId, V>,
+        by_partition_run: &BTreeMap<RunId, (RunId, u32)>,
+        incoming: &RunId,
+    ) {
+        if map.contains_key(incoming) || map.len() < MAX_PARTITION_RUN_ENTRIES {
+            return;
+        }
+        map.retain(|run_id, _| by_partition_run.contains_key(run_id));
+        while map.len() >= MAX_PARTITION_RUN_ENTRIES {
+            let Some(oldest) = map.keys().next().cloned() else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+
+    fn bound_activated_set(
+        set: &mut BTreeSet<ActivatedHandoffKey>,
+        by_partition_run: &BTreeMap<RunId, (RunId, u32)>,
+    ) {
+        if set.len() < MAX_HANDOFF_HISTORY_ENTRIES {
+            return;
+        }
+        set.retain(|key| by_partition_run.contains_key(&key.target_run_id));
+        while set.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
+            let Some(victim) = set.iter().min_by_key(|k| k.map_epoch).cloned() else {
+                break;
+            };
+            set.remove(&victim);
+        }
+    }
+
+    fn bound_outbound_handoffs(&mut self) {
+        if self.outbound_handoffs.len() < MAX_HANDOFF_HISTORY_ENTRIES {
+            return;
+        }
+        self.outbound_handoffs.retain(|key, phase| {
+            !matches!(phase, OutboundHandoffPhase::Completed)
+                || self.by_partition_run.contains_key(&key.source_run_id)
+        });
+        while self.outbound_handoffs.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
+            let victim = self
+                .outbound_handoffs
+                .iter()
+                .filter(|(_, phase)| matches!(phase, OutboundHandoffPhase::Completed))
+                .min_by_key(|(key, _)| key.map_epoch)
+                .map(|(key, _)| key.clone())
+                .or_else(|| {
+                    self.outbound_handoffs
+                        .keys()
+                        .min_by_key(|key| key.map_epoch)
+                        .cloned()
+                });
+            let Some(victim) = victim else {
+                break;
+            };
+            self.outbound_handoffs.remove(&victim);
+        }
+    }
 }
 
 type DomainHandoffLocks = Mutex<BTreeMap<(RunId, String), Arc<AsyncMutex<()>>>>;
+type OutboundRunLocks = Mutex<BTreeMap<RunId, Arc<AsyncMutex<()>>>>;
 
 /// Shared state of the Partitioned crawl contribution on one engine instance.
 ///
@@ -279,9 +712,27 @@ struct State {
     /// `HandoffDomainHandler` so concurrent handoff retries never interleave
     /// `refetch_stops` insert, snapshot commit, and rollback (#4502).
     handoff_locks: DomainHandoffLocks,
+    /// Per-`(crawl_id, domain_key)` async serialization locks for
+    /// `ResolveForwardOwnerHandler` (kept distinct from `handoff_locks` so
+    /// Lead-local handoff installs never deadlock, #4478).
+    resolve_owner_locks: DomainHandoffLocks,
+    /// Per-`source_run_id` async serialization locks for outbound
+    /// `DrainDomainsHandler` retries so a repeated `partition.drain_domains`
+    /// waits for an in-flight call and observes its recorded phase (#4512).
+    outbound_handoff_locks: OutboundRunLocks,
+    /// Active per-Partition link forwarder handles keyed by Partition Run ID
+    /// (#4478).
+    active_forwarders: Mutex<BTreeMap<RunId, Arc<ForwarderHandle>>>,
+    /// Active member-addition reconciliation task channels keyed by crawl ID
+    /// (#4512).
+    reconcilers: Mutex<ReconcilerTable>,
     /// Serializes writes to `partitioned-crawls.sqlite` so concurrent map
     /// updates never persist a lower epoch after a higher epoch (#4501).
     store_write_lock: Arc<Mutex<()>>,
+    /// Per-`State` monotonic nonce mixed with `EngineContext::draw_u64()` to
+    /// mint unique per-attempt `start_token` values even within the same wall
+    /// millisecond (#4426).
+    start_token_nonce: AtomicU64,
 }
 
 impl State {
@@ -292,7 +743,174 @@ impl State {
             hydrated: Mutex::new(false),
             registry: Arc::new(RwLock::new(CrawlRegistry::default())),
             handoff_locks: Mutex::new(BTreeMap::new()),
+            resolve_owner_locks: Mutex::new(BTreeMap::new()),
+            outbound_handoff_locks: Mutex::new(BTreeMap::new()),
+            active_forwarders: Mutex::new(BTreeMap::new()),
+            reconcilers: Mutex::new(ReconcilerTable::default()),
             store_write_lock: Arc::new(Mutex::new(())),
+            start_token_nonce: AtomicU64::new(0),
+        }
+    }
+
+    fn next_start_token(&self, context: &CallContext) -> String {
+        let random_bits = context.engine().draw_u64();
+        let nonce = self
+            .start_token_nonce
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        format!("{random_bits:016x}-{nonce:016x}")
+    }
+
+    fn resolve_owner_lock(&self, crawl_id: &RunId, domain_key: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.resolve_owner_locks.lock();
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(
+            locks
+                .entry((crawl_id.clone(), domain_key.to_owned()))
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn pending_ended_owner_handoff(
+        &self,
+        crawl_id: &RunId,
+        domain_key: &str,
+    ) -> Option<(PartitionSlot, PartitionSlot, u64)> {
+        self.registry
+            .read()
+            .pending_ended_owner_handoffs
+            .get(&(crawl_id.clone(), domain_key.to_owned()))
+            .cloned()
+    }
+
+    fn set_pending_ended_owner_handoff(
+        &self,
+        crawl_id: RunId,
+        domain_key: String,
+        ended: PartitionSlot,
+        target: PartitionSlot,
+        map_epoch: u64,
+    ) {
+        let mut registry = self.registry.write();
+        let key = (crawl_id, domain_key);
+        let CrawlRegistry {
+            known,
+            pending_ended_owner_handoffs,
+            ..
+        } = &mut *registry;
+        if !pending_ended_owner_handoffs.contains_key(&key)
+            && pending_ended_owner_handoffs.len() >= MAX_HANDOFF_HISTORY_ENTRIES
+        {
+            pending_ended_owner_handoffs.retain(|(cid, _), _| known.contains_key(cid));
+            while pending_ended_owner_handoffs.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
+                let Some(victim) = pending_ended_owner_handoffs
+                    .iter()
+                    .min_by_key(|(_, (_, _, epoch))| *epoch)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                pending_ended_owner_handoffs.remove(&victim);
+            }
+        }
+        pending_ended_owner_handoffs.insert(key, (ended, target, map_epoch));
+    }
+
+    fn clear_pending_ended_owner_handoff(&self, crawl_id: &RunId, domain_key: &str) {
+        self.registry
+            .write()
+            .pending_ended_owner_handoffs
+            .remove(&(crawl_id.clone(), domain_key.to_owned()));
+    }
+
+    fn set_durability_policy(&self, run_id: RunId, policy: ForwardDurabilityPolicy) {
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            durability_policies,
+            by_partition_run,
+            ..
+        } = &mut *registry;
+        CrawlRegistry::bound_partition_run_map(durability_policies, by_partition_run, &run_id);
+        durability_policies.insert(run_id, policy);
+    }
+
+    fn durability_policy_for(
+        &self,
+        record: &PartitionedCrawlRecord,
+        run_id: &RunId,
+        settings: &Map<String, Value>,
+    ) -> ForwardDurabilityPolicy {
+        if settings.contains_key("run_state") {
+            let policy = ForwardDurabilityPolicy::from_settings_map(settings);
+            self.set_durability_policy(run_id.clone(), policy);
+            return policy;
+        }
+        if let Some(policy) = self
+            .registry
+            .read()
+            .durability_policies
+            .get(run_id)
+            .copied()
+        {
+            return policy;
+        }
+        if let Some(params) = &record.start_params {
+            return ForwardDurabilityPolicy::from_settings_map(&params.settings);
+        }
+        ForwardDurabilityPolicy::default()
+    }
+
+    fn forwarder_status(&self, run_id: &RunId) -> (usize, Option<ForwardingIncompleteRecord>) {
+        let Some(handle) = self.active_forwarders.lock().get(run_id).cloned() else {
+            return (0, None);
+        };
+        (handle.pending_count(), handle.terminal_error())
+    }
+
+    fn cancel_forwarders_for_crawl(&self, record: &PartitionedCrawlRecord) {
+        let guard = self.active_forwarders.lock();
+        for slot in &record.map.slots {
+            if let Some(handle) = guard.get(&slot.run_id) {
+                handle.cancel();
+            }
+        }
+    }
+
+    fn record_incomplete_forward(
+        &self,
+        crawl_id: &RunId,
+        entry: ForwardingIncompleteRecord,
+    ) -> Option<PartitionedCrawlRecord> {
+        let error_code = entry.code.clone();
+        let updated = {
+            let mut registry = self.registry.write();
+            let record = registry.known.get_mut(crawl_id)?;
+            Self::merge_incomplete_forwards(&mut record.incomplete_forwards, vec![entry]);
+            record.clone()
+        };
+        tracing::trace!(
+            target: goodfetch_engine::runs::outcome::OUTCOME_TARGET,
+            run_id = %crawl_id,
+            error_code = error_code.as_str(),
+            "the run recorded an error code"
+        );
+        Some(updated)
+    }
+
+    fn merge_incomplete_forwards(
+        target: &mut Vec<ForwardingIncompleteRecord>,
+        incoming: Vec<ForwardingIncompleteRecord>,
+    ) {
+        for entry in incoming {
+            if let Some(existing) = target.iter_mut().find(|e| {
+                e.source_run_id == entry.source_run_id
+                    && e.source_partition == entry.source_partition
+                    && e.reason == entry.reason
+            }) {
+                *existing = entry;
+            } else {
+                target.push(entry);
+            }
         }
     }
 
@@ -306,20 +924,475 @@ impl State {
         )
     }
 
+    fn outbound_handoff_lock(&self, source_run_id: &RunId) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.outbound_handoff_locks.lock();
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        Arc::clone(
+            locks
+                .entry(source_run_id.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    fn outbound_handoff_phase(&self, key: &OutboundHandoffKey) -> Option<OutboundHandoffPhase> {
+        self.registry.read().outbound_handoffs.get(key).cloned()
+    }
+
+    fn set_outbound_handoff_phase(&self, key: OutboundHandoffKey, phase: OutboundHandoffPhase) {
+        let mut registry = self.registry.write();
+        if !registry.outbound_handoffs.contains_key(&key) {
+            registry.bound_outbound_handoffs();
+        }
+        registry.outbound_handoffs.insert(key, phase);
+    }
+
+    fn record_pending_added_handoffs(&self, crawl_id: &RunId, items: Vec<PendingAddedHandoff>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            known,
+            pending_added_handoffs,
+            ..
+        } = &mut *registry;
+        CrawlRegistry::bound_crawl_map(pending_added_handoffs, known, crawl_id);
+        let entry = pending_added_handoffs.entry(crawl_id.clone()).or_default();
+        for item in items {
+            if entry.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
+                break;
+            }
+            let duplicate = entry.iter().any(|existing| {
+                existing.map_epoch == item.map_epoch
+                    && existing.mv.from_partition == item.mv.from_partition
+                    && existing.mv.to_partition == item.mv.to_partition
+                    && existing.mv.domain_key == item.mv.domain_key
+            });
+            if !duplicate {
+                entry.push(item);
+            }
+        }
+    }
+
+    fn pending_added_handoffs(&self, crawl_id: &RunId) -> Vec<PendingAddedHandoff> {
+        self.registry
+            .read()
+            .pending_added_handoffs
+            .get(crawl_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn retain_pending_added_handoffs(
+        &self,
+        crawl_id: &RunId,
+        mut keep: impl FnMut(&PendingAddedHandoff) -> bool,
+    ) -> bool {
+        let mut registry = self.registry.write();
+        let Some(entries) = registry.pending_added_handoffs.get_mut(crawl_id) else {
+            return false;
+        };
+        entries.retain(|item| keep(item));
+        let has_remaining = !entries.is_empty();
+        if !has_remaining {
+            registry.pending_added_handoffs.remove(crawl_id);
+        }
+        has_remaining
+    }
+
+    fn clear_pending_added_handoffs(&self, crawl_id: &RunId) {
+        self.registry
+            .write()
+            .pending_added_handoffs
+            .remove(crawl_id);
+    }
+
+    fn has_pending_added_handoffs(&self, crawl_id: &RunId) -> bool {
+        self.registry
+            .read()
+            .pending_added_handoffs
+            .get(crawl_id)
+            .is_some_and(|items| !items.is_empty())
+    }
+
+    fn ensure_reconciler_channel(
+        &self,
+        crawl_id: &RunId,
+    ) -> Option<(u64, tokio::sync::watch::Receiver<ReconcileControl>)> {
+        let mut table = self.reconcilers.lock();
+        if let Some((_, tx)) = table.active.get(crawl_id) {
+            tx.send_modify(|ctrl| {
+                *ctrl = match *ctrl {
+                    ReconcileControl::Active(seq) => ReconcileControl::Active(seq.wrapping_add(1)),
+                    ReconcileControl::Cancelled => ReconcileControl::Active(1),
+                };
+            });
+            return None;
+        }
+        table.next_id = table.next_id.wrapping_add(1);
+        let id = table.next_id;
+        let (tx, rx) = tokio::sync::watch::channel(ReconcileControl::Active(1));
+        table.active.insert(crawl_id.clone(), (id, tx));
+        Some((id, rx))
+    }
+
+    fn wake_reconciler(&self, crawl_id: &RunId) {
+        let table = self.reconcilers.lock();
+        if let Some((_, tx)) = table.active.get(crawl_id) {
+            tx.send_if_modified(|ctrl| {
+                if let ReconcileControl::Active(seq) = *ctrl {
+                    *ctrl = ReconcileControl::Active(seq.wrapping_add(1));
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    fn cancel_reconciler(&self, crawl_id: &RunId) {
+        self.clear_pending_added_handoffs(crawl_id);
+        let removed = self.reconcilers.lock().active.remove(crawl_id);
+        if let Some((_, tx)) = removed {
+            let _ = tx.send(ReconcileControl::Cancelled);
+        }
+    }
+
+    /// Atomically retires `reconciler_id` for `crawl_id` only when no
+    /// concurrent wake bumped `ReconcileControl::Active(seq)` past
+    /// `observed_seq` and (unless `exhausted`) no new `pending_added_handoffs`
+    /// were recorded after the last sweep (#4512).
+    fn try_finish_reconciler(
+        &self,
+        crawl_id: &RunId,
+        reconciler_id: u64,
+        observed_seq: u64,
+        exhausted: bool,
+    ) -> bool {
+        let mut table = self.reconcilers.lock();
+        let Some((id, tx)) = table.active.get(crawl_id) else {
+            return true;
+        };
+        if *id != reconciler_id {
+            return true;
+        }
+        let current = *tx.borrow();
+        match current {
+            ReconcileControl::Cancelled => {
+                table.active.remove(crawl_id);
+                true
+            }
+            ReconcileControl::Active(current_seq) => {
+                if current_seq != observed_seq {
+                    return false;
+                }
+                if !exhausted && self.has_pending_added_handoffs(crawl_id) {
+                    return false;
+                }
+                table.active.remove(crawl_id);
+                true
+            }
+        }
+    }
+
+    fn finish_cancelled_reconciler(&self, crawl_id: &RunId, reconciler_id: u64) {
+        let mut table = self.reconcilers.lock();
+        if table
+            .active
+            .get(crawl_id)
+            .is_some_and(|(id, _)| *id == reconciler_id)
+        {
+            table.active.remove(crawl_id);
+        }
+    }
+
     fn is_acked(&self, key: &ActivatedHandoffKey) -> bool {
         self.registry.read().acked_domains.contains(key)
     }
 
     fn record_acked(&self, key: ActivatedHandoffKey) -> bool {
-        self.registry.write().acked_domains.insert(key)
+        let mut registry = self.registry.write();
+        if !registry.acked_domains.contains(&key) {
+            let CrawlRegistry {
+                acked_domains,
+                by_partition_run,
+                ..
+            } = &mut *registry;
+            CrawlRegistry::bound_activated_set(acked_domains, by_partition_run);
+        }
+        registry.acked_domains.insert(key)
     }
 
     fn is_activated(&self, key: &ActivatedHandoffKey) -> bool {
         self.registry.read().activated_domains.contains(key)
     }
 
+    fn record_held_incoming_fences(
+        &self,
+        run_id: &RunId,
+        map_epoch: u64,
+        domains: impl IntoIterator<Item = (String, Option<String>)>,
+        snapshot_installed: bool,
+    ) {
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            held_incoming_fences,
+            by_partition_run,
+            ..
+        } = &mut *registry;
+        for (domain_key, from_member) in domains {
+            let key = (run_id.clone(), domain_key);
+            if !held_incoming_fences.contains_key(&key)
+                && held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES
+            {
+                held_incoming_fences.retain(|(rid, _), _| by_partition_run.contains_key(rid));
+                while held_incoming_fences.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
+                    let Some(victim) = held_incoming_fences
+                        .iter()
+                        .min_by_key(|(_, fence)| fence.map_epoch)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    held_incoming_fences.remove(&victim);
+                }
+            }
+            let snapshot_installed_epoch = snapshot_installed.then_some(map_epoch);
+            let incoming_from = from_member;
+            held_incoming_fences
+                .entry(key)
+                .and_modify(|existing| {
+                    existing.map_epoch = existing.map_epoch.max(map_epoch);
+                    existing.earliest_epoch = existing.earliest_epoch.min(map_epoch);
+                    if let Some(installed_epoch) = snapshot_installed_epoch {
+                        existing.snapshot_installed_epoch = Some(
+                            existing
+                                .snapshot_installed_epoch
+                                .map_or(installed_epoch, |prev| prev.max(installed_epoch)),
+                        );
+                    }
+                    existing.sources.merge(incoming_from.clone());
+                })
+                .or_insert_with(|| HeldIncomingFence {
+                    map_epoch,
+                    earliest_epoch: map_epoch,
+                    sources: FenceSourceProvenance::from_option(incoming_from),
+                    snapshot_installed_epoch,
+                });
+        }
+    }
+
+    fn has_newer_held_incoming(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
+        self.registry
+            .read()
+            .held_incoming_fences
+            .get(&(run_id.clone(), domain_key.to_owned()))
+            .is_some_and(|fence| fence.map_epoch > map_epoch)
+    }
+
+    /// Returns `Some(lift_epoch)` when `reconcile_withdrawn_target_moves`'s
+    /// unacked (`None`) branch for `(source_run_id -> withdrawn_member,
+    /// domain_key, map_epoch)` may safely lift a `PublishMap` `held_incoming`
+    /// fence on `source_run_id`: refuses if a newer outbound handoff or
+    /// `draining_out` exists, if `domain_key` moved away from `source_run_id`
+    /// at a newer epoch, if a real snapshot was installed, or if the active
+    /// `held_incoming` fence came from a newer epoch with a different or
+    /// unknown source member (#4512).
+    fn can_lift_withdrawn_target_hold(
+        &self,
+        crawl_id: &RunId,
+        source_run_id: &RunId,
+        domain_key: &str,
+        withdrawn_member: &str,
+        map_epoch: u64,
+    ) -> Option<u64> {
+        let registry = self.registry.read();
+        if registry.outbound_handoffs.keys().any(|key| {
+            key.source_run_id == *source_run_id
+                && key.domain_key == domain_key
+                && key.map_epoch > map_epoch
+        }) {
+            return None;
+        }
+        if registry
+            .draining_out_epochs
+            .get(&(source_run_id.clone(), domain_key.to_owned()))
+            .is_some_and(|&draining_epoch| draining_epoch > map_epoch)
+        {
+            return None;
+        }
+        if registry.known.get(crawl_id).is_some_and(|record| {
+            record.map.map_epoch > map_epoch
+                && record.map.owner_of(domain_key).run_id != *source_run_id
+        }) {
+            return None;
+        }
+        let fence = registry
+            .held_incoming_fences
+            .get(&(source_run_id.clone(), domain_key.to_owned()))?;
+        if fence.earliest_epoch <= map_epoch || fence.snapshot_installed_epoch.is_some() {
+            return None;
+        }
+        fence
+            .sources
+            .is_sole_member(withdrawn_member)
+            .then_some(fence.map_epoch)
+    }
+
+    fn clear_held_incoming_epoch(&self, run_id: &RunId, domain_key: &str, max_epoch: Option<u64>) {
+        let mut registry = self.registry.write();
+        let key = (run_id.clone(), domain_key.to_owned());
+        let should_remove = registry
+            .held_incoming_fences
+            .get(&key)
+            .is_some_and(|fence| max_epoch.is_none_or(|limit| fence.map_epoch <= limit));
+        if should_remove {
+            registry.held_incoming_fences.remove(&key);
+        }
+    }
+
+    fn record_draining_out_epochs(
+        &self,
+        run_id: &RunId,
+        map_epoch: u64,
+        domains: impl IntoIterator<Item = String>,
+    ) {
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            draining_out_epochs,
+            by_partition_run,
+            ..
+        } = &mut *registry;
+        for domain_key in domains {
+            let key = (run_id.clone(), domain_key);
+            if !draining_out_epochs.contains_key(&key)
+                && draining_out_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES
+            {
+                draining_out_epochs.retain(|(rid, _), _| by_partition_run.contains_key(rid));
+                while draining_out_epochs.len() >= MAX_HANDOFF_HISTORY_ENTRIES {
+                    let Some(victim) = draining_out_epochs
+                        .iter()
+                        .min_by_key(|(_, epoch)| **epoch)
+                        .map(|(k, _)| k.clone())
+                    else {
+                        break;
+                    };
+                    draining_out_epochs.remove(&victim);
+                }
+            }
+            draining_out_epochs
+                .entry(key)
+                .and_modify(|existing| *existing = (*existing).max(map_epoch))
+                .or_insert(map_epoch);
+        }
+    }
+
+    fn has_newer_draining_out(&self, run_id: &RunId, domain_key: &str, map_epoch: u64) -> bool {
+        self.registry
+            .read()
+            .draining_out_epochs
+            .get(&(run_id.clone(), domain_key.to_owned()))
+            .is_some_and(|&draining_epoch| draining_epoch > map_epoch)
+    }
+
+    fn clear_draining_out_epoch(&self, run_id: &RunId, domain_key: &str, max_epoch: Option<u64>) {
+        let mut registry = self.registry.write();
+        let key = (run_id.clone(), domain_key.to_owned());
+        let should_remove = registry
+            .draining_out_epochs
+            .get(&key)
+            .is_some_and(|&draining_epoch| max_epoch.is_none_or(|limit| draining_epoch <= limit));
+        if should_remove {
+            registry.draining_out_epochs.remove(&key);
+        }
+    }
+
+    /// Returns `true` when `source_run_id` has already installed a newer-epoch
+    /// snapshot or activated `domain_key` at a strictly newer `map_epoch` than
+    /// `map_epoch`, so delayed epoch-`map_epoch` source cleanup MUST NOT delete
+    /// `source_run_id`'s live `work_items`, `visited`, `payloads`,
+    /// `partition_domain_state`, or `refetch_stops` (#4512).
+    ///
+    /// A bare `record.map` owner change or `PublishMap` `held_incoming` fence
+    /// without a newer-epoch snapshot install is NOT enough: while awaiting
+    /// `runs adopt`, `source_run_id` still holds only stale pre-`map_epoch`
+    /// rows that must be commit-drained while keeping `held_incoming` fenced.
+    fn domain_reassigned_to_source_since(
+        &self,
+        source_run_id: &RunId,
+        domain_key: &str,
+        map_epoch: u64,
+    ) -> bool {
+        let registry = self.registry.read();
+        if registry
+            .held_incoming_fences
+            .get(&(source_run_id.clone(), domain_key.to_owned()))
+            .is_some_and(|fence| {
+                fence
+                    .snapshot_installed_epoch
+                    .is_some_and(|epoch| epoch > map_epoch)
+            })
+        {
+            return true;
+        }
+        registry.activated_domains.iter().any(|key| {
+            key.target_run_id == *source_run_id
+                && key.domain_key == domain_key
+                && key.map_epoch > map_epoch
+        })
+    }
+
+    /// Returns `Some(current_epoch)` when `crawl_id`'s current map advanced
+    /// past `map_epoch` and assigns `domain_key` back to `source_run_id`, so
+    /// delayed epoch-`map_epoch` cleanup knows it must ensure a `held_incoming`
+    /// fence before committing the stale drain even if the removal `PublishMap`
+    /// hold was dropped (#4512).
+    fn domain_reassigned_to_source_in_map(
+        &self,
+        crawl_id: &RunId,
+        source_run_id: &RunId,
+        domain_key: &str,
+        map_epoch: u64,
+    ) -> Option<u64> {
+        let registry = self.registry.read();
+        let record = registry.known.get(crawl_id)?;
+        (record.map.map_epoch > map_epoch
+            && record.map.owner_of(domain_key).run_id == *source_run_id)
+            .then_some(record.map.map_epoch)
+    }
+
+    /// Returns `true` when `crawl_id`'s current map advanced past `map_epoch`
+    /// and assigned `domain_key` to a Partition other than `run_id`, so a
+    /// delayed `ActivateDomain` for `map_epoch` must not unfence `domain_key`
+    /// or clear a newer outbound drain on `run_id` (#4512).
+    fn domain_moved_away_at_newer_epoch(
+        &self,
+        crawl_id: &RunId,
+        run_id: &RunId,
+        domain_key: &str,
+        map_epoch: u64,
+    ) -> bool {
+        self.registry
+            .read()
+            .known
+            .get(crawl_id)
+            .is_some_and(|record| {
+                record.map.map_epoch > map_epoch
+                    && record.map.owner_of(domain_key).run_id != *run_id
+            })
+    }
+
     fn record_activated(&self, key: ActivatedHandoffKey) -> bool {
-        self.registry.write().activated_domains.insert(key)
+        let mut registry = self.registry.write();
+        if !registry.activated_domains.contains(&key) {
+            let CrawlRegistry {
+                activated_domains,
+                by_partition_run,
+                ..
+            } = &mut *registry;
+            CrawlRegistry::bound_activated_set(activated_domains, by_partition_run);
+        }
+        registry.activated_domains.insert(key)
     }
 
     fn record_fenced_removals(
@@ -327,12 +1400,20 @@ impl State {
         crawl_id: &RunId,
         moves: impl IntoIterator<Item = FencedDomainMove>,
     ) {
-        self.registry
-            .write()
-            .fenced_removals
-            .entry(crawl_id.clone())
-            .or_default()
-            .extend(moves);
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            known,
+            fenced_removals,
+            ..
+        } = &mut *registry;
+        CrawlRegistry::bound_crawl_map(fenced_removals, known, crawl_id);
+        let set = fenced_removals.entry(crawl_id.clone()).or_default();
+        for mv in moves {
+            if set.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
+                break;
+            }
+            set.insert(mv);
+        }
     }
 
     fn fenced_removals_for(&self, crawl_id: &RunId, from_member: &str) -> Vec<FencedDomainMove> {
@@ -356,6 +1437,17 @@ impl State {
         initial: PartitionMap,
     ) -> Arc<RwLock<Arc<PartitionMap>>> {
         let mut registry = self.registry.write();
+        if !registry.live_maps.contains_key(crawl_id) {
+            registry
+                .live_maps
+                .retain(|_, handle| Arc::strong_count(handle) > 1);
+            while registry.live_maps.len() >= MAX_KNOWN_CRAWLS {
+                let Some(oldest) = registry.live_maps.keys().next().cloned() else {
+                    break;
+                };
+                registry.live_maps.remove(&oldest);
+            }
+        }
         Arc::clone(
             registry
                 .live_maps
@@ -365,12 +1457,20 @@ impl State {
     }
 
     fn record_domains(&self, crawl_id: &RunId, domains: impl IntoIterator<Item = String>) {
-        self.registry
-            .write()
-            .known_domains
-            .entry(crawl_id.clone())
-            .or_default()
-            .extend(domains);
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            known,
+            known_domains,
+            ..
+        } = &mut *registry;
+        CrawlRegistry::bound_crawl_map(known_domains, known, crawl_id);
+        let set = known_domains.entry(crawl_id.clone()).or_default();
+        for domain in domains {
+            if set.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
+                break;
+            }
+            set.insert(domain);
+        }
     }
 
     async fn known_domains_of(&self, crawl_id: &RunId) -> Vec<String> {
@@ -441,6 +1541,10 @@ impl State {
         self.host.lock().clock
     }
 
+    fn monotonic_now(&self) -> tokio::time::Instant {
+        self.clock().unwrap_or_else(Clock::system).now()
+    }
+
     fn handoff_handles(&self) -> Option<(Arc<dyn GroupPeer>, RunIndex, Clock)> {
         let host = self.host.lock();
         let peer = host.peer_weak.as_ref().and_then(Weak::upgrade)?;
@@ -449,18 +1553,91 @@ impl State {
         Some((peer, run_index, clock))
     }
 
-    fn sync_registry_indexes(registry: &mut CrawlRegistry, record: &PartitionedCrawlRecord) {
-        if let Some(params) = &record.start_params {
-            registry
-                .start_params
-                .insert(record.crawl_id.clone(), params.clone());
+    fn reconciler_handles(&self) -> Option<(Arc<dyn GroupPeer>, Clock, TaskStarter)> {
+        let host = self.host.lock();
+        let peer = host.peer_weak.as_ref().and_then(Weak::upgrade)?;
+        let clock = host.clock?;
+        let task_starter = host.task_starter.clone()?;
+        Some((peer, clock, task_starter))
+    }
+
+    fn active_protected_crawls(&self) -> BTreeSet<RunId> {
+        let mut protected: BTreeSet<RunId> =
+            self.reconcilers.lock().active.keys().cloned().collect();
+        let forwarders = self.active_forwarders.lock();
+        for handle in forwarders.values() {
+            if !handle.is_finished() {
+                protected.insert(handle.crawl_id().clone());
+            }
         }
+        protected
+    }
+
+    fn prune_removed_forwarders(&self, part_ids: &[RunId]) {
+        if part_ids.is_empty() {
+            return;
+        }
+        let mut guard = self.active_forwarders.lock();
+        for part_id in part_ids {
+            if let Some(handle) = guard.remove(part_id) {
+                handle.cancel();
+            }
+        }
+    }
+
+    fn prune_finished_forwarders(&self, part_ids: &[RunId]) {
+        if part_ids.is_empty() {
+            return;
+        }
+        let mut guard = self.active_forwarders.lock();
+        for part_id in part_ids {
+            if guard
+                .get(part_id)
+                .is_some_and(|handle| handle.is_finished())
+            {
+                guard.remove(part_id);
+            }
+        }
+    }
+
+    fn remove_crawl_metadata(&self, crawl_id: &RunId, guard: Option<&FailedStartGuard>) -> bool {
+        let removed_parts = self.registry.write().remove_crawl(crawl_id, guard);
+        let Some(part_ids) = removed_parts else {
+            return false;
+        };
+        self.cancel_reconciler(crawl_id);
+        self.prune_removed_forwarders(&part_ids);
+        true
+    }
+
+    fn cleanup_failed_partition_start(&self, part_run_id: &RunId) {
+        if let Some(handle) = self.active_forwarders.lock().remove(part_run_id) {
+            handle.cancel();
+        }
+        let mut registry = self.registry.write();
+        registry.domain_keys.remove(part_run_id);
+        registry.durability_policies.remove(part_run_id);
+        registry.run_folders.remove(part_run_id);
+        registry
+            .held_incoming_fences
+            .retain(|(run_id, _), _| run_id != part_run_id);
+        registry
+            .draining_out_epochs
+            .retain(|(run_id, _), _| run_id != part_run_id);
+    }
+
+    fn sync_registry_indexes(registry: &mut CrawlRegistry, record: &PartitionedCrawlRecord) {
         if !record.known_domains.is_empty() {
-            registry
+            let set = registry
                 .known_domains
                 .entry(record.crawl_id.clone())
-                .or_default()
-                .extend(record.known_domains.iter().cloned());
+                .or_default();
+            for domain in &record.known_domains {
+                if set.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
+                    break;
+                }
+                set.insert(domain.clone());
+            }
         }
         let dk = (!record.domain_keys.is_empty())
             .then(|| Arc::new(DomainKeys::new(record.domain_keys.clone())));
@@ -470,9 +1647,15 @@ impl State {
                 (record.crawl_id.clone(), slot.partition),
             );
             if let Some(ref dk) = dk {
-                registry
-                    .domain_keys
-                    .insert(slot.run_id.clone(), Arc::clone(dk));
+                let CrawlRegistry {
+                    domain_keys,
+                    by_partition_run,
+                    ..
+                } = &mut *registry;
+                CrawlRegistry::bound_partition_run_map(domain_keys, by_partition_run, &slot.run_id);
+                domain_keys
+                    .entry(slot.run_id.clone())
+                    .or_insert_with(|| Arc::clone(dk));
             }
         }
     }
@@ -500,8 +1683,24 @@ impl State {
     }
 
     fn cache_record(&self, record: PartitionedCrawlRecord) -> PartitionedCrawlRecord {
-        let (merged, live_map) = {
+        let mut now = self.monotonic_now();
+        let mut protected: Option<BTreeSet<RunId>> = None;
+        let (merged, live_map, evicted_parts) = loop {
             let mut registry = self.registry.write();
+            let needs_eviction = !registry.known.contains_key(&record.crawl_id)
+                && registry.known.len() >= MAX_KNOWN_CRAWLS;
+            if needs_eviction && protected.is_none() {
+                drop(registry);
+                protected = Some(self.active_protected_crawls());
+                now = self.monotonic_now();
+                continue;
+            }
+            let evicted_parts = match protected.as_ref() {
+                Some(protected) => {
+                    registry.evict_oldest_known_if_full(&record.crawl_id, protected, now)
+                }
+                None => Vec::new(),
+            };
             let live_map = registry.live_maps.get(&record.crawl_id).cloned();
             let updated = if let Some(existing) = registry.known.get_mut(&record.crawl_id) {
                 if record.map.map_epoch > existing.map.map_epoch {
@@ -513,8 +1712,17 @@ impl State {
                 if existing.domain_keys.is_empty() && !record.domain_keys.is_empty() {
                     existing.domain_keys = record.domain_keys;
                 }
-                existing.known_domains.extend(record.known_domains);
+                for domain in record.known_domains {
+                    if existing.known_domains.len() >= MAX_KNOWN_DOMAINS_PER_CRAWL {
+                        break;
+                    }
+                    existing.known_domains.insert(domain);
+                }
                 Self::merge_departed(&mut existing.departed, record.departed);
+                Self::merge_incomplete_forwards(
+                    &mut existing.incomplete_forwards,
+                    record.incomplete_forwards,
+                );
                 existing.clone()
             } else {
                 registry
@@ -523,8 +1731,9 @@ impl State {
                 record
             };
             Self::sync_registry_indexes(&mut registry, &updated);
-            (updated, live_map)
+            break (updated, live_map, evicted_parts);
         };
+        self.prune_finished_forwarders(&evicted_parts);
         Self::advance_live_map(live_map, merged.map.clone());
         merged
     }
@@ -539,7 +1748,11 @@ impl State {
         crawl_id: &RunId,
         map: PartitionMap,
     ) -> Result<(u64, Option<PartitionedCrawlRecord>), CallError> {
-        let (effective_epoch, updated, live_map) = {
+        let clock = self.clock().unwrap_or_else(Clock::system);
+        let mut now = clock.now();
+        let created_at = epoch_millis(clock.wall());
+        let mut protected: Option<BTreeSet<RunId>> = None;
+        let (effective_epoch, updated, live_map, evicted_parts) = loop {
             let mut registry = self.registry.write();
             let live_map = registry.live_maps.get(crawl_id).cloned();
             if let Some(existing) = registry.known.get_mut(crawl_id) {
@@ -561,22 +1774,34 @@ impl State {
                 existing.map = map;
                 let updated = existing.clone();
                 Self::sync_registry_indexes(&mut registry, &updated);
-                (updated.map.map_epoch, Some(updated), live_map)
-            } else {
-                let record = PartitionedCrawlRecord {
-                    crawl_id: crawl_id.clone(),
-                    map,
-                    created_at: 0,
-                    domain_keys: BTreeMap::new(),
-                    start_params: None,
-                    known_domains: BTreeSet::new(),
-                    departed: Vec::new(),
-                };
-                registry.known.insert(crawl_id.clone(), record.clone());
-                Self::sync_registry_indexes(&mut registry, &record);
-                (record.map.map_epoch, Some(record), live_map)
+                break (updated.map.map_epoch, Some(updated), live_map, Vec::new());
             }
+            if registry.known.len() >= MAX_KNOWN_CRAWLS && protected.is_none() {
+                drop(registry);
+                protected = Some(self.active_protected_crawls());
+                now = clock.now();
+                continue;
+            }
+            let evicted_parts = match protected.as_ref() {
+                Some(protected) => registry.evict_oldest_known_if_full(crawl_id, protected, now),
+                None => Vec::new(),
+            };
+            let record = PartitionedCrawlRecord {
+                crawl_id: crawl_id.clone(),
+                map,
+                created_at,
+                start_token: None,
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            registry.known.insert(crawl_id.clone(), record.clone());
+            Self::sync_registry_indexes(&mut registry, &record);
+            break (record.map.map_epoch, Some(record), live_map, evicted_parts);
         };
+        self.prune_finished_forwarders(&evicted_parts);
         if let Some(ref rec) = updated {
             Self::advance_live_map(live_map, rec.map.clone());
         }
@@ -616,6 +1841,7 @@ impl State {
         peer: Option<&Arc<dyn GroupPeer>>,
         run_index: impl FnOnce() -> RunIndex,
         clock: impl FnOnce() -> Clock,
+        task_starter: impl FnOnce() -> TaskStarter,
     ) -> Option<PathBuf> {
         let mut host = self.host.lock();
         if host.store_path.is_none() {
@@ -632,6 +1858,9 @@ impl State {
         }
         if host.clock.is_none() {
             host.clock = Some(clock());
+        }
+        if host.task_starter.is_none() {
+            host.task_starter = Some(task_starter());
         }
         host.store_path.clone()
     }
@@ -650,6 +1879,7 @@ impl State {
             peer.as_ref(),
             || context.engine().run_index().clone(),
             || context.engine().clock(),
+            || context.engine().task_starter().clone(),
         )
     }
 
@@ -660,6 +1890,7 @@ impl State {
             Some(&ctx.peer),
             || ctx.run_index.clone(),
             || ctx.clock,
+            || ctx.task_starter.clone(),
         );
         self.hydrate_from_path_if_needed(path);
     }
@@ -773,16 +2004,96 @@ impl State {
         .await;
     }
 
+    async fn delete_record_async(&self, crawl_id: RunId, guard: Option<FailedStartGuard>) {
+        let path = self.host.lock().store_path.clone();
+        let Some(path) = path else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.store_write_lock);
+        let registry = Arc::clone(&self.registry);
+        self.run_blocking(move || {
+            let _guard = write_lock.lock();
+            if let Some(ref failed_guard) = guard
+                && let Some(known) = registry.read().known.get(&crawl_id)
+                && !known.matches_failed_start(failed_guard)
+            {
+                return;
+            }
+            if !path.exists() {
+                return;
+            }
+            if let Ok(mut conn) = Connection::open(&path) {
+                let _ = conn.busy_timeout(Duration::from_secs(5));
+                if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                    let should_delete = match guard.as_ref() {
+                        None => true,
+                        Some(failed_guard) => tx
+                            .prepare_cached(
+                                "SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1",
+                            )
+                            .ok()
+                            .and_then(|mut stmt| {
+                                stmt.query_row([crawl_id.as_str()], |row| row.get::<_, String>(0))
+                                    .optional()
+                                    .ok()
+                                    .flatten()
+                            })
+                            .and_then(|json| {
+                                serde_json::from_str::<PartitionedCrawlRecord>(&json).ok()
+                            })
+                            .is_some_and(|existing| existing.matches_failed_start(failed_guard)),
+                    };
+                    if should_delete
+                        && let Ok(mut stmt) =
+                            tx.prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")
+                    {
+                        let _ = stmt.execute([crawl_id.as_str()]);
+                    }
+                    let _ = tx.commit();
+                }
+            }
+        })
+        .await;
+    }
+
     fn attach_forwarder(
-        &self,
+        self: &Arc<Self>,
         target: ForwarderTarget,
         peer: Arc<dyn GroupPeer>,
         context: &CallContext,
         register: bool,
     ) -> Arc<dyn PartitionRouter> {
         let run_id = target.local_run_id.clone();
-        let router: Arc<dyn PartitionRouter> =
-            spawn_forwarder(target, self.runtime.clone(), peer, context);
+        let prepared = prepare_forwarder(
+            target,
+            Some(Arc::clone(self)),
+            self.runtime.clone(),
+            peer,
+            context,
+        );
+        let router: Arc<dyn PartitionRouter> = Arc::clone(prepared.router()) as _;
+        let previous = {
+            let mut forwarders = self.active_forwarders.lock();
+            if !forwarders.contains_key(&run_id) && forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
+                forwarders.retain(|_, existing| {
+                    !existing.is_finished() || existing.terminal_error().is_some()
+                });
+                while forwarders.len() >= MAX_PARTITION_RUN_ENTRIES {
+                    let victim = forwarders
+                        .iter()
+                        .find(|(_, existing)| existing.is_finished())
+                        .map(|(k, _)| k.clone())
+                        .or_else(|| forwarders.keys().next().cloned());
+                    let Some(victim) = victim else {
+                        break;
+                    };
+                    forwarders.remove(&victim);
+                }
+            }
+            forwarders.insert(run_id.clone(), Arc::clone(prepared.handle()))
+        };
+        let previous_exit = previous.map(|prev| prev.cancel_for_replacement());
+        prepared.spawn(previous_exit);
         if register {
             self.runtime.register_router(run_id, Arc::clone(&router));
         }
@@ -815,10 +2126,70 @@ impl State {
         &self,
         run_id: &RunId,
         domain_key: String,
+        max_epoch: Option<u64>,
     ) -> Result<(), CallError> {
-        match self.runtime.unfence_domains(run_id, vec![domain_key]).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == RUN_NOT_FOUND.name => Ok(()),
+        match self
+            .runtime
+            .unfence_domains(run_id, vec![domain_key.clone()])
+            .await
+        {
+            Ok(()) => {
+                self.clear_held_incoming_epoch(run_id, &domain_key, max_epoch);
+                Ok(())
+            }
+            Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                self.clear_held_incoming_epoch(run_id, &domain_key, max_epoch);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn activate_domain_if_live(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+        map_epoch: u64,
+    ) -> Result<(), CallError> {
+        match self
+            .runtime
+            .activate_domain(run_id, domain_key.clone())
+            .await
+        {
+            Ok(()) => {
+                self.clear_held_incoming_epoch(run_id, &domain_key, Some(map_epoch));
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                Ok(())
+            }
+            Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                self.clear_held_incoming_epoch(run_id, &domain_key, Some(map_epoch));
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn clear_draining_out_if_live(
+        &self,
+        run_id: &RunId,
+        domain_key: String,
+        map_epoch: u64,
+        preserve_held_incoming: bool,
+    ) -> Result<(), CallError> {
+        match self
+            .runtime
+            .clear_draining_out_domain(run_id, domain_key.clone(), preserve_held_incoming)
+            .await
+        {
+            Ok(()) => {
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                Ok(())
+            }
+            Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
@@ -827,21 +2198,33 @@ impl State {
         &self,
         run_id: &RunId,
         domain_key: String,
+        map_epoch: u64,
     ) -> Result<(), CallError> {
         match self
             .runtime
-            .mark_draining_out_durable(run_id, domain_key)
+            .mark_draining_out_durable(run_id, domain_key.clone())
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.record_draining_out_epochs(run_id, map_epoch, [domain_key]);
+                Ok(())
+            }
             Err(error) if error.code() == RUN_NOT_FOUND.name => Ok(()),
             Err(error) => Err(error),
         }
     }
 
-    async fn rollback_drained_domains_if_live(&self, run_id: &RunId, domains: Vec<String>) {
+    async fn rollback_drained_domains_if_live(
+        &self,
+        run_id: &RunId,
+        domains: Vec<String>,
+        map_epoch: u64,
+    ) {
         if domains.is_empty() {
             return;
+        }
+        for domain in &domains {
+            self.clear_draining_out_epoch(run_id, domain, Some(map_epoch));
         }
         if let Err(error) = self.runtime.rollback_drained_domains(run_id, domains).await
             && error.code() != RUN_NOT_FOUND.name
@@ -858,10 +2241,33 @@ impl State {
         &self,
         run_id: &RunId,
         domain_key: String,
+        map_epoch: u64,
+        preserve_held_incoming: bool,
     ) -> Result<(), CallError> {
-        match self.runtime.commit_drained_domain(run_id, domain_key).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.code() == RUN_NOT_FOUND.name => Ok(()),
+        let result = if preserve_held_incoming {
+            self.runtime
+                .commit_drained_domain_preserving_held(run_id, domain_key.clone())
+                .await
+        } else {
+            self.runtime
+                .commit_drained_domain(run_id, domain_key.clone())
+                .await
+        };
+        match result {
+            Ok(()) => {
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                if !preserve_held_incoming {
+                    self.clear_held_incoming_epoch(run_id, &domain_key, None);
+                }
+                Ok(())
+            }
+            Err(error) if error.code() == RUN_NOT_FOUND.name => {
+                self.clear_draining_out_epoch(run_id, &domain_key, Some(map_epoch));
+                if !preserve_held_incoming {
+                    self.clear_held_incoming_epoch(run_id, &domain_key, None);
+                }
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
@@ -977,15 +2383,159 @@ impl State {
             .await
     }
 
-    fn insert_prepared(&self, prepared: PreparedPartition) {
-        self.registry
-            .write()
-            .prepared
-            .insert(prepared.run_id.clone(), prepared);
+    fn sweep_expired_prepared(
+        prepared: &mut BTreeMap<RunId, PreparedEntry>,
+        now: tokio::time::Instant,
+    ) {
+        prepared.retain(|_, entry| entry.expires_at > now);
+    }
+
+    fn sweep_expired_pending_partition_starts(
+        pending: &mut BTreeMap<RunId, PendingPartitionStart>,
+        now: tokio::time::Instant,
+    ) {
+        pending.retain(|_, entry| entry.expires_at > now);
+    }
+
+    fn cache_fresh_registration(
+        &self,
+        record: PartitionedCrawlRecord,
+        local_member: Option<&str>,
+    ) -> PartitionedCrawlRecord {
+        let is_fresh_input = record.map.map_epoch == 1 && record.departed.is_empty();
+        let incoming_created_at = record.created_at;
+        let incoming_start_token = record.start_token.clone();
+        let merged = self.cache_record(record);
+        if is_fresh_input
+            && merged.map.map_epoch == 1
+            && merged.departed.is_empty()
+            && merged.created_at == incoming_created_at
+            && merged.start_token == incoming_start_token
+        {
+            self.record_pending_partition_starts(&merged, local_member);
+        }
+        merged
+    }
+
+    fn record_pending_partition_starts(
+        &self,
+        record: &PartitionedCrawlRecord,
+        local_member: Option<&str>,
+    ) {
+        let has_matching_slot = match local_member {
+            Some(member) => record.map.slots.iter().any(|slot| slot.member == member),
+            None => !record.map.slots.is_empty(),
+        };
+        if !has_matching_slot {
+            return;
+        }
+        let now = self.monotonic_now();
+        let expires_at = now + PENDING_PARTITION_START_TTL;
+        let mut registry = self.registry.write();
+        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        for slot in &record.map.slots {
+            if let Some(member) = local_member
+                && slot.member != member
+            {
+                continue;
+            }
+            if !registry.pending_partition_starts.contains_key(&slot.run_id)
+                && registry.pending_partition_starts.len() >= MAX_PARTITION_RUN_ENTRIES
+            {
+                let Some(victim) = registry
+                    .pending_partition_starts
+                    .iter()
+                    .min_by(|(id_a, a), (id_b, b)| {
+                        a.expires_at.cmp(&b.expires_at).then_with(|| id_a.cmp(id_b))
+                    })
+                    .map(|(run_id, _)| run_id.clone())
+                else {
+                    break;
+                };
+                registry.pending_partition_starts.remove(&victim);
+            }
+            registry.pending_partition_starts.insert(
+                slot.run_id.clone(),
+                PendingPartitionStart {
+                    crawl_id: record.crawl_id.clone(),
+                    member: slot.member.clone(),
+                    expires_at,
+                },
+            );
+        }
+    }
+
+    fn has_pending_partition_start(&self, run_id: &RunId, local_member: &str) -> bool {
+        if self.registry.read().pending_partition_starts.is_empty() {
+            return false;
+        }
+        let now = self.monotonic_now();
+        let mut registry = self.registry.write();
+        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        registry
+            .pending_partition_starts
+            .get(run_id)
+            .is_some_and(|entry| entry.member == local_member)
+    }
+
+    fn insert_prepared(&self, prepared: PreparedPartition) -> Result<(), CallError> {
+        let now = self.monotonic_now();
+        let expires_at = now + PREPARED_TTL;
+        let mut registry = self.registry.write();
+        Self::sweep_expired_prepared(&mut registry.prepared, now);
+        if !registry.prepared.contains_key(&prepared.run_id)
+            && registry.prepared.len() >= MAX_PREPARED_ENTRIES
+        {
+            return Err(CallError::new(
+                &RUN_BUSY,
+                format!(
+                    "Partition preparation queue is full ({MAX_PREPARED_ENTRIES} pending); retry once in-flight Partition starts complete"
+                ),
+                &RunDetails {
+                    run_id: prepared.run_id,
+                    path: None,
+                },
+            ));
+        }
+        registry.prepared.insert(
+            prepared.run_id.clone(),
+            PreparedEntry {
+                prepared,
+                expires_at,
+            },
+        );
+        Ok(())
     }
 
     fn take_prepared(&self, run_id: &RunId) -> Option<PreparedPartition> {
-        self.registry.write().prepared.remove(run_id)
+        if self.registry.read().prepared.is_empty() {
+            return None;
+        }
+        let now = self.monotonic_now();
+        let mut registry = self.registry.write();
+        Self::sweep_expired_prepared(&mut registry.prepared, now);
+        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        let taken = registry.prepared.remove(run_id).map(|entry| entry.prepared);
+        if taken.is_some() {
+            registry.pending_partition_starts.remove(run_id);
+        }
+        taken
+    }
+
+    fn remove_prepared(&self, run_id: &RunId) -> bool {
+        {
+            let registry = self.registry.read();
+            if registry.prepared.is_empty() && registry.pending_partition_starts.is_empty() {
+                return false;
+            }
+        }
+        let now = self.monotonic_now();
+        let mut registry = self.registry.write();
+        Self::sweep_expired_prepared(&mut registry.prepared, now);
+        Self::sweep_expired_pending_partition_starts(&mut registry.pending_partition_starts, now);
+        let removed_prepared = registry.prepared.remove(run_id).is_some();
+        let removed_pending = registry.pending_partition_starts.remove(run_id).is_some();
+        removed_prepared || removed_pending
     }
 
     fn domain_keys_for(
@@ -994,40 +2544,52 @@ impl State {
         run_id: &RunId,
         settings: &Map<String, Value>,
     ) -> Arc<DomainKeys> {
-        let mut overrides = record.domain_keys.clone();
         if let Some(map) = settings
             .get("crawl")
             .and_then(|c| c.get("domain_keys"))
             .and_then(Value::as_object)
         {
+            let mut overrides = record.domain_keys.clone();
             for (host, key) in map {
                 if let Some(key_str) = key.as_str() {
                     overrides.insert(host.clone(), key_str.to_owned());
                 }
             }
-        }
-        if !overrides.is_empty() {
             let resolved = Arc::new(DomainKeys::new(overrides));
             self.set_domain_keys(run_id.clone(), Arc::clone(&resolved));
             return resolved;
         }
-        self.registry
-            .read()
-            .domain_keys
-            .get(run_id)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(DomainKeys::default()))
+        if let Some(cached) = self.registry.read().domain_keys.get(run_id).cloned() {
+            return cached;
+        }
+        if !record.domain_keys.is_empty() {
+            let resolved = Arc::new(DomainKeys::new(record.domain_keys.clone()));
+            self.set_domain_keys(run_id.clone(), Arc::clone(&resolved));
+            return resolved;
+        }
+        Arc::new(DomainKeys::default())
     }
 
     fn set_domain_keys(&self, run_id: RunId, domain_keys: Arc<DomainKeys>) {
-        self.registry
-            .write()
-            .domain_keys
-            .insert(run_id, domain_keys);
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            domain_keys: map,
+            by_partition_run,
+            ..
+        } = &mut *registry;
+        CrawlRegistry::bound_partition_run_map(map, by_partition_run, &run_id);
+        map.insert(run_id, domain_keys);
     }
 
     fn set_run_folder(&self, run_id: RunId, folder: PathBuf) {
-        self.registry.write().run_folders.insert(run_id, folder);
+        let mut registry = self.registry.write();
+        let CrawlRegistry {
+            run_folders,
+            by_partition_run,
+            ..
+        } = &mut *registry;
+        CrawlRegistry::bound_partition_run_map(run_folders, by_partition_run, &run_id);
+        run_folders.insert(run_id, folder);
     }
 
     fn run_folder(&self, run_id: &RunId) -> Option<PathBuf> {
@@ -1097,351 +2659,16 @@ impl State {
     }
 
     fn get_start_params(&self, crawl_id: &RunId) -> Option<CrawlStartParams> {
-        self.registry.read().start_params.get(crawl_id).cloned()
-    }
-
-    fn set_start_params(&self, crawl_id: RunId, params: CrawlStartParams) {
-        self.registry.write().start_params.insert(crawl_id, params);
-    }
-}
-
-/// Live [`PartitionRouter`] sharing an atomically updatable [`PartitionMap`]
-/// across `partition_map_epoch` changes (ADR 0054 and ADR 0140, F3).
-#[derive(Debug)]
-struct LivePartitionRouter {
-    local_partition: u32,
-    member_name: String,
-    map: Arc<RwLock<Arc<PartitionMap>>>,
-    domain_keys: Arc<DomainKeys>,
-    outbound: mpsc::Sender<Vec<ForwardedItem>>,
-    /// Per-domain active fetch count so `goodfetch::partition` `start_fetch` /
-    /// `finish_fetch` transitions match `PartitionHandoff.tla`'s set-valued
-    /// `inFlight[d]` (`0 -> 1` emits `start_fetch`, `1 -> 0` emits `finish_fetch`).
-    active_fetches: Mutex<BTreeMap<String, usize>>,
-}
-
-impl LivePartitionRouter {
-    fn current_map(&self) -> Arc<PartitionMap> {
-        Arc::clone(&self.map.read())
+        self.registry
+            .read()
+            .known
+            .get(crawl_id)
+            .and_then(|record| record.start_params.clone())
     }
 }
 
-impl PartitionRouter for LivePartitionRouter {
-    fn map_epoch(&self) -> u64 {
-        self.current_map().map_epoch
-    }
-
-    fn route_url(&self, url: &str) -> Option<(String, u32)> {
-        let host = host_of(url);
-        if host.is_empty() {
-            return None;
-        }
-        let domain_key = self.domain_keys.key(host);
-        let map = self.current_map();
-        let owner = map.owner_of(&domain_key);
-        if owner.partition == self.local_partition {
-            None
-        } else {
-            Some((domain_key, owner.partition))
-        }
-    }
-
-    fn forward(&self, items: Vec<ForwardedItem>) {
-        if items.is_empty() {
-            return;
-        }
-        if tokio::runtime::Handle::try_current().is_ok() {
-            if let Err(mpsc::error::TrySendError::Full(items)) = self.outbound.try_send(items) {
-                tracing::warn!(
-                    partition = self.local_partition,
-                    dropped = items.len(),
-                    "bounded forwarder channel full on inline runtime"
-                );
-            }
-        } else {
-            let _ = self.outbound.blocking_send(items);
-        }
-    }
-
-    fn on_start_fetch(&self, domain_key: &str) {
-        let mut counts = self.active_fetches.lock();
-        let count = counts.entry(domain_key.to_owned()).or_insert(0);
-        if *count == 0 {
-            trace_start_fetch(domain_key, &self.member_name);
-        }
-        *count = count.saturating_add(1);
-    }
-
-    fn on_finish_fetch(&self, domain_key: &str) {
-        let mut counts = self.active_fetches.lock();
-        if let Some(count) = counts.get_mut(domain_key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(domain_key);
-                trace_finish_fetch(domain_key, &self.member_name);
-            }
-        }
-    }
-}
-
-struct ForwarderTarget {
-    crawl_id: RunId,
-    local_partition: u32,
-    local_run_id: RunId,
-    map: Arc<RwLock<Arc<PartitionMap>>>,
-    domain_keys: Arc<DomainKeys>,
-}
-
-/// Spawns the per-Partition bounded credit-based at-least-once link forwarder
-/// task on `context.engine().task_starter()`.
-fn spawn_forwarder(
-    target: ForwarderTarget,
-    runtime: CrawlRuntime,
-    peer: Arc<dyn GroupPeer>,
-    context: &CallContext,
-) -> Arc<LivePartitionRouter> {
-    let (tx, mut rx) = mpsc::channel::<Vec<ForwardedItem>>(FORWARDER_CHANNEL_CAPACITY);
-    let router = Arc::new(LivePartitionRouter {
-        local_partition: target.local_partition,
-        member_name: peer.member_name().to_owned(),
-        map: Arc::clone(&target.map),
-        domain_keys: Arc::clone(&target.domain_keys),
-        outbound: tx,
-        active_fetches: Mutex::new(BTreeMap::new()),
-    });
-    let starter = context.engine().task_starter().clone();
-    let clock = context.engine().clock();
-    let task_starter = starter.clone();
-    starter.spawn(async move {
-        let mut windows: BTreeMap<u32, CreditWindow> = BTreeMap::new();
-        loop {
-            tokio::select! {
-                () = task_starter.cancelled() => return,
-                batch = rx.recv() => {
-                    let Some(mut pending_items) = batch else {
-                        return;
-                    };
-                    // Coalesce any already-queued outbound batches so links
-                    // discovered in one commit batch together per target and
-                    // cannot head-of-line block behind another target's retry.
-                    while let Ok(more) = rx.try_recv() {
-                        pending_items.extend(more);
-                    }
-                    loop {
-                        let map = Arc::clone(&target.map.read());
-                        let mut overflow = enqueue_outbound_items(&mut windows, pending_items, &map);
-                        let forwarder_ctx = ForwarderDrainContext {
-                            target: &target,
-                            runtime: &runtime,
-                            peer: &peer,
-                            clock: &clock,
-                            starter: &task_starter,
-                        };
-                        if !drain_outbound_windows(
-                            &mut windows,
-                            &mut rx,
-                            &mut overflow,
-                            &forwarder_ctx,
-                        )
-                        .await
-                        {
-                            return;
-                        }
-                        if overflow.is_empty() {
-                            break;
-                        }
-                        pending_items = overflow;
-                    }
-                }
-            }
-        }
-    });
-    router
-}
-
-fn enqueue_outbound_items(
-    windows: &mut BTreeMap<u32, CreditWindow>,
-    items: Vec<ForwardedItem>,
-    map: &PartitionMap,
-) -> Vec<ForwardedItem> {
-    let mut overflow = Vec::new();
-    for item in items {
-        let target = map.owner_of(&item.domain_key).partition;
-        let window = windows.entry(target).or_default();
-        let link = ForwardedLink {
-            url: item.url.clone(),
-            label: item.label.clone(),
-            payload: item.payload.clone(),
-            method: item.method.clone(),
-            body: item.body.clone(),
-            key: item.key.clone(),
-            priority: item.priority,
-            forefront: item.forefront,
-            domain_key: item.domain_key.clone(),
-        };
-        if window.push(link).is_err() {
-            overflow.push(item);
-        }
-    }
-    overflow
-}
-
-struct ForwarderDrainContext<'a> {
-    target: &'a ForwarderTarget,
-    runtime: &'a CrawlRuntime,
-    peer: &'a Arc<dyn GroupPeer>,
-    clock: &'a goodfetch_engine::clock::Clock,
-    starter: &'a goodfetch_engine::tasks::TaskStarter,
-}
-
-fn absorb_ready_outbound(
-    windows: &mut BTreeMap<u32, CreditWindow>,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
-    deferred: &mut Vec<ForwardedItem>,
-    map: &PartitionMap,
-) {
-    if !deferred.is_empty() {
-        return;
-    }
-    while !windows.values().any(CreditWindow::is_full) {
-        match rx.try_recv() {
-            Ok(more) => {
-                let extra = enqueue_outbound_items(windows, more, map);
-                if !extra.is_empty() {
-                    deferred.extend(extra);
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-}
-
-fn reclassify_removed_target(
-    windows: &mut BTreeMap<u32, CreditWindow>,
-    target: u32,
-    local_partition: u32,
-    map: &PartitionMap,
-) {
-    if let Some(mut stale) = windows.remove(&target) {
-        while let Some(batch) = stale.take_batch() {
-            for link in batch {
-                let next_owner = map.owner_of(&link.domain_key).partition;
-                if next_owner != local_partition {
-                    let _ = windows.entry(next_owner).or_default().push(link);
-                }
-            }
-            stale.acknowledge(64);
-        }
-    }
-}
-
-async fn drain_outbound_windows(
-    windows: &mut BTreeMap<u32, CreditWindow>,
-    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
-    deferred: &mut Vec<ForwardedItem>,
-    ctx: &ForwarderDrainContext<'_>,
-) -> bool {
-    let crawl_id = &ctx.target.crawl_id;
-    let local_partition = ctx.target.local_partition;
-    let local_run_id = &ctx.target.local_run_id;
-    let map_handle = &ctx.target.map;
-    let runtime = ctx.runtime;
-    let peer = ctx.peer;
-    let clock = ctx.clock;
-    let starter = ctx.starter;
-    let mut not_live_streak: BTreeMap<u32, u32> = BTreeMap::new();
-    loop {
-        let map = Arc::clone(&map_handle.read());
-        absorb_ready_outbound(windows, rx, deferred, &map);
-        let mut any_sent = false;
-        let mut any_failed = false;
-        let targets: Vec<u32> = windows.keys().copied().collect();
-        for target in targets {
-            let Some(slot) = map.slot(target) else {
-                reclassify_removed_target(windows, target, local_partition, &map);
-                continue;
-            };
-            let Some(window) = windows.get_mut(&target) else {
-                continue;
-            };
-            let Some(links) = window.take_batch() else {
-                continue;
-            };
-            any_sent = true;
-            let run_epoch = runtime.live_run_epoch(local_run_id).await.unwrap_or(1);
-            let req = ForwardLinksRequest {
-                partitioned_crawl_id: crawl_id.clone(),
-                target_partition: slot.partition,
-                target_run_id: slot.run_id.clone(),
-                sender_partition: local_partition,
-                sender_run_epoch: run_epoch,
-                partition_map_epoch: map.map_epoch,
-                credits_requested: u32::try_from(links.len()).unwrap_or(16),
-                links,
-            };
-            let payload =
-                serde_json::to_value(&req).expect("invariant: ForwardLinksRequest encodes");
-            match peer
-                .call_member_extension(
-                    slot.member.clone(),
-                    slot.peer_address.clone(),
-                    PEER_FORWARD_LINKS.to_owned(),
-                    payload,
-                )
-                .await
-            {
-                Ok(raw) => {
-                    not_live_streak.remove(&target);
-                    let granted = serde_json::from_value::<ForwardLinksResponse>(raw)
-                        .map_or(16, |resp| resp.credits_granted);
-                    window.acknowledge(granted);
-                }
-                Err(error) => {
-                    let msg = error.to_string();
-                    if msg.contains("run_not_found") {
-                        let streak = not_live_streak.entry(target).or_insert(0);
-                        *streak += 1;
-                        if *streak >= 3 {
-                            tracing::debug!(
-                                %crawl_id,
-                                target,
-                                "target Partition Run has ended; dropping undeliverable links"
-                            );
-                            window.acknowledge(0);
-                            continue;
-                        }
-                    }
-                    tracing::debug!(
-                        %crawl_id,
-                        target,
-                        %error,
-                        "forwarded link batch failed; requeuing for at-least-once delivery"
-                    );
-                    window.fail_in_flight();
-                    any_failed = true;
-                }
-            }
-        }
-        if any_failed {
-            tokio::select! {
-                () = starter.cancelled() => return false,
-                () = clock.sleep(FORWARD_RETRY_DELAY) => {}
-            }
-        }
-        if !any_sent || !windows.values().any(CreditWindow::has_unacked) {
-            return true;
-        }
-    }
-}
-
-/// What Foxhound's Partitioned crawl crate adds to the engine (ADRs 0054,
-/// 0087 and 0088).
-pub fn contribution(runtime: CrawlRuntime) -> Contribution {
-    let state = Arc::new(State::new(runtime));
-    // Capture host handles automatically when a restarted Worker Daemon
-    // auto-resumes an assigned Partition via `CrawlRuntime`'s driver (#4504).
-    let resume_state = Arc::clone(&state);
+fn register_resume_context_observer(state: &Arc<State>) {
+    let resume_state = Arc::clone(state);
     state
         .runtime
         .on_call_context(Arc::new(move |run_id, context| {
@@ -1450,6 +2677,12 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
                 && let Some(peer) = context.engine().group_peer()
             {
                 let domain_keys = resume_state.domain_keys_for(&record, run_id, &Map::new());
+                let durability = resume_state.durability_policy_for(&record, run_id, &Map::new());
+                let run_folder = resume_state.run_folder(run_id).or_else(|| {
+                    resume_state
+                        .per_major()
+                        .map(|pm| pm.join(RUNS).join(run_id.as_str()))
+                });
                 let map_handle = resume_state.live_map_handle(&record.crawl_id, record.map);
                 let _router = resume_state.attach_forwarder(
                     ForwarderTarget {
@@ -1458,6 +2691,9 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
                         local_run_id: run_id.clone(),
                         map: map_handle,
                         domain_keys,
+                        run_folder,
+                        durability,
+                        delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
                     },
                     peer,
                     context,
@@ -1465,6 +2701,13 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
                 );
             }
         }));
+}
+
+/// What Foxhound's Partitioned crawl crate adds to the engine (ADRs 0054,
+/// 0087 and 0088).
+pub fn contribution(runtime: CrawlRuntime) -> Contribution {
+    let state = Arc::new(State::new(runtime));
+    register_resume_context_observer(&state);
     let crawl_start_guard = build_crawl_start_guard(Arc::clone(&state));
     let run_ops_guard = build_run_ops_guard(Arc::clone(&state));
 
@@ -1474,8 +2717,16 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
         .with_limit_scope_reader(Arc::new(read_partition_limit_scopes))
         .with_peer_extension(PEER_REGISTER, Arc::new(RegisterHandler(Arc::clone(&state))))
         .with_peer_extension(
+            PEER_UNREGISTER,
+            Arc::new(UnregisterHandler(Arc::clone(&state))),
+        )
+        .with_peer_extension(
             PEER_PREPARE_MEMBER,
             Arc::new(PrepareMemberHandler(Arc::clone(&state))),
+        )
+        .with_peer_extension(
+            PEER_UNPREPARE_MEMBER,
+            Arc::new(UnprepareMemberHandler(Arc::clone(&state))),
         )
         .with_peer_extension(
             PEER_FORWARD_LINKS,
@@ -1517,6 +2768,18 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
             PEER_REROUTE_ADOPTED_DOMAIN,
             Arc::new(RerouteAdoptedDomainHandler(Arc::clone(&state))),
         )
+        .with_peer_extension(
+            PEER_RESOLVE_FORWARD_OWNER,
+            Arc::new(ResolveForwardOwnerHandler(Arc::clone(&state))),
+        )
+        .with_peer_extension(
+            PEER_REPORT_INCOMPLETE_FORWARD,
+            Arc::new(ReportIncompleteForwardHandler(Arc::clone(&state))),
+        )
+        .with_peer_extension(
+            PEER_FORWARD_STATUS,
+            Arc::new(ForwardStatusHandler(Arc::clone(&state))),
+        )
         .with_group_membership_hook(Arc::new(PartitionMembershipHook(Arc::clone(&state))))
         .with_run_adopt_hook(Arc::new(PartitionAdoptHook))
         .with_operation_guard(&[CRAWL_START.name], crawl_start_guard)
@@ -1526,24 +2789,54 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
 fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
     Arc::new(move |_op, _params, typed, context| {
         crawl_start_state.hydrate_if_needed(context);
-        let params = typed.get::<CrawlStartParams>()?.clone();
+        let mut params = typed.get::<CrawlStartParams>()?.clone();
+        let expect_prepared_marker = params
+            .settings
+            .remove(PARTITION_MEMBER_START_MARKER)
+            .is_some();
 
         // Case A: Prepared Partition member start triggered by coordinator.
         if let Some(id_str) = params.run_id.as_deref()
             && let Ok(parsed_id) = RunId::parse(id_str)
-            && let Some(prepared) = crawl_start_state.take_prepared(&parsed_id)
         {
-            let state = Arc::clone(&crawl_start_state);
-            let context = context.clone();
+            if let Some(prepared) = crawl_start_state.take_prepared(&parsed_id) {
+                let state = Arc::clone(&crawl_start_state);
+                let context = context.clone();
+                return Some(Box::pin(async move {
+                    let started = Box::pin(start_prepared_partition(
+                        state,
+                        prepared,
+                        params,
+                        context.clone(),
+                    ))
+                    .await?;
+                    Answered::encode(&context, &started)
+                }));
+            }
+            if expect_prepared_marker
+                || context.engine().group_peer().is_some_and(|peer| {
+                    crawl_start_state.has_pending_partition_start(&parsed_id, peer.member_name())
+                })
+            {
+                return Some(Box::pin(async move {
+                    Err(CallError::new(
+                        &RUN_BUSY,
+                        format!(
+                            "Partition `{parsed_id}` preparation is missing or expired; retry the Partitioned crawl start"
+                        ),
+                        &RunDetails {
+                            run_id: parsed_id,
+                            path: None,
+                        },
+                    ))
+                }));
+            }
+        } else if expect_prepared_marker {
             return Some(Box::pin(async move {
-                let started = Box::pin(start_prepared_partition(
-                    state,
-                    prepared,
-                    params,
-                    context.clone(),
+                Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    "Partition member start marker requires a valid Partition `run_id`",
                 ))
-                .await?;
-                Answered::encode(&context, &started)
             }));
         }
 
@@ -1565,15 +2858,16 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
     Arc::new(move |op, _params, typed, context| {
         run_ops_state.hydrate_if_needed(context);
 
-        // On `run.resume` for an individual Partition Run, re-attach its
-        // PartitionRouter synchronously before letting the normal `run.resume`
-        // handler run.
+        // On `run.resume` for an individual Partition Run, cache any explicit
+        // `domain_keys` / `durability` overrides from `RunResumeParams` and let
+        // `register_resume_context_observer` spawn the Partition's forwarder
+        // once when the resume driver runs (#4478).
         if op.name == "run.resume"
             && let Some(params) = typed.get::<RunResumeParams>()
-            && let Some((record, partition_idx)) = run_ops_state.partition_of(&params.run_id)
-            && let Some(peer) = context.engine().group_peer()
+            && let Some((record, _partition_idx)) = run_ops_state.partition_of(&params.run_id)
         {
-            reattach_partition_router(&run_ops_state, params, record, partition_idx, peer, context);
+            let _ = run_ops_state.domain_keys_for(&record, &params.run_id, &params.settings);
+            let _ = run_ops_state.durability_policy_for(&record, &params.run_id, &params.settings);
             return None;
         }
 
@@ -1588,31 +2882,6 @@ fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
             context.clone(),
         )
     })
-}
-
-fn reattach_partition_router(
-    state: &State,
-    params: &RunResumeParams,
-    record: PartitionedCrawlRecord,
-    partition_idx: u32,
-    peer: Arc<dyn GroupPeer>,
-    context: &CallContext,
-) {
-    let run_id = params.run_id.clone();
-    let domain_keys = state.domain_keys_for(&record, &run_id, &params.settings);
-    let map_handle = state.live_map_handle(&record.crawl_id, record.map);
-    let _router = state.attach_forwarder(
-        ForwarderTarget {
-            crawl_id: record.crawl_id,
-            local_partition: partition_idx,
-            local_run_id: run_id,
-            map: map_handle,
-            domain_keys,
-        },
-        peer,
-        context,
-        true,
-    );
 }
 
 fn dispatch_partitioned_run_op(
@@ -1632,23 +2901,28 @@ fn dispatch_partitioned_run_op(
             Answered::encode(&context, &usage)
         })),
         name if name == RUN_PROGRESS_READ.name => Some(Box::pin(async move {
-            let progress = handle_progress(&record, &context).await?;
+            let progress = handle_progress(&state, &record, &context).await?;
             Answered::encode(&context, &progress)
         })),
         name if name == RUN_STOP.name => {
             let params = typed.get::<RunStopParams>()?.clone();
             Some(Box::pin(async move {
+                state.cancel_reconciler(&record.crawl_id);
+                state.cancel_forwarders_for_crawl(&record);
                 let report = handle_stop(&record, params, &context).await?;
                 Answered::encode(&context, &report)
             }))
         }
         name if name == RUN_PAUSE.name => Some(Box::pin(async move {
+            state.cancel_reconciler(&record.crawl_id);
             let report = handle_fanout_report(&record, RUN_PAUSE.name, &context).await?;
             Answered::encode(&context, &report)
         })),
         name if name == RUN_ABORT.name => {
             let params = typed.get::<RunAbortParams>()?.clone();
             Some(Box::pin(async move {
+                state.cancel_reconciler(&record.crawl_id);
+                state.cancel_forwarders_for_crawl(&record);
                 let report = handle_abort(&record, params, &context).await?;
                 Answered::encode(&context, &report)
             }))
@@ -1737,9 +3011,38 @@ impl PeerExtensionHandler for RegisterHandler {
                         format!("invalid `partition.register` payload: {error}"),
                     )
                 })?;
-            let merged = state.cache_record(record);
+            let local_member = state.peer().map(|peer| peer.member_name().to_owned());
+            let merged = state.cache_fresh_registration(record, local_member.as_deref());
             state.persist_record_async(merged).await;
             Ok(json!({ "ok": true }))
+        })
+    }
+}
+
+struct UnregisterHandler(Arc<State>);
+
+impl PeerExtensionHandler for UnregisterHandler {
+    fn handle(
+        &self,
+        _sender_member: String,
+        _lead_epoch: LeadEpoch,
+        payload: Value,
+    ) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let req: UnregisterCrawlRequest = serde_json::from_value(payload).map_err(|error| {
+                CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!("invalid `partition.unregister` payload: {error}"),
+                )
+            })?;
+            let guard =
+                FailedStartGuard::from_wire(req.expected_created_at, req.expected_start_token);
+            let removed = state.remove_crawl_metadata(&req.crawl_id, guard.as_ref());
+            if removed {
+                state.delete_record_async(req.crawl_id, guard).await;
+            }
+            Ok(json!({ "ok": true, "removed": removed }))
         })
     }
 }
@@ -1761,13 +3064,107 @@ impl PeerExtensionHandler for PrepareMemberHandler {
                     format!("invalid `partition.prepare_member` payload: {error}"),
                 )
             })?;
-            state.insert_prepared(prepared);
-            Ok(json!({ "ok": true }))
+            state.insert_prepared(prepared)?;
+            Ok(json!({ "ok": true, PREPARED_MARKER_CAPABILITY: true }))
+        })
+    }
+}
+
+struct UnprepareMemberHandler(Arc<State>);
+
+impl PeerExtensionHandler for UnprepareMemberHandler {
+    fn handle(
+        &self,
+        _sender_member: String,
+        _lead_epoch: LeadEpoch,
+        payload: Value,
+    ) -> PeerExtensionAnswer {
+        let state = Arc::clone(&self.0);
+        Box::pin(async move {
+            let req: UnprepareMemberRequest = serde_json::from_value(payload).map_err(|error| {
+                CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    format!("invalid `partition.unprepare_member` payload: {error}"),
+                )
+            })?;
+            let removed = state.remove_prepared(&req.run_id);
+            Ok(json!({ "ok": true, "removed": removed }))
         })
     }
 }
 
 struct ForwardLinksHandler(Arc<State>);
+
+async fn reroute_forwarded_links(
+    state: &State,
+    req: &ForwardLinksRequest,
+    current_record: Option<&PartitionedCrawlRecord>,
+    reroute: BTreeMap<u32, Vec<ForwardedLink>>,
+) -> Result<usize, CallError> {
+    if reroute.is_empty() {
+        return Ok(0);
+    }
+    let Some(record) = current_record else {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "cannot reroute forwarded links without a known Partitioned crawl record",
+        ));
+    };
+    let Some(peer) = state.peer() else {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!(
+                "{HOST_HANDLES_UNINITIALIZED} when rerouting forwarded links for `{}`",
+                req.target_run_id
+            ),
+        ));
+    };
+    let from_member = peer.member_name().to_owned();
+    let mut rerouted = 0_usize;
+    for (next_partition, links) in reroute {
+        let Some(target_slot) = record.map.slot(next_partition) else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!(
+                    "cannot reroute {} forwarded link(s): target Partition {next_partition} missing from map epoch {}",
+                    links.len(),
+                    record.map.map_epoch
+                ),
+            ));
+        };
+        for link in &links {
+            trace_reroute_forward(
+                &link.domain_key,
+                &from_member,
+                &target_slot.member,
+                req.partition_map_epoch,
+                record.map.map_epoch,
+            );
+        }
+        let count = links.len();
+        let reroute_req = ForwardLinksRequest {
+            partitioned_crawl_id: req.partitioned_crawl_id.clone(),
+            target_partition: target_slot.partition,
+            target_run_id: target_slot.run_id.clone(),
+            sender_partition: req.target_partition,
+            sender_run_epoch: req.sender_run_epoch,
+            partition_map_epoch: record.map.map_epoch,
+            credits_requested: u32::try_from(count).unwrap_or(16),
+            links,
+        };
+        let payload =
+            serde_json::to_value(&reroute_req).expect("invariant: ForwardLinksRequest encodes");
+        peer.call_member_extension(
+            target_slot.member.clone(),
+            target_slot.peer_address.clone(),
+            PEER_FORWARD_LINKS.to_owned(),
+            payload,
+        )
+        .await?;
+        rerouted += count;
+    }
+    Ok(rerouted)
+}
 
 impl PeerExtensionHandler for ForwardLinksHandler {
     fn handle(
@@ -1796,9 +3193,9 @@ impl PeerExtensionHandler for ForwardLinksHandler {
                 .map_or(req.partition_map_epoch, |r| r.map.map_epoch);
 
             let (local_links, reroute) = if let Some(record) = &current_record {
-                classify_incoming(&record.map, req.target_partition, req.links)
+                classify_incoming(&record.map, req.target_partition, req.links.clone())
             } else {
-                (req.links, BTreeMap::new())
+                (req.links.clone(), BTreeMap::new())
             };
 
             let seeds: Vec<Seed> = local_links
@@ -1810,51 +3207,8 @@ impl PeerExtensionHandler for ForwardLinksHandler {
             } else {
                 state.admit_forwarded(&req.target_run_id, seeds).await?
             };
-            // Re-route links whose domain key this Partition no longer owns
-            // under the current `PartitionMap` (ADR 0054).
-            let mut rerouted = 0_usize;
-            if let Some(record) = &current_record
-                && let Some(peer) = state.peer()
-            {
-                let from_member = peer.member_name().to_owned();
-                for (next_partition, links) in reroute {
-                    let Some(target_slot) = record.map.slot(next_partition) else {
-                        continue;
-                    };
-                    for link in &links {
-                        trace_reroute_forward(
-                            &link.domain_key,
-                            &from_member,
-                            &target_slot.member,
-                            req.partition_map_epoch,
-                            record.map.map_epoch,
-                        );
-                    }
-                    let count = links.len();
-                    let reroute_req = ForwardLinksRequest {
-                        partitioned_crawl_id: req.partitioned_crawl_id.clone(),
-                        target_partition: target_slot.partition,
-                        target_run_id: target_slot.run_id.clone(),
-                        sender_partition: req.target_partition,
-                        sender_run_epoch: req.sender_run_epoch,
-                        partition_map_epoch: record.map.map_epoch,
-                        credits_requested: u32::try_from(count).unwrap_or(16),
-                        links,
-                    };
-                    let payload = serde_json::to_value(&reroute_req)
-                        .expect("invariant: ForwardLinksRequest encodes");
-                    peer.call_member_extension(
-                        target_slot.member.clone(),
-                        target_slot.peer_address.clone(),
-                        PEER_FORWARD_LINKS.to_owned(),
-                        payload,
-                    )
-                    .await?;
-                    rerouted += count;
-                }
-            } else {
-                rerouted = reroute.values().map(Vec::len).sum();
-            }
+            let rerouted =
+                reroute_forwarded_links(&state, &req, current_record.as_ref(), reroute).await?;
             let resp = ForwardLinksResponse {
                 accepted,
                 rerouted,
@@ -1933,12 +3287,15 @@ async fn start_prepared_partition(
     state.remember_store_path(&context);
     let resolved_settings = open_settings_for_check(&params, &context).await?;
     let domain_keys = Arc::new(DomainKeys::of(resolved_settings.resolved()));
+    let durability = ForwardDurabilityPolicy::from_resolved(resolved_settings.resolved());
     state.set_domain_keys(prepared.run_id.clone(), Arc::clone(&domain_keys));
+    state.set_durability_policy(prepared.run_id.clone(), durability);
 
     // Record the authoritative run folder from the Runs registry (`RunStateLocation`)
     // immediately, then refresh from `RunIdentity::folder()` once started (#4504).
-    if let Ok(folder) = context.runs().folder(prepared.run_id.clone()).await {
-        state.set_run_folder(prepared.run_id.clone(), folder);
+    let run_folder = context.runs().folder(prepared.run_id.clone()).await.ok();
+    if let Some(ref folder) = run_folder {
+        state.set_run_folder(prepared.run_id.clone(), folder.clone());
     }
 
     let peer = context.engine().group_peer().ok_or_else(|| {
@@ -1956,6 +3313,9 @@ async fn start_prepared_partition(
             local_run_id: prepared.run_id.clone(),
             map: map_handle,
             domain_keys,
+            run_folder,
+            durability,
+            delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
         },
         peer,
         &context,
@@ -1966,6 +3326,19 @@ async fn start_prepared_partition(
     let partition_for_row = prepared.partition;
     let map_for_row = prepared.map.clone();
     let part_run_id = prepared.run_id.clone();
+
+    if !prepared.initial_held_domains.is_empty() {
+        state.record_held_incoming_fences(
+            &part_run_id,
+            prepared.map.map_epoch,
+            prepared
+                .initial_held_domains
+                .iter()
+                .cloned()
+                .map(|domain| (domain, None)),
+            false,
+        );
+    }
 
     let options = PartitionStartOptions {
         extra_limit_scopes: vec![LimitScope {
@@ -1985,9 +3358,16 @@ async fn start_prepared_partition(
         initial_held_domains: prepared.initial_held_domains,
     };
 
-    let started = state
+    let started = match state
         .start_partition(params, prepared.initial_seeds, options, context)
-        .await?;
+        .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            state.cleanup_failed_partition_start(&part_run_id);
+            return Err(error);
+        }
+    };
     if let Some(actual_folder) = state.live_folder(&part_run_id).await {
         state.set_run_folder(part_run_id, actual_folder);
     }
@@ -2082,24 +3462,19 @@ async fn start_partitioned_crawl(
         });
     }
 
-    let map = PartitionMap::new(1, slots.clone());
+    let map = PartitionMap::new(1, slots);
     let domain_keys = DomainKeys::of(resolved.resolved());
-    let initial_domains = collect_initial_seed_domains(&params, &map, &domain_keys);
-    let record = PartitionedCrawlRecord {
-        crawl_id: crawl_id.clone(),
-        map: map.clone(),
-        created_at: epoch_millis(now),
-        domain_keys: domain_keys.overrides().clone(),
-        start_params: Some(params.clone()),
-        known_domains: initial_domains.clone(),
-        departed: Vec::new(),
-    };
-    register_partitioned_record(&state, &peer, &record, &context).await?;
-    state.set_start_params(crawl_id.clone(), params.clone());
-    state.record_domains(&crawl_id, initial_domains);
-    let seeds_by_partition = distribute_initial_seeds(&params, &map, &domain_keys);
-    let started_partitions =
-        launch_partitions(&peer, &crawl_id, &map, &params, seeds_by_partition).await?;
+    let started_partitions = register_and_launch_partitioned_crawl(
+        &state,
+        &peer,
+        &crawl_id,
+        &map,
+        &params,
+        &domain_keys,
+        epoch_millis(now),
+        &context,
+    )
+    .await?;
 
     Ok(CrawlStarted {
         started: RunStarted {
@@ -2111,6 +3486,52 @@ async fn start_partitioned_crawl(
         seeds: Vec::new(),
         partitions: started_partitions,
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cohesively groups register + launch + failed-start rollback inputs from start_partitioned_crawl"
+)]
+async fn register_and_launch_partitioned_crawl(
+    state: &State,
+    peer: &Arc<dyn GroupPeer>,
+    crawl_id: &RunId,
+    map: &PartitionMap,
+    params: &CrawlStartParams,
+    domain_keys: &DomainKeys,
+    created_at: i64,
+    context: &CallContext,
+) -> Result<Vec<StartedPartition>, CallError> {
+    let initial_domains = collect_initial_seed_domains(params, map, domain_keys);
+    let existed_before = state.get_known(crawl_id).is_some();
+    let record = PartitionedCrawlRecord {
+        crawl_id: crawl_id.clone(),
+        map: map.clone(),
+        created_at,
+        start_token: Some(state.next_start_token(context)),
+        domain_keys: domain_keys.overrides().clone(),
+        start_params: Some(params.clone()),
+        known_domains: initial_domains.clone(),
+        departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
+    };
+    if let Err(error) = register_partitioned_record(state, peer, &record, context).await {
+        if !existed_before {
+            unregister_failed_start(state, peer, &record, context).await;
+        }
+        return Err(error);
+    }
+    state.record_domains(crawl_id, initial_domains);
+    let seeds_by_partition = distribute_initial_seeds(params, map, domain_keys);
+    match launch_partitions(peer, crawl_id, map, params, seeds_by_partition).await {
+        Ok(started) => Ok(started),
+        Err(error) => {
+            if !existed_before {
+                unregister_failed_start(state, peer, &record, context).await;
+            }
+            Err(error)
+        }
+    }
 }
 
 fn collect_initial_seed_domains(
@@ -2217,17 +3638,17 @@ async fn register_partitioned_record(
     record: &PartitionedCrawlRecord,
     context: &CallContext,
 ) -> Result<(), CallError> {
+    let merged = state.cache_fresh_registration(record.clone(), Some(peer.member_name()));
     if let Some(user_store) = context.engine().user_store(&STORE) {
-        let _ = store::save_record(user_store, record.clone()).await;
+        let _ = store::save_record(user_store, merged.clone()).await;
     }
-    state.cache_record(record.clone());
     let record_json =
-        serde_json::to_value(record).expect("invariant: PartitionedCrawlRecord encodes");
+        serde_json::to_value(&merged).expect("invariant: PartitionedCrawlRecord encodes");
     let _ = peer
         .call_lead_extension(PEER_REGISTER.to_owned(), record_json.clone())
         .await?;
     let local_member = peer.member_name();
-    let pending: Vec<_> = record
+    let pending: Vec<_> = merged
         .map
         .slots
         .iter()
@@ -2243,6 +3664,64 @@ async fn register_partitioned_record(
         .collect();
     let _ = join_all_slots(pending).await;
     Ok(())
+}
+
+async fn unregister_failed_start(
+    state: &State,
+    peer: &Arc<dyn GroupPeer>,
+    record: &PartitionedCrawlRecord,
+    context: &CallContext,
+) {
+    let guard = FailedStartGuard::for_record(record);
+    if !state.remove_crawl_metadata(&record.crawl_id, Some(&guard)) {
+        return;
+    }
+    if let Some(user_store) = context.engine().user_store(&STORE) {
+        let _ = store::delete_record_if_unmodified(user_store, &record.crawl_id, &guard).await;
+    } else {
+        state
+            .delete_record_async(record.crawl_id.clone(), Some(guard))
+            .await;
+    }
+    let payload = serde_json::to_value(UnregisterCrawlRequest {
+        crawl_id: record.crawl_id.clone(),
+        expected_created_at: Some(record.created_at),
+        expected_start_token: record.start_token.clone(),
+    })
+    .expect("invariant: UnregisterCrawlRequest encodes");
+    if let Err(error) = peer
+        .call_lead_extension(PEER_UNREGISTER.to_owned(), payload.clone())
+        .await
+    {
+        if error.code() == ProtocolFailure::MethodNotFound.name() {
+            tracing::debug!(
+                crawl_id = %record.crawl_id,
+                "Lead peer does not implement `partition.unregister` (older minor version, ADR 0055)"
+            );
+        } else {
+            tracing::debug!(
+                crawl_id = %record.crawl_id,
+                %error,
+                "best-effort `partition.unregister` on Lead failed"
+            );
+        }
+    }
+    let local_member = peer.member_name();
+    let pending: Vec<_> = record
+        .map
+        .slots
+        .iter()
+        .filter(|slot| slot.member != local_member)
+        .map(|slot| {
+            peer.call_member_extension(
+                slot.member.clone(),
+                slot.peer_address.clone(),
+                PEER_UNREGISTER.to_owned(),
+                payload.clone(),
+            )
+        })
+        .collect();
+    let _ = join_all_slots(pending).await;
 }
 
 fn distribute_initial_seeds(
@@ -2274,6 +3753,76 @@ fn distribute_initial_seeds(
     seeds_by_partition
 }
 
+pub(super) fn prepare_response_supports_marker(response: &Value) -> bool {
+    response
+        .get(PREPARED_MARKER_CAPABILITY)
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub(super) fn build_member_start_params(
+    params: &CrawlStartParams,
+    run_id: &RunId,
+    include_marker: bool,
+) -> CrawlStartParams {
+    let mut member_params = params.clone();
+    member_params.run_id = Some(run_id.as_str().to_owned());
+    member_params.partitions = None;
+    member_params.group_member = None;
+    member_params.limits.clear();
+    if params.extraction.is_some() || params.declaration.is_some() {
+        member_params.detached = true;
+    }
+    if include_marker {
+        member_params
+            .settings
+            .insert(PARTITION_MEMBER_START_MARKER.to_owned(), Value::Bool(true));
+    }
+    member_params
+}
+
+pub(super) async fn best_effort_unprepare_slot(peer: &Arc<dyn GroupPeer>, slot: &PartitionSlot) {
+    let payload = serde_json::to_value(UnprepareMemberRequest {
+        run_id: slot.run_id.clone(),
+    })
+    .expect("invariant: UnprepareMemberRequest encodes");
+    if let Err(error) = peer
+        .call_member_extension(
+            slot.member.clone(),
+            slot.peer_address.clone(),
+            PEER_UNPREPARE_MEMBER.to_owned(),
+            payload,
+        )
+        .await
+    {
+        if error.code() == ProtocolFailure::MethodNotFound.name() {
+            tracing::debug!(
+                member = %slot.member,
+                run_id = %slot.run_id,
+                "peer does not implement `partition.unprepare_member` (older minor version, ADR 0055); relying on TTL"
+            );
+        } else {
+            tracing::debug!(
+                member = %slot.member,
+                run_id = %slot.run_id,
+                %error,
+                "best-effort `partition.unprepare_member` cleanup failed"
+            );
+        }
+    }
+}
+
+async fn best_effort_unprepare_slots(peer: &Arc<dyn GroupPeer>, slots: &[&PartitionSlot]) {
+    if slots.is_empty() {
+        return;
+    }
+    let pending: Vec<_> = slots
+        .iter()
+        .map(|slot| Box::pin(best_effort_unprepare_slot(peer, slot)))
+        .collect();
+    let _ = join_all_slots(pending).await;
+}
+
 async fn launch_partitions(
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
@@ -2281,7 +3830,6 @@ async fn launch_partitions(
     params: &CrawlStartParams,
     mut seeds_by_partition: BTreeMap<u32, Vec<Seed>>,
 ) -> Result<Vec<StartedPartition>, CallError> {
-    let code_free = params.extraction.is_some() || params.declaration.is_some();
     // Phase 1: prepare every Partition member concurrently before starting any
     // Partition so an early-starting Partition cannot exhaust a tight
     // `partitioned_crawl` Limit while another member is still being prepared.
@@ -2310,22 +3858,24 @@ async fn launch_partitions(
             )
         })
         .collect();
-    let _ = try_join_all_slots(prepare_pending).await?;
+    let prepare_results = match try_join_all_slots(prepare_pending).await {
+        Ok(results) => results,
+        Err(error) => {
+            let all_slots: Vec<&PartitionSlot> = map.slots.iter().collect();
+            best_effort_unprepare_slots(peer, &all_slots).await;
+            return Err(error);
+        }
+    };
 
     // Phase 2: start all prepared Partitions concurrently without bare
     // `tokio::spawn` so every Partition enters `open_crawl_run` together.
     let pending: Vec<_> = map
         .slots
         .iter()
-        .map(|slot| {
-            let mut member_params = params.clone();
-            member_params.run_id = Some(slot.run_id.as_str().to_owned());
-            member_params.partitions = None;
-            member_params.group_member = None;
-            member_params.limits.clear();
-            if code_free {
-                member_params.detached = true;
-            }
+        .zip(&prepare_results)
+        .map(|(slot, prep_resp)| {
+            let include_marker = prepare_response_supports_marker(prep_resp);
+            let member_params = build_member_start_params(params, &slot.run_id, include_marker);
             let rpc_params =
                 serde_json::to_value(&member_params).expect("invariant: CrawlStartParams encodes");
             peer.call_member_rpc(
@@ -2348,6 +3898,7 @@ async fn collect_launched_partitions(
 ) -> Result<Vec<StartedPartition>, CallError> {
     let mut started_partitions = Vec::with_capacity(slots.len());
     let mut succeeded_slots = Vec::with_capacity(slots.len());
+    let mut failed_slots = Vec::with_capacity(slots.len());
     let mut first_error = None;
     for (res, slot) in results.into_iter().zip(slots) {
         match res {
@@ -2360,6 +3911,7 @@ async fn collect_launched_partitions(
                 });
             }
             Err(error) => {
+                failed_slots.push(slot);
                 if first_error.is_none() {
                     first_error = Some(error);
                 }
@@ -2381,9 +3933,96 @@ async fn collect_launched_partitions(
                 )
                 .await;
         }
+        best_effort_unprepare_slots(peer, &failed_slots).await;
         return Err(error);
     }
     Ok(started_partitions)
+}
+
+async fn query_slot_forward_status(
+    state: &State,
+    peer: &Arc<dyn GroupPeer>,
+    slot: &PartitionSlot,
+) -> (u64, Option<ForwardingIncompleteRecord>) {
+    if slot.member == peer.member_name() {
+        let (pending, incomplete) = state.forwarder_status(&slot.run_id);
+        return (u64::try_from(pending).unwrap_or(u64::MAX), incomplete);
+    }
+    let payload = serde_json::to_value(ForwardStatusRequest {
+        run_id: slot.run_id.clone(),
+    })
+    .expect("invariant: ForwardStatusRequest encodes");
+    peer.call_member_extension(
+        slot.member.clone(),
+        slot.peer_address.clone(),
+        PEER_FORWARD_STATUS.to_owned(),
+        payload,
+    )
+    .await
+    .ok()
+    .and_then(|raw| serde_json::from_value::<ForwardStatusResponse>(raw).ok())
+    .map_or((0, None), |resp| (resp.pending, resp.incomplete))
+}
+
+async fn any_slot_has_pending_forwards(
+    state: &State,
+    peer: &Arc<dyn GroupPeer>,
+    slots: &[PartitionSlot],
+) -> (bool, Vec<ForwardingIncompleteRecord>) {
+    let mut any_pending = false;
+    let mut incomplete = Vec::new();
+    for slot in slots {
+        let (pending, term) = query_slot_forward_status(state, peer, slot).await;
+        if pending > 0 {
+            any_pending = true;
+        }
+        if let Some(entry) = term {
+            incomplete.push(entry);
+        }
+    }
+    (any_pending, incomplete)
+}
+
+fn apply_incomplete_forwards_to_report(
+    report: &mut RunReport,
+    incomplete_forwards: &[ForwardingIncompleteRecord],
+) {
+    if incomplete_forwards.is_empty() {
+        return;
+    }
+    report.completeness = Completeness::Incomplete;
+    for entry in incomplete_forwards {
+        report.completeness_reasons.push(AxisReason {
+            code: entry.code.clone(),
+            message: entry.message.clone(),
+            count: Some(entry.undelivered_count),
+            call_id: None,
+        });
+    }
+    if report.error.is_none()
+        && let Some(first) = incomplete_forwards.first()
+    {
+        let mut details = Map::new();
+        details.insert(
+            "source_partition".to_owned(),
+            Value::from(first.source_partition),
+        );
+        details.insert(
+            "source_run_id".to_owned(),
+            Value::from(first.source_run_id.as_str()),
+        );
+        details.insert(
+            "undelivered_count".to_owned(),
+            Value::from(first.undelivered_count),
+        );
+        details.insert("domains".to_owned(), Value::from(first.domains.clone()));
+        details.insert("reason".to_owned(), Value::from(first.reason.as_str()));
+        report.error = Some(EndingError {
+            code: first.code.clone(),
+            message: first.message.clone(),
+            details,
+        });
+    }
 }
 
 async fn handle_report(
@@ -2392,10 +4031,12 @@ async fn handle_report(
     context: &CallContext,
 ) -> Result<RunReport, CallError> {
     let peer = require_peer(context)?;
-    // Wait until every Partition has ended before calling `run.report` on each
-    // member, so long-running Partitions never hit the 10s peer-link RPC
-    // timeout while waiting for completion.
+    // Wait until every Partition has ended and all outbound link forwarders
+    // have settled before calling `run.report` on each member, so long-running
+    // Partitions never hit the 10s peer-link RPC timeout while waiting for
+    // completion and pending forwards never race ahead of the report (#4478).
     let clock = context.engine().clock();
+    let mut observed_incomplete: Vec<ForwardingIncompleteRecord> = Vec::new();
     loop {
         let current = state
             .get_known(&record.crawl_id)
@@ -2418,7 +4059,12 @@ async fn handle_report(
             }
         }
         if !any_running {
-            break;
+            let (any_pending, slot_incomplete) =
+                any_slot_has_pending_forwards(state, &peer, &current.map.slots).await;
+            State::merge_incomplete_forwards(&mut observed_incomplete, slot_incomplete);
+            if !any_pending {
+                break;
+            }
         }
         tokio::select! {
             () = context.cancelled() => {
@@ -2434,6 +4080,10 @@ async fn handle_report(
     let current = state
         .get_known(&record.crawl_id)
         .unwrap_or_else(|| record.clone());
+    State::merge_incomplete_forwards(
+        &mut observed_incomplete,
+        current.incomplete_forwards.clone(),
+    );
     let mut reports = Vec::with_capacity(current.map.slots.len() + current.departed.len());
     for archived in &current.departed {
         if let Some(report) = &archived.report {
@@ -2476,7 +4126,9 @@ async fn handle_report(
             ));
         }
     }
-    Ok(aggregate_reports(&record.crawl_id, &reports))
+    let mut aggregated = aggregate_reports(&record.crawl_id, &reports);
+    apply_incomplete_forwards_to_report(&mut aggregated, &observed_incomplete);
+    Ok(aggregated)
 }
 
 async fn handle_usage(
@@ -2515,12 +4167,16 @@ async fn fetch_partition_usage(
 }
 
 async fn handle_progress(
+    state: &State,
     record: &PartitionedCrawlRecord,
     context: &CallContext,
 ) -> Result<RunProgress, CallError> {
     let peer = require_peer(context)?;
-    let mut progresses = Vec::with_capacity(record.map.slots.len());
-    for slot in &record.map.slots {
+    let current = state
+        .get_known(&record.crawl_id)
+        .unwrap_or_else(|| record.clone());
+    let mut progresses = Vec::with_capacity(current.map.slots.len());
+    for slot in &current.map.slots {
         let val = peer
             .call_member_rpc(
                 slot.member.clone(),
@@ -2537,8 +4193,16 @@ async fn handle_progress(
         })?;
         progresses.push(progress);
     }
-    let lifecycle = aggregate_lifecycle(progresses.iter().map(|p| p.lifecycle));
-    let last = progresses.iter().all(|p| p.last);
+    let mut lifecycle = aggregate_lifecycle(progresses.iter().map(|p| p.lifecycle));
+    let mut last = progresses.iter().all(|p| p.last);
+    if lifecycle == Lifecycle::Finished {
+        let (any_pending, _) =
+            any_slot_has_pending_forwards(state, &peer, &current.map.slots).await;
+        if any_pending {
+            lifecycle = Lifecycle::Running;
+            last = false;
+        }
+    }
     let position = progresses.iter().map(|p| p.position).sum();
     let mut first = progresses
         .into_iter()
@@ -3071,10 +4735,12 @@ mod tests {
             crawl_id: crawl_id.clone(),
             map: map_e2.clone(),
             created_at: 1,
+            start_token: None,
             domain_keys: BTreeMap::new(),
             start_params: None,
             known_domains: BTreeSet::from(["alpha.test".to_owned()]),
             departed: vec![archived_c],
+            incomplete_forwards: Vec::new(),
         };
         state.cache_record(initial.clone());
         let live_map = state.live_map_handle(&crawl_id, map_e2.clone());
@@ -3090,6 +4756,7 @@ mod tests {
                     crawl_id: crawl_id.clone(),
                     map: stale_map_e1,
                     hold_incoming_domains: Vec::new(),
+                    hold_incoming_from: BTreeMap::new(),
                     target_run_id: None,
                 })
                 .unwrap(),
@@ -3109,6 +4776,7 @@ mod tests {
                     crawl_id: crawl_id.clone(),
                     map: dup_map_e2.clone(),
                     hold_incoming_domains: Vec::new(),
+                    hold_incoming_from: BTreeMap::new(),
                     target_run_id: None,
                 })
                 .unwrap(),
@@ -3135,6 +4803,7 @@ mod tests {
                     crawl_id: crawl_id.clone(),
                     map: map_e3.clone(),
                     hold_incoming_domains: Vec::new(),
+                    hold_incoming_from: BTreeMap::new(),
                     target_run_id: None,
                 })
                 .unwrap(),
@@ -3209,10 +4878,12 @@ mod tests {
             crawl_id: crawl_id.clone(),
             map: map_e2,
             created_at: 1,
+            start_token: None,
             domain_keys: BTreeMap::new(),
             start_params: None,
             known_domains: BTreeSet::new(),
             departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
         });
 
         let bumped = Mutex::new(false);
@@ -3268,6 +4939,7 @@ mod tests {
             Some(&peer),
             || run_index,
             Clock::system,
+            || goodfetch_engine::tasks::TaskStarter::clone(&owner),
         );
 
         let handler = RerouteAdoptedDomainHandler(Arc::clone(&state));
@@ -3343,5 +5015,2496 @@ mod tests {
             text.contains(HOST_HANDLES_UNINITIALIZED),
             "expected HOST_HANDLES_UNINITIALIZED marker in error, got: {text}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prepared_cap_fails_closed_retryable_and_ttl_sweeps_expired() {
+        use super::*;
+
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        let handler = PrepareMemberHandler(Arc::clone(&state));
+        let make_prepared = |idx: usize| -> PreparedPartition {
+            let crawl_id = RunId::parse(&format!("cap-crawl-{idx}")).unwrap();
+            let run_id = RunId::parse(&format!("cap-crawl-{idx}-p0")).unwrap();
+            let map = PartitionMap::new(
+                1,
+                vec![PartitionSlot {
+                    partition: 0,
+                    member: "worker-a".to_owned(),
+                    run_id: run_id.clone(),
+                    peer_address: "worker-a:9671".to_owned(),
+                }],
+            );
+            PreparedPartition {
+                crawl_id,
+                partition: 0,
+                run_id,
+                map,
+                initial_seeds: Vec::new(),
+                initial_held_domains: Vec::new(),
+            }
+        };
+
+        // Fill `prepared` up to the hard cap.
+        for idx in 0..MAX_PREPARED_ENTRIES {
+            let resp = handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(make_prepared(idx)).unwrap(),
+                )
+                .await
+                .expect("entries within cap must succeed");
+            assert_eq!(resp.get("ok"), Some(&json!(true)));
+            assert_eq!(resp.get(PREPARED_MARKER_CAPABILITY), Some(&json!(true)));
+        }
+
+        // Idempotent retry for an already-present `run_id` succeeds at cap.
+        handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(make_prepared(0)).unwrap(),
+            )
+            .await
+            .expect("idempotent retry of an in-flight run_id must succeed at cap");
+
+        // A new `run_id` past the hard cap MUST fail closed with a retryable
+        // error and MUST NOT silently evict any existing live entry.
+        let overflow_err = handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(make_prepared(MAX_PREPARED_ENTRIES)).unwrap(),
+            )
+            .await
+            .expect_err("prepared table at hard cap must fail closed");
+        assert!(
+            overflow_err.retryable(),
+            "hard-cap refusal must be retryable, got: {overflow_err:?}"
+        );
+        assert_eq!(overflow_err.code(), RUN_BUSY.name);
+
+        // Verify the first entry is still intact before TTL expires.
+        let first_id = RunId::parse("cap-crawl-0-p0").unwrap();
+        assert!(
+            state.registry.read().prepared.contains_key(&first_id),
+            "existing in-flight entry must not be silently evicted"
+        );
+
+        // Advance past `PREPARED_TTL` (> 10s peer RPC timeout): expired entries
+        // are swept on `take_prepared` and `PrepareMemberHandler`.
+        assert!(
+            PREPARED_TTL > Duration::from_secs(10),
+            "PREPARED_TTL must exceed 10s peer RPC timeout"
+        );
+        tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
+
+        assert!(
+            state.take_prepared(&first_id).is_none(),
+            "expired prepared entry must be swept and never returned by take_prepared"
+        );
+
+        // Now a fresh entry succeeds cleanly after TTL sweep reclaimed the table.
+        handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(make_prepared(MAX_PREPARED_ENTRIES)).unwrap(),
+            )
+            .await
+            .expect("after TTL sweep, new prepared entry must succeed");
+        let fresh_id = RunId::parse(&format!("cap-crawl-{MAX_PREPARED_ENTRIES}-p0")).unwrap();
+        assert!(
+            state.take_prepared(&fresh_id).is_some(),
+            "fresh prepared entry must be retrievable before TTL expires"
+        );
+    }
+
+    #[tokio::test]
+    async fn unprepare_member_handler_removes_prepared_and_is_idempotent() {
+        use super::*;
+
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        let prepare = PrepareMemberHandler(Arc::clone(&state));
+        let unprepare = UnprepareMemberHandler(Arc::clone(&state));
+        let crawl_id = RunId::parse("unprep-crawl").unwrap();
+        let run_id = RunId::parse("unprep-crawl-p0").unwrap();
+        let map = PartitionMap::new(
+            1,
+            vec![PartitionSlot {
+                partition: 0,
+                member: "worker-a".to_owned(),
+                run_id: run_id.clone(),
+                peer_address: "worker-a:9671".to_owned(),
+            }],
+        );
+        prepare
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(PreparedPartition {
+                    crawl_id,
+                    partition: 0,
+                    run_id: run_id.clone(),
+                    map,
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let first = unprepare
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(UnprepareMemberRequest {
+                    run_id: run_id.clone(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.get("removed"), Some(&json!(true)));
+        assert!(state.take_prepared(&run_id).is_none());
+
+        let second = unprepare
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(UnprepareMemberRequest { run_id }).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.get("removed"), Some(&json!(false)));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises both Phase 1 (with ADR 0055 MethodNotFound) and Phase 2 launch failure unprepare/abort paths"
+    )]
+    async fn launch_partitions_unprepares_on_phase1_and_phase2_failures() {
+        use super::handoff_tests::ScriptedPeer;
+        use super::*;
+
+        let crawl_id = RunId::parse("launch-fail-crawl").unwrap();
+        let slot_0 = PartitionSlot {
+            partition: 0,
+            member: "lead".to_owned(),
+            run_id: RunId::parse("launch-fail-crawl-p0").unwrap(),
+            peer_address: "lead:9671".to_owned(),
+        };
+        let slot_1 = PartitionSlot {
+            partition: 1,
+            member: "worker-a".to_owned(),
+            run_id: RunId::parse("launch-fail-crawl-p1").unwrap(),
+            peer_address: "worker-a:9671".to_owned(),
+        };
+        let map = PartitionMap::new(1, vec![slot_0.clone(), slot_1.clone()]);
+        let params: CrawlStartParams = serde_json::from_value(json!({
+            "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
+        }))
+        .unwrap();
+
+        // Phase 1 failure: slot 1 fails with RUN_BUSY; unprepare is sent to all
+        // slots and tolerates MethodNotFound (ADR 0055 older minor peer).
+        let unprepared_p1 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let unprepared_p1_ext = Arc::clone(&unprepared_p1);
+        let peer_p1: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "lead",
+            move |method, payload| {
+                if method == PEER_PREPARE_MEMBER {
+                    let run_id = payload["run_id"].as_str().unwrap_or_default();
+                    if run_id.ends_with("-p1") {
+                        return Err(CallError::new(
+                            &RUN_BUSY,
+                            "queue full",
+                            &RunDetails {
+                                run_id: RunId::parse(run_id).unwrap(),
+                                path: None,
+                            },
+                        ));
+                    }
+                    return Ok(json!({ "ok": true, PREPARED_MARKER_CAPABILITY: true }));
+                }
+                if method == PEER_UNPREPARE_MEMBER {
+                    let run_id = payload["run_id"].as_str().unwrap_or_default().to_owned();
+                    unprepared_p1_ext.lock().push(run_id.clone());
+                    if run_id.ends_with("-p0") {
+                        return Err(CallError::protocol(
+                            ProtocolFailure::MethodNotFound,
+                            "older minor peer without partition.unprepare_member",
+                        ));
+                    }
+                    return Ok(json!({ "ok": true, "removed": true }));
+                }
+                Ok(json!({ "ok": true }))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+        let err_p1 = launch_partitions(&peer_p1, &crawl_id, &map, &params, BTreeMap::new())
+            .await
+            .expect_err("phase 1 failure must fail launch_partitions");
+        assert_eq!(err_p1.code(), RUN_BUSY.name);
+        assert!(err_p1.retryable());
+        let p1_unpreps = unprepared_p1.lock().clone();
+        assert!(
+            p1_unpreps.contains(&slot_0.run_id.as_str().to_owned()),
+            "Phase 1 failure must unprepare already-prepared slot 0, got: {p1_unpreps:?}"
+        );
+
+        // Phase 2 failure: slot 0 starts, slot 1 fails crawl.start; slot 0 is
+        // aborted and slot 1 is unprepared.
+        let unprepared_p2 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let unprepared_p2_ext = Arc::clone(&unprepared_p2);
+        let aborted_p2 = Arc::new(Mutex::new(Vec::<String>::new()));
+        let aborted_p2_rpc = Arc::clone(&aborted_p2);
+        let saw_marker = Arc::new(Mutex::new(false));
+        let saw_marker_rpc = Arc::clone(&saw_marker);
+        let peer_p2: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "lead",
+            move |method, payload| {
+                if method == PEER_PREPARE_MEMBER {
+                    return Ok(json!({ "ok": true, PREPARED_MARKER_CAPABILITY: true }));
+                }
+                if method == PEER_UNPREPARE_MEMBER {
+                    unprepared_p2_ext
+                        .lock()
+                        .push(payload["run_id"].as_str().unwrap_or_default().to_owned());
+                }
+                Ok(json!({ "ok": true }))
+            },
+            move |method, payload| {
+                if method == CRAWL_START.name {
+                    if payload["settings"]
+                        .get(PARTITION_MEMBER_START_MARKER)
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        *saw_marker_rpc.lock() = true;
+                    }
+                    let run_id = payload["run_id"].as_str().unwrap_or_default();
+                    if run_id.ends_with("-p1") {
+                        return Err(CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            "simulated phase 2 start failure",
+                        ));
+                    }
+                } else if method == RUN_ABORT.name {
+                    aborted_p2_rpc
+                        .lock()
+                        .push(payload["run_id"].as_str().unwrap_or_default().to_owned());
+                }
+                Ok(json!({ "ok": true }))
+            },
+        ));
+        let _err_p2 = launch_partitions(&peer_p2, &crawl_id, &map, &params, BTreeMap::new())
+            .await
+            .expect_err("phase 2 failure must fail launch_partitions");
+        assert!(
+            *saw_marker.lock(),
+            "Phase 2 crawl.start must include PARTITION_MEMBER_START_MARKER when worker advertises capability"
+        );
+        assert_eq!(
+            aborted_p2.lock().as_slice(),
+            &[slot_0.run_id.as_str().to_owned()],
+            "Phase 2 failure must abort succeeded slot 0"
+        );
+        assert_eq!(
+            unprepared_p2.lock().as_slice(),
+            &[slot_1.run_id.as_str().to_owned()],
+            "Phase 2 failure must unprepare failed slot 1"
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies RegisterHandler persistence, created_at mismatch guard, and full UnregisterHandler memory + SQLite reclamation"
+    )]
+    async fn unregister_handler_reclaims_failed_start_memory_and_sqlite_and_protects_live_crawls() {
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_engine::user_store::UserStore;
+        use goodfetch_engine::{PeerExtensionHandler as _, RunIndex};
+        use goodfetch_protocol::connection::ProductVersion;
+        use goodfetch_test_support::TestEnv;
+
+        use super::*;
+
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let version = ProductVersion::parse("0.1.0").unwrap();
+        let store_path = env.home().join("0.1").join(STORE.file());
+        let user_store = UserStore::open(store_path.clone(), &STORE, None, Arc::clone(&owner));
+        let crawl_id = RunId::parse("reclaim-crawl").unwrap();
+        let part_id = RunId::parse("reclaim-crawl-p0").unwrap();
+        let start_params: CrawlStartParams = serde_json::from_value(json!({
+            "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
+        }))
+        .unwrap();
+        let record = PartitionedCrawlRecord {
+            crawl_id: crawl_id.clone(),
+            map: PartitionMap::new(
+                1,
+                vec![PartitionSlot {
+                    partition: 0,
+                    member: "lead".to_owned(),
+                    run_id: part_id.clone(),
+                    peer_address: "lead:9671".to_owned(),
+                }],
+            ),
+            created_at: 12345,
+            start_token: Some("attempt-tok-1".to_owned()),
+            domain_keys: BTreeMap::from([("alpha.test".to_owned(), "alpha.test".to_owned())]),
+            start_params: Some(start_params),
+            known_domains: BTreeSet::from(["alpha.test".to_owned()]),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        };
+        // Materialize the per-major directory and schema through `UserStore`,
+        // then clear the row so `RegisterHandler` proves its own persistence.
+        store::save_record(&user_store, record.clone())
+            .await
+            .unwrap();
+        store::delete_record(&user_store, &crawl_id).await.unwrap();
+        assert_eq!(
+            store::load_record(&user_store, &crawl_id).await.unwrap(),
+            None
+        );
+
+        let run_index = RunIndex::of(
+            env.home().join("0.1").join("run-index.sqlite"),
+            &version,
+            None,
+            Arc::clone(&owner),
+        );
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        let _ = state.remember_host_handles(
+            || store_path.clone(),
+            || owner.blocking_threads(),
+            None,
+            || run_index,
+            Clock::system,
+            || goodfetch_engine::tasks::TaskStarter::clone(&owner),
+        );
+
+        let register = RegisterHandler(Arc::clone(&state));
+        register
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(&record).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(state.get_known(&crawl_id).is_some());
+        assert!(state.get_start_params(&crawl_id).is_some());
+        assert!(state.partition_of(&part_id).is_some());
+        assert!(
+            store::load_record(&user_store, &crawl_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Mismatched `expected_created_at` MUST NOT remove a different crawl.
+        let unregister = UnregisterHandler(Arc::clone(&state));
+        let wrong_ts = unregister
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(UnregisterCrawlRequest {
+                    crawl_id: crawl_id.clone(),
+                    expected_created_at: Some(99999),
+                    expected_start_token: Some("attempt-tok-1".to_owned()),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_ts.get("removed"), Some(&json!(false)));
+        assert!(state.get_known(&crawl_id).is_some());
+
+        // Same-ms `expected_created_at` with mismatched `expected_start_token`
+        // MUST NOT remove a racing crawl either.
+        let wrong_tok = unregister
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(UnregisterCrawlRequest {
+                    crawl_id: crawl_id.clone(),
+                    expected_created_at: Some(12345),
+                    expected_start_token: Some("attempt-tok-2".to_owned()),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_tok.get("removed"), Some(&json!(false)));
+        assert!(state.get_known(&crawl_id).is_some());
+        assert!(
+            store::load_record(&user_store, &crawl_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Matching `expected_created_at` + `expected_start_token` at epoch 1
+        // reclaims all in-memory state AND deletes the SQLite row.
+        let right_ts = unregister
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(UnregisterCrawlRequest {
+                    crawl_id: crawl_id.clone(),
+                    expected_created_at: Some(12345),
+                    expected_start_token: Some("attempt-tok-1".to_owned()),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(right_ts.get("removed"), Some(&json!(true)));
+        assert!(state.get_known(&crawl_id).is_none());
+        assert!(state.get_start_params(&crawl_id).is_none());
+        assert!(state.partition_of(&part_id).is_none());
+        assert!(!state.registry.read().known_domains.contains_key(&crawl_id));
+        assert!(!state.registry.read().domain_keys.contains_key(&part_id));
+        assert_eq!(
+            store::load_record(&user_store, &crawl_id).await.unwrap(),
+            None,
+            "failed-start SQLite row must be deleted by partition.unregister"
+        );
+
+        owner.stop().await;
+    }
+
+    #[test]
+    fn crawl_registry_sibling_maps_enforce_style_bounds() {
+        use super::*;
+
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+
+        // 1. `known` + `by_partition_run` + `live_maps` + `known_domains` stay bounded.
+        for idx in 0..=(MAX_KNOWN_CRAWLS + 5) {
+            let crawl_id = RunId::parse(&format!("bound-crawl-{idx}")).unwrap();
+            let part_id = RunId::parse(&format!("bound-crawl-{idx}-p0")).unwrap();
+            let map = PartitionMap::new(
+                1,
+                vec![PartitionSlot {
+                    partition: 0,
+                    member: "lead".to_owned(),
+                    run_id: part_id.clone(),
+                    peer_address: "lead:9671".to_owned(),
+                }],
+            );
+            state.cache_record(PartitionedCrawlRecord {
+                crawl_id: crawl_id.clone(),
+                map: map.clone(),
+                created_at: i64::try_from(idx).unwrap(),
+                start_token: None,
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::from([format!("d{idx}.test")]),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            });
+            let _ = state.live_map_handle(&crawl_id, map);
+        }
+        {
+            let reg = state.registry.read();
+            assert!(
+                reg.known.len() <= MAX_KNOWN_CRAWLS,
+                "known exceeded MAX_KNOWN_CRAWLS: {}",
+                reg.known.len()
+            );
+            assert!(
+                reg.known_domains.len() <= MAX_KNOWN_CRAWLS,
+                "known_domains exceeded MAX_KNOWN_CRAWLS: {}",
+                reg.known_domains.len()
+            );
+            assert!(
+                reg.live_maps.len() <= MAX_KNOWN_CRAWLS,
+                "live_maps exceeded MAX_KNOWN_CRAWLS: {}",
+                reg.live_maps.len()
+            );
+            assert!(
+                !reg.known
+                    .contains_key(&RunId::parse("bound-crawl-0").unwrap()),
+                "oldest inactive crawl must be evicted once MAX_KNOWN_CRAWLS is reached"
+            );
+        }
+
+        // 2. Per-Partition caches (`run_folders`, `domain_keys`, `durability_policies`) stay bounded.
+        for idx in 0..=(MAX_PARTITION_RUN_ENTRIES + 5) {
+            let run_id = RunId::parse(&format!("part-bound-{idx}")).unwrap();
+            state.set_run_folder(run_id.clone(), PathBuf::from(format!("/tmp/r-{idx}")));
+            state.set_domain_keys(run_id.clone(), Arc::new(DomainKeys::default()));
+            state.set_durability_policy(run_id, ForwardDurabilityPolicy::default());
+        }
+        {
+            let reg = state.registry.read();
+            assert!(reg.run_folders.len() <= MAX_PARTITION_RUN_ENTRIES);
+            assert!(reg.domain_keys.len() <= MAX_PARTITION_RUN_ENTRIES);
+            assert!(reg.durability_policies.len() <= MAX_PARTITION_RUN_ENTRIES);
+        }
+
+        // 3. Handoff history sets/maps (`acked_domains`, `activated_domains`, `outbound_handoffs`) stay bounded.
+        for idx in 0..=(MAX_HANDOFF_HISTORY_ENTRIES + 5) {
+            let key = ActivatedHandoffKey {
+                target_run_id: RunId::parse("h-p0").unwrap(),
+                from_member: "worker-a".to_owned(),
+                from_partition: 1,
+                domain_key: format!("dom-{idx}.test"),
+                map_epoch: u64::try_from(idx + 1).unwrap(),
+            };
+            state.record_acked(key.clone());
+            state.record_activated(key);
+            state.set_outbound_handoff_phase(
+                OutboundHandoffKey {
+                    source_run_id: RunId::parse("h-p1").unwrap(),
+                    to_run_id: RunId::parse("h-p0").unwrap(),
+                    domain_key: format!("dom-{idx}.test"),
+                    map_epoch: u64::try_from(idx + 1).unwrap(),
+                },
+                OutboundHandoffPhase::Completed,
+            );
+        }
+        {
+            let reg = state.registry.read();
+            assert!(reg.acked_domains.len() <= MAX_HANDOFF_HISTORY_ENTRIES);
+            assert!(reg.activated_domains.len() <= MAX_HANDOFF_HISTORY_ENTRIES);
+            assert!(reg.outbound_handoffs.len() <= MAX_HANDOFF_HISTORY_ENTRIES);
+        }
+    }
+
+    #[test]
+    fn domain_keys_for_prefers_explicit_and_cached_over_record_and_sync_preserves_cached() {
+        use super::*;
+
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        let crawl_id = RunId::parse("dk-precedence").unwrap();
+        let part_id = RunId::parse("dk-precedence-p0").unwrap();
+        let slot = PartitionSlot {
+            partition: 0,
+            member: "lead".to_owned(),
+            run_id: part_id.clone(),
+            peer_address: "lead:9671".to_owned(),
+        };
+        let record_e1 = PartitionedCrawlRecord {
+            crawl_id: crawl_id.clone(),
+            map: PartitionMap::new(1, vec![slot.clone()]),
+            created_at: 100,
+            start_token: None,
+            domain_keys: BTreeMap::from([("a.test".to_owned(), "group-a".to_owned())]),
+            start_params: None,
+            known_domains: BTreeSet::new(),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        };
+        state.cache_record(record_e1.clone());
+
+        let mut explicit_settings = Map::new();
+        explicit_settings.insert(
+            "crawl".to_owned(),
+            json!({ "domain_keys": { "b.test": "group-b" } }),
+        );
+        let from_explicit = state.domain_keys_for(&record_e1, &part_id, &explicit_settings);
+        assert_eq!(from_explicit.key("https://a.test/1"), "group-a");
+        assert_eq!(from_explicit.key("https://b.test/1"), "group-b");
+
+        // Subsequent empty-settings lookup (e.g. `register_resume_context_observer`)
+        // must preserve the cached explicit override even though `record.domain_keys`
+        // is non-empty.
+        let from_cached = state.domain_keys_for(&record_e1, &part_id, &Map::new());
+        assert_eq!(from_cached.key("https://a.test/1"), "group-a");
+        assert_eq!(
+            from_cached.key("https://b.test/1"),
+            "group-b",
+            "empty-settings lookup must not clobber cached explicit domain_keys with record.domain_keys"
+        );
+
+        // Map refresh via `cache_record` (`sync_registry_indexes`) must not
+        // overwrite cached per-run domain_keys either.
+        let record_e2 = PartitionedCrawlRecord {
+            map: PartitionMap::new(2, vec![slot]),
+            ..record_e1
+        };
+        state.cache_record(record_e2.clone());
+        let after_sync = state.domain_keys_for(&record_e2, &part_id, &Map::new());
+        assert_eq!(
+            after_sync.key("https://b.test/1"),
+            "group-b",
+            "sync_registry_indexes must preserve cached per-run domain_keys"
+        );
+    }
+
+    fn build_coordinator_test_engine(
+        env: &goodfetch_test_support::TestEnv,
+        runtime: &super::CrawlRuntime,
+        state: &Arc<super::State>,
+        peer: Arc<dyn super::GroupPeer>,
+        clock: super::Clock,
+        seed: u64,
+    ) -> (goodfetch_engine::Engine, goodfetch_engine::Dependencies) {
+        use std::collections::BTreeMap;
+
+        use goodfetch_engine::entropy::Entropy;
+        use goodfetch_engine::home::{Home, RunStateLocation};
+        use goodfetch_engine::politeness::PolitenessOptions;
+        use goodfetch_engine::run_state::RunStateOptions;
+        use goodfetch_engine::secrets::Keychain;
+        use goodfetch_engine::tasks::BlockingPolicy;
+        use goodfetch_engine::{
+            Channel, Composition, Contribution, Dependencies, Engine, Identity,
+        };
+        use goodfetch_protocol::catalog::Product;
+        use goodfetch_protocol::connection::ProductVersion;
+
+        let test_contribution = Contribution::new("goodfetch-partitioned-crawl-test")
+            .with_user_store(&super::STORE)
+            .with_run_state_tables(super::RUN_STATE_TABLES)
+            .with_operation_guard(
+                &[super::CRAWL_START.name],
+                super::build_crawl_start_guard(Arc::clone(state)),
+            )
+            .with_operation_guard(
+                super::PARTITIONED_RUN_OPS,
+                super::build_run_ops_guard(Arc::clone(state)),
+            );
+
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_frontier::contribution())
+            .with(goodfetch_session_pool::contribution())
+            .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
+            .with(goodfetch_crawl::contribution_with(runtime))
+            .with(test_contribution);
+
+        let identity = Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let engine = Engine::new(identity, &composition)
+            .unwrap()
+            .with_group_peer(peer);
+        let dependencies = Dependencies {
+            home: Home::new(env.home().to_path_buf()),
+            clock,
+            entropy: Entropy::seeded(seed),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::default(),
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+            environment: BTreeMap::new(),
+            keychain: Keychain::absent(),
+        };
+        (engine, dependencies)
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives a real Engine with run.resume guard and context observer to prove single-forwarder dedup and prior-forwarder cancellation"
+    )]
+    async fn run_resume_guard_caches_settings_without_spawning_duplicate_forwarder_and_attach_cancels_prior()
+     {
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_memory_site::{MemorySite, Page};
+        use goodfetch_sink::Sinks;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
+        use super::*;
+
+        let env = TestEnv::new();
+        let site = MemorySite::new(|_url: &goodfetch_frontier::Url| {
+            Page::html("<html><body>ok</body></html>")
+        });
+        let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+        let state = Arc::new(State::new(runtime.clone()));
+        register_resume_context_observer(&state);
+
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "lead",
+            |_, _| Ok(json!({ "ok": true })),
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+        let (engine, dependencies) =
+            build_coordinator_test_engine(&env, &runtime, &state, peer, Clock::system(), 71);
+        let (network, dialer) = transport::in_memory();
+
+        let state_driver = Arc::clone(&state);
+        let driver = async move {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+
+            // 1. `run.resume` on a registered but non-existent Partition Run:
+            // guard caches settings, MUST NOT spawn a forwarder before driver runs.
+            let missing_crawl = RunId::parse("resume-missing").unwrap();
+            let missing_part = RunId::parse("resume-missing-p0").unwrap();
+            let missing_record = PartitionedCrawlRecord {
+                crawl_id: missing_crawl,
+                map: PartitionMap::new(
+                    1,
+                    vec![PartitionSlot {
+                        partition: 0,
+                        member: "lead".to_owned(),
+                        run_id: missing_part.clone(),
+                        peer_address: "lead:9671".to_owned(),
+                    }],
+                ),
+                created_at: 100,
+                start_token: None,
+                domain_keys: BTreeMap::from([("base.test".to_owned(), "base-group".to_owned())]),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            state_driver.cache_record(missing_record.clone());
+
+            let missing_resp = send_rpc(
+                &mut writer,
+                &mut lines,
+                "2",
+                "run.resume",
+                json!({
+                    "run_id": missing_part.as_str(),
+                    "settings": {
+                        "crawl": { "domain_keys": { "sub.example.test": "custom-key" } },
+                        "run_state": { "durability": "off" }
+                    }
+                }),
+            )
+            .await;
+            assert!(
+                missing_resp.get("error").is_some(),
+                "resuming missing run must fail: {missing_resp}"
+            );
+            assert!(
+                state_driver
+                    .active_forwarders
+                    .lock()
+                    .get(&missing_part)
+                    .is_none(),
+                "build_run_ops_guard must NOT spawn a forwarder before the resume driver runs"
+            );
+            assert_eq!(
+                state_driver
+                    .domain_keys_for(&missing_record, &missing_part, &Map::new())
+                    .key("https://sub.example.test/x"),
+                "custom-key",
+                "build_run_ops_guard must cache explicit domain_keys for context_observer"
+            );
+            assert!(
+                !state_driver
+                    .durability_policy_for(&missing_record, &missing_part, &Map::new())
+                    .persist_pending,
+                "build_run_ops_guard must cache explicit durability policy for context_observer"
+            );
+
+            // 2. Start a real Partition Run, pause it, then resume it:
+            // `register_resume_context_observer` spawns once and `attach_forwarder`
+            // cancels the prior forwarder handle cleanly.
+            let live_crawl = RunId::parse("resume-live").unwrap();
+            let live_part = RunId::parse("resume-live-p0").unwrap();
+            let live_map = PartitionMap::new(
+                1,
+                vec![PartitionSlot {
+                    partition: 0,
+                    member: "lead".to_owned(),
+                    run_id: live_part.clone(),
+                    peer_address: "lead:9671".to_owned(),
+                }],
+            );
+            let live_record = PartitionedCrawlRecord {
+                crawl_id: live_crawl.clone(),
+                map: live_map.clone(),
+                created_at: 200,
+                start_token: None,
+                domain_keys: BTreeMap::from([("stay.test".to_owned(), "stay-group".to_owned())]),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            state_driver.cache_record(live_record.clone());
+            state_driver
+                .insert_prepared(PreparedPartition {
+                    crawl_id: live_crawl,
+                    partition: 0,
+                    run_id: live_part.clone(),
+                    map: live_map,
+                    initial_seeds: vec![
+                        serde_json::from_value(
+                            json!({ "url": "https://stay.test/1", "label": "page" }),
+                        )
+                        .unwrap(),
+                    ],
+                    initial_held_domains: vec!["stay.test".to_owned()],
+                })
+                .unwrap();
+
+            let start = send_rpc(
+                &mut writer,
+                &mut lines,
+                "3",
+                "crawl.start",
+                json!({
+                    "run_id": live_part.as_str(),
+                    "detached": true,
+                    "seeds": [{ "url": "https://stay.test/1", "label": "page" }],
+                    "extraction": { "formats": { "text": true } },
+                    "settings": {
+                        "crawl": { "scope": { "strategy": "all" } },
+                        "network": {
+                            "resolve": goodfetch_memory_site::resolve(["stay.test"])
+                        },
+                        "politeness": {
+                            "sharing": "run",
+                            "domain": { "concurrency": 1, "delay": 0 }
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert!(start.get("result").is_some(), "crawl.start failed: {start}");
+
+            let first_handle = state_driver
+                .active_forwarders
+                .lock()
+                .get(&live_part)
+                .cloned()
+                .expect("start_prepared_partition must attach initial forwarder");
+            assert!(!first_handle.is_finished());
+
+            let pause = send_rpc(
+                &mut writer,
+                &mut lines,
+                "4",
+                "run.pause",
+                json!({ "run_id": live_part.as_str() }),
+            )
+            .await;
+            assert!(pause.get("result").is_some(), "run.pause failed: {pause}");
+
+            let resume = send_rpc(
+                &mut writer,
+                &mut lines,
+                "5",
+                "run.resume",
+                json!({
+                    "run_id": live_part.as_str(),
+                    "settings": {
+                        "crawl": { "domain_keys": { "extra.test": "extra-group" } }
+                    }
+                }),
+            )
+            .await;
+            assert!(
+                resume.get("result").is_some(),
+                "run.resume failed: {resume}"
+            );
+
+            // Prior forwarder MUST have been cancelled by `attach_forwarder` on resume.
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !first_handle.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("prior forwarder handle must exit after attach_forwarder cancels it on resume");
+
+            let second_handle = state_driver
+                .active_forwarders
+                .lock()
+                .get(&live_part)
+                .cloned()
+                .expect("resumed partition must have one active forwarder");
+            assert!(
+                !Arc::ptr_eq(&first_handle, &second_handle),
+                "resume must replace the initial forwarder with a fresh handle"
+            );
+            assert!(
+                !second_handle.is_finished(),
+                "replacement forwarder must stay running"
+            );
+            assert_eq!(
+                state_driver
+                    .domain_keys_for(&live_record, &live_part, &Map::new())
+                    .key("https://extra.test/p"),
+                "extra-group",
+                "resumed partition must keep explicit domain_keys override"
+            );
+
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                "6",
+                "run.abort",
+                json!({ "run_id": live_part.as_str() }),
+            )
+            .await;
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives real Engine crawl.start to prove unregister_failed_start honors remove_crawl_metadata == false, register merges before save, and same-ms attempts emit distinct start_tokens"
+    )]
+    async fn unregister_failed_start_honors_guard_preserves_rebalanced_sqlite_and_mints_distinct_tokens()
+     {
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_memory_site::{MemorySite, Page};
+        use goodfetch_protocol::group::MemberRoute;
+        use goodfetch_sink::Sinks;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
+        use super::*;
+
+        let env = TestEnv::new();
+        let store_path = env.home().join("0.1").join(STORE.file());
+        let site = MemorySite::new(|_url: &goodfetch_frontier::Url| {
+            Page::html("<html><body>ok</body></html>")
+        });
+        let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+        let state = Arc::new(State::new(runtime.clone()));
+
+        let unregister_payloads = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let unregister_for_lead = Arc::clone(&unregister_payloads);
+        let state_for_ext = Arc::clone(&state);
+        let store_path_for_ext = store_path.clone();
+
+        let read_sqlite_record = |path: &Path, id: &str| -> Option<PartitionedCrawlRecord> {
+            let conn = Connection::open(path).ok()?;
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            raw.and_then(|s| serde_json::from_str(&s).ok())
+        };
+
+        let peer: Arc<dyn GroupPeer> = Arc::new(
+            ScriptedPeer::with_lead(
+                "lead",
+                move |method, payload| {
+                    if method == PEER_PREPARE_MEMBER {
+                        let crawl_id_str = payload["crawl_id"].as_str().unwrap_or_default();
+                        let run_id_str = payload["run_id"].as_str().unwrap_or_default();
+                        if crawl_id_str == "scaleup-race" && run_id_str.ends_with("-p0") {
+                            // Simulate concurrent scale-up bumping map_epoch 1 -> 2 in both
+                            // memory and SQLite before Phase 1 fails.
+                            let crawl_id = RunId::parse("scaleup-race").unwrap();
+                            let current = state_for_ext.get_known(&crawl_id).unwrap();
+                            let mut bumped_map = current.map.clone();
+                            bumped_map.map_epoch = 2;
+                            let (_, updated) = state_for_ext
+                                .apply_published_map(&crawl_id, bumped_map)
+                                .unwrap();
+                            if let Some(updated) = updated
+                                && let Ok(conn) = Connection::open(&store_path_for_ext)
+                            {
+                                let json = serde_json::to_string(&updated).unwrap();
+                                let _ = conn.execute(
+                                    "UPDATE partitioned_crawls SET record_json = ?1 WHERE crawl_id = ?2",
+                                    (json, crawl_id.as_str()),
+                                );
+                            }
+                        }
+                        return Err(CallError::new(
+                            &RUN_BUSY,
+                            "simulated prepare failure",
+                            &RunDetails {
+                                run_id: RunId::parse(run_id_str).unwrap(),
+                                path: None,
+                            },
+                        ));
+                    }
+                    Ok(json!({ "ok": true }))
+                },
+                move |method, payload| {
+                    if method == PEER_UNREGISTER {
+                        unregister_for_lead.lock().push(payload.clone());
+                    }
+                    Ok(json!({ "ok": true }))
+                },
+                |_, _| Ok(json!({ "ok": true })),
+            )
+            .with_eligible(vec![
+                MemberRoute {
+                    member: "lead".to_owned(),
+                    peer_address: "lead:9671".to_owned(),
+                    advertise_url: None,
+                },
+                MemberRoute {
+                    member: "worker-a".to_owned(),
+                    peer_address: "worker-a:9671".to_owned(),
+                    advertise_url: None,
+                },
+            ]),
+        );
+
+        let fixed_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(50);
+        let (engine, dependencies) = build_coordinator_test_engine(
+            &env,
+            &runtime,
+            &state,
+            peer,
+            Clock::paused(fixed_wall),
+            72,
+        );
+        let (network, dialer) = transport::in_memory();
+
+        let state_driver = Arc::clone(&state);
+        let store_path_driver = store_path.clone();
+        let unregister_driver = Arc::clone(&unregister_payloads);
+        let driver = async move {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+
+            // 1. Concurrent scale-up bumped `scaleup-race` to map_epoch 2 before
+            //    Phase 1 failed: `unregister_failed_start` MUST honor
+            //    `remove_crawl_metadata == false`, preserve SQLite row at epoch 2,
+            //    and NOT emit `partition.unregister`.
+            let resp1 = send_rpc(
+                &mut writer,
+                &mut lines,
+                "2",
+                "crawl.start",
+                json!({
+                    "run_id": "scaleup-race",
+                    "partitions": 2,
+                    "seeds": [{ "url": "https://alpha.test/1", "label": "page" }],
+                    "extraction": { "formats": { "text": true } }
+                }),
+            )
+            .await;
+            assert!(
+                resp1.get("error").is_some(),
+                "expected failed start: {resp1}"
+            );
+            let scaleup_id = RunId::parse("scaleup-race").unwrap();
+            assert_eq!(
+                state_driver.get_known(&scaleup_id).map(|r| r.map.map_epoch),
+                Some(2),
+                "in-memory rebalanced epoch=2 record must remain intact"
+            );
+            let persisted = read_sqlite_record(&store_path_driver, "scaleup-race")
+                .expect("SQLite epoch=2 row must NOT be wiped by failed-start unregister");
+            assert_eq!(persisted.map.map_epoch, 2);
+            assert!(
+                unregister_driver.lock().is_empty(),
+                "must not broadcast partition.unregister when local guard did not match"
+            );
+
+            // 2. Registering an already-known higher-epoch crawl must merge via
+            //    `cache_record` BEFORE `store::save_record` so SQLite is never
+            //    downgraded to epoch 1.
+            let resp_existing = send_rpc(
+                &mut writer,
+                &mut lines,
+                "3",
+                "crawl.start",
+                json!({
+                    "run_id": "scaleup-race",
+                    "partitions": 2,
+                    "seeds": [{ "url": "https://alpha.test/2", "label": "page" }],
+                    "extraction": { "formats": { "text": true } }
+                }),
+            )
+            .await;
+            assert!(resp_existing.get("error").is_some());
+            let still_epoch2 = read_sqlite_record(&store_path_driver, "scaleup-race")
+                .expect("existing epoch=2 row must stay in SQLite");
+            assert_eq!(
+                still_epoch2.map.map_epoch, 2,
+                "register_partitioned_record must merge before save_record, never clobbering epoch=2"
+            );
+
+            // 3. Two genuine failed starts within the SAME wall millisecond must
+            //    each delete their SQLite row and emit distinct non-empty
+            //    `expected_start_token` values.
+            for (req_id, crawl_name) in [("4", "genuine-fail-1"), ("5", "genuine-fail-2")] {
+                let resp = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    req_id,
+                    "crawl.start",
+                    json!({
+                        "run_id": crawl_name,
+                        "partitions": 2,
+                        "seeds": [{ "url": "https://alpha.test/1", "label": "page" }],
+                        "extraction": { "formats": { "text": true } }
+                    }),
+                )
+                .await;
+                assert!(resp.get("error").is_some(), "expected failed start: {resp}");
+                let cid = RunId::parse(crawl_name).unwrap();
+                assert!(state_driver.get_known(&cid).is_none());
+                assert!(read_sqlite_record(&store_path_driver, crawl_name).is_none());
+            }
+            let unregs = unregister_driver.lock().clone();
+            assert_eq!(
+                unregs.len(),
+                2,
+                "expected two unregister payloads: {unregs:?}"
+            );
+            let tok1 = unregs[0]
+                .get("expected_start_token")
+                .and_then(Value::as_str)
+                .expect("first failed start must carry expected_start_token");
+            let tok2 = unregs[1]
+                .get("expected_start_token")
+                .and_then(Value::as_str)
+                .expect("second failed start must carry expected_start_token");
+            assert_ne!(tok1, "");
+            assert_ne!(
+                tok1, tok2,
+                "two same-ms crawl.start attempts must mint distinct start_tokens"
+            );
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies apply_published_map wall timestamp, every protected eviction class, expired-prepared sweep, no forced victim fallback, and live-forwarder preservation"
+    )]
+    async fn eviction_protects_active_crawls_stamps_wall_created_at_and_never_cancels_live_forwarders()
+     {
+        use goodfetch_engine::PeerExtensionHandler as _;
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_engine::{RunIndex, tasks::TaskStarter};
+        use goodfetch_protocol::connection::ProductVersion;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff::{PublishMapHandler, SourceCleanup};
+        use super::*;
+        use crate::handoff::{DomainMove, PublishMapRequest};
+
+        let env = TestEnv::new();
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let version = ProductVersion::parse("0.1.0").unwrap();
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        let base_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(500);
+        let paused_clock = Clock::paused(base_wall);
+        let run_index = RunIndex::of(
+            env.home().join("0.1").join("run-index.sqlite"),
+            &version,
+            None,
+            Arc::clone(&owner),
+        );
+        let _ = state.remember_host_handles(
+            || env.home().join("0.1").join(STORE.file()),
+            || owner.blocking_threads(),
+            None,
+            || run_index,
+            || paused_clock,
+            || TaskStarter::clone(&owner),
+        );
+
+        let make_slot = |crawl_name: &str, part: u32, member: &str| PartitionSlot {
+            partition: part,
+            member: member.to_owned(),
+            run_id: RunId::parse(&format!("{crawl_name}-p{part}")).unwrap(),
+            peer_address: format!("{member}:9671"),
+        };
+        let make_record = |crawl_name: &str, created_at: i64| -> PartitionedCrawlRecord {
+            let crawl_id = RunId::parse(crawl_name).unwrap();
+            let slot0 = make_slot(crawl_name, 0, "lead");
+            let slot1 = make_slot(crawl_name, 1, "worker-a");
+            PartitionedCrawlRecord {
+                crawl_id,
+                map: PartitionMap::new(1, vec![slot0, slot1]),
+                created_at,
+                start_token: None,
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            }
+        };
+
+        // 1. Insert crawl with expired `prepared` first (at t=0), then advance past PREPARED_TTL.
+        let expired_prep_rec = make_record("evict-expired-prep", 10);
+        state.cache_record(expired_prep_rec.clone());
+        state
+            .insert_prepared(PreparedPartition {
+                crawl_id: expired_prep_rec.crawl_id.clone(),
+                partition: 0,
+                run_id: expired_prep_rec.map.slots[0].run_id.clone(),
+                map: expired_prep_rec.map.clone(),
+                initial_seeds: Vec::new(),
+                initial_held_domains: Vec::new(),
+            })
+            .unwrap();
+        tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
+
+        // 2. Insert oldest protected crawls (created_at = 1..=7) covering every protection class.
+        // 2a: unexpired `prepared`
+        let prep_rec = make_record("prot-prepared", 1);
+        state.cache_record(prep_rec.clone());
+        state
+            .insert_prepared(PreparedPartition {
+                crawl_id: prep_rec.crawl_id.clone(),
+                partition: 0,
+                run_id: prep_rec.map.slots[0].run_id.clone(),
+                map: prep_rec.map.clone(),
+                initial_seeds: Vec::new(),
+                initial_held_domains: Vec::new(),
+            })
+            .unwrap();
+
+        // 2b: active live forwarder (keep cancel_rx alive!)
+        let fwd_rec = make_record("prot-forwarder", 2);
+        state.cache_record(fwd_rec.clone());
+        let (live_fwd, live_fwd_cancel_rx) = ForwarderHandle::for_target(
+            fwd_rec.crawl_id.clone(),
+            0,
+            fwd_rec.map.slots[0].run_id.clone(),
+            None,
+        );
+        assert_eq!(live_fwd.crawl_id(), &fwd_rec.crawl_id);
+        state
+            .active_forwarders
+            .lock()
+            .insert(fwd_rec.map.slots[0].run_id.clone(), Arc::clone(&live_fwd));
+
+        // 2c: active reconciler
+        let recon_rec = make_record("prot-reconciler", 3);
+        state.cache_record(recon_rec.clone());
+        let _recon_rx = state.ensure_reconciler_channel(&recon_rec.crawl_id);
+
+        // 2d: held live_map (strong_count > 1)
+        let live_map_rec = make_record("prot-livemap", 4);
+        state.cache_record(live_map_rec.clone());
+        let _held_live_map =
+            state.live_map_handle(&live_map_rec.crawl_id, live_map_rec.map.clone());
+
+        // 2e: pending_added_handoffs
+        let added_rec = make_record("prot-added-handoff", 5);
+        state.cache_record(added_rec.clone());
+        state.record_pending_added_handoffs(
+            &added_rec.crawl_id,
+            vec![PendingAddedHandoff {
+                map_epoch: 2,
+                source_peer_address: "lead:9671".to_owned(),
+                mv: DomainMove {
+                    domain_key: "alpha.test".to_owned(),
+                    from_partition: 0,
+                    from_member: "lead".to_owned(),
+                    from_run_id: added_rec.map.slots[0].run_id.clone(),
+                    to_partition: 1,
+                    to_member: "worker-a".to_owned(),
+                    to_run_id: added_rec.map.slots[1].run_id.clone(),
+                    to_peer_address: "worker-a:9671".to_owned(),
+                    map_epoch: 2,
+                },
+            }],
+        );
+
+        // 2f: pending_ended_owner_handoffs
+        let ended_rec = make_record("prot-ended-handoff", 6);
+        state.cache_record(ended_rec.clone());
+        state.set_pending_ended_owner_handoff(
+            ended_rec.crawl_id.clone(),
+            "beta.test".to_owned(),
+            ended_rec.map.slots[0].clone(),
+            ended_rec.map.slots[1].clone(),
+            2,
+        );
+
+        // 2g: non-Completed outbound_handoffs
+        let outbound_rec = make_record("prot-outbound-handoff", 7);
+        state.cache_record(outbound_rec.clone());
+        state.set_outbound_handoff_phase(
+            OutboundHandoffKey {
+                source_run_id: outbound_rec.map.slots[0].run_id.clone(),
+                to_run_id: outbound_rec.map.slots[1].run_id.clone(),
+                domain_key: "gamma.test".to_owned(),
+                map_epoch: 2,
+            },
+            OutboundHandoffPhase::PendingActivate {
+                had_refetch_stops: false,
+                cleanup: SourceCleanup::Live,
+                transferred_areas: Vec::new(),
+            },
+        );
+
+        // 3. Insert an old evictable crawl with Completed outbound_handoffs + a FINISHED forwarder.
+        let evict_completed_rec = make_record("evict-completed", 8);
+        state.cache_record(evict_completed_rec.clone());
+        state.set_outbound_handoff_phase(
+            OutboundHandoffKey {
+                source_run_id: evict_completed_rec.map.slots[0].run_id.clone(),
+                to_run_id: evict_completed_rec.map.slots[1].run_id.clone(),
+                domain_key: "done.test".to_owned(),
+                map_epoch: 2,
+            },
+            OutboundHandoffPhase::Completed,
+        );
+        let (finished_fwd, finished_fwd_rx) = ForwarderHandle::for_target(
+            evict_completed_rec.crawl_id.clone(),
+            0,
+            evict_completed_rec.map.slots[0].run_id.clone(),
+            None,
+        );
+        drop(finished_fwd_rx);
+        assert!(finished_fwd.is_finished());
+        state.active_forwarders.lock().insert(
+            evict_completed_rec.map.slots[0].run_id.clone(),
+            finished_fwd,
+        );
+
+        // 4. Publish an unknown crawl via PublishMapHandler: MUST stamp wall `created_at` (not 0)
+        //    so it does NOT look oldest under eviction!
+        let published_id = RunId::parse("published-fresh").unwrap();
+        let published_map = PartitionMap::new(2, vec![make_slot("published-fresh", 0, "lead")]);
+        let publish = PublishMapHandler(Arc::clone(&state));
+        publish
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(PublishMapRequest {
+                    crawl_id: published_id.clone(),
+                    map: published_map,
+                    hold_incoming_domains: Vec::new(),
+                    hold_incoming_from: BTreeMap::new(),
+                    target_run_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let expected_wall_ms = epoch_millis(paused_clock.wall());
+        let published_rec = state.get_known(&published_id).unwrap();
+        assert_eq!(
+            published_rec.created_at, expected_wall_ms,
+            "apply_published_map must stamp wall created_at instead of 0"
+        );
+        assert!(published_rec.created_at > 10_000);
+
+        // 5. Fill past MAX_KNOWN_CRAWLS with inactive filler crawls (created_at = 100..),
+        //    plus an unknown `apply_published_map` once full to verify both eviction paths.
+        for idx in 0..(MAX_KNOWN_CRAWLS + 10) {
+            let filler = make_record(&format!("filler-{idx}"), 100 + i64::try_from(idx).unwrap());
+            state.cache_record(filler);
+        }
+        let published_while_full = RunId::parse("published-while-full").unwrap();
+        let (_, _) = state
+            .apply_published_map(
+                &published_while_full,
+                PartitionMap::new(2, vec![make_slot("published-while-full", 0, "lead")]),
+            )
+            .unwrap();
+        assert!(state.get_known(&published_while_full).is_some());
+
+        // All 7 protected crawls + the freshly published crawl MUST survive!
+        for protected_id in [
+            &prep_rec.crawl_id,
+            &fwd_rec.crawl_id,
+            &recon_rec.crawl_id,
+            &live_map_rec.crawl_id,
+            &added_rec.crawl_id,
+            &ended_rec.crawl_id,
+            &outbound_rec.crawl_id,
+            &published_id,
+        ] {
+            assert!(
+                state.get_known(protected_id).is_some(),
+                "protected/fresh crawl `{protected_id}` must survive eviction"
+            );
+        }
+        assert!(
+            state
+                .registry
+                .read()
+                .prepared
+                .contains_key(&prep_rec.map.slots[0].run_id),
+            "unexpired prepared entry must remain intact"
+        );
+        assert_eq!(
+            *live_fwd_cancel_rx.borrow(),
+            forwarder::ForwarderStop::Running,
+            "live forwarder must NEVER be cancelled on cache eviction"
+        );
+        assert!(
+            state
+                .active_forwarders
+                .lock()
+                .contains_key(&fwd_rec.map.slots[0].run_id),
+            "live forwarder must remain registered"
+        );
+
+        // Old evictable crawls (completed outbound + finished forwarder, and expired prepared) MUST be evicted,
+        // and the finished forwarder must be pruned.
+        assert!(
+            state.get_known(&evict_completed_rec.crawl_id).is_none(),
+            "inactive crawl with only Completed outbound_handoffs + finished forwarder must be evicted"
+        );
+        assert!(
+            !state
+                .active_forwarders
+                .lock()
+                .contains_key(&evict_completed_rec.map.slots[0].run_id),
+            "finished forwarder for evicted crawl must be pruned"
+        );
+        assert!(
+            state.get_known(&expired_prep_rec.crawl_id).is_none(),
+            "crawl whose prepared entry expired past PREPARED_TTL must be swept and evicted"
+        );
+
+        // 6. When EVERY known crawl is protected, eviction MUST NOT force-evict a protected victim
+        //    or cancel a live forwarder.
+        let all_protected_state = Arc::new(State::new(CrawlRuntime::default()));
+        let mut held_maps = Vec::with_capacity(MAX_KNOWN_CRAWLS);
+        let oldest_protected = make_record("all-prot-0", 1);
+        all_protected_state.cache_record(oldest_protected.clone());
+        let (oldest_fwd, oldest_fwd_cancel_rx) = ForwarderHandle::for_target(
+            oldest_protected.crawl_id.clone(),
+            0,
+            oldest_protected.map.slots[0].run_id.clone(),
+            None,
+        );
+        all_protected_state
+            .active_forwarders
+            .lock()
+            .insert(oldest_protected.map.slots[0].run_id.clone(), oldest_fwd);
+        for idx in 1..MAX_KNOWN_CRAWLS {
+            let rec = make_record(&format!("all-prot-{idx}"), 1 + i64::try_from(idx).unwrap());
+            all_protected_state.cache_record(rec.clone());
+            held_maps.push(all_protected_state.live_map_handle(&rec.crawl_id, rec.map));
+        }
+        // Insert one more crawl when all MAX_KNOWN_CRAWLS entries are protected.
+        all_protected_state.cache_record(make_record("all-prot-overflow", 99_999));
+        assert!(
+            all_protected_state
+                .get_known(&oldest_protected.crawl_id)
+                .is_some(),
+            "all-protected registry must NOT force-evict oldest protected crawl"
+        );
+        assert_eq!(
+            *oldest_fwd_cancel_rx.borrow(),
+            forwarder::ForwarderStop::Running,
+            "all-protected registry must NOT cancel live forwarder"
+        );
+        drop(held_maps);
+        drop(live_fwd_cancel_rx);
+        owner.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives a real Engine with paused Clock across hydrated, cold-worker, historical, archived, take_prepared, remove_prepared, and remove_crawl paths for pending_partition_starts"
+    )]
+    async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts_with_ttl() {
+        use goodfetch_engine::PeerExtensionHandler as _;
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_engine::user_store::UserStore;
+        use goodfetch_memory_site::{MemorySite, Page};
+        use goodfetch_protocol::run::RunUsage;
+        use goodfetch_sink::Sinks;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff::ArchivePartitionHandler;
+        use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
+        use super::*;
+        use crate::handoff::ArchivePartitionRequest;
+        use crate::store::ArchivedPartition;
+
+        let env = TestEnv::new();
+        let store_path = env.home().join("0.1").join(STORE.file());
+
+        let make_slot = |crawl_name: &str, part: u32, member: &str| PartitionSlot {
+            partition: part,
+            member: member.to_owned(),
+            run_id: RunId::parse(&format!("{crawl_name}-p{part}")).unwrap(),
+            peer_address: format!("{member}:9671"),
+        };
+        let make_record = |crawl_name: &str,
+                           map_epoch: u64,
+                           created_at: i64,
+                           start_token: Option<&str>,
+                           slots: Vec<PartitionSlot>,
+                           departed: Vec<ArchivedPartition>|
+         -> PartitionedCrawlRecord {
+            PartitionedCrawlRecord {
+                crawl_id: RunId::parse(crawl_name).unwrap(),
+                map: PartitionMap::new(map_epoch, slots),
+                created_at,
+                start_token: start_token.map(str::to_owned),
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed,
+                incomplete_forwards: Vec::new(),
+            }
+        };
+
+        // Pre-populate `partitioned-crawls.sqlite` with a historical crawl so the
+        // Engine genuinely hydrates it from disk on its first `crawl.start`.
+        let hydrated_local = make_slot("hydrated-crawl", 0, "worker-a");
+        let hydrated_remote = make_slot("hydrated-crawl", 1, "lead");
+        let hydrated_record = make_record(
+            "hydrated-crawl",
+            1,
+            10,
+            Some("hydrated-tok"),
+            vec![hydrated_local.clone(), hydrated_remote.clone()],
+            Vec::new(),
+        );
+        {
+            let seed_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+            let user_store =
+                UserStore::open(store_path.clone(), &STORE, None, Arc::clone(&seed_owner));
+            store::save_record(&user_store, hydrated_record.clone())
+                .await
+                .unwrap();
+            seed_owner.stop().await;
+        }
+
+        let site = MemorySite::new(|_url: &goodfetch_frontier::Url| {
+            Page::html("<html><body>ok</body></html>")
+        });
+        let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+        let state = Arc::new(State::new(runtime.clone()));
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
+            "worker-a",
+            |_, _| Ok(json!({ "ok": true })),
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+        let fixed_wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let (engine, dependencies) = build_coordinator_test_engine(
+            &env,
+            &runtime,
+            &state,
+            peer,
+            Clock::paused(fixed_wall),
+            73,
+        );
+        let (network, dialer) = transport::in_memory();
+
+        // Cold-worker registration BEFORE any `CallContext` has warmed `state.peer()`.
+        assert!(
+            state.peer().is_none(),
+            "worker state must start cold (peer == None) before first CallContext"
+        );
+        let cold_remote = make_slot("cold-fresh", 0, "lead");
+        let cold_local = make_slot("cold-fresh", 1, "worker-a");
+        let cold_record = make_record(
+            "cold-fresh",
+            1,
+            100,
+            Some("cold-tok"),
+            vec![cold_remote.clone(), cold_local.clone()],
+            Vec::new(),
+        );
+        let reg_handler = RegisterHandler(Arc::clone(&state));
+        let prep_handler = PrepareMemberHandler(Arc::clone(&state));
+        let unprep_handler = UnprepareMemberHandler(Arc::clone(&state));
+        let unreg_handler = UnregisterHandler(Arc::clone(&state));
+        let archive_handler = ArchivePartitionHandler(Arc::clone(&state));
+
+        reg_handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(&cold_record).unwrap(),
+            )
+            .await
+            .unwrap();
+        prep_handler
+            .handle(
+                "lead".to_owned(),
+                LeadEpoch::new(1),
+                serde_json::to_value(PreparedPartition {
+                    crawl_id: cold_record.crawl_id.clone(),
+                    partition: 1,
+                    run_id: cold_local.run_id.clone(),
+                    map: cold_record.map.clone(),
+                    initial_seeds: Vec::new(),
+                    initial_held_domains: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Advance past `PREPARED_TTL` (60s) while remaining inside `2 * PREPARED_TTL` (120s).
+        tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
+
+        let state_driver = Arc::clone(&state);
+        let driver = async move {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+            let mut next_id = 2_u64;
+            let mut start_plain = |run_id: &str| {
+                let id = next_id.to_string();
+                next_id += 1;
+                (
+                    id,
+                    json!({
+                        "run_id": run_id,
+                        "detached": true,
+                        "seeds": [{ "url": "https://stay.test/1", "label": "page" }],
+                        "extraction": { "formats": { "text": true } },
+                        "settings": {
+                            "crawl": { "scope": { "strategy": "all" } },
+                            "network": {
+                                "resolve": goodfetch_memory_site::resolve(["stay.test"])
+                            },
+                            "politeness": {
+                                "sharing": "run",
+                                "domain": { "concurrency": 1, "delay": 0 }
+                            }
+                        }
+                    }),
+                )
+            };
+
+            // 1. Hydrated local & remote partition IDs MUST NOT trigger `RUN_BUSY`.
+            for part_id in [
+                hydrated_local.run_id.as_str(),
+                hydrated_remote.run_id.as_str(),
+            ] {
+                let (req_id, payload) = start_plain(part_id);
+                let resp = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+                assert!(
+                    resp.get("result").is_some(),
+                    "hydrated partition ID `{part_id}` must not trigger RUN_BUSY: {resp}"
+                );
+                let _ = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    &format!("{req_id}a"),
+                    "run.abort",
+                    json!({ "run_id": part_id }),
+                )
+                .await;
+            }
+            assert!(
+                state_driver.partition_of(&hydrated_local.run_id).is_some(),
+                "hydrated crawl must actually be loaded in registry.known/by_partition_run"
+            );
+            assert!(
+                state_driver.peer().is_some(),
+                "first CallContext must have warmed state.peer()"
+            );
+
+            // Re-registering colliding `crawl_id` with a different created_at/start_token
+            // must NOT arm pending_partition_starts for the existing hydrated crawl.
+            let colliding_hydrated = make_record(
+                "hydrated-crawl",
+                1,
+                9_999,
+                Some("new-colliding-tok"),
+                vec![make_slot("hydrated-crawl", 2, "worker-a")],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&colliding_hydrated).unwrap(),
+                )
+                .await
+                .unwrap();
+            let (req_id, payload) = start_plain("hydrated-crawl-p2");
+            let resp = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                resp.get("result").is_some(),
+                "colliding registration against existing crawl must not arm RUN_BUSY: {resp}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": "hydrated-crawl-p2" }),
+            )
+            .await;
+
+            // 2. Fresh cold-worker registration:
+            //    - Remote slot (`cold-fresh-p0`, owned by `lead`) NEVER triggers `RUN_BUSY`.
+            let (req_id, payload) = start_plain(cold_remote.run_id.as_str());
+            let remote_resp =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                remote_resp.get("result").is_some(),
+                "remote slot on cold worker must NEVER trigger RUN_BUSY: {remote_resp}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": cold_remote.run_id.as_str() }),
+            )
+            .await;
+
+            //    - Local slot (`cold-fresh-p1`, owned by `worker-a`) MUST STILL fail closed
+            //      past `PREPARED_TTL` (even without marker) until `2 * PREPARED_TTL`.
+            let (req_id, payload) = start_plain(cold_local.run_id.as_str());
+            let local_blocked =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert_eq!(
+                local_blocked["error"]["data"]["code"],
+                json!("run_busy"),
+                "fresh local slot must stay fail-closed past PREPARED_TTL without marker: {local_blocked}"
+            );
+            assert_eq!(local_blocked["error"]["data"]["retryable"], json!(true));
+
+            //    - Advance past `PENDING_PARTITION_START_TTL` (`2 * PREPARED_TTL`): local slot
+            //      expires and ordinary `crawl.start` succeeds.
+            tokio::time::advance(PREPARED_TTL).await;
+            let (req_id, payload) = start_plain(cold_local.run_id.as_str());
+            let local_after_ttl =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                local_after_ttl.get("result").is_some(),
+                "local slot must unblock after PENDING_PARTITION_START_TTL expires: {local_after_ttl}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": cold_local.run_id.as_str() }),
+            )
+            .await;
+
+            // 3. Historical (`map_epoch > 1`) & archived (`ArchivePartitionHandler` / non-empty
+            //    `departed`) partition IDs (local & remote) NEVER trigger `RUN_BUSY`.
+            let hist_local = make_slot("hist-e2", 0, "worker-a");
+            let hist_remote = make_slot("hist-e2", 1, "lead");
+            let hist_record = make_record(
+                "hist-e2",
+                2,
+                200,
+                Some("hist-tok"),
+                vec![hist_local.clone(), hist_remote.clone()],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&hist_record).unwrap(),
+                )
+                .await
+                .unwrap();
+            for part_id in [hist_local.run_id.as_str(), hist_remote.run_id.as_str()] {
+                let (req_id, payload) = start_plain(part_id);
+                let resp = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+                assert!(
+                    resp.get("result").is_some(),
+                    "historical map_epoch>1 partition ID `{part_id}` must not trigger RUN_BUSY: {resp}"
+                );
+                let _ = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    &format!("{req_id}a"),
+                    "run.abort",
+                    json!({ "run_id": part_id }),
+                )
+                .await;
+            }
+
+            let arch_local = make_slot("arch-crawl", 0, "worker-a");
+            let arch_departed_slot = make_slot("arch-crawl", 1, "worker-b");
+            let arch_base = make_record(
+                "arch-crawl",
+                1,
+                210,
+                Some("arch-tok"),
+                vec![arch_local.clone()],
+                Vec::new(),
+            );
+            state_driver.cache_record(arch_base);
+            let archived_part = ArchivedPartition {
+                partition: 1,
+                member: "worker-b".to_owned(),
+                run_id: arch_departed_slot.run_id.clone(),
+                report: None,
+                usage: RunUsage::default(),
+                datasets: Vec::new(),
+                records: BTreeMap::new(),
+            };
+            archive_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(ArchivePartitionRequest {
+                        crawl_id: RunId::parse("arch-crawl").unwrap(),
+                        archived: archived_part.clone(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            // Simulate Lead's `ArchivePartitionHandler` re-broadcasting `PEER_REGISTER`
+            // with `departed` non-empty (even at `map_epoch == 1`).
+            let arch_broadcast = state_driver
+                .get_known(&RunId::parse("arch-crawl").unwrap())
+                .unwrap();
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&arch_broadcast).unwrap(),
+                )
+                .await
+                .unwrap();
+            for part_id in [
+                arch_local.run_id.as_str(),
+                arch_departed_slot.run_id.as_str(),
+            ] {
+                let (req_id, payload) = start_plain(part_id);
+                let resp = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+                assert!(
+                    resp.get("result").is_some(),
+                    "archived crawl partition ID `{part_id}` must not trigger RUN_BUSY: {resp}"
+                );
+                let _ = send_rpc(
+                    &mut writer,
+                    &mut lines,
+                    &format!("{req_id}a"),
+                    "run.abort",
+                    json!({ "run_id": part_id }),
+                )
+                .await;
+            }
+
+            // 4a. Clears on `take_prepared` (when `taken.is_some()`).
+            let take_local = make_slot("clear-take", 0, "worker-a");
+            let take_remote = make_slot("clear-take", 1, "lead");
+            let take_record = make_record(
+                "clear-take",
+                1,
+                300,
+                Some("take-tok"),
+                vec![take_local.clone(), take_remote.clone()],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&take_record).unwrap(),
+                )
+                .await
+                .unwrap();
+            {
+                let reg = state_driver.registry.read();
+                assert!(
+                    reg.pending_partition_starts
+                        .contains_key(&take_local.run_id),
+                    "warm RegisterHandler must record local slot in pending_partition_starts"
+                );
+                assert!(
+                    !reg.pending_partition_starts
+                        .contains_key(&take_remote.run_id),
+                    "warm RegisterHandler must NOT record remote slot in pending_partition_starts"
+                );
+            }
+            prep_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(PreparedPartition {
+                        crawl_id: take_record.crawl_id.clone(),
+                        partition: 0,
+                        run_id: take_local.run_id.clone(),
+                        map: take_record.map.clone(),
+                        initial_seeds: vec![
+                            serde_json::from_value(
+                                json!({ "url": "https://stay.test/1", "label": "page" }),
+                            )
+                            .unwrap(),
+                        ],
+                        initial_held_domains: Vec::new(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (req_id, payload) = start_plain(take_local.run_id.as_str());
+            let started = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                started.get("result").is_some(),
+                "prepared local start must succeed: {started}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": take_local.run_id.as_str() }),
+            )
+            .await;
+            // Subsequent `crawl.start` without marker MUST NOT hit `RUN_BUSY` (it hits
+            // Foxhound's own `run_exists` instead, proving the guard cleared the pending mark).
+            let (req_id, payload) = start_plain(take_local.run_id.as_str());
+            let after_take =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert_ne!(
+                after_take["error"]["data"]["code"],
+                json!("run_busy"),
+                "after take_prepared consumed prepared, guard must NOT return RUN_BUSY: {after_take}"
+            );
+
+            // 4b. Clears on `remove_prepared` (`UnprepareMemberHandler`) even when `prepared`
+            //     is completely empty.
+            let unprep_local = make_slot("clear-unprep", 0, "worker-a");
+            let unprep_record = make_record(
+                "clear-unprep",
+                1,
+                310,
+                Some("unprep-tok"),
+                vec![unprep_local.clone()],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&unprep_record).unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                state_driver.registry.read().prepared.is_empty(),
+                "prepared must be empty to exercise remove_prepared early-return guard"
+            );
+            let (req_id, payload) = start_plain(unprep_local.run_id.as_str());
+            let blocked = send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert_eq!(
+                blocked["error"]["data"]["code"],
+                json!("run_busy"),
+                "fresh local slot before unprepare must fail closed with RUN_BUSY: {blocked}"
+            );
+            let unprep_resp = unprep_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(UnprepareMemberRequest {
+                        run_id: unprep_local.run_id.clone(),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                unprep_resp.get("removed"),
+                Some(&json!(true)),
+                "unprepare_member must report removed=true when clearing pending_partition_starts"
+            );
+            let (req_id, payload) = start_plain(unprep_local.run_id.as_str());
+            let after_unprep =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                after_unprep.get("result").is_some(),
+                "after remove_prepared cleared pending mark, crawl.start must succeed: {after_unprep}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": unprep_local.run_id.as_str() }),
+            )
+            .await;
+
+            // 4c. Clears on `remove_crawl` (`UnregisterHandler`).
+            let unreg_local = make_slot("clear-unreg", 0, "worker-a");
+            let unreg_record = make_record(
+                "clear-unreg",
+                1,
+                320,
+                Some("unreg-tok"),
+                vec![unreg_local.clone()],
+                Vec::new(),
+            );
+            reg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&unreg_record).unwrap(),
+                )
+                .await
+                .unwrap();
+            let (req_id, payload) = start_plain(unreg_local.run_id.as_str());
+            let blocked_unreg =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert_eq!(
+                blocked_unreg["error"]["data"]["code"],
+                json!("run_busy"),
+                "fresh local slot before unregister must fail closed with RUN_BUSY: {blocked_unreg}"
+            );
+            unreg_handler
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(UnregisterCrawlRequest {
+                        crawl_id: unreg_record.crawl_id.clone(),
+                        expected_created_at: Some(320),
+                        expected_start_token: Some("unreg-tok".to_owned()),
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (req_id, payload) = start_plain(unreg_local.run_id.as_str());
+            let after_unreg =
+                send_rpc(&mut writer, &mut lines, &req_id, "crawl.start", payload).await;
+            assert!(
+                after_unreg.get("result").is_some(),
+                "after remove_crawl cleared pending mark, crawl.start must succeed: {after_unreg}"
+            );
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                &format!("{req_id}a"),
+                "run.abort",
+                json!({ "run_id": unreg_local.run_id.as_str() }),
+            )
+            .await;
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_partition_starts_enforces_max_partition_run_entries_bound() {
+        use super::*;
+
+        assert_eq!(PENDING_PARTITION_START_TTL, PREPARED_TTL.saturating_mul(2));
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+
+        // Insert MAX_PARTITION_RUN_ENTRIES + 5 fresh local slots with strictly
+        // increasing `expires_at` (batching 8 slots per crawl keeps `known` small
+        // while filling `pending_partition_starts` past `MAX_PARTITION_RUN_ENTRIES`).
+        let slots_per_crawl = 8_usize;
+        let total_slots = MAX_PARTITION_RUN_ENTRIES + 5;
+        let mut inserted = 0_usize;
+        let mut crawl_idx = 0_usize;
+        while inserted < total_slots {
+            let batch = (total_slots - inserted).min(slots_per_crawl);
+            let slots: Vec<PartitionSlot> = (0..batch)
+                .map(|offset| {
+                    let seq = inserted + offset;
+                    PartitionSlot {
+                        partition: u32::try_from(offset).unwrap(),
+                        member: "worker-a".to_owned(),
+                        run_id: RunId::parse(&format!("pps-bound-{seq}")).unwrap(),
+                        peer_address: "worker-a:9671".to_owned(),
+                    }
+                })
+                .collect();
+            let rec = PartitionedCrawlRecord {
+                crawl_id: RunId::parse(&format!("pps-crawl-{crawl_idx}")).unwrap(),
+                map: PartitionMap::new(1, slots),
+                created_at: i64::try_from(crawl_idx + 1).unwrap(),
+                start_token: Some(format!("tok-{crawl_idx}")),
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            let _ = state.cache_fresh_registration(rec, Some("worker-a"));
+            inserted += batch;
+            crawl_idx += 1;
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+
+        {
+            let reg = state.registry.read();
+            assert_eq!(
+                reg.pending_partition_starts.len(),
+                MAX_PARTITION_RUN_ENTRIES,
+                "pending_partition_starts must stay capped at MAX_PARTITION_RUN_ENTRIES"
+            );
+            for evicted_seq in 0..5 {
+                let id = RunId::parse(&format!("pps-bound-{evicted_seq}")).unwrap();
+                assert!(
+                    !reg.pending_partition_starts.contains_key(&id),
+                    "earliest-expiring slot `{id}` must be evicted when cap is exceeded"
+                );
+            }
+            for kept_seq in (total_slots - 5)..total_slots {
+                let id = RunId::parse(&format!("pps-bound-{kept_seq}")).unwrap();
+                assert!(
+                    reg.pending_partition_starts.contains_key(&id),
+                    "newest slot `{id}` must remain in pending_partition_starts"
+                );
+            }
+        }
+
+        // Advance past `PENDING_PARTITION_START_TTL`: next registration sweeps
+        // all expired entries before inserting the new slot.
+        tokio::time::advance(PENDING_PARTITION_START_TTL + Duration::from_secs(1)).await;
+        let fresh_id = RunId::parse("pps-after-sweep").unwrap();
+        let fresh_rec = PartitionedCrawlRecord {
+            crawl_id: RunId::parse("pps-crawl-after").unwrap(),
+            map: PartitionMap::new(
+                1,
+                vec![PartitionSlot {
+                    partition: 0,
+                    member: "worker-a".to_owned(),
+                    run_id: fresh_id.clone(),
+                    peer_address: "worker-a:9671".to_owned(),
+                }],
+            ),
+            created_at: 99_999,
+            start_token: Some("tok-after".to_owned()),
+            domain_keys: BTreeMap::new(),
+            start_params: None,
+            known_domains: BTreeSet::new(),
+            departed: Vec::new(),
+            incomplete_forwards: Vec::new(),
+        };
+        let _ = state.cache_fresh_registration(fresh_rec, Some("worker-a"));
+        {
+            let reg = state.registry.read();
+            assert_eq!(
+                reg.pending_partition_starts.len(),
+                1,
+                "expired entries must be swept before inserting fresh entry"
+            );
+            assert!(reg.pending_partition_starts.contains_key(&fresh_id));
+        }
+    }
+
+    /// Regression for #4478 (Disprove R2 #3): replacing an active forwarder on
+    /// `run.resume` while links remain unacked in the outbox must hand off
+    /// cleanly via `ForwarderStop::Replaced` + exit-barrier without calling
+    /// `report_incomplete_outcome(..., "cancelled")` or poisoning Lead's
+    /// `incomplete_forwards`, while the replacement forwarder recovers and
+    /// delivers 100% of those links.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "drives real crawl.start -> run.pause -> run.resume with pending outbox links to verify clean forwarder replacement"
+    )]
+    async fn run_resume_replaces_forwarder_with_pending_outbox_without_poisoning_incomplete_forwards()
+     {
+        use goodfetch_engine::clock::Clock;
+        use goodfetch_engine::transport::{self, Network};
+        use goodfetch_memory_site::{MemorySite, Page};
+        use goodfetch_sink::Sinks;
+        use goodfetch_test_support::TestEnv;
+
+        use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
+        use super::*;
+        use crate::handoff::ReportIncompleteForwardRequest;
+
+        let env = TestEnv::new();
+        let site = MemorySite::new(|url: &goodfetch_frontier::Url| {
+            if url.as_str() == "https://stay.test/1" {
+                Page::html(
+                    "<html><body>\
+                     <a href=\"https://beta.test/1\">1</a>\
+                     <a href=\"https://beta.test/2\">2</a>\
+                     <a href=\"https://beta.test/3\">3</a>\
+                     </body></html>",
+                )
+            } else {
+                Page::html("<html><body>ok</body></html>")
+            }
+        });
+        let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+        let state = Arc::new(State::new(runtime.clone()));
+        register_resume_context_observer(&state);
+
+        let allow_delivery = Arc::new(Mutex::new(false));
+        let allow_delivery_peer = Arc::clone(&allow_delivery);
+        let failed_attempts = Arc::new(Mutex::new(0_usize));
+        let failed_attempts_peer = Arc::clone(&failed_attempts);
+        let delivered = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let delivered_peer = Arc::clone(&delivered);
+        let reported_incomplete =
+            Arc::new(Mutex::new(Vec::<ReportIncompleteForwardRequest>::new()));
+        let reported_incomplete_peer = Arc::clone(&reported_incomplete);
+
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+            "lead",
+            move |method, payload| {
+                if method == PEER_FORWARD_LINKS {
+                    let req: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+                    if !*allow_delivery_peer.lock() {
+                        *failed_attempts_peer.lock() += 1;
+                        return Err(CallError::protocol(
+                            ProtocolFailure::InternalError,
+                            "target transiently unavailable before resume",
+                        ));
+                    }
+                    delivered_peer
+                        .lock()
+                        .extend(req.links.iter().map(|l| l.url.clone()));
+                    return Ok(serde_json::to_value(ForwardLinksResponse {
+                        accepted: req.links.len(),
+                        rerouted: 0,
+                        credits_granted: u32::try_from(req.links.len()).unwrap(),
+                        current_map_epoch: req.partition_map_epoch,
+                    })
+                    .unwrap());
+                }
+                Ok(json!({ "ok": true }))
+            },
+            move |method, payload| {
+                if method == PEER_REPORT_INCOMPLETE_FORWARD {
+                    let req: ReportIncompleteForwardRequest =
+                        serde_json::from_value(payload.clone()).unwrap();
+                    reported_incomplete_peer.lock().push(req);
+                }
+                Ok(json!({ "ok": true }))
+            },
+            |_, _| Ok(json!({ "ok": true })),
+        ));
+
+        let (engine, dependencies) =
+            build_coordinator_test_engine(&env, &runtime, &state, peer, Clock::system(), 73);
+        let (network, dialer) = transport::in_memory();
+
+        let state_driver = Arc::clone(&state);
+        let driver = async move {
+            let (mut writer, mut lines) = connect_and_hello(dialer).await;
+
+            let crawl_id = RunId::parse("resume-replace").unwrap();
+            let p0 = RunId::parse("resume-replace-p0").unwrap();
+            let p1 = RunId::parse("resume-replace-p1").unwrap();
+            let mut map = PartitionMap::new(
+                1,
+                vec![
+                    PartitionSlot {
+                        partition: 0,
+                        member: "lead".to_owned(),
+                        run_id: p0.clone(),
+                        peer_address: "lead:9671".to_owned(),
+                    },
+                    PartitionSlot {
+                        partition: 1,
+                        member: "worker-1".to_owned(),
+                        run_id: p1,
+                        peer_address: "worker-1:9671".to_owned(),
+                    },
+                ],
+            );
+            map.domain_overrides.insert("stay.test".to_owned(), 0);
+            map.domain_overrides.insert("hold.test".to_owned(), 0);
+            map.domain_overrides.insert("beta.test".to_owned(), 1);
+            let record = PartitionedCrawlRecord {
+                crawl_id: crawl_id.clone(),
+                map: map.clone(),
+                created_at: 300,
+                start_token: None,
+                domain_keys: BTreeMap::new(),
+                start_params: None,
+                known_domains: BTreeSet::new(),
+                departed: Vec::new(),
+                incomplete_forwards: Vec::new(),
+            };
+            state_driver.cache_record(record);
+            state_driver
+                .insert_prepared(PreparedPartition {
+                    crawl_id: crawl_id.clone(),
+                    partition: 0,
+                    run_id: p0.clone(),
+                    map,
+                    initial_seeds: vec![
+                        serde_json::from_value(
+                            json!({ "url": "https://hold.test/1", "label": "page" }),
+                        )
+                        .unwrap(),
+                        serde_json::from_value(
+                            json!({ "url": "https://beta.test/1", "label": "page" }),
+                        )
+                        .unwrap(),
+                        serde_json::from_value(
+                            json!({ "url": "https://beta.test/2", "label": "page" }),
+                        )
+                        .unwrap(),
+                        serde_json::from_value(
+                            json!({ "url": "https://beta.test/3", "label": "page" }),
+                        )
+                        .unwrap(),
+                    ],
+                    initial_held_domains: vec!["hold.test".to_owned()],
+                })
+                .unwrap();
+
+            let start = send_rpc(
+                &mut writer,
+                &mut lines,
+                "1",
+                "crawl.start",
+                json!({
+                    "run_id": p0.as_str(),
+                    "detached": true,
+                    "seeds": [
+                        { "url": "https://stay.test/1", "label": "page" },
+                        { "url": "https://hold.test/1", "label": "page" }
+                    ],
+                    "extraction": { "formats": { "text": true }, "follow": "scope" },
+                    "settings": {
+                        "fetch": { "tier": "http" },
+                        "frontier": { "learning": false },
+                        "crawl": { "scope": { "strategy": "all" } },
+                        "network": {
+                            "resolve": goodfetch_memory_site::resolve(["stay.test", "hold.test", "beta.test"])
+                        },
+                        "politeness": {
+                            "sharing": "run",
+                            "domain": { "concurrency": 2, "delay": 0 }
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert!(start.get("result").is_some(), "crawl.start failed: {start}");
+
+            let first_handle = state_driver
+                .active_forwarders
+                .lock()
+                .get(&p0)
+                .cloned()
+                .expect("initial forwarder must be attached");
+
+            // Wait until `stay.test/1` has discovered all 3 `beta.test` links
+            // and the first forwarder has persisted + attempted delivery.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while *failed_attempts.lock() == 0 || first_handle.pending_count() < 3 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "first forwarder did not buffer+retry 3 links (failed_attempts={}, pending={}, terminal={:?})",
+                    *failed_attempts.lock(),
+                    first_handle.pending_count(),
+                    first_handle.terminal_error(),
+                );
+            });
+
+            let pause = send_rpc(
+                &mut writer,
+                &mut lines,
+                "2",
+                "run.pause",
+                json!({ "run_id": p0.as_str() }),
+            )
+            .await;
+            assert!(pause.get("result").is_some(), "run.pause failed: {pause}");
+
+            let resume = send_rpc(
+                &mut writer,
+                &mut lines,
+                "3",
+                "run.resume",
+                json!({ "run_id": p0.as_str() }),
+            )
+            .await;
+            assert!(
+                resume.get("result").is_some(),
+                "run.resume failed: {resume}"
+            );
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !first_handle.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("replaced forwarder must exit promptly");
+
+            *allow_delivery.lock() = true;
+
+            let second_handle = state_driver
+                .active_forwarders
+                .lock()
+                .get(&p0)
+                .cloned()
+                .expect("replacement forwarder must be active");
+            assert!(!Arc::ptr_eq(&first_handle, &second_handle));
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while delivered.lock().len() < 3 || second_handle.pending_count() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("replacement forwarder must recover and deliver all 3 outbox links");
+
+            assert_eq!(delivered.lock().len(), 3);
+            assert!(
+                first_handle.terminal_error().is_none(),
+                "replaced forwarder must not record a cancelled terminal error: {:?}",
+                first_handle.terminal_error()
+            );
+            assert!(
+                second_handle.terminal_error().is_none(),
+                "replacement forwarder must not record a terminal error: {:?}",
+                second_handle.terminal_error()
+            );
+            assert!(
+                reported_incomplete.lock().is_empty(),
+                "forwarder replacement must NOT report incomplete_forward to Lead: {:?}",
+                *reported_incomplete.lock()
+            );
+            let stored = state_driver.get_known(&crawl_id).unwrap();
+            assert!(
+                stored.incomplete_forwards.is_empty(),
+                "Lead crawl record incomplete_forwards must NOT be poisoned: {:?}",
+                stored.incomplete_forwards
+            );
+
+            let _ = send_rpc(
+                &mut writer,
+                &mut lines,
+                "4",
+                "run.abort",
+                json!({ "run_id": p0.as_str() }),
+            )
+            .await;
+        };
+
+        let (served, ()) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), dependencies),
+            driver
+        );
+        served.unwrap();
     }
 }

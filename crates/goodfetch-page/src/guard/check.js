@@ -1,11 +1,13 @@
 // The guard's check and arm (ADR 0019), called in the guard's isolated world
 // with `Runtime.callFunctionOn`: one round trip that observes the target once
-// a frame until it is unique and actionable for the action, or until `slice`
-// milliseconds pass, and answers what it saw last. A ready pointer target gets
-// the interception listener armed on the window, which cancels every event of
-// the gesture that reaches another element; a ready text target gets the
-// focus, and for `fill`/`clear` its text selected; for `scroll`, the last of
-// the matches, which need not be unique, is scrolled to the top of the view
+// a frame until it is unique, actionable, and stable in geometry and semantic
+// identity across independent observations (even without animation metadata),
+// or until `slice` milliseconds pass, and answers what it saw last. A ready
+// pointer target gets the interception listener armed on the window, which
+// rechecks verified identity at input and cancels events that would land on
+// another element or a materially changed substitute; a ready text target gets
+// the focus, and for `fill`/`clear` its text selected; for `scroll`, the last
+// of the matches, which need not be unique, is scrolled to the top of the view
 // once it is visible (a scroll collection's step). Wrong-kind targets fail at
 // once with `unsupported` after following `<label>` to its control (ADR 0085).
 // `force` skips actionability checks and interception arming while keeping
@@ -34,6 +36,8 @@ async function check(
     force,
     options,
     files,
+    expected_identity,
+    fast_miss,
   },
   resolveLocator,
 ) {
@@ -47,123 +51,102 @@ async function check(
   // An arm a cancelled call left behind never outlives the next check.
   if (!WAITS.includes(action) && !QUESTIONS.includes(action)) world[ARM]?.disarm();
   const end = performance.now() + slice;
-  const VOID = [
-    "area",
-    "base",
-    "br",
-    "col",
-    "embed",
-    "hr",
-    "img",
-    "input",
-    "link",
-    "meta",
-    "source",
-    "track",
-    "wbr",
-  ];
-  const FILLABLE = ["", "email", "number", "password", "search", "tel", "text", "url"];
+  const VOID = "area base br col embed hr img input link meta source track wbr".split(" ");
+  const FILLABLE = ["", ..."email number password search tel text url".split(" ")];
   // The inputs whose value a person picks rather than types: `fill` sets it.
-  const PICKED = ["color", "date", "datetime-local", "month", "range", "time", "week"];
-  const LABELABLE = ["button", "input", "meter", "output", "progress", "select", "textarea"];
-  const ARIA_CHECKABLE = ["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"];
-  const clip = (text, length) => (text.length > length ? `${text.slice(0, length - 1)}…` : text);
-  const describe = (element) => {
-    if (!element) return "nothing";
-    const attributes = [...element.attributes]
-      .filter((attribute) => attribute.name !== "style")
-      .map((attribute) =>
-        attribute.value
-          ? ` ${attribute.name}="${clip(attribute.value, 50)}"`
-          : ` ${attribute.name}`,
-      )
+  const PICKED = "color date datetime-local month range time week".split(" ");
+  const LABELABLE = "button input meter output progress select textarea".split(" ");
+  const ARIA_CHECKABLE = "checkbox radio switch menuitemcheckbox menuitemradio".split(" ");
+  const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+  const describe = (el) => {
+    if (!el) return "nothing";
+    const attrs = [...el.attributes]
+      .filter((a) => a.name !== "style")
+      .map((a) => (a.value ? ` ${a.name}="${clip(a.value, 50)}"` : ` ${a.name}`))
       .join("");
-    const opening = `<${element.localName}${attributes}>`;
-    if (VOID.includes(element.localName)) return opening;
+    const open = `<${el.localName}${attrs}>`;
+    if (VOID.includes(el.localName)) return open;
     // Cut before it is normalized: a large element's text is read once.
-    const text = clip((element.textContent ?? "").slice(0, 200).replace(/\s+/g, " ").trim(), 50);
-    return `${opening}${text}</${element.localName}>`;
+    const text = clip((el.textContent ?? "").slice(0, 200).replace(/\s+/g, " ").trim(), 50);
+    return `${open}${text}</${el.localName}>`;
   };
   // Follow a `<label>`, or a non-interactive descendant inside one, to its
   // associated control (Playwright 1.64.1 / ADR 0085).
-  const retargetLabel = (element) => {
-    if (element.localName === "label") return element.control ?? element;
-    const label = element.closest("label");
-    if (!label?.control) return element;
+  const retargetLabel = (el) => {
+    if (el.localName === "label") return el.control ?? el;
+    const label = el.closest("label");
+    if (!label?.control) return el;
     if (
-      LABELABLE.includes(element.localName) ||
-      element.isContentEditable ||
-      element.localName === "a" ||
-      element.hasAttribute("role")
+      LABELABLE.includes(el.localName) ||
+      el.isContentEditable ||
+      el.localName === "a" ||
+      el.hasAttribute("role")
     ) {
-      return element;
+      return el;
     }
-    let ancestor = element.parentElement;
-    while (ancestor && ancestor !== label) {
-      if (
-        LABELABLE.includes(ancestor.localName) ||
-        ancestor.isContentEditable ||
-        ancestor.localName === "a"
-      ) {
-        return element;
+    let cur = el.parentElement;
+    while (cur && cur !== label) {
+      if (LABELABLE.includes(cur.localName) || cur.isContentEditable || cur.localName === "a") {
+        return el;
       }
-      ancestor = ancestor.parentElement;
+      cur = cur.parentElement;
     }
     return label.control;
   };
   // CSS and composed locator steps, inside open shadow roots too (ADR 0085).
-  const shown = (element) => {
-    const box = element.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && getComputedStyle(element).visibility === "visible";
+  const shown = (el) => {
+    const b = el.getBoundingClientRect();
+    return b.width > 0 && b.height > 0 && getComputedStyle(el).visibility === "visible";
   };
   const query = () => {
     if (handle !== undefined) {
-      const element = world[Symbol.for("goodfetch.guard.targets")]?.get(handle);
-      return element?.isConnected ? [element] : [];
+      const el = world[Symbol.for("goodfetch.guard.targets")]?.get(handle);
+      return el?.isConnected ? [el] : [];
     }
     return resolveLocator(document, selector, steps, shown, by, test_id_attribute);
   };
-  const disabled = (element) =>
-    element.matches(":disabled") || element.closest('[aria-disabled="true"]') !== null;
-  const fillableKind = (element) =>
-    element.isContentEditable ||
-    element.localName === "textarea" ||
-    (element.localName === "input" &&
-      (FILLABLE.includes(element.type) || PICKED.includes(element.type)));
-  const editable = (element) => {
-    if (element.isContentEditable) return true;
-    if (element.localName === "textarea") return !element.readOnly;
-    if (element.localName === "input")
-      return (
-        (FILLABLE.includes(element.type) || PICKED.includes(element.type)) && !element.readOnly
-      );
-    return false;
-  };
-  const checkableKind = (element) => {
-    if (element.localName === "input" && element.type === "checkbox") return "native_checkbox";
-    if (element.localName === "input" && element.type === "radio") return "native_radio";
-    const raw = element.getAttribute("role");
+  const disabled = (el) => el.matches(":disabled") || el.closest('[aria-disabled="true"]') !== null;
+  const fillableKind = (el) =>
+    el.isContentEditable ||
+    el.localName === "textarea" ||
+    (el.localName === "input" && (FILLABLE.includes(el.type) || PICKED.includes(el.type)));
+  const editable = (el) =>
+    el.isContentEditable ||
+    (el.localName === "textarea" && !el.readOnly) ||
+    (el.localName === "input" &&
+      (FILLABLE.includes(el.type) || PICKED.includes(el.type)) &&
+      !el.readOnly);
+  const checkableKind = (el) => {
+    if (el.localName === "input" && el.type === "checkbox") return "native_checkbox";
+    if (el.localName === "input" && el.type === "radio") return "native_radio";
+    const raw = el.getAttribute("role");
     if (!raw) return null;
-    for (const token of raw.trim().toLowerCase().split(/\s+/)) {
-      if (ARIA_CHECKABLE.includes(token)) {
-        return token === "radio" || token === "menuitemradio" ? "aria_radio" : "aria_checkbox";
+    for (const tok of raw.trim().toLowerCase().split(/\s+/)) {
+      if (ARIA_CHECKABLE.includes(tok)) {
+        return tok === "radio" || tok === "menuitemradio" ? "aria_radio" : "aria_checkbox";
       }
     }
     return null;
   };
-  const isChecked = (element, kind) =>
+  const isChecked = (el, kind) =>
     kind === "native_checkbox" || kind === "native_radio"
-      ? Boolean(element.checked)
-      : element.getAttribute("aria-checked") === "true";
-  const moving = (element) =>
-    document.getAnimations().some((animation) => {
-      const target = animation.effect?.target;
-      return (
-        animation.playState === "running" &&
-        target instanceof Element &&
-        (target === element || target.contains(element))
-      );
-    });
+      ? Boolean(el.checked)
+      : el.getAttribute("aria-checked") === "true";
+  const STABLE_FRAMES = 2;
+  const STABLE_MS = 32;
+  const semanticIdentity = (el, ctrl) =>
+    resolveLocator(el, null, null, shown, { kind: "identity", control: ctrl }, test_id_attribute);
+  const sameIdentity = (a, b) =>
+    a !== null &&
+    b !== null &&
+    a.tag === b.tag &&
+    a.role === b.role &&
+    a.type === b.type &&
+    a.name === b.name;
+  const describeIdentity = (id) =>
+    `${id.role ?? id.tag}${id.type ? `[${id.type}]` : ""}${id.name ? ` "${clip(id.name, 40)}"` : ""}`;
+  const boxKey = (box) =>
+    `${Math.round(box.left * 100)},${Math.round(box.top * 100)},${Math.round(box.width * 100)},${Math.round(box.height * 100)}`;
   const firstBox = (element) => {
     for (const rect of element.getClientRects()) {
       if (rect.width > 0 && rect.height > 0) return rect;
@@ -174,11 +157,42 @@ async function check(
     x: rect.left + rect.width / 2,
     y: rect.top + rect.height / 2,
   });
-  let previous = null;
+  let stable = null;
   let scrolledFor = null;
   const waiting = (step, observed) => {
-    if (step !== "stable") previous = null;
+    if (step !== "stable") stable = null;
     return { state: "waiting", step, observed };
+  };
+  const observeStability = (element, box, identity) => {
+    const at = boxKey(box);
+    const now = performance.now();
+    if (
+      stable === null ||
+      stable.element !== element ||
+      stable.at !== at ||
+      !sameIdentity(stable.identity, identity)
+    ) {
+      stable = { element, at, identity, since: now, frames: 0 };
+      return waiting("stable", `${describe(element)} is moving`);
+    }
+    stable.frames += 1;
+    if (stable.frames < STABLE_FRAMES || now - stable.since < STABLE_MS) {
+      return waiting("stable", `${describe(element)} is moving`);
+    }
+    return null;
+  };
+  const scrollAlign = (el, block, inline = block) =>
+    el.scrollIntoView({ block, inline, behavior: "instant" });
+  const selectContents = (el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const selection = getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  };
+  const emitChange = (el) => {
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
   };
   const unsupported = (accepts, foundElement) => ({
     state: "unsupported",
@@ -237,7 +251,7 @@ async function check(
     if (action === "scroll") {
       const last = found.at(-1);
       if (!shown(last)) return waiting("visible", `${describe(last)} is not visible`);
-      last.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
+      scrollAlign(last, "start", "nearest");
       return { state: "scrolled" };
     }
     if (found.length > 1)
@@ -286,13 +300,10 @@ async function check(
     }
     if (action === "scroll_into_view_if_needed") {
       const box = firstBox(element);
+      const identity = semanticIdentity(element, control);
       if (!force) {
-        const at = [box.left, box.top, box.width, box.height].join();
-        if (moving(element) && at !== previous) {
-          previous = at;
-          return waiting("stable", `${describe(element)} is moving`);
-        }
-        previous = at;
+        const unstable = observeStability(element, box, identity);
+        if (unstable !== null) return unstable;
       }
       const inView =
         box.top >= 0 && box.left >= 0 && box.bottom <= innerHeight && box.right <= innerWidth;
@@ -307,7 +318,7 @@ async function check(
             height: innerHeight,
           };
         }
-        element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        scrollAlign(element, "center");
       }
       return { state: "done" };
     }
@@ -319,11 +330,7 @@ async function check(
         control.focus();
         control.select();
       } else {
-        const range = document.createRange();
-        range.selectNodeContents(control);
-        const selection = getSelection();
-        selection.removeAllRanges();
-        selection.addRange(range);
+        selectContents(control);
       }
       return { state: "done" };
     }
@@ -339,8 +346,7 @@ async function check(
         transfer.items.add(new File([bytes], file.name, { type: file.mime_type ?? "" }));
       }
       control.files = transfer.files;
-      control.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-      control.dispatchEvent(new Event("change", { bubbles: true }));
+      emitChange(control);
       return { state: "done" };
     }
     if (action === "select_option") {
@@ -382,8 +388,7 @@ async function check(
       } else {
         for (const opt of opts) opt.selected = opt === matched[0];
       }
-      control.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-      control.dispatchEvent(new Event("change", { bubbles: true }));
+      emitChange(control);
       return {
         state: "selected",
         values: [...control.selectedOptions].map((opt) => opt.value),
@@ -418,11 +423,7 @@ async function check(
       }
       if (action === "fill" || action === "clear") {
         if (target.isContentEditable) {
-          const range = document.createRange();
-          range.selectNodeContents(target);
-          const selection = getSelection();
-          selection.removeAllRanges();
-          selection.addRange(range);
+          selectContents(target);
         } else {
           target.select();
         }
@@ -461,21 +462,25 @@ async function check(
           height: innerHeight,
         };
       }
-      element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      scrollAlign(element, "center");
       centered = true;
       box = firstBox(element);
       ({ x, y } = centreOf(box));
+      if (!force) {
+        stable = null;
+        return waiting("stable", `${describe(element)} was scrolled into view`);
+      }
     }
     if (force) {
       return { state: "armed", x, y, width: innerWidth, height: innerHeight, forced: true };
     }
-    // Stability is waited for only while an animation or a transition runs.
-    const at = [box.left, box.top, box.width, box.height].join();
-    if (moving(element) && at !== previous) {
-      previous = at;
-      return waiting("stable", `${describe(element)} is moving`);
+    const identity = semanticIdentity(element, control);
+    if (expected_identity && !sameIdentity(identity, expected_identity)) {
+      return waiting(
+        "receives_events",
+        `${describe(control)} changed materially from ${describeIdentity(expected_identity)} to ${describeIdentity(identity)}`,
+      );
     }
-    previous = at;
     const root = element.getRootNode();
     const hitAt = (px, py) =>
       (typeof root.elementFromPoint === "function" ? root : document).elementFromPoint(px, py);
@@ -484,17 +489,29 @@ async function check(
     if (!hitsTarget(hit) && scrolledFor !== element) {
       scrolledFor = element;
       const alignments = centered ? ["start", "end"] : ["start", "end", "center"];
+      let aligned = false;
       for (const align of alignments) {
-        element.scrollIntoView({ block: align, inline: align, behavior: "instant" });
+        scrollAlign(element, align);
         box = firstBox(element);
         ({ x, y } = centreOf(box));
         hit = hitAt(x, y);
-        if (hitsTarget(hit)) break;
+        if (hitsTarget(hit)) {
+          aligned = true;
+          break;
+        }
+      }
+      if (aligned) {
+        stable = null;
+        return waiting("stable", `${describe(element)} was scrolled into view`);
       }
     }
     if (!hitsTarget(hit)) {
       return waiting("receives_events", `${describe(hit)} would receive the event`);
     }
+    // Require independent stable observations of geometry and semantic identity,
+    // even when motion is driven by script with no CSS animation metadata.
+    const unstable = observeStability(element, box, identity);
+    if (unstable !== null) return unstable;
     if (
       Array.isArray(click_offsets) &&
       click_offsets.length > 0 &&
@@ -534,78 +551,102 @@ async function check(
       nextHost = curRoot.host;
       curRoot = curRoot.host.getRootNode();
     }
-    const state = { intercepted: null, reached: false };
-    const listener = (event) => {
-      // The page's own synthetic events are not the gesture's: they go on
-      // as the page sent them, as Playwright's listener lets them.
-      if (!event.isTrusted) return;
-      const path = event.composedPath();
+    const hook = world[Symbol.for("goodfetch.guard.hook")];
+    const useHook = Boolean(hook?.early && events.every((t) => hook.types.includes(t)));
+    const state = {
+      intercepted: null,
+      uncertain: null,
+      reached: false,
+      passed: false,
+      suppressed: 0,
+      early: useHook,
+    };
+    const verifiedIdentity = identity;
+    const missed = (ev) => `${describe(ev.target)} would have received the ${ev.type}`;
+    const block = (ev, reason, atWin) => {
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      const msg = reason ?? missed(ev);
+      state.intercepted ??= msg;
+      if (atWin && state.early && !state.reached && !state.passed && state.uncertain === null) {
+        state.suppressed += 1;
+      } else {
+        state.uncertain ??= msg;
+      }
+    };
+    const idErr = () => {
+      if (!element.isConnected || !control.isConnected) {
+        return `${describe(control)} detached before the gesture completed`;
+      }
+      const cur = semanticIdentity(element, control);
+      return sameIdentity(cur, verifiedIdentity)
+        ? null
+        : `${describe(control)} changed materially from ${describeIdentity(verifiedIdentity)} to ${describeIdentity(cur)}`;
+    };
+    const judge = (ev, host, atWin) => {
+      if (!ev.isTrusted) return;
+      if (state.intercepted !== null) return block(ev, state.intercepted, atWin);
+      const path = ev.composedPath();
       if (path.includes(element) || (control !== element && path.includes(control))) {
+        const err = idErr();
+        if (err !== null) return block(ev, err, atWin);
         state.reached = true;
         return;
       }
-      if (closedHost && path.includes(closedHost)) {
-        if (typeof event.clientX === "number" && !hitsTarget(hitAt(event.clientX, event.clientY))) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          state.intercepted ??= `${describe(event.target)} would have received the ${event.type}`;
+      if (host && path.includes(host)) {
+        const err = idErr();
+        if (err !== null) return block(ev, err, atWin);
+        if (typeof ev.clientX === "number" && !hitsTarget(hitAt(ev.clientX, ev.clientY))) {
+          return block(ev, missed(ev), atWin);
         }
-        // Let the event proceed into the closed shadow root chain where the
-        // shadow root capture listeners verify it lands on `element`.
+        state.passed = true;
         return;
       }
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      state.intercepted ??= `${describe(event.target)} would have received the ${event.type}`;
+      block(ev, missed(ev), atWin);
     };
-    const shadowListeners = closedChain.map(({ shadowRoot, nextHost: innerHost }) => {
-      const shadowListener = (event) => {
-        if (!event.isTrusted) return;
-        const path = event.composedPath();
-        if (path.includes(element) || (control !== element && path.includes(control))) {
-          state.reached = true;
-          return;
-        }
-        if (
-          innerHost &&
-          path.includes(innerHost) &&
-          (typeof event.clientX !== "number" || hitsTarget(hitAt(event.clientX, event.clientY)))
-        ) {
-          return;
-        }
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        state.intercepted ??= `${describe(event.target)} would have received the ${event.type}`;
-      };
-      return { shadowRoot, shadowListener };
-    });
-    for (const type of events) {
-      window.addEventListener(type, listener, true);
-      for (const { shadowRoot, shadowListener } of shadowListeners) {
-        shadowRoot.addEventListener(type, shadowListener, true);
-      }
-    }
+    const listener = (ev) => {
+      if (events.includes(ev.type)) judge(ev, closedHost, true);
+    };
+    const shadows = closedChain.map(({ shadowRoot, nextHost: inner }) => [
+      shadowRoot,
+      (ev) => judge(ev, inner, false),
+    ]);
+    if (useHook) hook.active = listener;
+    else for (const t of events) window.addEventListener(t, listener, true);
+    for (const t of events) for (const [sr, fn] of shadows) sr.addEventListener(t, fn, true);
     const arm = {
       state,
       disarm() {
         clearTimeout(expiry);
-        for (const type of events) {
-          window.removeEventListener(type, listener, true);
-          for (const { shadowRoot, shadowListener } of shadowListeners) {
-            shadowRoot.removeEventListener(type, shadowListener, true);
-          }
+        if (useHook) {
+          if (hook.active === listener) hook.active = null;
+        } else {
+          for (const t of events) window.removeEventListener(t, listener, true);
         }
+        for (const t of events) for (const [sr, fn] of shadows) sr.removeEventListener(t, fn, true);
         if (world[ARM] === arm) delete world[ARM];
       },
     };
     // The gesture follows at once; an arm whose call was dropped expires.
     const expiry = setTimeout(() => arm.disarm(), 10000);
     world[ARM] = arm;
-    return { state: "armed", x, y, width: innerWidth, height: innerHeight, forced: false };
+    return {
+      state: "armed",
+      x,
+      y,
+      width: innerWidth,
+      height: innerHeight,
+      forced: false,
+      identity: verifiedIdentity,
+    };
   };
   for (;;) {
     const seen = observe();
-    if (seen.state !== "waiting" || performance.now() >= end) {
+    if (
+      seen.state !== "waiting" ||
+      (fast_miss && seen.step === "attached") ||
+      performance.now() >= end
+    ) {
       // The matches are described once, for the answer, never each frame.
       if (seen.matches) seen.matches = seen.matches.map(describe);
       return seen;
@@ -613,8 +654,16 @@ async function check(
     // A frame or 20 ms, whichever comes first: a page in the background
     // gets no frames.
     await new Promise((resolve) => {
-      requestAnimationFrame(resolve);
-      setTimeout(resolve, 20);
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        cancelAnimationFrame(raf);
+        clearTimeout(timer);
+        resolve();
+      };
+      const raf = requestAnimationFrame(finish);
+      const timer = setTimeout(finish, 20);
     });
   }
 }

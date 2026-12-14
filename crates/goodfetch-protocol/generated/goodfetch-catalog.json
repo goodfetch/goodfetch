@@ -37184,6 +37184,16 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "Nothing answered at the Group member's peer address, or the peer link closed before its answer: check the address and that the Group member runs, then try again.",
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "group_member_unreachable",
+        "product": "collie",
+        "retryable": true
+      },
+      {
+        "arrived_in": "0.1",
         "description": "A Daemon group of more than one Group member requires a shared Politeness store (`politeness.store`), or `politeness.sharing: per_daemon` in its Operator policy to keep Politeness per Daemon.",
         "exit_code": null,
         "group": "refused",
@@ -37791,6 +37801,16 @@
         "json_rpc_class": -32001,
         "name": "page_value_invalid",
         "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete` and the undelivered link count and domains in the error details.",
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "partition_forward_incomplete",
+        "product": "foxhound",
         "retryable": false
       },
       {

@@ -1,0 +1,13 @@
+{
+  "name": "goodfetch-competitor-agent-browser",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "agent-browser": "0.45.0"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "packageManager": "pnpm@12.9.1"
+}

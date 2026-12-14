@@ -5,6 +5,9 @@
 //! of the Page API reads once its Page's owner granted it ([`Reads`], from
 //! `PageOwner::reads`), one round trip; the Page's own work, its
 //! navigations' judgements and its parts' reads, reads as the owner's own.
+//!
+//! Size: one concern — all guarded isolated-world reads, kept helper-bundle
+//! calls, and gesture-turn CDP helpers sharing [`PageWorlds`] and [`CdpPage`].
 
 use std::sync::Arc;
 
@@ -507,6 +510,23 @@ pub(crate) struct Turn {
     target_frame: Option<(TargetSession, String, i64)>,
 }
 
+/// Kept guard bundle handle (or child-frame context) currently armed for a
+/// turn's active target frame, captured when `during_epilogue` yields early on
+/// a started cross-document navigation so `guard::act` can disarm `hook.active`
+/// if the navigation ends without replacing the document (#4783).
+pub(crate) enum ActiveGuardTarget {
+    /// Main or child frame with a kept guard bundle `objectId`.
+    Bundle {
+        session: Option<TargetSession>,
+        object_id: Arc<str>,
+    },
+    /// Child frame armed without a kept guard bundle `objectId`.
+    Context {
+        session: TargetSession,
+        context: i64,
+    },
+}
+
 impl Turn {
     /// The turn `granted` to the Gesture `operation` on the page `cdp`
     /// drives, whose worlds are `worlds`; its failures raise the
@@ -535,6 +555,32 @@ impl Turn {
         context: i64,
     ) {
         self.target_frame = Some((session, frame_id, context));
+    }
+
+    /// Returns the currently armed guard bundle handle (or child-frame context)
+    /// for this turn's active target frame, so `guard::act` can disarm
+    /// `hook.active` if a cross-document navigation that interrupted
+    /// `during_epilogue` ends without replacing the document (#4783).
+    pub(crate) fn active_guard_target(&self) -> Option<ActiveGuardTarget> {
+        if let Some((session, frame_id, context)) = &self.target_frame {
+            let (_, bundle, _) = self.worlds.guard_bundle(&session.0, frame_id);
+            Some(match bundle {
+                Some(object_id) => ActiveGuardTarget::Bundle {
+                    session: Some(session.clone()),
+                    object_id,
+                },
+                None => ActiveGuardTarget::Context {
+                    session: session.clone(),
+                    context: *context,
+                },
+            })
+        } else {
+            let (_, bundle, _) = self.worlds.main_guard_bundle(self.cdp.main_frame());
+            bundle.map(|object_id| ActiveGuardTarget::Bundle {
+                session: None,
+                object_id,
+            })
+        }
     }
 
     /// Returns the guard isolated world context of the page's main frame.

@@ -89,6 +89,22 @@ impl Default for HandlePlan {
 pub(super) type HandleCallback = Arc<dyn Fn(&str, &Value) -> HandlePlan + Send + Sync>;
 pub(super) type FetchObserver = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
+/// Injected fault for a peer-extension RPC in `turmoil` simulations (#4512).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeerExtensionFault {
+    /// Fail the call before invoking the target host's peer-extension handler.
+    FailBeforeExec,
+    /// Execute the target host's peer-extension handler to completion, then
+    /// drop the reply so the caller observes a transport failure after remote
+    /// execution succeeded.
+    DropReplyAfterExec,
+}
+
+/// Callback `(sender, target, method) -> Option<PeerExtensionFault>` evaluated
+/// on each peer-extension call.
+pub(super) type PeerExtensionFaultHook =
+    Arc<dyn Fn(&str, &str, &str) -> Option<PeerExtensionFault> + Send + Sync>;
+
 type LocalCrawlStarter = tokio::sync::mpsc::UnboundedSender<(
     Value,
     tokio::sync::oneshot::Sender<Result<Value, CallError>>,
@@ -103,6 +119,7 @@ struct ClusterInner {
     handler: HandleCallback,
     on_start_handle: Option<FetchObserver>,
     on_end_handle: Option<FetchObserver>,
+    peer_extension_fault: Option<PeerExtensionFaultHook>,
     local_starters: BTreeMap<String, LocalCrawlStarter>,
 }
 
@@ -136,6 +153,7 @@ impl SimCluster {
                 handler,
                 on_start_handle: None,
                 on_end_handle: None,
+                peer_extension_fault: None,
                 local_starters: BTreeMap::new(),
             })),
         }
@@ -152,6 +170,29 @@ impl SimCluster {
             guard.on_end_handle = Some(on_end);
         }
         self
+    }
+
+    pub(super) fn with_peer_extension_fault(self, hook: PeerExtensionFaultHook) -> Self {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.peer_extension_fault = Some(hook);
+        }
+        self
+    }
+
+    fn peer_extension_fault(
+        &self,
+        sender: &str,
+        target: &str,
+        method: &str,
+    ) -> Option<PeerExtensionFault> {
+        let hook = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .peer_extension_fault
+            .clone()?;
+        hook(sender, target, method)
     }
 
     pub(super) fn add_member(&self, member: &str) {
@@ -279,7 +320,18 @@ struct PeerFrame {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum PeerReply {
     Ok { value: Value },
-    Err { message: String },
+    Err { code: String, message: String },
+}
+
+fn decode_peer_error(code: &str, message: String) -> CallError {
+    if let Some(definition) = goodfetch_protocol::entries::error_code(code) {
+        return CallError::new(definition, message, &());
+    }
+    let protocol = ProtocolFailure::ALL
+        .into_iter()
+        .find(|protocol| protocol.name() == code)
+        .unwrap_or(ProtocolFailure::InternalError);
+    CallError::protocol(protocol, message)
 }
 
 /// [`GroupPeer`] and [`AdoptPeerClient`] backed by `transport`
@@ -364,9 +416,16 @@ impl GroupPeer for SimGroupPeer {
         if member == self.member {
             let local_ext = self.extensions.get().cloned();
             let sender = self.member.clone();
+            let target = member;
             let is_forward = extension_method == PEER_FORWARD_LINKS;
             let cluster = self.cluster.clone();
             return Box::pin(async move {
+                let fault = cluster.peer_extension_fault(&sender, &target, &extension_method);
+                if fault == Some(PeerExtensionFault::FailBeforeExec) {
+                    return Err(internal_err(format!(
+                        "injected pre-exec peer extension failure for `{extension_method}`"
+                    )));
+                }
                 let Some(handler) =
                     local_ext.and_then(|m| m.get(extension_method.as_str()).cloned())
                 else {
@@ -376,6 +435,11 @@ impl GroupPeer for SimGroupPeer {
                     ));
                 };
                 let res = handler.handle(sender, LeadEpoch::new(1), payload).await;
+                if fault == Some(PeerExtensionFault::DropReplyAfterExec) {
+                    return Err(internal_err(format!(
+                        "injected dropped reply after `{extension_method}` executed"
+                    )));
+                }
                 if is_forward && res.is_ok() {
                     cluster.note_forward_ok();
                 }
@@ -509,7 +573,7 @@ async fn send_peer_extension(
             .map_err(|e| internal_err(format!("decode peer reply: {e}")))?;
         match reply {
             PeerReply::Ok { value } => Ok(value),
-            PeerReply::Err { message } => Err(internal_err(message)),
+            PeerReply::Err { code, message } => Err(decode_peer_error(&code, message)),
         }
     };
     tokio::time::timeout(timeout, fut)
@@ -1008,9 +1072,13 @@ pub(super) async fn start_member_host_with_storage(
         .await?;
     let peer_for_server = Arc::clone(&peer);
     let peer_tasks = host.owner().child();
+    let server_member = member.to_owned();
+    let server_cluster = cluster.clone();
     host.owner().spawn(async move {
         while let Ok(conn) = peer_listener.accept().await {
             let p = Arc::clone(&peer_for_server);
+            let target_member = server_member.clone();
+            let fault_cluster = server_cluster.clone();
             peer_tasks.spawn(async move {
                 let (read, mut write) = conn.split();
                 let mut lines = BufReader::new(read).lines();
@@ -1020,15 +1088,39 @@ pub(super) async fn start_member_host_with_storage(
                 let Ok(frame) = serde_json::from_str::<PeerFrame>(&line) else {
                     return;
                 };
+                let fault = fault_cluster.peer_extension_fault(
+                    &frame.sender,
+                    &target_member,
+                    &frame.method,
+                );
+                if fault == Some(PeerExtensionFault::FailBeforeExec) {
+                    let reply = PeerReply::Err {
+                        code: ProtocolFailure::InternalError.name().to_owned(),
+                        message: format!(
+                            "injected pre-exec peer extension failure for `{}`",
+                            frame.method
+                        ),
+                    };
+                    if let Ok(mut out) = serde_json::to_vec(&reply) {
+                        out.push(b'\n');
+                        let _ = write.write_all(&out).await;
+                        let _ = write.flush().await;
+                    }
+                    return;
+                }
                 let reply = match p
                     .dispatch_local_extension(frame.sender, &frame.method, frame.payload)
                     .await
                 {
                     Ok(value) => PeerReply::Ok { value },
                     Err(error) => PeerReply::Err {
-                        message: error.to_string(),
+                        code: error.code().to_owned(),
+                        message: error.message().to_owned(),
                     },
                 };
+                if fault == Some(PeerExtensionFault::DropReplyAfterExec) {
+                    return;
+                }
                 if let Ok(mut out) = serde_json::to_vec(&reply) {
                     out.push(b'\n');
                     let _ = write.write_all(&out).await;

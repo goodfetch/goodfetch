@@ -1,0 +1,32 @@
+# License exceptions for the isolated browser-use competitor side
+# (`browser-use==1.0.12`, MIT; spec #4667, ticket #4671).
+# Every other package in `uv.lock` satisfies ADR 0018's allowlist directly.
+# This side runs only on the benchmark host and never ships in a Product.
+
+[[package]]
+ecosystem = "python"
+name = "pillow"
+version = "13.0.0"
+license = "MIT-CMU"
+reason = "stated as MIT-CMU (permissive HPND/MIT-CMU license); the isolated competitor side never ships"
+
+[[package]]
+ecosystem = "python"
+name = "pyasn1-modules"
+version = "0.4.2"
+license = "BSD-2-Clause"
+reason = "stated as `BSD` in metadata; its OSI classifier and LICENSE.txt are BSD-2-Clause"
+
+[[package]]
+ecosystem = "python"
+name = "regex"
+version = "2026.12.10"
+license = "Apache-2.0 AND CNRI-Python"
+reason = "stated as `Apache-2.0 AND CNRI-Python`; both are permissive, and the isolated competitor side never ships"
+
+[[package]]
+ecosystem = "python"
+name = "tiktoken"
+version = "0.14.0"
+license = "MIT"
+reason = "stated as `MIT License`; its LICENSE file is the MIT license"

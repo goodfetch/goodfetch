@@ -51,3 +51,5 @@ Decided in [A failure from CDP, a fetch, a proxy or a model has no single place 
 - **ADR 0053 and ADR 0101** carry notes: the proxy refusal and the Model provider classification each happen in their translation point.
 - **ADR 0129** states the drivers whose enums the translation points of the fetch tiers, the Model provider adapters and the Sinks' clients map into.
 - **ADR 0037.** Every area follows this ADR, as it follows ADR 0126, since any area may hold a module that talks to such a party: the egress proxy and Secret providers (area 4), Notification channels (area 11) and the rest. Areas 3, 5, 6 and 9 also list it in their rows. Each spec names its translation points and the generic code an unknown failure maps to.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

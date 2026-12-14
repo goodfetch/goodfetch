@@ -265,3 +265,5 @@ Under ADR 0079's rule, the call raises when it cannot keep its promise, and AI w
 ## What would justify a different default (2026-12-12)
 
 The November proposal for `agent.loop` keeps `steps` first and reserves `program` for work after Code mode, under the same bounds and Effect journal. Only a separate owner decision after the complete, independently graded Evaluation above can change the default. The alternative must verify more tasks with zero false successes and no safety violations. This decision starts no Evaluation.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

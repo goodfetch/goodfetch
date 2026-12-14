@@ -1,16 +1,21 @@
-// The guard's disarm (ADR 0019), called in the guard's isolated world once a
-// gesture's input was sent: removes the interception listener and answers
-// whether the gesture landed on its target, was cancelled on another element,
-// or reached nothing. No arm left means the gesture's document went away with
-// it, so nothing was cancelled.
+// The guard's disarm (ADR 0019, #4783), called in the guard's isolated world
+// once a gesture's input was sent: removes the interception listener and
+// distinguishes landed, proved-suppressed (retryable), uncertain (non-retryable),
+// and missing witness (resolved against navigation/crash signals by the driver).
 // eslint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 function disarm() {
   const arm = globalThis[Symbol.for("goodfetch.guard.arm")];
-  if (arm === undefined) return { state: "landed" };
+  if (arm === undefined) return { state: "missing" };
   arm.disarm();
-  if (arm.state.intercepted !== null)
-    return { state: "intercepted", observed: arm.state.intercepted };
-  return arm.state.reached
+  const { state } = arm;
+  if (state.uncertain !== null) return { state: "uncertain", observed: state.uncertain };
+  if (state.intercepted !== null) {
+    if (state.early && !state.reached && !state.passed && state.suppressed > 0) {
+      return { state: "suppressed", observed: state.intercepted };
+    }
+    return { state: "uncertain", observed: state.intercepted };
+  }
+  return state.reached
     ? { state: "landed" }
-    : { state: "intercepted", observed: "the gesture reached no element" };
+    : { state: "uncertain", observed: "the gesture reached no element" };
 }

@@ -1200,8 +1200,16 @@ pub fn is_first_party_arm_name(arm: &str) -> bool {
     matches!(
         arm.trim().to_ascii_lowercase().as_str(),
         "foxhound"
+            | "foxhound-stealth-engine"
+            | "foxhound-stealth-basic"
+            | "foxhound-stealth-js"
+            | "foxhound-identified"
             | "collie"
             | "collie-guard-off"
+            | "collie-stealth-engine"
+            | "collie-stealth-basic"
+            | "collie-stealth-js"
+            | "collie-identified"
             | "goodfetch-foxhound"
             | "goodfetch-collie"
             | "goodfetch-collie-guard-off"

@@ -32,12 +32,10 @@ use crate::schema::MicroError;
 use crate::trial_schema::{InvalidationState, Layer3TrialRecord};
 use crate::types::{Metric, MissingReason, NetworkLatencyProfile};
 
-/// Default versioned public compute rate card (`hetzner-ccx53-usd-v1`).
-///
-/// Reflects the owner's Hetzner CCX53 dedicated host (`32 vCPU / 128 GB RAM`,
-/// ~€1.017/hr incl. VAT ≈ $1.10/hr USD) and standard cloud vCPU/RAM unit rates
-/// (aligned with Layer 2 ablation `USD_PER_CPU_SECOND` / `USD_PER_RAM_GB_SECOND`).
-pub const DEFAULT_RATE_CARD_VERSION: &str = "goodfetch-rate-card.v1";
+/// Default versioned public compute Price table identifier (`goodfetch-bench/price-table.toml`).
+pub const DEFAULT_RATE_CARD_VERSION: &str = "goodfetch-price-table.v1";
+
+const BUILTIN_PRICE_TABLE_TOML: &str = include_str!("../price-table.toml");
 
 /// Unconditional completion-rate feasibility floor (`95%`), reported separately
 /// from correctness and comparative superiority (Spec #4749, #4788).
@@ -114,16 +112,32 @@ pub struct ComputeRateCard {
 }
 
 impl ComputeRateCard {
-    /// Default versioned public compute rate card.
+    /// Loads the default versioned public compute Price table embedded from
+    /// `goodfetch-bench/price-table.toml` (never hardcoded in Rust).
     #[must_use]
     pub fn default_public() -> Self {
+        #[derive(Deserialize)]
+        struct RawCompute {
+            dedicated_host_usd_per_hour: Option<f64>,
+            usd_per_cpu_second: Option<f64>,
+            usd_per_ram_gb_second: Option<f64>,
+        }
+        #[derive(Deserialize)]
+        struct RawPriceTable {
+            version: String,
+            effective_date: String,
+            source: String,
+            compute: RawCompute,
+        }
+        let parsed: RawPriceTable = toml::from_str(BUILTIN_PRICE_TABLE_TOML)
+            .expect("invariant: embedded goodfetch-bench/price-table.toml is valid TOML");
         Self {
-            version: DEFAULT_RATE_CARD_VERSION.to_owned(),
-            effective_date: "2026-11-30".to_owned(),
-            source: "Hetzner CCX53 (32 vCPU / 128 GB RAM) + cloud vCPU/RAM reference".to_owned(),
-            dedicated_host_usd_per_hour: Some(1.10),
-            usd_per_cpu_second: Some(0.000_011_5),
-            usd_per_ram_gb_second: Some(0.000_001_3),
+            version: parsed.version,
+            effective_date: parsed.effective_date,
+            source: parsed.source,
+            dedicated_host_usd_per_hour: parsed.compute.dedicated_host_usd_per_hour,
+            usd_per_cpu_second: parsed.compute.usd_per_cpu_second,
+            usd_per_ram_gb_second: parsed.compute.usd_per_ram_gb_second,
         }
     }
 
@@ -449,6 +463,9 @@ pub struct CellThreePlusOneViews {
     /// Optional mean extraction ROUGE-LSum across active trials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_extraction_rouge_lsum: Option<f64>,
+    /// Aggregated Level 3 anti-bot `W8` cell evidence (`#4675`, ADR 0035, ADR 0150).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antibot_w8: Option<crate::antibot_w8::W8CellSummary>,
 }
 
 /// Weighted harmonic mean for fixed-work rates: `sum(w_i) / sum(w_i / r_i)`.
@@ -1164,6 +1181,7 @@ struct CellBlockRollup<'a> {
     snapshots: Vec<&'a HdrHistogramSnapshot>,
     f1_values: Vec<(f64, f64)>,
     rouge_values: Vec<(f64, f64)>,
+    w8_evidence: Vec<&'a crate::antibot_w8::AntibotW8TrialEvidence>,
 }
 
 impl<'a> CellBlockRollup<'a> {
@@ -1190,6 +1208,7 @@ impl<'a> CellBlockRollup<'a> {
             snapshots: Vec::new(),
             f1_values: Vec::new(),
             rouge_values: Vec::new(),
+            w8_evidence: Vec::new(),
         };
 
         for block_recs in by_block.values() {
@@ -1221,6 +1240,9 @@ impl<'a> CellBlockRollup<'a> {
                 }
                 if let Some(rouge) = rec.extraction_rouge_lsum {
                     out.rouge_values.push((rouge, 1.0));
+                }
+                if let Some(ev) = &rec.antibot_w8 {
+                    out.w8_evidence.push(ev);
                 }
             }
 
@@ -1339,5 +1361,6 @@ fn aggregate_cell_view(
             .external_service_view(rollup.total_verified),
         mean_extraction_f1: weighted_arithmetic_mean(&rollup.f1_values),
         mean_extraction_rouge_lsum: weighted_arithmetic_mean(&rollup.rouge_values),
+        antibot_w8: crate::antibot_w8::W8CellSummary::aggregate(&rollup.w8_evidence),
     })
 }

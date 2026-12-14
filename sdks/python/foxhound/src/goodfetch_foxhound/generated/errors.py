@@ -238,6 +238,14 @@ class LeaseLostError(UnavailableError):
         super().__init__(message, code="lease_lost", group="unavailable", retryable=True, **fields)
 
 
+class PartitionForwardIncompleteError(UnavailableError):
+    """Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete` and the undelivered link count and domains in the error details."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="partition_forward_incomplete", group="unavailable", retryable=False, **fields)
+
+
 class PartitionsExceedGroupMembersError(RefusedError):
     """The requested Partition count exceeds the number of eligible Group members that can run this crawl. Lower `partitions`, use `auto`, or add eligible Group members."""
 
@@ -490,6 +498,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "label_unhandled": LabelUnhandledError,
     "label_unknown": LabelUnknownError,
     "lease_lost": LeaseLostError,
+    "partition_forward_incomplete": PartitionForwardIncompleteError,
     "partitions_exceed_group_members": PartitionsExceedGroupMembersError,
     "partitions_need_group": PartitionsNeedGroupError,
     "payload_invalid": PayloadInvalidError,

@@ -1,0 +1,16 @@
+# Versioned public compute Price table for `goodfetch-bench` (ADR 0025, Spec #4667, #4674).
+#
+# Every attempt (including failures, retries, and timeouts) is priced in the
+# numerator; only independently verified deliveries enter the divisor
+# (`cost per 1,000 verified results`). Missing required unit prices produce
+# `"unknown"` and leave affected cost ranks unavailable.
+schema_version = 1
+version = "goodfetch-price-table.v1"
+effective_date = "2026-12-13"
+currency = "USD"
+source = "Hetzner CCX53 (32 vCPU / 128 GB RAM, EUR 1.017/h incl. VAT ~= $1.10/h) + reference cloud vCPU/RAM unit rates"
+
+[compute]
+dedicated_host_usd_per_hour = 1.10
+usd_per_cpu_second = 0.0000115
+usd_per_ram_gb_second = 0.0000013

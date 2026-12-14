@@ -10,12 +10,15 @@ use goodfetch_protocol::page::Locator;
 
 use super::check::{self, CheckExtras, DRAG_SOURCE_EVENTS, Seen, Step, Target};
 use super::{
-    Acted, ActionBudget, Asked, CheckOutcome, Landed, Request, SLICE, at_deadline, check_once,
-    deadline_error, landed, lift_hiding, lift_hiding_for, mismatched, settled,
+    Acted, ActionBudget, Asked, CheckOutcome, DisarmOutcome, DispatchTracker, HeldPointer,
+    PendingDisarm, PendingSettle, Request, ResolvedOutcome, SLICE, asked_of, at_deadline,
+    check_once, deadline_error, landed, lift_hiding, lift_hiding_for, mismatched,
+    post_dispatch_error, resolve_landed, settled, uncertain_at, uncertain_error,
 };
 use crate::cdp::CdpPage;
 use crate::cdp::driver::PageDriver;
 use crate::errors::Call;
+use crate::human_input::Point;
 use crate::locator::{self, LocatorRef};
 use crate::page_reads::Turn;
 
@@ -37,7 +40,8 @@ pub(super) async fn run(
     mut turn: Turn,
     budget: &mut ActionBudget,
     clock: &Clock,
-) -> Result<Acted, CallError> {
+    tracker: &mut DispatchTracker<'_>,
+) -> Result<(Acted, Option<PendingSettle>), CallError> {
     let progress = request.window.progress.clone();
     let call = Call::Action {
         operation: request.operation,
@@ -47,7 +51,7 @@ pub(super) async fn run(
     // Phase 1: wait for source to be ready and press left button down on it.
     let mut last_source = Seen::waiting(Step::Attached, "the drag source was not checked yet");
     let mut answered_source = false;
-    let (sx, sy) = loop {
+    let (sx, sy, mut held) = loop {
         if budget
             .run_before_deadline(turn.lend_pointer())
             .await
@@ -94,20 +98,100 @@ pub(super) async fn run(
         match seen {
             Seen::Armed { x, y, forced, .. } => {
                 request.sent.mark(request.operation).await?;
-                cdp.pointer_move_to(x, y, &call).await?;
-                cdp.pointer_down(x, y, &call).await?;
                 if forced {
-                    break (x, y);
+                    tracker.mark_irrevocable();
+                } else {
+                    tracker.mark_tentative();
                 }
-                match budget.track(landed(&mut turn)).await {
-                    Ok(Landed::Landed) => break (x, y),
-                    Ok(Landed::Intercepted { observed }) => {
-                        let _ = cdp.pointer_up(x, y, &call).await;
-                        last_source = Seen::waiting(Step::ReceivesEvents, observed);
+                let mut watch = page.watch_gesture();
+                if let Err(error) = budget
+                    .track(Box::pin(watch.during(cdp.pointer_move_to(x, y, &call))))
+                    .await
+                {
+                    return Err(post_dispatch_error(
+                        error,
+                        asked_of(request),
+                        budget.spent() + request.window.spent,
+                    ));
+                }
+                let mut held = HeldPointer::arm(cdp.clone(), Point { x, y });
+                let down = budget
+                    .track(Box::pin(watch.during(cdp.pointer_down(x, y, &call))))
+                    .await;
+                if let Err(error) = down {
+                    if cdp.pointer_up(x, y, &call).await.is_ok() {
+                        held.disarm();
+                    }
+                    return Err(post_dispatch_error(
+                        error,
+                        asked_of(request),
+                        budget.spent() + request.window.spent,
+                    ));
+                }
+                let landed_res = if forced {
+                    Ok((DisarmOutcome::Landed, None))
+                } else {
+                    match budget
+                        .track(Box::pin(watch.during_epilogue(landed(&mut turn))))
+                        .await
+                    {
+                        Some(res) => res.map(|outcome| (outcome, None)),
+                        None => Ok((
+                            DisarmOutcome::Missing,
+                            turn.active_guard_target()
+                                .map(|target| PendingDisarm::new(page.clone(), target)),
+                        )),
+                    }
+                };
+                match landed_res {
+                    Ok((landed_state, mut pending_disarm)) => {
+                        match resolve_landed(landed_state, &watch) {
+                            Ok(ResolvedOutcome::Landed) => {
+                                tracker.mark_irrevocable();
+                                // Drop `pending_disarm` (if `during_epilogue` yielded early on a
+                                // cross-doc navigation) so `hook.active` is disarmed best-effort.
+                                drop(pending_disarm);
+                                break (x, y, held);
+                            }
+                            Ok(ResolvedOutcome::Suppressed(observed)) => {
+                                if cdp.pointer_up(x, y, &call).await.is_ok() {
+                                    held.disarm();
+                                }
+                                tracker.clear_tentative();
+                                last_source = Seen::waiting(Step::ReceivesEvents, observed);
+                            }
+                            Ok(ResolvedOutcome::Uncertain(observed)) => {
+                                if cdp.pointer_up(x, y, &call).await.is_ok() {
+                                    held.disarm();
+                                }
+                                return Err(uncertain_error(request, observed, budget.spent()));
+                            }
+                            Err(error) => {
+                                if error.code() == goodfetch_protocol::page::PAGE_CRASHED.name
+                                    && let Some(disarm) = pending_disarm.as_mut()
+                                {
+                                    disarm.forget();
+                                }
+                                if cdp.pointer_up(x, y, &call).await.is_ok() {
+                                    held.disarm();
+                                }
+                                return Err(post_dispatch_error(
+                                    error,
+                                    asked_of(request),
+                                    budget.spent() + request.window.spent,
+                                ));
+                            }
+                        }
                     }
                     Err(error) => {
-                        let _ = cdp.pointer_up(x, y, &call).await;
-                        return Err(error);
+                        if cdp.pointer_up(x, y, &call).await.is_ok() {
+                            held.disarm();
+                        }
+                        return Err(post_dispatch_error(
+                            error,
+                            asked_of(request),
+                            budget.spent() + request.window.spent,
+                        ));
                     }
                 }
             }
@@ -134,11 +218,10 @@ pub(super) async fn run(
         }
     };
 
-    // Phase 2: while left button is held, wait for target, drag across steps,
-    // and release. On any failure before `pointer_up` succeeds, release at
-    // `(sx, sy)`.
+    // Phase 2: while left button is held (guarded by `held`), wait for target,
+    // drag across steps, and release. On any failure or drop before `pointer_up`
+    // succeeds, release at the last acknowledged pointer position.
     let target_ref = LocatorRef::of(target);
-    let mut released = false;
     let target_result = async {
         let mut last_target = Seen::waiting(Step::Attached, "the drag target was not checked yet");
         let mut answered_target = false;
@@ -205,12 +288,16 @@ pub(super) async fn run(
         Box::pin(watch.during(async {
             for (mx, my) in crate::cdp::pointer_moves((sx, sy), (tx, ty), DRAG_STEPS) {
                 cdp.pointer_drag_to(mx, my, &call).await?;
+                held.move_to(Point { x: mx, y: my });
             }
             cdp.pointer_up(tx, ty, &call).await?;
-            released = true;
-            settled(&mut turn).await
+            held.disarm();
+            Ok::<_, CallError>(())
         }))
         .await?;
+        if let Some(res) = Box::pin(watch.during_epilogue(settled(&mut turn))).await {
+            res?;
+        }
         Ok(watch)
     }
     .await;
@@ -218,14 +305,31 @@ pub(super) async fn run(
     match target_result {
         Ok(watch) => {
             drop(turn);
-            Box::pin(page.settle_gesture(watch)).await;
-            Ok(Acted::default())
+            Ok((
+                Acted::default(),
+                Some(PendingSettle {
+                    watch: Box::new(watch),
+                    disarm: None,
+                }),
+            ))
         }
         Err(error) => {
-            if !released {
-                let _ = cdp.pointer_up(sx, sy, &call).await;
+            if held.is_armed() {
+                let at = held.position();
+                if cdp.pointer_up(at.x, at.y, &call).await.is_ok() {
+                    held.disarm();
+                }
             }
-            Err(error)
+            let target_asked = Asked {
+                locator: target_ref,
+                form: request.form,
+                limit: request.window.limit.clone(),
+            };
+            Err(post_dispatch_error(
+                error,
+                target_asked,
+                budget.spent() + request.window.spent,
+            ))
         }
     }
 }
@@ -241,5 +345,22 @@ fn target_deadline(
         form: request.form,
         limit: request.window.limit.clone(),
     };
-    at_deadline(asked, last, budget.spent() + request.window.spent)
+    let elapsed = budget.spent() + request.window.spent;
+    match last {
+        Seen::Waiting {
+            step: Step::Unique, ..
+        } => at_deadline(asked, last, elapsed).non_retryable(),
+        Seen::Waiting { step, observed, .. } => uncertain_at(
+            asked,
+            step.waited_for(),
+            format!("drag source press already landed before drag target became ready: {observed}"),
+            elapsed,
+        ),
+        _ => uncertain_at(
+            asked,
+            Step::ReceivesEvents.waited_for(),
+            "drag source press already landed before drag target became ready".to_owned(),
+            elapsed,
+        ),
+    }
 }

@@ -649,6 +649,28 @@ pub fn verify_collie_same_work(
         };
     }
 
+    if summary.actions_succeeded == 0 {
+        return CollieSameWorkVerdict {
+            ok: false,
+            reason: Some(format!(
+                "collie same-work failed for `{arm}`: zero actions succeeded (attempted={})",
+                summary.actions_attempted
+            )),
+            provenance_unguarded_checked: is_collie_arm,
+        };
+    }
+
+    if !summary.actionability_results.is_empty() && summary.actionability_pages_right == 0 {
+        return CollieSameWorkVerdict {
+            ok: false,
+            reason: Some(format!(
+                "collie same-work failed for `{arm}`: 0/{} actionability pages verified",
+                summary.actionability_results.len()
+            )),
+            provenance_unguarded_checked: is_collie_arm,
+        };
+    }
+
     if !is_collie_arm {
         return CollieSameWorkVerdict {
             ok: true,
@@ -657,6 +679,14 @@ pub fn verify_collie_same_work(
         };
     }
 
+    verify_collie_provenance_same_work(arm, expected_mode, summary)
+}
+
+fn verify_collie_provenance_same_work(
+    arm: &str,
+    expected_mode: CollieGuardMode,
+    summary: &CollieActionSummary,
+) -> CollieSameWorkVerdict {
     if summary.provenance_forced_missing_unguarded > 0 {
         return CollieSameWorkVerdict {
             ok: false,
@@ -680,15 +710,6 @@ pub fn verify_collie_same_work(
 
     match expected_mode {
         CollieGuardMode::GuardOff => {
-            if summary.actions_succeeded == 0 {
-                return CollieSameWorkVerdict {
-                    ok: false,
-                    reason: Some(format!(
-                        "collie Guard-off same-work failed for `{arm}`: zero Guard-off actions succeeded"
-                    )),
-                    provenance_unguarded_checked: true,
-                };
-            }
             if unguarded_count < summary.actions_succeeded {
                 return CollieSameWorkVerdict {
                     ok: false,
@@ -741,6 +762,86 @@ mod tests {
         assert!(
             !parsed.oracle_observation_valid,
             "omitted oracle_observation_valid must deserialize fail-closed as false"
+        );
+    }
+
+    #[test]
+    fn verify_collie_same_work_rejects_external_adapter_with_zero_succeeded_or_zero_verified() {
+        let all_failed = CollieActionSummary {
+            guard_mode: CollieGuardMode::GuardOff,
+            force: true,
+            actions_attempted: 5,
+            actions_succeeded: 0,
+            actionability_pages_ran: 5,
+            actionability_pages_right: 0,
+            actionability_results: (0..5)
+                .map(|i| ActionabilityPageResult {
+                    task: format!("actionability/{}", [1, 2, 8, 9, 20][i]),
+                    tool_succeeded: false,
+                    oracle_outcome: "failed".to_owned(),
+                    verified: false,
+                    actions_attempted: 1,
+                    actions_succeeded: 0,
+                    tool_error_code: Some("action_error".to_owned()),
+                    oracle_observation_valid: true,
+                    oracle_observation_error: None,
+                    oracle_missing_effects: 1,
+                    oracle_extra_effects: 0,
+                    oracle_findings: 0,
+                    initiated_navigation: None,
+                    navigation_committed: None,
+                    unique_target_enforced: None,
+                })
+                .collect(),
+            provenance_unguarded_actions: None,
+            provenance_forced_missing_unguarded: 0,
+            cdp_commands: None,
+        };
+        let verdict = verify_collie_same_work(
+            "puppeteer-stagehand",
+            CollieGuardMode::GuardOff,
+            5,
+            &all_failed,
+        );
+        assert!(
+            !verdict.ok,
+            "0/5 failing external adapter must fail verify_collie_same_work"
+        );
+
+        let all_false_success = CollieActionSummary {
+            actions_succeeded: 5,
+            actionability_pages_right: 0,
+            actionability_results: [1, 2, 8, 9, 20]
+                .into_iter()
+                .map(|n| ActionabilityPageResult {
+                    task: format!("actionability/{n}"),
+                    tool_succeeded: true,
+                    oracle_outcome: "false_success".to_owned(),
+                    verified: false,
+                    actions_attempted: 1,
+                    actions_succeeded: 1,
+                    tool_error_code: None,
+                    oracle_observation_valid: true,
+                    oracle_observation_error: None,
+                    oracle_missing_effects: 1,
+                    oracle_extra_effects: 0,
+                    oracle_findings: 1,
+                    initiated_navigation: None,
+                    navigation_committed: None,
+                    unique_target_enforced: None,
+                })
+                .collect(),
+            ..all_failed
+        };
+        let fs_verdict = verify_collie_same_work(
+            "puppeteer-stagehand",
+            CollieGuardMode::GuardOff,
+            5,
+            &all_false_success,
+        );
+        assert!(
+            !fs_verdict.ok,
+            "0/5 verified (all false_success) external adapter must fail verify_collie_same_work"
         );
     }
 }

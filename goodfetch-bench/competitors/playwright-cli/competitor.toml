@@ -1,0 +1,59 @@
+name = "playwright-cli"
+display_name = "Playwright CLI"
+ecosystem = "node"
+tier = "full"
+version = "0.1.26"
+lockfile = "../playwright-mcp/pnpm-lock.yaml"
+license = "Apache-2.0"
+homepage = "https://playwright.dev"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["pnpm", "--dir", "{dir}/../playwright-mcp", "install", "--frozen-lockfile"]
+
+[run_cmd]
+default = ["node", "{dir}/../playwright-mcp/adapter.mjs", "--mode", "cli"]
+
+[profiles.base_default]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Playwright CLI (@playwright/cli 0.1.26) headless Chromium CLI on canonical CHROME_BIN with native defaults."
+
+[profiles.base_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Playwright CLI (@playwright/cli 0.1.26) headless Chromium CLI on canonical CHROME_BIN with matched viewport and sandbox."
+
+[profiles.peak_default]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Playwright CLI (@playwright/cli 0.1.26) headless Chromium CLI with native defaults."
+
+[profiles.peak_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Playwright CLI (@playwright/cli 0.1.26) headless Chromium CLI tuned for matched guarantees."
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.raw]
+supported = false
+not_supported_reason = "Playwright CLI is a browser automation CLI, not a static HTTP crawler."
+
+[scenarios.polite]
+supported = false
+not_supported_reason = "Playwright CLI has no built-in multi-domain crawler frontier or robots.txt engine."

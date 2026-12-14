@@ -90,3 +90,5 @@ Decided in [Product line and the Collie/Foxhound boundary](https://github.com/go
 - **`STYLE.md`.** Each Product's executable is a reason for a crate, and Collie's independence from Foxhound is one of the dependency directions the compiler enforces.
 - **Areas.** Area 1 (Repository, CI and release) builds the per-Product `cargo-deny` check, the per-Product builds and `chromium/`'s place in the tree; area 3 (Engine runtime) builds the engine inside each Product and the Daemon, the Run index and the Usage ledger on the shared side; area 10 (Scheduling) builds Schedules there; area 12 (Console) builds the Console there, with Foxhound's screens added from its side. Each lists this ADR.
   > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): no Product carries a Console, so what this says of the Console ends; the rest stands.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

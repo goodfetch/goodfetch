@@ -30,3 +30,5 @@ Evidence: [AI-in-the-loop browser frameworks](../../rnd/research/ai-sdk-and-apis
 ## The boundary of a Plan match (2026-12-12)
 
 This replaces the statement above that a Decision provider also checks a matching target during replay. A deterministic match makes zero model calls, even with a calibrated provider or free local model. An independently requested assessment follows ADR 0091 and can neither resolve missing intent nor authorize repeating an Effect. Frozen replay permits no assessment ([#601](https://github.com/goodfetch/goodfetch/issues/601)).
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -330,7 +330,7 @@ impl LightBrowser {
                 .with_work(run.metrics().counted_work().clone());
                 let fetching = match run.settings() {
                     Some(settings) => {
-                        Fetching::of(settings.resolved(), run.clock(), run.owner()).await
+                        Fetching::of(settings.resolved(), run.clock(), run.owner(), None).await
                     }
                     None => Fetching::new(run.clock()),
                 };

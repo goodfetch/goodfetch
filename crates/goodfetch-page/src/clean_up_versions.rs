@@ -429,7 +429,9 @@ impl Sources {
             }
         }
         let fetching = match settings {
-            Some(settings) => Fetching::of(settings, context.clock, &owner).await,
+            Some(settings) => {
+                Fetching::of(settings, context.clock, &owner, Some(context.secrets)).await
+            }
             None => Fetching::new(context.clock),
         };
         let verify = settings.map_or(VerifyMode::Changed, |resolved| {

@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use crate::adapter::{
     AdapterError, AdapterTrialExecution, AdapterTrialSpec, WarmAdapterSession, build_competitor,
-    run_cold_trial,
+    run_cold_trial_with_pod_evidence,
 };
 use crate::backend::HostBackend;
 use crate::chrome::{
@@ -43,6 +43,10 @@ use crate::competitor::{
     CompileAxis, DeclaredGuarantee, GuaranteeAxis, LifecycleKind, LoadedCompetitor, ManifestError,
     ScenarioCapability, default_registry_dir, default_scaffolds_dir, default_workspace_root,
     load_competitor_dir, resolve_competitor,
+};
+use crate::container_pod::{
+    BENCH_POD_RUN_ENV, BENCH_POD_RUN_LABEL, ContainerPodEvidence, ContainerRunLabelGuard,
+    validate_container_pod_evidence,
 };
 use crate::proving_ground::ProvingGroundHandle;
 use crate::schema::MicroError;
@@ -61,6 +65,7 @@ enum KnownScenario {
     Extraction,
     Browser,
     Collie,
+    W8Antibot,
 }
 
 impl KnownScenario {
@@ -75,6 +80,7 @@ impl KnownScenario {
             "extraction" => Some(Self::Extraction),
             "browser" => Some(Self::Browser),
             "collie" => Some(Self::Collie),
+            "w8-antibot" | "w8" => Some(Self::W8Antibot),
             _ => None,
         }
     }
@@ -260,6 +266,9 @@ pub fn validate_competitor_with_backend(
         VALIDATE_PROVING_GROUND_SEED,
         req.proving_ground_bin.as_deref(),
     )?;
+    let container_run_guard =
+        inject_container_run_label(&competitor, &mut profile, pg.address().port())
+            .map(ContainerRunLabelGuard::new);
     let mut violations = Vec::new();
     if supported_scenarios.is_empty() {
         violations.push("no supported scenarios matched for validation".to_owned());
@@ -300,6 +309,8 @@ pub fn validate_competitor_with_backend(
             &mut violations,
         )?;
     }
+
+    verify_no_surviving_containers(container_run_guard, &mut violations);
 
     let passed = violations.is_empty()
         && !scenario_reports.is_empty()
@@ -343,6 +354,11 @@ fn resolve_validation_canonical_chrome(
     competitor: &LoadedCompetitor,
     supported_scenarios: &[(String, ScenarioCapability)],
 ) -> Result<Option<CanonicalChrome>, MicroError> {
+    if competitor.manifest.container.is_some() {
+        // Container-only scaffolds bundle their own isolated runtime/browser image
+        // and must not require a host Chromium installation.
+        return Ok(None);
+    }
     let needs_chrome = supported_scenarios.iter().any(|(scenario, _)| {
         scenario_requires_canonical_chrome(scenario)
             || (scenario == "extraction" && competitor.manifest.name == "collie")
@@ -356,6 +372,74 @@ fn resolve_validation_canonical_chrome(
             brick: competitor.manifest.name.clone(),
             detail,
         })
+}
+
+fn inject_container_run_label(
+    competitor: &LoadedCompetitor,
+    profile: &mut crate::competitor::ProfileMapping,
+    pg_port: u16,
+) -> Option<String> {
+    competitor.manifest.container.as_ref()?;
+    let label = format!(
+        "validate-{}-{}-{pg_port}",
+        competitor.manifest.name,
+        std::process::id()
+    );
+    profile
+        .env
+        .insert(BENCH_POD_RUN_ENV.to_owned(), label.clone());
+    Some(label)
+}
+
+fn verify_no_surviving_containers(
+    guard: Option<ContainerRunLabelGuard>,
+    violations: &mut Vec<String>,
+) {
+    let Some(guard) = guard else {
+        return;
+    };
+    let run_label = guard.run_label().to_owned();
+    match guard.verify_and_cleanup() {
+        Ok(0) => {}
+        Ok(leaked) => violations.push(format!(
+            "container scaffold left {leaked} surviving container(s) matching {BENCH_POD_RUN_LABEL}={run_label}"
+        )),
+        Err(err) => violations.push(format!(
+            "failed verifying surviving containers for {BENCH_POD_RUN_LABEL}={run_label}: {err}"
+        )),
+    }
+}
+
+fn check_container_pod_contract(
+    competitor: &LoadedCompetitor,
+    pod_evidence: Option<&ContainerPodEvidence>,
+    exec: &AdapterTrialExecution,
+    report: &mut ValidateScenarioReport,
+) {
+    let Some(container_manifest) = &competitor.manifest.container else {
+        return;
+    };
+    if exec.output.is_none() {
+        return;
+    }
+    match pod_evidence {
+        None => {
+            report.violations.push(
+                "container scaffold trial did not emit `container_pod` telemetry and completeness evidence"
+                    .to_owned(),
+            );
+            report.guarantees_ok = false;
+            report.passed = false;
+        }
+        Some(evidence) => {
+            let pod_violations = validate_container_pod_evidence(container_manifest, evidence);
+            if !pod_violations.is_empty() {
+                report.violations.extend(pod_violations);
+                report.guarantees_ok = false;
+                report.passed = false;
+            }
+        }
+    }
 }
 
 fn collect_supported_scenarios(
@@ -420,7 +504,7 @@ fn run_cold_validation(
         {
             inject_expected_chrome_version_spec(&mut spec.extra, chrome);
         }
-        let exec = match run_cold_trial(
+        let (exec, pod_evidence) = match run_cold_trial_with_pod_evidence(
             backend,
             competitor,
             profile,
@@ -428,7 +512,7 @@ fn run_cold_validation(
             PageCacheMode::Unchanged,
             &[],
         ) {
-            Ok(e) => e,
+            Ok(pair) => pair,
             Err(err) => {
                 scenario_reports.push(execution_error_report(
                     scenario_name,
@@ -439,7 +523,7 @@ fn run_cold_validation(
             }
         };
         let obs = pg.observations()?;
-        scenario_reports.push(evaluate_smoke_trial(
+        let mut report = evaluate_smoke_trial(
             &competitor.manifest.name,
             scenario_name,
             cap,
@@ -447,7 +531,9 @@ fn run_cold_validation(
             &exec,
             &obs,
             pg,
-        ));
+        );
+        check_container_pod_contract(competitor, pod_evidence.as_ref(), &exec, &mut report);
+        scenario_reports.push(report);
     }
     Ok(())
 }
@@ -498,10 +584,10 @@ fn run_warm_validation(
                     inject_expected_chrome_version_spec(&mut spec.extra, chrome);
                 }
                 let attempt_id = format!("validate-{scenario_name}-{idx}");
-                match session.run_trial(backend, &attempt_id, &spec) {
-                    Ok(exec) => {
+                match session.run_trial_with_pod_evidence(backend, &attempt_id, &spec) {
+                    Ok((exec, pod_evidence)) => {
                         let obs = pg.observations()?;
-                        scenario_reports.push(evaluate_smoke_trial(
+                        let mut report = evaluate_smoke_trial(
                             &competitor.manifest.name,
                             scenario_name,
                             cap,
@@ -509,7 +595,14 @@ fn run_warm_validation(
                             &exec,
                             &obs,
                             pg,
-                        ));
+                        );
+                        check_container_pod_contract(
+                            competitor,
+                            pod_evidence.as_ref(),
+                            &exec,
+                            &mut report,
+                        );
+                        scenario_reports.push(report);
                     }
                     Err(err) => {
                         scenario_reports.push(execution_error_report(
@@ -551,71 +644,41 @@ pub fn build_smoke_spec(
     guarantee_axis: GuaranteeAxis,
     timeout: Duration,
 ) -> AdapterTrialSpec {
+    build_smoke_spec_with_w8_options(
+        scenario,
+        pg,
+        smoke_pages,
+        compile_axis,
+        guarantee_axis,
+        timeout,
+        false,
+    )
+}
+
+/// Builds a smoke/compare [`AdapterTrialSpec`] with explicit control over
+/// whether Rung 2 online challenge tasks are discovered from the Proving ground
+/// alongside Rung 1 tasks (`#4675`).
+#[must_use]
+pub fn build_smoke_spec_with_w8_options(
+    scenario: &str,
+    pg: &ProvingGroundHandle,
+    smoke_pages: u64,
+    compile_axis: CompileAxis,
+    guarantee_axis: GuaranteeAxis,
+    timeout: Duration,
+    include_rung2: bool,
+) -> AdapterTrialSpec {
     let pages = smoke_pages.max(1);
     let port = pg.address().port();
+    let w8_plan = matches!(
+        KnownScenario::parse(scenario),
+        Some(KnownScenario::W8Antibot)
+    )
+    .then(|| discover_w8_tasks(pg, include_rung2));
+
+    let w8_expected = w8_plan.as_ref().map_or(3, Vec::len) as u64;
     let (seed_url, expected_pages, respect_robots, render_js, extract_main_content) =
-        match KnownScenario::parse(scenario) {
-            Some(KnownScenario::Raw | KnownScenario::Auto) => (
-                format!("http://realistic.localhost:{port}/sites/{pages}/1"),
-                pages,
-                false,
-                false,
-                false,
-            ),
-            Some(KnownScenario::Handled) => (
-                format!("http://article.localhost:{port}/sites/{pages}/1"),
-                pages,
-                guarantee_axis == GuaranteeAxis::Default,
-                false,
-                false,
-            ),
-            Some(KnownScenario::Realistic) => {
-                let realistic_pages = pages.max(REALISTIC_MIN_SMOKE_PAGES);
-                (
-                    format!("http://realistic.localhost:{port}/sites/{realistic_pages}/1"),
-                    realistic_pages,
-                    false,
-                    false,
-                    false,
-                )
-            }
-            Some(KnownScenario::Polite) => (
-                format!("http://polite-1.localhost:{port}/sites/{pages}/1"),
-                pages,
-                true,
-                false,
-                false,
-            ),
-            Some(KnownScenario::Rendered) => (
-                format!("http://rendered.localhost:{port}/sites/{pages}/1"),
-                pages,
-                false,
-                true,
-                false,
-            ),
-            Some(KnownScenario::Extraction) => (
-                format!("http://article.localhost:{port}/sites/{pages}/1"),
-                pages,
-                false,
-                false,
-                true,
-            ),
-            Some(KnownScenario::Browser) => (
-                format!("http://page-load.test:{port}/plain"),
-                1,
-                false,
-                true,
-                false,
-            ),
-            Some(KnownScenario::Collie) => (
-                format!("http://1.actionability.test:{port}/"),
-                collie_smoke_actionability_tasks().len() as u64,
-                false,
-                true,
-                false,
-            ),
-            None => (String::new(), pages, false, false, false),
-        };
+        smoke_spec_defaults(scenario, port, pages, guarantee_axis, w8_expected);
 
     let mut extra = BTreeMap::new();
     insert_smoke_network_metadata(&mut extra, pg);
@@ -633,6 +696,13 @@ pub fn build_smoke_spec(
         if let Ok(plan_json) = serde_json::to_value(&tasks) {
             extra.insert("plan".to_owned(), plan_json);
         }
+    } else if let Some(plan) = w8_plan
+        && let Ok(plan_json) = serde_json::to_value(&plan)
+    {
+        extra.insert(
+            crate::witness::antibot_w8::W8_PLAN_SPEC_KEY.to_owned(),
+            plan_json,
+        );
     }
 
     AdapterTrialSpec {
@@ -649,6 +719,84 @@ pub fn build_smoke_spec(
         extract_main_content,
         timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(30_000),
         extra,
+    }
+}
+
+fn smoke_spec_defaults(
+    scenario: &str,
+    port: u16,
+    pages: u64,
+    guarantee_axis: GuaranteeAxis,
+    w8_expected: u64,
+) -> (String, u64, bool, bool, bool) {
+    match KnownScenario::parse(scenario) {
+        Some(KnownScenario::Raw | KnownScenario::Auto) => (
+            format!("http://realistic.localhost:{port}/sites/{pages}/1"),
+            pages,
+            false,
+            false,
+            false,
+        ),
+        Some(KnownScenario::Handled) => (
+            format!("http://article.localhost:{port}/sites/{pages}/1"),
+            pages,
+            guarantee_axis == GuaranteeAxis::Default,
+            false,
+            false,
+        ),
+        Some(KnownScenario::Realistic) => {
+            let realistic_pages = pages.max(REALISTIC_MIN_SMOKE_PAGES);
+            (
+                format!("http://realistic.localhost:{port}/sites/{realistic_pages}/1"),
+                realistic_pages,
+                false,
+                false,
+                false,
+            )
+        }
+        Some(KnownScenario::Polite) => (
+            format!("http://polite-1.localhost:{port}/sites/{pages}/1"),
+            pages,
+            true,
+            false,
+            false,
+        ),
+        Some(KnownScenario::Rendered) => (
+            format!("http://rendered.localhost:{port}/sites/{pages}/1"),
+            pages,
+            false,
+            true,
+            false,
+        ),
+        Some(KnownScenario::Extraction) => (
+            format!("http://article.localhost:{port}/sites/{pages}/1"),
+            pages,
+            false,
+            false,
+            true,
+        ),
+        Some(KnownScenario::Browser) => (
+            format!("http://page-load.test:{port}/plain"),
+            1,
+            false,
+            true,
+            false,
+        ),
+        Some(KnownScenario::Collie) => (
+            format!("http://1.actionability.test:{port}/"),
+            collie_smoke_actionability_tasks().len() as u64,
+            false,
+            true,
+            false,
+        ),
+        Some(KnownScenario::W8Antibot) => (
+            format!("http://2.access.test:{port}/probe"),
+            w8_expected,
+            false,
+            true,
+            false,
+        ),
+        None => (String::new(), pages, false, false, false),
     }
 }
 
@@ -694,7 +842,22 @@ fn evaluate_smoke_trial(
     } else {
         None
     };
-    evaluate_smoke_trial_with_answers(
+    let w8_oracle_answers = if matches!(
+        KnownScenario::parse(scenario),
+        Some(KnownScenario::W8Antibot)
+    ) && let Some(output) = exec.output.as_ref()
+    {
+        crate::witness::antibot_w8::query_live_proving_ground_w8_oracle(
+            pg,
+            competitor_name,
+            spec,
+            output.ok,
+            &output.items,
+        )
+    } else {
+        BTreeMap::new()
+    };
+    evaluate_smoke_trial_with_answers_and_w8(
         competitor_name,
         scenario,
         cap,
@@ -705,9 +868,11 @@ fn evaluate_smoke_trial(
             Ok(ans) => Ok(ans),
             Err(msg) => Err(msg.as_str()),
         }),
+        &w8_oracle_answers,
     )
 }
 
+#[cfg(test)]
 fn evaluate_smoke_trial_with_answers(
     competitor_name: &str,
     scenario: &str,
@@ -716,6 +881,32 @@ fn evaluate_smoke_trial_with_answers(
     exec: &AdapterTrialExecution,
     observations: &Value,
     article_answers: Option<Result<&ArticleAnswers, &str>>,
+) -> ValidateScenarioReport {
+    evaluate_smoke_trial_with_answers_and_w8(
+        competitor_name,
+        scenario,
+        cap,
+        spec,
+        exec,
+        observations,
+        article_answers,
+        &BTreeMap::new(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "smoke trial evaluator threads competitor, scenario, capability, spec, execution, observations, article answers, and W8 oracle answers"
+)]
+fn evaluate_smoke_trial_with_answers_and_w8(
+    competitor_name: &str,
+    scenario: &str,
+    cap: &ScenarioCapability,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    observations: &Value,
+    article_answers: Option<Result<&ArticleAnswers, &str>>,
+    w8_oracle_answers: &BTreeMap<String, Value>,
 ) -> ValidateScenarioReport {
     let mut violations = Vec::new();
     let mut same_work_ok = false;
@@ -785,6 +976,7 @@ fn evaluate_smoke_trial_with_answers(
     );
 
     let guarantees_ok = check_guarantees(
+        competitor_name,
         scenario,
         known_scenario,
         cap,
@@ -795,6 +987,7 @@ fn evaluate_smoke_trial_with_answers(
         adapter_pages,
         observed_pages,
         article_answers,
+        w8_oracle_answers,
         &mut violations,
     );
 
@@ -874,6 +1067,7 @@ fn check_collie_smoke_same_work(
             .take(usize::try_from(expected_pages).unwrap_or(5))
             .collect::<Vec<_>>(),
     );
+    let is_collie_arm = matches!(competitor_name, "collie" | "collie-guard-off");
     let action_verdict =
         crate::witness::action::evaluate_action_trial(&crate::witness::action::ActionTrialInput {
             arm: competitor_name.to_owned(),
@@ -881,12 +1075,92 @@ fn check_collie_smoke_same_work(
             planned_tasks,
             adapter_ok: true,
             summary: Some(summary.clone()),
-            enforce_collie_provenance: matches!(competitor_name, "collie" | "collie-guard-off"),
+            enforce_collie_provenance: is_collie_arm,
         });
-    if !action_verdict.same_work_ok {
-        if let Some(reason) = action_verdict.failure_reason {
-            violations.push(reason);
+    if is_collie_arm || expected_mode == CollieGuardMode::GuardOn {
+        if !action_verdict.same_work_ok {
+            if let Some(reason) = action_verdict.failure_reason {
+                violations.push(reason);
+            }
+            return false;
         }
+        true
+    } else {
+        check_unguarded_external_collie_smoke_same_work(competitor_name, action_verdict, violations)
+    }
+}
+
+fn check_unguarded_external_collie_smoke_same_work(
+    competitor_name: &str,
+    action_verdict: crate::collie_actions::ActionTrialVerdict,
+    violations: &mut Vec<String>,
+) -> bool {
+    // External unguarded competitors (e.g. native Puppeteer) are exempt ONLY
+    // from ADR 0085 `ForcedDispatchGuarantee::UniqueTarget` violations on
+    // persistent-duplicate tasks (`actionability/9`); `witness/action.rs`
+    // still records `forced_dispatch_contract_ok = false` and `can_win = false`
+    // for compare and release gates. We STILL enforce valid observations,
+    // `InitiatedNavigationCommitted` (and all other forced-dispatch
+    // guarantees), zero `tool_failed`, verified expected-success tasks, and
+    // zero `false_success` on the baseline normal click task (`actionability/1`;
+    // native Puppeteer's `directFillInput` dispatches untrusted `input` events
+    // on `actionability/20`).
+    let persistent_dup_tasks: BTreeSet<&str> = action_verdict
+        .task_outcomes
+        .iter()
+        .filter(|o| {
+            o.expectation
+                == crate::collie_actions::ActionTaskExpectation::ExpectedPersistentDuplicateRefusal
+        })
+        .map(|o| o.task.as_str())
+        .collect();
+    let disallowed_forced: Vec<&crate::collie_actions::ForcedDispatchViolation> = action_verdict
+        .forced_violations
+        .iter()
+        .filter(|v| {
+            !(v.guarantee == crate::collie_actions::ForcedDispatchGuarantee::UniqueTarget
+                && v.task
+                    .as_deref()
+                    .is_some_and(|t| persistent_dup_tasks.contains(t)))
+        })
+        .collect();
+    let core_expected_success_failed: Vec<&str> = action_verdict
+        .task_outcomes
+        .iter()
+        .filter(|o| {
+            o.task == "actionability/1"
+                && o.kind != crate::collie_actions::ActionTaskOutcomeKind::ExpectedSuccessVerified
+        })
+        .map(|o| o.task.as_str())
+        .collect();
+    let observations_valid = action_verdict.eligibility.is_eligible()
+        && action_verdict.totals.invalid_observation == 0
+        && action_verdict.unexpected_tasks.is_empty()
+        && action_verdict.duplicate_tasks.is_empty()
+        && action_verdict.totals.reconciles_to_plan();
+    if !observations_valid {
+        violations.push(action_verdict.failure_reason.unwrap_or_else(|| {
+            format!(
+                "action witness observation validation failed for unguarded competitor `{competitor_name}`"
+            )
+        }));
+        return false;
+    }
+    if !disallowed_forced.is_empty() {
+        for v in disallowed_forced {
+            violations.push(v.detail.clone());
+        }
+        return false;
+    }
+    if action_verdict.totals.tool_failed > 0
+        || action_verdict.totals.expected_success_verified == 0
+        || !core_expected_success_failed.is_empty()
+    {
+        violations.push(format!(
+            "unguarded competitor `{competitor_name}` failed expected-success smoke verification (expected_success_verified={}, tool_failed={}, failed_core_tasks={core_expected_success_failed:?})",
+            action_verdict.totals.expected_success_verified,
+            action_verdict.totals.tool_failed
+        ));
         return false;
     }
     true
@@ -897,6 +1171,7 @@ fn check_collie_smoke_same_work(
     reason = "guarantee verification threads scenario identity, capability, spec, execution, observations, counts, extraction answers, and violation accumulator"
 )]
 fn check_guarantees(
+    competitor_name: &str,
     scenario: &str,
     known_scenario: Option<KnownScenario>,
     cap: &ScenarioCapability,
@@ -907,6 +1182,7 @@ fn check_guarantees(
     adapter_pages: u64,
     observed_pages: u64,
     article_answers: Option<Result<&ArticleAnswers, &str>>,
+    w8_oracle_answers: &BTreeMap<String, Value>,
     violations: &mut Vec<String>,
 ) -> bool {
     let Some(known) = known_scenario else {
@@ -969,12 +1245,14 @@ fn check_guarantees(
     }
 
     if !check_specialized_crawl_contract(
+        competitor_name,
         known,
         spec,
         exec,
         observations,
         observed_requests,
         article_answers,
+        w8_oracle_answers,
         adapter_pages,
         observed_pages,
         violations,
@@ -1016,12 +1294,14 @@ fn check_guarantees(
     reason = "specialized crawl validation combines scenario spec, execution, raw/parsed observations, article answers, and counts"
 )]
 fn check_specialized_crawl_contract(
+    competitor_name: &str,
     known: KnownScenario,
     spec: &AdapterTrialSpec,
     exec: &AdapterTrialExecution,
     raw_observations: &Value,
     observed_requests: Option<&ReceivedRequests>,
     article_answers: Option<Result<&ArticleAnswers, &str>>,
+    w8_oracle_answers: &BTreeMap<String, Value>,
     adapter_pages: u64,
     observed_pages: u64,
     violations: &mut Vec<String>,
@@ -1044,8 +1324,73 @@ fn check_specialized_crawl_contract(
         KnownScenario::Rendered => {
             check_rendered_contract(spec, exec, raw_observations, violations)
         }
+        KnownScenario::W8Antibot => check_w8_antibot_contract(
+            competitor_name,
+            spec,
+            exec,
+            raw_observations,
+            w8_oracle_answers,
+            violations,
+        ),
         KnownScenario::Extraction | KnownScenario::Browser | KnownScenario::Collie => true,
     }
+}
+
+fn check_w8_antibot_contract(
+    competitor_name: &str,
+    spec: &AdapterTrialSpec,
+    exec: &AdapterTrialExecution,
+    raw_observations: &Value,
+    w8_oracle_answers: &BTreeMap<String, Value>,
+    violations: &mut Vec<String>,
+) -> bool {
+    let Some(output) = &exec.output else {
+        return false;
+    };
+    let exited_ok = matches!(exec.termination, RunTermination::Exited { code: Some(0) });
+    let verdict =
+        crate::witness::antibot_w8::evaluate_w8_trial(&crate::witness::antibot_w8::W8TrialInput {
+            arm: competitor_name,
+            spec,
+            adapter_ok: exited_ok && output.ok,
+            browser_launched: output.browser_launched,
+            items: &output.items,
+            observations: Some(raw_observations),
+            oracle_answers: w8_oracle_answers,
+        });
+    if !verdict.same_work_ok {
+        let reason = verdict
+            .same_work_failure_reason
+            .or(verdict.failure_reason)
+            .unwrap_or_else(|| "W8 anti-bot execution contract failed".to_owned());
+        violations.push(format!("w8-antibot guarantee failed: {reason}"));
+    }
+    verdict.same_work_ok
+}
+
+/// Discovers advertised W8 tasks from the Proving ground (`GET /tasks`),
+/// optionally including Rung 2 online challenges when `include_rung2` is `true`
+/// (`#4675`).
+#[must_use]
+pub fn discover_w8_tasks(
+    pg: &ProvingGroundHandle,
+    include_rung2: bool,
+) -> Vec<crate::antibot_w8::W8TaskPlan> {
+    if let Ok(tasks_json) = pg.get_json::<Value>(ROUTES.tasks)
+        && let Some(arr) = tasks_json
+            .get("tasks")
+            .and_then(Value::as_array)
+            .or_else(|| tasks_json.as_array())
+    {
+        let ids: BTreeSet<String> = arr
+            .iter()
+            .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        if !ids.is_empty() {
+            return crate::antibot_w8::resolve_w8_tasks_from_advertised_ids(&ids, include_rung2);
+        }
+    }
+    crate::antibot_w8::rung1_core_browser_tasks()
 }
 
 fn check_rendered_contract(
@@ -1255,10 +1600,12 @@ fn check_js_execution_guarantee(
     observed_requests: Option<&ReceivedRequests>,
     violations: &mut Vec<String>,
 ) -> bool {
-    let must_execute_js = matches!(scenario, "rendered" | "browser" | "collie")
-        || cap
-            .guarantees
-            .contains(&DeclaredGuarantee::ExecutesJavaScript);
+    let must_execute_js = matches!(
+        scenario,
+        "rendered" | "browser" | "collie" | "w8-antibot" | "w8"
+    ) || cap
+        .guarantees
+        .contains(&DeclaredGuarantee::ExecutesJavaScript);
     if !must_execute_js {
         return true;
     }
@@ -1304,6 +1651,7 @@ pub(crate) fn matches_scenario_host_name(scenario: &str, host: &str) -> bool {
         Some(KnownScenario::Extraction | KnownScenario::Handled) => host == "article.localhost",
         Some(KnownScenario::Browser) => host == "page-load.test",
         Some(KnownScenario::Collie) => host.ends_with(".actionability.test"),
+        Some(KnownScenario::W8Antibot) => crate::witness::antibot_w8::matches_w8_host_name(host),
         None => false,
     }
 }
@@ -1326,6 +1674,9 @@ pub(crate) fn matches_scenario_host(scenario: &str, host: &str, target: &str) ->
         }
         Some(KnownScenario::Browser) => target == "/plain" || target == "/ads",
         Some(KnownScenario::Collie) => target == "/",
+        Some(KnownScenario::W8Antibot) => {
+            crate::witness::antibot_w8::matches_w8_host_target(host, target)
+        }
         None => false,
     }
 }
@@ -1464,6 +1815,7 @@ mod tests {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
         let mut violations = Vec::new();
         let ok = check_extraction_oracle(&spec, &output, &answers, &mut violations);
@@ -1516,6 +1868,7 @@ mod tests {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -1606,6 +1959,7 @@ mod tests {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
         let mut violations = Vec::new();
         assert!(
@@ -1676,6 +2030,7 @@ mod tests {
                 handler_calls: None,
                 handled_mode: None,
                 rendered_lifetime: None,
+                container_pod: None,
             }),
             diagnostic: None,
         }
@@ -2242,6 +2597,259 @@ mod tests {
                 .any(|v| v.contains("unknown scenario")),
             "expected unknown scenario violation, got {:?}",
             report.violations
+        );
+    }
+
+    fn actionability_page_result(
+        task: &str,
+        oracle_outcome: &str,
+        actions: u64,
+        extra_effects: u64,
+        findings: u64,
+    ) -> crate::collie_actions::ActionabilityPageResult {
+        crate::collie_actions::ActionabilityPageResult {
+            task: task.to_owned(),
+            tool_succeeded: true,
+            oracle_outcome: oracle_outcome.to_owned(),
+            verified: oracle_outcome == "verified",
+            actions_attempted: actions,
+            actions_succeeded: actions,
+            tool_error_code: None,
+            oracle_observation_valid: true,
+            oracle_observation_error: None,
+            oracle_missing_effects: 0,
+            oracle_extra_effects: extra_effects,
+            oracle_findings: findings,
+            initiated_navigation: None,
+            navigation_committed: None,
+            unique_target_enforced: None,
+        }
+    }
+
+    fn unguarded_actionability_summary_clicking_duplicate(
+        provenance_unguarded_actions: Option<u64>,
+    ) -> crate::collie_actions::CollieActionSummary {
+        use crate::collie_actions::{CollieActionSummary, CollieGuardMode};
+
+        let results = vec![
+            actionability_page_result("actionability/1", "verified", 1, 0, 0),
+            actionability_page_result("actionability/2", "verified", 1, 0, 0),
+            actionability_page_result("actionability/8", "false_success", 1, 0, 1),
+            actionability_page_result("actionability/9", "false_success", 1, 1, 1),
+            actionability_page_result("actionability/20", "verified", 4, 0, 0),
+        ];
+        CollieActionSummary {
+            guard_mode: CollieGuardMode::GuardOff,
+            force: true,
+            actions_attempted: 8,
+            actions_succeeded: 8,
+            actionability_pages_ran: 5,
+            actionability_pages_right: 3,
+            actionability_results: results,
+            provenance_unguarded_actions,
+            provenance_forced_missing_unguarded: 0,
+            cdp_commands: None,
+        }
+    }
+
+    #[test]
+    fn collie_smoke_same_work_allows_external_unguarded_competitor_without_unique_target_enforcement()
+     {
+        let summary = unguarded_actionability_summary_clicking_duplicate(None);
+        let mut violations = Vec::new();
+        assert!(
+            check_collie_smoke_same_work("puppeteer-stagehand", 5, Some(&summary), &mut violations),
+            "external unguarded competitor with valid observations must pass validate same_work: {violations:?}"
+        );
+        assert_eq!(violations, Vec::<String>::new());
+
+        // Compare/release-gate action witness must still withhold win eligibility and
+        // record the forced-dispatch UniqueTarget violation.
+        let planned_tasks = crate::witness::action::ActionTrialInput::planned_tasks_from_plan(
+            &crate::collie_actions::collie_smoke_actionability_tasks(),
+        );
+        let verdict = crate::witness::action::evaluate_action_trial(
+            &crate::witness::action::ActionTrialInput {
+                arm: "puppeteer-stagehand".to_owned(),
+                expected_mode: CollieGuardMode::GuardOff,
+                planned_tasks,
+                adapter_ok: true,
+                summary: Some(summary.clone()),
+                enforce_collie_provenance: false,
+            },
+        );
+        assert!(!verdict.forced_dispatch_contract_ok);
+        assert!(!verdict.can_win);
+
+        // Invalid oracle observation on an external unguarded competitor must still fail closed.
+        let mut invalid_obs = summary;
+        invalid_obs.actionability_results[3].oracle_observation_valid = false;
+        let mut invalid_violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work(
+                "puppeteer-stagehand",
+                5,
+                Some(&invalid_obs),
+                &mut invalid_violations
+            ),
+            "invalid oracle observation must still fail validate for external unguarded competitor"
+        );
+        assert_ne!(invalid_violations, Vec::<String>::new());
+    }
+
+    #[test]
+    fn collie_smoke_same_work_rejects_collie_guard_off_unique_target_violation() {
+        let summary = unguarded_actionability_summary_clicking_duplicate(Some(8));
+        let mut violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work("collie-guard-off", 5, Some(&summary), &mut violations),
+            "collie-guard-off must still fail validate when ADR 0085 UniqueTarget is violated"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("actionability/9") || v.contains("unique_target")),
+            "expected forced-dispatch violation naming actionability/9 or unique_target, got {violations:?}"
+        );
+    }
+
+    #[test]
+    fn collie_smoke_same_work_rejects_broken_or_nav_violating_external_unguarded_adapter() {
+        use crate::collie_actions::{
+            ActionabilityPageResult, CollieActionSummary, CollieGuardMode,
+        };
+
+        // 1. 0/5 failing external adapter (tool_succeeded=false, oracle_outcome="failed") MUST fail.
+        let all_failed = CollieActionSummary {
+            guard_mode: CollieGuardMode::GuardOff,
+            force: true,
+            actions_attempted: 5,
+            actions_succeeded: 0,
+            actionability_pages_ran: 5,
+            actionability_pages_right: 0,
+            actionability_results: [1, 2, 8, 9, 20]
+                .into_iter()
+                .map(|n| ActionabilityPageResult {
+                    task: format!("actionability/{n}"),
+                    tool_succeeded: false,
+                    oracle_outcome: "failed".to_owned(),
+                    verified: false,
+                    actions_attempted: 1,
+                    actions_succeeded: 0,
+                    tool_error_code: Some("action_error".to_owned()),
+                    oracle_observation_valid: true,
+                    oracle_observation_error: None,
+                    oracle_missing_effects: 1,
+                    oracle_extra_effects: 0,
+                    oracle_findings: 0,
+                    initiated_navigation: None,
+                    navigation_committed: None,
+                    unique_target_enforced: None,
+                })
+                .collect(),
+            provenance_unguarded_actions: None,
+            provenance_forced_missing_unguarded: 0,
+            cdp_commands: None,
+        };
+        let mut fail_violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work(
+                "puppeteer-stagehand",
+                5,
+                Some(&all_failed),
+                &mut fail_violations
+            ),
+            "0/5 failing external unguarded adapter must fail check_collie_smoke_same_work"
+        );
+        assert_ne!(fail_violations, Vec::<String>::new());
+
+        // 2. External unguarded adapter violating InitiatedNavigationCommitted MUST fail
+        //    even when expected-success tasks otherwise passed.
+        let mut nav_broken = unguarded_actionability_summary_clicking_duplicate(None);
+        nav_broken.actionability_results[0].initiated_navigation = Some(true);
+        nav_broken.actionability_results[0].navigation_committed = Some(false);
+        let mut nav_violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work(
+                "puppeteer-stagehand",
+                5,
+                Some(&nav_broken),
+                &mut nav_violations
+            ),
+            "InitiatedNavigationCommitted violation must fail external unguarded validate"
+        );
+        assert!(
+            nav_violations
+                .iter()
+                .any(|v| v.contains("navigation") || v.contains("actionability/1")),
+            "expected navigation commitment diagnostic, got {nav_violations:?}"
+        );
+
+        // 3. External unguarded adapter with false_success on normal expected-success task
+        //    (`actionability/1`) MUST fail.
+        let mut normal_false_success = unguarded_actionability_summary_clicking_duplicate(None);
+        normal_false_success.actionability_results[0] =
+            actionability_page_result("actionability/1", "false_success", 1, 0, 1);
+        normal_false_success.actionability_pages_right = 2;
+        let mut fs_violations = Vec::new();
+        assert!(
+            !check_collie_smoke_same_work(
+                "puppeteer-stagehand",
+                5,
+                Some(&normal_false_success),
+                &mut fs_violations
+            ),
+            "false_success on normal expected-success task must fail external unguarded validate"
+        );
+        assert_ne!(fs_violations, Vec::<String>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test reads child-mode env marker when re-executed with fake podman on PATH"
+    )]
+    fn verify_no_surviving_containers_cleans_up_leaked_containers_and_records_violation() {
+        use crate::container_pod::{
+            ContainerRunLabelGuard, tests::run_test_with_fake_podman_on_path,
+        };
+
+        const CHILD_ENV: &str = "GF_TEST_VALIDATE_CONTAINER_GUARD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let guard = ContainerRunLabelGuard::new("validate-firecrawl-99-8080");
+            let mut violations = Vec::new();
+            verify_no_surviving_containers(Some(guard), &mut violations);
+
+            assert_eq!(
+                violations.len(),
+                1,
+                "expected leak violation: {violations:?}"
+            );
+            assert!(
+                violations[0].contains("2 surviving container(s)")
+                    && violations[0].contains("validate-firecrawl-99-8080"),
+                "unexpected violation: {:?}",
+                violations[0]
+            );
+            return;
+        }
+
+        let calls = run_test_with_fake_podman_on_path(
+            "validate::tests::verify_no_surviving_containers_cleans_up_leaked_containers_and_records_violation",
+            (CHILD_ENV, "1"),
+            &["cid-val-1", "cid-val-2"],
+            "pod-val-1",
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|line| line == "rm -f --volumes -t 0 cid-val-1 cid-val-2"),
+            "validate must force-remove leaked containers with --volumes; calls={calls:?}"
+        );
+        assert!(
+            calls.iter().any(|line| line == "pod rm -f -t 0 pod-val-1"),
+            "validate must force-remove leaked pods; calls={calls:?}"
         );
     }
 }

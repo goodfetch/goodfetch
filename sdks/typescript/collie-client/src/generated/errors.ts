@@ -1097,6 +1097,15 @@ export class GroupMemberUnknownError extends RefusedError<"group_member_unknown"
 }
 
 /**
+ * Nothing answered at the Group member's peer address, or the peer link closed before its answer: check the address and that the Group member runs, then try again.
+ */
+export class GroupMemberUnreachableError extends UnavailableError<"group_member_unreachable"> {
+  constructor(message: string, fields: ErrorFields = {}) {
+    super(message, { ...fields, name: "GroupMemberUnreachableError", code: "group_member_unreachable", group: "unavailable", retryable: true });
+  }
+}
+
+/**
  * A Daemon group of more than one Group member requires a shared Politeness store (`politeness.store`), or `politeness.sharing: per_daemon` in its Operator policy to keep Politeness per Daemon.
  */
 export class GroupPolitenessUnsharedError extends RefusedError<"group_politeness_unshared"> {
@@ -3128,6 +3137,7 @@ export const collieErrorClasses: Readonly<Record<string, ErrorClass>> = {
   group_lead_unreachable: GroupLeadUnreachableError,
   group_member_exists: GroupMemberExistsError,
   group_member_unknown: GroupMemberUnknownError,
+  group_member_unreachable: GroupMemberUnreachableError,
   group_politeness_unshared: GroupPolitenessUnsharedError,
   header_forbidden: HeaderForbiddenError,
   header_value_invalid: HeaderValueInvalidError,
@@ -3333,6 +3343,7 @@ export type CollieErrorCode =
   | "group_lead_unreachable"
   | "group_member_exists"
   | "group_member_unknown"
+  | "group_member_unreachable"
   | "group_politeness_unshared"
   | "header_forbidden"
   | "header_value_invalid"
@@ -3540,6 +3551,7 @@ export type CollieError =
   | GroupLeadUnreachableError
   | GroupMemberExistsError
   | GroupMemberUnknownError
+  | GroupMemberUnreachableError
   | GroupPolitenessUnsharedError
   | HeaderForbiddenError
   | HeaderValueInvalidError

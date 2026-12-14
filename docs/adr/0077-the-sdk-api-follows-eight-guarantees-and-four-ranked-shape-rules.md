@@ -75,3 +75,5 @@ These act as SDK principles and are decided in their own ADRs: one Operation cat
   > Amended by [ADR 0083](0083-a-program-sets-settings-in-one-typed-option-explicit-values-beat-the-environment-and-no-value-is-silently-ignored.md): they go in one `settings` option on each value that opens a scope, typed from the settings schema in each language's form.
 - **ADRs 0016 and 0021 are unchanged here.** G5 gives [Crawl politeness defaults](https://github.com/goodfetch/goodfetch/issues/480) (ADR 0086) its direction, and that ticket amends them if it must.
 - **The `prototype/sdk-api` branch** holds the API sketch, checked by `tsc`, pyright, mypy and `cargo check`; its README lists these principles by ID as the review list for every ticket on the map.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

@@ -8,6 +8,7 @@
 
 pub mod ablation;
 pub mod adapter;
+pub mod antibot_w8;
 pub mod backend;
 pub mod baseline;
 pub mod bricks;
@@ -17,6 +18,7 @@ pub mod chrome;
 pub mod collie_actions;
 pub mod compare;
 pub mod competitor;
+pub mod container_pod;
 pub mod extraction;
 pub mod first_party;
 pub mod gate;
@@ -54,11 +56,21 @@ pub use ablation::{
 pub use backend::{HostBackend, IdentityContext};
 pub use bricks::{BrickRunOptions, BrickSpec, all_bricks, resolve_target};
 pub use extraction::{
-    CORPUS_HOST, DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE, EXTRACTION_REPORT_SCHEMA_VERSION,
+    ARTICLE_HOST, CORPUS_HOST, DEFAULT_CORPUS_SEED, DEFAULT_PAGES_PER_TEMPLATE,
+    DatasetExclusionNote, DatasetLicenseManifest, EXTRACTION_REPORT_SCHEMA_VERSION,
     ExtractionCorpusPage, ExtractionReport, ExtractionRequest, ExtractorEvaluation, ExtractorKind,
-    PageQualityScore, TemplateScore, compute_pareto_frontier, compute_rouge_lsum, evaluate_corpus,
-    load_local_corpus, load_proving_ground_corpus, naive_main_selector_text, run_extraction,
-    run_extraction_with_backend, score_page, tokenize,
+    LicenseExclusionReason, MIN_ARTICLE_EXTRACTION_F1, MIN_ARTICLE_EXTRACTION_RECALL,
+    MIN_ARTICLE_PARAGRAPH_COVERAGE, MIN_PARAGRAPH_TOKEN_RECALL, MultiParagraphOracleReport,
+    MultiParagraphPageVerdict, PROVING_GROUND_ARTICLES_DATASET_ID,
+    PROVING_GROUND_CORPUS_DATASET_ID, PageQualityScore, SpdxGateDecision, TemplateScore,
+    WCXB_DATASET_ID, WEBMAINBENCH_DATASET_ID, WcxbCandidate, approved_osi_dataset_licenses,
+    compute_pareto_frontier, compute_rouge_lsum, evaluate_corpus, gate_optional_wcxb_ingestion,
+    load_dataset_license_manifest, load_local_corpus, load_proving_ground_article_corpus,
+    load_proving_ground_corpus, load_webmainbench_corpus, naive_main_selector_text,
+    proving_ground_dataset_manifest, run_extraction, run_extraction_with_backend,
+    score_article_page, score_page, score_webmainbench_page, split_markdown_paragraphs, tokenize,
+    verify_dataset_license_manifest, verify_multi_paragraph_dataset,
+    verify_spdx_expression_osi_commercial,
 };
 pub use gate::{
     DerivedViewEnvelope, GateDecision, GateRequest, QuietThresholds, evaluate_block_start,

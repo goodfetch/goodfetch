@@ -1310,6 +1310,7 @@ mod tests {
             rendered_lifetime: None,
             action_witness: witness,
             provenance: None,
+            antibot_w8: None,
         }
     }
 

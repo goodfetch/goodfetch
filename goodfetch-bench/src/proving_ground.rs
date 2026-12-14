@@ -56,6 +56,8 @@ pub struct ProvingGroundLaunchOptions {
     pub benchmark_observations: bool,
     /// Physical core indices to pin the spawned Proving ground process onto.
     pub pinned_cores: Vec<u32>,
+    /// Optional Rung 2 online-challenge configuration file (`--copy online --online-config <path>`).
+    pub online_config: Option<PathBuf>,
 }
 
 /// Builds the exact `goodfetch-proving-ground serve` argument vector for `seed`,
@@ -118,6 +120,18 @@ pub fn build_veth_serve_command_args(seed: u64, peer_bind_address: &str) -> Vec<
 }
 
 fn append_launch_option_args(args: &mut Vec<String>, options: &ProvingGroundLaunchOptions) {
+    if let Some(online_config) = &options.online_config {
+        if let Some(copy_pos) = args.iter().position(|a| a == "--copy")
+            && let Some(val) = args.get_mut(copy_pos + 1)
+        {
+            "online".clone_into(val);
+        } else {
+            args.push("--copy".to_owned());
+            args.push("online".to_owned());
+        }
+        args.push("--online-config".to_owned());
+        args.push(online_config.display().to_string());
+    }
     if let Some(workers) = options.workers {
         args.push("--workers".to_owned());
         args.push(workers.get().to_string());
@@ -364,8 +378,10 @@ impl ProvingGroundHandle {
         let bind_addr = shaper.topology().server_bind_addr();
         let host_ip = IpAddr::V4(shaper.topology().host_ip);
         let mut args = build_veth_serve_command_args(seed, &bind_addr);
-        args.push("--allow-reset-peer".to_owned());
-        args.push(host_ip.to_string());
+        if options.online_config.is_none() {
+            args.push("--allow-reset-peer".to_owned());
+            args.push(host_ip.to_string());
+        }
         append_launch_option_args(&mut args, options);
         let (mut child, serve_line) =
             spawn_and_read_serve_line(program, &args, Some(&shaper), &options.pinned_cores)?;
@@ -1047,6 +1063,7 @@ mod tests {
                 workers: NonZeroUsize::new(4),
                 benchmark_observations: true,
                 pinned_cores: vec![0, 2, 4, 6],
+                online_config: None,
             },
         );
         let workers_pos = bench_args
@@ -1059,6 +1076,25 @@ mod tests {
         );
         assert!(bench_args.iter().any(|a| a == "--benchmark-observations"));
         assert!(!bench_args.iter().any(|a| a == "--allow-reset-peer"));
+
+        let online_args = build_serve_command_args_with_options(
+            42,
+            "127.0.0.1:0",
+            &ProvingGroundLaunchOptions {
+                online_config: Some(PathBuf::from("/tmp/w8-online.toml")),
+                ..ProvingGroundLaunchOptions::default()
+            },
+        );
+        assert!(online_args.windows(2).any(|w| w == ["--copy", "online"]));
+        assert!(
+            !online_args.windows(2).any(|w| w == ["--copy", "local"]),
+            "online_config must replace --copy local with --copy online: {online_args:?}"
+        );
+        assert!(
+            online_args
+                .windows(2)
+                .any(|w| w == ["--online-config", "/tmp/w8-online.toml"])
+        );
     }
 
     #[test]

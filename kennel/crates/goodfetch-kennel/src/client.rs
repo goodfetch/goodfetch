@@ -13,8 +13,11 @@
 //!   holding it awake: the platform's file notifications on the runtime
 //!   files make it look again when a Daemon starts, stops or hands over to
 //!   its major's pick (`runtime_files`), and its `hello` asks the Daemon to
-//!   stay alive only when the keep-alive setting is on. Its one poll is
-//!   `daemon.health`, on a slow timer, while connected.
+//!   stay alive only when the keep-alive setting is on. While the Goodfetch
+//!   home does not exist, it checks whether the folder exists on a slow
+//!   timer until it does, then sets the watch and stops the timer (ADR 0141,
+//!   #2080). Its one poll of a reached Daemon is `daemon.health`, on a slow
+//!   timer, while connected.
 //! - **Push, not poll.** Once `hello` is answered it subscribes with
 //!   `events.subscribe` and grants [`CREDITS`] credits, renewed as the
 //!   events are applied: each [`Batch`] gives its credits back once it is
@@ -100,6 +103,11 @@ mod wire;
 /// How often the Kennel asks the reached Daemon `daemon.health`, the one
 /// poll ADR 0141 allows: slow, so that an idle Kennel costs nothing.
 pub const HEALTH_EVERY: Duration = Duration::from_secs(30);
+
+/// How often the Kennel checks whether a missing Goodfetch home exists yet
+/// (ADR 0141, #2080): the same slow period as [`HEALTH_EVERY`], stopping
+/// once the home exists and its watch is set.
+pub const HOME_EVERY: Duration = HEALTH_EVERY;
 
 /// How many events the subscription may hold unapplied: the engine's queue
 /// of lossless events per subscription holds 64 before it falls behind to
@@ -445,6 +453,9 @@ pub struct Follow {
     pub keep_daemon_alive: watch::Receiver<bool>,
     /// How often the Client asks the reached Daemon `daemon.health`.
     pub health_every: Duration,
+    /// How often the Client checks whether a Goodfetch home that does not
+    /// exist has been created; stops once the home exists.
+    pub home_every: Duration,
     /// The reads the State wants.
     pub wanted: watch::Receiver<Wanted>,
     /// The calls a person makes: each is sent on the Connection, and its
@@ -457,11 +468,14 @@ pub struct Follow {
 /// connects, subscribes, keeps the reads in step with what is wanted, and
 /// reports each change. It looks again whenever the platform's file
 /// notifications report a change to a runtime file, which a Daemon that
-/// starts or hands over to its major's pick makes, never by polling; and
-/// when `look_again` asks. A lost Connection makes it look again at once,
-/// and so does a runtime file that now names another Daemon, or a change
-/// of the keep-alive setting, which `hello` carries. While connected, it
-/// asks the Daemon `daemon.health` every `health_every`, and reports each
+/// starts or hands over to its major's pick makes, never by polling
+/// `daemon.json`; and when `look_again` asks. While the Goodfetch home does
+/// not exist, it checks whether the folder exists every `home_every` until
+/// it does, then sets the watch, looks for a Daemon at once and stops the
+/// timer (ADR 0141, #2080). A lost Connection makes it look again at
+/// once, and so does a runtime file that now names another Daemon, or a
+/// change of the keep-alive setting, which `hello` carries. While connected,
+/// it asks the Daemon `daemon.health` every `health_every`, and reports each
 /// answer that differs from the last.
 ///
 /// # Cancel safety
@@ -509,7 +523,18 @@ impl<R: Reports<Report>> Follower<R> {
                 .await;
             let keep_daemon_alive = *self.follow.keep_daemon_alive.borrow_and_update();
             let system_info = self.follow.wanted.borrow().system_info;
-            let opened = match self.running_daemon().await {
+            let mut runtime = self.running_daemon().await;
+            if runtime.is_some() && self.runtime_files.is_missing() {
+                // The home appeared between `rewatch` and `running_daemon`:
+                // set the watch before opening the Connection and re-read
+                // so any change between the first look and the watch is not
+                // missed, and a refusal also leaves the home watched.
+                self.runtime_files
+                    .rewatch(&self.tasks, &self.follow.home)
+                    .await;
+                runtime = self.running_daemon().await;
+            }
+            let opened = match runtime {
                 None => Err(Opening::Unreachable),
                 Some(runtime) => Connection::open(&runtime, keep_daemon_alive, system_info)
                     .await
@@ -567,13 +592,21 @@ impl<R: Reports<Report>> Follower<R> {
     }
 
     /// Waits, with no Daemon reached, for a reason to look for it again;
-    /// none once the Kennel stops. A call made meanwhile is not sent, and
-    /// fails.
+    /// none once the Kennel stops. While the Goodfetch home does not exist,
+    /// checks whether the folder exists every `home_every` until it does; once
+    /// the home exists, the watch is set on the next look and the timer stops.
+    /// A call made meanwhile is not sent, and fails.
     async fn wait_for_a_change(&mut self) -> Option<()> {
+        let mut home_checks = self.home_checks();
         loop {
             tokio::select! {
                 asked = self.follow.look_again.recv() => return asked,
                 () = self.runtime_files.changed() => return Some(()),
+                () = next_tick(&mut home_checks), if home_checks.is_some() => {
+                    if self.home_exists().await {
+                        return Some(());
+                    }
+                }
                 call = self.follow.calls.recv(), if self.calls_open => {
                     if let Some(call) = call {
                         let unsent = CallFailure {
@@ -587,6 +620,40 @@ impl<R: Reports<Report>> Follower<R> {
                 }
             }
         }
+    }
+
+    /// The missing-home check timer when the last `rewatch` found the home
+    /// folder missing, or none otherwise.
+    fn home_checks(&self) -> Option<tokio::time::Interval> {
+        self.runtime_files.is_missing().then(|| {
+            // The first check comes one period after the look, not at once.
+            let mut checks = tokio::time::interval(self.follow.home_every);
+            checks.reset();
+            checks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            checks
+        })
+    }
+
+    /// Rebuilds the watch, updates `home_checks`, and reports whether the
+    /// home's runtime files now name another Daemon than `reached`.
+    async fn rewatch_and_check_replaced(
+        &mut self,
+        home_checks: &mut Option<tokio::time::Interval>,
+        reached: &DaemonRuntimeFile,
+    ) -> bool {
+        self.runtime_files
+            .rewatch(&self.tasks, &self.follow.home)
+            .await;
+        *home_checks = self.home_checks();
+        self.running_daemon()
+            .await
+            .is_some_and(|found| !same_daemon(&found, reached))
+    }
+
+    /// Whether the Goodfetch home folder exists.
+    async fn home_exists(&self) -> bool {
+        let home = self.follow.home.clone();
+        self.tasks.blocking(move || home.exists()).await
     }
 
     /// The running Daemon's runtime file.
@@ -611,6 +678,7 @@ impl<R: Reports<Report>> Follower<R> {
         let mut polls = tokio::time::interval(self.follow.health_every);
         polls.reset();
         polls.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut home_checks = self.home_checks();
         let mut health = Health::default();
         let mut setting_followed = true;
         let mut wanted_followed = true;
@@ -639,9 +707,15 @@ impl<R: Reports<Report>> Follower<R> {
                     send(&mut connection.writer, &health.ask(id)).await
                 }
                 () = self.runtime_files.changed() => {
-                    self.runtime_files.rewatch(&self.tasks, &self.follow.home).await;
-                    let found = self.running_daemon().await;
-                    if found.is_some_and(|found| !same_daemon(&found, reached)) {
+                    if self.rewatch_and_check_replaced(&mut home_checks, reached).await {
+                        return Left::Replaced;
+                    }
+                    Ok(())
+                }
+                () = next_tick(&mut home_checks), if home_checks.is_some() => {
+                    if self.home_exists().await
+                        && self.rewatch_and_check_replaced(&mut home_checks, reached).await
+                    {
                         return Left::Replaced;
                     }
                     Ok(())
@@ -692,6 +766,16 @@ impl<R: Reports<Report>> Follower<R> {
                 return Left::Lost;
             }
         }
+    }
+}
+
+/// Waits for the next tick of `interval`; never completes when `None`.
+async fn next_tick(interval: &mut Option<tokio::time::Interval>) {
+    match interval {
+        Some(interval) => {
+            interval.tick().await;
+        }
+        None => std::future::pending().await,
     }
 }
 

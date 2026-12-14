@@ -47,7 +47,7 @@ use rustls::pki_types::CertificateDer;
 use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 
-use super::wire::{ask_peer, offline_opening_timeout};
+use super::wire::{ask_lead, ask_peer, offline_opening_timeout};
 use super::{Asked, Peering, presented_name};
 use crate::call_error::CallError;
 use crate::checkpoint::{self, CHECKPOINT_FILE, Held};
@@ -645,6 +645,24 @@ struct KeptAdoptPeerClient {
     lead_epoch: LeadEpoch,
 }
 
+impl KeptAdoptPeerClient {
+    fn extension_params(
+        &self,
+        extension_method: String,
+        payload: serde_json::Value,
+    ) -> PeerExtensionParams {
+        PeerExtensionParams {
+            protocol_version: PEER_PROTOCOL_VERSION,
+            product: self.identity.product,
+            product_version: self.identity.product_version.clone(),
+            lead_epoch: self.lead_epoch,
+            member: self.kept.name.clone(),
+            extension_method,
+            payload,
+        }
+    }
+}
+
 impl crate::engine_context::AdoptPeerClient for KeptAdoptPeerClient {
     fn member_name(&self) -> &str {
         &self.kept.name
@@ -655,12 +673,15 @@ impl crate::engine_context::AdoptPeerClient for KeptAdoptPeerClient {
         extension_method: String,
         payload: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, CallError>> + Send>> {
-        self.call_member_extension(
-            self.kept.lead_name.clone(),
-            self.kept.lead_address.clone(),
-            extension_method,
-            payload,
-        )
+        let kept = self.kept.clone();
+        let clock = self.clock;
+        let opening_timeout = self.opening_timeout;
+        let params = self.extension_params(extension_method, payload);
+        Box::pin(async move {
+            let answered: PeerExtensionResult =
+                ask_lead(&kept, clock, opening_timeout, GROUP_PEER_EXTENSION, &params).await?;
+            Ok(answered.result)
+        })
     }
 
     fn call_member_extension(
@@ -671,20 +692,10 @@ impl crate::engine_context::AdoptPeerClient for KeptAdoptPeerClient {
         payload: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<serde_json::Value, CallError>> + Send>> {
         let kept = self.kept.clone();
-        let identity = self.identity.clone();
         let clock = self.clock;
         let opening_timeout = self.opening_timeout;
-        let lead_epoch = self.lead_epoch;
+        let params = self.extension_params(extension_method, payload);
         Box::pin(async move {
-            let params = PeerExtensionParams {
-                protocol_version: PEER_PROTOCOL_VERSION,
-                product: identity.product,
-                product_version: identity.product_version,
-                lead_epoch,
-                member: kept.name.clone(),
-                extension_method,
-                payload,
-            };
             let answered: PeerExtensionResult = ask_peer(
                 &kept,
                 &member,
@@ -925,10 +936,8 @@ async fn lookup_owner_for_adopt(
         run_id: Some(run_id.clone()),
         session_id: None,
     };
-    let answered: PeerRunIndexLookupResult = ask_peer(
+    let answered: PeerRunIndexLookupResult = ask_lead(
         kept,
-        &kept.lead_name,
-        &kept.lead_address,
         clock,
         opening_timeout,
         GROUP_RUN_INDEX_LOOKUP,
@@ -953,16 +962,8 @@ async fn place_for_adopt(
         member: kept.name.clone(),
         request,
     };
-    let answered: PeerRunPlaceResult = ask_peer(
-        kept,
-        &kept.lead_name,
-        &kept.lead_address,
-        clock,
-        opening_timeout,
-        GROUP_RUN_PLACE,
-        &params,
-    )
-    .await?;
+    let answered: PeerRunPlaceResult =
+        ask_lead(kept, clock, opening_timeout, GROUP_RUN_PLACE, &params).await?;
     Ok(answered.placed)
 }
 

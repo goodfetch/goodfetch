@@ -17,6 +17,7 @@ use super::RunParts;
 use crate::CallError;
 use crate::clock::Clock;
 use crate::home::Home;
+use crate::secrets::DriverSlot;
 use crate::settings::RunSettings;
 use crate::tasks::TaskOwner;
 
@@ -38,6 +39,10 @@ pub struct RulesContext<'a> {
     /// The owner of the blocking work the rules do, such as reading their
     /// files and compiling them (ADR 0060).
     pub owner: &'a TaskOwner,
+    /// The engine's Secret-provider driver slot, for resolving carried
+    /// `tls.client_certificates` keys when reaching a Clean-up rules source
+    /// behind mutual TLS (ADR 0042, issue 3787).
+    pub secrets: &'a DriverSlot,
 }
 
 /// The version a new Run holds to.

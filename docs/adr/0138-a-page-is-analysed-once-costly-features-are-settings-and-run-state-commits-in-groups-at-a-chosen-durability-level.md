@@ -338,3 +338,5 @@ How proven crawlers shape this work. Each was checked against its primary source
 > Clarified on 2026-12-12. Resolve readers before doing work. Preserve each link occurrence and its admission evidence. A format can read a cleaned copy before the Page signature consumes the served tree. Both use the selected Extractor and its fallback outside landmarks. A Revisit policy can require a signature even with learning off. Disabling retention or logging removes only otherwise unused work. Keep mandatory Dataset checks, Audit log events, warnings, independent readers and each retained Record’s Provenance.
 >
 > ADR 0142 as amended governs batch visibility, recovery and the sent mark of a declared Effect. A reader never forces a commit, although an open snapshot can prolong WAL growth. SQLite WAL maintenance gives no portable Checkpoint.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

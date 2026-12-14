@@ -1,0 +1,13 @@
+{
+  "name": "goodfetch-competitor-chrome-devtools-mcp",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "dependencies": {
+    "chrome-devtools-mcp": "1.16.0"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "packageManager": "pnpm@12.9.1"
+}

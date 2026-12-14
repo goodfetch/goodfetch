@@ -3961,6 +3961,7 @@ dependencies = [
  "goodfetch-workspace-hack",
  "proptest",
  "proptest-state-machine",
+ "rstest",
  "rusqlite",
  "serde",
  "serde_json",

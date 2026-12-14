@@ -70,3 +70,5 @@ Both interfaces stay independently off by default. Require listener bearer authe
 Under [#4768](https://github.com/goodfetch/goodfetch/issues/4768), an Integration registration survives restart and authorized handoff until revoked. Return the signing secret to the successful creator once. If lost, revoke and register anew. Recheck authority and destination policy before delivery. Bind attempts to the original registration and signing identity. Reusing the channel name cannot inherit pending events.
 
 Redelivery preserves event identity and signed content. A signature timestamp may change. Resume alone emits no duplicate. Distinct qualifying endings of the same Run have distinct event IDs. A Records-changed Notification carries cumulative counts and an authorized link, without Records or credentials.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

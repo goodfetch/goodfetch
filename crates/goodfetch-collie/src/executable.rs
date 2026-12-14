@@ -69,7 +69,7 @@ use daemon_command::{DaemonCommand, daemon_command};
 use engine_choice::{Choice, EngineFlags};
 use goodfetch_confinement::launch;
 use goodfetch_engine::age_notice::AgeNotice;
-use goodfetch_engine::audit::AuditEvents;
+use goodfetch_engine::audit::{AuditEvents, AuditLog};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::crash_report;
 use goodfetch_engine::entropy::{Entropy, NoSeed};
@@ -78,9 +78,9 @@ use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::log::LogEvents;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::RunStateOptions;
-use goodfetch_engine::secrets::DriverSlot;
+use goodfetch_engine::secrets::{Carried, DriverSlot, Secrets};
 use goodfetch_engine::settings::{Resolved, SettingsError, SettingsFiles, get_or_default};
-use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Composition, Dependencies, Engine, Identity};
 use goodfetch_protocol::catalog::Product;
@@ -983,6 +983,28 @@ fn records_the_executable(parsed: &Parsed) -> bool {
     )
 }
 
+/// Builds a [`DriverSlot`] filled with the carried Secret providers (`env:`,
+/// `keychain:`, `secretfile:`) for a standalone CLI command that downloads
+/// artifacts without starting an [`Engine`], so `browser.mirror` can resolve
+/// `tls.client_certificates` keys (ADR 0042, issue 3787).
+pub(super) fn carried_driver_slot(dependencies: Dependencies, owner: Arc<TaskOwner>) -> DriverSlot {
+    let audit = Arc::new(AuditLog::of(&dependencies.home, None, Arc::clone(&owner)));
+    let secrets = Secrets::new(
+        Carried {
+            environment: dependencies.environment,
+            keychain: dependencies.keychain,
+            home: dependencies.home,
+            entropy: dependencies.entropy,
+        },
+        audit,
+        owner,
+        dependencies.clock,
+    );
+    let slot = DriverSlot::default();
+    slot.fill(&secrets);
+    slot
+}
+
 /// Runs the command `parsed` asks for on `engine`, once the executable is
 /// set up, among `own` commands, with the `skills` and `starters` it
 /// carries.
@@ -1019,7 +1041,7 @@ fn run(
         Command::AttachedEngine { .. } => run_attached(engine, dependencies, &machine),
         Command::Browser { command, .. } => match command {
             BrowserCommand::Install { names, json } => {
-                browsers::install(&machine, (&names, json), human)
+                browsers::install(&machine, dependencies, (&names, json), human)
             }
             BrowserCommand::Clean { dry_run, json } => {
                 browsers::clean(&machine, (dry_run, json), human)

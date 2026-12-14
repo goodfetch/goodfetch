@@ -465,6 +465,7 @@ impl TrialBuilder {
                 rendered_lifetime: None,
                 action_witness: None,
                 provenance: Some(provenance),
+                antibot_w8: None,
             },
         }
     }

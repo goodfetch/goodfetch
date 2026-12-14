@@ -1,0 +1,146 @@
+name = "firecrawl"
+display_name = "Firecrawl (Self-Hosted)"
+ecosystem = "http"
+tier = "full"
+version = "2.0.0-97f726cb"
+lockfile = "stdlib"
+license = "AGPL-3.0"
+homepage = "https://github.com/firecrawl/firecrawl"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = []
+
+[run_cmd]
+default = ["python3", "{dir}/adapter.py"]
+windows = ["python", "{dir}/adapter.py"]
+
+[profiles.base_default]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Unmodified pinned full self-hosted Firecrawl multi-service container pod (apps/api + Redis + nuq-postgres + playwright-service + RabbitMQ, AGPL-3.0) with full pod sum(PSS) and monotonic CPU accounting; explicitly distinct from standalone zero-DB Rust firecrawl-local."
+
+[profiles.base_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Unmodified pinned full self-hosted Firecrawl multi-service container pod (AGPL-3.0) with matched HTTP/robots/rendered guarantees and full 5-container pod telemetry."
+
+[profiles.peak_default]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Unmodified pinned full self-hosted Firecrawl multi-service container pod with default worker configuration."
+
+[profiles.peak_matched]
+allocator = "v8"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Unmodified pinned full self-hosted Firecrawl multi-service container pod tuned for matched guarantees."
+
+[container]
+deployment_shape = "self-hosted-multi-service-pod"
+distinct_from = ["firecrawl-local"]
+executable = "node"
+image = "ghcr.io/firecrawl/firecrawl@sha256:16fe513de78a4a42158ac2163ce8530db6015d0b60dcdb1852e9ff39a7a2cb68"
+image_digest = "sha256:16fe513de78a4a42158ac2163ce8530db6015d0b60dcdb1852e9ff39a7a2cb68"
+unavailable_hosted_features = [
+    "firecrawl-cloud-stealth-proxy",
+    "firecrawl-cloud-fire-engine",
+    "firecrawl-cloud-managed-credits",
+    "firecrawl-alexandria-data-providers",
+]
+
+[container.effective_options]
+ALLOW_LOCAL_WEBHOOKS = "true"
+NUQ_WORKER_COUNT = "1"
+USE_DB_AUTHENTICATION = "false"
+
+[[container.services]]
+name = "firecrawl"
+role = "primary"
+image = "ghcr.io/firecrawl/firecrawl@sha256:16fe513de78a4a42158ac2163ce8530db6015d0b60dcdb1852e9ff39a7a2cb68"
+image_digest = "sha256:16fe513de78a4a42158ac2163ce8530db6015d0b60dcdb1852e9ff39a7a2cb68"
+executable = "node"
+required = true
+
+[container.services.effective_options]
+ALLOW_LOCAL_WEBHOOKS = "true"
+NUQ_WORKER_COUNT = "1"
+USE_DB_AUTHENTICATION = "false"
+
+[[container.services]]
+name = "redis"
+role = "sidecar"
+image = "docker.io/library/redis@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2"
+image_digest = "sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2"
+executable = "redis-server"
+required = true
+
+[container.services.effective_options]
+appendonly = "no"
+save = "off"
+
+[[container.services]]
+name = "nuq-postgres"
+role = "sidecar"
+image = "ghcr.io/firecrawl/nuq-postgres@sha256:c2e33ff3b8d462800132cb4d9d00ea0069fb046784a85b471293931386b35fc5"
+image_digest = "sha256:c2e33ff3b8d462800132cb4d9d00ea0069fb046784a85b471293931386b35fc5"
+executable = "postgres"
+required = true
+
+[container.services.effective_options]
+POSTGRES_DB = "postgres"
+listen_addresses = "127.0.0.1"
+
+[[container.services]]
+name = "playwright-service"
+role = "sidecar"
+image = "ghcr.io/firecrawl/playwright-service@sha256:227ce3d8059173925a5a0697c63a1e947662cca934a609151651f578774edd5d"
+image_digest = "sha256:227ce3d8059173925a5a0697c63a1e947662cca934a609151651f578774edd5d"
+executable = "node"
+required = true
+
+[container.services.effective_options]
+ALLOW_LOCAL_WEBHOOKS = "true"
+BLOCK_MEDIA = "false"
+
+[[container.services]]
+name = "rabbitmq"
+role = "sidecar"
+image = "docker.io/library/rabbitmq@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69"
+image_digest = "sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69"
+executable = "beam.smp"
+required = true
+
+[container.services.effective_options]
+RABBITMQ_NODE_IP_ADDRESS = "127.0.0.1"
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.extraction]
+supported = true
+guarantees = ["no-browser-on-http", "extracts-main-content"]
+
+[scenarios.rendered]
+supported = true
+guarantees = ["executes-java-script"]
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Full self-hosted Firecrawl is a multi-service HTTP scrape/crawl API stack, not a single-page CDP browser automation driver."
+
+[scenarios.w8-antibot]
+supported = false
+not_supported_reason = "Self-hosted Firecrawl exposes an HTTP scrape/crawl API without the hosted stealth proxy (`firecrawl-cloud-stealth-proxy` is unavailable locally) and does not implement the W8 Proving ground detector/challenge protocol."

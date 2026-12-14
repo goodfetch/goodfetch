@@ -278,3 +278,5 @@ TypeScript and Python keep Playwright's spellings, including Python's properties
 - **`GLOSSARY.md`** gains **Gesture**.
 - **TESTING.md** gains page API conformance cases.
 - **The `prototype/sdk-api` sketch** holds this ADR's signatures in its `page` files for each language.
+
+> Amendment (2026-12-13, [#4594](https://github.com/goodfetch/goodfetch/issues/4594)): the `rnd/research/` evidence files cited above moved to the private repository `goodfetch/research` at the same relative paths (without the `rnd/research/` prefix).

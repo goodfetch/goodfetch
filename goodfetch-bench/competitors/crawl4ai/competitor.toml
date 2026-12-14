@@ -1,0 +1,74 @@
+name = "crawl4ai"
+display_name = "Crawl4AI"
+ecosystem = "python"
+tier = "full"
+version = "0.9.6"
+lockfile = "uv.lock"
+license = "Apache-2.0"
+homepage = "https://github.com/unclecode/crawl4ai"
+lifecycles = ["cold", "warm"]
+
+[build_cmd]
+default = ["uv", "sync", "--locked", "--project", "{dir}"]
+
+[run_cmd]
+default = ["uv", "run", "--project", "{dir}", "--no-sync", "python", "{dir}/adapter.py"]
+
+[run_cmd.env]
+CRAWL4AI_NO_CLOUD_NOTICE = "1"
+
+[profiles.base_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy + DefaultMarkdownGenerator with native defaults (Apache-2.0 with Crawl4AI attribution addendum)."
+
+[profiles.base_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy + DefaultMarkdownGenerator with matched concurrency and robots policy."
+
+[profiles.peak_default]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy + DefaultMarkdownGenerator with native defaults."
+
+[profiles.peak_matched]
+allocator = "system"
+row_class = "main"
+pgo = "none"
+symbol_ordering = false
+notes = "Crawl4AI 0.9.6 AsyncHTTPCrawlerStrategy + DefaultMarkdownGenerator tuned for matched guarantees."
+
+[scenarios.raw]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.polite]
+supported = true
+guarantees = ["respects-robots-txt", "no-browser-on-http"]
+
+[scenarios.realistic]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.handled]
+supported = true
+guarantees = ["no-browser-on-http"]
+
+[scenarios.extraction]
+supported = true
+guarantees = ["no-browser-on-http", "extracts-main-content"]
+
+[scenarios.rendered]
+supported = false
+not_supported_reason = "Crawl4AI HTTP crawl and extraction adapter uses AsyncHTTPCrawlerStrategy without launching a browser; browser arms run separately."
+
+[scenarios.browser]
+supported = false
+not_supported_reason = "Single-page CDP browser automation is benchmarked against dedicated browser and MCP arms."

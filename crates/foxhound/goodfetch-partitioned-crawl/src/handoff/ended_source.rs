@@ -15,7 +15,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use goodfetch_crawl::partition::{
     ADOPTED_DOMAIN_STATE_AREA, ARCHIVED_DOMAIN_STATE_AREA, DomainHandoffSnapshot,
     PARTITION_SENTINEL_DOMAIN_KEY, collect_domain_seen_fingerprints, ensure_handoff_visit_index,
-    handoff_visit_tag,
+    handoff_visit_tag, purge_seen_pending_work_items,
 };
 use goodfetch_dataset::Query;
 use goodfetch_engine::StoredTime;
@@ -1100,6 +1100,11 @@ pub(super) fn read_kept_partition_archive(
 /// an ended Partition's `run.sqlite` inside a single `BEGIN IMMEDIATE`
 /// transaction when `snapshot.pending` is empty (#4501).
 ///
+/// Purges any pre-existing `pending` rows in `work_items` (along with their
+/// `visited` and `payloads` rows) for `snapshot.domain_key` whose Frontier
+/// identity appears in `snapshot.seen_fingerprints` before inserting
+/// `handoff:<domain_key>` visits (#4512).
+///
 /// Does not write `__goodfetch_held_incoming` because the target Partition is
 /// ended and carries no pending work items to fence.
 ///
@@ -1122,6 +1127,12 @@ pub(crate) fn install_ended_domain_snapshot(
     }
     with_ended_run_write_txn(run_file, per_major, |conn| {
         if !snapshot.seen_fingerprints.is_empty() {
+            purge_seen_pending_work_items(
+                conn,
+                &snapshot.domain_key,
+                &snapshot.seen_fingerprints,
+                None,
+            )?;
             ensure_handoff_visit_index(conn)?;
             let tag = handoff_visit_tag(&snapshot.domain_key);
             let mut stmt = conn.prepare_cached(

@@ -1,0 +1,4 @@
+# Isolated pnpm workspace for the chrome-devtools-mcp competitor adapter
+# (spec #4667, ticket #4671) so its dependencies never enter the workspace
+# `pnpm-lock.yaml`.
+packages: []

@@ -114,6 +114,11 @@ prefix = "partitions_exceed_group_members"
 
 [[area]]
 number = 3
+kind = "error"
+prefix = "partition_forward_incomplete"
+
+[[area]]
+number = 3
 kind = "format"
 prefix = "protocol"
 

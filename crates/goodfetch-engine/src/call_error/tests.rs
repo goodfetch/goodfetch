@@ -1,5 +1,7 @@
-use goodfetch_protocol::connection::Form;
-use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
+use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form, WaitedFor};
+use goodfetch_protocol::settings::{
+    SETTING_INVALID, SettingInvalidDetails, SettingLimit, SettingsLayer,
+};
 use serde_json::json;
 
 use super::{CallError, named};
@@ -49,5 +51,53 @@ fn a_marked_failure_reads_canonically_but_on_its_connection() {
             &json!("timeout.first_byte"),
             &json!("page.wait_for_url"),
         )
+    );
+}
+
+/// A catalog error marked non-retryable carries `retryable: false` on the wire
+/// and keeps it when reconstructed via `CallError::from_wire`, even when its
+/// catalog definition defaults to `retryable: true` (#4783).
+#[test]
+fn non_retryable_overrides_catalog_default_and_survives_from_wire_round_trip() {
+    let error = CallError::new(
+        &DEADLINE_EXCEEDED,
+        "input may already have reached the site",
+        &DeadlineExceededDetails {
+            limit: SettingLimit {
+                key: "timeout.action".to_owned(),
+                value: json!(1_000),
+                layer: SettingsLayer::Run,
+                origin: None,
+            },
+            elapsed: 1_000,
+            waited_for: WaitedFor::TARGET_RECEIVES_EVENTS,
+            ended_by: None,
+            observed: Some("release intercepted after delivered press".to_owned()),
+        },
+    );
+    assert!(error.retryable());
+
+    let uncertain = error.non_retryable();
+    assert!(!uncertain.retryable());
+    let wire = uncertain.to_error_object();
+    assert_eq!(wire.data.code, "deadline_exceeded");
+    assert!(!wire.data.retryable);
+    assert_eq!(
+        wire.data.details.get("observed"),
+        Some(&json!("release intercepted after delivered press"))
+    );
+    assert!(
+        !uncertain
+            .to_error_object_in(Form::Typescript)
+            .data
+            .retryable
+    );
+
+    let round_tripped = CallError::from_wire(wire);
+    assert_eq!(round_tripped.code(), "deadline_exceeded");
+    assert!(!round_tripped.retryable());
+    assert_eq!(
+        round_tripped.details().and_then(|d| d.get("observed")),
+        Some(&json!("release intercepted after delivered press"))
     );
 }

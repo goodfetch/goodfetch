@@ -468,6 +468,11 @@ count = 3
 how = "holds no value: Partitioned crawl ID, Partition map (member names, peer addresses, Partition Run IDs, map epoch), creation timestamp, and transferred Partition domain state metadata"
 
 [[writer]]
+path = "crates/foxhound/goodfetch-partitioned-crawl/src/coordinator/forwarder.rs"
+count = 1
+how = "holds no value: `pending_forwards` in `forward-outbox.sqlite` stages serialized `ForwardedLink` entries (URLs, Labels, domain keys, scheduling flags, and the program's own Payloads and request bodies — never `headers`, `secret_headers`, resolved Secret values, or handler failure text), matching `work_items.rs` and `payload.rs`"
+
+[[writer]]
 path = "crates/goodfetch-test-client/src/journey_steps/j009.rs"
 count = 1
 how = "holds no value: test-only journey helper crate (`goodfetch-test-client`) writing synthetic test project configuration inside TestEnv"

@@ -379,6 +379,7 @@ impl HostBackend for VethCompareBackend {
             handler_calls: None,
             handled_mode: None,
             rendered_lifetime: None,
+            container_pod: None,
         };
         std::fs::write(
             out_path,
@@ -473,6 +474,7 @@ fn compare_rtt20_netem_resets_observations_over_veth_peer() {
         campaign: "veth-reset-regression".to_owned(),
         tier: CampaignTier::Core,
         competitors: vec!["mock-veth-cold".to_owned()],
+        exclude_competitors: Vec::new(),
         scenarios: vec!["raw".to_owned()],
         blocks: 2,
         warmup_iterations: 0,
@@ -498,6 +500,7 @@ fn compare_rtt20_netem_resets_observations_over_veth_peer() {
         redo_ledger: None,
         redo_reason: None,
         collie_ablation: None,
+        online_config: None,
         json_out: None,
     };
 

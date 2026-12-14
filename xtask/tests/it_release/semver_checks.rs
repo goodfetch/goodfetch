@@ -364,7 +364,7 @@ fn a_planted_change_to_a_generated_experimental_rust_item_passes_while_a_stable_
     workspace.edit(
         CLIENT,
         "pub fn close() {}\n",
-        r#"pub fn close() {}
+        r"pub fn close() {}
 
 /// A call builder.
 pub struct Call<T, P>(std::marker::PhantomData<(T, P)>);
@@ -420,7 +420,7 @@ pub mod plugins {
         }
     }
 }
-"#,
+",
     );
     let previous = workspace.commit_all();
     workspace.write(API, format!("previous = \"{previous}\"\n").as_bytes());

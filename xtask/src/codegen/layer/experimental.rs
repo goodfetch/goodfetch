@@ -29,105 +29,15 @@ pub(super) fn experimental_types(
         all_definitions.extend(foxhound.definitions.clone());
     }
 
-    let projections = std::iter::once(collie).chain(foxhound);
-    let mut entry_stability: BTreeMap<&str, Stability> = BTreeMap::new();
-    for projection in projections.clone() {
-        for operation in &projection.operations {
-            entry_stability
-                .entry(operation.name.as_str())
-                .and_modify(|existing| {
-                    if operation.stability == Stability::Stable {
-                        *existing = Stability::Stable;
-                    }
-                })
-                .or_insert(operation.stability);
-        }
-        for event in &projection.events {
-            entry_stability
-                .entry(event.name.as_str())
-                .and_modify(|existing| {
-                    if event.stability == Stability::Stable {
-                        *existing = Stability::Stable;
-                    }
-                })
-                .or_insert(event.stability);
-        }
-    }
-
-    let reference = |name: &TypeName| serde_json::json!({ "$ref": format!("#/$defs/{}", name.0) });
-    let mut stable_roots = Vec::new();
-    let mut experimental_roots = Vec::new();
-    let push = |stability: Stability,
-                value: Value,
-                stable: &mut Vec<Value>,
-                experimental: &mut Vec<Value>| match stability {
-        Stability::Stable => stable.push(value),
-        Stability::Experimental => experimental.push(value),
-    };
-    for projection in projections {
-        for operation in &projection.operations {
-            push(
-                operation.stability,
-                reference(&operation.params),
-                &mut stable_roots,
-                &mut experimental_roots,
-            );
-            push(
-                operation.stability,
-                reference(&operation.result),
-                &mut stable_roots,
-                &mut experimental_roots,
-            );
-        }
-        for event in &projection.events {
-            push(
-                event.stability,
-                reference(&event.payload),
-                &mut stable_roots,
-                &mut experimental_roots,
-            );
-        }
-        for kind in &projection.plugin_kinds {
-            for type_name in kind.type_names() {
-                push(
-                    kind.stability,
-                    reference(type_name),
-                    &mut stable_roots,
-                    &mut experimental_roots,
-                );
-            }
-        }
-        for request in &projection.handler_requests {
-            push(
-                request.stability,
-                reference(&request.params),
-                &mut stable_roots,
-                &mut experimental_roots,
-            );
-            push(
-                request.stability,
-                reference(&request.result),
-                &mut stable_roots,
-                &mut experimental_roots,
-            );
-        }
-        for code in &projection.error_codes {
-            if let Some(details) = &code.details {
-                stable_roots.push(reference(details));
-            }
-        }
-        for part in &projection.kind_parts {
-            let stability = entry_stability
-                .get(part.name.as_str())
-                .copied()
-                .unwrap_or(Stability::Stable);
-            push(
-                stability,
-                reference(&part.part),
-                &mut stable_roots,
-                &mut experimental_roots,
-            );
-        }
+    let entry_stability = entry_stabilities(collie, foxhound);
+    let (mut stable_roots, mut experimental_roots) = (Vec::new(), Vec::new());
+    for projection in std::iter::once(collie).chain(foxhound) {
+        collect_projection_roots(
+            projection,
+            &entry_stability,
+            &mut stable_roots,
+            &mut experimental_roots,
+        );
     }
     if let Some(connection) = bundle.get("connection") {
         stable_roots.push(connection.clone());
@@ -147,4 +57,77 @@ pub(super) fn experimental_types(
         })
         .cloned()
         .collect())
+}
+
+fn entry_stabilities<'a>(
+    collie: &'a Projection,
+    foxhound: Option<&'a Projection>,
+) -> BTreeMap<&'a str, Stability> {
+    let mut entry_stability: BTreeMap<&'a str, Stability> = BTreeMap::new();
+    for projection in std::iter::once(collie).chain(foxhound) {
+        for (name, stability) in projection
+            .operations
+            .iter()
+            .map(|op| (op.name.as_str(), op.stability))
+            .chain(
+                projection
+                    .events
+                    .iter()
+                    .map(|event| (event.name.as_str(), event.stability)),
+            )
+        {
+            entry_stability
+                .entry(name)
+                .and_modify(|existing| {
+                    if stability == Stability::Stable {
+                        *existing = Stability::Stable;
+                    }
+                })
+                .or_insert(stability);
+        }
+    }
+    entry_stability
+}
+
+fn collect_projection_roots(
+    projection: &Projection,
+    entry_stability: &BTreeMap<&str, Stability>,
+    stable_roots: &mut Vec<Value>,
+    experimental_roots: &mut Vec<Value>,
+) {
+    let mut push = |stability: Stability, name: &TypeName| {
+        let value = serde_json::json!({ "$ref": format!("#/$defs/{}", name.0) });
+        match stability {
+            Stability::Stable => stable_roots.push(value),
+            Stability::Experimental => experimental_roots.push(value),
+        }
+    };
+    for operation in &projection.operations {
+        push(operation.stability, &operation.params);
+        push(operation.stability, &operation.result);
+    }
+    for event in &projection.events {
+        push(event.stability, &event.payload);
+    }
+    for kind in &projection.plugin_kinds {
+        for type_name in kind.type_names() {
+            push(kind.stability, type_name);
+        }
+    }
+    for request in &projection.handler_requests {
+        push(request.stability, &request.params);
+        push(request.stability, &request.result);
+    }
+    for code in &projection.error_codes {
+        if let Some(details) = &code.details {
+            push(Stability::Stable, details);
+        }
+    }
+    for part in &projection.kind_parts {
+        let stability = entry_stability
+            .get(part.name.as_str())
+            .copied()
+            .unwrap_or(Stability::Stable);
+        push(stability, &part.part);
+    }
 }

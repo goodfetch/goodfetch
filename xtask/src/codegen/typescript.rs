@@ -1071,7 +1071,7 @@ fn sub_object_stability(sub_object: &handles::SubObject<'_>) -> Stability {
     }
 }
 
-/// Appends TSDoc's `@experimental` tag to every definition in `input["$defs"]`
+/// Appends `TSDoc`'s `@experimental` tag to every definition in `input["$defs"]`
 /// that belongs only to Experimental catalog entries (ADRs 0030 and 0099).
 fn mark_experimental_definitions(input: &mut serde_json::Value, experimental: &BTreeSet<String>) {
     let Some(definitions) = input

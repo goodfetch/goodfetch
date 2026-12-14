@@ -783,36 +783,9 @@ fn member_model(
     )?;
     let params = index.type_path(params_name)?;
     let result = index.type_path(&operation.result.0)?;
-    let parameters = &member.parameters;
     let wire_timeout = wire_timeout(member, &owner)?;
     let builds = Builds::of(&member.form);
-    let fields = index.fields(params_name)?;
-    let schema = layer.definitions.get(params_name);
-    let params_stability = if layer.is_experimental_type(params_name) {
-        Stability::Experimental
-    } else {
-        Stability::Stable
-    };
-    let own = setters.entry((builds, params.clone())).or_default();
-    for name in parameters
-        .named
-        .iter()
-        .chain(&parameters.optional)
-        .filter(|name| *name != TIMEOUT)
-    {
-        let field = field(&fields, name, &owner)?;
-        if BUILDER_NAMES.contains(&field.ident.as_str()) {
-            bail!(
-                "{owner}: its parameter `{name}` would shadow the builder's own `{name}`, so the catalog renames it (ADR 0099)"
-            );
-        }
-        let description = schema
-            .and_then(|schema| schema["properties"][name.as_str()]["description"].as_str())
-            .map_or_else(|| format!("Sets `{name}`."), str::to_owned);
-        let made = settings::setter(member, name, &description, params_stability, &owner)?
-            .unwrap_or_else(|| setter(field, doc(&description, params_stability, None, None)));
-        own.entry(field.ident.clone()).or_insert(made);
-    }
+    collect_member_setters(index, layer, member, builds, &params, &owner, setters)?;
     let answers = match (&member.form, &member.unwrapped) {
         (Form::Opens(opened), _) => {
             let results = index.fields(&operation.result.0)?;
@@ -871,6 +844,47 @@ fn member_model(
         answers,
         responds,
     })
+}
+
+fn collect_member_setters(
+    index: &Index,
+    layer: &Layer,
+    member: &Member<'_>,
+    builds: Builds,
+    params: &str,
+    owner: &str,
+    setters: &mut BTreeMap<(Builds, String), BTreeMap<String, Setter>>,
+) -> Result<()> {
+    let params_name = &member.operation.params.0;
+    let fields = index.fields(params_name)?;
+    let schema = layer.definitions.get(params_name);
+    let params_stability = if layer.is_experimental_type(params_name) {
+        Stability::Experimental
+    } else {
+        Stability::Stable
+    };
+    let own = setters.entry((builds, params.to_owned())).or_default();
+    for name in member
+        .parameters
+        .named
+        .iter()
+        .chain(&member.parameters.optional)
+        .filter(|name| *name != TIMEOUT)
+    {
+        let field = field(&fields, name, owner)?;
+        if BUILDER_NAMES.contains(&field.ident.as_str()) {
+            bail!(
+                "{owner}: its parameter `{name}` would shadow the builder's own `{name}`, so the catalog renames it (ADR 0099)"
+            );
+        }
+        let description = schema
+            .and_then(|schema| schema["properties"][name.as_str()]["description"].as_str())
+            .map_or_else(|| format!("Sets `{name}`."), str::to_owned);
+        let made = settings::setter(member, name, &description, params_stability, owner)?
+            .unwrap_or_else(|| setter(field, doc(&description, params_stability, None, None)));
+        own.entry(field.ident.clone()).or_insert(made);
+    }
+    Ok(())
 }
 
 /// Whether `member` of the handle `id`, whose answer is `answers` of the
@@ -1016,7 +1030,7 @@ impl Module {
         );
     }
 
-    fn handle(&mut self, model: &HandleModel) {
+    fn record_setters(&mut self, model: &HandleModel) {
         for ((builds, params), setters) in &model.setters {
             let own = self.setters.entry((*builds, params.clone())).or_default();
             for (name, setter) in setters {
@@ -1036,6 +1050,10 @@ impl Module {
                 });
             }
         }
+    }
+
+    fn handle(&mut self, model: &HandleModel) {
+        self.record_setters(model);
         for sub_object in &model.sub_objects {
             self.open(
                 &doc(

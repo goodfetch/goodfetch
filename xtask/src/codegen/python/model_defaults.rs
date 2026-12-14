@@ -7,6 +7,8 @@
 //! whose type is no model of the file, such as a `dict[str, str]`, keeps
 //! its dict. The caller formats the rewritten file with ruff again.
 
+use std::fmt::Write as _;
+
 /// What [`rewrite`] does to a generator's output, part of each output's
 /// recipe so a change here makes the committed files stale.
 pub(crate) const REWRITE: &str = "model-defaults: Field(default_factory=lambda: Model.model_validate({...})); experimental-root-models: class docstring; experimental-type-aliases: attribute docstring";
@@ -117,10 +119,7 @@ fn mark_experimental_root_models(models: &str) -> Option<String> {
             out.push_str(line);
         }
         if is_root_model && !has_class_docstring && body_has_experimental {
-            out.push_str(&format!(
-                "    \"\"\"{}\"\"\"\n\n",
-                super::super::EXPERIMENTAL
-            ));
+            let _ = write!(out, "    \"\"\"{}\"\"\"\n\n", super::super::EXPERIMENTAL);
             changed = true;
         }
         for line in &lines[body_start..body_end] {
@@ -228,7 +227,7 @@ fn mark_experimental_type_aliases(models: &str) -> Option<String> {
             .iter()
             .any(|block| contains_ident(block, name));
         if !already_documented && used_in_exp && !used_in_stable {
-            out.push_str(&format!("\"\"\"{}\"\"\"\n", super::super::EXPERIMENTAL));
+            let _ = writeln!(out, "\"\"\"{}\"\"\"", super::super::EXPERIMENTAL);
             changed = true;
         }
         idx = stmt_end + 1;

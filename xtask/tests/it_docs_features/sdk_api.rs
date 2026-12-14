@@ -421,11 +421,18 @@ fn an_announcement_of_an_sdk_break_that_no_longer_breaks_fails() {
     assert_eq!(outcome.code, 1);
 }
 
-#[test]
-fn a_planted_change_to_a_generated_experimental_type_passes_while_a_stable_type_fails() {
+fn generated_experimental_workspace() -> Workspace {
     let workspace = Workspace::from_fixture("empty");
     workspace.link_installed_runners();
     workspace.write(".gitignore", b"/node_modules\n/.venv\n");
+    write_ts_experimental_fixture(&workspace);
+    write_py_experimental_fixture(&workspace);
+    let previous = workspace.commit_all();
+    workspace.write(API, format!("previous = \"{previous}\"\n").as_bytes());
+    workspace
+}
+
+fn write_ts_experimental_fixture(workspace: &Workspace) {
     workspace.write(
         "sdks/typescript/collie/package.json",
         br#"{
@@ -458,7 +465,7 @@ fn a_planted_change_to_a_generated_experimental_type_passes_while_a_stable_type_
     );
     workspace.write(
         "sdks/typescript/collie/src/generated/types.ts",
-        br#"/**
+        br"/**
  * What `run.abort` takes.
  *
  * @experimental
@@ -477,7 +484,7 @@ export interface DaemonHealth {
   /** Whether the daemon is healthy. */
   ok: boolean;
 }
-"#,
+",
     );
     workspace.write(
         "sdks/typescript/collie/src/generated/operations.ts",
@@ -505,6 +512,9 @@ export interface CollieOperationTypes {
         INDEX,
         b"export type { DaemonHealth, RunAbortParams } from \"./generated/types.ts\";\n",
     );
+}
+
+fn write_py_experimental_fixture(workspace: &Workspace) {
     workspace.write(
         "sdks/python/collie/src/goodfetch_collie/__init__.py",
         b"\"\"\"Collie.\"\"\"\n\nfrom goodfetch_collie.generated.models import DaemonHealth, RunAbortParams, RunId\n",
@@ -568,8 +578,11 @@ class SdkHandlerOptions(TypedDict, total=False):
     """Stable plugin kind."""
 "#,
     );
-    let previous = workspace.commit_all();
-    workspace.write(API, format!("previous = \"{previous}\"\n").as_bytes());
+}
+
+#[test]
+fn a_planted_change_to_a_generated_experimental_type_passes_while_a_stable_type_fails() {
+    let workspace = generated_experimental_workspace();
 
     // 1. Plant breaking changes on Experimental generated types, fields, and RootModel:
     //    must pass without any announcement.

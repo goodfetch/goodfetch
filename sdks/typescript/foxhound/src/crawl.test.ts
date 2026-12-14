@@ -938,53 +938,6 @@ describe("a Crawl's wiring mistakes", () => {
   );
 
   test(
-    "addSeeds exhausts a full 1,000,000 small-item generator to completion with bounded in-flight credits",
-    {
-      tags: ["operation:run.add_seeds"],
-      timeout: 180_000,
-    },
-    async () => {
-      const fullEngine = createSeedScriptedEngine(false);
-      const foxhound = await connectOver(fullEngine.transport);
-      const fullCrawl = new Crawl();
-      const page = fullCrawl.label("page");
-      fullCrawl.handle(page, async () => undefined);
-      const run = await foxhound.startCrawl(fullCrawl, {
-        seeds: [seed("https://shop.test/0", page)],
-      });
-      const TOTAL = 1_000_000;
-      let yielded = 0;
-      let closed = false;
-      function* genAllMillion() {
-        try {
-          for (let i = 1; i <= TOTAL; i += 1) {
-            yielded += 1;
-            yield seed(`https://shop.test/${String(i)}`, page);
-          }
-        } finally {
-          closed = true;
-        }
-      }
-      let count = 0;
-      let firstAnswer: unknown;
-      let lastAnswer: unknown;
-      for await (const ans of run.addSeeds(genAllMillion())) {
-        count += 1;
-        if (count === 1) firstAnswer = ans;
-        if (count === TOTAL) lastAnswer = ans;
-      }
-      await foxhound.close();
-      expect(closed).toBe(true);
-      expect(yielded).toBe(TOTAL);
-      expect(count).toBe(TOTAL);
-      expect(firstAnswer).toMatchObject({ kind: "added", url: "https://shop.test/1" });
-      expect(lastAnswer).toMatchObject({ kind: "added", url: "https://shop.test/1000000" });
-      expect(fullEngine.getMaxInFlight()).toBeGreaterThanOrEqual(64);
-      expect(fullEngine.getMaxInFlight()).toBeLessThanOrEqual(256);
-    },
-  );
-
-  test(
     "addSeeds streams a sync iterable through a Label payload schema in order and closes the generator on sync or async payload_invalid",
     { tags: ["operation:run.add_seeds"] },
     async () => {

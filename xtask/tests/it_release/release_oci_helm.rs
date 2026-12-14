@@ -699,10 +699,242 @@ fn smoke_test_shell_installer(product: &str, target: &str) {
     let _ = server.join();
 }
 
+/// Verifies that every external command invocation in a PowerShell installer
+/// (`curl.exe`, `pixz`, `xz`, `tar`) is immediately followed by an explicit
+/// `$LASTEXITCODE` guard, and that fatal downloads and fallback extraction
+/// throw on non-zero exit.
+fn verify_ps1_checks_every_external_command_exit(ps1: &str) -> Result<usize, String> {
+    let lines: Vec<&str> = ps1.lines().map(str::trim).collect();
+    let mut checked_invocations = 0usize;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let is_curl = line.starts_with("& $CurlCmd.Source ");
+        let is_fallback_tar = line.starts_with("tar -xJf ");
+        let is_external = is_curl
+            || is_fallback_tar
+            || line.starts_with("& $PixzCmd.Source ")
+            || line.starts_with("& $XzCmd.Source ")
+            || line.starts_with("tar -xf ");
+        if !is_external {
+            continue;
+        }
+        checked_invocations += 1;
+
+        let mut guard_line = None;
+        for next in lines.iter().skip(idx + 1) {
+            if next.is_empty()
+                || next.starts_with('#')
+                || (next.starts_with('$') && next.contains(" = "))
+            {
+                continue;
+            }
+            guard_line = Some(*next);
+            break;
+        }
+        let Some(guard) = guard_line else {
+            return Err(format!(
+                "line {}: external command {line:?} has no following `$LASTEXITCODE` guard",
+                idx + 1
+            ));
+        };
+        if !(guard.starts_with("if (") && guard.contains("$LASTEXITCODE")) {
+            return Err(format!(
+                "line {}: external command {line:?} is followed by {guard:?} instead of an `if (...$LASTEXITCODE...)` guard",
+                idx + 1
+            ));
+        }
+        if is_curl || is_fallback_tar {
+            let block = lines
+                .iter()
+                .skip(idx + 1)
+                .take(4)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !block.contains("throw ") {
+                return Err(format!(
+                    "line {}: fatal external command {line:?} must throw on non-zero `$LASTEXITCODE`",
+                    idx + 1
+                ));
+            }
+        }
+    }
+    if checked_invocations == 0 {
+        return Err("installer contains no external command invocations".to_owned());
+    }
+    Ok(checked_invocations)
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, contents: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(path, contents).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn run_shell_installer_with_path(
+    product: &str,
+    base_url: &str,
+    install_dir: &Path,
+    path_env: &str,
+) -> std::process::Output {
+    std::process::Command::new("sh")
+        .arg(root().join(format!("install/{product}.sh")))
+        .env("GOODFETCH_RELEASE_BASE", base_url)
+        .env("GOODFETCH_INSTALL_DIR", install_dir)
+        .env("PATH", path_env)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+fn assert_installer_fails_with_stubs(
+    stage: &Path,
+    case: &str,
+    product: &str,
+    base_url: &str,
+    orig_path: &str,
+    stubs: &[(&str, &str)],
+) {
+    let stub_dir = stage.join(format!("stubs-{case}"));
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    for (exe, script) in stubs {
+        write_executable(&stub_dir.join(exe), script);
+    }
+    let install_dir = stage.join(format!("installed-{case}"));
+    let out = run_shell_installer_with_path(
+        product,
+        base_url,
+        &install_dir,
+        &format!("{}:{orig_path}", stub_dir.display()),
+    );
+    assert!(
+        !out.status.success(),
+        "install/{product}.sh must fail on {case}"
+    );
+    assert!(
+        !install_dir.join(format!("goodfetch-{product}")).exists(),
+        "install/{product}.sh must not install binary on {case}"
+    );
+}
+
+#[cfg(unix)]
+fn verify_shell_installer_rejects_failures(product: &str, target: &str) {
+    use std::sync::atomic::Ordering;
+
+    let stage = tempfile::tempdir().unwrap();
+    let bin_name = format!("goodfetch-{product}");
+    let archive_name = format!("{bin_name}-{target}.tar.xz");
+    let (archive_bytes, sums_bytes) =
+        build_installer_archive(stage.path(), &bin_name, &archive_name);
+    let (addr, stop, server) =
+        start_installer_http_server(format!("/{archive_name}"), archive_bytes, sums_bytes);
+    let base_url = format!("http://{addr}");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let real_curl = String::from_utf8(
+        std::process::Command::new("which")
+            .arg("curl")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    // 1. Archive download exits non-zero even after SHA256SUMS succeeds.
+    let fail_archive_curl = format!(
+        "#!/usr/bin/env sh\nfor a in \"$@\"; do case \"$a\" in *\"{archive_name}\") echo 'simulated curl archive failure' >&2; exit 22 ;; esac; done\nexec \"{real_curl}\" \"$@\"\n"
+    );
+    assert_installer_fails_with_stubs(
+        stage.path(),
+        "archive-download-fail",
+        product,
+        &base_url,
+        &orig_path,
+        &[("curl", &fail_archive_curl)],
+    );
+
+    // 2. SHA256SUMS download exits non-zero.
+    assert_installer_fails_with_stubs(
+        stage.path(),
+        "sums-download-fail",
+        product,
+        &base_url,
+        &orig_path,
+        &[(
+            "curl",
+            "#!/usr/bin/env sh\necho 'simulated curl sums failure' >&2\nexit 22\n",
+        )],
+    );
+
+    // 3. Extraction fails (pixz & xz fail; fallback tar exits non-zero).
+    assert_installer_fails_with_stubs(
+        stage.path(),
+        "extract-fail",
+        product,
+        &base_url,
+        &orig_path,
+        &[
+            ("pixz", "#!/usr/bin/env sh\nexit 1\n"),
+            ("xz", "#!/usr/bin/env sh\nexit 1\n"),
+            (
+                "tar",
+                "#!/usr/bin/env sh\necho 'simulated tar failure' >&2\nexit 2\n",
+            ),
+        ],
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
+
+    // 4. Checksum mismatch (corrupted archive bytes against valid SHA256SUMS).
+    let (bad_addr, bad_stop, bad_server) = start_installer_http_server(
+        format!("/{archive_name}"),
+        b"corrupted-archive-bytes".to_vec(),
+        format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  {archive_name}\n"
+        )
+        .into_bytes(),
+    );
+    let install_checksum_fail = stage.path().join("installed-checksum-fail");
+    let out = run_shell_installer_with_path(
+        product,
+        &format!("http://{bad_addr}"),
+        &install_checksum_fail,
+        &orig_path,
+    );
+    assert!(
+        !out.status.success(),
+        "install/{product}.sh must fail on SHA-256 mismatch"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"),
+        "expected checksum mismatch on stderr, got: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!install_checksum_fail.join(&bin_name).exists());
+
+    bad_stop.store(true, Ordering::Relaxed);
+    let _ = bad_server.join();
+}
+
+#[cfg(unix)]
+fn host_linux_musl_target() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64-unknown-linux-musl",
+        "aarch64" => "aarch64-unknown-linux-musl",
+        other => panic!("unexpected test arch {other}"),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompression_fallback() {
-    for product in ["collie", "foxhound"] {
+    let products = ["collie", "foxhound"];
+    for product in products {
         let ps1 = std::fs::read_to_string(root().join(format!("install/{product}.ps1"))).unwrap();
         assert!(
             ps1.contains("--connect-timeout") && ps1.contains("--max-time") && ps1.contains("300"),
@@ -720,10 +952,12 @@ fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompress
             ps1.contains("-T0 --version"),
             "install/{product}.ps1 must probe `xz -T0 --version` before parallel xz extraction"
         );
-        let exit_checks = ps1.matches("$LASTEXITCODE").count();
-        assert!(
-            exit_checks >= 8,
-            "install/{product}.ps1 must check $LASTEXITCODE after curl, pixz, xz, and tar calls (found {exit_checks})"
+        let guarded = verify_ps1_checks_every_external_command_exit(&ps1).unwrap_or_else(|err| {
+            panic!("install/{product}.ps1 failed per-command $LASTEXITCODE check: {err}")
+        });
+        assert_eq!(
+            guarded, 8,
+            "install/{product}.ps1 must guard all 8 external command invocations"
         );
         assert!(
             ps1.contains("if (-not $Extracted)") && ps1.contains("Failed to extract $Archive"),
@@ -731,12 +965,35 @@ fn shell_and_powershell_installers_enforce_curl_timeouts_and_parallel_decompress
         );
     }
 
-    let target = match std::env::consts::ARCH {
-        "x86_64" => "x86_64-unknown-linux-musl",
-        "aarch64" => "aarch64-unknown-linux-musl",
-        other => panic!("unexpected test arch {other}"),
-    };
-    for product in ["collie", "foxhound"] {
+    let target = host_linux_musl_target();
+    for product in products {
         smoke_test_shell_installer(product, target);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shell_installers_exit_nonzero_on_download_checksum_and_extract_failures() {
+    let target = host_linux_musl_target();
+    let products = ["collie", "foxhound"];
+    for product in products {
+        verify_shell_installer_rejects_failures(product, target);
+    }
+}
+
+#[test]
+fn powershell_installer_exit_check_catches_removed_archive_download_guard() {
+    let products = ["collie", "foxhound"];
+    for product in products {
+        let ps1 = std::fs::read_to_string(root().join(format!("install/{product}.ps1"))).unwrap();
+        let archive_guard = "        if ($LASTEXITCODE -ne 0) { throw \"Failed to download $Archive (exit $LASTEXITCODE)\" }\n";
+        assert!(
+            ps1.contains(archive_guard),
+            "install/{product}.ps1 must contain the archive download guard"
+        );
+        let broken = ps1.replacen(archive_guard, "", 1);
+        let err = verify_ps1_checks_every_external_command_exit(&broken)
+            .expect_err("removing archive download $LASTEXITCODE guard must fail verification");
+        assert!(err.contains("$CurlCmd.Source"), "{err}");
     }
 }

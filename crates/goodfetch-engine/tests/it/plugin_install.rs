@@ -232,7 +232,7 @@ pub(crate) fn store(env: &TestEnv) -> PathBuf {
 /// its digest, and its files land in the store, where it resolves, with
 /// nothing of it run and no staging folder left.
 ///
-/// Covers: story:7-5
+/// Covers: `story:7-5`
 #[test]
 fn a_plugin_installs_from_its_registry_for_the_host_platform() {
     let env = TestEnv::new();
@@ -270,7 +270,7 @@ fn a_plugin_installs_from_its_registry_for_the_host_platform() {
 /// A registry that refuses the pull installs nothing, and its refusal is
 /// the named failure `artifact_download_failed` carries.
 ///
-/// Covers: story:7-81
+/// Covers: `story:7-81`
 #[rstest]
 #[case::absent(StatusCode::NOT_FOUND, PullFailure::Absent)]
 #[case::unauthorized(StatusCode::UNAUTHORIZED, PullFailure::Unauthorized(401))]
@@ -299,7 +299,7 @@ fn a_pull_the_registry_refuses_installs_nothing(
 /// Bytes the registry serves that are not the ones their digest pins, the
 /// index's or the bundle's, install nothing.
 ///
-/// Covers: story:7-81
+/// Covers: `story:7-81`
 #[rstest]
 #[case::index(|served: &mut Artifact| served.index.push(b' '))]
 #[case::layer(|served: &mut Artifact| served.layer.push(0))]
@@ -324,7 +324,7 @@ fn bytes_that_are_not_the_pinned_ones_install_nothing(#[case] tamper: fn(&mut Ar
 /// A bundle the unpack refuses, here one holding a FIFO, installs
 /// nothing and leaves no staging folder.
 ///
-/// Covers: story:7-5
+/// Covers: `story:7-5`
 #[test]
 fn a_bundle_the_unpack_refuses_installs_nothing() {
     let env = TestEnv::new();
@@ -345,7 +345,7 @@ fn a_bundle_the_unpack_refuses_installs_nothing() {
 
 /// `egress.offline` refuses the pull before anything connects.
 ///
-/// Covers: setting:egress.offline
+/// Covers: `setting:egress.offline`
 #[test]
 fn offline_refuses_the_pull_before_it_connects() {
     let env = TestEnv::new();

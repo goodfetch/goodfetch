@@ -5,10 +5,6 @@
     clippy::disallowed_methods,
     reason = "tests run on the test Clock (ADR 0059) and read the Audit log's file"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::ffi::OsString;
 use std::sync::Arc;
@@ -165,7 +161,7 @@ fn moved(kind: &str, key: &Value, bundle: &[u8]) -> Value {
 
 /// A Session exported to a passphrase imports with it on the engine it
 /// moved to; each engine's Audit log holds its half, and no value.
-/// Covers: story:4-68
+/// Covers: `story:4-68`
 #[test]
 fn an_export_to_a_passphrase_and_its_import_are_each_recorded() {
     let from = TestEnv::new();
@@ -241,7 +237,7 @@ fn an_export_to_a_passphrase_and_its_import_are_each_recorded() {
 
 /// An export to a public key resolves no Secret, records the key, and
 /// imports with the key's identity.
-/// Covers: story:4-68
+/// Covers: `story:4-68`
 #[test]
 fn an_export_to_a_public_key_is_recorded_with_the_key() {
     let env = TestEnv::new();
@@ -293,7 +289,7 @@ fn an_export_to_a_public_key_is_recorded_with_the_key() {
 
 /// An import whose key opens nothing or gives no value imports nothing: the
 /// Audit log holds the reference's use alone, if it gave a value.
-/// Covers: story:4-68, error:session_export_open_failed, error:secret_unavailable
+/// Covers: `story:4-68`, `error:session_export_open_failed`, `error:secret_unavailable`
 #[rstest]
 #[case::a_wrong_passphrase(
     "env:WRONG_PASSPHRASE",
@@ -345,7 +341,7 @@ fn an_import_that_fails_names_its_reference_and_records_no_import(
 
 /// A move the Audit log refuses to record gives its caller nothing: no
 /// bundle of an export, no Session of an import.
-/// Covers: story:4-68
+/// Covers: `story:4-68`
 #[rstest]
 #[case::export("session_exported", "the session export cannot be recorded")]
 #[case::import("session_imported", "the session import cannot be recorded")]

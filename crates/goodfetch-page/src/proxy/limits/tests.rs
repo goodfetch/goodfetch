@@ -138,7 +138,7 @@ fn at(milliseconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_hours(491_001) + Duration::from_millis(milliseconds)
 }
 
-/// Covers: story:5-90, setting:politeness.proxy.concurrency
+/// Covers: `story:5-90`, `setting:politeness.proxy.concurrency`
 #[test]
 fn a_stricter_run_waits_while_a_looser_one_goes_up_to_its_own_cap_through_one_proxy() {
     let file = file();
@@ -160,7 +160,7 @@ fn a_stricter_run_waits_while_a_looser_one_goes_up_to_its_own_cap_through_one_pr
 /// navigation through it would wait forever: it is refused, and 1 is the
 /// least it takes.
 ///
-/// Covers: story:5-90, setting:politeness.proxy.concurrency
+/// Covers: `story:5-90`, `setting:politeness.proxy.concurrency`
 #[test]
 fn a_proxy_concurrency_of_0_is_refused() {
     assert_eq!(
@@ -172,7 +172,7 @@ fn a_proxy_concurrency_of_0_is_refused() {
     );
 }
 
-/// Covers: story:5-90, setting:politeness.proxy.rate
+/// Covers: `story:5-90`, `setting:politeness.proxy.rate`
 #[test]
 fn a_run_starts_through_a_proxy_only_once_its_interval_passed_since_any_runs_last_start() {
     let file = file();
@@ -194,7 +194,7 @@ fn a_run_starts_through_a_proxy_only_once_its_interval_passed_since_any_runs_las
     );
 }
 
-/// Covers: story:5-90
+/// Covers: `story:5-90`
 #[rstest]
 #[case::from_the_count_in_flight(&[3], 2)]
 #[case::from_the_ceiling_it_left(&[3, 1], 1)]
@@ -220,7 +220,7 @@ fn a_refusal_by_the_proxy_itself_halves_its_ceiling_for_every_run(
     );
 }
 
-/// Covers: story:5-90
+/// Covers: `story:5-90`
 #[test]
 fn a_ceiling_grows_back_by_one_with_each_success_after_a_quiet_period() {
     let file = file();
@@ -250,7 +250,7 @@ fn a_ceiling_grows_back_by_one_with_each_success_after_a_quiet_period() {
 /// with fewer in flight than the ceiling teaches nothing, so the ceiling
 /// never grows past what was tried.
 ///
-/// Covers: story:5-90
+/// Covers: `story:5-90`
 #[test]
 fn a_ceiling_that_does_not_bind_grows_no_further() {
     let file = file();
@@ -276,7 +276,7 @@ fn a_ceiling_that_does_not_bind_grows_no_further() {
 /// A refusal halves the ceiling from what was in flight when it came, when
 /// that is below the ceiling: the proxy refused that many, not the ceiling.
 ///
-/// Covers: story:5-90
+/// Covers: `story:5-90`
 #[test]
 fn a_refusal_halves_from_the_count_in_flight_when_it_is_below_the_ceiling() {
     let file = file();
@@ -297,7 +297,7 @@ fn a_refusal_halves_from_the_count_in_flight_when_it_is_below_the_ceiling() {
     );
 }
 
-/// Covers: story:5-90
+/// Covers: `story:5-90`
 #[test]
 fn a_request_that_ended_well_leaves_an_unlearned_proxy_without_a_ceiling() {
     let file = file();
@@ -318,7 +318,7 @@ fn a_request_that_ended_well_leaves_an_unlearned_proxy_without_a_ceiling() {
 /// request holds ends once the Run is cancelled, with no Permit, so its end
 /// never waits for another Run's request.
 ///
-/// Covers: story:5-90
+/// Covers: `story:5-90`
 #[tokio::test(start_paused = true)]
 async fn a_wait_for_room_through_a_proxy_ends_once_its_run_is_cancelled() {
     let owner = TaskOwner::root(BlockingPolicy::Inline);

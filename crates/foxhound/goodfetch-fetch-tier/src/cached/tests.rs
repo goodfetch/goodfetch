@@ -209,7 +209,7 @@ fn header<'a>(headers: &'a crate::headers::Headers, name: &str) -> Option<&'a st
 
 /// A fresh response is served with no request: the site receives the
 /// first request alone, and the second fetch gets its body.
-/// Covers: story:6-37, setting:cache.mode
+/// Covers: `story:6-37`, `setting:cache.mode`
 #[tokio::test(start_paused = true)]
 async fn a_fresh_response_is_served_with_no_request() {
     let site = Site::answering(vec![minute(b"<p>first</p>")]);
@@ -230,7 +230,7 @@ async fn a_fresh_response_is_served_with_no_request() {
 
 /// A stale response is revalidated with `If-None-Match` and
 /// `If-Modified-Since`, and the site's 304 serves the stored body.
-/// Covers: story:6-37
+/// Covers: `story:6-37`
 #[tokio::test(start_paused = true)]
 async fn a_stale_response_is_revalidated_and_a_304_serves_its_stored_body() {
     let site = Site::answering(vec![
@@ -267,7 +267,7 @@ async fn a_stale_response_is_revalidated_and_a_304_serves_its_stored_body() {
 /// A `Vary: Cookie` response is keyed on the cookie: a request carrying a
 /// cookie is sent to the site, never answered with the response stored
 /// for the request with none, which is served again to a request with none.
-/// Covers: story:6-37
+/// Covers: `story:6-37`
 #[tokio::test(start_paused = true)]
 async fn a_response_varying_on_cookie_is_keyed_on_it() {
     let varying = |body| {
@@ -299,7 +299,7 @@ async fn a_response_varying_on_cookie_is_keyed_on_it() {
 /// A page a pool Session fetched with its cookie is served to it again
 /// with no request, never to another Session of the Run nor to the Run's
 /// own transport, and no longer to it once it retired.
-/// Covers: story:6-39
+/// Covers: `story:6-39`
 #[tokio::test(start_paused = true)]
 async fn a_sessions_logged_in_page_is_its_own_until_it_retires() {
     let site = Site::answering(vec![
@@ -351,7 +351,7 @@ async fn a_sessions_logged_in_page_is_its_own_until_it_retires() {
 
 /// A body cut before its end is never stored: the next fetch of the page
 /// goes to the site.
-/// Covers: story:6-37, story:5-126
+/// Covers: `story:6-37`, `story:5-126`
 #[tokio::test(start_paused = true)]
 async fn a_cut_body_is_not_stored() {
     let site = Site::answering(vec![
@@ -374,7 +374,7 @@ async fn a_cut_body_is_not_stored() {
 /// A compressed body whose transfer ended whole while its gzip stream broke
 /// off early fails with `response_truncated` and is never stored in the
 /// Response cache: the next fetch reaches the site (ADR 0118; pitfall H15).
-/// Covers: story:5-126
+/// Covers: `story:5-126`
 #[tokio::test(start_paused = true)]
 async fn a_cut_compressed_body_in_a_whole_transfer_is_not_stored() {
     // Valid gzip header followed by the first bytes of a deflate stream,
@@ -406,7 +406,7 @@ async fn a_cut_compressed_body_in_a_whole_transfer_is_not_stored() {
 
 /// A Run whose source only sends, `cache.mode: off`, gets no cached
 /// transport: its hops leave on its own transport alone.
-/// Covers: story:6-38, setting:cache.mode
+/// Covers: `story:6-38`, `setting:cache.mode`
 #[tokio::test(start_paused = true)]
 async fn a_run_with_the_cache_off_gets_no_cached_transport() {
     let caching = Caching::of(
@@ -451,7 +451,7 @@ const REPLAY_WARC: &str = concat!(
     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<p>cut\r\n\r\n",
 );
 
-/// Covers: story:6-52, story:6-53
+/// Covers: `story:6-52`, `story:6-53`
 #[tokio::test(start_paused = true)]
 async fn a_replaying_http_tier_answers_recorded_fails_missing_and_truncates_cut() {
     use goodfetch_engine::mask::Masks;
@@ -586,7 +586,7 @@ fn recording_test_answers() -> Vec<Answer> {
 
 /// An HTTP tier in `mode: "record"` records both whole and cut responses,
 /// reads no cache entry while still storing into the cache (ADR 0105, #800).
-/// Covers: story:6-55, story:6-57
+/// Covers: `story:6-55`, `story:6-57`
 #[tokio::test]
 async fn a_recording_http_tier_captures_whole_and_cut_responses_and_bypasses_cache_read() {
     use goodfetch_engine::response_cache::Capture;
@@ -694,7 +694,7 @@ async fn a_recording_http_tier_captures_whole_and_cut_responses_and_bypasses_cac
 /// Response cache, and a deferred store discarded after a Block cause or
 /// failed Page check never enters the cache while a committed one is served
 /// (ADRs 0006, 0046; issue 795).
-/// Covers: story:6-40
+/// Covers: `story:6-40`
 #[tokio::test]
 async fn custom_tls_and_discarded_deferred_stores_never_enter_the_cache() {
     use super::{DeferredStores, over_deferred};
@@ -811,7 +811,7 @@ async fn custom_tls_and_discarded_deferred_stores_never_enter_the_cache() {
 
 /// On the HTTP tier, a request carrying a resolved secret in its headers is
 /// never stored in the Response cache (ADRs 0016 and 0046; issue 795).
-/// Covers: story:6-40
+/// Covers: `story:6-40`
 #[tokio::test]
 async fn an_http_request_carrying_a_resolved_secret_is_never_stored() {
     use goodfetch_engine::mask::{Masks, Reach, Redaction};

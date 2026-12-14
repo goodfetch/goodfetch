@@ -166,7 +166,7 @@ fn write_user_configuration(env: &TestEnv, body: &str) {
 /// and sends a fresh one after the Saved identity is replaced with newer
 /// cookies (ADR 0056).
 ///
-/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+/// Covers: `story:11-273`, `setting:saved_identity.cookie_expiry_window`
 #[test]
 fn daemon_sends_one_identity_cookie_expiry_notification_at_expiry_minus_window_and_deduplicates() {
     let env = TestEnv::new();
@@ -273,7 +273,7 @@ fn daemon_sends_one_identity_cookie_expiry_notification_at_expiry_minus_window_a
 /// Setting `saved_identity.cookie_expiry_window` in user configuration widens
 /// or narrows when the Daemon emits `identity_cookie_expiry` (ADR 0056).
 ///
-/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+/// Covers: `story:11-273`, `setting:saved_identity.cookie_expiry_window`
 #[rstest]
 #[case::wide_window(604_800_000, 5 * DAY, 1)]
 #[case::narrow_window(86_400_000, 2 * DAY, 0)]
@@ -326,7 +326,7 @@ fn saved_identity_cookie_expiry_window_setting_changes_when_daemon_notifies(
 /// In a Daemon group, a non-lead Group member does not run cookie-expiry
 /// timers or send `identity_cookie_expiry` Notifications (ADR 0056).
 ///
-/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+/// Covers: `story:11-273`, `setting:saved_identity.cookie_expiry_window`
 #[test]
 fn non_lead_daemon_group_member_does_not_send_cookie_expiry_notifications() {
     let env = TestEnv::new();
@@ -360,7 +360,7 @@ fn non_lead_daemon_group_member_does_not_send_cookie_expiry_notifications() {
 /// contract for maximum-length Saved identity names without truncating the
 /// expiry timestamp or colliding on shared prefixes or punctuation.
 ///
-/// Covers: story:11-273
+/// Covers: `story:11-273`
 #[test]
 fn cookie_expiry_event_id_preserves_uniqueness_for_long_names_and_punctuation() {
     let now = SystemTime::UNIX_EPOCH + 1_750_000_000 * Duration::from_secs(1);
@@ -461,7 +461,7 @@ fn mark_identity_notified(env: &TestEnv, name: &str, earliest_expiry: SystemTime
 /// An Attached engine logs the run-start cookie-expiry warning even when a
 /// Daemon has already recorded that expiry as notified (ADR 0056).
 ///
-/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+/// Covers: `story:11-273`, `setting:saved_identity.cookie_expiry_window`
 #[test]
 fn attached_run_start_warns_even_after_daemon_marked_cookie_expiry_notified() {
     let env = TestEnv::new();
@@ -507,7 +507,7 @@ fn attached_run_start_warns_even_after_daemon_marked_cookie_expiry_notified() {
 /// suppresses Attached run-start warnings for Saved identities outside the
 /// configured window (ADR 0056).
 ///
-/// Covers: story:11-273, setting:saved_identity.cookie_expiry_window
+/// Covers: `story:11-273`, `setting:saved_identity.cookie_expiry_window`
 #[test]
 fn attached_run_start_respects_configured_cookie_expiry_window() {
     let env = TestEnv::new();
@@ -552,7 +552,7 @@ fn attached_run_start_respects_configured_cookie_expiry_window() {
 /// by another process (separate `SavedIdentityStore` handle) on its bounded
 /// rescan interval.
 ///
-/// Covers: story:11-273
+/// Covers: `story:11-273`
 #[test]
 fn idle_daemon_picks_up_cross_process_saved_identity_write() {
     let env = TestEnv::new();

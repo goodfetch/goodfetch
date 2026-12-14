@@ -63,7 +63,6 @@ describe("a code-free crawl on an Attached engine", { tags: ["browser"] }, () =>
     { tags: ["attached", "story:11-1069", "operation:crawl.start", "operation:dataset.page"] },
     async ({ env, provingGround }) => {
       const start = await taskStartUrl(provingGround, "catalog/1");
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
 
       const run = await foxhound.startCrawl(catalog, { seeds: [{ url: start, label: "listing" }] });

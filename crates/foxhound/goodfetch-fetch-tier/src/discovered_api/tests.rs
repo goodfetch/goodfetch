@@ -1,8 +1,4 @@
-//! Covers: story:5-119
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:5-119`
 
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_page::page_value::{ObservedResponse, ResponseObserver};
@@ -284,7 +280,7 @@ fn keeps_the_answer(depth: usize, limit: u64) -> bool {
 /// levels too, where the parser alone gave up, and a call past the depth is
 /// kept without its answer, for its replay to refuse.
 ///
-/// Covers: setting:network.max_json_depth
+/// Covers: `setting:network.max_json_depth`
 #[rstest]
 #[case::within_the_default(128, 128, true)]
 #[case::past_the_default(129, 128, false)]
@@ -399,7 +395,7 @@ fn can_end_on_failure_holds_only_after_the_first_call_of_a_page_number_series() 
 /// and `+` characters of every unchanged or document-mapped query parameter
 /// (`%20` never becomes `+`, `%2f` stays `%2f`, `%7e` stays `%7e`, ADR 0120).
 ///
-/// Covers: story:6-211
+/// Covers: `story:6-211`
 #[test]
 fn replayed_queries_keep_percent_encoding_and_plus_unchanged() {
     let numbered = [
@@ -480,7 +476,7 @@ fn replayed_queries_keep_percent_encoding_and_plus_unchanged() {
 /// untouched parameters, and protect `own_query` when the document carries the
 /// same parameter name.
 ///
-/// Covers: story:6-211
+/// Covers: `story:6-211`
 #[test]
 fn encoded_and_plus_pagination_and_cursor_parameter_names_replay_cleanly() {
     // 1. Percent-encoded page-number param name (`page%5Bnumber%5D`), with
@@ -586,7 +582,7 @@ fn encoded_and_plus_pagination_and_cursor_parameter_names_replay_cleanly() {
 /// recognizes the matching parameters and substitutes the next document's raw
 /// encoded values untouched (ADR 0120).
 ///
-/// Covers: story:6-211
+/// Covers: `story:6-211`
 #[test]
 fn url_search_params_encoding_differences_still_map_document_parameters() {
     let calls = [

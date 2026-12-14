@@ -77,7 +77,7 @@ async fn progress_matching(
 /// and incrementing attempt numbers (never a `duplicate`), and runs a full
 /// month (30 daily revisits) in seconds on the paused clock.
 ///
-/// Covers: row:RT-12, row:RT-46, setting:crawl.continuous.enabled, setting:revisit.policy, operation:run.progress, operation:run.finish
+/// Covers: `row:RT-12`, `row:RT-46`, `setting:crawl.continuous.enabled`, `setting:revisit.policy`, `operation:run.progress`, `operation:run.finish`
 #[test]
 fn a_continuous_crawl_revisits_for_a_month_keeping_id_and_reporting_next_due_at() {
     let env = TestEnv::new();
@@ -175,7 +175,7 @@ fn a_continuous_crawl_revisits_for_a_month_keeping_id_and_reporting_next_due_at(
 /// `run.finish` schedules no more revisits, finishes first visits still
 /// waiting, and ends the Run `finished`; idle time counts toward `timeout.run`.
 ///
-/// Covers: row:RT-12, row:RT-46, setting:crawl.continuous.enabled, setting:timeout.run
+/// Covers: `row:RT-12`, `row:RT-46`, `setting:crawl.continuous.enabled`, `setting:timeout.run`
 #[test]
 fn a_continuous_crawls_idle_time_counts_toward_run_timeout() {
     let env = TestEnv::new();
@@ -224,7 +224,7 @@ fn a_continuous_crawls_idle_time_counts_toward_run_timeout() {
 /// Completeness reads whether each URL has ever been visited: a URL that
 /// succeeded on its first visit and failed on a later revisit stays `complete`.
 ///
-/// Covers: row:RT-46, setting:crawl.continuous.enabled, setting:revisit.policy
+/// Covers: `row:RT-46`, `setting:crawl.continuous.enabled`, `setting:revisit.policy`
 #[test]
 fn a_later_failed_revisit_does_not_take_back_coverage() {
     let env = TestEnv::new();
@@ -297,7 +297,7 @@ fn a_later_failed_revisit_does_not_take_back_coverage() {
 /// `revisits`, and a Continuous crawl at `run_state.memory.budget: 0` reads
 /// due windows from `revisits` and `run.discard` removes the run file.
 ///
-/// Covers: row:RT-46, setting:crawl.continuous.enabled, setting:revisit.policy, operation:config.explain, operation:run.discard
+/// Covers: `row:RT-46`, `setting:crawl.continuous.enabled`, `setting:revisit.policy`, `operation:config.explain`, `operation:run.discard`
 #[test]
 fn batch_accepts_revisit_policy_marked_inactive_and_spilled_continuous_uses_revisits_table() {
     let env = TestEnv::new();
@@ -474,7 +474,7 @@ fn engine_with_site(site: std::sync::Arc<ScriptedSite>) -> goodfetch_engine::Eng
 /// `run.failed_requests` and `run.retry_failed` unchanged; a changed 200
 /// runs the handler with 1 single Page analysis parse (ADR 0118, ADR 0139, ADR 0140).
 ///
-/// Covers: row:CO-31, setting:revisit.change_check, setting:revisit.on_unchanged, operation:run.failed_requests, operation:run.retry_failed
+/// Covers: `row:CO-31`, `setting:revisit.change_check`, `setting:revisit.on_unchanged`, `operation:run.failed_requests`, `operation:run.retry_failed`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end Continuous crawl 304/change test scenario"
@@ -678,7 +678,7 @@ fn conditional_get_304_ends_unchanged_with_zero_parses_and_change_runs_handler()
 /// `signature`, `none`), `revisit.on_unchanged` (`skip`, `handler`), and
 /// `config.explain` yielding on a batch crawl (ADR 0139).
 ///
-/// Covers: setting:revisit.change_check, setting:revisit.on_unchanged, operation:config.explain
+/// Covers: `setting:revisit.change_check`, `setting:revisit.on_unchanged`, `operation:config.explain`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end test covering all revisit.change_check and revisit.on_unchanged modes"
@@ -830,7 +830,7 @@ fn revisit_change_check_and_on_unchanged_modes() {
 /// `revisit.change_check` says (sending no validators), and the Run report
 /// notes it with `revisit_browser_signature` (ADR 0139).
 ///
-/// Covers: setting:revisit.change_check, setting:revisit.on_unchanged
+/// Covers: `setting:revisit.change_check`, `setting:revisit.on_unchanged`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end resume test for browser-tier signature fallback and report warning"
@@ -1348,7 +1348,7 @@ fn engine_with_rules(rules: std::sync::Arc<SwitchableRules>) -> goodfetch_engine
 /// change tracking reports the crossing, and records the version, date and
 /// switch in its Run report (ADR 0047, ADR 0139, #1873).
 ///
-/// Covers: setting:clean_up.follow_latest, setting:crawl.continuous.enabled
+/// Covers: `setting:clean_up.follow_latest`, `setting:crawl.continuous.enabled`
 #[test]
 fn a_continuous_crawl_adopts_new_clean_up_rules_at_its_next_safe_point_and_reports_version_date_and_crossing()
  {
@@ -1458,7 +1458,7 @@ fn a_continuous_crawl_adopts_new_clean_up_rules_at_its_next_safe_point_and_repor
 /// `clean_up.follow_latest: false` keeps the Clean-up rules pinned for the
 /// Continuous crawl's whole life (ADR 0047, #1873).
 ///
-/// Covers: setting:clean_up.follow_latest
+/// Covers: `setting:clean_up.follow_latest`
 #[test]
 fn clean_up_follow_latest_false_keeps_rules_pinned_in_a_continuous_crawl() {
     let env = TestEnv::new();
@@ -1562,7 +1562,7 @@ fn clean_up_follow_latest_false_keeps_rules_pinned_in_a_continuous_crawl() {
 
 /// `clean_up.follow_latest` is off by default in a batch crawl (#1873).
 ///
-/// Covers: setting:clean_up.follow_latest
+/// Covers: `setting:clean_up.follow_latest`
 #[test]
 fn clean_up_follow_latest_is_off_by_default_in_a_batch_crawl() {
     let env = TestEnv::new();
@@ -1617,7 +1617,7 @@ fn clean_up_follow_latest_is_off_by_default_in_a_batch_crawl() {
 /// `run.failed_requests` as its latest outcome, and is due again after
 /// `revisit.on_error` (a Label setting, 2 h default; inactive on batch crawls).
 ///
-/// Covers: setting:revisit.on_error, setting:revisit.gone_after, operation:run.failed_requests, operation:config.explain
+/// Covers: `setting:revisit.on_error`, `setting:revisit.gone_after`, `operation:run.failed_requests`, `operation:config.explain`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1820,7 +1820,7 @@ fn revisit_on_error_reschedules_failed_revisit_and_keeps_coverage() {
 /// `gone` (`OutcomeKind::Gone`, `Ending::Gone`), runs no handler, is never due
 /// again, and no longer counts as overdue (#1843).
 ///
-/// Covers: setting:revisit.gone_after, setting:revisit.on_error, operation:run.outcomes, operation:run.failed_requests
+/// Covers: `setting:revisit.gone_after`, `setting:revisit.on_error`, `operation:run.outcomes`, `operation:run.failed_requests`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -2063,7 +2063,7 @@ fn revisit_gone_after_ends_dead_url_gone_and_stops_revisiting() {
 /// `(0, 1]`, and `target_freshness` outside `(0, 1)` with `setting_invalid`
 /// (ADR 0139; issue 1845).
 ///
-/// Covers: setting:revisit.policy, setting:crawl.continuous.enabled
+/// Covers: `setting:revisit.policy`, `setting:crawl.continuous.enabled`
 #[test]
 fn revisit_policy_defaults_to_adaptive_and_rejects_invalid_settings() {
     let env = TestEnv::new();
@@ -2153,7 +2153,7 @@ fn revisit_policy_defaults_to_adaptive_and_rejects_invalid_settings() {
 /// to `min` and list them in the Run report's `revisits_at_min` (ADR 0139;
 /// issue 1845).
 ///
-/// Covers: setting:revisit.policy, setting:crawl.continuous.enabled
+/// Covers: `setting:revisit.policy`, `setting:crawl.continuous.enabled`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end Continuous crawl test exercises adaptive and estimated policies and verifies Run report"
@@ -2284,7 +2284,7 @@ fn adaptive_and_estimated_policies_list_fast_urls_in_run_report() {
 /// by default (winning over `revisit.policy`), and each can be switched off
 /// individually under `revisit.site_hints.*` (ADR 0139; issue 1849).
 ///
-/// Covers: setting:revisit.site_hints.cache_control, setting:revisit.site_hints.expires, setting:revisit.site_hints.retry_after
+/// Covers: `setting:revisit.site_hints.cache_control`, `setting:revisit.site_hints.expires`, `setting:revisit.site_hints.retry_after`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end Continuous crawl test exercises all three HTTP caching headers and per-header switches"
@@ -2418,7 +2418,7 @@ fn site_caching_headers_are_floors_by_default_and_switchable_individually() {
 /// `revisit.site_hints.changefreq` / `priority` are off by default and set
 /// the initial revisit interval when on (ADR 0139; issue 1852).
 ///
-/// Covers: setting:crawl.sitemap.read_lastmod, setting:crawl.sitemap.revisit, setting:crawl.sitemap.news_revisit, setting:crawl.continuous.max_entry_age, setting:revisit.site_hints.changefreq, setting:revisit.site_hints.priority
+/// Covers: `setting:crawl.sitemap.read_lastmod`, `setting:crawl.sitemap.revisit`, `setting:crawl.sitemap.news_revisit`, `setting:crawl.continuous.max_entry_age`, `setting:revisit.site_hints.changefreq`, `setting:revisit.site_hints.priority`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end Continuous crawl test exercises standing news sitemap re-reads, max_entry_age, and changefreq/priority switches"
@@ -2642,7 +2642,7 @@ fn continuous_crawl_rereads_sitemaps_as_standing_sources_and_honors_changefreq()
 /// the end's `run.report` carries `freshness` on a Continuous crawl, and
 /// `run.report` on a batch Run keeps its shape (no `freshness`) and waits
 /// for the Run to end.
-/// Covers: operation:run.report_so_far, error:run_not_continuous
+/// Covers: `operation:run.report_so_far`, `error:run_not_continuous`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -2885,7 +2885,7 @@ fn report_so_far_answers_live_continuous_crawl_with_freshness_and_refuses_batch(
 /// - `crawl.continuous.forget_after` forgets an identity not seen for that long,
 ///   so adding its URL again admits it as new instead of `duplicate`.
 ///
-/// Covers: setting:crawl.continuous.retention, setting:crawl.continuous.merged_kept, setting:crawl.continuous.forget_after
+/// Covers: `setting:crawl.continuous.retention`, `setting:crawl.continuous.merged_kept`, `setting:crawl.continuous.forget_after`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -3145,7 +3145,7 @@ fn continuous_growth_no_sink_warning_latest_outcomes_and_forget_after() {
 /// `news:publication_date` direct bring-forward + false-claim counting, and
 /// `config.explain` yielding on batch crawls (issue 1855, ADR 0139, spec #1836).
 ///
-/// Covers: setting:revisit.site_hints.lastmod, setting:crawl.sitemap.lastmod_trust.min_claims, setting:crawl.sitemap.lastmod_trust.min_precision, setting:crawl.sitemap.lastmod_trust.window
+/// Covers: `setting:revisit.site_hints.lastmod`, `setting:crawl.sitemap.lastmod_trust.min_claims`, `setting:crawl.sitemap.lastmod_trust.min_precision`, `setting:crawl.sitemap.lastmod_trust.window`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -3464,7 +3464,7 @@ fn lastmod_trust_honest_half_right_stamped_and_news_claims() {
 /// forward when a feed entry's update date is later than `last_fetched_at`
 /// (ADR 0139; issue 1857).
 ///
-/// Covers: setting:crawl.syndication.revisit, setting:crawl.syndication.discover, setting:revisit.site_hints.ttl, setting:revisit.site_hints.sy_update_period
+/// Covers: `setting:crawl.syndication.revisit`, `setting:crawl.syndication.discover`, `setting:revisit.site_hints.ttl`, `setting:revisit.site_hints.sy_update_period`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end continuous crawl test covering feed discovery, entry_rate, ttl floor, update date bring-forward, and batch yields_to"
@@ -3786,7 +3786,7 @@ fn continuous_crawl_discovers_feeds_reads_by_entry_rate_and_brings_revisits_forw
 /// reject unknown preset names with `setting_invalid`, and each template Recipe
 /// under `recipes/` validates and runs end to end (issue 1875, ADR 0139).
 ///
-/// Covers: setting:crawl.continuous.preset, operation:config.explain
+/// Covers: `setting:crawl.continuous.preset`, `operation:config.explain`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -3947,7 +3947,7 @@ fn continuous_presets_and_template_recipes_run_end_to_end() {
 /// `X-Hub-Signature` with 2xx + warning, rejects unsigned deliveries, and
 /// brings the source's next read forward on a valid push (issue 1880).
 ///
-/// Covers: row:CO-102, setting:crawl.syndication.websub.mode, setting:crawl.syndication.websub.poll_factor, setting:http_listener.public_url, error:websub_listener_required, operation:config.explain
+/// Covers: `row:CO-102`, `setting:crawl.syndication.websub.mode`, `setting:crawl.syndication.websub.poll_factor`, `setting:http_listener.public_url`, `error:websub_listener_required`, `operation:config.explain`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -4291,7 +4291,7 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
 /// (the default), the Sink is marked `failed` while the Run keeps going
 /// (ADR 0139; issue 1864).
 ///
-/// Covers: setting:sink.reprobe_interval, setting:sink.files.rotate_size, setting:sink.files.rotate_after
+/// Covers: `setting:sink.reprobe_interval`, `setting:sink.files.rotate_size`, `setting:sink.files.rotate_after`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end Continuous crawl test verifies 24h default reprobe with stop, custom reprobe with continue, and batch config.explain yielding"
@@ -4924,7 +4924,7 @@ fn continuous_revisit_skipped_blocked_and_failing_source_do_not_tight_loop() {
 }
 
 /// Regression for D5, D9.2, and D15: under `run_state.memory.budget: 0` (spilled),
-/// a verified WebSub push still brings a source forward from SQLite, a verified
+/// a verified `WebSub` push still brings a source forward from SQLite, a verified
 /// subscription multiplies the source's poll interval by `poll_factor` (12x),
 /// the idle crawl wakes before expiry to send a renewal POST, and an unrenewed
 /// lapsed lease emits `websub_lease_lapsed` and restores normal polling.

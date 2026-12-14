@@ -86,7 +86,7 @@ proptest! {
 
     /// The entries after the last old one stay as they were, behind the
     /// anchor, and the pruning record follows them.
-    /// Covers: story:4-72, setting:audit.retention
+    /// Covers: `story:4-72`, `setting:audit.retention`
     #[test]
     fn pruning_leaves_an_anchor_then_the_newer_entries_as_they_were((old, new) in old_and_new()) {
         let env = TestEnv::in_memory();
@@ -135,7 +135,7 @@ proptest! {
 
     /// The positive control: a pruned log verifies intact from its anchor,
     /// in the store and in its export.
-    /// Covers: story:4-72, setting:audit.retention
+    /// Covers: `story:4-72`, `setting:audit.retention`
     #[test]
     fn a_pruned_log_verifies_intact_from_its_anchor((old, new) in old_and_new()) {
         let env = TestEnv::in_memory();
@@ -151,7 +151,7 @@ proptest! {
         );
     }
 
-    /// Covers: story:4-72
+    /// Covers: `story:4-72`
     #[test]
     fn an_edited_entry_after_the_anchor_is_reported_at_its_sequence((old, new) in old_and_new()) {
         let env = TestEnv::in_memory();
@@ -171,7 +171,7 @@ proptest! {
 
     /// An anchor whose text was rewritten, as its time, no longer matches
     /// the pruning record that names it.
-    /// Covers: story:4-72
+    /// Covers: `story:4-72`
     #[test]
     fn an_edited_anchor_is_reported_at_its_sequence((old, new) in old_and_new()) {
         let env = TestEnv::in_memory();
@@ -191,7 +191,7 @@ proptest! {
     /// An anchor moved past an entry, as one who deletes the oldest kept
     /// entry would leave it, is reported at its new place: the pruning
     /// record names the anchor it left.
-    /// Covers: story:4-72
+    /// Covers: `story:4-72`
     #[test]
     fn an_anchor_moved_past_an_entry_is_reported_at_its_sequence((old, new) in old_and_new()) {
         let env = TestEnv::in_memory();
@@ -220,7 +220,7 @@ proptest! {
 
     /// An anchor whose hash was rewritten breaks the chain at the entry
     /// after it.
-    /// Covers: story:4-72
+    /// Covers: `story:4-72`
     #[test]
     fn an_anchor_with_another_hash_is_reported((old, new) in old_and_new()) {
         let env = TestEnv::in_memory();
@@ -240,7 +240,7 @@ proptest! {
 }
 
 /// An edited anchor shows in an export as in the store.
-/// Covers: story:4-72
+/// Covers: `story:4-72`
 #[tokio::test]
 async fn an_edited_anchor_in_an_export_is_reported_at_its_sequence() {
     let env = TestEnv::in_memory();
@@ -252,7 +252,7 @@ async fn an_edited_anchor_in_an_export_is_reported_at_its_sequence() {
     assert_eq!(verify_exported(&joined(&lines)), broken(4, 2));
 }
 
-/// Covers: story:4-72, setting:audit.retention
+/// Covers: `story:4-72`, `setting:audit.retention`
 #[tokio::test]
 async fn a_log_with_nothing_older_than_its_retention_is_not_pruned() {
     let env = TestEnv::in_memory();
@@ -266,7 +266,7 @@ async fn a_log_with_nothing_older_than_its_retention_is_not_pruned() {
 
 /// A second pruning replaces the first's anchor, and the log still
 /// verifies from the new one.
-/// Covers: story:4-72, setting:audit.retention
+/// Covers: `story:4-72`, `setting:audit.retention`
 #[tokio::test]
 async fn a_second_pruning_moves_the_anchor_and_the_log_verifies_from_it() {
     let env = TestEnv::in_memory();
@@ -347,7 +347,7 @@ fn listed(entries: &[(u64, &str)]) -> Vec<(u64, String)> {
 /// record, the log verifying intact from its anchor; a tail cut off after
 /// the day's pass is still reported, at the anchor only the cut-off
 /// pruning record named.
-/// Covers: story:4-72, setting:audit.retention
+/// Covers: `story:4-72`, `setting:audit.retention`
 #[test]
 fn the_log_prunes_as_the_engine_starts_then_once_a_day_never_at_an_append() {
     let env = TestEnv::in_memory();
@@ -424,7 +424,7 @@ fn the_log_prunes_as_the_engine_starts_then_once_a_day_never_at_an_append() {
 /// Settings files the machine's layers cannot be read from say nothing of
 /// the log: a pass under them prunes nothing, entries older than any
 /// retention included, and the next append is recorded.
-/// Covers: story:4-72, setting:audit.retention
+/// Covers: `story:4-72`, `setting:audit.retention`
 #[rstest::rstest]
 #[case::a_typo_in_user_configuration(None, "version = \"0.1\"\n\n[settings\n")]
 #[case::a_lock_on_a_key_user_configuration_sets(
@@ -474,7 +474,7 @@ fn a_pass_under_settings_that_cannot_be_read_prunes_nothing(
 /// setting it is not seen by the next day's pass, and the engine's own
 /// write of it, which refreshes the snapshot, is by the pass after
 /// (ADR 0140).
-/// Covers: story:4-72, setting:audit.retention
+/// Covers: `story:4-72`, `setting:audit.retention`
 #[test]
 fn a_pass_prunes_by_the_engines_own_write_of_the_retention_not_by_a_hand_edit() {
     let env = TestEnv::in_memory();

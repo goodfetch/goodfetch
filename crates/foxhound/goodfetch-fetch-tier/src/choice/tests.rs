@@ -1,8 +1,4 @@
-//! Covers: story:5-115, story:5-118
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:5-115`, `story:5-118`
 
 use std::collections::BTreeMap;
 
@@ -112,7 +108,7 @@ fn a_labels_tier_forces_its_own_requests_over_the_runs(
 #[case::unknown_extractor(json!({ "content": { "extractor": "readability" } }), "setting_invalid", "content.extractor")]
 #[case::unknown_sender(json!({ "fetch": { "http_from": "proxy" } }), "setting_invalid", "fetch.http_from")]
 #[case::sender_not_text(json!({ "fetch": { "http_from": true } }), "setting_invalid", "fetch.http_from")]
-/// Covers: story:5-137, setting:session.page_check
+/// Covers: `story:5-137`, `setting:session.page_check`
 #[case::no_page_check(
     json!({ "session": { "page_check": { "expected_page": { "kind": "css" } } } }),
     "setting_invalid",
@@ -123,9 +119,9 @@ fn a_labels_tier_forces_its_own_requests_over_the_runs(
     "setting_not_applicable",
     "session.pool.max_size"
 )]
-/// Covers: setting:browser.access_mode
+/// Covers: `setting:browser.access_mode`
 #[case::an_access_mode(json!({ "browser": { "access_mode": "stealth" } }), "setting_not_applicable", "browser.access_mode")]
-/// Covers: setting:stealth.fingerprint_method
+/// Covers: `setting:stealth.fingerprint_method`
 #[case::a_stealth_item(json!({ "stealth": { "fingerprint_method": "engine" } }), "setting_not_applicable", "stealth.fingerprint_method")]
 #[case::a_hook_timeout_not_a_duration(json!({ "timeout": { "hook": "fast" } }), "setting_invalid", "timeout.hook")]
 #[case::a_retry_not_a_boolean(json!({ "crawl": { "retry": { "handler_failed": "yes" } } }), "setting_invalid", "crawl.retry.handler_failed")]
@@ -209,7 +205,7 @@ fn a_label_sets_its_own_hook_deadline_and_handler_retry() {
 /// Label's, else the Run's, each a WHATWG Encoding label as WHATWG maps
 /// it, else none.
 ///
-/// Covers: story:5-129, setting:fetch.encoding
+/// Covers: `story:5-129`, `setting:fetch.encoding`
 #[rstest::rstest]
 #[case::the_labels_own("list", Some("utf-8"), Some(encoding_rs::SHIFT_JIS))]
 #[case::the_runs_for_a_label_setting_none("page", Some("latin1"), Some(encoding_rs::WINDOWS_1252))]
@@ -233,7 +229,7 @@ fn a_requests_forced_encoding_is_its_labels_else_the_runs(
 /// `fetch.http_from`, else the Run's; a Label that sets it is accepted
 /// beside its `fetch.tier`, which it leaves alone.
 ///
-/// Covers: setting:fetch.http_from
+/// Covers: `setting:fetch.http_from`
 #[rstest::rstest]
 #[case::the_labels_own("api", HttpFrom::Browser, HttpFrom::Transport)]
 #[case::the_labels_learned("learning", HttpFrom::Transport, HttpFrom::Learned)]
@@ -267,7 +263,7 @@ fn a_requests_http_leaves_from_its_labels_choice_else_the_runs(
 /// A Label accepts `crawl.trap_links.avoid` as a Boolean and refuses a
 /// non-Boolean with `setting_invalid`.
 ///
-/// Covers: setting:crawl.trap_links.avoid
+/// Covers: `setting:crawl.trap_links.avoid`
 #[test]
 fn a_label_sets_crawl_trap_links_avoid_as_a_boolean() {
     let labels = LabelSettings::of(&declared(&[
@@ -315,7 +311,7 @@ fn run_http_from(run: Value) -> (HttpFrom, bool) {
 /// the ladder (issue 3106), and a default is not a weakening: only
 /// `transport` is named in `weakened` (ADR 0023's note of 2026-11-21).
 ///
-/// Covers: setting:fetch.http_from
+/// Covers: `setting:fetch.http_from`
 #[rstest::rstest]
 #[case::by_default(json!({}), (HttpFrom::Learned, false))]
 #[case::learned(json!({ "fetch": { "http_from": "learned" } }), (HttpFrom::Learned, false))]
@@ -331,7 +327,7 @@ fn fetch_http_from_defaults_to_learned_and_weakens_only_under_transport(
 /// A Label's own `session.page_check` is read whole beside its
 /// `fetch.tier`; a Label setting none has none of its own.
 ///
-/// Covers: story:5-137, setting:session.page_check
+/// Covers: `story:5-137`, `setting:session.page_check`
 #[test]
 fn a_labels_page_check_is_read_whole() {
     let check = json!({
@@ -366,7 +362,7 @@ fn a_labels_page_check_is_read_whole() {
 /// A Label's `session.source`, which the Session pool reads, is taken
 /// beside its `fetch.tier`, whatever its shape, and changes no tier.
 ///
-/// Covers: story:5-136
+/// Covers: `story:5-136`
 #[rstest::rstest]
 #[case::fresh(json!({ "session": { "source": null }, "fetch": { "tier": "browser" } }))]
 #[case::a_source(json!({
@@ -427,7 +423,7 @@ fn an_unserved_call_escalates_under_auto_and_is_refused_under_a_forced_tier() {
 /// forced tier with `browser_required`, its call `fetch.encoding` and its
 /// fix naming `fetch.encoding` and `fetch.tier` (ADR 0119, G6).
 ///
-/// Covers: story:5-129, error:browser_required
+/// Covers: `story:5-129`, `error:browser_required`
 #[test]
 fn an_undeclared_document_under_a_forced_tier_names_fetch_encoding_and_fetch_tier() {
     let error = undeclared(

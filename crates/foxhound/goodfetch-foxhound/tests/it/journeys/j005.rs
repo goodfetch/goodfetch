@@ -198,7 +198,7 @@ pub(crate) fn numbers(records: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Covers: story:3-23, row:RT-10, row:RT-11, row:durability-resume
+/// Covers: `story:3-23`, `row:RT-10`, `row:RT-11`, `row:durability-resume`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-005", "cli", Path::new(FOXHOUND), ResultDocument::journey)
@@ -751,7 +751,7 @@ async fn check_stop_within_timeout_close(
     );
 }
 
-/// Covers: story:3-23, story:6-306, story:11-1088, row:RT-10, row:RT-11, row:durability-resume
+/// Covers: `story:3-23`, `story:6-306`, `story:11-1088`, `row:RT-10`, `row:RT-11`, `row:durability-resume`
 #[test]
 #[expect(
     clippy::too_many_lines,

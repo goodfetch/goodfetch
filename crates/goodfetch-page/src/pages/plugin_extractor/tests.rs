@@ -15,7 +15,7 @@ fn request(asked: Value) -> FormatsRequest {
 /// The read keeps every format the Plugin does not answer, the whole
 /// body's Markdown among them, and reads the cleaned page for it.
 ///
-/// Covers: setting:content.extractor
+/// Covers: `setting:content.extractor`
 #[rstest]
 #[case::main_markdown_and_text(
     json!({ "markdown": true, "text": true, "links": true }),
@@ -42,7 +42,7 @@ fn the_read_takes_the_cleaned_page_for_the_plugin(#[case] asked: Value, #[case] 
 
 /// A Plugin answers no main HTML.
 ///
-/// Covers: setting:content.extractor
+/// Covers: `setting:content.extractor`
 #[rstest]
 fn the_main_html_is_refused(#[values(json!(true), json!({ "kind": "main" }))] html: Value) {
     let refused =

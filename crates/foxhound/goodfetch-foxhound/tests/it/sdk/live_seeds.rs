@@ -1,10 +1,6 @@
 //! Seeds of a running crawl (`seeds()`, `add_seed`, `add_seeds`, and
 //! `crawl.keep_alive`, spec #611's #1494; ADRs 0024, 0082, 0093 and 0102).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "integration tests collect handler observations on the real runtime, not under loom"
 )]
@@ -46,7 +42,7 @@ fn fast_options(env: &TestEnv, site: &ProvingGround) -> ConnectOptions {
         .settings(settings)
 }
 
-/// Covers: story:6-208, story:6-209, story:6-210, story:11-1017, story:11-1018, operation:run.seeds, operation:run.add_seed, operation:run.add_seeds, setting:crawl.keep_alive
+/// Covers: `story:6-208`, `story:6-209`, `story:6-210`, `story:11-1017`, `story:11-1018`, `operation:run.seeds`, `operation:run.add_seed`, `operation:run.add_seeds`, `setting:crawl.keep_alive`
 #[test]
 fn seeds_answers_without_round_trip_including_resume_and_all_refused_behavior() {
     let env = TestEnv::new();
@@ -227,7 +223,7 @@ async fn verify_all_refused_and_keep_alive(foxhound: &Foxhound, site: &ProvingGr
     assert_eq!(*seen.lock().unwrap(), vec![second_url]);
 }
 
-/// Covers: story:6-210, operation:run.add_seed, setting:crawl.keep_alive
+/// Covers: `story:6-210`, `operation:run.add_seed`, `setting:crawl.keep_alive`
 #[test]
 fn keep_alive_idle_time_counts_toward_timeout_run() {
     let env = TestEnv::new();
@@ -292,7 +288,7 @@ fn keep_alive_idle_time_counts_toward_timeout_run() {
     });
 }
 
-/// Covers: operation:run.add_seed, operation:run.add_seeds
+/// Covers: `operation:run.add_seed`, `operation:run.add_seeds`
 #[test]
 fn attempt_add_seed_and_add_seeds_stage_with_attempt() {
     let env = TestEnv::new();
@@ -393,7 +389,7 @@ fn attempt_add_seed_and_add_seeds_stage_with_attempt() {
     });
 }
 
-/// Covers: story:6-208, story:6-209, story:11-1017, story:11-1018, operation:run.add_seed, operation:run.add_seeds
+/// Covers: `story:6-208`, `story:6-209`, `story:11-1017`, `story:11-1018`, `operation:run.add_seed`, `operation:run.add_seeds`
 #[test]
 fn add_seeds_streams_100_in_order_validates_payload_and_blocking_works() {
     let env = TestEnv::new();

@@ -354,7 +354,6 @@ interface HarnessFixture {
 }
 
 const test = base
-  // oxlint-disable-next-line no-empty-pattern -- Vitest reads a fixture's dependencies from its first parameter, which must be a destructuring pattern.
   .extend("harness", { scope: "file" }, async ({}, { onCleanup }): Promise<HarnessFixture> => {
     const folder = mkdtempSync(join(tmpdir(), "goodfetch-foxhound-install-"));
     const registry = await startRegistry(join(folder, "registry"));
@@ -520,7 +519,6 @@ const test = base
       omitOptionalScript,
     };
   })
-  // oxlint-disable-next-line no-empty-pattern -- Vitest reads a fixture's dependencies from its first parameter, which must be a destructuring pattern.
   .extend("folder", async ({}, { onCleanup }): Promise<string> => {
     const folder = mkdtempSync(join(tmpdir(), "goodfetch-foxhound-project-"));
     onCleanup(() => rmSync(folder, { recursive: true, force: true }));

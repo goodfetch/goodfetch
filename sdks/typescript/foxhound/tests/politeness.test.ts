@@ -75,7 +75,6 @@ describe("Politeness settings in code (Attached engine)", { tags: ["hermetic"] }
       const page = crawl.label("page");
       crawl.handle(page, () => undefined);
 
-      // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
       const foxhound = await Foxhound.connect({
         env,
         logger,
@@ -167,7 +166,6 @@ describe("Politeness settings in code (Attached engine)", { tags: ["hermetic"] }
 
       // Environment variables cannot set pressed-harder politeness settings.
       await expect(
-        // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
         Foxhound.connect({
           env: { ...env, GOODFETCH_POLITENESS_DOMAIN_CONCURRENCY: "4" },
           settings: siteSettings(provingGround),

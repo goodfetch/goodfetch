@@ -12,10 +12,6 @@
 //! runs is in force from the next Run's start. Each test has its own
 //! Goodfetch home, Proving ground and Browser cache (ADRs 0059 and 0094).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test lists the engine's browser processes and waits for the governor's samples on its own thread, never an async worker"
 )]
@@ -121,7 +117,7 @@ fn answer(engine: &mut Attached, id: i64, method: &str, params: &Value) -> Value
 /// At critical, a browser with no open page closes at the next sample:
 /// the shedding ladder's first rung.
 ///
-/// Covers: story:3-59, setting:governor.memory_allowance, operation:run.new_session
+/// Covers: `story:3-59`, `setting:governor.memory_allowance`, `operation:run.new_session`
 #[test]
 fn at_critical_an_idle_browser_closes() {
     let env = TestEnv::new();
@@ -153,7 +149,7 @@ fn at_critical_an_idle_browser_closes() {
 /// Memory allowance was edited to critical by hand, none of them under
 /// that allowance, and closes once another Run starts.
 ///
-/// Covers: story:3-59, setting:governor.memory_allowance, operation:run.start
+/// Covers: `story:3-59`, `setting:governor.memory_allowance`, `operation:run.start`
 #[test]
 fn a_hand_edit_of_the_memory_allowance_is_in_force_from_the_next_runs_start() {
     let env = TestEnv::new();
@@ -199,7 +195,7 @@ fn a_hand_edit_of_the_memory_allowance_is_in_force_from_the_next_runs_start() {
 /// ends once no call on it is in flight, and its next call raises
 /// `page_memory_exceeded`, retryable, naming the setting; a new page opens.
 ///
-/// Covers: story:3-59, error:page_memory_exceeded, setting:governor.browser.page_memory_cap, operation:page.formats
+/// Covers: `story:3-59`, `error:page_memory_exceeded`, `setting:governor.browser.page_memory_cap`, `operation:page.formats`
 #[test]
 fn at_critical_a_page_past_its_memory_cap_ends_with_page_memory_exceeded() {
     let env = TestEnv::new();
@@ -267,7 +263,7 @@ fn at_critical_a_page_past_its_memory_cap_ends_with_page_memory_exceeded() {
 /// with no browser, first by its Run ID, goes on, and finishes once memory
 /// frees up.
 ///
-/// Covers: story:3-59, setting:governor.last_resort_after, event:run.axes_changed
+/// Covers: `story:3-59`, `setting:governor.last_resort_after`, `event:run.axes_changed`
 #[test]
 fn at_the_last_resort_the_run_with_the_largest_footprint_stops_and_another_goes_on() {
     let env = TestEnv::new();

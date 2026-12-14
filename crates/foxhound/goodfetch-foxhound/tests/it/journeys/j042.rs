@@ -59,7 +59,7 @@ fn read(run: &JourneyRun<impl Sized>) -> [usize; 3] {
     ]
 }
 
-/// Covers: story:12-214, command:dataset.erase
+/// Covers: `story:12-214`, `command:dataset.erase`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-042", "cli", Path::new(FOXHOUND), ResultDocument::journey)

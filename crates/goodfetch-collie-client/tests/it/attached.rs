@@ -5,10 +5,6 @@
 //! with `engine_exited`, carrying how it ended and the tail of its stderr,
 //! each line of which reached the program's subscriber at warning (ADR
 //! 0078).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -177,7 +173,7 @@ where
 /// holding none of the stderr; a start made after fails alike. Each of the
 /// 40 lines reached the program's subscriber at warning. The crate writes to no stdout or stderr of its
 /// own, which its lints forbid (`print_stdout`, `print_stderr`).
-/// Covers: story:11-24, story:11-27, error:engine_exited
+/// Covers: `story:11-24`, `story:11-27`, `error:engine_exited`
 #[test]
 fn an_attached_engine_that_dies_during_a_call_fails_it_with_engine_exited_and_its_evidence() {
     let env = TestEnv::new();
@@ -224,7 +220,7 @@ fn an_attached_engine_that_dies_during_a_call_fails_it_with_engine_exited_and_it
 /// An Attached engine a signal ends, here `SIGKILL` before it answers
 /// `hello`, fails the connect with `engine_exited` naming the signal and
 /// no exit code.
-/// Covers: error:engine_exited
+/// Covers: `error:engine_exited`
 #[test]
 #[expect(
     clippy::disallowed_methods,

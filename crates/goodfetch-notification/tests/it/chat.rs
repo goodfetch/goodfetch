@@ -104,7 +104,7 @@ fn answered(
 /// Each platform's message is one JSON `POST` to its webhook, or its bot's
 /// `sendMessage`, carrying the title, the text, the Product, the event and
 /// the link without its credentials.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::slack(Platform::Slack, "slack_body")]
 #[case::teams(Platform::Teams, "teams_body")]
@@ -132,7 +132,7 @@ fn each_platform_gets_one_json_post(#[case] platform: Platform, #[case] snapshot
 
 /// No channel's `Debug` carries its URL, which holds the destination's
 /// credential: a Telegram bot's token, or a webhook's secret path.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::slack(Platform::Slack)]
 #[case::telegram(Platform::Telegram)]
@@ -150,7 +150,7 @@ fn a_channel_formats_no_credential(#[case] platform: Platform) {
 /// A Slack webhook the egress policy refuses fails the channel's
 /// configuration, before any delivery, naming the rule: a private address
 /// under `egress.no_private_endpoints`, or a scheme other than HTTP's.
-/// Covers: setting:notifications.channels, setting:egress.no_private_endpoints
+/// Covers: `setting:notifications.channels`, `setting:egress.no_private_endpoints`
 #[test]
 fn a_refused_slack_webhook_fails_the_configuration() {
     let clock = Clock::system();
@@ -177,7 +177,7 @@ fn a_refused_slack_webhook_fails_the_configuration() {
 
 /// An Office 365 connector's URL, which takes no Adaptive Card and which
 /// Microsoft retired, is no `teams` destination: the configuration fails.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::outlook("https://outlook.office.com/webhook/0a1b2c")]
 #[case::webhook_office("https://contoso.webhook.office.com/webhookb2/0a1b2c")]
@@ -192,7 +192,7 @@ fn a_teams_connector_url_fails_the_configuration(#[case] url: &str) {
 
 /// A Telegram chat that is no number nor `@username`, or a token that is
 /// no bot's, fails the configuration.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::empty_chat("", BOT_TOKEN, ApiUnusable::ChatId)]
 #[case::short_username("@ops", BOT_TOKEN, ApiUnusable::ChatId)]
@@ -222,7 +222,7 @@ fn an_unusable_telegram_chat_or_token_fails_the_configuration(
 }
 
 /// A public chat's `@username` and a user's positive ID are chats too.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::username("@goodfetch_ops")]
 #[case::user("123456789")]
@@ -237,7 +237,7 @@ fn a_telegram_username_or_user_is_a_chat(#[case] chat_id: &str) {
 /// Slack's translation table: each error name its webhook answers with,
 /// else its status, maps to its failure; an answer it does not know is
 /// `unrecognized`.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::invalid_payload(400, &[], "invalid_payload", ("rejected", false, None))]
 #[case::no_text(400, &[], "no_text", ("rejected", false, None))]
@@ -271,7 +271,7 @@ fn each_slack_answer_maps_to_its_failure(
 /// Microsoft Teams' translation table: each error code its Workflows
 /// webhook answers with, else its status, maps to its failure; an answer
 /// it does not know is `unrecognized`.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::schema_mismatch(400, &[], r#"{"error":{"code":"TriggerInputSchemaMismatch"}}"#, ("rejected", false, None))]
 #[case::not_enabled(400, &[], r#"{"error":{"code":"WorkflowTriggerIsNotEnabled"}}"#, ("gone", false, None))]
@@ -298,7 +298,7 @@ fn each_teams_answer_maps_to_its_failure(
 /// with, else its status, maps to its failure, a rate limit waiting the
 /// `retry_after` its body gives in seconds; an answer it does not know is
 /// `unrecognized`.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::unknown_webhook(404, &[], r#"{"code":10015,"message":"Unknown Webhook"}"#, ("gone", false, None))]
 #[case::invalid_token(401, &[], r#"{"code":50027}"#, ("unauthorized", false, None))]
@@ -323,7 +323,7 @@ fn each_discord_answer_maps_to_its_failure(
 /// gone, then each status its Bot API answers with maps to its failure, a
 /// rate limit waiting the `retry_after` of its `parameters`; an answer it
 /// does not know is `unrecognized`.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::migrated(400, &[], r#"{"ok":false,"error_code":400,"parameters":{"migrate_to_chat_id":-1009876543210}}"#, ("gone", false, None))]
 #[case::bad_request(400, &[], r#"{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}"#, ("rejected", false, None))]

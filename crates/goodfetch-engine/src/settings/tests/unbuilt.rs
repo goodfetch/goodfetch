@@ -117,7 +117,7 @@ fn reads(text: &str, constant: &str) -> bool {
 /// is read outside the crate that declares it. A setting this test names is
 /// one a scope may set and nothing reads: build its reader, or mark it.
 ///
-/// Covers: story:3-88
+/// Covers: `story:3-88`
 #[test]
 fn every_setting_is_read_by_product_code_or_listed_as_unbuilt() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
@@ -158,7 +158,7 @@ fn every_setting_is_read_by_product_code_or_listed_as_unbuilt() {
 /// from its default is refused as the Run is, naming the key, the run
 /// layer and the feature; one that sets it to its default opens.
 ///
-/// Covers: story:3-88, setting:sample.echo_repeats
+/// Covers: `story:3-88`, `setting:sample.echo_repeats`
 #[test]
 fn a_scope_beneath_a_run_that_sets_an_unbuilt_setting_is_refused() {
     let run = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
@@ -189,8 +189,8 @@ fn a_scope_beneath_a_run_that_sets_an_unbuilt_setting_is_refused() {
 /// that default is refused naming the key, the run layer and the phase's
 /// feature, never accepted and ignored (ADRs 0080 and 0083).
 ///
-/// Covers: story:11-41, setting:timeout.agent,
-/// setting:timeout.ai
+/// Covers: `story:11-41`, `setting:timeout.agent`,
+/// `setting:timeout.ai`
 #[rstest::rstest]
 #[case::agent("agent", "timeout.agent", 600_000, "agent")]
 #[case::ai("ai", "timeout.ai", 120_000, "ai_verbs")]
@@ -239,7 +239,7 @@ fn each_unbuilt_phase_timeout_shows_its_default_and_is_refused_away_from_it(
 /// `timeout.sink_write` defaults to 30 s and is accepted when set away from
 /// its default now that Sink write timeouts are built (ADRs 0026 and 0080).
 ///
-/// Covers: setting:timeout.sink_write
+/// Covers: `setting:timeout.sink_write`
 #[test]
 fn timeout_sink_write_defaults_to_thirty_seconds_and_accepts_overrides() {
     let defaults = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
@@ -267,7 +267,7 @@ fn timeout_sink_write_defaults_to_thirty_seconds_and_accepts_overrides() {
 /// `timeout.model` defaults to 60 s and is accepted when set away from its
 /// default now that Model Plugin deadlines read it (ADRs 0033 and 0080).
 ///
-/// Covers: setting:timeout.model
+/// Covers: `setting:timeout.model`
 #[test]
 fn timeout_model_defaults_to_sixty_seconds_and_accepts_overrides() {
     let defaults = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();

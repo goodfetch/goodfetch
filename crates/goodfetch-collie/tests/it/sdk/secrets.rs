@@ -13,7 +13,7 @@ use super::options;
 
 /// Without `ConnectOptions::resolve_secret()`, receiving `secrets.resolve`
 /// surfaces `secret_unavailable` naming the option (issue 1281).
-/// Covers: story:11-98, error:secret_unavailable
+/// Covers: `story:11-98`, `error:secret_unavailable`
 #[test]
 fn without_resolve_secret_a_caller_reference_fails_with_secret_unavailable_naming_the_option() {
     let env = TestEnv::new();
@@ -39,7 +39,7 @@ fn without_resolve_secret_a_caller_reference_fails_with_secret_unavailable_namin
 
 /// With `ConnectOptions::resolve_secret()`, `Collie::secret_requests()` receives
 /// `secrets.resolve` and answers it for `caller:<name>` (issue 1281).
-/// Covers: story:11-98
+/// Covers: `story:11-98`
 #[test]
 fn connect_options_resolve_secret_answers_caller_references_on_linked_collie() {
     let env = TestEnv::new();

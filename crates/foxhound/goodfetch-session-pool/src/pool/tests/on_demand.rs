@@ -2,10 +2,6 @@
 //! Session of the client wanted at the domain's proxy tier has room, or
 //! when a block left the domain owing one, and one of the browser client
 //! only while a browser-page place can be had.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
@@ -59,7 +55,7 @@ fn sessions(served: &[ServingSession]) -> usize {
 /// Requests rise to five in flight and fall again, twice: five Sessions
 /// open, as many as the peak, where `eager` opens one per request.
 ///
-/// Covers: setting:session.pool.growth
+/// Covers: `setting:session.pool.growth`
 #[rstest]
 #[case::on_demand(Growth::OnDemand, 5)]
 #[case::eager(Growth::Eager, 14)]
@@ -95,7 +91,7 @@ fn on_demand_the_open_sessions_never_exceed_the_peak_requests_in_flight(
 /// the browser, in flight together, open three Sessions of the first
 /// client and one of the second.
 ///
-/// Covers: setting:session.pool.growth
+/// Covers: `setting:session.pool.growth`
 #[test]
 fn on_demand_each_client_opens_only_the_sessions_its_requests_in_flight_need() {
     let mut pool = pool(3);
@@ -127,7 +123,7 @@ fn on_demand_each_client_opens_only_the_sessions_its_requests_in_flight_need() {
 /// Four requests in flight together open one Session for each
 /// `session_concurrency` of them, and one Session when it is unset.
 ///
-/// Covers: setting:session.pool.session_concurrency
+/// Covers: `setting:session.pool.session_concurrency`
 #[rstest]
 #[case::one(Some(1), 4)]
 #[case::two(Some(2), 2)]
@@ -189,7 +185,7 @@ fn drawn_for_b_by_seed(affinity: Affinity) -> Vec<String> {
 /// the request's host is drawn whatever the seed; under `none`, the seed
 /// draws among both, the same seed the same.
 ///
-/// Covers: setting:session.pool.affinity
+/// Covers: `setting:session.pool.affinity`
 #[test]
 fn affinity_host_draws_a_free_session_last_used_on_the_host_first() {
     let host = drawn_for_b_by_seed(Affinity::Host);
@@ -211,7 +207,7 @@ fn affinity_host_draws_a_free_session_last_used_on_the_host_first() {
 /// pool has room, though an open one has room, then to one drawn from the
 /// seed among those open; on demand the one free Session serves them all.
 ///
-/// Covers: setting:session.pool.growth
+/// Covers: `setting:session.pool.growth`
 #[rstest]
 #[case::eager(
     Growth::Eager,
@@ -247,7 +243,7 @@ fn eager_reproduces_the_sequence_of_920_for_a_seed(
 /// domain's next draw opens one though another Session at its tier has
 /// room, and the draw after it reuses as on demand.
 ///
-/// Covers: setting:session.pool.growth
+/// Covers: `setting:session.pool.growth`
 #[rstest]
 #[case::challenge(Effect::Blocked(BlockCause::Challenge))]
 #[case::captcha(Effect::Blocked(BlockCause::Captcha))]
@@ -277,7 +273,7 @@ fn after_a_block_that_retires_a_session_the_domains_next_draw_opens_a_new_one(
 /// A domain owed a new Session in a full pool retires one to make room
 /// (`pool_full`), though a Session at its tier has room.
 ///
-/// Covers: setting:session.pool.growth
+/// Covers: `setting:session.pool.growth`
 #[test]
 fn escalation_opens_a_new_session_when_the_pool_is_full() {
     let settings = PoolSettings {
@@ -320,7 +316,7 @@ fn escalation_opens_a_new_session_when_the_pool_is_full() {
 /// blocked an address block there, no draw on that domain takes an open
 /// Session whose addresses lie in it; another domain still does.
 ///
-/// Covers: story:4-109
+/// Covers: `story:4-109`
 #[test]
 fn no_draw_on_a_domain_takes_an_open_session_in_a_block_blocked_there() {
     let mut pool = pool(3).with_local_addresses(local(
@@ -390,7 +386,7 @@ fn no_draw_on_a_domain_takes_an_open_session_in_a_block_blocked_there() {
 /// client has room, or once a place can be had. A request of the
 /// transport never asks for a place.
 ///
-/// Covers: setting:session.pool.growth
+/// Covers: `setting:session.pool.growth`
 #[test]
 fn with_no_place_a_browser_request_waits_for_a_session_with_room_or_a_place() {
     let mut pool = pool(3);
@@ -439,7 +435,7 @@ fn with_no_place_a_browser_request_waits_for_a_session_with_room_or_a_place() {
 /// Among the open Sessions with room, one that holds a page is drawn
 /// first, before one last used on the request's host.
 ///
-/// Covers: setting:session.pool.growth
+/// Covers: `setting:session.pool.growth`
 #[test]
 fn among_the_sessions_with_room_one_that_holds_a_page_is_drawn_first() {
     let drawn: Vec<String> = (0..16)
@@ -470,7 +466,7 @@ fn among_the_sessions_with_room_one_that_holds_a_page_is_drawn_first() {
 /// On demand, a Session that served `max_uses` requests is still retired,
 /// and the next request opens its replacement.
 ///
-/// Covers: story:6-250
+/// Covers: `story:6-250`
 #[test]
 fn on_demand_max_uses_still_rotates() {
     let settings = PoolSettings {

@@ -16,10 +16,6 @@
     clippy::disallowed_methods,
     reason = "synchronous integration test laying out Plugin store bundles and reading Run traces"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -217,7 +213,7 @@ fn crawl_catalog_page(
 /// request of a crawl against the Proving ground; when `fetch.backend` is
 /// unset, the engine's own client carries it with zero Plugin calls.
 ///
-/// Covers: story:7-201, plugin-kind:fetch, setting:fetch.backend
+/// Covers: `story:7-201`, `plugin-kind:fetch`, `setting:fetch.backend`
 #[test]
 fn toy_fetch_backend_carries_http_tier_crawl_request_and_unset_uses_engine_client() {
     let env = TestEnv::new();
@@ -315,7 +311,7 @@ fn assert_skipped_with_calls(
 /// the Run's domain policy before the backend receives it; a target in a
 /// private range or outside the domain policy is never sent to the backend.
 ///
-/// Covers: story:7-202
+/// Covers: `story:7-202`
 #[test]
 fn private_range_and_out_of_domain_policy_targets_and_redirects_are_never_sent_to_backend() {
     let env = TestEnv::new();
@@ -425,7 +421,7 @@ fn private_range_and_out_of_domain_policy_targets_and_redirects_are_never_sent_t
 /// and a malformed answer become `fetch_handler_failed`, and an uninstalled
 /// backend becomes `fetch_backend_unavailable`.
 ///
-/// Covers: story:7-201, error:fetch_handler_failed, error:fetch_backend_unavailable
+/// Covers: `story:7-201`, `error:fetch_handler_failed`, `error:fetch_backend_unavailable`
 #[test]
 fn plugin_failure_translation_unknown_code_and_malformed_answer_become_fetch_handler_failed() {
     let env = TestEnv::new();
@@ -493,7 +489,7 @@ fn plugin_failure_translation_unknown_code_and_malformed_answer_become_fetch_han
 /// backend kind suite through `#171`, a broken one fails it, and the `fetch`
 /// group appears in the generated schema bundle and Foxhound's layer.
 ///
-/// Covers: story:7-201, story:7-229, plugin-kind:fetch
+/// Covers: `story:7-201`, `story:7-229`, `plugin-kind:fetch`
 #[test]
 fn toy_fetch_backend_passes_transport_part_of_kind_suite_and_schema_carries_fetch_group() {
     let run_against = |answer: &Value| {
@@ -676,7 +672,7 @@ fn install_target_connect_suite(
 /// its call's target and its operator-configured endpoint while any other
 /// destination is refused.
 ///
-/// Covers: story:7-203, story:7-204
+/// Covers: `story:7-203`, `story:7-204`
 #[test]
 fn third_party_fetch_backend_target_connections_and_net_connect_scope() {
     let env = TestEnv::new();
@@ -849,7 +845,7 @@ fn full_outcomes(engine: &mut goodfetch_test_client::Attached, run_id: &str) -> 
 /// backend; a crawl with no backend reserves nothing (ADR 0033; Shared path
 /// E3; ticket #1117).
 ///
-/// Covers: story:7-208, story:3-70
+/// Covers: `story:7-208`, `story:3-70`
 #[test]
 fn fetch_backend_spend_is_reserved_at_maximum_and_refused_past_currency_limit() {
     let env = TestEnv::new();
@@ -1248,7 +1244,7 @@ fn assert_coalesce_get_not_post(
 /// a handler through `page.request` inside a declaration never goes through
 /// the Fetch backend (ADRs 0040, 0106; ticket #1117).
 ///
-/// Covers: story:7-233
+/// Covers: `story:7-233`
 #[test]
 fn post_crawl_request_through_fetch_backend_is_read_retried_and_not_hedged_or_coalesced_while_get_is()
  {
@@ -1615,7 +1611,7 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
 /// token directly so plaintext Secrets never reach a program's Fetch backend
 /// (ADRs 0033, 0104).
 ///
-/// Covers: story:5-139
+/// Covers: `story:5-139`
 #[test]
 fn enqueued_bearer_placeholder_never_calls_fetch_backend() {
     const SECRET_ENV: &str = "GF_TEST_ENQUEUED_FETCH_BACKEND_SECRET";
@@ -2038,7 +2034,7 @@ fn start_crawl_requiring_capability(
 /// A backend that declares a capability it lacks fails that capability; an
 /// undeclared one stays `unproved` (ADR 0033; spec #597, issue 1124).
 ///
-/// Covers: story:7-211
+/// Covers: `story:7-211`
 #[test]
 fn fetch_backend_suite_proves_http2_proxies_and_tls_impersonation_one_at_a_time() {
     // 1. Declaring `http2` + `proxies` with real H2 + proxy proves both, leaving
@@ -2143,7 +2139,7 @@ fn assert_embedded_fetch_suite() {
 /// for the chosen Fetch backend, failing to start with `capability_unavailable`
 /// when it is `unproved`, `failed`, or untested (ADR 0033; spec #597, issue 1124).
 ///
-/// Covers: story:7-211, setting:fetch.backend_capabilities, error:capability_unavailable
+/// Covers: `story:7-211`, `setting:fetch.backend_capabilities`, `error:capability_unavailable`
 #[test]
 fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_embed_suite() {
     assert_embedded_fetch_suite();
@@ -2216,7 +2212,7 @@ fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_em
 /// `unproved`, or untested on the chosen Fetch backend (ADR 0033; spec #597,
 /// issue 1124).
 ///
-/// Covers: story:7-211, setting:fetch.backend_capabilities, error:capability_unavailable
+/// Covers: `story:7-211`, `setting:fetch.backend_capabilities`, `error:capability_unavailable`
 #[rstest::rstest]
 #[case::failed_capability("cap-failed-refused", "proved-fetch", "proxies")]
 #[case::unproved_capability("cap-unproved-refused", "proved-fetch", "tls_impersonation")]

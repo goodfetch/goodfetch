@@ -8,10 +8,6 @@
 //!   no succeeded or earlier outcome (CO-11, story 6-238).
 //!
 //! The stalled-reader scale crawl lives in `foxhound_heavy`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 
@@ -177,7 +173,7 @@ fn observed_refusal_requests(proving_ground: &ProvingGround) -> (Vec<String>, us
 /// `blocked` with its Block cause (`challenge`), while receiving neither
 /// earlier outcomes nor succeeded outcomes committed after `now`.
 ///
-/// Covers: story:6-238, operation:run.outcomes, operation:run.add_seed
+/// Covers: `story:6-238`, `operation:run.outcomes`, `operation:run.add_seed`
 #[test]
 fn a_live_outcomes_reader_follows_robots_txt_and_blocked_refusals_with_their_reasons() {
     let env = TestEnv::new();

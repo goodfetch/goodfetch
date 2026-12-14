@@ -2,10 +2,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::runs::CompletenessReason;
@@ -181,7 +177,7 @@ fn not_added(reason: NotAddedReason, url: &str) -> Enqueued {
     }
 }
 
-/// Covers: story:6-201, story:6-202, story:6-211
+/// Covers: `story:6-201`, `story:6-202`, `story:6-211`
 #[test]
 fn each_seed_is_answered_added_with_its_id_or_not_added_with_its_reason() {
     let mut frontier = Frontier::new();
@@ -215,7 +211,7 @@ fn each_seed_is_answered_added_with_its_id_or_not_added_with_its_reason() {
     );
 }
 
-/// Covers: story:6-231
+/// Covers: `story:6-231`
 #[test]
 fn an_enqueue_resolves_against_its_documents_base_and_is_answered_as_a_seed_is() {
     let base = Url::parse("http://links.test/library/shelves/").unwrap();
@@ -257,7 +253,7 @@ fn an_enqueue_resolves_against_its_documents_base_and_is_answered_as_a_seed_is()
 /// of the same text, which is UTF-8, and the call's `include` narrows the
 /// scope (ADR 0120).
 ///
-/// Covers: story:6-232, story:6-233
+/// Covers: `story:6-232`, `story:6-233`
 #[test]
 fn a_links_href_is_admitted_at_its_url_in_its_documents_encoding() {
     let mut frontier = Frontier::new();
@@ -303,7 +299,7 @@ fn a_links_href_is_admitted_at_its_url_in_its_documents_encoding() {
     );
 }
 
-/// Covers: story:6-213
+/// Covers: `story:6-213`
 #[test]
 fn a_url_of_an_admitted_key_is_a_duplicate_and_the_request_keeps_its_own_url() {
     let mut frontier = Frontier::new();
@@ -341,7 +337,7 @@ fn a_url_of_an_admitted_key_is_a_duplicate_and_the_request_keeps_its_own_url() {
 /// a POST to one URL with two bodies is two requests, the same body twice
 /// is one, and a GET of that URL is another.
 ///
-/// Covers: story:6-212
+/// Covers: `story:6-212`
 #[test]
 fn a_post_with_two_bodies_is_two_requests_and_the_same_body_twice_is_one() {
     let post = HttpMethod::parse("post").unwrap();
@@ -384,7 +380,7 @@ fn a_post_with_two_bodies_is_two_requests_and_the_same_body_twice_is_one() {
 /// request, one URL under two keys two, and a key never meets an identity
 /// the Frontier made, even one it spells.
 ///
-/// Covers: story:6-214
+/// Covers: `story:6-214`
 #[test]
 fn a_declared_key_replaces_the_identity() {
     let mut frontier = Frontier::new();
@@ -427,7 +423,7 @@ fn a_declared_key_replaces_the_identity() {
 /// a link off every seed's host is not added with `out_of_scope`, before
 /// any other check, and a seed is never out of scope (ADR 0093).
 ///
-/// Covers: story:6-224
+/// Covers: `story:6-224`
 #[test]
 fn an_enqueue_outside_every_seeds_scope_is_out_of_scope() {
     let base = Url::parse("http://shop.test/").unwrap();
@@ -500,7 +496,7 @@ fn reason(name: &str, completeness: Completeness, count: u64) -> CompletenessRea
 /// otherwise have fetched counts as cut, and the run file reports each
 /// bound's refusals as making the Run `incomplete`.
 ///
-/// Covers: story:6-227, setting:crawl.max_depth, setting:crawl.max_requests
+/// Covers: `story:6-227`, `setting:crawl.max_depth`, `setting:crawl.max_requests`
 #[test]
 fn a_bound_refuses_past_it_with_its_reason_and_counts_what_it_cut() {
     let mut frontier = Frontier::new();
@@ -553,7 +549,7 @@ fn a_bound_refuses_past_it_with_its_reason_and_counts_what_it_cut() {
 /// bounds, and their refusals make the Run `unverified`; an over-long link
 /// to another host stays `out_of_scope` and is no cap's (ADR 0120).
 ///
-/// Covers: story:6-228, setting:crawl.max_url_length, setting:crawl.max_path_segments, setting:crawl.max_segment_repeats
+/// Covers: `story:6-228`, `setting:crawl.max_url_length`, `setting:crawl.max_path_segments`, `setting:crawl.max_segment_repeats`
 #[test]
 fn a_cap_refuses_what_would_otherwise_be_admitted_and_leaves_the_run_unverified() {
     let mut frontier = Frontier::new();
@@ -613,7 +609,7 @@ fn budget(pattern: &str, max_requests: u64) -> PathBudget {
 /// duplicate is no refusal. Each entry that refused a URL makes the Run
 /// `incomplete`, its reason naming the pattern and the counts (CO-08).
 ///
-/// Covers: story:6-229, setting:crawl.path_budgets
+/// Covers: `story:6-229`, `setting:crawl.path_budgets`
 #[test]
 fn a_path_budget_refuses_past_its_count_and_only_the_first_matching_entry_counts() {
     let mut frontier = Frontier::new();
@@ -679,7 +675,7 @@ fn a_path_budget_refuses_past_its_count_and_only_the_first_matching_entry_counts
 /// must preserve its own counts and completeness reason, and must round-trip
 /// through `Bounds::read` on resume without mutating into a regex.
 ///
-/// Covers: story:6-229, setting:crawl.path_budgets
+/// Covers: `story:6-229`, `setting:crawl.path_budgets`
 #[test]
 fn a_json_shaped_glob_and_regex_path_budget_coexist_and_round_trip_on_resume() {
     let mut frontier = Frontier::new();
@@ -737,7 +733,7 @@ fn a_json_shaped_glob_and_regex_path_budget_coexist_and_round_trip_on_resume() {
 /// Bounds recorded again, as a resume records its new settings, take
 /// effect from then on, while the requests already admitted still count.
 ///
-/// Covers: story:6-227, setting:crawl.max_requests
+/// Covers: `story:6-227`, `setting:crawl.max_requests`
 #[test]
 fn bounds_recorded_again_apply_to_the_requests_already_admitted() {
     let mut frontier = Frontier::new();
@@ -777,7 +773,7 @@ fn bounds_recorded_again_apply_to_the_requests_already_admitted() {
 /// subdomain of it, are not added with `domain_policy`, under a scope that
 /// reaches every host; another host is added (ADRs 0093 and 0102).
 ///
-/// Covers: story:4-96, setting:egress.blocked_domains
+/// Covers: `story:4-96`, `setting:egress.blocked_domains`
 #[test]
 fn a_seed_and_an_enqueue_the_domain_policy_refuses_are_not_added_with_domain_policy() {
     let mut frontier = Frontier::policed(Strategy::All, &["*"], &["elsewhere.test"]);
@@ -810,7 +806,7 @@ fn a_seed_and_an_enqueue_the_domain_policy_refuses_are_not_added_with_domain_pol
 /// does not: under a policy allowing `www.shop.test` alone, its bare host
 /// is in scope and refused.
 ///
-/// Covers: story:4-95, story:4-96, setting:egress.allowed_domains
+/// Covers: `story:4-95`, `story:4-96`, `setting:egress.allowed_domains`
 #[test]
 fn the_scope_judges_first_then_the_domain_policy_then_the_caps() {
     let mut frontier = Frontier::policed(Strategy::SameHostname, &["www.shop.test"], &[]);
@@ -846,7 +842,7 @@ fn the_scope_judges_first_then_the_domain_policy_then_the_caps() {
 /// refused address in hex, decimal, octal or shortened form, are each
 /// refused; a neighbouring name and address are added.
 ///
-/// Covers: story:4-95, setting:egress.blocked_domains
+/// Covers: `story:4-95`, `setting:egress.blocked_domains`
 #[test]
 fn every_spelling_of_a_refused_host_is_refused() {
     let mut frontier = Frontier::policed(
@@ -894,7 +890,7 @@ mod model;
 /// before the seed and admitted after it is added too, since its key holds
 /// what it asks the seeds, and never an answer older than its admission.
 ///
-/// Covers: story:6-211
+/// Covers: `story:6-211`
 #[test]
 fn a_seed_admitted_while_the_crawl_runs_widens_the_scope_for_the_links_keyed_after_it() {
     let mut frontier = Frontier::new();

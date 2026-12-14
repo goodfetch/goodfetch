@@ -235,7 +235,7 @@ fn engine_version(env: &TestEnv, engine: &Path) -> ProductVersion {
         .unwrap_or_else(|| panic!("no SemVer ProductVersion in `{stdout}`"))
 }
 
-/// Covers: story:14-62, story:14-63, row:CL-06
+/// Covers: `story:14-62`, `story:14-63`, `row:CL-06`
 #[test]
 #[expect(
     clippy::too_many_lines,

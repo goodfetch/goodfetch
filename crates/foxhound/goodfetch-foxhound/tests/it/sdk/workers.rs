@@ -1,11 +1,6 @@
 //! `.workers(n)` runs `n` serving loops on the Connection's runtime without
 //! needing an importable module (spec #611's #1497; ADR 0024).
 
-#![expect(
-    clippy::doc_markdown,
-    reason = "Covers annotations use bare coverage tags"
-)]
-
 use std::collections::BTreeSet;
 use std::sync::{Arc, Barrier as SyncBarrier};
 use std::time::Duration;
@@ -155,7 +150,7 @@ async fn assert_concurrent_barrier_workers_three(env: &TestEnv, site: &ProvingGr
     fast.close().await.unwrap();
 }
 
-/// Covers: story:3-17, operation:crawl.serve, operation:crawl.start, error:crawl_not_importable
+/// Covers: `story:3-17`, `operation:crawl.serve`, `operation:crawl.start`, `error:crawl_not_importable`
 #[test]
 fn workers_runs_three_serving_loops_on_catalog_without_duplicate_records_or_importable_module() {
     let env = TestEnv::new();
@@ -179,7 +174,7 @@ fn workers_runs_three_serving_loops_on_catalog_without_duplicate_records_or_impo
     });
 }
 
-/// Covers: story:3-17, operation:crawl.serve, operation:crawl.start
+/// Covers: `story:3-17`, `operation:crawl.serve`, `operation:crawl.start`
 #[test]
 fn blocking_workers_runs_three_serving_loops_in_parallel() {
     let env = TestEnv::new();

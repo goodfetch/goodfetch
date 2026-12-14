@@ -3,11 +3,7 @@
 //! stream, a cut one or a limit, for every reader of a body (spec #2164,
 //! issue 2187).
 //!
-//! Covers: row:SC-05, story:5-128
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `row:SC-05`, `story:5-128`
 
 use goodfetch_protocol::response_limits::LimitSetting;
 use rstest::rstest;
@@ -194,7 +190,7 @@ fn refused(setting: LimitSetting, limit: u64) -> Result<Vec<u8>, BodyFailure> {
 /// as they decode: a bomb hidden after an inner stream's end is refused
 /// though what the body keeps of it is small.
 ///
-/// Covers: setting:network.max_decompression_ratio
+/// Covers: `setting:network.max_decompression_ratio`
 #[rstest]
 #[case::gzip(&["gzip"], gzipped_zeros(10 * MIB))]
 #[case::gzip_twice(&["gzip", "gzip"], gzip(&gzipped_zeros(10 * MIB)))]
@@ -216,7 +212,7 @@ fn a_decompression_bomb_is_refused_at_the_ratio(
 /// A body that decodes past `network.max_body_size` is refused, however
 /// little it took on the wire under a ratio that would let it through.
 ///
-/// Covers: setting:network.max_body_size
+/// Covers: `setting:network.max_body_size`
 #[rstest]
 fn a_body_decoding_past_the_size_the_run_sets_is_refused(#[values(1, 7, 16 * 1024)] chunk: usize) {
     let limits = Limits {

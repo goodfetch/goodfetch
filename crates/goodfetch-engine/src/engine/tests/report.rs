@@ -365,7 +365,7 @@ fn keys(value: &Value) -> Vec<&str> {
     keys
 }
 
-/// Covers: story:3-153, operation:run.finish
+/// Covers: `story:3-153`, `operation:run.finish`
 #[test]
 fn finish_ends_a_collie_run_at_once_finished_and_complete() {
     let env = TestEnv::new();
@@ -389,7 +389,7 @@ fn finish_ends_a_collie_run_at_once_finished_and_complete() {
     );
 }
 
-/// Covers: story:3-153, operation:run.stop
+/// Covers: `story:3-153`, `operation:run.stop`
 #[test]
 fn stop_stops_a_run_with_a_checkpoint_as_an_abort_by_its_program() {
     let env = TestEnv::new();
@@ -426,7 +426,7 @@ fn stop_stops_a_run_with_a_checkpoint_as_an_abort_by_its_program() {
 /// A stop whose Run does not reach its safe point within its wait fails
 /// the wait with `deadline_exceeded`, naming `timeout.close` as the default
 /// or the call's own `timeout` set it; the Run still stops there.
-/// Covers: story:3-153, setting:timeout.close, error:deadline_exceeded
+/// Covers: `story:3-153`, `setting:timeout.close`, `error:deadline_exceeded`
 #[rstest]
 #[case::by_default(json!({ "run_id": "slow" }), json!({ "key": "timeout.close", "value": 30_000, "layer": "default" }))]
 #[case::by_the_calls_timeout(json!({ "run_id": "slow", "timeout": 1_000 }), json!({ "key": "timeout.close", "value": 1_000, "layer": "run", "origin": "argument" }))]
@@ -464,7 +464,7 @@ fn a_stop_past_its_wait_fails_the_wait_and_the_run_still_stops(
 /// `timeout.close` is read, still stops the Run: only its wait ends with the
 /// call (#1743). The test calls `run.stop`'s handler itself, so no
 /// dispatch records the operation.
-/// Covers: story:3-153
+/// Covers: `story:3-153`
 #[test]
 fn a_stop_cancelled_at_its_first_await_still_stops_the_run() {
     let env = TestEnv::new();
@@ -495,7 +495,7 @@ fn a_stop_cancelled_at_its_first_await_still_stops_the_run() {
 /// stop's wait from answering, and a write through it afterwards is refused
 /// as its writer stopped, so nothing reaches the run file after its end
 /// (#1763, #1736).
-/// Covers: story:3-153, operation:run.stop
+/// Covers: `story:3-153`, `operation:run.stop`
 #[test]
 fn a_run_ends_while_a_stray_handle_holds_it_and_the_handles_later_write_is_refused() {
     let env = TestEnv::new();
@@ -526,7 +526,7 @@ fn a_run_ends_while_a_stray_handle_holds_it_and_the_handles_later_write_is_refus
     );
 }
 
-/// Covers: story:3-153, error:deadline_exceeded
+/// Covers: `story:3-153`, `error:deadline_exceeded`
 #[test]
 fn a_timeout_on_finish_ends_only_the_wait() {
     let env = TestEnv::new();
@@ -552,7 +552,7 @@ fn a_timeout_on_finish_ends_only_the_wait() {
     );
 }
 
-/// Covers: story:3-153, error:run_state_unavailable
+/// Covers: `story:3-153`, `error:run_state_unavailable`
 #[rstest]
 #[case::finish("run.finish")]
 #[case::stop("run.stop")]
@@ -591,7 +591,7 @@ fn a_failed_run_makes_its_ending_call_raise_its_error(#[case] ending: &str) {
     );
 }
 
-/// Covers: story:3-153, story:3-155, error:path_not_writable
+/// Covers: `story:3-153`, `story:3-155`, `error:path_not_writable`
 #[test]
 fn a_write_that_failed_at_the_runs_end_raises_its_code_once_the_run_ended() {
     let env = TestEnv::new();
@@ -619,7 +619,7 @@ fn a_write_that_failed_at_the_runs_end_raises_its_code_once_the_run_ended() {
     );
 }
 
-/// Covers: story:3-154
+/// Covers: `story:3-154`
 #[rstest]
 #[case::a_limit(
     json!({}),
@@ -697,7 +697,7 @@ fn each_stop_gives_its_stop_reason_with_its_details(
     );
 }
 
-/// Covers: story:3-154, story:3-156, operation:run.checkpoint
+/// Covers: `story:3-154`, `story:3-156`, `operation:run.checkpoint`
 #[test]
 fn a_seeded_runs_report_holds_every_part() {
     let env = TestEnv::new();
@@ -769,7 +769,7 @@ fn a_seeded_runs_report_holds_every_part() {
 /// A Run that replayed a Response recording is marked so in its Run index
 /// row once it ended, and a Run that did not is not (ADR 0105).
 ///
-/// Covers: story:12-15, operation:run.list
+/// Covers: `story:12-15`, `operation:run.list`
 #[test]
 fn the_row_of_a_run_that_replayed_a_response_recording_is_marked_replayed() {
     let env = TestEnv::new();
@@ -797,7 +797,7 @@ fn the_row_of_a_run_that_replayed_a_response_recording_is_marked_replayed() {
     );
 }
 
-/// Covers: story:3-154
+/// Covers: `story:3-154`
 #[test]
 fn a_part_no_area_supplied_is_absent_never_zero() {
     let env = TestEnv::new();
@@ -831,7 +831,7 @@ fn a_part_no_area_supplied_is_absent_never_zero() {
 
 /// A code of the warning table, and one from a newer engine, are handed
 /// over as they came.
-/// Covers: story:3-155
+/// Covers: `story:3-155`
 #[rstest]
 #[case::a_table_code("storage_low")]
 #[case::a_code_from_a_newer_engine("a_code_from_a_newer_engine")]
@@ -866,7 +866,7 @@ fn a_warning_handed_over_appears_with_what_it_concerns(#[case] code: &str) {
 /// paused clock's auto-advance, which runs on while the Checkpoint's
 /// blocking work does, sets how many more are tried, never whether the
 /// test ends (#2729).
-/// Covers: story:3-155, setting:checkpoint.interval
+/// Covers: `story:3-155`, `setting:checkpoint.interval`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -901,7 +901,7 @@ fn a_periodic_checkpoint_that_fails_warns_naming_its_folder() {
     );
 }
 
-/// Covers: story:3-156, story:3-166
+/// Covers: `story:3-156`, `story:3-166`
 #[test]
 fn a_finish_of_a_run_its_start_found_finished_did_nothing() {
     let env = TestEnv::new();
@@ -930,7 +930,7 @@ fn a_finish_of_a_run_its_start_found_finished_did_nothing() {
     );
 }
 
-/// Covers: story:3-157, operation:run.usage
+/// Covers: `story:3-157`, `operation:run.usage`
 #[test]
 fn run_usage_gives_what_the_run_used_and_the_limits_that_apply() {
     let env = TestEnv::new();
@@ -1001,7 +1001,7 @@ fn run_usage_gives_what_the_run_used_and_the_limits_that_apply() {
     );
 }
 
-/// Covers: story:8-92, operation:run.usage
+/// Covers: `story:8-92`, `operation:run.usage`
 #[test]
 fn run_usage_counts_proxy_bytes_by_proxy_kind_and_their_price_by_currency() {
     let env = TestEnv::new();
@@ -1050,7 +1050,7 @@ fn run_usage_counts_proxy_bytes_by_proxy_kind_and_their_price_by_currency() {
     );
 }
 
-/// Covers: story:8-92, operation:run.usage
+/// Covers: `story:8-92`, `operation:run.usage`
 #[test]
 fn a_priced_part_charges_its_amount_and_its_price_together_or_neither() {
     let env = TestEnv::new();

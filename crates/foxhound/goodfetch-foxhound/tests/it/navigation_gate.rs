@@ -18,10 +18,6 @@
     clippy::disallowed_types,
     reason = "the test's proxy thread, outside the engine, says it held a request (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -127,7 +123,7 @@ fn requested(proving_ground: &ProvingGround, host: &str, path: &str) -> usize {
 /// `goodfetch-foxhound` raises `site_preferences_refused` with `robots_txt`
 /// and never reaches the site, while one it allows loads.
 ///
-/// Covers: story:5-134, error:site_preferences_refused, operation:page.goto
+/// Covers: `story:5-134`, `error:site_preferences_refused`, `operation:page.goto`
 #[test]
 fn a_handlers_goto_robots_txt_disallows_is_refused_before_it_leaves() {
     let env = TestEnv::new();
@@ -178,7 +174,7 @@ fn a_handlers_goto_robots_txt_disallows_is_refused_before_it_leaves() {
 /// disallows leaves the page on its document, the refusal raising from the
 /// wait armed for that navigation; neither reaches the site.
 ///
-/// Covers: story:5-134, error:site_preferences_refused, operation:page.request, operation:locator.click, operation:page.evaluate, operation:page.wait_for_url
+/// Covers: `story:5-134`, `error:site_preferences_refused`, `operation:page.request`, `operation:locator.click`, `operation:page.evaluate`, `operation:page.wait_for_url`
 #[test]
 fn a_disallowed_request_answers_nothing_and_a_disallowed_click_leaves_the_page() {
     let env = TestEnv::new();
@@ -391,7 +387,7 @@ fn glob(pattern: &str) -> Value {
 /// there, each reaches the site once, and the first after the robots.txt read
 /// for their host reaches it at least the delay after that read.
 ///
-/// Covers: story:5-134, story:5-112, story:5-113, setting:politeness.domain.delay, operation:page.goto, operation:locator.click, operation:page.request, operation:page.wait_for_url
+/// Covers: `story:5-134`, `story:5-112`, `story:5-113`, `setting:politeness.domain.delay`, `operation:page.goto`, `operation:locator.click`, `operation:page.request`, `operation:page.wait_for_url`
 #[test]
 fn every_navigation_of_a_handlers_pages_takes_a_permit_of_its_domain() {
     let env = TestEnv::new();
@@ -505,7 +501,7 @@ const SLOW_ON_ITS_WAY: Duration = Duration::from_millis(300);
 /// judged: it also holds how soon the handler asked, which no figure bounds on
 /// a loaded host.
 ///
-/// Covers: story:5-134, setting:politeness.domain.delay, operation:locator.click, operation:page.request
+/// Covers: `story:5-134`, `setting:politeness.domain.delay`, `operation:locator.click`, `operation:page.request`
 #[test]
 fn a_navigation_slow_to_reach_its_site_takes_the_next_ones_permit_no_sooner() {
     let env = TestEnv::new();
@@ -600,7 +596,7 @@ const PROGRESS_POLL: Duration = Duration::from_millis(50);
 /// stays longer than the whole lease (`timeout.handler` plus its 10 s
 /// margin).
 ///
-/// Covers: story:5-134, setting:timeout.handler, setting:politeness.domain.delay, operation:run.progress
+/// Covers: `story:5-134`, `setting:timeout.handler`, `setting:politeness.domain.delay`, `operation:run.progress`
 #[test]
 fn a_handler_waiting_for_a_permit_is_not_timed_out_and_its_wait_is_named() {
     let env = TestEnv::new();
@@ -815,7 +811,7 @@ fn reloaded_under_a_service_worker(navigations: &str) -> ((Taken, Taken), usize,
 /// one Permit of its domain, and the gate admits it no sooner than the delay
 /// between starts after the page's first load.
 ///
-/// Covers: story:5-134, story:5-112, operation:page.reload
+/// Covers: `story:5-134`, `story:5-112`, `operation:page.reload`
 #[rstest::rstest]
 #[case::its_navigate_mode_request("pass")]
 #[case::its_refetch_of_a_pending_navigation("refetch")]
@@ -834,7 +830,7 @@ fn a_service_workers_navigation_request_takes_the_permit(#[case] navigations: &s
 /// to the site and takes no permit: the reload neither reaches the site
 /// nor takes a Permit or a start of its domain, whose first load took one.
 ///
-/// Covers: story:5-134, operation:page.reload
+/// Covers: `story:5-134`, `operation:page.reload`
 #[test]
 fn a_navigation_a_service_worker_answers_from_its_cache_takes_no_permit() {
     let ((before, after), arrived, _, _) = reloaded_under_a_service_worker("cache");
@@ -907,7 +903,7 @@ fn token_refusals(run_id: &str, more: &Value) -> Vec<bool> {
 /// `Foxhound` applies nothing, and the `*` group applies only where
 /// neither of the first two has a group.
 ///
-/// Covers: story:5-131, story:5-134, setting:site_preferences.robots_txt_user_agent, error:site_preferences_refused
+/// Covers: `story:5-131`, `story:5-134`, `setting:site_preferences.robots_txt_user_agent`, `error:site_preferences_refused`
 #[test]
 fn a_handlers_navigation_obeys_foxhounds_group_merged_with_the_operators_else_stars() {
     let with_operator = token_refusals(
@@ -935,11 +931,11 @@ const CRAWL_DELAY_HOST: &str = "crawl-delay.access-policy.test";
 /// `crawl_delay`. The handler lets the refusal escape, and its request
 /// ends `skipped` with that reason, never retried.
 ///
-/// Covers: story:6-244, error:site_preferences_refused, operation:page.goto, operation:run.outcomes
+/// Covers: `story:6-244`, `error:site_preferences_refused`, `operation:page.goto`, `operation:run.outcomes`
 #[rstest::rstest]
-/// Covers: setting:site_preferences.respect_robots_txt
+/// Covers: `setting:site_preferences.respect_robots_txt`
 #[case::robots_txt(ROBOTS_HOST, "/private/catalog/2", "robots_txt")]
-/// Covers: setting:site_preferences.max_crawl_delay
+/// Covers: `setting:site_preferences.max_crawl_delay`
 #[case::crawl_delay(CRAWL_DELAY_HOST, "/catalog/1", "crawl_delay")]
 fn a_handlers_refused_goto_escaping_it_ends_the_request_skipped_with_its_reason(
     #[case] host: &str,
@@ -1001,7 +997,7 @@ fn a_handlers_refused_goto_escaping_it_ends_the_request_skipped_with_its_reason(
 /// page robots.txt disallows, or to a host asking for a Crawl-delay above
 /// `site_preferences.max_crawl_delay`, loads: the gate reads no robots.txt.
 ///
-/// Covers: story:6-244, setting:site_preferences.respect_robots_txt, operation:page.goto
+/// Covers: `story:6-244`, `setting:site_preferences.respect_robots_txt`, `operation:page.goto`
 #[test]
 fn with_robots_txt_not_respected_a_handlers_goto_is_not_refused() {
     let env = TestEnv::new();
@@ -1098,7 +1094,7 @@ fn goto_declaring(host: &str, path: &str, site_preferences: &Value) -> (Value, V
 /// `site_preferences_refused` with `use_signals` and leaves the page on a
 /// blank document.
 ///
-/// Covers: story:5-134, error:site_preferences_refused, setting:site_preferences.respect_use_signals, setting:site_preferences.purpose, operation:page.goto, operation:page.evaluate
+/// Covers: `story:5-134`, `error:site_preferences_refused`, `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`, `operation:page.goto`, `operation:page.evaluate`
 #[test]
 fn a_handlers_goto_to_a_document_whose_use_signals_refuse_the_purpose_is_refused_blank() {
     let (went, text) =
@@ -1125,13 +1121,13 @@ fn a_handlers_goto_to_a_document_whose_use_signals_refuse_the_purpose_is_refused
 /// and prohibiting every AI use; a page of the same host declaring none
 /// loads.
 ///
-/// Covers: story:5-134, setting:site_preferences.respect_use_signals, setting:site_preferences.purpose, operation:page.goto, operation:page.evaluate
+/// Covers: `story:5-134`, `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`, `operation:page.goto`, `operation:page.evaluate`
 #[rstest::rstest]
-/// Covers: error:site_preferences_refused
+/// Covers: `error:site_preferences_refused`
 #[case::a_tdmrep_meta("/catalog/2", false)]
-/// Covers: error:site_preferences_refused
+/// Covers: `error:site_preferences_refused`
 #[case::an_rsl_link_header("/catalog/3", false)]
-/// Covers: error:site_preferences_refused
+/// Covers: `error:site_preferences_refused`
 #[case::an_rsl_link_element("/catalog/4", false)]
 #[case::no_signal("/catalog/1", true)]
 fn a_handlers_goto_to_a_document_whose_markup_or_license_refuses_the_purpose_is_refused_blank(
@@ -1163,7 +1159,7 @@ fn a_handlers_goto_to_a_document_whose_markup_or_license_refuses_the_purpose_is_
 /// With `site_preferences.respect_use_signals` off, or a Purpose of
 /// `search`, the same `goto` loads the document.
 ///
-/// Covers: story:5-134, setting:site_preferences.respect_use_signals, setting:site_preferences.purpose, operation:page.goto, operation:page.evaluate
+/// Covers: `story:5-134`, `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`, `operation:page.goto`, `operation:page.evaluate`
 #[rstest::rstest]
 #[case::not_honoured(json!({ "respect_use_signals": false, "purpose": "ai-input" }))]
 #[case::for_search(json!({ "respect_use_signals": true, "purpose": "search" }))]
@@ -1261,7 +1257,7 @@ fn refused_or_status(answer: &Value) -> Value {
 /// raises `site_preferences_refused` with `use_signals` and leaves the page
 /// blank, and a `page.request` its response refuses raises the same.
 ///
-/// Covers: story:5-134, error:site_preferences_refused, setting:site_preferences.respect_use_signals, setting:site_preferences.purpose, operation:page.goto, operation:page.request, operation:locator.wait_for_count
+/// Covers: `story:5-134`, `error:site_preferences_refused`, `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`, `operation:page.goto`, `operation:page.request`, `operation:locator.wait_for_count`
 #[test]
 fn a_served_pages_goto_to_a_document_whose_use_signals_refuse_the_purpose_is_refused_blank() {
     let reserved = |method: &'static str| {
@@ -1304,11 +1300,11 @@ fn a_served_pages_goto_to_a_document_whose_use_signals_refuse_the_purpose_is_ref
 /// override could opt it back in, then refused blank when none does) — ends
 /// refused with `use_signals`, on a served page as on a browser page.
 ///
-/// Covers: story:5-134, error:site_preferences_refused, setting:site_preferences.respect_use_signals, setting:site_preferences.purpose, operation:page.goto
+/// Covers: `story:5-134`, `error:site_preferences_refused`, `setting:site_preferences.respect_use_signals`, `setting:site_preferences.purpose`, `operation:page.goto`
 #[rstest::rstest]
 #[case::a_content_signal_on_a_served_page(CONTENT_SIGNAL_HOST, "ai-train", false)]
 #[case::a_tdmrep_file_on_a_served_page(TDMREP_FILE_HOST, "collect", false)]
-/// Covers: operation:run.new_page
+/// Covers: `operation:run.new_page`
 #[case::a_content_signal_on_a_browser_page(CONTENT_SIGNAL_HOST, "ai-train", true)]
 fn a_handlers_goto_to_a_host_whose_declared_signals_refuse_the_purpose_is_never_sent(
     #[case] host: &str,
@@ -1360,11 +1356,11 @@ fn a_handlers_goto_to_a_host_whose_declared_signals_refuse_the_purpose_is_never_
 /// the page's own request is all the host receives, counted once the Run
 /// finished, so a later robots.txt read could not be missed.
 ///
-/// Covers: story:5-134, setting:site_preferences.respect_use_signals, setting:site_preferences.respect_robots_txt, operation:page.goto
+/// Covers: `story:5-134`, `setting:site_preferences.respect_use_signals`, `setting:site_preferences.respect_robots_txt`, `operation:page.goto`
 #[rstest::rstest]
 #[case::a_served_page_respecting_robots_txt(true, false, 1)]
 #[case::a_served_page(false, false, 0)]
-/// Covers: operation:run.new_page
+/// Covers: `operation:run.new_page`
 #[case::a_browser_page(false, true, 0)]
 fn with_use_signals_not_honoured_a_handlers_goto_reads_no_signal_file(
     #[case] respect_robots_txt: bool,
@@ -1423,7 +1419,7 @@ fn with_use_signals_not_honoured_a_handlers_goto_reads_no_signal_file(
 /// stub, its tier running no refresh (ADR 0118): only the browser runs one,
 /// and the stub's target is never requested.
 ///
-/// Covers: story:5-125, operation:page.goto
+/// Covers: `story:5-125`, `operation:page.goto`
 #[test]
 fn a_served_pages_goto_to_a_refresh_stub_is_given_the_stub() {
     let (went, _, sent) = on_the_served_page(
@@ -1493,7 +1489,7 @@ const EIGHT_DELAY_MILLISECONDS: u64 = 3_500;
 /// ([`ADMITTED_WHATEVER_THE_LOAD`]). A request delivered again once its lease
 /// ended opens no page.
 ///
-/// Covers: story:6-245, story:5-134, setting:politeness.domain.delay, setting:crawl.handler.concurrency, setting:timeout.handler, operation:page.goto, operation:run.new_page
+/// Covers: `story:6-245`, `story:5-134`, `setting:politeness.domain.delay`, `setting:crawl.handler.concurrency`, `setting:timeout.handler`, `operation:page.goto`, `operation:run.new_page`
 #[test]
 fn eight_handlers_at_once_press_their_domain_one_delay_apart() {
     let env = TestEnv::new();
@@ -1726,7 +1722,7 @@ fn code(answer: &Value) -> Value {
 /// handler starts the Run's browser before the handler under test is
 /// leased ([`warm_up_the_browser`]).
 ///
-/// Covers: story:5-135, story:3-42, error:attempt_ended, setting:timeout.handler, setting:crawl.retry.max, operation:page.goto, operation:page.request, operation:locator.click, operation:run.new_page
+/// Covers: `story:5-135`, `story:3-42`, `error:attempt_ended`, `setting:timeout.handler`, `setting:crawl.retry.max`, `operation:page.goto`, `operation:page.request`, `operation:locator.click`, `operation:run.new_page`
 #[test]
 fn a_handlers_page_past_its_work_items_lease_sends_nothing_more() {
     let env = TestEnv::new();
@@ -1979,7 +1975,7 @@ fn goto_at_once(inside: &mut Inside<'_>, pages: &[String], urls: &[String]) -> V
 /// from that copy's fetch, never going at once because it fetched nothing
 /// itself.
 ///
-/// Covers: story:5-134, operation:page.goto, operation:run.new_page
+/// Covers: `story:5-134`, `operation:page.goto`, `operation:run.new_page`
 #[test]
 fn a_handlers_navigations_after_a_slow_robots_txt_wait_its_crawl_delay_from_its_arrival() {
     let env = TestEnv::new();
@@ -2084,7 +2080,7 @@ fn navigations_sent(env: &TestEnv) -> Vec<(jiff::Timestamp, bool)> {
 /// it hold to the microsecond, while a later send is recorded just before its
 /// command and its neighbour's gap can come short by that moment.
 ///
-/// Covers: story:5-134, setting:politeness.domain.delay, operation:page.goto, operation:run.new_page
+/// Covers: `story:5-134`, `setting:politeness.domain.delay`, `operation:page.goto`, `operation:run.new_page`
 #[test]
 fn a_handlers_navigations_through_a_fresh_egress_relay_leave_the_delay_apart() {
     let env = TestEnv::new();
@@ -2146,7 +2142,7 @@ fn a_handlers_navigations_through_a_fresh_egress_relay_leave_the_delay_apart() {
 /// navigation gate, before robots.txt is fetched, and a proxied Session still
 /// has robots.txt applied on navigations to allowed hosts (#1778).
 ///
-/// Covers: story:4-10, story:5-134, error:egress_refused, error:site_preferences_refused, operation:page.goto, operation:run.new_page
+/// Covers: `story:4-10`, `story:5-134`, `error:egress_refused`, `error:site_preferences_refused`, `operation:page.goto`, `operation:run.new_page`
 #[test]
 fn a_browser_goto_to_a_refused_address_answers_egress_refused_and_proxied_sessions_keep_robots_txt()
 {
@@ -2238,7 +2234,7 @@ fn a_browser_goto_to_a_refused_address_answers_egress_refused_and_proxied_sessio
 /// has neither; and once the attempt ends, opening a page with its stale pair
 /// fails closed with `attempt_ended` (#2288).
 ///
-/// Covers: story:5-134, story:5-135, error:site_preferences_refused, error:attempt_ended, operation:run.new_page, operation:page.goto
+/// Covers: `story:5-134`, `story:5-135`, `error:site_preferences_refused`, `error:attempt_ended`, `operation:run.new_page`, `operation:page.goto`
 #[test]
 fn a_page_opened_without_attempt_during_a_handler_has_no_gate_or_lease_check() {
     let env = TestEnv::new();

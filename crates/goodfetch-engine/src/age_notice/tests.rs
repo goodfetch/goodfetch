@@ -1,10 +1,6 @@
 //! The age notice (ADR 0030) in process: its rule, a pure function of the
 //! release date and a reading of the `Clock`'s wall time (spec #213: rules
 //! that depend on time need no clock), and its once-a-day record.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::{Duration, SystemTime};
 
@@ -30,7 +26,7 @@ fn at(day: Date) -> SystemTime {
 
 /// More than three months past the release date, by the calendar, in UTC.
 ///
-/// Covers: story:3-97
+/// Covers: `story:3-97`
 #[rstest]
 #[case::the_release_day(date(2026, 6, 1), date(2026, 6, 1), false)]
 #[case::three_months_to_the_day(date(2026, 6, 1), date(2026, 9, 1), false)]
@@ -58,7 +54,7 @@ fn identity() -> Identity {
 /// An old executable's notice comes once a day: its first command of a
 /// day prints it, and the others that day print nothing.
 ///
-/// Covers: story:3-97
+/// Covers: `story:3-97`
 #[test]
 fn an_old_executable_prints_its_notice_once_a_day() {
     let env = TestEnv::new();
@@ -86,7 +82,7 @@ fn an_old_executable_prints_its_notice_once_a_day() {
 /// An executable within three months of its release prints nothing, and
 /// records nothing.
 ///
-/// Covers: story:3-97
+/// Covers: `story:3-97`
 #[test]
 fn a_recent_executable_prints_no_notice() {
     let env = TestEnv::new();
@@ -102,7 +98,7 @@ fn a_recent_executable_prints_no_notice() {
 /// `version.age_notice = false` in user configuration turns the notice
 /// off (ADR 0030).
 ///
-/// Covers: story:3-97, setting:version.age_notice
+/// Covers: `story:3-97`, `setting:version.age_notice`
 #[test]
 fn the_age_notice_setting_turns_it_off() {
     let env = TestEnv::new();

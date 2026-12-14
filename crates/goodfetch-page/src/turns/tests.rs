@@ -1,9 +1,5 @@
 //! Unit tests for the turn-taking main-frame navigation watch (ADR 0114;
 //! ticket #752).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::sync::Arc;
 
@@ -34,7 +30,7 @@ fn subframe_navigated(frame_id: &str, parent_id: &str, url: &str) -> serde_json:
     })
 }
 
-/// Covers: story:5-107, error:page_navigated_during_call
+/// Covers: `story:5-107`, `error:page_navigated_during_call`
 #[test]
 fn shared_page_detects_cross_document_main_frame_navigation_and_ignores_same_doc_and_subframes() {
     let mut watch = TurnWatch::detached("https://site.test/a", "frame-main", true);
@@ -75,7 +71,7 @@ fn shared_page_detects_cross_document_main_frame_navigation_and_ignores_same_doc
     assert!(err.retryable());
 }
 
-/// Covers: story:5-107, error:page_navigated_during_call
+/// Covers: `story:5-107`, `error:page_navigated_during_call`
 #[test]
 fn engine_only_page_never_reports_navigation_and_act_disarms_on_first_input() {
     // Page only the engine drives: inactive.
@@ -98,7 +94,7 @@ fn engine_only_page_never_reports_navigation_and_act_disarms_on_first_input() {
     assert!(act_watch.take_navigation().is_none());
 }
 
-/// Covers: story:5-107, error:page_navigated_during_call
+/// Covers: `story:5-107`, `error:page_navigated_during_call`
 #[test]
 fn check_records_navigation_in_run_trace_and_agent_step_respects_frozen_flag() {
     let dir = tempfile::tempdir().expect("tempdir");

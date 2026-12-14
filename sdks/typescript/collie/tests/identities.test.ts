@@ -191,11 +191,7 @@ describe("identities", { tags: ["hermetic"] }, () => {
     { tags: ["client_case/identities-save-manage-and-pause", "attached", ...COVERS_TAGS] },
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/identities-save-manage-and-pause.json");
-      await playIdentities(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
-        (logger) => Collie.connect({ env, logger }),
-        clientCase,
-      );
+      await playIdentities((logger) => Collie.connect({ env, logger }), clientCase);
     },
   );
 
@@ -210,7 +206,6 @@ describe("identities", { tags: ["hermetic"] }, () => {
         "socket",
       );
       await playIdentities(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         (logger) => Collie.connect({ engine: "daemon", env: testEnv.env, logger }),
         clientCase,
       );

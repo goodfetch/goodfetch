@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::net::IpAddr;
 
 use rstest::rstest;
@@ -19,7 +14,7 @@ fn addresses(texts: &[&str]) -> LocalAddresses {
 }
 
 /// The three forms ADR 0044 gives the setting.
-/// Covers: story:4-44, setting:egress.local_addresses
+/// Covers: `story:4-44`, `setting:egress.local_addresses`
 #[rstest]
 #[case::a_list_of_addresses(json!(["192.0.2.10", "2001:db8::10"]), addresses(&["192.0.2.10", "2001:db8::10"]))]
 #[case::an_interface(json!("eth0"), LocalAddresses::Interface("eth0".to_owned()))]
@@ -39,7 +34,7 @@ fn local_addresses_take_a_list_an_interface_or_an_ipv6_prefix(
     assert_eq!(LocalAddresses::parse(&value), Ok(expected));
 }
 
-/// Covers: setting:egress.local_addresses
+/// Covers: `setting:egress.local_addresses`
 #[rstest]
 #[case::an_empty_list(json!([]))]
 #[case::a_list_with_a_name(json!(["192.0.2.10", "eth0"]))]

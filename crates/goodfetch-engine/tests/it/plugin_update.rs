@@ -383,7 +383,7 @@ impl UpdateHarness {
 /// untouched on preview or unapproved apply), applies once approved, and
 /// requires no new permission approval when an update only removes permissions.
 ///
-/// Covers: story:7-11
+/// Covers: `story:7-11`
 #[test]
 fn plugin_update_shows_permission_diff_and_requires_approval_for_new_or_wider() {
     let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
@@ -486,7 +486,7 @@ fn assert_v2_diff(diff: &goodfetch_protocol::plugin::update::PermissionDiff) {
 /// release is refused with `plugin_signer_changed` (leaving store and lockfile
 /// untouched) and accepted once the operator approves the signer change.
 ///
-/// Covers: story:7-12, error:plugin_signer_changed
+/// Covers: `story:7-12`, `error:plugin_signer_changed`
 #[test]
 fn plugin_update_refuses_changed_signer_and_accepts_after_approval() {
     let (att_signer, trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);
@@ -559,7 +559,7 @@ fn plugin_update_refuses_changed_signer_and_accepts_after_approval() {
 /// never automatically updates an already-installed Plugin's bundle or
 /// lockfile entry.
 ///
-/// Covers: story:7-11, story:7-12
+/// Covers: `story:7-11`, `story:7-12`
 #[test]
 fn index_refresh_never_auto_updates_an_installed_plugin() {
     let (att_signer, att_trust) = AttestationSigner::for_root(ATT_KEY_ID, ATT_SEED);

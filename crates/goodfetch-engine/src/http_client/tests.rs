@@ -93,7 +93,7 @@ fn callers_of_no_allowed_kind(modules: &str) -> Vec<String> {
         .collect()
 }
 
-/// Covers: story:4-81, story:4-16, row:SC-10
+/// Covers: `story:4-81`, `story:4-16`, `row:SC-10`
 #[rstest]
 #[case::the_crates_own_rules(MODULES, &[])]
 #[case::a_module_of_no_allowed_kind(
@@ -121,7 +121,7 @@ fn looked_up(host: &str) -> Option<Vec<std::net::SocketAddr>> {
 /// A mapped name answers whatever its case, IDNA spelling and trailing dot,
 /// as the engine's resolver (`dns::Dns`) answers it, so a host matched there
 /// is never missed here.
-/// Covers: setting:network.resolve
+/// Covers: `setting:network.resolve`
 #[rstest]
 #[case::as_listed("staging.proving.test")]
 #[case::fully_qualified("staging.proving.test.")]
@@ -135,7 +135,7 @@ fn a_mapped_name_answers_whatever_its_case_and_trailing_dot(#[case] host: &str) 
 
 /// An address is its own answer, whatever the mapping lists for it, as the
 /// engine's resolver has it: a mapping holds host names (ADR 0059).
-/// Covers: setting:network.resolve
+/// Covers: `setting:network.resolve`
 #[test]
 fn an_address_answers_itself_whatever_the_mapping_lists() {
     assert_eq!(

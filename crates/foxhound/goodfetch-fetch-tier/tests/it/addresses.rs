@@ -19,10 +19,6 @@
 //! except where a case aims at that address itself.
 //! Rebinding also runs end to end on Linux, through `DnsNamespace`, with
 //! the system's resolver configuration.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
@@ -433,7 +429,7 @@ fn assert_only_unparsable_unsent(result: Result<(), goodfetch_test_support::RunF
 /// rebinding, the domain policy, and the upstream proxy's cases, the proxy
 /// itself seeing none of them.
 ///
-/// Covers: story:4-102, story:4-121, error:egress_refused
+/// Covers: `story:4-102`, `story:4-121`, `error:egress_refused`
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]
@@ -480,7 +476,7 @@ fn every_case_of_the_ssrf_table_the_http_tier_meets_is_refused_before_any_connec
 /// non-global IANA block, mixed answers, rebinding, the domain policy, and
 /// the upstream proxy's cases, each refusal paired with positive controls.
 ///
-/// Covers: story:4-98, story:4-102, story:4-103, story:4-121, error:egress_refused
+/// Covers: `story:4-98`, `story:4-102`, `story:4-103`, `story:4-121`, `error:egress_refused`
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]
@@ -528,7 +524,7 @@ fn every_case_of_the_ssrf_table_the_discovered_api_tier_meets_is_refused_before_
 /// proxy's to judge; the table's upstream proxy cases hold the transport's
 /// part.)
 ///
-/// Covers: story:4-102, error:egress_refused
+/// Covers: `story:4-102`, `error:egress_refused`
 #[rstest]
 #[case::reqwest(Stack::Reqwest)]
 #[case::wreq(Stack::Wreq)]
@@ -587,7 +583,7 @@ enum Listing {
 /// unless the Session lists the host or a range holding its address in
 /// `egress.private_ranges`, when it reaches the target.
 ///
-/// Covers: story:4-102, error:egress_refused
+/// Covers: `story:4-102`, `error:egress_refused`
 #[rstest]
 fn a_mapped_answer_to_a_private_address_is_refused_unless_its_host_or_range_is_listed(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -695,7 +691,7 @@ mod linux {
         );
     }
 
-    /// Covers: story:4-102
+    /// Covers: `story:4-102`
     #[test]
     fn on_linux_a_name_that_rebinds_to_loopback_is_refused_on_its_second_connection() {
         passes_in_the_namespace(CHILD);
@@ -703,7 +699,7 @@ mod linux {
 
     /// The SSRF table's other two rebinding targets, through a real resolver,
     /// which the in-process runner's scripted answers do not go through.
-    /// Covers: story:4-102
+    /// Covers: `story:4-102`
     #[test]
     fn on_linux_a_name_that_rebinds_past_loopback_is_refused() {
         passes_in_the_namespace(OTHER_TARGETS_CHILD);

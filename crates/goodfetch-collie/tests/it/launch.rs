@@ -8,10 +8,6 @@
 //! `--host-resolver-rules` with zero DNS queries against the DNS fixture. The
 //! headless identity and a background page's timers are the page suite's
 //! `launch` cases.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -98,7 +94,7 @@ fn reports_once(
 /// `HeadlessChrome`): the build that starts where the full build's headless
 /// mode cannot, as on macOS with no GUI session (#3224, #3297).
 ///
-/// Covers: setting:browser.headless_shell
+/// Covers: `setting:browser.headless_shell`
 #[test]
 fn a_run_under_the_headless_shell_setting_launches_the_headless_shell() {
     let env = TestEnv::new();
@@ -182,7 +178,7 @@ fn a_run_under_the_headless_shell_setting_launches_the_headless_shell() {
 /// emits `page.download` with `suggested_filename: "report.pdf"`, and leaves
 /// the page on its prior document (#3298).
 ///
-/// Covers: setting:browser.headless_shell, event:page.download
+/// Covers: `setting:browser.headless_shell`, `event:page.download`
 #[test]
 fn a_run_under_the_headless_shell_emits_page_download_for_a_pdf_navigation() {
     let env = TestEnv::new();
@@ -297,7 +293,7 @@ fn a_run_under_the_headless_shell_emits_page_download_for_a_pdf_navigation() {
 /// browser (#3224). Elsewhere the full build starts, so the test exists on
 /// macOS alone and skips there in a GUI session.
 ///
-/// Covers: error:browser_needs_gui_session
+/// Covers: `error:browser_needs_gui_session`
 #[cfg(target_os = "macos")]
 #[test]
 fn with_no_gui_session_on_macos_the_full_build_headless_needs_a_gui_session() {
@@ -414,7 +410,7 @@ pub(crate) fn identity_seen(
 /// Runs on Linux in a `DnsNamespace` pointed at the Proving ground's DNS
 /// fixture.
 ///
-/// Covers: story:5-56, setting:network.resolve
+/// Covers: `story:5-56`, `setting:network.resolve`
 #[cfg(target_os = "linux")]
 #[test]
 fn resolve_mapped_host_reaches_chromium_with_no_dns_query() {

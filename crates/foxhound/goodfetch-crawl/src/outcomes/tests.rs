@@ -5,10 +5,6 @@
 //! a position or from the next commit; `run.failed_requests` lists the
 //! latest `failed`, and with `blocked` also `blocked`, outcomes; and both
 //! read a Run no program holds. What the handler does is scripted.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 mod readmission;
 
@@ -135,7 +131,7 @@ fn on_the_ended_crawl(env: &TestEnv, method: &str, params: Value) -> Value {
     )
 }
 
-/// Covers: story:3-149, operation:run.outcomes
+/// Covers: `story:3-149`, `operation:run.outcomes`
 #[test]
 fn every_ending_of_a_crawl_is_read_in_commit_order_with_its_attempts_and_records() {
     let env = TestEnv::new();
@@ -155,16 +151,16 @@ fn every_ending_of_a_crawl_is_read_in_commit_order_with_its_attempts_and_records
 /// The filters run in the engine: a page holds only what they take, and
 /// its `next` passes what they left out.
 ///
-/// Covers: story:3-149, operation:run.outcomes
+/// Covers: `story:3-149`, `operation:run.outcomes`
 #[rstest]
 #[case::kinds(json!({ "kinds": ["failed", "blocked"] }), vec![failed_c(), blocked_e()])]
 #[case::labels(json!({ "labels": ["list"] }), vec![failed_c(), blocked_e()])]
 #[case::kinds_and_labels(json!({ "kinds": ["succeeded", "skipped"], "labels": ["page"] }), vec![succeeded_a(), succeeded_b(), skipped_d()])]
-/// Covers: story:12-219
+/// Covers: `story:12-219`
 #[case::codes_of_the_last_attempt(json!({ "codes": ["handler_failed"] }), vec![failed_c()])]
-/// Covers: story:12-219
+/// Covers: `story:12-219`
 #[case::codes_of_an_earlier_attempt(json!({ "codes": ["retry_requested", "lease_lost"] }), vec![succeeded_b()])]
-/// Covers: story:12-219
+/// Covers: `story:12-219`
 #[case::codes_and_kinds(json!({ "codes": ["retry_requested"], "kinds": ["failed"] }), Vec::new())]
 #[case::after_a_position(json!({ "after": 3 }), vec![skipped_d(), blocked_e()])]
 #[case::after_now(json!({ "after": "now" }), Vec::new())]
@@ -187,7 +183,7 @@ fn a_filtered_read_holds_only_the_outcomes_its_filters_take(
     );
 }
 
-/// Covers: story:3-150, operation:run.failed_requests
+/// Covers: `story:3-150`, `operation:run.failed_requests`
 #[rstest]
 #[case::failed(false, vec![failed_c()])]
 #[case::failed_and_blocked(true, vec![failed_c(), blocked_e()])]
@@ -209,7 +205,7 @@ fn the_failed_requests_are_those_whose_latest_outcome_failed(
 /// A live crawl's reader waits for the next commit, and `after: "now"`
 /// starts from it: the outcomes committed before the call are not read.
 ///
-/// Covers: story:3-149, operation:run.outcomes
+/// Covers: `story:3-149`, `operation:run.outcomes`
 #[test]
 fn a_reader_from_now_on_reads_only_the_endings_committed_after_its_call() {
     let env = TestEnv::new();
@@ -292,7 +288,7 @@ fn a_reader_from_now_on_reads_only_the_endings_committed_after_its_call() {
 /// that never ran it, with no writer lock taken: a new engine on the same
 /// home reads every outcome, and the sequence says it has ended.
 ///
-/// Covers: story:3-149, story:3-150, operation:run.outcomes, operation:run.failed_requests
+/// Covers: `story:3-149`, `story:3-150`, `operation:run.outcomes`, `operation:run.failed_requests`
 #[test]
 fn a_run_no_program_holds_is_read_from_its_committed_state() {
     let env = TestEnv::new();
@@ -328,7 +324,7 @@ fn a_run_no_program_holds_is_read_from_its_committed_state() {
     );
 }
 
-/// Covers: error:run_not_found
+/// Covers: `error:run_not_found`
 #[test]
 fn reading_the_outcomes_of_no_run_fails_with_run_not_found() {
     let env = TestEnv::new();
@@ -352,7 +348,7 @@ fn reading_the_outcomes_of_no_run_fails_with_run_not_found() {
 /// `skipped` with that refusal's reason, not `failed`, and is never
 /// retried (ADR 0093).
 ///
-/// Covers: story:6-244, operation:run.outcomes
+/// Covers: `story:6-244`, `operation:run.outcomes`
 #[rstest]
 #[case::robots_txt("robots_txt")]
 #[case::crawl_delay("crawl_delay")]

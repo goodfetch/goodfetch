@@ -9,10 +9,6 @@
     clippy::disallowed_methods,
     reason = "the tests read the Daemon's log files, and wait for its log writer between two moments"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 
@@ -71,7 +67,7 @@ fn started(env: &TestEnv) -> DaemonClient {
 /// `daemon run` keeps ADR 0049's JSON lines on stdout, for its platform to
 /// collect and rotate, and writes no log file of its own.
 ///
-/// Covers: row:RT-17, command:daemon.run, setting:log.output
+/// Covers: `row:RT-17`, `command:daemon.run`, `setting:log.output`
 #[test]
 fn daemon_run_writes_json_lines_to_stdout_and_no_log_file() {
     let env = TestEnv::new();
@@ -107,7 +103,7 @@ fn daemon_run_writes_json_lines_to_stdout_and_no_log_file() {
 /// rotates, `log.file.max_files` are kept, and each holds at most the size
 /// and one line more.
 ///
-/// Covers: row:RT-17, command:daemon.start, setting:log.file.max_size, setting:log.file.max_files
+/// Covers: `row:RT-17`, `command:daemon.start`, `setting:log.file.max_size`, `setting:log.file.max_files`
 #[test]
 fn a_started_daemon_rotates_its_log_files_at_their_size_and_keeps_their_count() {
     let env = TestEnv::new();
@@ -152,7 +148,7 @@ fn a_started_daemon_rotates_its_log_files_at_their_size_and_keeps_their_count() 
 /// At the default level, `info`, a Daemon's log follows what happens to
 /// it, never the number of requests: 1,000 calls write no line each.
 ///
-/// Covers: row:RT-17, setting:log.level
+/// Covers: `row:RT-17`, `setting:log.level`
 #[test]
 fn at_the_default_level_a_thousand_requests_write_no_line_per_request() {
     let env = TestEnv::new();
@@ -213,7 +209,7 @@ fn wait_for_log_settle(log: &Path) {
 /// counted, and the last count comes before the first line written once
 /// space returns.
 ///
-/// Covers: row:RT-17, command:daemon.run, setting:log.output
+/// Covers: `row:RT-17`, `command:daemon.run`, `setting:log.output`
 #[cfg(target_os = "linux")]
 #[test]
 fn on_a_full_filesystem_the_daemon_keeps_serving_and_then_says_how_many_lines_it_dropped() {

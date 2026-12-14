@@ -5,10 +5,6 @@
 //! `usage raise`, a person's answer, is asked in a pseudo-terminal and
 //! refused with `person_required` under `--json` or when stdin is no
 //! terminal (ADRs 0011, 0041 and 0069).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::{ErrorGroup, Product};
 use goodfetch_protocol::connection::Surface;
@@ -24,7 +20,7 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 /// Under `--json`, `usage list` prints `UsageListResult`; for people, its
 /// fields.
 ///
-/// Covers: story:3-67, story:3-79, story:11-212, command:usage.set, command:usage.list
+/// Covers: `story:3-67`, `story:3-79`, `story:11-212`, `command:usage.set`, `command:usage.list`
 #[test]
 fn usage_lists_a_limit_set_in_the_ledger_of_the_goodfetch_home() {
     let env = TestEnv::new();
@@ -86,7 +82,7 @@ fn usage_lists_a_limit_set_in_the_ledger_of_the_goodfetch_home() {
 /// container without a persistent volume, so `usage` warns (ADR 0041).
 /// `/dev/shm` is a tmpfs on every Linux.
 ///
-/// Covers: story:3-78
+/// Covers: `story:3-78`
 #[cfg(target_os = "linux")]
 #[test]
 fn usage_warns_when_the_ledger_sits_on_a_temporary_filesystem() {
@@ -146,7 +142,7 @@ pub(crate) fn install_limit(env: &TestEnv) -> (Value, Value) {
     (limit["amount"].clone(), limit["set_by"].clone())
 }
 
-/// Covers: story:3-75, story:11-210, command:usage.raise
+/// Covers: `story:3-75`, `story:11-210`, `command:usage.raise`
 #[rstest::rstest]
 #[case::answered_yes("y", (json!(1_000), json!("person")))]
 #[case::answered_no("n", (json!(500), json!("client")))]
@@ -183,7 +179,7 @@ fn usage_raise_asks_the_person_at_the_terminal(
 /// in its process under `--attached`, the Daemon of the major, which it
 /// starts, under `--daemon`; either raises the same Limit (ticket #1183).
 ///
-/// Covers: story:3-75, story:11-199, command:usage.raise
+/// Covers: `story:3-75`, `story:11-199`, `command:usage.raise`
 #[rstest::rstest]
 #[case::attached(On::Attached)]
 #[case::daemon(On::Daemon)]
@@ -256,7 +252,7 @@ pub(crate) fn refusal(output: &Output, json: bool) -> (Value, Value, String) {
 /// `4`, its `fix` names the interactive command and the Kennel, and the
 /// Limit stays as it was.
 ///
-/// Covers: story:3-75, story:11-210, command:usage.raise, exit:refused
+/// Covers: `story:3-75`, `story:11-210`, `command:usage.raise`, `exit:refused`
 #[rstest::rstest]
 #[case::under_json(true, Some("y\n"))]
 #[case::from_a_pipe(false, Some("y\n"))]
@@ -301,7 +297,7 @@ fn usage_raise_is_refused_where_no_person_answers(#[case] json: bool, #[case] st
 /// `usage raise --json` is refused at a terminal too: a person answers
 /// the prompt, never a program reading its JSON. It asks nothing.
 ///
-/// Covers: story:11-210, command:usage.raise
+/// Covers: `story:11-210`, `command:usage.raise`
 #[test]
 fn usage_raise_under_json_is_refused_at_a_terminal() {
     let env = TestEnv::new();
@@ -338,7 +334,7 @@ fn usage_raise_under_json_is_refused_at_a_terminal() {
 /// group, which the SDKs raise as their `RefusedError`, and the same
 /// retryable.
 ///
-/// Covers: story:11-210, operation:usage.raise, error:person_required
+/// Covers: `story:11-210`, `operation:usage.raise`, `error:person_required`
 #[test]
 fn person_required_is_one_refusal_for_the_cli_and_an_agent() {
     let env = TestEnv::new();

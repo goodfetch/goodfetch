@@ -26,10 +26,6 @@
     clippy::too_many_lines,
     reason = "each integration test drives one multi-step JSON-RPC scenario end to end"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -60,7 +56,7 @@ fn audit_kinds(home: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Covers: story:5-63, setting:saved_identity.max_unused_age, operation:session.save_identity, operation:identity.list, error:saved_identity_mismatch, error:saved_identity_not_found
+/// Covers: `story:5-63`, `setting:saved_identity.max_unused_age`, `operation:session.save_identity`, `operation:identity.list`, `error:saved_identity_mismatch`, `error:saved_identity_not_found`
 #[test]
 fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
     let env = TestEnv::new();
@@ -339,7 +335,7 @@ fn save_reuse_mismatches_and_expiry_work_with_encrypted_store() {
     });
 }
 
-/// Covers: story:5-63, operation:identity.import, operation:identity.export, operation:identity.export_storage_state, error:person_required
+/// Covers: `story:5-63`, `operation:identity.import`, `operation:identity.export`, `operation:identity.export_storage_state`, `error:person_required`
 #[test]
 fn identity_import_export_and_person_only_storage_state() {
     let env = TestEnv::new();

@@ -9,10 +9,6 @@
 //! certificate authority trusted through `tls.trusted_cas` in user
 //! configuration: no test reaches the internet.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests read and write the homes' files, and run the sources' stand-in on a thread, outside any engine (ADR 0062)"
 )]
@@ -120,7 +116,7 @@ fn embedded_date() -> Value {
         .clone()
 }
 
-/// Covers: story:5-97, setting:clean_up.update
+/// Covers: `story:5-97`, `setting:clean_up.update`
 #[test]
 fn a_run_holds_to_the_embedded_part_by_default_named_with_its_date_and_release() {
     let env = TestEnv::new();
@@ -152,7 +148,7 @@ fn a_run_holds_to_the_embedded_part_by_default_named_with_its_date_and_release()
 /// The embedded part's digest is the Browser cache's digest of its files,
 /// so a copy of them that a release publishes is checked as any download
 /// is (ADR 0024).
-/// Covers: story:5-97
+/// Covers: `story:5-97`
 #[test]
 fn the_embedded_parts_digest_is_the_browser_caches_digest_of_its_files() {
     let rules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../goodfetch-clean-up-rules/rules");
@@ -384,7 +380,7 @@ fn held(home: &Path, run_id: &str) -> Vec<(Value, Value, Value)> {
 /// Run resumed from its Checkpoint in that other home fetches its version
 /// by digest and blocks exactly what it blocked before, by the Proving
 /// ground's record of the requests it received.
-/// Covers: story:5-97, setting:clean_up.version, setting:clean_up.channel, operation:run.resume, format:clean-up-rules, story:3-37
+/// Covers: `story:5-97`, `setting:clean_up.version`, `setting:clean_up.channel`, `operation:run.resume`, `format:clean-up-rules`, `story:3-37`
 #[cfg(unix)]
 #[test]
 fn runs_pinned_to_two_days_versions_keep_their_own_and_a_resume_in_another_home_blocks_the_same() {
@@ -491,7 +487,7 @@ fn lists_configuration(stand_in: &StandIn) -> String {
 /// `clean_up.update = upstream` fetches the Filter lists from the URLs
 /// `clean_up.lists` names, drops their cookie sections, and the Run holds
 /// to the version they make, by its digest, named in Provenance.
-/// Covers: story:5-97, setting:clean_up.update, setting:clean_up.lists, format:clean-up-rules
+/// Covers: `story:5-97`, `setting:clean_up.update`, `setting:clean_up.lists`, `format:clean-up-rules`
 #[cfg(unix)]
 #[test]
 fn upstream_lists_are_fetched_from_their_urls_without_their_cookie_sections() {
@@ -547,7 +543,7 @@ fn upstream_lists_are_fetched_from_their_urls_without_their_cookie_sections() {
 /// removal-only rules: their network rules never block, their cosmetic
 /// rules never hide on the live page, and `page.formats` removes what they
 /// match and names the rule in Provenance (ADR 0047, issue 2379).
-/// Covers: story:5-97, story:5-98, story:5-100, setting:clean_up.update, setting:clean_up.lists
+/// Covers: `story:5-97`, `story:5-98`, `story:5-100`, `setting:clean_up.update`, `setting:clean_up.lists`
 #[cfg(unix)]
 #[test]
 fn upstream_lists_keep_cookie_sections_as_removal_only_rules() {
@@ -629,7 +625,7 @@ fn upstream_lists_keep_cookie_sections_as_removal_only_rules() {
 /// A Run that `clean_up.version` pins to a daily version older than 14
 /// days, and past its expiry, holds to it, and its Run report warns that
 /// its rules are stale.
-/// Covers: story:5-97, setting:clean_up.version, setting:clean_up.channel, format:clean-up-rules, story:3-155
+/// Covers: `story:5-97`, `setting:clean_up.version`, `setting:clean_up.channel`, `format:clean-up-rules`, `story:3-155`
 #[test]
 fn a_run_pinned_to_a_version_older_than_14_days_holds_to_it_with_a_stale_warning() {
     let env = TestEnv::new();
@@ -682,7 +678,7 @@ fn refused(answer: &Value) -> (Value, Value) {
 /// `clean_up.update = daily` is refused when the Run starts, as
 /// `capability_unavailable` naming the setting, until the engine checks the
 /// channel's signature.
-/// Covers: story:5-97, setting:clean_up.update, error:capability_unavailable
+/// Covers: `story:5-97`, `setting:clean_up.update`, `error:capability_unavailable`
 #[test]
 fn what_the_engine_cannot_do_yet_is_refused_when_the_run_starts() {
     let env = TestEnv::new();
@@ -699,7 +695,7 @@ fn what_the_engine_cannot_do_yet_is_refused_when_the_run_starts() {
 /// and project configuration: a run's `clean_up.channel` or
 /// `clean_up.lists` is `setting_locked`, so a Recipe or an agent cannot
 /// point the engine's fetches at another host.
-/// Covers: setting:clean_up.channel, setting:clean_up.lists, error:setting_locked
+/// Covers: `setting:clean_up.channel`, `setting:clean_up.lists`, `error:setting_locked`
 #[test]
 fn a_runs_own_clean_up_sources_are_setting_locked() {
     let env = TestEnv::new();
@@ -727,7 +723,7 @@ fn a_runs_own_clean_up_sources_are_setting_locked() {
 /// not the bytes its digest names, one the channel serves as files of
 /// another digest, and one `egress.offline` keeps from being fetched are
 /// the Browser cache's download refusals.
-/// Covers: story:5-97, setting:clean_up.version, setting:clean_up.channel, error:setting_invalid, error:artifact_download_failed, error:artifact_unavailable_offline
+/// Covers: `story:5-97`, `setting:clean_up.version`, `setting:clean_up.channel`, `error:setting_invalid`, `error:artifact_download_failed`, `error:artifact_unavailable_offline`
 #[test]
 fn a_pinned_version_the_engine_cannot_have_refuses_the_start() {
     let env = TestEnv::new();
@@ -812,7 +808,7 @@ fn a_pinned_version_the_engine_cannot_have_refuses_the_start() {
 /// manifest nests past `network.max_json_depth` refuses the start naming the
 /// setting, and no Run is recorded; a Run that lowers the setting below a
 /// manifest it would read refuses that one too.
-/// Covers: story:5-97, setting:clean_up.version, setting:network.max_json_depth, error:response_limit_exceeded
+/// Covers: `story:5-97`, `setting:clean_up.version`, `setting:network.max_json_depth`, `error:response_limit_exceeded`
 #[test]
 fn a_pinned_versions_manifest_past_the_json_depth_refuses_the_start() {
     let env = TestEnv::new();
@@ -871,7 +867,7 @@ fn fallback_reasons(home: &Path, run_id: &str) -> Vec<Value> {
 /// When the Filter lists' authors refuse them, or do not answer within
 /// `clean_up.fetch_timeout`, a new Run holds to the embedded part instead,
 /// at once, and its Run report and Provenance say why.
-/// Covers: story:5-97, setting:clean_up.update, setting:clean_up.lists, setting:clean_up.fetch_timeout
+/// Covers: `story:5-97`, `setting:clean_up.update`, `setting:clean_up.lists`, `setting:clean_up.fetch_timeout`
 #[test]
 fn upstream_lists_refused_or_stalled_fall_back_to_the_embedded_part_with_a_warning() {
     let env = TestEnv::new();
@@ -919,7 +915,7 @@ fn upstream_lists_refused_or_stalled_fall_back_to_the_embedded_part_with_a_warni
 /// channel's registry alone, no list is asked for and a new Run holds to
 /// the embedded part, while with it listed for the lists' domain too, the
 /// Run holds to the lists it fetched.
-/// Covers: story:5-97, setting:tls.trusted_cas, setting:clean_up.update, setting:clean_up.lists
+/// Covers: `story:5-97`, `setting:tls.trusted_cas`, `setting:clean_up.update`, `setting:clean_up.lists`
 #[test]
 fn upstream_lists_are_trusted_only_under_the_authorities_listed_for_their_own_domain() {
     let (elsewhere, own) = (TestEnv::new(), TestEnv::new());
@@ -974,7 +970,7 @@ fn upstream_lists_are_trusted_only_under_the_authorities_listed_for_their_own_do
 /// 2026-11-16, #2688), so this Run turns every list off and its Session
 /// turns them on: the lists load on that Session's first page, after the
 /// files went.
-/// Covers: story:5-97, setting:clean_up.version, format:clean-up-rules
+/// Covers: `story:5-97`, `setting:clean_up.version`, `format:clean-up-rules`
 #[cfg(unix)]
 #[test]
 fn a_version_whose_files_went_before_the_first_page_falls_back_with_a_warning() {
@@ -1073,7 +1069,7 @@ fn read_result_text(
 /// `/extra-list.txt`: the Run starts and blocks `/js/extra-only.js` on
 /// `/extra` while `/js/site.js` and its cookie-section URL
 /// `/js/cookie-section-only.js` still load.
-/// Covers: setting:filter_lists.extra
+/// Covers: `setting:filter_lists.extra`
 #[cfg(unix)]
 #[test]
 fn filter_lists_extra_fetches_proving_ground_list_and_blocks_its_rules() {
@@ -1117,7 +1113,7 @@ fn filter_lists_extra_fetches_proving_ground_list_and_blocks_its_rules() {
 /// runs an `extra` list's scriptlet ONLY when set in Operator policy, user or
 /// project configuration (recording Provenance as that configuration's), never
 /// when set on the Run itself; cookie-section scriptlets never run either way.
-/// Covers: setting:filter_lists.page_scriptlets, setting:filter_lists.extra
+/// Covers: `setting:filter_lists.page_scriptlets`, `setting:filter_lists.extra`
 #[cfg(unix)]
 #[test]
 fn filter_lists_page_scriptlets_runs_extra_scriptlets_only_when_configured_and_records_provenance()
@@ -1221,7 +1217,7 @@ fn filter_lists_page_scriptlets_runs_extra_scriptlets_only_when_configured_and_r
 
 /// `filter_lists.page_scriptlets: true` also runs a built-in Filter list's
 /// scriptlet and records it in Provenance under `source: "filter_lists"`.
-/// Covers: setting:filter_lists.page_scriptlets
+/// Covers: `setting:filter_lists.page_scriptlets`
 #[cfg(unix)]
 #[test]
 fn filter_lists_page_scriptlets_runs_built_in_list_scriptlet() {
@@ -1276,7 +1272,7 @@ fn filter_lists_page_scriptlets_runs_built_in_list_scriptlet() {
 /// An `identified` Session with `browser.block_resources: ["image"]` receives
 /// no `block_resources_visible` warning, while `standard` and `stealth`
 /// Sessions with the same setting each receive one.
-/// Covers: setting:browser.block_resources, setting:browser.access_mode
+/// Covers: `setting:browser.block_resources`, `setting:browser.access_mode`
 #[cfg(unix)]
 #[test]
 fn identified_session_gets_no_block_resources_visible_warning_while_standard_and_stealth_do() {
@@ -1354,7 +1350,7 @@ fn identified_session_gets_no_block_resources_visible_warning_while_standard_and
 /// Each navigated page's Provenance (`page_blocking`) records whether blocking
 /// was on, the Clean-up rules version digest, and how many requests the Filter
 /// lists blocked during its load.
-/// Covers: story:5-97
+/// Covers: `story:5-97`
 #[cfg(unix)]
 #[test]
 fn page_provenance_records_whether_blocking_was_on_and_blocked_request_count() {
@@ -1411,7 +1407,7 @@ fn page_provenance_records_whether_blocking_was_on_and_blocked_request_count() {
     assert_eq!(entries[1]["blocked_requests"], json!(0));
 }
 
-/// Covers: story:5-100, setting:consent.on_wall, setting:consent.domains, operation:audit.export, operation:session.save_identity, operation:page.pause_answer
+/// Covers: `story:5-100`, `setting:consent.on_wall`, `setting:consent.domains`, `operation:audit.export`, `operation:session.save_identity`, `operation:page.pause_answer`
 #[cfg(unix)]
 #[test]
 fn consent_wall_ask_audit_and_saved_identity_drops_only_consent_items() {

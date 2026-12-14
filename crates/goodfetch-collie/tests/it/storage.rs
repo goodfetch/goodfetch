@@ -33,10 +33,6 @@
     clippy::disallowed_methods,
     reason = "a test reads the Daemon's token through its mount namespace, outside any async worker"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -213,7 +209,7 @@ fn exists(pid: u32, path: &Path) -> bool {
     inside_mount(pid, path).exists()
 }
 
-/// Covers: story:3-30, error:file_write_failed
+/// Covers: `story:3-30`, `error:file_write_failed`
 #[test]
 fn a_checkpoint_to_a_read_only_filesystem_fails_and_leaves_no_file() {
     let env = TestEnv::new();
@@ -262,7 +258,7 @@ fn a_checkpoint_to_a_read_only_filesystem_fails_and_leaves_no_file() {
 /// reads `storage` at `low` with its folder, freeing space brings it back
 /// to `normal`, and its report carries `storage_low`.
 ///
-/// Covers: row:RT-03, setting:storage.low_free, event:run.progress
+/// Covers: `row:RT-03`, `setting:storage.low_free`, `event:run.progress`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::through_a_daemon(Mode::Daemon)]
@@ -305,7 +301,7 @@ fn past_low_free_a_run_goes_on_and_carries_storage_low(#[case] mode: Mode) {
 /// `file_write_failed`, writing nothing; once space is freed the Run
 /// resumes and finishes.
 ///
-/// Covers: row:RT-03, setting:storage.critical_free, error:resources_exhausted, error:file_write_failed, operation:run.resume
+/// Covers: `row:RT-03`, `setting:storage.critical_free`, `error:resources_exhausted`, `error:file_write_failed`, `operation:run.resume`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::through_a_daemon(Mode::Daemon)]
@@ -388,7 +384,7 @@ fn past_critical_free_a_run_stops_resumably_and_nothing_new_is_written_there(#[c
 /// `run.finish` raises `resources_exhausted`; once space is freed the Run
 /// resumes as after a crash and finishes.
 ///
-/// Covers: row:RT-03, error:resources_exhausted, operation:run.set_progress_message, operation:run.resume
+/// Covers: `row:RT-03`, `error:resources_exhausted`, `operation:run.set_progress_message`, `operation:run.resume`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::through_a_daemon(Mode::Daemon)]
@@ -520,7 +516,7 @@ fn holds(read: &StorageMetrics, name: &str) -> Vec<String> {
 /// inodes, the Goodfetch home on the same filesystem the same, and the
 /// temporary folder's filesystem a series of its own.
 ///
-/// Covers: story:13-45, story:13-46, setting:storage.critical_free, setting:ops.address
+/// Covers: `story:13-45`, `story:13-46`, `setting:storage.critical_free`, `setting:ops.address`
 #[test]
 fn readyz_fails_while_run_states_filesystem_is_critical_and_the_metrics_read_its_level() {
     let env = TestEnv::new();
@@ -581,7 +577,7 @@ fn readyz_fails_while_run_states_filesystem_is_critical_and_the_metrics_read_its
 /// `critical`, though the run folders' stays at `normal`, and `/readyz`
 /// succeeds again once space is freed.
 ///
-/// Covers: story:13-45, story:13-46, setting:storage.critical_free, setting:run_state.layout
+/// Covers: `story:13-45`, `story:13-46`, `setting:storage.critical_free`, `setting:run_state.layout`
 #[test]
 fn in_the_per_install_layout_readyz_follows_the_install_databases_filesystem() {
     let env = TestEnv::new();

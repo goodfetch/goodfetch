@@ -23,7 +23,7 @@ const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 /// The person's crawl.
 const RUN_ID: &str = "robots-txt-off";
 
-/// Covers: story:4-117, story:4-118, row:SC-01, row:compliance-site-owner-politeness
+/// Covers: `story:4-117`, `story:4-118`, `row:SC-01`, `row:compliance-site-owner-politeness`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-031", "cli", Path::new(FOXHOUND), ResultDocument::journey)

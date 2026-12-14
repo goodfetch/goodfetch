@@ -33,7 +33,7 @@ const NIGHTLY: &str = "nightly";
 /// fail with `connection_forked` at once, while a Connection the child
 /// opens to its own linked engine starts and finishes a Run; the parent's
 /// Run and Connection still work after.
-/// Covers: story:11-23
+/// Covers: `story:11-23`
 #[test]
 fn a_connection_used_after_fork_fails_in_the_child_which_connects_on_its_own_linked() {
     let _case = ClientCaseRun::start(
@@ -97,7 +97,7 @@ fn a_connection_used_after_fork_fails_in_the_child_which_connects_on_its_own_lin
 /// while the child's own Connection to a Scripted engine of its own starts
 /// and finishes a Run; the parent's close of its Run still reaches its
 /// engine.
-/// Covers: story:11-23, error:connection_forked
+/// Covers: `story:11-23`, `error:connection_forked`
 #[test]
 fn a_connection_used_after_fork_fails_in_the_child_which_connects_on_its_own_attached() {
     let (env, child_env) = (TestEnv::new(), TestEnv::new());

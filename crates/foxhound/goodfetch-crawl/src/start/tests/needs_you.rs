@@ -2,10 +2,6 @@
 //! ADR 0087): a source this crate's test passes in as a value of its own
 //! contribution, of a kind neither the engine nor Collie names, lists its
 //! item in `needs_you.list` beside the engine's own sources.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::needs_you::{
     Answering, Changes, NeedsYouSource, Primitives, SourceContext, SourceError,
@@ -71,7 +67,7 @@ fn with_source() -> Engine {
     Engine::new(identity, &composition).unwrap()
 }
 
-/// Covers: story:12-23, operation:needs_you.list
+/// Covers: `story:12-23`, `operation:needs_you.list`
 #[test]
 fn a_kind_another_crate_passes_in_is_listed_without_the_engine_naming_it() {
     let env = TestEnv::new();

@@ -3,10 +3,6 @@
 //! conformance case played against the Scripted engine as a Daemon.
 //! TypeScript's `identities.test.ts` and Python's `test_identities.py` are its
 //! twins.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_collie_client::transport::{Endpoint, Network};
 use goodfetch_collie_client::{ClientConnection, ConnectionRuntime, Error, ErrorCode};
@@ -148,7 +144,7 @@ async fn play(endpoint: DaemonEndpoint) -> Outcomes {
 /// save/import/delete/export is declined in a Human pause, and keeps any Secret
 /// canary out of returned structs, Debug representations, and errors.
 ///
-/// Covers: story:11-93, operation:session.save_identity, operation:identity.list, operation:identity.import, operation:identity.delete, operation:identity.export, error:session_not_savable, error:human_pause_declined
+/// Covers: `story:11-93`, `operation:session.save_identity`, `operation:identity.list`, `operation:identity.import`, `operation:identity.delete`, `operation:identity.export`, `error:session_not_savable`, `error:human_pause_declined`
 #[test]
 fn identities_save_manage_and_pause() {
     let _case = ClientCaseRun::start(

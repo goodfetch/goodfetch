@@ -6,10 +6,6 @@
 //! table a Plugin's request meets is refused before it connects; and a
 //! redirect reaches the Plugin unfollowed, its location judged as a new
 //! `net.fetch`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -188,7 +184,7 @@ fn run_case(proving_ground: &ProvingGround, case: &SsrfCase, endpoint: bool) -> 
 /// settings allow its pages every private address, while the positive
 /// control, the same loopback target as the Plugin's endpoint, is reached.
 ///
-/// Covers: story:7-57, story:7-58, error:egress_refused, setting:egress.private_ranges, setting:security.resolved_ip_check
+/// Covers: `story:7-57`, `story:7-58`, `error:egress_refused`, `setting:egress.private_ranges`, `setting:security.resolved_ip_check`
 #[test]
 fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_before_it_connects() {
     let env = TestEnv::new();
@@ -231,7 +227,7 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_before_it_connects() {
 /// loopback listener that closes the connection it accepts, fails with
 /// `plugin_fetch_failed`, which the Plugin may retry.
 ///
-/// Covers: story:7-57, error:plugin_fetch_failed
+/// Covers: `story:7-57`, `error:plugin_fetch_failed`
 #[test]
 fn a_request_that_gets_no_response_fails_with_plugin_fetch_failed() {
     let runtime = goodfetch_test_support::runtime();
@@ -262,7 +258,7 @@ fn a_request_that_gets_no_response_fails_with_plugin_fetch_failed() {
 /// Plugin's endpoint, answers `302`, and the landing it names is refused
 /// with `egress_refused` before any request reaches it.
 ///
-/// Covers: story:7-57, story:7-58, error:egress_refused
+/// Covers: `story:7-57`, `story:7-58`, `error:egress_refused`
 #[test]
 fn a_redirect_reaches_the_plugin_unfollowed_and_its_location_is_judged_anew() {
     let env = TestEnv::new();
@@ -378,7 +374,7 @@ fn plugin_traffic_controls() -> SsrfTable {
 /// opening a TCP connection, while the positive control (the Plugin's own
 /// configured endpoint) connects to the watched target.
 ///
-/// Covers: story:7-55, story:7-61, error:egress_refused
+/// Covers: `story:7-55`, `story:7-61`, `error:egress_refused`
 #[test]
 fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_net_connect_before_it_connects() {
     let env = TestEnv::new();
@@ -421,7 +417,7 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_net_connect_before_
 /// the per-instance proxy before opening an upstream TCP connection, while the
 /// positive control (the Plugin's own configured endpoint) connects.
 ///
-/// Covers: story:7-55, story:7-61, error:egress_refused
+/// Covers: `story:7-55`, `story:7-61`, `error:egress_refused`
 #[test]
 fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_proxy_tcp_before_it_connects() {
     let env = TestEnv::new();
@@ -620,7 +616,7 @@ async fn assert_socks5_proxy_flows(
     }
 }
 
-/// Covers: story:7-55, story:7-61
+/// Covers: `story:7-55`, `story:7-61`
 #[test]
 fn proxy_tcp_allows_configured_endpoint_over_http_and_socks5_refuses_others_and_uses_distinct_credentials()
  {
@@ -818,7 +814,7 @@ async fn answer_in_memory_hello(
 /// closes the stream when its call's lease ends, and reports bytes, time and
 /// destination once through [`StreamAccountant`].
 ///
-/// Covers: story:7-55, story:7-61
+/// Covers: `story:7-55`, `story:7-61`
 #[test]
 fn net_connect_stream_carries_frames_under_credits_closes_with_lease_and_records_usage_and_trace() {
     let runtime = goodfetch_test_support::runtime();
@@ -929,7 +925,7 @@ fn net_connect_stream_carries_frames_under_credits_closes_with_lease_and_records
 /// simultaneously streams replies back (saturating `stream_events`) must never
 /// deadlock the `PluginInstance` actor loop (ADR 0033).
 ///
-/// Covers: story:7-55
+/// Covers: `story:7-55`
 #[expect(
     clippy::too_many_lines,
     reason = "exercises full in-memory net.connect bidirectional frame burst without deadlocking"
@@ -1104,7 +1100,7 @@ fn net_connect_many_small_bidirectional_frames_never_deadlock_instance_loop() {
 /// Hooks and Extractors may declare only `none` and are always refused
 /// `net.connect` with `plugin_call_back_refused`.
 ///
-/// Covers: story:7-55, story:7-61, error:plugin_call_back_refused
+/// Covers: `story:7-55`, `story:7-61`, `error:plugin_call_back_refused`
 #[test]
 fn hook_and_extractor_plugins_are_refused_net_connect() {
     let runtime = goodfetch_test_support::runtime();

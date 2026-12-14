@@ -56,7 +56,6 @@ describe("The project file Collie.connect() reads", { tags: ["hermetic"] }, () =
         projectScript(testEnv, "run/project-file-carried.json", project),
       );
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, project });
       // The script expects each call's params, so it plays to its end only
       // when both carry the file read.
@@ -171,7 +170,6 @@ describe("The project file Collie.connect() reads", { tags: ["hermetic"] }, () =
       );
       const env = scriptedEngineEnv(testEnv, "collie", "connect/hello-never-answered.json");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env, project, timeout }));
 
       await clientCase.check(
@@ -210,7 +208,6 @@ describe("The project file Collie.connect() reads", { tags: ["hermetic"] }, () =
       );
       const env = scriptedEngineEnv(testEnv, "collie", "connect/reached-attached.json");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({
         env,
         project,

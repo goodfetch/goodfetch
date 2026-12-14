@@ -89,7 +89,7 @@ fn sent(api: Api, status: u16, body: &str) -> (Result<(), &'static str>, Posted)
 
 /// An email through Resend is one `POST /emails` of JSON, its API key a
 /// bearer token, carrying both parts and its link without credentials.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_email_through_resend_is_one_json_post() {
     let (sent, request) = sent(Api::Resend, 200, r#"{"id":"49a3999c"}"#);
@@ -133,7 +133,7 @@ fn an_email_through_resend_is_one_json_post() {
 
 /// An email through Postmark is one `POST /email` of JSON on the
 /// `outbound` stream, its server token in its own header.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_email_through_postmark_is_one_json_post() {
     let (sent, request) = sent(Api::Postmark, 200, r#"{"ErrorCode":0,"Message":"OK"}"#);
@@ -180,7 +180,7 @@ fn an_email_through_postmark_is_one_json_post() {
 
 /// An email through SendGrid is one `POST /v3/mail/send` of JSON, its
 /// recipients in one personalization, its parts plain text then HTML.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_email_through_sendgrid_is_one_json_post() {
     let (sent, request) = sent(Api::Sendgrid, 202, "");
@@ -215,7 +215,7 @@ fn an_email_through_sendgrid_is_one_json_post() {
 
 /// An email through Mailgun is one `POST /v3/<domain>/messages` of a
 /// form, a `to` for each recipient, authenticated as `api` with the key.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_email_through_mailgun_is_one_form_post() {
     let (sent, request) = sent(Api::Mailgun, 200, r#"{"id":"<1@mg>","message":"Queued"}"#);
@@ -268,7 +268,7 @@ fn an_email_through_mailgun_is_one_form_post() {
 /// idempotency key, within Resend's 256 characters, so Resend sends a
 /// retried Notification once; the same Notification on another channel
 /// carries another key, and is sent too.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn resend_attempts_of_one_notification_share_an_idempotency_key() {
     let (server, posted) = stand_in(200, &[], "{}");
@@ -318,7 +318,7 @@ fn resend_attempts_of_one_notification_share_an_idempotency_key() {
 
 /// Mailgun's region picks its API's host when no URL is given, and a
 /// domain that would leave its path is refused.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::us(MailgunRegion::Us, DOMAIN, Ok("api.mailgun.net"))]
 #[case::eu(MailgunRegion::Eu, DOMAIN, Ok("api.eu.mailgun.net"))]
@@ -365,7 +365,7 @@ fn answered(
 /// Resend's translation table: each answer it knows, by the error `name`
 /// in its body or by its status, maps to its failure, with the wait a
 /// `Retry-After` asks for; an answer it does not know is `unrecognized`.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::rate_limited(429, &[("retry-after", "60")], r#"{"statusCode":429,"name":"rate_limit_exceeded"}"#, ("rate_limited", true, Some(Duration::from_mins(1))))]
 #[case::daily_quota(429, &[], r#"{"name":"daily_quota_exceeded"}"#, ("rate_limited", true, None))]
@@ -410,7 +410,7 @@ fn each_resend_answer_maps_to_its_failure(
 /// Postmark's translation table: each answer it knows, by the `ErrorCode`
 /// in its body or by its status, maps to its failure; an answer it does
 /// not know is `unrecognized`.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::bad_token(401, &[], r#"{"ErrorCode":10,"Message":"Bad or missing API token"}"#, ("unauthorized", false, None))]
 #[case::pending_approval(422, &[], r#"{"ErrorCode":412}"#, ("unauthorized", false, None))]
@@ -444,7 +444,7 @@ fn each_postmark_answer_maps_to_its_failure(
 /// failure, a rate limit waiting until its `X-RateLimit-Reset`, a reset
 /// already past asking for no wait; a status it does not know is
 /// `unrecognized`.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::bad_request(400, &[], r#"{"errors":[{"message":"bad"}]}"#, ("rejected", false, None))]
 #[case::unauthorized(401, &[], "", ("unauthorized", false, None))]
@@ -469,7 +469,7 @@ fn each_sendgrid_answer_maps_to_its_failure(
 
 /// A SendGrid rate limit waits until its `X-RateLimit-Reset`, in seconds
 /// since the epoch, from when the answer arrived.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn a_sendgrid_rate_limit_waits_until_its_reset() {
     let clock = Clock::system();
@@ -501,7 +501,7 @@ fn a_sendgrid_rate_limit_waits_until_its_reset() {
 /// Mailgun's translation table: each status it knows maps to its failure,
 /// its own `420` and `429` rate limits included; a status it does not
 /// know is `unrecognized`.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::bad_request(400, &[], r#"{"message":"'from' parameter is missing"}"#, ("rejected", false, None))]
 #[case::unauthorized(401, &[], "Forbidden", ("unauthorized", false, None))]
@@ -523,7 +523,7 @@ fn each_mailgun_answer_maps_to_its_failure(
 }
 
 /// A provider whose API refuses the connection is `unreachable`, retried.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 #[expect(
     clippy::disallowed_types,

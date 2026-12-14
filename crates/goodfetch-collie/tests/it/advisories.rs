@@ -39,10 +39,6 @@
 //!    - `crates/goodfetch-page/fuzz/relay_request_head/` (`egress_relay.rs`)
 //!    - `crates/goodfetch-page/fuzz/relay_client_hello/` (`egress_relay.rs`)
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests run a local HTTP stand-in and watched target on a thread of their own"
 )]
@@ -204,7 +200,7 @@ fn accepted_any(listener: &TcpListener) -> bool {
 /// zero connections reach the watched listener, while a redirect to the
 /// allowed origin succeeds (positive control; ADR 0017, ADR 0067; ticket 650).
 ///
-/// Covers: story:4-92, story:4-5, error:egress_refused, operation:page.goto
+/// Covers: `story:4-92`, `story:4-5`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn cve_2024_56800_a_page_redirect_to_metadata_or_an_intranet_is_refused_on_chromium() {
     let env = TestEnv::new();
@@ -271,7 +267,7 @@ fn cve_2024_56800_a_page_redirect_to_metadata_or_an_intranet_is_refused_on_chrom
 /// `egress_relay::tests::cve_2026_32857_a_changed_dns_answer_to_metadata_or_intranet_is_refused_at_the_egress_relay`
 /// (ADR 0017, ADR 0067; ticket 650).
 ///
-/// Covers: story:4-92, story:4-5, error:egress_refused, operation:page.goto
+/// Covers: `story:4-92`, `story:4-5`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn cve_2026_32857_a_redirect_bypass_to_encoded_metadata_is_refused_on_chromium() {
     let env = TestEnv::new();
@@ -325,7 +321,7 @@ fn cve_2026_32857_a_redirect_bypass_to_encoded_metadata_is_refused_on_chromium()
 /// text on the same page is returned intact (positive control; ADR 0014,
 /// ADR 0067; ticket 650).
 ///
-/// Covers: story:4-92, story:4-75, operation:page.formats, operation:page.evaluate
+/// Covers: `story:4-92`, `story:4-75`, `operation:page.formats`, `operation:page.evaluate`
 #[test]
 fn playwright_mcp_1566_a_password_secret_is_masked_in_page_reads_and_never_returned_raw() {
     let env = TestEnv::new();

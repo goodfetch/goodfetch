@@ -15,7 +15,6 @@
 // its text content and its attributes.
 // oxlint-disable-next-line no-unused-vars -- `Runtime.callFunctionOn` calls it
 function readFields({ fields }) {
-  // oxlint-disable-next-line unicorn/consistent-function-scoping -- CDP sends `readFields` alone
   const all = ({ kind, selector }, from) => {
     if (kind === "xpath") {
       const snapshot = document.evaluate(
@@ -34,7 +33,6 @@ function readFields({ fields }) {
     }
     return Array.from(from.querySelectorAll(selector));
   };
-  // oxlint-disable-next-line unicorn/consistent-function-scoping -- CDP sends `readFields` alone
   const first = ({ kind, selector }, from) => {
     if (kind === "xpath") {
       const node = document.evaluate(
@@ -69,7 +67,6 @@ function readFields({ fields }) {
       }
     }
   }
-  // oxlint-disable-next-line unicorn/consistent-function-scoping -- CDP sends `readFields` alone
   const read = (element) =>
     element && {
       tag: element.localName,

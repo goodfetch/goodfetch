@@ -7,10 +7,6 @@
 //! refuse an over-long URL, a deep path and a repeated segment, leaving the
 //! Run `unverified` (ADR 0120; pitfall U10). Each refusal is counted in the
 //! Run report by its setting, and the report read back later says the same.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv};
 use rstest::rstest;
@@ -127,7 +123,7 @@ fn crawled(
 /// level with their reasons, the Proving ground receives no more than they
 /// admitted, and the Run ends `incomplete`, the refusal counted.
 ///
-/// Covers: story:6-227, setting:crawl.max_depth, setting:crawl.max_requests, operation:crawl_request.enqueue
+/// Covers: `story:6-227`, `setting:crawl.max_depth`, `setting:crawl.max_requests`, `operation:crawl_request.enqueue`
 #[rstest]
 #[case::depth("max_depth", "crawl.max_depth")]
 #[case::requests("max_requests", "crawl.max_requests")]
@@ -161,7 +157,7 @@ fn a_bound_refuses_further_enqueues_and_the_run_ends_incomplete(
 /// `crawl.max_requests` cuts it, and the Run is `incomplete`. Unset,
 /// neither bound cuts anything.
 ///
-/// Covers: story:6-228, story:6-227, setting:crawl.max_segment_repeats, setting:crawl.max_requests
+/// Covers: `story:6-228`, `story:6-227`, `setting:crawl.max_segment_repeats`, `setting:crawl.max_requests`
 #[test]
 fn the_default_repeat_cap_ends_a_relative_link_loop_and_null_turns_it_off() {
     let capped = crawl_archive(&json!({}));
@@ -208,7 +204,7 @@ fn the_default_repeat_cap_ends_a_relative_link_loop_and_null_turns_it_off() {
 /// link to another host is `out_of_scope` and no cap's; with the three caps
 /// set to `null`, the Run admits them all and is `complete`.
 ///
-/// Covers: story:6-228, setting:crawl.max_url_length, setting:crawl.max_path_segments, setting:crawl.max_segment_repeats, operation:run.add_seed
+/// Covers: `story:6-228`, `setting:crawl.max_url_length`, `setting:crawl.max_path_segments`, `setting:crawl.max_segment_repeats`, `operation:run.add_seed`
 #[rstest]
 #[case::built_in(
     json!({ "handle_statuses": [404] }),

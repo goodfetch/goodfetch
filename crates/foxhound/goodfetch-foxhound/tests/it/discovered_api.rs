@@ -9,10 +9,6 @@
 //! requests replay the plan for their own lists, by page number or by
 //! cursor, at a fraction of the browser's requests. A list whose call
 //! carries a token the site takes once stays on the browser.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 
@@ -233,7 +229,7 @@ fn crawl(
 /// document with the reload, where the browser loads every page of the
 /// list each time.
 ///
-/// Covers: story:5-119, story:5-114, setting:fetch.tier, operation:page.wait_for_response, operation:page.wait_for_request_finished, operation:page.reload, operation:response.body, operation:crawl_request.push
+/// Covers: `story:5-119`, `story:5-114`, `setting:fetch.tier`, `operation:page.wait_for_response`, `operation:page.wait_for_request_finished`, `operation:page.reload`, `operation:response.body`, `operation:crawl_request.push`
 #[rstest::rstest]
 #[case::page_number("scroll")]
 #[case::cursor("cursor")]
@@ -327,7 +323,7 @@ fn read_the_second_call(inside: &mut Inside<'_>, handle: &Value) -> Value {
 /// learned onto `discovered_api` from samples that nest within it meets the
 /// depth on a later list, and its handler is told so.
 ///
-/// Covers: story:5-119, row:SC-05, error:response_limit_exceeded, setting:network.max_json_depth, operation:page.wait_for_response
+/// Covers: `story:5-119`, `row:SC-05`, `error:response_limit_exceeded`, `setting:network.max_json_depth`, `operation:page.wait_for_response`
 #[test]
 fn a_replayed_call_past_the_json_depth_answers_its_wait_response_limit_exceeded() {
     let env = TestEnv::new();
@@ -378,7 +374,7 @@ fn a_replayed_call_past_the_json_depth_answers_its_wait_response_limit_exceeded(
 /// is refused the call, its wait escalates, and the Label stays on the
 /// browser (ADR 0020).
 ///
-/// Covers: story:5-119, setting:fetch.tier, operation:page.wait_for_response, operation:page.wait_for_request_finished
+/// Covers: `story:5-119`, `setting:fetch.tier`, `operation:page.wait_for_response`, `operation:page.wait_for_request_finished`
 #[test]
 fn a_list_whose_call_carries_a_token_taken_once_stays_on_the_browser() {
     let env = TestEnv::new();
@@ -485,7 +481,7 @@ fn later_fingerprints(
 /// tier entry names where each replay's calls left from, and every list
 /// commits the Records a crawl on the browser commits.
 ///
-/// Covers: story:5-119, setting:fetch.http_from, setting:fetch.tier
+/// Covers: `story:5-119`, `setting:fetch.http_from`, `setting:fetch.tier`
 #[test]
 fn under_learned_a_list_replays_its_calls_from_the_cheapest_sender_that_matches_the_browser() {
     let env = TestEnv::new();
@@ -689,7 +685,7 @@ mod linux {
         })
     }
 
-    /// Covers: story:4-98, story:4-102, story:4-103, error:egress_refused
+    /// Covers: `story:4-98`, `story:4-102`, `story:4-103`, `error:egress_refused`
     #[test]
     fn a_refused_replayed_call_on_discovered_api_answers_no_wait_and_reports_the_refusal() {
         let env = TestEnv::new();
@@ -1003,7 +999,7 @@ mod linux {
 /// forced `discovered_api` replaying that plan (ADRs 0020 and 0048; issue
 /// 1638).
 ///
-/// Covers: story:5-119, story:5-118, setting:fetch.tier
+/// Covers: `story:5-119`, `story:5-118`, `setting:fetch.tier`
 #[test]
 fn a_forced_discovered_api_tier_takes_one_browser_sample_and_replays_its_plan() {
     let env = TestEnv::new();
@@ -1228,7 +1224,7 @@ fn forced_network_wait_step(
 /// `discovered_api`; unanswered waits and unserved `NetworkWait` operations
 /// (`page.on`) fail with `browser_required` in one attempt with no escalation.
 ///
-/// Covers: story:6-261, story:6-259, setting:fetch.tier, setting:fetch.kept_responses.urls, error:browser_required, operation:page.wait_for_request, operation:page.wait_for_response, operation:page.wait_for_request_finished, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:page.on
+/// Covers: `story:6-261`, `story:6-259`, `setting:fetch.tier`, `setting:fetch.kept_responses.urls`, `error:browser_required`, `operation:page.wait_for_request`, `operation:page.wait_for_response`, `operation:page.wait_for_request_finished`, `operation:crawl_request.kept_response`, `operation:crawl_request.kept_responses`, `operation:page.on`
 #[test]
 fn under_a_forced_discovered_api_the_network_wait_row_is_served_or_refused() {
     let env = TestEnv::new();
@@ -1426,7 +1422,7 @@ fn auto_network_wait_step(
 /// `discovered_api` (`attempt_ended`) and succeed on `browser` in the same
 /// attempt, with Provenance naming each escalating call.
 ///
-/// Covers: story:6-261, story:6-259, story:5-115, setting:fetch.tier, setting:fetch.kept_responses.urls, error:attempt_ended, operation:page.wait_for_request, operation:page.wait_for_response, operation:page.wait_for_request_finished, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:page.on
+/// Covers: `story:6-261`, `story:6-259`, `story:5-115`, `setting:fetch.tier`, `setting:fetch.kept_responses.urls`, `error:attempt_ended`, `operation:page.wait_for_request`, `operation:page.wait_for_response`, `operation:page.wait_for_request_finished`, `operation:crawl_request.kept_response`, `operation:crawl_request.kept_responses`, `operation:page.on`
 #[test]
 fn under_auto_unanswered_network_waits_on_discovered_api_escalate_once_to_the_browser() {
     let env = TestEnv::new();

@@ -78,7 +78,7 @@ async fn turn() {
 /// by the finishing delivery, or by the Run the re-admission reopens once
 /// it ended. It is never answered re-admitted and then left pending.
 ///
-/// Covers: story:6-306, operation:run.retry_failed
+/// Covers: `story:6-306`, `operation:run.retry_failed`
 #[rstest]
 fn a_re_admission_while_the_crawl_finishes_is_crawled(
     #[values(0, 1, 2, 3, 4, 8, 16, 64)] turns: usize,
@@ -130,7 +130,7 @@ fn a_re_admission_while_the_crawl_finishes_is_crawled(
 /// delivery, or refused with `run_not_found` as a seed added to an ended
 /// crawl is: it is never answered added and then left pending.
 ///
-/// Covers: story:3-128, operation:run.add_seed
+/// Covers: `story:3-128`, `operation:run.add_seed`
 #[rstest]
 fn a_seed_added_while_the_crawl_finishes_is_crawled_or_refused(
     #[values(0, 1, 2, 3, 4, 8, 16, 64)] turns: usize,

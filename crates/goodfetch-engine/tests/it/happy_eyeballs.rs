@@ -10,10 +10,6 @@
 //! socket the runtime is idle, so Tokio moves the clock to the race's next
 //! timer, which is the moment the attempt delay ends. A test that waits on
 //! the DNS fixture holds the clock still meanwhile.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::SystemTime;
@@ -62,7 +58,7 @@ fn bound_to_ipv4() -> Egress {
 /// and leave the connection unanswered (`proving-ground`'s `blackhole`).
 /// The race's moments on every OS are `happy_eyeballs`' unit tests.
 ///
-/// Covers: story:3-148, setting:resolver.attempt_delay
+/// Covers: `story:3-148`, `setting:resolver.attempt_delay`
 #[cfg(target_os = "linux")]
 #[test]
 #[expect(
@@ -97,7 +93,7 @@ fn a_host_whose_ipv6_path_drops_packets_is_reached_over_ipv4_after_the_attempt_d
 /// proxy, so the first connection fails at every address, and the second
 /// lookup asks the fixture again instead of reusing the answer.
 ///
-/// Covers: story:3-147
+/// Covers: `story:3-147`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -140,7 +136,7 @@ fn a_name_whose_every_address_failed_is_resolved_again_on_the_next_attempt() {
 
 /// The control: a connection that succeeded keeps the answer for its TTL.
 ///
-/// Covers: story:3-147
+/// Covers: `story:3-147`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -186,7 +182,7 @@ async fn both_families() -> (TcpListener, TcpListener) {
 
 /// ADR 0044 through ADR 0118.
 ///
-/// Covers: story:3-148
+/// Covers: `story:3-148`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -214,7 +210,7 @@ fn a_session_with_a_local_address_of_one_family_never_tries_the_other() {
     assert_eq!(peer, listening);
 }
 
-/// Covers: story:3-148, error:address_family_unavailable
+/// Covers: `story:3-148`, `error:address_family_unavailable`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -253,7 +249,7 @@ fn a_session_bound_to_ipv6_cannot_reach_a_host_of_ipv4_addresses_alone() {
 /// own addresses. The site's name is one the DNS fixture does not know:
 /// resolving it would fail the connection.
 ///
-/// Covers: story:3-148
+/// Covers: `story:3-148`
 #[test]
 #[expect(
     clippy::disallowed_methods,

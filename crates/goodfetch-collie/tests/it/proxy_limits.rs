@@ -5,10 +5,6 @@
 //! through a proxy is the site's, writing nothing to Politeness's domain
 //! limits and lowering no proxy ceiling, while the proxy's own 429 does; a
 //! Proxy provider's proxy that is down lowers none either.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 
@@ -70,7 +66,7 @@ pub(crate) fn ceilings(file: &std::path::Path) -> BTreeSet<(String, Option<i64>)
         .unwrap()
 }
 
-/// Covers: story:5-90, story:5-91, setting:proxy.server, setting:proxy.username
+/// Covers: `story:5-90`, `story:5-91`, `setting:proxy.server`, `setting:proxy.username`
 #[test]
 fn a_sites_429_through_a_proxy_writes_no_domain_limit_and_no_proxy_ceiling_where_the_proxy_itself_does()
  {
@@ -160,7 +156,7 @@ fn a_sites_429_through_a_proxy_writes_no_domain_limit_and_no_proxy_ceiling_where
 /// the relay could not open. Both raise `proxy_unavailable`, and neither is
 /// the proxy refusing a request, so its learned ceiling stays unset.
 ///
-/// Covers: story:5-90, setting:proxy.provider, setting:proxy.providers, error:proxy_unavailable
+/// Covers: `story:5-90`, `setting:proxy.provider`, `setting:proxy.providers`, `error:proxy_unavailable`
 #[test]
 fn a_provider_proxy_that_is_down_raises_proxy_unavailable_and_lowers_no_ceiling() {
     let env = TestEnv::new();
@@ -208,7 +204,7 @@ fn a_provider_proxy_that_is_down_raises_proxy_unavailable_and_lowers_no_ceiling(
 /// directly, so it takes none of the proxy's Permits: the proxy's key never
 /// starts a request.
 ///
-/// Covers: story:5-90, setting:proxy.bypass
+/// Covers: `story:5-90`, `setting:proxy.bypass`
 #[test]
 fn a_navigation_proxy_bypass_sends_around_the_proxy_takes_none_of_its_permits() {
     let env = TestEnv::new();

@@ -23,7 +23,6 @@ describe("a page's listeners on an Attached engine", { tags: ["browser"] }, () =
       ],
     },
     async ({ env, clientCase }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env });
       const run = await collie.start();
       const page = await run.newPage();

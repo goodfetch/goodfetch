@@ -138,7 +138,7 @@ impl CredentialApi for Met {
 /// Two engines on one keychain and one Goodfetch home that make the
 /// default key at once store it once, and each reads back the one key the
 /// keychain holds, which it then wraps its Runs' data keys under.
-/// Covers: story:4-64, setting:run_state.key_reference
+/// Covers: `story:4-64`, `setting:run_state.key_reference`
 #[test]
 fn two_engines_that_make_the_default_key_at_once_both_use_the_one_key_stored() {
     let env = TestEnv::new();

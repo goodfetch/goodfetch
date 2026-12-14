@@ -152,7 +152,7 @@ fn journal_mode(folder: &Path) -> String {
         .unwrap()
 }
 
-/// Covers: story:3-25, story:3-28, operation:run.start, operation:run.finish
+/// Covers: `story:3-25`, `story:3-28`, `operation:run.start`, `operation:run.finish`
 #[test]
 fn a_run_starts_in_the_per_major_data_folder_under_its_writers_lock_and_is_listed_in_the_run_index()
 {
@@ -248,7 +248,7 @@ fn a_generated_run_id_is_a_lowercase_ulid_from_the_clock_and_the_entropy() {
     );
 }
 
-/// Covers: story:3-28, setting:run_state.location
+/// Covers: `story:3-28`, `setting:run_state.location`
 #[test]
 fn run_state_location_puts_the_run_folders_where_it_names() {
     let env = TestEnv::new();
@@ -286,7 +286,7 @@ fn run_state_location_puts_the_run_folders_where_it_names() {
 /// TESTING.md's path traversal case at the protocol: the engine refuses the
 /// Run ID and writes nothing.
 ///
-/// Covers: error:run_id_invalid
+/// Covers: `error:run_id_invalid`
 #[test]
 fn a_run_id_that_could_name_another_folder_is_refused_and_nothing_is_written() {
     let env = TestEnv::new();
@@ -383,7 +383,7 @@ fn the_end_of_the_connection_stops_its_live_runs_as_aborted_by_their_client() {
 /// An aborted Run ends stopped and incomplete, and a start under its Run
 /// ID resumes it (ADR 0102's start table).
 ///
-/// Covers: operation:run.abort, story:3-166
+/// Covers: `operation:run.abort`, `story:3-166`
 #[test]
 fn an_aborted_run_is_stopped_and_incomplete_and_a_start_under_its_run_id_resumes_it() {
     let env = TestEnv::new();
@@ -424,7 +424,7 @@ fn an_aborted_run_is_stopped_and_incomplete_and_a_start_under_its_run_id_resumes
 /// flight for it. Its clock starts at its start, so before then it still
 /// runs.
 ///
-/// Covers: story:3-52, setting:timeout.run
+/// Covers: `story:3-52`, `setting:timeout.run`
 #[test]
 fn a_run_past_its_run_timeout_stops_incomplete_with_the_stop_reason_timeout() {
     let env = TestEnv::new();
@@ -463,7 +463,7 @@ fn a_run_past_its_run_timeout_stops_incomplete_with_the_stop_reason_timeout() {
     );
 }
 
-/// Covers: error:run_not_found
+/// Covers: `error:run_not_found`
 #[test]
 fn finishing_a_run_no_engine_knows_is_run_not_found() {
     let env = TestEnv::new();
@@ -510,7 +510,7 @@ fn a_run_that_uses_an_entry_only_foxhound_carries_needs_foxhound_from_then_on() 
 /// While another engine holds a Run's writer lock, this one writes nothing
 /// to it (ADR 0031).
 ///
-/// Covers: error:run_in_use
+/// Covers: `error:run_in_use`
 #[test]
 fn a_start_whose_run_folder_another_writer_locks_is_run_in_use() {
     let env = TestEnv::new();
@@ -547,7 +547,7 @@ fn a_start_whose_run_folder_another_writer_locks_is_run_in_use() {
 /// A Run whose state cannot be read is never started afresh under its Run
 /// ID (ADR 0102).
 ///
-/// Covers: error:run_state_unavailable
+/// Covers: `error:run_state_unavailable`
 #[test]
 fn a_start_whose_run_state_cannot_be_read_is_run_state_unavailable() {
     let env = TestEnv::new();
@@ -574,7 +574,7 @@ fn a_start_whose_run_state_cannot_be_read_is_run_state_unavailable() {
     );
 }
 
-/// Covers: format:run-index
+/// Covers: `format:run-index`
 #[test]
 fn the_run_index_records_its_format_version() {
     let env = TestEnv::new();

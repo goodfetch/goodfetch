@@ -5,10 +5,6 @@
 //! Records paged by key, filtered, sorted and narrowed to columns in the
 //! engine, a page never repeating or skipping a Record while the crawl
 //! commits more.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 
@@ -93,7 +89,7 @@ fn read(reply: &Value) -> Vec<(u64, Value)> {
 /// JSON Schema, its key and how many Records were committed, dropped and
 /// rejected, while the crawl runs and once it ended.
 ///
-/// Covers: story:12-204, operation:dataset.list
+/// Covers: `story:12-204`, `operation:dataset.list`
 #[test]
 fn a_crawls_datasets_list_their_schema_key_and_committed_dropped_and_rejected_counts() {
     let env = TestEnv::new();
@@ -160,7 +156,7 @@ fn a_crawls_datasets_list_their_schema_key_and_committed_dropped_and_rejected_co
 /// was read once, none twice and none after `through`, in the sort's
 /// order; Records committed meanwhile wait for a new first page.
 ///
-/// Covers: story:12-205, operation:dataset.page
+/// Covers: `story:12-205`, `operation:dataset.page`
 #[test]
 fn paging_by_key_under_concurrent_commits_never_repeats_or_skips_a_record() {
     let env = TestEnv::new();
@@ -240,7 +236,7 @@ fn paging_by_key_under_concurrent_commits_never_repeats_or_skips_a_record() {
 /// declare is refused with `dataset_unknown`, and a `limit` past 1000 or a
 /// field holding `"` with `invalid_params`.
 ///
-/// Covers: story:12-205, operation:dataset.page, error:dataset_unknown
+/// Covers: `story:12-205`, `operation:dataset.page`, `error:dataset_unknown`
 #[test]
 fn filters_sorts_and_columns_run_in_the_engine() {
     let env = TestEnv::new();

@@ -13,10 +13,6 @@
     clippy::disallowed_methods,
     reason = "the tests write the Goodfetch home's settings files themselves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
@@ -173,7 +169,7 @@ const ANSWERS: &[&str] = &[
 /// and offers no removal. A domain no layer lists any more, or one
 /// `wall.denied_domains` denies, is not listed.
 ///
-/// Covers: story:12-27, operation:needs_you.list, setting:wall.refetch_domains
+/// Covers: `story:12-27`, `operation:needs_you.list`, `setting:wall.refetch_domains`
 #[rstest]
 #[case::listed_in_user_configuration(
     "wall.refetch_domains = [\"other.test\", \"walled.test\"]\n",
@@ -220,7 +216,7 @@ const ANSWERS: &[&str] = &[
     )),
 )]
 #[case::listed_nowhere_any_more("wall.refetch_domains = [\"other.test\"]\n", "", false, None)]
-/// Covers: setting:wall.denied_domains
+/// Covers: `setting:wall.denied_domains`
 #[case::denied(
     "wall.refetch_domains = [\"walled.test\"]\n",
     "version = \"0.1\"\n\n[settings]\nwall.denied_domains = [\"walled.test\"]\n",
@@ -273,7 +269,7 @@ fn a_stopped_refetch_is_listed_with_the_layer_that_lists_its_domain(
 /// A person dismisses the item: it leaves the list, dismissed, and stays
 /// hidden while the stop is listed.
 ///
-/// Covers: story:12-27, operation:needs_you.dismiss, event:needs_you.changed
+/// Covers: `story:12-27`, `operation:needs_you.dismiss`, `event:needs_you.changed`
 #[test]
 fn a_dismissed_stop_leaves_the_list() {
     let env = TestEnv::new();
@@ -343,7 +339,7 @@ async fn answered(mut client: Client, method: String, params: Value) -> (Value, 
 /// list the person gives replaces `*`. The answer goes to the Audit log
 /// and the item leaves the list, resolved.
 ///
-/// Covers: story:12-27, operation:needs_you.remove_refetch_domain, setting:wall.refetch_domains
+/// Covers: `story:12-27`, `operation:needs_you.remove_refetch_domain`, `setting:wall.refetch_domains`
 #[rstest]
 #[case::from_user_configuration(
     "wall.refetch_domains = [\"other.test\", \"walled.test\"]\n",
@@ -425,7 +421,7 @@ fn removal_edits_the_layer_that_lists_the_domain(
 /// `wall.denied_domains`, creating the file when there is none, and the
 /// Audit log records it with its reason; the item leaves the list.
 ///
-/// Covers: story:12-27, operation:needs_you.deny_wall_domain, setting:wall.denied_domains
+/// Covers: `story:12-27`, `operation:needs_you.deny_wall_domain`, `setting:wall.denied_domains`
 #[test]
 fn denial_writes_wall_denied_domains_with_its_reason() {
     let env = TestEnv::new();
@@ -475,9 +471,9 @@ fn denial_writes_wall_denied_domains_with_its_reason() {
 /// the domain and no list replaces it, a denial without a reason, and a
 /// write to a managed Operator policy.
 ///
-/// Covers: story:12-27
+/// Covers: `story:12-27`
 #[rstest]
-/// Covers: error:person_required, operation:needs_you.deny_wall_domain
+/// Covers: `error:person_required`, `operation:needs_you.deny_wall_domain`
 #[case::from_an_agent_surface(
     "sdk_typescript",
     "wall.refetch_domains = [\"walled.test\"]\n",
@@ -486,7 +482,7 @@ fn denial_writes_wall_denied_domains_with_its_reason() {
     json!({ "domain": STOPPED, "reason": "objected" }),
     "person_required"
 )]
-/// Covers: operation:needs_you.remove_refetch_domain
+/// Covers: `operation:needs_you.remove_refetch_domain`
 #[case::a_star_with_no_list(
     "kennel",
     "wall.refetch_domains = [\"*\"]\n",
@@ -495,7 +491,7 @@ fn denial_writes_wall_denied_domains_with_its_reason() {
     json!({ "domain": STOPPED }),
     "invalid_params"
 )]
-/// Covers: operation:needs_you.deny_wall_domain
+/// Covers: `operation:needs_you.deny_wall_domain`
 #[case::a_denial_without_a_reason(
     "kennel",
     "",
@@ -504,7 +500,7 @@ fn denial_writes_wall_denied_domains_with_its_reason() {
     json!({ "domain": STOPPED, "reason": "  " }),
     "invalid_params"
 )]
-/// Covers: error:setting_locked, operation:needs_you.deny_wall_domain
+/// Covers: `error:setting_locked`, `operation:needs_you.deny_wall_domain`
 #[case::a_managed_operator_policy(
     "kennel",
     "",
@@ -560,7 +556,7 @@ fn an_answer_no_person_may_give_is_refused_and_writes_nothing(
 /// the person gave it, and answers `internal_error` saying the entry is
 /// missing rather than succeeding unrecorded.
 ///
-/// Covers: operation:needs_you.remove_refetch_domain
+/// Covers: `operation:needs_you.remove_refetch_domain`
 #[test]
 fn a_removal_the_audit_log_cannot_record_is_written_and_says_so() {
     let env = TestEnv::new();

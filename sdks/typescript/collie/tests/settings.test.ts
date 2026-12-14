@@ -145,7 +145,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/settings-three-states.json");
         const { logger } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({
           env,
           logger,
@@ -192,7 +191,6 @@ describe(
           "run/settings-explained-with-their-source.json",
         );
         const { logger } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({
           env,
           logger,
@@ -221,7 +219,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/session-settings-explained.json");
         await playSessionExplain(
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           (logger) => Collie.connect({ env, logger, settings: { timeout: { wait: 3_000 } } }),
           clientCase,
         );
@@ -240,7 +237,6 @@ describe(
         );
         await playSessionExplain(
           (logger) =>
-            // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
             Collie.connect({
               engine: "daemon",
               env: testEnv.env,
@@ -278,7 +274,6 @@ describe(
           "run/settings-configuration-only-key-refused.json",
         );
         const notApplicable = await failure(
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           Collie.connect({
             env: refusedEnv,
             logger,
@@ -291,7 +286,6 @@ describe(
           "collie",
           "run/settings-refusals-say-how-to-fix.json",
         );
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
         const explained = await collie.explainSettings(["storage.low_free"]);
         const unknown = await failure(

@@ -5,10 +5,6 @@
 //! engine as `call_cancelled` by the program (ADRs 0093 and 0102). Over a
 //! peer the test plays on the in-memory network, and over stdio with the
 //! Scripted engine as the Attached engine.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::future::Future;
 
@@ -121,7 +117,7 @@ async fn open(network: &Network, endpoint: &Endpoint) -> ClientConnection {
     connection
 }
 
-/// Covers: story:11-60
+/// Covers: `story:11-60`
 #[test]
 fn the_program_answers_the_engines_requests_with_a_result_and_with_an_error_object() {
     let (network, mut lines, mut writer) = scripted();
@@ -177,7 +173,7 @@ fn the_program_answers_the_engines_requests_with_a_result_and_with_an_error_obje
     });
 }
 
-/// Covers: story:11-60, error:call_cancelled
+/// Covers: `story:11-60`, `error:call_cancelled`
 #[test]
 fn a_dropped_request_is_answered_as_cancelled_by_the_program_and_the_connection_keeps_serving() {
     let (network, mut lines, mut writer) = scripted();
@@ -315,7 +311,7 @@ fn a_request_after_its_stream_is_dropped_is_answered_with_the_method_error() {
     });
 }
 
-/// Covers: error:call_cancelled
+/// Covers: `error:call_cancelled`
 #[test]
 fn a_dropped_stream_answers_the_requests_it_held_as_dropped() {
     let (network, mut lines, mut writer) = scripted();
@@ -424,7 +420,7 @@ fn attached_script() -> Value {
     })
 }
 
-/// Covers: story:11-60, error:call_cancelled
+/// Covers: `story:11-60`, `error:call_cancelled`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -562,12 +558,12 @@ async fn drive_named_sdk_handler_peer(
     assert_eq!(err14["data"]["extractor"], json!("alpha"));
 }
 
-/// Named SDK handler EventStreams route by `(kind, name)`, refuse undeclared
+/// Named SDK handler `EventStreams` route by `(kind, name)`, refuse undeclared
 /// names and duplicate streams with `setting_invalid`, fail dropped calls
 /// with each kind's `<kind>_unavailable` code, and drop held calls when the
 /// stream is dropped mid-Run without holding any open.
 ///
-/// Covers: story:7-74, error:setting_invalid, error:extractor_unavailable, error:notification_channel_unavailable
+/// Covers: `story:7-74`, `error:setting_invalid`, `error:extractor_unavailable`, `error:notification_channel_unavailable`
 #[test]
 fn named_sdk_handler_streams_route_reject_duplicates_and_fail_unavailable_on_drop() {
     use std::collections::{BTreeMap, BTreeSet};

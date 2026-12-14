@@ -3,10 +3,6 @@
 //! (including dangling Linux `SingletonLock` symlinks), version downgrade
 //! refusal, and `browser.locale` conflict (`setting_locked`).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "unit tests create temporary profile directories on disk"
 )]
@@ -20,7 +16,7 @@ use goodfetch_protocol::settings::session_source::BrowserName;
 
 use super::inspect;
 
-/// Covers: story:5-66, error:profile_directory_in_use
+/// Covers: `story:5-66`, `error:profile_directory_in_use`
 #[test]
 fn refuses_locked_profile_directory_including_singleton_lock_and_lockfile() {
     let dir = tempfile::tempdir().unwrap();
@@ -53,7 +49,7 @@ fn refuses_locked_profile_directory_including_singleton_lock_and_lockfile() {
     assert_eq!(err2.code(), PROFILE_DIRECTORY_IN_USE.name);
 }
 
-/// Covers: story:5-66, error:profile_directory_browser_mismatch
+/// Covers: `story:5-66`, `error:profile_directory_browser_mismatch`
 #[test]
 fn refuses_browser_family_mismatch_between_firefox_and_chromium_and_chromium_brands() {
     let ff = tempfile::tempdir().unwrap();
@@ -120,7 +116,7 @@ fn refuses_browser_family_mismatch_between_firefox_and_chromium_and_chromium_bra
     assert_eq!(err4.details().unwrap()["found"], "edge");
 }
 
-/// Covers: story:5-66, error:profile_directory_newer_than_browser
+/// Covers: `story:5-66`, `error:profile_directory_newer_than_browser`
 #[test]
 fn refuses_profile_written_by_newer_browser_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -141,7 +137,7 @@ fn refuses_profile_written_by_newer_browser_version() {
     }
 }
 
-/// Covers: story:5-66, story:5-76
+/// Covers: `story:5-66`, `story:5-76`
 #[test]
 fn reads_profile_locale_and_rejects_traversal_in_chromium_profile() {
     let dir = tempfile::tempdir().unwrap();

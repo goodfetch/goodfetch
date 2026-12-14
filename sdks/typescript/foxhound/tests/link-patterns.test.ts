@@ -65,7 +65,6 @@ describe("Regex link patterns in TypeScript SDK (Attached engine)", { tags: ["he
     },
     async ({ env, provingGround }) => {
       const url = (host: string, p: string): string => provingGroundUrl(provingGround, host, p);
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const foxhound = await Foxhound.connect({ env, settings: fastSiteSettings(provingGround) });
 
       const probes = [
@@ -163,7 +162,6 @@ describe("Regex link patterns in TypeScript SDK (Attached engine)", { tags: ["he
     },
     async ({ env, provingGround }) => {
       const shopUrl = provingGroundUrl(provingGround, "facets.test", "/shop");
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const foxhound = await Foxhound.connect({ env, settings: fastSiteSettings(provingGround) });
 
       async function runShop(
@@ -235,7 +233,6 @@ describe("Regex link patterns in TypeScript SDK (Attached engine)", { tags: ["he
       ],
     },
     async ({ env, provingGround }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const foxhound = await Foxhound.connect({ env, settings: fastSiteSettings(provingGround) });
 
       // 1) Sitemap rules: RegExp vs glob on sitemap-seed.test.

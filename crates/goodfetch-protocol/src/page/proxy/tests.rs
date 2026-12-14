@@ -14,7 +14,7 @@ use super::{
 /// `QQ` were never assigned, `EU` and `UK` are reserved without being
 /// assigned.
 ///
-/// Covers: setting:proxy.country
+/// Covers: `setting:proxy.country`
 #[rstest]
 #[case::us("US", true)]
 #[case::lower_case_gb("gb", true)]
@@ -35,7 +35,7 @@ fn proxy_country_takes_only_a_code_iso_3166_1_assigns(#[case] code: &str, #[case
 /// finding 599-5): a zone name is letters, digits and `_`, since `-` parts
 /// Bright Data's username, and a key names a proxy kind.
 ///
-/// Covers: setting:proxy.providers
+/// Covers: `setting:proxy.providers`
 #[rstest]
 #[case::by_kind(json!({ "residential": "residential_proxy1", "isp": "Isp2" }), None)]
 #[case::an_unknown_kind(json!({ "cable": "cable1" }), Some("`cable`"))]
@@ -62,7 +62,7 @@ fn a_providers_zones_name_a_zone_by_proxy_kind(
 /// credentials traverse the network inside TLS, while `socks4://` stays
 /// refused (spec #4615, ticket #4625).
 ///
-/// Covers: setting:proxy.providers
+/// Covers: `setting:proxy.providers`
 #[rstest]
 #[case::https_endpoint("https://pr.oxylabs.io:7777", Some(ProxyScheme::Https))]
 #[case::http_endpoint("http://pr.oxylabs.io:7777", Some(ProxyScheme::Http))]
@@ -118,7 +118,7 @@ fn proxy_provider_endpoint_and_list_servers_accept_https_scheme(
 /// to `false`, parsed by `ProxyProviderConfiguration::read` and exposed in
 /// `PROXY_PROVIDER_SHAPE` (spec #4615, ticket #4626).
 ///
-/// Covers: setting:proxy.providers
+/// Covers: `setting:proxy.providers`
 #[rstest]
 #[case::omitted(json!({ "username": "me", "password": "env:PROXY_PASSWORD" }), Ok(false))]
 #[case::null(json!({ "username": "me", "password": "env:PROXY_PASSWORD", "sticky_ip_lock": null }), Ok(false))]
@@ -157,7 +157,7 @@ fn a_providers_sticky_ip_lock_is_an_optional_boolean_defaulting_to_false(
 /// errors, regardless of whether the scheme is valid, unknown, `socks4`, or
 /// omitted (spec #4615, ticket #4625).
 ///
-/// Covers: setting:proxy.server
+/// Covers: `setting:proxy.server`
 #[rstest]
 #[case::unknown_tls_scheme("tls://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
 #[case::unknown_ftp_scheme("ftp://alice:SUPER_SECRET_CANARY@proxy.example:8443")]

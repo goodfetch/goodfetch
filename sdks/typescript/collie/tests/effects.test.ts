@@ -235,10 +235,7 @@ describe("Declared Effects (run.effect)", { tags: ["hermetic"] }, () => {
     { tags: ["client_case/effects-declared-and-journalled", "attached", ...COVERS_TAGS] },
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/effects.json");
-      const result = await play((logger) =>
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
-        Collie.connect({ env, logger }),
-      );
+      const result = await play((logger) => Collie.connect({ env, logger }));
       await verify(result, clientCase);
     },
   );
@@ -254,7 +251,6 @@ describe("Declared Effects (run.effect)", { tags: ["hermetic"] }, () => {
         "socket",
       );
       const result = await play((logger) =>
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         Collie.connect({ engine: "daemon", env: testEnv.env, logger }),
       );
       const exit = await daemon.exit;

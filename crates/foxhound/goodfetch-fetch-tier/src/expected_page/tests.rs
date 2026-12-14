@@ -1,8 +1,4 @@
-//! Covers: story:5-137, setting:session.page_check
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:5-137`, `setting:session.page_check`
 
 use std::collections::BTreeMap;
 
@@ -135,7 +131,7 @@ fn page_check_off_skips_matching_and_parsing() {
 /// on non-login paths, ignores `autocomplete="new-password"`, and ignores
 /// login paths without parsing HTML.
 ///
-/// Covers: story:6-255
+/// Covers: `story:6-255`
 #[rstest]
 #[case::inline_login_form(
     "https://app.test/account/orders/O-02",

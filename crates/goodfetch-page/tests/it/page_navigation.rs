@@ -2,10 +2,6 @@
 //! before it committed raises `navigation_interrupted` (ADR 0085; spec
 //! #594's P17), never a retryable `navigation_failed`, against real Chrome
 //! for Testing and the Proving ground.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -21,7 +17,7 @@ const HISTORY: &str = "2.navigation.test";
 /// gate holds the program's `goto` to `/b`. The page holds a click's user
 /// activation: without one, Chromium ignores a navigation the page starts
 /// while one the browser started is pending, and `goto` reaches `/b`.
-/// Covers: error:navigation_interrupted, operation:page.goto
+/// Covers: `error:navigation_interrupted`, `operation:page.goto`
 #[test]
 fn a_goto_the_pages_own_navigation_supersedes_is_interrupted() {
     let gate = RecordingGate::new();

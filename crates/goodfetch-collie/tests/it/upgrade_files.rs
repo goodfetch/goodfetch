@@ -7,10 +7,6 @@
     clippy::disallowed_methods,
     reason = "the tests write the Goodfetch home's files themselves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::home::USER_CONFIGURATION_FILE;
 use goodfetch_test_client::HomeLayout;
@@ -21,7 +17,7 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 /// A home that holds no older major's files has nothing to upgrade, and
 /// `--json` prints so as one document of its type.
 ///
-/// Covers: story:3-96, story:11-214, command:upgrade-files
+/// Covers: `story:3-96`, `story:11-214`, `command:upgrade-files`
 #[test]
 fn upgrade_files_json_with_no_older_major_has_nothing_to_upgrade() {
     let env = TestEnv::new();
@@ -47,7 +43,7 @@ fn upgrade_files_json_with_no_older_major_has_nothing_to_upgrade() {
 /// upgrade, and no file is written; during `0.y` previews the next preview
 /// is a newer major (ADRs 0030 and 0066).
 ///
-/// Covers: story:3-96, command:upgrade-files, error:upgrade_source_unsupported
+/// Covers: `story:3-96`, `command:upgrade-files`, `error:upgrade_source_unsupported`
 #[test]
 fn upgrade_files_refuses_a_newer_major() {
     let env = TestEnv::new();
@@ -71,7 +67,7 @@ fn upgrade_files_refuses_a_newer_major() {
 /// upgrade from prints `{ "error" }` with `upgrade_source_unsupported` and
 /// exits its row, `4`, as every command's failure does (ADR 0069).
 ///
-/// Covers: story:3-96, command:upgrade-files, error:upgrade_source_unsupported, exit:usage, exit:refused
+/// Covers: `story:3-96`, `command:upgrade-files`, `error:upgrade_source_unsupported`, `exit:usage`, `exit:refused`
 #[test]
 fn upgrade_files_fails_a_bad_from_by_its_row() {
     let env = TestEnv::new();

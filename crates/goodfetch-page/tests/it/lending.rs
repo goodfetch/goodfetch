@@ -23,10 +23,6 @@
     reason = "ADR 0060: integration test connects a WebSocket client over TcpStream to the loopback lending listener"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::unwrap_used,
     reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
 )]
@@ -331,10 +327,10 @@ fn read_audit_kinds(home: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Covers: story:5-104
-/// Covers: error:session_reserved
-/// Covers: operation:page.lend
-/// Covers: operation:cdp_endpoint.close
+/// Covers: `story:5-104`
+/// Covers: `error:session_reserved`
+/// Covers: `operation:page.lend`
+/// Covers: `operation:cdp_endpoint.close`
 #[test]
 fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
     let _env = TestEnv::new();
@@ -673,7 +669,7 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
     fake.shutdown();
 }
 
-/// Covers: story:5-104
+/// Covers: `story:5-104`
 #[test]
 fn page_lend_on_firefox_raises_capability_unavailable() {
     for product in ["Firefox/130.0", "WebKit/619.1"] {
@@ -718,7 +714,7 @@ fn page_lend_on_firefox_raises_capability_unavailable() {
     }
 }
 
-/// Covers: story:5-104
+/// Covers: `story:5-104`
 #[test]
 fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
     let home = tempfile::tempdir().unwrap();
@@ -810,9 +806,9 @@ fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
     fake2.shutdown();
 }
 
-/// Covers: story:5-104
-/// Covers: operation:page.lend
-/// Covers: operation:cdp_endpoint.close
+/// Covers: `story:5-104`
+/// Covers: `operation:page.lend`
+/// Covers: `operation:cdp_endpoint.close`
 #[test]
 fn re_lend_immediately_after_websocket_close_succeeds() {
     let _env = TestEnv::new();
@@ -891,7 +887,7 @@ fn re_lend_immediately_after_websocket_close_succeeds() {
     fake.shutdown();
 }
 
-/// Covers: story:8-101, setting:stealth.allow_runtime, setting:stealth.fingerprint_method, operation:page.lend, operation:cdp_endpoint.close
+/// Covers: `story:8-101`, `setting:stealth.allow_runtime`, `setting:stealth.fingerprint_method`, `operation:page.lend`, `operation:cdp_endpoint.close`
 #[test]
 fn stealth_basic_lent_page_reapplies_identity_after_detach_before_next_action() {
     let home = tempfile::tempdir().unwrap();
@@ -1079,7 +1075,7 @@ fn stealth_basic_lent_page_reapplies_identity_after_detach_before_next_action() 
     fake.shutdown();
 }
 
-/// Covers: story:5-104, error:session_reserved, error:session_not_savable, operation:page.lend, operation:cdp_endpoint.close
+/// Covers: `story:5-104`, `error:session_reserved`, `error:session_not_savable`, `operation:page.lend`, `operation:cdp_endpoint.close`
 #[test]
 fn shared_restoration_failure_quarantines_session_blocks_save_and_lifts_on_retry() {
     let _env = TestEnv::new();
@@ -1317,7 +1313,7 @@ fn shared_restoration_failure_quarantines_session_blocks_save_and_lifts_on_retry
     fake.shutdown();
 }
 
-/// Covers: story:5-104, operation:page.lend, operation:cdp_endpoint.close
+/// Covers: `story:5-104`, `operation:page.lend`, `operation:cdp_endpoint.close`
 #[test]
 fn page_local_restoration_failure_leaves_sibling_tabs_and_other_session_usable() {
     let _env = TestEnv::new();
@@ -1477,7 +1473,7 @@ fn page_local_restoration_failure_leaves_sibling_tabs_and_other_session_usable()
     fake.shutdown();
 }
 
-/// Covers: story:5-104, operation:page.lend, operation:cdp_endpoint.close
+/// Covers: `story:5-104`, `operation:page.lend`, `operation:cdp_endpoint.close`
 #[test]
 fn restoration_holds_sibling_call_and_cancellation_quarantines_session() {
     let _env = TestEnv::new();
@@ -1611,7 +1607,7 @@ fn restoration_holds_sibling_call_and_cancellation_quarantines_session() {
     fake.shutdown();
 }
 
-/// Covers: story:5-104, story:8-101, setting:stealth.allow_runtime, operation:page.lend, operation:cdp_endpoint.close, error:session_not_savable
+/// Covers: `story:5-104`, `story:8-101`, `setting:stealth.allow_runtime`, `operation:page.lend`, `operation:cdp_endpoint.close`, `error:session_not_savable`
 #[test]
 fn borrowed_browser_preserves_original_tab_popup_and_browser_while_closing_library_descendants() {
     let _env = TestEnv::new();

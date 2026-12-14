@@ -304,11 +304,7 @@ fn verify(case: &mut ClientCaseRun, played: &Played, exit: std::process::ExitSta
 
 /// The `effects-declared-and-journalled` client conformance case, played
 /// against the Scripted engine as a Daemon (ADRs 0106 and 0112).
-/// Covers: story:11-134, story:11-135, story:11-136, story:11-137, operation:effect.open, operation:effect.close, error:effect_key_invalid, error:effect_key_reused, error:effect_output_invalid, error:effect_uncertain
-#[expect(
-    clippy::doc_markdown,
-    reason = "Covers: lists bare Feature IDs as xtask features check expects"
-)]
+/// Covers: `story:11-134`, `story:11-135`, `story:11-136`, `story:11-137`, `operation:effect.open`, `operation:effect.close`, `error:effect_key_invalid`, `error:effect_key_reused`, `error:effect_output_invalid`, `error:effect_uncertain`
 #[test]
 fn effects_declared_and_journalled_over_daemon() {
     let mut case = ClientCaseRun::start(

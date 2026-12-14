@@ -144,7 +144,7 @@ fn assert_not_in_product(answer: Result<Value, Error>, requested: &str) {
 /// Foxhound's operation and a Run's start setting Foxhound's setting, on
 /// the linked engine, each fail with `not_in_product` naming Foxhound and
 /// its install command on crates.io.
-/// Covers: story:11-10, story:11-189
+/// Covers: `story:11-10`, `story:11-189`
 #[test]
 fn foxhounds_operation_and_setting_fail_on_the_linked_engine_naming_foxhounds_cargo_install() {
     let _case = ClientCaseRun::start(
@@ -186,7 +186,7 @@ fn foxhounds_operation_and_setting_fail_on_the_linked_engine_naming_foxhounds_ca
 /// downloads the pinned build from the Proving ground's
 /// `browser-builds.test`, which `browser.mirror` names, into the cache
 /// `GOODFETCH_BROWSERS_PATH` names, and opens.
-/// Covers: story:11-13, setting:browser.mirror
+/// Covers: `story:11-13`, `setting:browser.mirror`
 #[test]
 fn first_use_on_an_empty_cache_downloads_the_pinned_build_from_the_mirror_and_opens_the_page() {
     let _case = ClientCaseRun::start(
@@ -220,7 +220,7 @@ fn first_use_on_an_empty_cache_downloads_the_pinned_build_from_the_mirror_and_op
 /// A first page on an empty cache the engine cannot write fails with
 /// `browser_not_installed`, not retryable, naming the build, the Product
 /// version that pins it, the cache and its `browser install`.
-/// Covers: story:11-294, error:browser_not_installed
+/// Covers: `story:11-294`, `error:browser_not_installed`
 #[cfg(unix)]
 #[test]
 fn first_use_on_a_read_only_cache_fails_with_browser_not_installed() {
@@ -264,7 +264,7 @@ fn first_use_on_a_read_only_cache_fails_with_browser_not_installed() {
 /// A first page under `egress.offline` fails with
 /// `artifact_unavailable_offline`, a refusal whose limit names the
 /// setting, before any download.
-/// Covers: story:11-294, error:artifact_unavailable_offline, setting:egress.offline
+/// Covers: `story:11-294`, `error:artifact_unavailable_offline`, `setting:egress.offline`
 #[test]
 fn first_use_under_egress_offline_fails_with_artifact_unavailable_offline() {
     let _case = ClientCaseRun::start(
@@ -312,7 +312,7 @@ fn first_use_under_egress_offline_fails_with_artifact_unavailable_offline() {
 
 /// A first page whose download host answers `404` fails with
 /// `artifact_download_failed`, retryable, naming the host and the status.
-/// Covers: story:11-294, error:artifact_download_failed, setting:browser.mirror
+/// Covers: `story:11-294`, `error:artifact_download_failed`, `setting:browser.mirror`
 #[test]
 fn first_use_from_a_host_that_answers_404_fails_with_artifact_download_failed() {
     let _case = ClientCaseRun::start(

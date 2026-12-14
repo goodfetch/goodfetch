@@ -17,10 +17,6 @@
 //! for its life, and `proxy_exit_may_change` for a Session that outlives
 //! its sticky lifetime.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the SOCKS5 test reads the Goodfetch home's files, the Usage tests poll the Proving ground and run a sink proxy, on their own threads, never an async worker"
 )]
@@ -69,7 +65,7 @@ fn names_the_credential_settings(answer: &Value) -> bool {
         })
 }
 
-/// Covers: story:5-88, setting:proxy.server, error:setting_invalid
+/// Covers: `story:5-88`, `setting:proxy.server`, `error:setting_invalid`
 #[rstest]
 #[case::socks4("socks4://127.0.0.1:1080")]
 #[case::credentials_in_the_url("http://user:secret@127.0.0.1:8080")]
@@ -112,7 +108,7 @@ fn hello_for_a_model() -> Value {
         .message()
 }
 
-/// Covers: story:5-88, setting:proxy.server, setting:proxy.password, error:setting_locked, story:8-93
+/// Covers: `story:5-88`, `setting:proxy.server`, `setting:proxy.password`, `error:setting_locked`, `story:8-93`
 #[test]
 fn a_client_acting_for_a_model_sets_no_proxy_on_a_run_or_a_session() {
     let env = TestEnv::new();
@@ -156,7 +152,7 @@ fn a_client_acting_for_a_model_sets_no_proxy_on_a_run_or_a_session() {
 /// The project configuration a Client acting for a model sends with
 /// `run.start` is the model's too, so it sets no proxy either.
 ///
-/// Covers: story:5-88, setting:proxy.server, error:setting_locked
+/// Covers: `story:5-88`, `setting:proxy.server`, `error:setting_locked`
 #[test]
 fn a_client_acting_for_a_model_sets_no_proxy_through_the_project_configuration_it_sends() {
     let env = TestEnv::new();
@@ -267,16 +263,16 @@ enum Failing {
     WrongPassword,
 }
 
-/// Covers: story:5-88, setting:proxy.server, setting:proxy.username, setting:proxy.password
+/// Covers: `story:5-88`, `setting:proxy.server`, `setting:proxy.username`, `setting:proxy.password`
 #[cfg(unix)]
 #[rstest]
-/// Covers: error:proxy_unavailable
+/// Covers: `error:proxy_unavailable`
 #[case::a_refused_tunnel(Failing::RefusedTunnel, "proxy_unavailable", true)]
-/// Covers: error:proxy_unavailable
+/// Covers: `error:proxy_unavailable`
 #[case::a_proxy_that_is_down(Failing::Down, "proxy_unavailable", true)]
-/// Covers: error:proxy_auth_failed
+/// Covers: `error:proxy_auth_failed`
 #[case::no_credentials(Failing::NoCredentials, "proxy_auth_failed", false)]
-/// Covers: error:proxy_auth_failed
+/// Covers: `error:proxy_auth_failed`
 #[case::a_wrong_password(Failing::WrongPassword, "proxy_auth_failed", false)]
 fn a_failing_proxy_raises_a_proxy_error_never_navigation_failed(
     #[case] failing: Failing,
@@ -344,7 +340,7 @@ fn a_failing_proxy_raises_a_proxy_error_never_navigation_failed(
 /// challenges (missing credentials) and wrong proxy credentials must fail
 /// promptly with `proxy_auth_failed` rather than hanging.
 ///
-/// Covers: setting:browser.headless_shell, setting:proxy.server, setting:proxy.username, setting:proxy.password, error:proxy_auth_failed
+/// Covers: `setting:browser.headless_shell`, `setting:proxy.server`, `setting:proxy.username`, `setting:proxy.password`, `error:proxy_auth_failed`
 #[cfg(unix)]
 #[rstest]
 #[case::no_credentials(Failing::NoCredentials)]
@@ -428,18 +424,18 @@ enum FailingSocks5 {
 /// proxy that is down raises `proxy_unavailable` and one that refuses the
 /// password `proxy_auth_failed`, as an HTTP proxy's failures do.
 ///
-/// Covers: story:5-88, setting:proxy.server, setting:proxy.username, setting:proxy.password
+/// Covers: `story:5-88`, `setting:proxy.server`, `setting:proxy.username`, `setting:proxy.password`
 #[cfg(unix)]
 #[rstest]
-/// Covers: error:proxy_unavailable
+/// Covers: `error:proxy_unavailable`
 #[case::a_proxy_that_is_down(FailingSocks5::Down, "proxy_unavailable", true)]
-/// Covers: error:proxy_unavailable
+/// Covers: `error:proxy_unavailable`
 #[case::a_proxy_that_is_down_behind_the_loopback_relay(
     FailingSocks5::DownWithCredentials,
     "proxy_unavailable",
     true
 )]
-/// Covers: error:proxy_auth_failed
+/// Covers: `error:proxy_auth_failed`
 #[case::a_wrong_password(FailingSocks5::WrongPassword, "proxy_auth_failed", false)]
 fn a_failing_socks5_proxy_raises_a_proxy_error_on_an_http_navigation(
     #[case] failing: FailingSocks5,
@@ -522,7 +518,7 @@ fn relays_to(proving_ground: &ProvingGround, marker: &str) -> Vec<(String, Strin
         .collect()
 }
 
-/// Covers: story:5-88, operation:run.new_session, setting:proxy.server, setting:proxy.username, setting:proxy.password
+/// Covers: `story:5-88`, `operation:run.new_session`, `setting:proxy.server`, `setting:proxy.username`, `setting:proxy.password`
 #[cfg(unix)]
 #[test]
 fn two_sessions_of_one_run_reach_the_site_each_through_its_own_proxy() {
@@ -594,7 +590,7 @@ fn two_sessions_of_one_run_reach_the_site_each_through_its_own_proxy() {
 /// Session's open, before any request: `proxy_unavailable` names the proxy
 /// and no URL.
 ///
-/// Covers: story:5-88, setting:proxy.server, error:proxy_unavailable
+/// Covers: `story:5-88`, `setting:proxy.server`, `error:proxy_unavailable`
 #[cfg(unix)]
 #[test]
 fn a_proxy_that_fails_the_sessions_open_names_no_url() {
@@ -624,7 +620,7 @@ fn a_proxy_that_fails_the_sessions_open_names_no_url() {
     );
 }
 
-/// Covers: story:5-88, setting:proxy.bypass
+/// Covers: `story:5-88`, `setting:proxy.bypass`
 #[cfg(unix)]
 #[test]
 fn a_host_proxy_bypass_names_is_reached_without_the_proxy() {
@@ -662,21 +658,21 @@ fn a_host_proxy_bypass_names_is_reached_without_the_proxy() {
 /// `proxy.server` with `setting_not_applicable` naming it (ADR 0083's
 /// refusals, as for `browser.viewport` on a page).
 ///
-/// Covers: story:5-89
+/// Covers: `story:5-89`
 #[rstest]
-/// Covers: operation:session.new_page
+/// Covers: `operation:session.new_page`
 #[case::a_pages_own_proxy(
     "session.new_page",
     json!({ "session_id": "per-page.session-1", "proxy": { "server": "http://127.0.0.1:3128" } }),
     ("invalid_params", None)
 )]
-/// Covers: operation:run.new_page
+/// Covers: `operation:run.new_page`
 #[case::a_pages_own_settings(
     "run.new_page",
     json!({ "run_id": "per-page", "settings": { "proxy": { "server": "http://127.0.0.1:3128" } } }),
     ("setting_not_applicable", Some("proxy.server"))
 )]
-/// Covers: operation:page.goto
+/// Covers: `operation:page.goto`
 #[case::a_requests_own_proxy(
     "page.goto",
     json!({ "page_id": "page-1", "url": "http://scope.test/", "proxy": { "server": "http://127.0.0.1:3128" } }),
@@ -742,7 +738,7 @@ fn leaks_of(
 /// answered, a Secret canary that no file of the engine's home, its stderr
 /// nor the browser's command lines hold.
 ///
-/// Covers: story:4-59, setting:proxy.password
+/// Covers: `story:4-59`, `setting:proxy.password`
 #[cfg(unix)]
 #[test]
 fn a_proxy_password_the_runs_client_answers_reaches_the_proxy_and_no_file() {
@@ -817,7 +813,7 @@ fn a_proxy_password_the_runs_client_answers_reaches_the_proxy_and_no_file() {
 /// The proxy's password, a Secret canary, is in nothing `doctor` prints
 /// after the Run, beside the engine's own outputs.
 ///
-/// Covers: story:5-88, story:11-212, command:doctor, setting:proxy.server, setting:proxy.username, setting:proxy.password
+/// Covers: `story:5-88`, `story:11-212`, `command:doctor`, `setting:proxy.server`, `setting:proxy.username`, `setting:proxy.password`
 #[cfg(unix)]
 #[rstest]
 #[case::socks5("socks5", false, true)]
@@ -826,7 +822,7 @@ fn a_proxy_password_the_runs_client_answers_reaches_the_proxy_and_no_file() {
 /// The browser itself is the relay's client, given its credentials at
 /// `Fetch.authRequired`, with no egress relay in front of it.
 ///
-/// Covers: setting:security.raw_cdp_egress_proxy
+/// Covers: `setting:security.raw_cdp_egress_proxy`
 #[case::socks5_with_the_egress_relay_off("socks5", false, false)]
 fn the_credentials_of_a_socks5_proxy_reach_it_through_the_sessions_loopback_relay_alone(
     #[case] scheme: &str,
@@ -1041,7 +1037,7 @@ fn started_listing(
     )
 }
 
-/// Covers: story:8-88, setting:proxy.provider, setting:proxy.providers, setting:proxy.kind, operation:run.new_session
+/// Covers: `story:8-88`, `setting:proxy.provider`, `setting:proxy.providers`, `setting:proxy.kind`, `operation:run.new_session`
 #[cfg(unix)]
 #[test]
 fn each_session_of_a_list_provider_leaves_from_one_of_its_servers_for_its_life() {
@@ -1125,7 +1121,7 @@ fn each_session_of_a_list_provider_leaves_from_one_of_its_servers_for_its_life()
     );
 }
 
-/// Covers: story:8-106, error:setting_invalid, setting:proxy.provider, setting:proxy.kind, setting:proxy.country, setting:proxy.server
+/// Covers: `story:8-106`, `error:setting_invalid`, `setting:proxy.provider`, `setting:proxy.kind`, `setting:proxy.country`, `setting:proxy.server`
 #[rstest]
 #[case::a_kind_the_list_lacks(json!({ "provider": "list" }), json!({ "proxy": { "kind": "mobile" } }), "proxy.kind")]
 #[case::a_country_the_kind_lacks(json!({ "provider": "list", "kind": "isp" }), json!({ "proxy": { "country": "FR" } }), "proxy.country")]
@@ -1253,7 +1249,7 @@ fn a_page_load_is_relayed_once_its_icon_and_the_engines_robots_txt_read_ended(
     assert_eq!(page_load_relayed(&observations), relayed, "{observations}");
 }
 
-/// Covers: story:8-92, setting:proxy.providers, operation:run.usage, story:3-157
+/// Covers: `story:8-92`, `setting:proxy.providers`, `operation:run.usage`, `story:3-157`
 #[cfg(unix)]
 #[test]
 fn a_sessions_proxy_bytes_count_by_proxy_kind_at_the_providers_price() {
@@ -1394,7 +1390,7 @@ const UPLOAD: u64 = 8 * 1024 * 1024;
 #[cfg(unix)]
 const UNDER_WAY: u64 = 1024 * 1024;
 
-/// Covers: story:8-92, setting:proxy.providers, operation:run.usage
+/// Covers: `story:8-92`, `setting:proxy.providers`, `operation:run.usage`
 #[cfg(unix)]
 #[test]
 fn a_run_ending_mid_upload_counts_every_byte_its_proxy_took() {
@@ -1464,7 +1460,7 @@ fn a_dollar_limit(amount: u64) -> (&'static str, Value) {
     )
 }
 
-/// Covers: story:8-92, setting:proxy.providers, error:limit_reached
+/// Covers: `story:8-92`, `setting:proxy.providers`, `error:limit_reached`
 #[cfg(unix)]
 #[test]
 fn a_currency_limit_caps_the_bytes_of_a_priced_proxy_and_stops_the_run() {
@@ -1522,7 +1518,7 @@ fn a_currency_limit_caps_the_bytes_of_a_priced_proxy_and_stops_the_run() {
 /// Run starts under a Limit with nothing left, as its Limits hold it only
 /// once it has begun; only a Limit with nothing left refuses a start.
 ///
-/// Covers: story:11-206, command:run.start, error:limit_reached, exit:limit_reached
+/// Covers: `story:11-206`, `command:run.start`, `error:limit_reached`, `exit:limit_reached`
 #[cfg(unix)]
 #[test]
 fn a_run_start_naming_a_run_its_limit_stopped_exits_16() {
@@ -1615,7 +1611,7 @@ fn needs_you(env: &TestEnv) -> Vec<(Value, Value, Value)> {
 /// the interactive prompt (ADRs 0031 and 0041), the Run then waiting for
 /// its script.
 ///
-/// Covers: story:12-100, command:needs-you.list, command:usage.raise
+/// Covers: `story:12-100`, `command:needs-you.list`, `command:usage.raise`
 #[cfg(unix)]
 #[test]
 fn a_run_a_limit_stopped_waits_in_needs_you_until_a_person_raises_the_limit() {
@@ -1681,7 +1677,7 @@ fn a_run_a_limit_stopped_waits_in_needs_you_until_a_person_raises_the_limit() {
     );
 }
 
-/// Covers: story:8-92, setting:proxy.providers, error:setting_invalid
+/// Covers: `story:8-92`, `setting:proxy.providers`, `error:setting_invalid`
 #[test]
 fn an_unpriced_provider_under_a_currency_limit_is_refused_naming_its_price() {
     let env = TestEnv::new();
@@ -1735,7 +1731,7 @@ fn an_unpriced_provider_under_a_currency_limit_is_refused_naming_its_price() {
 /// icon inline, so it asks for none either; the Run's end, once each origin's
 /// robots.txt was read, closes the browser, after which no request can come.
 ///
-/// Covers: story:5-88, operation:page.request, setting:proxy.server
+/// Covers: `story:5-88`, `operation:page.request`, `setting:proxy.server`
 #[test]
 fn the_robots_txt_read_and_page_request_each_send_one_request_through_the_sessions_proxy() {
     let env = TestEnv::new();
@@ -1772,7 +1768,7 @@ fn the_robots_txt_read_and_page_request_each_send_one_request_through_the_sessio
 /// does waits for a read (ADR 0086), and nothing orders the two: each still
 /// sends its one request.
 ///
-/// Covers: story:5-88, operation:page.request, setting:proxy.server
+/// Covers: `story:5-88`, `operation:page.request`, `setting:proxy.server`
 #[test]
 fn a_robots_txt_read_overtaken_by_a_page_request_still_sends_its_one_request() {
     let env = TestEnv::new();
@@ -1951,7 +1947,7 @@ pub(crate) fn sticky_relays(proving_ground: &ProvingGround, marker: &str) -> Vec
         .collect()
 }
 
-/// Covers: story:8-89, story:8-90, setting:proxy.provider, setting:proxy.providers, setting:proxy.country, operation:run.new_session
+/// Covers: `story:8-89`, `story:8-90`, `setting:proxy.provider`, `setting:proxy.providers`, `setting:proxy.country`, `operation:run.new_session`
 #[cfg(unix)]
 #[rstest]
 #[case::bright_data("bright_data", "us")]
@@ -2022,7 +2018,7 @@ fn each_adapters_session_leaves_from_one_sticky_exit_named_in_its_providers_user
     );
 }
 
-/// Covers: story:8-90, setting:proxy.sticky_lifetime, operation:session.close, operation:run.finish
+/// Covers: `story:8-90`, `setting:proxy.sticky_lifetime`, `operation:session.close`, `operation:run.finish`
 #[cfg(unix)]
 #[test]
 fn a_session_that_outlives_its_sticky_lifetime_is_named_by_proxy_exit_may_change() {
@@ -2082,7 +2078,7 @@ fn a_session_that_outlives_its_sticky_lifetime_is_named_by_proxy_exit_may_change
 /// sticky lifetime, though no page opened or Session closed after it: the
 /// check runs as the Run stops.
 ///
-/// Covers: story:8-90, setting:proxy.sticky_lifetime, operation:run.finish
+/// Covers: `story:8-90`, `setting:proxy.sticky_lifetime`, `operation:run.finish`
 #[cfg(unix)]
 #[test]
 fn sessions_that_outlive_their_sticky_lifetime_and_end_with_their_run_are_named_by_proxy_exit_may_change()
@@ -2150,7 +2146,7 @@ fn sessions_that_outlive_their_sticky_lifetime_and_end_with_their_run_are_named_
 /// sticky username, yet hold the account's one limit, under the provider
 /// and the configured username (ADR 0088; the deep review's 599-4).
 ///
-/// Covers: story:5-90, setting:proxy.provider, setting:proxy.providers
+/// Covers: `story:5-90`, `setting:proxy.provider`, `setting:proxy.providers`
 #[cfg(unix)]
 #[test]
 fn the_sessions_of_one_providers_account_share_its_proxy_limit() {
@@ -2201,7 +2197,7 @@ fn the_sessions_of_one_providers_account_share_its_proxy_limit() {
 /// and `proxy.password`, which are refused beside `proxy.provider` (the
 /// deep review's 599-6).
 ///
-/// Covers: story:8-89, setting:proxy.providers, error:proxy_auth_failed
+/// Covers: `story:8-89`, `setting:proxy.providers`, `error:proxy_auth_failed`
 #[cfg(unix)]
 #[test]
 fn a_provider_refusing_the_accounts_credentials_names_its_own_keys() {
@@ -2274,7 +2270,7 @@ fn proxy_bytes_charges(stderr: &str) -> usize {
 /// GB, is rounded up once for the Session, not once per allowance (the deep
 /// review's 599-12 and 599-10).
 ///
-/// Covers: story:8-92, setting:proxy.providers, operation:run.usage
+/// Covers: `story:8-92`, `setting:proxy.providers`, `operation:run.usage`
 #[cfg(unix)]
 #[test]
 fn a_provider_sessions_upload_is_charged_ahead_in_few_allowances_and_priced_once() {
@@ -2350,7 +2346,7 @@ fn a_provider_sessions_upload_is_charged_ahead_in_few_allowances_and_priced_once
 /// to the ledger: the install Limit's `charged` is the Run's `proxy_bytes`,
 /// every allowance charged ahead settled to the bytes the proxy carried.
 ///
-/// Covers: story:11-212, story:3-67, command:usage.list, operation:run.usage
+/// Covers: `story:11-212`, `story:3-67`, `command:usage.list`, `operation:run.usage`
 #[cfg(unix)]
 #[test]
 fn usage_list_shows_what_a_runs_proxy_bytes_charged_to_the_ledger() {
@@ -2426,7 +2422,7 @@ fn usage_list_shows_what_a_runs_proxy_bytes_charged_to_the_ledger() {
 /// tunnel and the page's bytes ahead and lets every one pass, so the page
 /// loads and `proxy_bytes` counts what the proxy carried.
 ///
-/// Covers: story:8-92, setting:proxy.providers, operation:run.usage
+/// Covers: `story:8-92`, `setting:proxy.providers`, `operation:run.usage`
 #[cfg(unix)]
 #[test]
 fn a_socks5_list_servers_handshake_and_bytes_are_charged_ahead_and_all_pass() {
@@ -2531,7 +2527,7 @@ fn carried_by_every_relay(proving_ground: &ProvingGround) -> u64 {
 /// client `setting_locked` on `proxy.server` and `session.http_credentials`,
 /// and zero Secret password canary leaks (ADRs 0088 and 0092; issue 1322).
 ///
-/// Covers: story:11-103, setting:proxy.server, setting:proxy.bypass, setting:proxy.username, setting:proxy.password, setting:session.http_credentials, error:setting_locked, error:setting_invalid
+/// Covers: `story:11-103`, `setting:proxy.server`, `setting:proxy.bypass`, `setting:proxy.username`, `setting:proxy.password`, `setting:session.http_credentials`, `error:setting_locked`, `error:setting_invalid`
 #[cfg(unix)]
 #[test]
 #[expect(

@@ -359,7 +359,6 @@ describe(
         const liveRecords: object[] = [];
         let liveElapsedMs = 0;
         {
-          // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
           await using foxhound = await Foxhound.connect({ env });
           const liveStart = performance.now();
           const run = await foxhound.startCrawl(catalog, {

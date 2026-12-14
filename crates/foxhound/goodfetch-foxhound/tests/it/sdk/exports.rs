@@ -6,10 +6,6 @@
 //! yields the exact same bytes; CSV has no BOM by default and carries one
 //! under `export.csv.bom`; all text formats preserve UTF-8.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "tests read and inspect exported files outside any async worker"
 )]
@@ -90,7 +86,7 @@ fn catalog_declaration() -> CrawlDeclaration {
 /// whose `size`, `records`, `last_number` and `sha256` match the saved file
 /// and the streamed bytes; the JSON export passes the Proving ground oracle.
 ///
-/// Covers: story:6-276, operation:run.export, operation:export.save_as, operation:export.stream
+/// Covers: `story:6-276`, `operation:run.export`, `operation:export.save_as`, `operation:export.stream`
 #[test]
 fn export_in_every_format_matches_saved_file_stream_and_oracle() {
     let env = TestEnv::new();
@@ -167,7 +163,7 @@ fn export_in_every_format_matches_saved_file_stream_and_oracle() {
 /// missing folders, replaces existing files whole, and refuses unwritable
 /// paths with `path_not_writable` leaving no partial file.
 ///
-/// Covers: story:6-277, operation:run.export, operation:export.save_as, operation:export.stream
+/// Covers: `story:6-277`, `operation:run.export`, `operation:export.save_as`, `operation:export.stream`
 #[test]
 fn csv_bom_utf8_and_save_as_file_guarantees_hold() {
     let env = TestEnv::new();
@@ -273,7 +269,7 @@ fn csv_bom_utf8_and_save_as_file_guarantees_hold() {
 
 /// The blocking SDK's `export`, `save_as` and `stream` match their async twins.
 ///
-/// Covers: story:6-276, operation:run.export, operation:export.save_as, operation:export.stream
+/// Covers: `story:6-276`, `operation:run.export`, `operation:export.save_as`, `operation:export.stream`
 #[test]
 fn blocking_export_save_as_and_stream_match() {
     let env = TestEnv::new();

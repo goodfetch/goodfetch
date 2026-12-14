@@ -59,7 +59,7 @@ async fn committed_after(state: &RunState, before: u64) {
 /// which a reader does not see; a barrier writes the batch with its own
 /// write before it answers.
 ///
-/// Covers: story:3-25, setting:run_state.durability
+/// Covers: `story:3-25`, `setting:run_state.durability`
 #[test]
 fn at_batch_an_attempts_write_is_answered_before_a_barrier_writes_its_batch() {
     let env = TestEnv::new();
@@ -78,7 +78,7 @@ fn at_batch_an_attempts_write_is_answered_before_a_barrier_writes_its_batch() {
 /// read that follows it sees every write answered before it; with no batch
 /// open it commits nothing.
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn a_seal_writes_the_open_batch_and_with_none_open_commits_nothing() {
     let env = TestEnv::new();
@@ -100,7 +100,7 @@ fn a_seal_writes_the_open_batch_and_with_none_open_commits_nothing() {
 /// At `full`, each attempt's writes are a batch of their own: an attempt's
 /// write is synced and in the file as it is answered.
 ///
-/// Covers: story:3-25, setting:run_state.durability
+/// Covers: `story:3-25`, `setting:run_state.durability`
 #[test]
 fn at_full_an_attempts_write_is_synced_and_written_as_it_is_answered() {
     let env = TestEnv::new();
@@ -123,8 +123,8 @@ fn at_full_an_attempts_write_is_synced_and_written_as_it_is_answered() {
 /// The attempts a batch ended, the bytes of its rows and its age each seal
 /// it at their threshold: the writer writes it without a barrier.
 ///
-/// Covers: setting:run_state.batch.pages, setting:run_state.batch.bytes,
-/// setting:run_state.batch.interval
+/// Covers: `setting:run_state.batch.pages`, `setting:run_state.batch.bytes`,
+/// `setting:run_state.batch.interval`
 #[rstest::rstest]
 #[case::pages(batching(at(3), BatchThreshold::Never, BatchThreshold::Never), Syncing::Attempt { ended: 1, bytes: 0 }, 3)]
 #[case::bytes(batching(BatchThreshold::Never, BatchThreshold::Never, at(100)), Syncing::Attempt { ended: 0, bytes: 40 }, 3)]
@@ -152,7 +152,7 @@ fn a_threshold_writes_the_batch_it_reaches(
 /// The interval writes an idle writer's open batch once it passed since
 /// the batch opened.
 ///
-/// Covers: setting:run_state.batch.interval
+/// Covers: `setting:run_state.batch.interval`
 #[test]
 fn the_interval_writes_an_idle_writers_open_batch() {
     let env = TestEnv::new();
@@ -173,7 +173,7 @@ fn the_interval_writes_an_idle_writers_open_batch() {
 /// A writer whose every handle is gone writes its open batch as it ends,
 /// so the file holds it when it opens again.
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn a_writer_whose_handles_are_gone_writes_its_open_batch() {
     let env = TestEnv::new();
@@ -197,7 +197,7 @@ fn a_writer_whose_handles_are_gone_writes_its_open_batch() {
 /// A batch is one transaction and one sync, however many attempts it
 /// holds, at `batch` (`run_state.batch.sync: each`).
 ///
-/// Covers: story:3-25, setting:run_state.durability
+/// Covers: `story:3-25`, `setting:run_state.durability`
 #[test]
 fn a_batch_of_attempts_and_its_barrier_commit_in_one_synced_transaction() {
     let env = TestEnv::new();
@@ -227,7 +227,7 @@ fn a_batch_of_attempts_and_its_barrier_commit_in_one_synced_transaction() {
 /// A batch is written all or nothing: a power cut before its commit leaves
 /// the run file as of the batch before, though its attempts were answered.
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn a_power_cut_inside_an_open_batch_leaves_the_file_as_of_the_batch_before() {
     let env = TestEnv::new();
@@ -252,7 +252,7 @@ fn a_power_cut_inside_an_open_batch_leaves_the_file_as_of_the_batch_before() {
 /// stops, which its stop writes as one batch; the sync that clears the
 /// "unclean" mark then writes nothing of the batch's.
 ///
-/// Covers: story:3-27, setting:run_state.durability
+/// Covers: `story:3-27`, `setting:run_state.durability`
 #[test]
 fn at_off_the_last_write_rides_the_open_batch_its_stop_writes() {
     let env = TestEnv::new();
@@ -324,7 +324,7 @@ impl GroupInterruption {
 /// same group), runs no tail write, and leaves an independent reader seeing
 /// none of the group (#4884).
 ///
-/// Covers: row:RT-03, story:3-25
+/// Covers: `row:RT-03`, `story:3-25`
 #[rstest::rstest]
 #[case::disk_full(GroupInterruption::DiskFull)]
 #[case::io_failure(GroupInterruption::IoFailure)]
@@ -421,7 +421,7 @@ fn a_batched_group_interrupted_between_members_fails_every_member_and_runs_no_ta
 /// commit meets disk exhaustion, neither the riding write nor the barrier
 /// receives a commit acknowledgement (#4884).
 ///
-/// Covers: row:RT-03, story:3-25
+/// Covers: `row:RT-03`, `story:3-25`
 #[test]
 fn a_batched_group_whose_commit_fails_acknowledges_no_member() {
     let env = TestEnv::new();
@@ -465,7 +465,7 @@ fn a_batched_group_whose_commit_fails_acknowledges_no_member() {
 /// while a successful control group commits every member with zero extra
 /// transactions or syncs (#4884).
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[rstest::rstest]
 #[case::full(Durability::FULL, 3, 1)]
 #[case::batch(batching(at(3), BatchThreshold::Never, BatchThreshold::Never), 1, 1)]
@@ -563,7 +563,7 @@ fn a_recoverable_single_write_error_rolls_back_alone_against_a_successful_group(
 /// and allow a concurrent group to overshoot the threshold and seal once
 /// (spec #4746, #4780).
 ///
-/// Covers: setting:run_state.batch.bytes, story:3-25
+/// Covers: `setting:run_state.batch.bytes`, `story:3-25`
 #[test]
 fn counted_writes_seal_at_byte_threshold_exclude_rollback_and_allow_concurrent_group_overshoot() {
     let env = TestEnv::new();
@@ -660,7 +660,7 @@ fn seal_delta(before: BatchSealCounts, after: BatchSealCounts) -> BatchSealCount
 /// `F2.batches`) and reconcile 1:1 with commits and transactions
 /// (spec #4746, #4781).
 ///
-/// Covers: setting:run_state.batch.bytes, story:3-25
+/// Covers: `setting:run_state.batch.bytes`, `story:3-25`
 #[test]
 fn three_independent_byte_seals_count_planned_with_zero_early_seals() {
     let env = TestEnv::new();
@@ -712,8 +712,8 @@ fn three_independent_byte_seals_count_planned_with_zero_early_seals() {
 /// Simultaneous planned thresholds (`pages` + `bytes`) combined with a one-off
 /// call in one group count once as a single `Planned` seal (spec #4746, #4781).
 ///
-/// Covers: setting:run_state.batch.bytes, setting:run_state.batch.pages,
-/// setting:run_state.batch.interval, story:3-25
+/// Covers: `setting:run_state.batch.bytes`, `setting:run_state.batch.pages`,
+/// `setting:run_state.batch.interval`, `story:3-25`
 #[test]
 fn simultaneous_planned_triggers_and_one_off_call_count_once() {
     let sim_env = TestEnv::new();
@@ -767,7 +767,7 @@ fn simultaneous_planned_triggers_and_one_off_call_count_once() {
 /// call never hides an unrelated early barrier, and a third genuinely early
 /// seal exceeds the bound of two (spec #4746, #4781).
 ///
-/// Covers: story:3-25
+/// Covers: `story:3-25`
 #[test]
 fn one_off_calls_count_separately_without_hiding_early_seals_and_empty_drains_commit_nothing() {
     let env = TestEnv::new();
@@ -851,8 +851,8 @@ fn one_off_calls_count_separately_without_hiding_early_seals_and_empty_drains_co
 /// `commit_interval` elapses and performs zero commits on subsequent idle
 /// ticks with no new work (spec #4746, #4781).
 ///
-/// Covers: setting:run_state.durability, setting:run_state.batch.sync,
-/// setting:run_state.commit_interval
+/// Covers: `setting:run_state.durability`, `setting:run_state.batch.sync`,
+/// `setting:run_state.commit_interval`
 #[test]
 fn default_batch_syncs_each_and_configured_interval_syncs_on_commit_interval() {
     assert_eq!(Durability::BATCH.sync, BatchSync::Each);
@@ -922,7 +922,7 @@ fn default_batch_syncs_each_and_configured_interval_syncs_on_commit_interval() {
 /// A `seal()` coalesced into the same writer group as a failing write or
 /// failing batch commit receives the storage error, never `Ok(())` (#4884).
 ///
-/// Covers: row:RT-03, story:3-25
+/// Covers: `row:RT-03`, `story:3-25`
 #[rstest::rstest]
 #[case::batched_group_interrupted(Durability::BATCH, false)]
 #[case::batched_commit_full(Durability::BATCH, true)]

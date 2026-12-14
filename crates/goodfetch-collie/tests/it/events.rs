@@ -17,7 +17,7 @@ use crate::COLLIE;
 /// How many lossless events a subscription's queue holds by default.
 const QUEUE: usize = 64;
 
-/// Covers: story:3-8, operation:events.subscribe, event:events.resync
+/// Covers: `story:3-8`, `operation:events.subscribe`, `event:events.resync`
 #[test]
 fn a_subscriber_that_grants_no_credits_holds_back_none_of_collies_runs_and_then_reads_their_axes_in_a_resync()
  {

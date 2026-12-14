@@ -18,10 +18,6 @@
     clippy::disallowed_methods,
     reason = "the test's handler takes its time on its own thread, as a slow handler does (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{Read as _, Write as _};
 use std::time::Duration;
@@ -145,7 +141,7 @@ enum First {
     Lasts(Duration),
 }
 
-/// Covers: story:6-250, setting:session.pool.max_size, setting:session.pool.max_uses, setting:session.pool.max_age, setting:session.pool.max_error_score
+/// Covers: `story:6-250`, `setting:session.pool.max_size`, `setting:session.pool.max_uses`, `setting:session.pool.max_age`, `setting:session.pool.max_error_score`
 #[rstest]
 #[case::by_its_uses(
     json!({ "max_size": 1, "max_uses": 2 }),
@@ -204,7 +200,7 @@ fn the_pools_settings_retire_a_session_by_its_uses_its_age_and_its_error_score(
     assert_eq!((ids, lifecycle), (served_by, json!("finished")));
 }
 
-/// Covers: story:6-251, story:5-138, story:8-221, setting:session.pool.max_size
+/// Covers: `story:6-251`, `story:5-138`, `story:8-221`, `setting:session.pool.max_size`
 #[rstest]
 #[case::a_403("/corpus/ip-block", false, true, session("session-2", "none", false))]
 // `/corpus/rate-limit` carries `Retry-After: 120`, so this case exercises
@@ -253,7 +249,7 @@ fn a_block_retires_its_session_and_one_that_escalates_opens_the_replacement_at_t
     );
 }
 
-/// Covers: story:6-255, operation:run.resume
+/// Covers: `story:6-255`, `operation:run.resume`
 #[test]
 fn a_crawl_killed_and_resumed_keeps_its_sessions_and_revalidates_each_on_its_first_page() {
     let env = TestEnv::new();
@@ -361,7 +357,7 @@ fn a_crawl_killed_and_resumed_keeps_its_sessions_and_revalidates_each_on_its_fir
 /// opens `session-2`, a Session's own transport that reads the site's
 /// files (#2422), so the browser's two are `session-1` and `session-3`.
 ///
-/// Covers: setting:session.pool.growth, setting:governor.browser_page.ceiling
+/// Covers: `setting:session.pool.growth`, `setting:governor.browser_page.ceiling`
 #[test]
 fn browser_requests_past_the_places_wait_for_a_session_with_room_and_open_none() {
     let env = TestEnv::new();

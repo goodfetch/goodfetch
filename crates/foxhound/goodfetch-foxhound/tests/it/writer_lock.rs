@@ -137,7 +137,7 @@ fn reader(folder: &Path, done: &mpsc::Receiver<()>) -> (u64, u64) {
     (tests, live)
 }
 
-/// Covers: story:3-46, operation:run.abort, operation:crawl.start
+/// Covers: `story:3-46`, `operation:run.abort`, `operation:crawl.start`
 #[rstest]
 #[case::seed_7(Some(7))]
 #[case::seed_11(Some(11))]

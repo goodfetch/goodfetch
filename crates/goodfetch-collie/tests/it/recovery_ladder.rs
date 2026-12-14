@@ -3,10 +3,6 @@
 //! `agent: false`), and Golden scenario 04 (`J-053`) checks (ADRs 0006, 0015,
 //! 0056, 0063, 0075, 0092 and 0100; ticket #747).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "integration tests start a local HTTP server and inspect Run trace / Saved identity files on disk"
@@ -169,7 +165,7 @@ fn read_provenance(env: &TestEnv, run_id: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Covers: story:5-80, story:5-81, error:logged_out, setting:session.recovery.refresh, setting:session.recovery.agent
+/// Covers: `story:5-80`, `story:5-81`, `error:logged_out`, `setting:session.recovery.refresh`, `setting:session.recovery.agent`
 #[test]
 fn declared_refresh_recovers_up_to_two_times_per_page_and_exhausted_ladder_reports_all_steps() {
     let env = TestEnv::new();
@@ -289,7 +285,7 @@ fn declared_refresh_recovers_up_to_two_times_per_page_and_exhausted_ladder_repor
     );
 }
 
-/// Covers: story:5-80, story:5-81, operation:session.on_login, error:logged_out
+/// Covers: `story:5-80`, `story:5-81`, `operation:session.on_login`, `error:logged_out`
 #[test]
 fn scripted_login_recovers_and_failed_login_chains_or_records_when_recovered_by_human_pause() {
     let env = TestEnv::new();
@@ -449,7 +445,7 @@ fn scripted_login_recovers_and_failed_login_chains_or_records_when_recovered_by_
 /// automatically re-import fresh cookies, reload, and recover the navigation
 /// (ADR 0006; ticket #747).
 ///
-/// Covers: story:5-80, story:5-81, error:logged_out
+/// Covers: `story:5-80`, `story:5-81`, `error:logged_out`
 #[test]
 fn reimport_step_recovers_expired_login_from_refreshed_state_file() {
     let env = TestEnv::new();
@@ -536,7 +532,7 @@ fn reimport_step_recovers_expired_login_from_refreshed_state_file() {
 /// the navigation succeeds and Provenance / Run trace record `login_error`
 /// alongside `step: "human_pause"` (ADR 0006, ADR 0113; ticket #747).
 ///
-/// Covers: story:5-80, story:5-81, operation:session.on_login, operation:page.pause_answer
+/// Covers: `story:5-80`, `story:5-81`, `operation:session.on_login`, `operation:page.pause_answer`
 #[test]
 fn scripted_login_exception_recovered_by_human_pause_is_recorded_in_provenance() {
     let env = TestEnv::new();
@@ -673,7 +669,7 @@ fn scripted_login_exception_recovered_by_human_pause_is_recorded_in_provenance()
 /// Closing the page during a recovery-ladder Human pause must propagate
 /// `call_cancelled` rather than folding it into `logged_out` (ADR 0113; #747).
 ///
-/// Covers: story:5-80, error:call_cancelled
+/// Covers: `story:5-80`, `error:call_cancelled`
 #[test]
 fn closing_page_during_recovery_human_pause_propagates_call_cancelled() {
     let env = TestEnv::new();
@@ -745,7 +741,7 @@ fn closing_page_during_recovery_human_pause_propagates_call_cancelled() {
 /// Clicking a link (unsent navigation) that redirects to `/login` triggers the
 /// recovery ladder via `judge_unjudged` / `judge_waited` (ADR 0006; #747).
 ///
-/// Covers: story:5-80, story:5-81, operation:page.wait_for_url
+/// Covers: `story:5-80`, `story:5-81`, `operation:page.wait_for_url`
 #[test]
 fn wait_for_url_triggers_recovery_ladder_on_unsent_navigation_to_login() {
     let env = TestEnv::new();

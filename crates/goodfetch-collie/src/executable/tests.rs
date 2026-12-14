@@ -73,7 +73,7 @@ fn a_start_builds_no_command_of_any_group() {
     assert_eq!(built, Vec::<(&str, Vec<&str>)>::new());
 }
 
-/// Covers: story:11-198, story:11-218
+/// Covers: `story:11-198`, `story:11-218`
 #[test]
 fn the_help_of_every_command_is_rendered_from_the_command_line() {
     let command = command(Product::Collie, OwnCommands::COLLIE);
@@ -238,7 +238,7 @@ fn the_daemon_launched_command_is_one_the_command_line_reads(#[case] product: Pr
 /// Story 4-31: no flag of Collie's executable turns certificate verification
 /// off, as Foxhound's crate tests of Foxhound's. No flag reads a variable
 /// either: clap's `env` feature is off.
-/// Covers: story:4-31
+/// Covers: `story:4-31`
 #[test]
 fn no_flag_switches_certificate_verification_off() {
     let flags = long_flags(&command(Product::Collie, OwnCommands::COLLIE));
@@ -255,7 +255,7 @@ fn no_flag_switches_certificate_verification_off() {
 
 /// Every option a skill Collie's executable carries names, in an example or
 /// in its prose, is an option of the command it names.
-/// Covers: story:11-237
+/// Covers: `story:11-237`
 #[test]
 fn every_option_a_skill_names_is_one_of_its_command() {
     let command = command(Product::Collie, OwnCommands::COLLIE);
@@ -308,7 +308,7 @@ impl std::io::Write for Written {
 /// through the engine's masks as a kept output (spec #564): the value a
 /// Run resolved is written as `%name%`, raw and encoded, and a Run whose
 /// `security.redaction` is off keeps its values in the logs.
-/// Covers: story:4-56, story:4-76
+/// Covers: `story:4-56`, `story:4-76`
 #[rstest]
 #[case::redaction_on(Redaction::On, "the page said %proxy.password% and %proxy.password%")]
 #[case::redaction_off(
@@ -383,7 +383,7 @@ impl Writes {
 /// message and as a field, Display and Debug, through the text and the
 /// JSON format, leave no form a Secret canary search finds.
 ///
-/// Covers: story:4-91
+/// Covers: `story:4-91`
 #[rstest]
 #[case::quotes_backslashes_and_percent(r#"a"b\c%d%2"#)]
 #[case::a_newline("first\nsecond")]
@@ -443,7 +443,7 @@ fn no_form_of_a_hard_value_passes_either_log_format(
 /// whole masked line: the log file takes each write as a line of its own,
 /// so a line split into several writes would tear.
 ///
-/// Covers: story:4-56, row:RT-17
+/// Covers: `story:4-56`, `row:RT-17`
 #[test]
 fn a_log_line_the_mask_rewrites_reaches_its_writer_in_one_write() {
     let masks = Masks::new();
@@ -481,7 +481,7 @@ fn a_log_line_the_mask_rewrites_reaches_its_writer_in_one_write() {
 /// shorter than the one before, each reach the writer below as that line
 /// alone: nothing of an earlier line is left in a later one.
 ///
-/// Covers: story:4-56, row:RT-17
+/// Covers: `story:4-56`, `row:RT-17`
 #[test]
 fn lines_logged_one_after_another_each_reach_their_writer_as_that_line_alone() {
     let masks = Masks::new();
@@ -522,7 +522,7 @@ fn lines_logged_one_after_another_each_reach_their_writer_as_that_line_alone() {
 /// the Mask rewrites, are each one whole JSON line there, masked: none is
 /// cut or interleaved with another.
 ///
-/// Covers: story:4-56, row:RT-17
+/// Covers: `story:4-56`, `row:RT-17`
 #[test]
 #[expect(
     clippy::disallowed_methods,

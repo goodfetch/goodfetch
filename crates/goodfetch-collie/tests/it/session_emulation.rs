@@ -6,10 +6,6 @@
 //! an imported login (`setting_locked`) while an inherited value yields,
 //! and Chromium-only keys raise `capability_unavailable` outside Chromium.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests measure real throttled vs unthrottled navigation durations against the Proving ground"
 )]
@@ -66,7 +62,7 @@ fn open_session_page_at(
 
 /// An inherited `browser.locale` yields to an imported login in `config explain`.
 ///
-/// Covers: story:5-59, setting:browser.locale
+/// Covers: `story:5-59`, `setting:browser.locale`
 #[test]
 fn inherited_locale_yields_to_imported_login_in_config_explain() {
     let env = TestEnv::new();
@@ -98,7 +94,7 @@ fn inherited_locale_yields_to_imported_login_in_config_explain() {
 /// `browser.locale` where an imported-login Session opens fails with
 /// `setting_locked` naming `session.source`.
 ///
-/// Covers: story:5-59, setting:browser.viewport, setting:browser.locale, setting:network.throttle, error:setting_not_applicable, error:setting_locked
+/// Covers: `story:5-59`, `setting:browser.viewport`, `setting:browser.locale`, `setting:network.throttle`, `error:setting_not_applicable`, `error:setting_locked`
 #[test]
 fn browser_settings_enforce_session_scope_borrowed_refusal_and_import_locking() {
     let env = TestEnv::new();
@@ -321,7 +317,7 @@ fn assert_mobile_emulated_layout(engine: &mut goodfetch_test_client::Attached, l
 /// `locale: fr-FR` and `timezone_id: Asia/Tokyo`, it renders mobile
 /// (`narrow`) markup with all overrides observed.
 ///
-/// Covers: story:5-59, setting:browser.viewport, setting:browser.has_touch, setting:browser.device_scale_factor, setting:browser.is_mobile, setting:browser.color_scheme, setting:browser.locale, setting:browser.timezone_id
+/// Covers: `story:5-59`, `setting:browser.viewport`, `setting:browser.has_touch`, `setting:browser.device_scale_factor`, `setting:browser.is_mobile`, `setting:browser.color_scheme`, `setting:browser.locale`, `setting:browser.timezone_id`
 #[test]
 fn b18_responsive_layout_reads_mobile_markup_under_375x812_with_touch_and_desktop_under_default() {
     let env = TestEnv::new();
@@ -340,7 +336,7 @@ fn b18_responsive_layout_reads_mobile_markup_under_375x812_with_touch_and_deskto
 
 /// With `browser.java_script_enabled: false`, page scripts do not execute.
 ///
-/// Covers: story:5-59, setting:browser.java_script_enabled
+/// Covers: `story:5-59`, `setting:browser.java_script_enabled`
 #[test]
 fn java_script_disabled_session_stops_page_scripts() {
     let env = TestEnv::new();
@@ -378,7 +374,7 @@ fn java_script_disabled_session_stops_page_scripts() {
 /// `browser.is_mobile` and `network.throttle` outside Chromium raise
 /// `capability_unavailable`.
 ///
-/// Covers: story:5-59, setting:browser.is_mobile, setting:network.throttle, error:capability_unavailable
+/// Covers: `story:5-59`, `setting:browser.is_mobile`, `setting:network.throttle`, `error:capability_unavailable`
 #[test]
 fn chromium_only_settings_raise_capability_unavailable_outside_chromium() {
     let env = TestEnv::new();
@@ -432,7 +428,7 @@ fn chromium_only_settings_raise_capability_unavailable_outside_chromium() {
 
 /// `network.throttle` slows the Proving ground's page on Chromium.
 ///
-/// Covers: story:5-59, setting:network.throttle
+/// Covers: `story:5-59`, `setting:network.throttle`
 #[test]
 fn network_throttle_slows_proving_ground_navigation_on_chromium() {
     let env = TestEnv::new();

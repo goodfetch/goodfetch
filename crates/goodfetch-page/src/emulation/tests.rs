@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use goodfetch_engine::settings::{Layers, Resolved, Values, resolve as resolve_settings};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::page::emulation::{
@@ -40,7 +35,7 @@ fn source(value: Value) -> SessionSource {
     serde_json::from_value(value).expect("valid session source")
 }
 
-/// Covers: story:5-59, setting:browser.viewport, setting:browser.has_touch
+/// Covers: `story:5-59`, `setting:browser.viewport`, `setting:browser.has_touch`
 #[test]
 fn defaults_match_spec_578_and_require_device_metrics_override_on_open() {
     let own = Values::default();
@@ -53,7 +48,7 @@ fn defaults_match_spec_578_and_require_device_metrics_override_on_open() {
     assert!(plan.needs_device_metrics_on_open());
 }
 
-/// Covers: story:5-59, setting:browser.viewport, setting:browser.device_scale_factor, setting:browser.color_scheme, setting:browser.java_script_enabled, setting:browser.geolocation, setting:browser.has_touch, setting:browser.is_mobile, setting:network.throttle
+/// Covers: `story:5-59`, `setting:browser.viewport`, `setting:browser.device_scale_factor`, `setting:browser.color_scheme`, `setting:browser.java_script_enabled`, `setting:browser.geolocation`, `setting:browser.has_touch`, `setting:browser.is_mobile`, `setting:network.throttle`
 #[test]
 fn session_settings_override_defaults_and_trigger_device_metrics() {
     let own = read(
@@ -116,7 +111,7 @@ fn session_settings_override_defaults_and_trigger_device_metrics() {
     assert!(plan.needs_device_metrics_on_open());
 }
 
-/// Covers: story:5-59, setting:browser.viewport
+/// Covers: `story:5-59`, `setting:browser.viewport`
 #[test]
 fn null_viewport_is_refused_headless_and_allowed_headful() {
     let own = read(
@@ -141,7 +136,7 @@ fn null_viewport_is_refused_headless_and_allowed_headful() {
     assert!(!plan.needs_device_metrics_on_open());
 }
 
-/// Covers: story:5-59, setting:browser.locale, setting:browser.timezone_id
+/// Covers: `story:5-59`, `setting:browser.locale`, `setting:browser.timezone_id`
 #[test]
 fn imported_login_locks_explicit_locale_and_timezone_while_inherited_yields() {
     let import = source(json!({ "kind": "state_file", "path": "login.json" }));
@@ -197,7 +192,7 @@ fn imported_login_locks_explicit_locale_and_timezone_while_inherited_yields() {
     assert_eq!(cleared_plan.locale, None);
 }
 
-/// Covers: story:5-59, setting:browser.viewport
+/// Covers: `story:5-59`, `setting:browser.viewport`
 #[test]
 fn borrowed_browser_refuses_explicit_browser_settings_and_yields_inherited() {
     let cdp = source(json!({ "kind": "cdp_url", "url": "http://127.0.0.1:9222" }));
@@ -256,7 +251,7 @@ fn borrowed_browser_refuses_explicit_browser_settings_and_yields_inherited() {
     );
 }
 
-/// Covers: story:5-59, setting:browser.is_mobile, setting:network.throttle
+/// Covers: `story:5-59`, `setting:browser.is_mobile`, `setting:network.throttle`
 #[test]
 fn is_mobile_and_network_throttle_outside_chromium_raise_capability_unavailable() {
     let run = resolve_run(json!({}), json!({}));
@@ -290,7 +285,7 @@ fn is_mobile_and_network_throttle_outside_chromium_raise_capability_unavailable(
     );
 }
 
-/// Covers: story:5-39, story:5-87, setting:browser.permissions
+/// Covers: `story:5-39`, `story:5-87`, `setting:browser.permissions`
 #[test]
 fn headless_deduplicates_permissions_and_borrowed_refuses_permissions() {
     let clipboard = read(
@@ -342,7 +337,7 @@ fn headless_deduplicates_permissions_and_borrowed_refuses_permissions() {
     );
 }
 
-/// Covers: story:5-39, setting:browser.permissions
+/// Covers: `story:5-39`, `setting:browser.permissions`
 #[rstest]
 #[case::clipboard_read(BrowserPermission::ClipboardRead)]
 #[case::clipboard_write(BrowserPermission::ClipboardWrite)]

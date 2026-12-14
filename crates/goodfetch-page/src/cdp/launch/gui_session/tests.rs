@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use rstest::rstest;
 use serde_json::json;
 
@@ -11,7 +6,7 @@ use super::refusal;
 /// The full build headless, from a process with no graphic access, is
 /// refused with the setting that launches the headless shell as its `fix`.
 ///
-/// Covers: error:browser_needs_gui_session
+/// Covers: `error:browser_needs_gui_session`
 #[test]
 fn the_full_build_headless_with_no_graphic_access_needs_a_gui_session() {
     let refused = refusal(false, true, || Some(false)).expect("the launch is refused");

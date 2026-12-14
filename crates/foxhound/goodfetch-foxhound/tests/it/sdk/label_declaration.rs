@@ -4,10 +4,6 @@
 //! the engine checks each Payload of the Label against the schema and
 //! applies the settings to the Label's requests; a key a Label does not
 //! set fails the declaration at once with `setting_not_applicable`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_foxhound::settings::{self, Settings, politeness};
 use goodfetch_foxhound::{
@@ -35,7 +31,7 @@ fn visit_schema() -> Value {
 /// Payload the Label's schema refuses: the enqueue fails with
 /// `payload_invalid`, and the Run adds no request for it.
 ///
-/// Covers: story:11-1014, error:payload_invalid
+/// Covers: `story:11-1014`, `error:payload_invalid`
 #[test]
 fn an_enqueue_its_labels_schema_refuses_fails_with_payload_invalid() {
     let env = TestEnv::new();
@@ -88,7 +84,7 @@ fn an_enqueue_its_labels_schema_refuses_fails_with_payload_invalid() {
 /// page before its handler: the settings reach the engine with the
 /// Label's declaration.
 ///
-/// Covers: story:11-1014
+/// Covers: `story:11-1014`
 #[test]
 fn a_labels_settings_apply_to_its_requests() {
     let env = TestEnv::new();
@@ -130,7 +126,7 @@ fn a_labels_settings_apply_to_its_requests() {
 /// A seed whose Payload the Label's schema refuses is refused with
 /// `payload_invalid` by the crawl's start.
 ///
-/// Covers: story:11-1014, error:payload_invalid
+/// Covers: `story:11-1014`, `error:payload_invalid`
 #[test]
 fn a_seed_its_labels_schema_refuses_fails_the_start() {
     let env = TestEnv::new();
@@ -161,7 +157,7 @@ fn a_seed_its_labels_schema_refuses_fails_the_start() {
 /// declaration at once with `setting_not_applicable`, with no connection,
 /// and declares no Label: the name stays free.
 ///
-/// Covers: story:11-1014, error:setting_not_applicable
+/// Covers: `story:11-1014`, `error:setting_not_applicable`
 #[test]
 fn a_run_wide_key_in_a_labels_settings_fails_its_declaration_at_once() {
     let _env = TestEnv::new();

@@ -265,7 +265,6 @@ describe(
           "run/product-and-provisioning-errors.json",
         );
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const refused = await refusedCalls(await Collie.connect({ env, logger }));
 
         await checkRefused(clientCase, refused, NPM_INSTALL);
@@ -285,7 +284,6 @@ describe(
           "run/product-and-provisioning-errors-from-the-installer.json",
           "socket",
         );
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env: testEnv.env, engine: "daemon" });
         const refused = await refusedCalls(collie);
         const exit = await daemon.exit;
@@ -381,7 +379,6 @@ async function firstPageFailure(
   env: Readonly<Record<string, string>>,
   settings?: Parameters<Collie["start"]>[0],
 ): Promise<unknown> {
-  // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await using collie = await Collie.connect({ env });
   const run = await collie.start(settings);
   const failed = await failure(run.newPage());
@@ -405,7 +402,6 @@ describe(
         { tags: [...CASE] },
         async ({ env, provingGround, clientCase }) => {
           const start = await taskStartUrl(provingGround, "statuses/1");
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           await using collie = await Collie.connect({ env });
           const run = await collie.start();
           const page = await run.newPage();

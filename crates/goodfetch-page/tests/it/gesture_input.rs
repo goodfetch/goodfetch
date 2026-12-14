@@ -272,11 +272,11 @@ const DELETION: [&str; 2] = ["rawKeyDown Delete", "keyUp Delete"];
 /// ends at its deadline, and the browser received every one of them, those
 /// that release its keys and buttons among them.
 #[rstest]
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[case::a_click_at_its_first_event("locator.click", json!({}), "mouseMoved", &CLICK)]
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[case::a_click_at_its_press("locator.click", json!({}), "mousePressed", &CLICK)]
-/// Covers: operation:locator.press
+/// Covers: `operation:locator.press`
 #[case::a_combination_at_its_first_key_up(
     "locator.press",
     json!({ "key": "Control+a" }),
@@ -289,7 +289,7 @@ const DELETION: [&str; 2] = ["rawKeyDown Delete", "keyUp Delete"];
     "rawKeyDown Control",
     &COMBINATION,
 )]
-/// Covers: operation:locator.fill
+/// Covers: `operation:locator.fill`
 #[case::an_emptied_field_at_its_key_down(
     "locator.fill",
     json!({ "value": "" }),
@@ -311,9 +311,9 @@ fn a_gesture_past_its_deadline_sent_all_its_input(
 /// A Gesture cancelled with one of its input events unanswered leaves no key
 /// and no button down either.
 #[rstest]
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[case::a_click_at_its_press("locator.click", json!({}), "mousePressed", &CLICK)]
-/// Covers: operation:locator.press
+/// Covers: `operation:locator.press`
 #[case::a_combination_at_its_key(
     "locator.press",
     json!({ "key": "Control+a" }),
@@ -363,7 +363,7 @@ async fn bind_proxy_listener() -> (TcpListener, String) {
 /// text go out only once the browser answered the first's text. Ten reads of
 /// an element's text, sent while the first waits, go out beside it, one
 /// command each, and answer.
-/// Covers: story:5-7, operation:locator.fill, operation:page.read
+/// Covers: `story:5-7`, `operation:locator.fill`, `operation:page.read`
 #[test]
 fn two_fills_at_once_take_turns_while_reads_answer_beside_them() {
     let env = TestEnv::new();

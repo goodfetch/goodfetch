@@ -11,10 +11,6 @@
     clippy::disallowed_types,
     reason = "the `cdp_url` stand-in listens and counts outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -69,7 +65,7 @@ fn error(answer: &Value) -> (Value, Value) {
 /// program reaches the address (positive control), where the stand-in,
 /// no browser, ends it.
 ///
-/// Covers: story:4-25, error:cdp_url_not_allowed, operation:run.new_session
+/// Covers: `story:4-25`, `error:cdp_url_not_allowed`, `operation:run.new_session`
 #[test]
 fn on_an_exposed_daemon_a_loopback_cdp_url_is_refused() {
     let env = TestEnv::new();

@@ -74,7 +74,7 @@ fn a_crawl_request_the_program_gives_back_is_delivered_again_in_the_same_run_unc
 /// pause; the Run resumed delivers each again with its attempt count
 /// unchanged.
 ///
-/// Covers: operation:run.resume
+/// Covers: `operation:run.resume`
 #[test]
 fn every_crawl_request_given_back_then_resumed_keeps_its_attempt_count() {
     let env = TestEnv::new();
@@ -163,7 +163,7 @@ fn every_crawl_request_given_back_then_resumed_keeps_its_attempt_count() {
 /// with, the browser stopping the call or a page closed under it, ends the
 /// attempt a counted handler failure.
 ///
-/// Covers: error:call_cancelled
+/// Covers: `error:call_cancelled`
 #[rstest]
 #[case::by_browser(json!({ "by": "browser" }))]
 #[case::page_closed(json!({ "by": "program", "closed": "page" }))]

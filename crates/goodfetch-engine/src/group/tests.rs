@@ -5,10 +5,6 @@
 //! refused with `lead_epoch_stale`. The generated refusal cases of the peer
 //! protocol (ADR 0066) run here in process.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests read the committed refusal cases on the test thread, not on an async worker"
 )]
@@ -94,7 +90,7 @@ fn a_hello_of_the_groups_product_is_answered_with_the_version_and_the_lead_epoch
     );
 }
 
-/// Covers: story:3-145, error:not_in_product
+/// Covers: `story:3-145`, `error:not_in_product`
 #[test]
 fn a_daemon_of_the_other_product_is_refused_naming_both() {
     let mut link = PeerLink::accepting(identity(Product::Foxhound));
@@ -136,7 +132,7 @@ fn opened(epoch: u64) -> (PeerLink, LeadEpochs) {
 /// A former Lead Daemon, back with the epoch it had, is fenced off at its
 /// `hello`, learns the higher epoch from the refusal, and the link closes.
 ///
-/// Covers: error:lead_epoch_stale
+/// Covers: `error:lead_epoch_stale`
 #[test]
 fn a_hello_carrying_a_lower_lead_epoch_is_refused_and_closes_the_link() {
     let mut link = PeerLink::accepting(identity(Product::Collie));
@@ -164,7 +160,7 @@ fn a_hello_carrying_a_lower_lead_epoch_is_refused_and_closes_the_link() {
 /// A message after `hello` carrying a lower lead epoch is refused, and the
 /// link stays open.
 ///
-/// Covers: error:lead_epoch_stale
+/// Covers: `error:lead_epoch_stale`
 #[test]
 fn a_later_message_carrying_a_lower_lead_epoch_is_refused_and_the_link_stays_open() {
     let (mut link, mut epochs) = opened(4);
@@ -246,7 +242,7 @@ fn a_peer_link_opens_with_hello() {
 /// fabricated `hello` of a Group member, at a version of the rule's table
 /// or of a pair of Products, gets its generated reply.
 ///
-/// Covers: story:3-95, story:3-108, format:peer-protocol
+/// Covers: `story:3-95`, `story:3-108`, `format:peer-protocol`
 #[rstest]
 fn each_fabricated_hello_gets_its_generated_reply(
     #[files("../goodfetch-protocol/generated/refusals/peer-protocol/*.json")] path: PathBuf,

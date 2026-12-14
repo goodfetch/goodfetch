@@ -74,7 +74,6 @@ describe(
         const ip = provingGround.resolve[host];
         expect(ip).toBeDefined();
 
-        // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK's own factory.
         await using foxhound = await Foxhound.connect({ env });
         const tools = foxhoundTools(foxhound, { profile: "crawl" });
 

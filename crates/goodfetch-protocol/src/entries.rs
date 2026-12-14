@@ -456,7 +456,7 @@ mod tests {
     /// list, of Collie's or Foxhound's; a name neither knows is a newer
     /// engine's (ADRs 0079 and 0095).
     ///
-    /// Covers: story:11-265, setting:notifications.channels
+    /// Covers: `story:11-265`, `setting:notifications.channels`
     #[test]
     fn each_notification_event_is_in_the_catalog_with_its_product() {
         let product = |name: &str| product_of_value(SharedType::NotificationEvent, name);
@@ -488,7 +488,7 @@ mod tests {
     /// first, and keeps the rest, a newer engine's name included; a
     /// Foxhound engine keeps them all (ADR 0095).
     ///
-    /// Covers: story:11-265, setting:notifications.channels
+    /// Covers: `story:11-265`, `setting:notifications.channels`
     #[test]
     fn a_channels_foxhound_events_are_set_apart_on_a_collie_engine() {
         let value = json!({
@@ -630,7 +630,7 @@ mod tests {
     /// of `0` and an SDK's refusal before sending name in their `limit`
     /// (ADR 0080).
     ///
-    /// Covers: story:11-42
+    /// Covers: `story:11-42`
     #[test]
     fn each_calls_own_timeout_names_the_duration_setting_it_sets() {
         let durations: BTreeSet<&str> = MODULES
@@ -916,7 +916,7 @@ mod tests {
     /// Response recording is strictly a per-Run option, never a Schedule,
     /// Watch, setting, project-file or deployment-environment option
     /// (ADR 0105; issue 1291).
-    /// Covers: story:11-158, story:11-162
+    /// Covers: `story:11-158`, `story:11-162`
     #[test]
     fn recording_is_absent_from_schedule_settings_project_file_and_env() {
         let schedule_schema =

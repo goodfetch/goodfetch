@@ -14,7 +14,7 @@ use super::{Reply, answer_all, crawl, default_dependencies, dependencies, seeds}
 /// The cases below are the settings schema's list, so a key marked fixed
 /// for a Run's life has a case once it is marked.
 ///
-/// Covers: story:3-172
+/// Covers: `story:3-172`
 #[test]
 fn the_cases_are_every_key_the_settings_schema_fixes_for_a_runs_life() {
     let mut fixed: Vec<&str> = MODULES
@@ -61,7 +61,7 @@ fn outcome(answer: &Value) -> Value {
 /// default and the start sets it, or began with another value and the
 /// start leaves it out.
 ///
-/// Covers: story:3-172, error:setting_not_applicable, operation:crawl.start, setting:crawl.continuous.enabled, setting:crawl.scope.strategy, setting:crawl.scope.include, setting:crawl.scope.exclude, setting:crawl.keep_url_fragment, setting:plugins, setting:warc.enabled, setting:warc.compression
+/// Covers: `story:3-172`, `error:setting_not_applicable`, `operation:crawl.start`, `setting:crawl.continuous.enabled`, `setting:crawl.scope.strategy`, `setting:crawl.scope.include`, `setting:crawl.scope.exclude`, `setting:crawl.keep_url_fragment`, `setting:plugins`, `setting:warc.enabled`, `setting:warc.compression`
 #[rstest::rstest]
 #[case::continuous("crawl.continuous.enabled", json!({ "crawl": { "continuous": { "enabled": true } } }))]
 #[case::strategy("crawl.scope.strategy", json!({ "crawl": { "scope": { "strategy": "same_domain" } } }))]
@@ -115,7 +115,7 @@ fn a_start_under_a_runs_id_that_changes_a_key_fixed_for_its_life_is_refused(
 /// refused, and one that gives none of them resumes it: a key a resume
 /// leaves out is no change.
 ///
-/// Covers: story:3-172, error:setting_not_applicable, operation:run.resume, setting:crawl.continuous.enabled, setting:crawl.scope.strategy, setting:crawl.scope.include, setting:crawl.scope.exclude, setting:crawl.keep_url_fragment, setting:plugins, setting:warc.enabled, setting:warc.compression
+/// Covers: `story:3-172`, `error:setting_not_applicable`, `operation:run.resume`, `setting:crawl.continuous.enabled`, `setting:crawl.scope.strategy`, `setting:crawl.scope.include`, `setting:crawl.scope.exclude`, `setting:crawl.keep_url_fragment`, `setting:plugins`, `setting:warc.enabled`, `setting:warc.compression`
 #[rstest::rstest]
 #[case::continuous("crawl.continuous.enabled", json!({ "crawl": { "continuous": { "enabled": true } } }))]
 #[case::strategy("crawl.scope.strategy", json!({ "crawl": { "scope": { "strategy": "same_domain" } } }))]
@@ -177,7 +177,7 @@ fn a_resume_that_changes_a_key_fixed_for_the_runs_life_is_refused(
 /// refused with `setting_not_applicable` because the folder is fixed for the
 /// Run's life.
 ///
-/// Covers: story:3-172, error:setting_not_applicable, operation:run.resume, setting:warc.folder
+/// Covers: `story:3-172`, `error:setting_not_applicable`, `operation:run.resume`, `setting:warc.folder`
 #[test]
 fn a_resume_that_changes_warc_folder_in_configuration_is_refused() {
     let env = TestEnv::new();

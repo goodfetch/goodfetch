@@ -56,7 +56,6 @@ test(
       });
     });
 
-    // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK's own factory.
     await using foxhound = await Foxhound.connect({ env: run.env });
     let crawlRun: Awaited<ReturnType<Foxhound["startCrawl"]>> | undefined;
     let lazyNumbers: number[] = [];

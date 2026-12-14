@@ -16,10 +16,6 @@
 //!   `C4.detection_reads <= 2` and `C4.compilations == 0` /
 //!   `C4.script_compilations == 0`.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::too_many_lines,
     reason = "scripted CDP server handles Fetch request/response pauses and redirect chains for 200, 402, 302->tollbit, and 403 challenge pages"
 )]
@@ -653,11 +649,11 @@ fn run_c4_scenario(consent_handling: &str, markers_on_200: bool) -> ScenarioDelt
     })
 }
 
-/// Proves C4 register invariants across HTTP 402, a 302 TollBit paywall
+/// Proves C4 register invariants across HTTP 402, a 302 `TollBit` paywall
 /// redirect, and an uncleared Challenge ladder navigation over
 /// `CertifiedFakeCdp` (ADR 0140, #712).
 ///
-/// Covers: story:5-92, story:5-93
+/// Covers: `story:5-92`, `story:5-93`
 #[test]
 fn payment_402_paywall_redirect_and_challenge_hold_c4_counted_work_limits() {
     // 1. Default consent handling (`answer`) with Collie-equivalent marker sets

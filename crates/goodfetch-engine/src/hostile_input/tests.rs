@@ -1,11 +1,7 @@
 //! The hostile-input tables (ADR 0067) through the checks' interface: every
 //! header value Goodfetch would send, and every name or path it would write
 //! under, from every OS's cases.
-//! Covers: error:header_value_invalid, error:path_unsafe
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `error:header_value_invalid`, `error:path_unsafe`
 
 use goodfetch_protocol::hostile_input::{HeaderCharacter, PathHazard};
 use goodfetch_test_support::{HeaderSource, HostileTables, PathTarget};

@@ -12,10 +12,6 @@
     clippy::disallowed_methods,
     reason = "the tests write the Goodfetch home's settings files and read its Audit log themselves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
@@ -194,7 +190,7 @@ pub(super) fn unrecordable(home: &std::path::Path) {
 /// unless that already covers it, a domain in `wall.denied_domains` too: a
 /// denial takes away only the Wall allowance (ADR 0052).
 ///
-/// Covers: story:12-26, operation:needs_you.list, setting:consent.domains, setting:wall.denied_domains
+/// Covers: `story:12-26`, `operation:needs_you.list`, `setting:consent.domains`, `setting:wall.denied_domains`
 #[rstest]
 #[case::each_domain_that_showed_one("", "", &["other.test", "walled.test"])]
 #[case::a_domain_denied_its_walls_still(
@@ -305,7 +301,7 @@ async fn answered(mut client: Client) -> ([Value; 3], Value, Vec<Value>, Vec<Val
 /// The Kennel is a person surface (ADR 0141): its answer is admitted, as the
 /// CLI's is, and the Audit log records it as the Kennel's.
 ///
-/// Covers: story:12-26, operation:needs_you.allow_consent_domain, event:needs_you.changed, operation:config.explain
+/// Covers: `story:12-26`, `operation:needs_you.allow_consent_domain`, `event:needs_you.changed`, `operation:config.explain`
 #[test]
 fn a_persons_answer_writes_consent_domains_records_its_warning_and_resolves_the_item() {
     let env = TestEnv::new();
@@ -387,12 +383,12 @@ fn a_persons_answer_writes_consent_domains_records_its_warning_and_resolves_the_
 /// Operator policy that locks `consent.domains` with `setting_locked`,
 /// user configuration left as it was each time and nothing recorded.
 ///
-/// Covers: story:12-26, operation:needs_you.allow_consent_domain
+/// Covers: `story:12-26`, `operation:needs_you.allow_consent_domain`
 #[rstest]
-/// Covers: error:person_required
+/// Covers: `error:person_required`
 #[case::from_an_agent_surface("sdk_typescript", "walled.test", "", "person_required")]
 #[case::naming_no_domain("kennel", "https://walled.test/", "", "invalid_params")]
-/// Covers: error:setting_locked
+/// Covers: `error:setting_locked`
 #[case::under_a_lock(
     "kennel",
     "walled.test",
@@ -447,7 +443,7 @@ fn an_answer_no_person_may_give_is_refused_and_writes_nothing(
 /// the person gave it, and answers `internal_error` saying the entry is
 /// missing rather than succeeding unrecorded.
 ///
-/// Covers: operation:needs_you.allow_consent_domain
+/// Covers: `operation:needs_you.allow_consent_domain`
 #[test]
 fn an_answer_the_audit_log_cannot_record_is_written_and_says_so() {
     let env = TestEnv::new();

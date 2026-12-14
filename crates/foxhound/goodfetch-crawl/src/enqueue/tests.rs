@@ -6,10 +6,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::sync::Arc;
 
@@ -94,7 +90,7 @@ fn every_host() -> Policy {
 /// `crawl.scope.*` values never moves it (ADR 0102):
 /// a `same_domain` crawl's subdomain is added, a sister domain is not.
 ///
-/// Covers: story:6-224, setting:crawl.scope.strategy
+/// Covers: `story:6-224`, `setting:crawl.scope.strategy`
 #[test]
 fn an_enqueue_is_measured_against_the_scope_the_run_recorded() {
     let (connection, lease_epoch) = leased();
@@ -147,7 +143,7 @@ fn an_enqueue_is_measured_against_the_scope_the_run_recorded() {
 /// request, with that Payload, at the ID the call answered, and validates,
 /// serializes and compiles nothing, reading no invariant (#2069).
 ///
-/// Covers: story:6-236
+/// Covers: `story:6-236`
 #[test]
 fn a_staged_enqueue_is_checked_once_and_its_commit_adds_it_with_its_payload() {
     const ROWS: [Row; 5] = [
@@ -691,7 +687,7 @@ fn enqueue_selectors_on_html(
 /// every occurrence, order, resolved URL, reason, and suspected trap mark
 /// (#4793).
 ///
-/// Covers: operation:crawl_request.enqueue_links
+/// Covers: `operation:crawl_request.enqueue_links`
 #[test]
 fn malformed_html_base_hidden_ancestors_later_reveal_and_structural_reader_fallback_preserve_every_link_decision()
  {
@@ -760,7 +756,7 @@ fn malformed_html_base_hidden_ancestors_later_reveal_and_structural_reader_fallb
 /// `provenance.log` is on and exits early without opening or spawning the trace
 /// writer when `provenance.log` is off (#4887).
 ///
-/// Covers: setting:provenance.log
+/// Covers: `setting:provenance.log`
 #[test]
 fn mark_suspected_respects_provenance_log_setting() {
     let env = TestEnv::new();
@@ -853,7 +849,7 @@ fn mark_suspected_respects_provenance_log_setting() {
 /// still stores suspected trap marks (`Hidden` and `Revealable`) in `run.sqlite`
 /// without creating `trace/provenance.jsonl` (#4887).
 ///
-/// Covers: setting:provenance.log, setting:dataset.records
+/// Covers: `setting:provenance.log`, `setting:dataset.records`
 #[test]
 fn suspected_trap_marks_persist_when_provenance_log_and_records_are_off() {
     let env = TestEnv::new();

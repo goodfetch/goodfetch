@@ -66,7 +66,6 @@ describe("workers: one crawl across Node processes", { tags: ["hermetic"] }, () 
       const catalogStart = await taskStartUrl(provingGround, "catalog/1");
       const markerDir = mkdtempSync(join(tmpdir(), "gf-ts-workers-"));
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const foxhound = await Foxhound.connect({
         env,
         settings: fastSettings(provingGround),

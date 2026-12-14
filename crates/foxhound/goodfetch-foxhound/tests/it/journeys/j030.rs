@@ -50,7 +50,7 @@ fn sources(observations: &Value) -> Vec<IpAddr> {
         .collect()
 }
 
-/// Covers: story:4-44, story:4-108, row:SA-25
+/// Covers: `story:4-44`, `story:4-108`, `row:SA-25`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-030", "cli", Path::new(FOXHOUND), ResultDocument::journey)

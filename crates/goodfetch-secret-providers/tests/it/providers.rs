@@ -302,7 +302,7 @@ fn through(
 /// A value planted in each provider's store resolves through its CLI at
 /// the moment of use, is held for the run, and is in no output: not the
 /// home, its Audit log included, and not what the test formats.
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest]
 #[case::one_password(Vendor::OnePassword)]
 #[case::bitwarden(Vendor::Bitwarden)]
@@ -335,7 +335,7 @@ fn a_planted_value_resolves_through_its_provider_and_is_found_in_no_output(#[cas
 }
 
 /// A Bitwarden reference to a custom field reads it from the item.
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[test]
 fn a_bitwarden_custom_field_resolves_from_its_item() {
     let fixture = fixture();
@@ -353,7 +353,7 @@ fn a_bitwarden_custom_field_resolves_from_its_item() {
 /// A signed-out or unreachable provider fails with `secret_unavailable`,
 /// `provider_failed`, its message naming the provider's reference and its
 /// fix, never a value; an item it does not hold is `missing`.
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[rstest]
 #[case::one_password_signed_out(Vendor::OnePassword, Party::SignedOut, "sign")]
 #[case::one_password_unreachable(Vendor::OnePassword, Party::Unreachable, "reach")]
@@ -397,19 +397,19 @@ fn an_unauthorised_or_unreachable_provider_fails_naming_it_and_no_value(
 /// `check_config` refuses an unset or relative command with a fix naming
 /// the setting, which the driver answers with `not_configured`; one that
 /// names no file is `not_configured` too.
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[rstest]
-/// Covers: setting:secret_providers.op.command
+/// Covers: `setting:secret_providers.op.command`
 #[case::op_unset(Vendor::OnePassword, None, "secret_providers.op.command")]
-/// Covers: setting:secret_providers.op.command
+/// Covers: `setting:secret_providers.op.command`
 #[case::op_relative(Vendor::OnePassword, Some("op"), "absolute path")]
-/// Covers: setting:secret_providers.op.command
+/// Covers: `setting:secret_providers.op.command`
 #[case::op_absent(Vendor::OnePassword, Some("/nonexistent/op"), "does not exist")]
-/// Covers: setting:secret_providers.bw.command
+/// Covers: `setting:secret_providers.bw.command`
 #[case::bw_unset(Vendor::Bitwarden, None, "secret_providers.bw.command")]
-/// Covers: setting:secret_providers.bw.command
+/// Covers: `setting:secret_providers.bw.command`
 #[case::bw_relative(Vendor::Bitwarden, Some("bin/bw"), "absolute path")]
-/// Covers: setting:secret_providers.bw.command
+/// Covers: `setting:secret_providers.bw.command`
 #[case::bw_absent(Vendor::Bitwarden, Some("/nonexistent/bw"), "does not exist")]
 fn a_missing_or_malformed_command_is_not_configured_with_a_fix(
     #[case] vendor: Vendor,
@@ -448,11 +448,11 @@ fn a_missing_or_malformed_command_is_not_configured_with_a_fix(
 
 /// The provider takes its command from `secret_providers.<scheme>.command`
 /// as the Run's settings resolve it.
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest]
-/// Covers: setting:secret_providers.op.command
+/// Covers: `setting:secret_providers.op.command`
 #[case::one_password(Vendor::OnePassword, "op")]
-/// Covers: setting:secret_providers.bw.command
+/// Covers: `setting:secret_providers.bw.command`
 #[case::bitwarden(Vendor::Bitwarden, "bw")]
 fn the_command_comes_from_configuration(#[case] vendor: Vendor, #[case] scheme: &str) {
     let fixture = fixture();

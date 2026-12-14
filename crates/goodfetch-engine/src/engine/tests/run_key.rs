@@ -381,7 +381,7 @@ fn shared_bits(path: &Path) -> u32 {
 /// key and the key-encryption key appear in none of them; the value opens
 /// back in the Run. The engine made the default key-encryption key in the
 /// encrypted local file, with an identity only its owner may read.
-/// Covers: story:4-64, setting:run_state.key_reference
+/// Covers: `story:4-64`, `setting:run_state.key_reference`
 #[test]
 fn a_sealed_value_is_in_no_byte_of_the_run_file_or_its_checkpoint_and_opens_back() {
     let env = TestEnv::new();
@@ -457,7 +457,7 @@ fn a_sealed_value_is_in_no_byte_of_the_run_file_or_its_checkpoint_and_opens_back
 /// A Run whose data key's making was dropped after its wrapped key was
 /// written, so its run state holds a key its Run never took, opens with
 /// that key at its next use instead of failing to store a second one.
-/// Covers: story:4-64
+/// Covers: `story:4-64`
 #[test]
 fn a_key_a_dropped_making_stored_is_the_one_the_run_opens_with_next() {
     let env = TestEnv::new();
@@ -504,7 +504,7 @@ fn a_key_a_dropped_making_stored_is_the_one_the_run_opens_with_next() {
 
 /// A Run that sealed nothing holds no data key, and opening a value in it
 /// fails without making one, nor the engine's default key-encryption key.
-/// Covers: story:4-64
+/// Covers: `story:4-64`
 #[test]
 fn a_run_that_sealed_nothing_opens_nothing_and_makes_no_data_key() {
     let env = TestEnv::new();
@@ -593,7 +593,7 @@ fn refusal(reply: &Value) -> (Value, bool) {
 /// fails with `secret_unavailable` naming `run_state.key_reference`, and
 /// with that machine's own key, which is another, with `run_key_mismatch`;
 /// the Checkpoint holds neither key. Named, the key opens the Run's value.
-/// Covers: story:4-66, operation:run.resume, error:secret_unavailable, error:run_key_mismatch
+/// Covers: `story:4-66`, `operation:run.resume`, `error:secret_unavailable`, `error:run_key_mismatch`
 #[test]
 fn a_checkpoint_resumes_on_another_machine_only_with_the_key_the_caller_names() {
     let (first, second) = (TestEnv::new(), TestEnv::new());
@@ -691,7 +691,7 @@ fn a_checkpoint_resumes_on_another_machine_only_with_the_key_the_caller_names() 
 /// engine's key there, never in an encrypted local file, and a paused Run
 /// resumed by the engine started again unwraps its data key with it and
 /// opens its value. keyring-core's mock store stands in for the keychain.
-/// Covers: story:4-64, story:4-66, setting:run_state.key_reference
+/// Covers: `story:4-64`, `story:4-66`, `setting:run_state.key_reference`
 #[test]
 fn with_an_os_keychain_the_key_comes_from_it_and_a_paused_run_resumes_with_it() {
     let env = TestEnv::new();
@@ -740,7 +740,7 @@ fn with_an_os_keychain_the_key_comes_from_it_and_a_paused_run_resumes_with_it() 
 /// session over D-Bus: the keychain opens once, when the Run first makes
 /// its key, here on a host where it does not open, so the key-encryption
 /// key is the encrypted local file's, as before (issue 2204).
-/// Covers: setting:run_state.key_reference
+/// Covers: `setting:run_state.key_reference`
 #[test]
 fn a_run_opens_the_os_keychain_only_once_it_first_makes_its_key() {
     let env = TestEnv::new();
@@ -787,7 +787,7 @@ fn a_run_opens_the_os_keychain_only_once_it_first_makes_its_key() {
 /// unchained from the resume on, its key-encryption key's use included
 /// (ADR 0016), and the log still verifies; the entries it wrote before,
 /// while its chain was on, stay chained.
-/// Covers: story:4-74, setting:security.audit_chain, operation:run.resume
+/// Covers: `story:4-74`, `setting:security.audit_chain`, `operation:run.resume`
 #[test]
 fn a_run_resumed_with_the_audit_chain_off_writes_its_entries_unchained() {
     let env = TestEnv::new();
@@ -849,7 +849,7 @@ fn a_run_resumed_with_the_audit_chain_off_writes_its_entries_unchained() {
 /// Run sealed there (positive control); after it, the link holds neither
 /// the key's row nor its bytes, so the key-encryption key opens nothing of
 /// it.
-/// Covers: story:3-39, story:4-65, operation:run.discard
+/// Covers: `story:3-39`, `story:4-65`, `operation:run.discard`
 #[test]
 fn a_discarded_runs_wrapped_data_key_is_overwritten_in_its_run_file() {
     let env = TestEnv::new();
@@ -1184,7 +1184,7 @@ fn resume_attempts_with_caller_kek(
 /// opens. The key-encryption key appears in neither engine's home, the
 /// Checkpoint, logs or Run trace (ADRs 0015 and 0092, issue 2364).
 ///
-/// Covers: story:4-66, operation:run.resume, error:secret_unavailable, error:run_key_mismatch, setting:run_state.key_reference
+/// Covers: `story:4-66`, `operation:run.resume`, `error:secret_unavailable`, `error:run_key_mismatch`, `setting:run_state.key_reference`
 #[test]
 fn a_checkpoint_resumes_on_another_machine_with_a_caller_key_encryption_key() {
     let (first, second) = (TestEnv::new(), TestEnv::new());

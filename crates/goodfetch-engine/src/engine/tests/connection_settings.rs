@@ -66,16 +66,16 @@ fn a_setting_a_hello_refuses_reads_in_its_declared_form(#[case] form: &str, #[ca
 /// policy's key is locked by its default, and the project file's own key
 /// is not applicable.
 ///
-/// Covers: story:11-72
+/// Covers: `story:11-72`
 #[rstest]
-/// Covers: error:setting_locked
+/// Covers: `error:setting_locked`
 #[case::operator_policy(
     json!({ "wall": { "denied_domains": ["a.test"] } }),
     "setting_locked",
     "wall.denied_domains",
     "Operator policy"
 )]
-/// Covers: error:setting_not_applicable
+/// Covers: `error:setting_not_applicable`
 #[case::project_file(
     json!({ "timeout": { "connect": 1_000 } }),
     "setting_not_applicable",
@@ -117,7 +117,7 @@ fn a_hello_setting_a_key_no_programs_code_sets_is_refused(
 /// `timeout.run` is the Connection's alone: a Run's own is refused with
 /// `setting_not_applicable` pointing at `connect()`, and no Run begins.
 ///
-/// Covers: story:11-72, setting:timeout.run, error:setting_not_applicable
+/// Covers: `story:11-72`, `setting:timeout.run`, `error:setting_not_applicable`
 #[test]
 fn a_runs_own_run_timeout_is_refused_before_it_begins() {
     let env = TestEnv::new();
@@ -223,7 +223,7 @@ fn an_accepted_hello_names_each_timeout_its_connections_layers_resolve(
 /// it leaves out it inherits, its `null` clears, its value sets; and a
 /// live Run explains the settings it opened with.
 ///
-/// Covers: story:11-70, story:11-72, operation:config.explain
+/// Covers: `story:11-70`, `story:11-72`, `operation:config.explain`
 #[test]
 fn config_explain_shows_the_connections_settings_beneath_the_runs() {
     let env = TestEnv::new();
@@ -298,11 +298,11 @@ fn config_explain_shows_the_connections_settings_beneath_the_runs() {
 /// given with values to resolve, which the Run would not read, with
 /// `invalid_params`.
 ///
-/// Covers: operation:config.explain
+/// Covers: `operation:config.explain`
 #[rstest]
-/// Covers: error:run_not_found
+/// Covers: `error:run_not_found`
 #[case::not_live(json!({ "run_id": "ended" }), "run_not_found")]
-/// Covers: error:run_id_invalid
+/// Covers: `error:run_id_invalid`
 #[case::not_a_run_id(json!({ "run_id": "not a Run ID" }), "run_id_invalid")]
 #[case::with_run_values(
     json!({ "run_id": "ended", "settings": { "timeout": { "wait": 1000 } } }),
@@ -340,41 +340,41 @@ fn config_explain_naming_a_run_fails_on_anything_but_a_live_run_alone(
 /// configuration and Operator policy files, while `config.explain` still
 /// reports it with the value and layer of the file that set it.
 ///
-/// Covers: story:11-71, error:setting_not_applicable, operation:config.explain
+/// Covers: `story:11-71`, `error:setting_not_applicable`, `operation:config.explain`
 #[rstest]
-/// Covers: setting:storage.low_free
+/// Covers: `setting:storage.low_free`
 #[case::storage(json!({ "storage": { "low_free": 1_000 } }), "storage.low_free", json!(1_000))]
-/// Covers: setting:log.level
+/// Covers: `setting:log.level`
 #[case::log(json!({ "log": { "level": "warn" } }), "log.level", json!("warn"))]
-/// Covers: setting:daemon.idle_timeout
+/// Covers: `setting:daemon.idle_timeout`
 #[case::daemon(json!({ "daemon": { "idle_timeout": 1_000 } }), "daemon.idle_timeout", json!(1_000))]
-/// Covers: setting:browser_cache.max_unused_age
+/// Covers: `setting:browser_cache.max_unused_age`
 #[case::browser_cache(
     json!({ "browser_cache": { "max_unused_age": 1_000 } }),
     "browser_cache.max_unused_age",
     json!(1_000)
 )]
-/// Covers: setting:browser_cache.verify
+/// Covers: `setting:browser_cache.verify`
 #[case::browser_cache_verify(
     json!({ "browser_cache": { "verify": "every_launch" } }),
     "browser_cache.verify",
     json!("every_launch")
 )]
-/// Covers: setting:governor.huge_pages
+/// Covers: `setting:governor.huge_pages`
 #[case::huge_pages(json!({ "governor": { "huge_pages": true } }), "governor.huge_pages", json!(true))]
-/// Covers: setting:governor.worker_threads
+/// Covers: `setting:governor.worker_threads`
 #[case::worker_threads(
     json!({ "governor": { "worker_threads": 4 } }),
     "governor.worker_threads",
     json!(4)
 )]
-/// Covers: setting:governor.blocking_threads
+/// Covers: `setting:governor.blocking_threads`
 #[case::blocking_threads(
     json!({ "governor": { "blocking_threads": "per_core" } }),
     "governor.blocking_threads",
     json!("per_core")
 )]
-/// Covers: setting:usage.ledger_read_interval
+/// Covers: `setting:usage.ledger_read_interval`
 #[case::usage(
     json!({ "usage": { "ledger_read_interval": 1_000 } }),
     "usage.ledger_read_interval",
@@ -429,30 +429,30 @@ fn a_configuration_only_key_in_connect_is_refused_and_still_explained(
 /// setting takes, a key the Operator policy locked the layer that locked
 /// it, and a Foxhound key on a Collie engine the Product it needs.
 ///
-/// Covers: story:11-76
+/// Covers: `story:11-76`
 #[rstest]
-/// Covers: error:setting_unknown
+/// Covers: `error:setting_unknown`
 #[case::misspelled(
     json!({ "timeout": { "navigations": 1_000 } }),
     "setting_unknown",
     "/closest",
     json!("timeout.navigation")
 )]
-/// Covers: error:setting_invalid
+/// Covers: `error:setting_invalid`
 #[case::wrong_type(
     json!({ "timeout": { "wait": "soon" } }),
     "setting_invalid",
     "/reason",
     json!("expected a whole number of milliseconds, found `\"soon\"`")
 )]
-/// Covers: error:setting_locked
+/// Covers: `error:setting_locked`
 #[case::locked(
     json!({ "timeout": { "navigation": 1_000 } }),
     "setting_locked",
     "/limit/layer",
     json!("operator_policy")
 )]
-/// Covers: error:not_in_product
+/// Covers: `error:not_in_product`
 #[case::foxhound_key(
     json!({ "crawl": { "retry": { "max": 5 } } }),
     "not_in_product",
@@ -495,7 +495,7 @@ fn a_setting_connect_refuses_says_how_to_fix_it(
 /// of the Connection that set them, and the bound it left out with its
 /// default (issue 2518).
 ///
-/// Covers: setting:connection.max_pending_calls, setting:connection.max_queued_write_bytes, setting:connection.max_listener_queue, operation:config.explain
+/// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `setting:connection.max_listener_queue`, `operation:config.explain`
 #[test]
 fn config_explain_names_each_clients_own_bound() {
     let env = TestEnv::new();
@@ -548,7 +548,7 @@ fn config_explain_names_each_clients_own_bound() {
 /// `connect()`'s `settings`, are taken and explained as the Connection's,
 /// as the TypeScript Client's are (issues 3188 and 3189).
 ///
-/// Covers: setting:connection.max_pending_calls, setting:connection.max_queued_write_bytes, operation:config.explain
+/// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `operation:config.explain`
 #[rstest]
 #[case::the_python_client("sdk_python")]
 #[case::the_rust_client("rust")]
@@ -592,23 +592,23 @@ fn config_explain_names_a_clients_own_call_bounds(#[case] surface: &str) {
 /// the `hello`: from a surface whose Client has no such bound, and a value
 /// that is no whole number from 1 (issues 2518, 3188 and 3189).
 ///
-/// Covers: setting:connection.max_pending_calls, setting:connection.max_listener_queue
+/// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_listener_queue`
 #[rstest]
-/// Covers: error:setting_not_applicable
+/// Covers: `error:setting_not_applicable`
 #[case::a_python_client_on_its_listeners(
     "sdk_python",
     json!({ "connection": { "max_listener_queue": 5 } }),
     "setting_not_applicable",
     "connection.max_listener_queue"
 )]
-/// Covers: error:setting_not_applicable
+/// Covers: `error:setting_not_applicable`
 #[case::a_rust_program_on_its_listeners(
     "rust",
     json!({ "connection": { "max_listener_queue": 5 } }),
     "setting_not_applicable",
     "connection.max_listener_queue"
 )]
-/// Covers: error:setting_invalid
+/// Covers: `error:setting_invalid`
 #[case::zero_from_the_typescript_client(
     "sdk_typescript",
     json!({ "connection": { "max_pending_calls": 0 } }),

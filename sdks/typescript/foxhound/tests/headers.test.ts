@@ -54,7 +54,6 @@ describe("Request headers on seeds and enqueue (Attached engine)", { tags: ["her
         ["X-HTTP-Method-Override", "DELETE"],
       ];
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const foxhound = await Foxhound.connect({
         env,
         settings: fastSiteSettings(provingGround),

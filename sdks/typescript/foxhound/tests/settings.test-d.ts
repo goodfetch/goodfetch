@@ -108,19 +108,15 @@ export async function declared(): Promise<void> {
 
 // `connect()` takes the Connection's settings, Foxhound's keys with them.
 export async function connected(): Promise<void> {
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Foxhound.connect({ settings: { crawl: { handler: { concurrency: 2 } } } });
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Foxhound.connect({
     // @ts-expect-error configuration alone sets the proxy providers
     settings: { proxy: { providers: {} } },
   });
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Foxhound.connect({
     // @ts-expect-error the engine reads its log settings from its configuration alone (P38)
     settings: { log: { level: "debug" } },
   });
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Foxhound.connect({
     // @ts-expect-error a Daemon's address is its configuration's alone (P38)
     settings: { daemon: { address: "127.0.0.1:7341" } },
@@ -142,14 +138,11 @@ const sink: SinkHandler = async ({ dataset, records }) => {
 };
 
 export async function registered(): Promise<void> {
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Foxhound.connect({ fetchBackends: { mine: backend }, sinks: { mine: sink } });
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Foxhound.connect({
     // @ts-expect-error a Fetch backend answers with a response, never a bare body
     fetchBackends: { mine: async () => Promise.resolve(new Uint8Array()) },
   });
-  // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
   await Foxhound.connect({
     // @ts-expect-error a Sink is registered by name, never as a list
     sinks: [sink],

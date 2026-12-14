@@ -790,8 +790,8 @@ fn model_proptest_config() -> proptest::test_runner::Config {
     proptest::test_runner::Config { cases, ..config }
 }
 
-/// Covers: story:3-41, story:3-26, story:3-151, story:6-268,
-/// setting:run_state.memory.budget
+/// Covers: `story:3-41`, `story:3-26`, `story:3-151`, `story:6-268`,
+/// `setting:run_state.memory.budget`
 #[test]
 fn delivery_commits_each_answered_attempt_once_through_failures_lost_leases_and_crashes() {
     run_state_machine_sharded::<Subject>(

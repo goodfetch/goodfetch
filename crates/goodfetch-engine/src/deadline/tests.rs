@@ -9,10 +9,6 @@
     clippy::option_option,
     reason = "a call's own `timeout` has three states as the protocol carries them (ADR 0080)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -43,7 +39,7 @@ fn settings(user_configuration: Value) -> crate::settings::Resolved {
     resolve(&layers, Product::Collie, Product::Collie).unwrap()
 }
 
-/// Covers: story:3-52, story:11-43, error:deadline_exceeded, setting:timeout.first_byte
+/// Covers: `story:3-52`, `story:11-43`, `error:deadline_exceeded`, `setting:timeout.first_byte`
 #[test]
 fn a_wait_past_its_first_byte_timeout_ends_with_deadline_exceeded_naming_the_setting() {
     let settings = settings(json!({ "timeout": { "first_byte": 5_000 } }));
@@ -77,7 +73,7 @@ fn a_wait_past_its_first_byte_timeout_ends_with_deadline_exceeded_naming_the_set
     );
 }
 
-/// Covers: story:3-52, setting:timeout.navigation
+/// Covers: `story:3-52`, `setting:timeout.navigation`
 #[test]
 fn a_navigation_answered_within_its_default_thirty_seconds_ends_well() {
     let settings = settings(json!({}));
@@ -101,7 +97,7 @@ fn a_navigation_answered_within_its_default_thirty_seconds_ends_well() {
 
 /// A Run with no settings waits under the timeout's declared default, which
 /// the catalog gives, set by the default layer.
-/// Covers: setting:timeout.action
+/// Covers: `setting:timeout.action`
 #[test]
 fn a_timeout_no_layer_set_takes_its_declared_default() {
     let deadline = Deadline::declared(&TIMEOUT_ACTION);
@@ -122,7 +118,7 @@ fn a_timeout_no_layer_set_takes_its_declared_default() {
 
 /// A call's own `timeout` (ADR 0080): absent, the scope's deadline; `null`,
 /// none; a count of milliseconds, that setting at the run layer.
-/// Covers: story:11-40, setting:timeout.navigation
+/// Covers: `story:11-40`, `setting:timeout.navigation`
 #[rstest::rstest]
 #[case::absent(None, Some((60_000, SettingsLayer::UserConfiguration, None)))]
 #[case::null(Some(None), None)]
@@ -153,7 +149,7 @@ fn a_calls_own_timeout_replaces_its_scopes_deadline(
 /// A `timeout` of 0 would end the call at once: it is refused as the
 /// setting it would have set, at the run layer from the call's argument,
 /// and the fix names the null form that sets none (ADR 0080).
-/// Covers: story:11-42, error:setting_invalid, setting:timeout.navigation
+/// Covers: `story:11-42`, `error:setting_invalid`, `setting:timeout.navigation`
 #[test]
 fn a_calls_own_timeout_of_zero_is_setting_invalid_naming_the_null_form() {
     let scope = Deadline::declared(&TIMEOUT_NAVIGATION);
@@ -208,7 +204,7 @@ fn enclosing(ends_at: watch::Receiver<Instant>) -> Enclosing {
 /// its own 30 s (ADR 0080): it ends at the enclosing call's end with
 /// `deadline_exceeded`, whose `limit` is the enclosing timeout, `ended_by`
 /// names that call and `observed` the last state seen.
-/// Covers: story:11-41, story:11-43, error:deadline_exceeded
+/// Covers: `story:11-41`, `story:11-43`, `error:deadline_exceeded`
 #[test]
 fn an_inner_call_ends_at_its_enclosing_calls_end_which_it_names() {
     let ended = goodfetch_test_support::runtime().block_on(async {
@@ -248,7 +244,7 @@ fn an_inner_call_ends_at_its_enclosing_calls_end_which_it_names() {
 /// A child may end sooner than its parent (ADR 0080): an inner timeout
 /// shorter than what is left of the enclosing one ends the call with its
 /// own `deadline_exceeded`, which names no enclosing call.
-/// Covers: story:11-41
+/// Covers: `story:11-41`
 #[test]
 fn an_inner_call_whose_own_timeout_comes_first_ends_with_its_own() {
     let ended = goodfetch_test_support::runtime().block_on(async {
@@ -284,7 +280,7 @@ fn an_inner_call_whose_own_timeout_comes_first_ends_with_its_own() {
 /// handler's wait for a navigation-gate permit, moves its end later while
 /// it lasts (ADRs 0080, 0092 and 0093): an inner call answered past the
 /// end first read is not ended.
-/// Covers: story:11-41
+/// Covers: `story:11-41`
 #[test]
 fn an_inner_call_outlives_an_enclosing_end_a_hold_moved_later() {
     let answered = goodfetch_test_support::runtime().block_on(async {
@@ -314,7 +310,7 @@ fn an_inner_call_outlives_an_enclosing_end_a_hold_moved_later() {
 /// with `deadline_exceeded` at once without polling its work, so no
 /// side effect (such as starting a browser navigation) leaves after the
 /// enclosing deadline passed (issue 3495).
-/// Covers: story:11-41
+/// Covers: `story:11-41`
 #[test]
 fn an_inner_call_past_its_enclosing_end_never_polls_its_work() {
     let mut polled = false;

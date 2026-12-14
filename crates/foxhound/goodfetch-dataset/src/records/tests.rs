@@ -88,7 +88,7 @@ fn provenance() -> RecordProvenance {
 /// its statements is in neither or in both, so the read never says the
 /// bound committed while its page lacks the bound's Record.
 ///
-/// Covers: story:6-271
+/// Covers: `story:6-271`
 #[test]
 fn a_read_through_a_number_answers_its_page_and_whether_it_committed_from_one_state() {
     let env = TestEnv::in_memory();
@@ -214,7 +214,7 @@ fn a_commit_counts_each_records_work_and_a_commit_of_none_counts_nothing() {
 /// case, normalization or the invisible marks around it; with indexing
 /// off, it writes no index row.
 ///
-/// Covers: story:12-208, setting:dataset.search.index
+/// Covers: `story:12-208`, `setting:dataset.search.index`
 #[test]
 fn a_commit_indexes_each_records_words_only_while_indexing_is_on() {
     use goodfetch_counted_work::CountedWork;

@@ -82,7 +82,7 @@ async fn explained_navigation(collie: &Collie) -> (Value, Value) {
     (as_pair(&connection.settings[0]), as_pair(&own.settings[0]))
 }
 
-/// Covers: story:11-75, operation:config.explain, operation:run.start
+/// Covers: `story:11-75`, `operation:config.explain`, `operation:run.start`
 #[test]
 fn connect_reads_the_project_file_found_upward_from_the_working_directory() {
     let _case = ClientCaseRun::start(
@@ -146,7 +146,7 @@ enum Asked {
 /// `project` names a file away from the working directory, read in place
 /// of the one found there and reported by its absolute path, also when it
 /// is named from the working directory, and `no_project()` reads none.
-/// Covers: story:11-75, operation:config.explain, operation:run.start
+/// Covers: `story:11-75`, `operation:config.explain`, `operation:run.start`
 #[rstest]
 #[case::named(Asked::Absolute, json!([60_000, "project_configuration"]))]
 #[case::named_from_the_working_directory(
@@ -212,7 +212,7 @@ fn project_names_another_file_and_no_project_reads_none(
 /// A file `project` names that is not there, or that does not read as a
 /// project file, fails the connect with `setting_invalid` at
 /// `project_configuration`, before any engine is reached.
-/// Covers: story:11-75, error:setting_invalid
+/// Covers: `story:11-75`, `error:setting_invalid`
 #[rstest]
 #[case::missing(None)]
 #[case::no_version(Some("[settings.timeout]\nnavigation = 45000\n"))]
@@ -247,7 +247,7 @@ fn a_named_project_file_that_does_not_read_fails_the_connect(#[case] text: Optio
 
 /// A project file of a format version this engine cannot read fails the
 /// connect with `format_version_unsupported`, before any engine is reached.
-/// Covers: story:11-75, error:format_version_unsupported
+/// Covers: `story:11-75`, `error:format_version_unsupported`
 #[test]
 fn a_project_file_of_a_newer_format_fails_the_connect() {
     let env = TestEnv::new();
@@ -280,7 +280,7 @@ fn a_project_file_of_a_newer_format_fails_the_connect() {
 /// WebSocket handshake fails the connect once the project file's
 /// `timeout.connect` passes, its `limit` naming the project file's layer;
 /// the connection's own `timeout` wins over it.
-/// Covers: story:11-75, setting:timeout.connect
+/// Covers: `story:11-75`, `setting:timeout.connect`
 #[rstest]
 #[case::the_project_files(
     "[settings.timeout]\nconnect = 200\n",
@@ -344,7 +344,7 @@ fn a_project_files_connect_timeout_bounds_hello(
 /// A project file's `timeout.connect` that is no whole number of 1 ms or
 /// more fails the connect with `setting_invalid` at
 /// `project_configuration`, before any engine is reached.
-/// Covers: story:11-75, setting:timeout.connect, error:setting_invalid
+/// Covers: `story:11-75`, `setting:timeout.connect`, `error:setting_invalid`
 #[rstest]
 #[case::zero("0")]
 #[case::text("\"30s\"")]
@@ -379,7 +379,7 @@ fn a_project_files_connect_timeout_that_is_no_duration_fails_the_connect(#[case]
 /// Against the Scripted engine as a remote Daemon, a Run whose start
 /// carries a project value that widens `tls.trusted_cas` fails with the
 /// Daemon's `setting_locked` at `project_configuration`.
-/// Covers: story:11-75
+/// Covers: `story:11-75`
 #[test]
 #[expect(
     clippy::disallowed_methods,

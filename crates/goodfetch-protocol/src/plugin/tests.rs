@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::collections::BTreeSet;
 
 use rstest::rstest;
@@ -58,7 +53,7 @@ fn matching() -> PluginHelloResult {
     }
 }
 
-/// Covers: story:7-77, story:7-100
+/// Covers: `story:7-77`, `story:7-100`
 #[test]
 fn a_hello_that_matches_the_approved_manifest_is_accepted() {
     assert_eq!(
@@ -67,7 +62,7 @@ fn a_hello_that_matches_the_approved_manifest_is_accepted() {
     );
 }
 
-/// Covers: story:7-77, story:7-100, error:plugin_manifest_mismatch
+/// Covers: `story:7-77`, `story:7-100`, `error:plugin_manifest_mismatch`
 #[rstest]
 #[case::another_kind(
     |hello: &mut PluginHelloResult| hello.kinds.push(DeclaredKind {
@@ -118,7 +113,7 @@ fn a_hello_that_differs_from_the_approved_manifest_is_refused_with_plugin_manife
     );
 }
 
-/// Covers: story:7-77, story:7-100, error:plugin_protocol_unsupported
+/// Covers: `story:7-77`, `story:7-100`, `error:plugin_protocol_unsupported`
 #[rstest]
 #[case::a_newer_minor(version(0, 2))]
 #[case::a_newer_major(version(1, 0))]
@@ -145,7 +140,7 @@ fn a_hello_in_a_version_the_engine_does_not_speak_is_refused_with_plugin_protoco
     );
 }
 
-/// Covers: story:7-77
+/// Covers: `story:7-77`
 #[rstest]
 #[case::the_same(range(version(0, 1), version(0, 3)), Some(version(0, 3)))]
 #[case::overlapping(range(version(0, 2), version(0, 5)), Some(version(0, 3)))]
@@ -165,7 +160,7 @@ fn two_ranges_share_their_newest_common_version(
     );
 }
 
-/// Covers: story:7-77
+/// Covers: `story:7-77`
 #[test]
 fn hello_params_from_a_newer_engine_are_read_without_their_unknown_field() {
     let params: PluginHelloParams = serde_json::from_value(json!({
@@ -194,7 +189,7 @@ fn hello_params_from_a_newer_engine_are_read_without_their_unknown_field() {
     );
 }
 
-/// Covers: story:7-77
+/// Covers: `story:7-77`
 #[test]
 fn a_kind_or_a_stage_the_program_does_not_know_stays_a_value() {
     let hello: PluginHelloResult = serde_json::from_value(json!({

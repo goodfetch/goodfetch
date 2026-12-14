@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
-)]
-
 use std::num::NonZeroU64;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -123,7 +118,7 @@ fn run_check(
     )
 }
 
-/// Covers: story:10-7
+/// Covers: `story:10-7`
 #[test]
 fn a_generated_id_is_s_and_a_lowercase_ulid_of_the_wall_time() {
     let id = generated_id(wall(), counter());
@@ -134,7 +129,7 @@ fn a_generated_id_is_s_and_a_lowercase_ulid_of_the_wall_time() {
     assert_eq!(ulid.timestamp_ms(), 1_764_061_234_567);
 }
 
-/// Covers: story:10-7
+/// Covers: `story:10-7`
 #[test]
 fn the_same_draws_generate_the_same_id() {
     assert_eq!(
@@ -143,7 +138,7 @@ fn the_same_draws_generate_the_same_id() {
     );
 }
 
-/// Covers: story:10-8
+/// Covers: `story:10-8`
 #[rstest]
 #[case::the_hosts_when_none_is_given(None, "Asia/Kathmandu")]
 #[case::the_given_one(Some("Europe/Paris"), "Europe/Paris")]
@@ -152,7 +147,7 @@ fn a_schedule_stores_an_explicit_zone(#[case] given: Option<&str>, #[case] store
     assert_eq!(time_zone(given, "Asia/Kathmandu"), Ok(stored.to_owned()));
 }
 
-/// Covers: story:10-8
+/// Covers: `story:10-8`
 #[rstest]
 #[case::local("local")]
 #[case::a_posix_rule("CET-1CEST")]
@@ -169,7 +164,7 @@ fn a_name_the_zone_database_does_not_know_is_refused(#[case] given: &str) {
 /// `schedule_cap_exceeded` naming the cap, the policy key and policy
 /// version.
 ///
-/// Covers: story:10-10, error:schedule_cap_exceeded, setting:schedule.max_count, setting:schedule.min_interval, setting:schedule.limits_max
+/// Covers: `story:10-10`, `error:schedule_cap_exceeded`, `setting:schedule.max_count`, `setting:schedule.min_interval`, `setting:schedule.limits_max`
 #[rstest]
 #[case::count_at_cap(
     json!({ "schedule": { "max_count": 2 } }),
@@ -291,7 +286,7 @@ fn operator_policy_caps_refuse_violating_schedules(
 /// A Schedule within all three Operator policy caps is accepted and
 /// normalized.
 ///
-/// Covers: story:10-10
+/// Covers: `story:10-10`
 #[test]
 fn schedule_within_all_operator_policy_caps_is_accepted() {
     let policy = json!({
@@ -344,7 +339,7 @@ fn schedule_within_all_operator_policy_caps_is_accepted() {
 /// `schedule.wake_threshold` are refused in a Schedule's `settings` too;
 /// non-`schedule.*` keys are refused in a Schedule's `settings`.
 ///
-/// Covers: story:10-10, error:setting_not_applicable
+/// Covers: `story:10-10`, `error:setting_not_applicable`
 #[rstest]
 #[case::max_count_in_user_config(
     Some(json!({ "schedule": { "max_count": 5 } })),
@@ -427,7 +422,7 @@ fn restricted_settings_refuse_wrong_layers_with_setting_not_applicable(
 /// user configuration, and honour Operator policy locks and caps
 /// (`setting_locked`).
 ///
-/// Covers: story:10-10, error:setting_locked
+/// Covers: `story:10-10`, `error:setting_locked`
 #[rstest]
 #[case::locked_overlap(
     Some(json!({ "schedule": { "overlap": "skip" } })),
@@ -483,7 +478,7 @@ fn operator_policy_lock_and_cap_refuse_schedule_settings(
 /// `settings`, while machine timing keys (`schedule.tick`,
 /// `schedule.wake_threshold`) are accepted in user configuration.
 ///
-/// Covers: story:10-10, setting:schedule.overlap, setting:schedule.catch_up, setting:schedule.jitter, setting:schedule.auto_pause.failures, setting:schedule.pause_timeout, setting:schedule.retention.runs, setting:schedule.retention.watch_runs, setting:schedule.retention.changed_watches, setting:schedule.retention.history, setting:schedule.tick, setting:schedule.wake_threshold
+/// Covers: `story:10-10`, `setting:schedule.overlap`, `setting:schedule.catch_up`, `setting:schedule.jitter`, `setting:schedule.auto_pause.failures`, `setting:schedule.pause_timeout`, `setting:schedule.retention.runs`, `setting:schedule.retention.watch_runs`, `setting:schedule.retention.changed_watches`, `setting:schedule.retention.history`, `setting:schedule.tick`, `setting:schedule.wake_threshold`
 #[test]
 fn schedule_own_settings_resolve_all_nine_keys() {
     let user = json!({
@@ -547,7 +542,7 @@ fn schedule_own_settings_resolve_all_nine_keys() {
 /// dotted or nested, and on either a recipe or a run target — is refused with
 /// `replay_not_allowed`; `"revalidate"` and `"off"` are allowed.
 ///
-/// Covers: error:replay_not_allowed
+/// Covers: `error:replay_not_allowed`
 #[rstest]
 #[case::recipe_dotted_replay(true, json!({ CACHE_MODE.name: CacheMode::Replay.as_str() }), true)]
 #[case::recipe_nested_replay(true, json!({ "cache": { "mode": CacheMode::Replay.as_str() } }), true)]

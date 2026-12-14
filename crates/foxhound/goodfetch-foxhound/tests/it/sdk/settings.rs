@@ -1,10 +1,6 @@
 //! Crawl-space settings, URL-shape caps, and `explain_settings()` for
 //! Foxhound's keys (spec #611's #1500; ADRs 0083, 0093 and 0120).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "the handlers collect enqueue answers on the test's side"
 )]
@@ -36,7 +32,7 @@ fn fast_options(env: &TestEnv, site: &ProvingGround) -> goodfetch_foxhound::Conn
     )
 }
 
-/// Covers: story:6-227, setting:crawl.max_depth, operation:crawl_request.enqueue
+/// Covers: `story:6-227`, `setting:crawl.max_depth`, `operation:crawl_request.enqueue`
 #[test]
 fn crawl_max_depth_refuses_deeper_enqueues_and_none_turns_it_off() {
     let env = TestEnv::new();
@@ -123,7 +119,7 @@ fn crawl_max_depth_refuses_deeper_enqueues_and_none_turns_it_off() {
     });
 }
 
-/// Covers: story:6-227, setting:crawl.max_requests, operation:crawl_request.enqueue
+/// Covers: `story:6-227`, `setting:crawl.max_requests`, `operation:crawl_request.enqueue`
 #[test]
 fn crawl_max_requests_refuses_excess_enqueues_and_none_turns_it_off() {
     let env = TestEnv::new();
@@ -206,7 +202,7 @@ fn crawl_max_requests_refuses_excess_enqueues_and_none_turns_it_off() {
     });
 }
 
-/// Covers: story:6-228, setting:crawl.max_url_length, setting:crawl.max_path_segments, setting:crawl.max_segment_repeats, setting:crawl.scope.strategy, setting:crawl.scope.exclude, operation:crawl_request.enqueue
+/// Covers: `story:6-228`, `setting:crawl.max_url_length`, `setting:crawl.max_path_segments`, `setting:crawl.max_segment_repeats`, `setting:crawl.scope.strategy`, `setting:crawl.scope.exclude`, `operation:crawl_request.enqueue`
 #[test]
 fn crawl_url_caps_refuse_with_not_added_reasons_and_none_turns_them_off() {
     let env = TestEnv::new();
@@ -319,7 +315,7 @@ fn crawl_url_caps_refuse_with_not_added_reasons_and_none_turns_them_off() {
     });
 }
 
-/// Covers: story:6-314, setting:crawl.max_depth, setting:crawl.max_requests, setting:crawl.max_url_length, setting:crawl.max_path_segments, operation:config.explain
+/// Covers: `story:6-314`, `setting:crawl.max_depth`, `setting:crawl.max_requests`, `setting:crawl.max_url_length`, `setting:crawl.max_path_segments`, `operation:config.explain`
 #[test]
 fn explain_settings_reports_value_layer_and_lock_for_foxhound_keys_and_matches_report_settings() {
     let env = TestEnv::new();

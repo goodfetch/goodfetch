@@ -9,10 +9,6 @@
 //! not one connection's own instead of spinning, and a client that sends
 //! no head is dropped at the head deadline.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the accept loop's test runs on the test Clock and Tokio's paused clock (ADR 0059)"
 )]
@@ -209,7 +205,7 @@ fn connect_to(authority: &str, authorization: Option<&str>) -> String {
     format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{authorization}\r\n")
 }
 
-/// Covers: story:5-88
+/// Covers: `story:5-88`
 #[rstest]
 #[case::no_credentials(None, 0)]
 #[case::another_password(Some("another"), 1)]
@@ -243,7 +239,7 @@ async fn a_client_without_the_relays_credentials_gets_a_407_and_no_relayed_byte(
     );
 }
 
-/// Covers: story:5-88
+/// Covers: `story:5-88`
 #[rstest]
 #[case::a_tunnel(
     "CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:80\r\n",
@@ -298,7 +294,7 @@ async fn a_client_with_the_relays_credentials_reaches_the_site_through_the_socks
 /// one's request the proxy's credentials failure, and only a later
 /// connection to the same authority changes its answer.
 ///
-/// Covers: story:5-88, error:proxy_auth_failed
+/// Covers: `story:5-88`, `error:proxy_auth_failed`
 #[tokio::test]
 async fn whether_the_proxy_refused_the_credentials_is_each_connections_own_answer() {
     let env = TestEnv::new();
@@ -371,7 +367,7 @@ async fn fake_http_proxy(
     (address, requests)
 }
 
-/// Covers: story:8-89, story:8-108
+/// Covers: `story:8-89`, `story:8-108`
 #[tokio::test]
 async fn the_relay_keeps_a_hosted_providers_refusal_of_the_latest_connect_for_its_adapter() {
     let env = TestEnv::new();
@@ -445,7 +441,7 @@ async fn the_relay_keeps_a_hosted_providers_refusal_of_the_latest_connect_for_it
     );
 }
 
-/// Covers: story:5-88
+/// Covers: `story:5-88`
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_relay_passes_its_column_of_the_endpoint_table() {
     let env = TestEnv::new();
@@ -492,7 +488,7 @@ async fn the_relay_passes_its_column_of_the_endpoint_table() {
     assert_eq!(ran, Ok(()));
 }
 
-/// Covers: story:5-88
+/// Covers: `story:5-88`
 #[tokio::test(start_paused = true)]
 async fn an_accept_error_that_is_not_one_connections_backs_off_before_the_next_accept() {
     let clock = Clock::paused(UNIX_EPOCH + Duration::from_hours(491_001));
@@ -530,7 +526,7 @@ async fn an_accept_error_that_is_not_one_connections_backs_off_before_the_next_a
 /// holding no task past it (deep review finding 577-8): on Tokio's paused
 /// clock, the relay ends the connection once [`HEAD_DEADLINE`] passed.
 ///
-/// Covers: story:5-88
+/// Covers: `story:5-88`
 #[tokio::test(start_paused = true)]
 async fn a_client_that_sends_no_head_is_dropped_at_the_head_deadline() {
     let env = TestEnv::new();
@@ -1719,7 +1715,7 @@ async fn https_provider_proxy(params: Value, context: CallContext) -> Result<Val
 /// transmits the Oxylabs sticky `Proxy-Authorization` inside TLS, and meters
 /// bytes under `residential` (spec #4615, ticket #4625).
 ///
-/// Covers: setting:proxy.providers, setting:tls.trusted_cas
+/// Covers: `setting:proxy.providers`, `setting:tls.trusted_cas`
 #[test]
 fn session_proxy_opens_https_hosted_provider_and_meters_usage() {
     let env = TestEnv::new();
@@ -1772,7 +1768,7 @@ fn session_proxy_opens_https_hosted_provider_and_meters_usage() {
 /// CA, and fails closed with `502` + `Proxy-Status` and zero upstream bytes
 /// when the CA is untrusted (spec #4615, ticket #4625).
 ///
-/// Covers: setting:proxy.providers, setting:tls.trusted_cas
+/// Covers: `setting:proxy.providers`, `setting:tls.trusted_cas`
 #[test]
 fn transport_proxy_https_list_provider_tunnels_when_trusted_and_fails_closed_when_untrusted() {
     let env = TestEnv::new();

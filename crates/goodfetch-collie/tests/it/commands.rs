@@ -7,10 +7,6 @@
 //! an Attached engine in the executable's own process and as a Client of
 //! the Daemon, and both cases share one snapshot of its exit code, stdout
 //! and stderr (ADR 0069).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -129,7 +125,7 @@ pub(crate) fn store_body(env: &TestEnv, run_id: &str, bytes: &[u8]) -> String {
     id
 }
 
-/// Covers: story:11-197, command:engine.info
+/// Covers: `story:11-197`, `command:engine.info`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -158,7 +154,7 @@ fn engine_info_prints_the_engines_product_and_versions_one_field_per_line(#[case
     });
 }
 
-/// Covers: story:11-204, story:11-205, command:engine.info, exit:success
+/// Covers: `story:11-204`, `story:11-205`, `command:engine.info`, `exit:success`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -175,7 +171,7 @@ fn engine_info_json_prints_the_engine_info_and_nothing_else(#[case] mode: Mode) 
     assert_eq!(checked.documents[0]["product"], json!("collie"));
 }
 
-/// Covers: story:11-197, command:run.start
+/// Covers: `story:11-197`, `command:run.start`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -196,7 +192,7 @@ fn run_start_prints_the_new_runs_id(#[case] mode: Mode) {
     ");
 }
 
-/// Covers: story:11-204, command:run.start
+/// Covers: `story:11-204`, `command:run.start`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -222,7 +218,7 @@ fn run_start_json_prints_the_run_started(#[case] mode: Mode) {
     "#);
 }
 
-/// Covers: story:11-197, story:11-204, story:11-206, command:run.finish, exit:run_stopped
+/// Covers: `story:11-197`, `story:11-204`, `story:11-206`, `command:run.finish`, `exit:run_stopped`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -280,7 +276,7 @@ fn run_finish_reads_the_report_of_the_run_the_attached_engine_stopped(#[case] mo
     "#);
 }
 
-/// Covers: command:run.abort
+/// Covers: `command:run.abort`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -311,7 +307,7 @@ fn run_abort_prints_the_report_of_an_ended_run_one_field_per_line(#[case] mode: 
     "#);
 }
 
-/// Covers: story:11-204, command:run.finish
+/// Covers: `story:11-204`, `command:run.finish`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -344,7 +340,7 @@ fn a_failed_call_under_json_prints_the_error_with_its_code_group_and_operation(#
     );
 }
 
-/// Covers: command:run.finish
+/// Covers: `command:run.finish`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -364,7 +360,7 @@ fn a_failed_call_prints_its_message_code_and_retryability_on_stderr(#[case] mode
     );
 }
 
-/// Covers: story:11-198, command:page.body, story:3-10
+/// Covers: `story:11-198`, `command:page.body`, `story:3-10`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -394,7 +390,7 @@ fn page_body_follow_prints_each_chunk_on_one_line_as_it_arrives(#[case] mode: Mo
 /// finished by other commands shows each change of its axes, from running
 /// to finished.
 ///
-/// Covers: story:11-212, command:events.subscribe, event:run.axes_changed
+/// Covers: `story:11-212`, `command:events.subscribe`, `event:run.axes_changed`
 #[cfg(unix)]
 #[test]
 fn events_subscribe_follow_prints_a_runs_progress_as_one_json_object_per_line() {
@@ -464,7 +460,7 @@ fn events_subscribe_follow_prints_a_runs_progress_as_one_json_object_per_line() 
     });
 }
 
-/// Covers: command:run.usage
+/// Covers: `command:run.usage`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -507,7 +503,7 @@ fn run_usage_answers_what_the_run_used(#[case] mode: Mode) {
 /// no engine works it, and its progress is the last value, which says how
 /// it ended.
 ///
-/// Covers: story:3-161, command:run.progress
+/// Covers: `story:3-161`, `command:run.progress`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -546,7 +542,7 @@ fn run_progress_answers_the_last_progress_of_a_run_that_ended(#[case] mode: Mode
     );
 }
 
-/// Covers: story:3-165, command:run.report, story:3-154
+/// Covers: `story:3-165`, `command:run.report`, `story:3-154`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -571,7 +567,7 @@ fn run_report_answers_the_report_of_a_run_that_ended_at_once(#[case] mode: Mode)
 /// `run list` answers the Run index's rows its flags name, in their
 /// order, from the engine's own filter.
 ///
-/// Covers: story:12-12, command:run.list
+/// Covers: `story:12-12`, `command:run.list`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -623,7 +619,7 @@ fn run_list_answers_the_rows_its_filter_names_in_its_order(#[case] mode: Mode) {
     );
 }
 
-/// Covers: command:run.checkpoint
+/// Covers: `command:run.checkpoint`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -657,11 +653,11 @@ fn run_checkpoint_writes_the_runs_checkpoint_and_answers_where(#[case] mode: Mod
 /// A command that ends a Run answers the report of a Run that already
 /// ended as it is: `stopped` by its Client's abort, exiting `20`.
 #[rstest]
-/// Covers: command:run.pause
+/// Covers: `command:run.pause`
 #[case::pause("pause")]
-/// Covers: command:run.migrate
+/// Covers: `command:run.migrate`
 #[case::migrate("migrate")]
-/// Covers: command:run.stop
+/// Covers: `command:run.stop`
 #[case::stop("stop")]
 fn a_command_that_ends_a_run_answers_an_ended_runs_report_as_it_is(
     #[case] command: &str,
@@ -695,7 +691,7 @@ fn a_command_that_ends_a_run_answers_an_ended_runs_report_as_it_is(
 /// The Key-value store of a Run no engine holds is read: a key never set
 /// answers null.
 ///
-/// Covers: command:key-value-store.get
+/// Covers: `command:key-value-store.get`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -728,7 +724,7 @@ fn key_value_store_get_answers_null_for_a_key_never_set(#[case] mode: Mode) {
 /// Bytes read from the store of a Run no engine holds: a key never set
 /// answers null.
 ///
-/// Covers: command:key-value-store.get-bytes
+/// Covers: `command:key-value-store.get-bytes`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -760,7 +756,7 @@ fn key_value_store_get_bytes_answers_null_for_a_key_never_set(#[case] mode: Mode
 
 /// A store nothing was written to sends no key.
 ///
-/// Covers: command:key-value-store.keys
+/// Covers: `command:key-value-store.keys`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -791,11 +787,11 @@ fn key_value_store_keys_sends_none_from_a_store_never_written(#[case] mode: Mode
 /// The Key-value store of a Run no engine holds is never written: a write
 /// fails with `run_not_found`.
 #[rstest]
-/// Covers: command:key-value-store.set
+/// Covers: `command:key-value-store.set`
 #[case::set(&["set", "--value", "1"], "key_value_store.set")]
-/// Covers: command:key-value-store.delete
+/// Covers: `command:key-value-store.delete`
 #[case::delete(&["delete"], "key_value_store.delete")]
-/// Covers: command:key-value-store.set-bytes
+/// Covers: `command:key-value-store.set-bytes`
 #[case::set_bytes(
     &["set-bytes", "--content", "aGk=", "--content-type", "text/plain"],
     "key_value_store.set_bytes"
@@ -830,11 +826,11 @@ fn a_key_value_store_write_to_a_run_no_engine_holds_fails_with_run_not_found(
 /// (issue 3396): `--json` prints the error naming the start and the
 /// target's kind, and the command exits by its group's row, `8`.
 ///
-/// Covers: error:run_target_unbuilt
+/// Covers: `error:run_target_unbuilt`
 #[rstest]
-/// Covers: command:recipe.start, operation:recipe.start
+/// Covers: `command:recipe.start`, `operation:recipe.start`
 #[case::recipe(&["recipe", "start", "--recipe", "shop-prices"], "recipe.start", "recipe")]
-/// Covers: command:catalog-run.start, operation:catalog_run.start
+/// Covers: `command:catalog-run.start`, `operation:catalog_run.start`
 #[case::plan_replay(
     &["catalog-run", "start", "--target", r#"{"kind":"plan_replay","plan":"plans/checkout.json"}"#],
     "catalog_run.start",
@@ -876,7 +872,7 @@ fn a_handlerless_start_is_refused_until_the_engine_runs_its_target(
 /// `cache verify` and `cache clear` on an empty Response cache both succeed
 /// without creating cache files (ADR 0046).
 ///
-/// Covers: command:cache.verify, command:cache.clear
+/// Covers: `command:cache.verify`, `command:cache.clear`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -924,7 +920,7 @@ fn cache_verify_and_clear_on_empty_cache_succeed_without_creating_files() {
 /// `notification subscribe` registers a webhook channel and returns its
 /// signing secret once; `notification unsubscribe` removes it cleanly.
 ///
-/// Covers: command:notification.subscribe, command:notification.unsubscribe
+/// Covers: `command:notification.subscribe`, `command:notification.unsubscribe`
 #[test]
 fn notification_subscribe_and_unsubscribe_via_cli_succeed() {
     let env = TestEnv::new();
@@ -963,33 +959,33 @@ fn notification_subscribe_and_unsubscribe_via_cli_succeed() {
 /// `page mouse.*`, `page touchscreen.tap`) reach the CLI and fail cleanly when
 /// given an unknown page ID.
 #[rstest]
-/// Covers: command:page.aria-snapshot
+/// Covers: `command:page.aria-snapshot`
 #[case::page_aria_snapshot(&["page", "aria-snapshot", "missing-page"])]
-/// Covers: command:page.pause
+/// Covers: `command:page.pause`
 #[case::page_pause(&["page", "pause", "missing-page"])]
-/// Covers: command:page.keyboard.down
+/// Covers: `command:page.keyboard.down`
 #[case::keyboard_down(&["page", "keyboard.down", "--key", "Enter", "missing-page"])]
-/// Covers: command:page.keyboard.up
+/// Covers: `command:page.keyboard.up`
 #[case::keyboard_up(&["page", "keyboard.up", "--key", "Enter", "missing-page"])]
-/// Covers: command:page.keyboard.press
+/// Covers: `command:page.keyboard.press`
 #[case::keyboard_press(&["page", "keyboard.press", "--key", "Enter", "missing-page"])]
-/// Covers: command:page.keyboard.type
+/// Covers: `command:page.keyboard.type`
 #[case::keyboard_type(&["page", "keyboard.type", "--text", "hi", "missing-page"])]
-/// Covers: command:page.keyboard.insert-text
+/// Covers: `command:page.keyboard.insert-text`
 #[case::keyboard_insert_text(&["page", "keyboard.insert-text", "--text", "hi", "missing-page"])]
-/// Covers: command:page.mouse.move
+/// Covers: `command:page.mouse.move`
 #[case::mouse_move(&["page", "mouse.move", "--x", "10", "--y", "20", "missing-page"])]
-/// Covers: command:page.mouse.down
+/// Covers: `command:page.mouse.down`
 #[case::mouse_down(&["page", "mouse.down", "missing-page"])]
-/// Covers: command:page.mouse.up
+/// Covers: `command:page.mouse.up`
 #[case::mouse_up(&["page", "mouse.up", "missing-page"])]
-/// Covers: command:page.mouse.click
+/// Covers: `command:page.mouse.click`
 #[case::mouse_click(&["page", "mouse.click", "--x", "10", "--y", "20", "missing-page"])]
-/// Covers: command:page.mouse.dblclick
+/// Covers: `command:page.mouse.dblclick`
 #[case::mouse_dblclick(&["page", "mouse.dblclick", "--x", "10", "--y", "20", "missing-page"])]
-/// Covers: command:page.mouse.wheel
+/// Covers: `command:page.mouse.wheel`
 #[case::mouse_wheel(&["page", "mouse.wheel", "--delta-x", "0", "--delta-y", "120", "missing-page"])]
-/// Covers: command:page.touchscreen.tap
+/// Covers: `command:page.touchscreen.tap`
 #[case::touchscreen_tap(&["page", "touchscreen.tap", "--x", "10", "--y", "20", "missing-page"])]
 fn page_pause_and_input_commands_reach_the_cli(#[case] command: &[&str]) {
     let env = TestEnv::new();

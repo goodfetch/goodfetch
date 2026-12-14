@@ -6,10 +6,6 @@
 //! crawl presents one identity policy; and a Label setting a `proxy.*` key
 //! fails the crawl's start with `setting_not_applicable` naming the key,
 //! the Proving ground receiving nothing.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 #[cfg(unix)]
@@ -84,7 +80,7 @@ fn proxies_to(proving_ground: &ProvingGround, marker: &str) -> BTreeSet<String> 
 /// Run's provider's only `isp` server, and so do the robots.txt reads of
 /// the Run's own: nothing reaches the site past the proxy (#1640).
 ///
-/// Covers: story:8-235, setting:proxy.provider, setting:proxy.kind
+/// Covers: `story:8-235`, `setting:proxy.provider`, `setting:proxy.kind`
 #[cfg(unix)]
 #[test]
 fn every_session_of_a_runs_pools_leaves_from_a_proxy_of_the_runs_kind_and_provider() {
@@ -174,8 +170,8 @@ fn every_session_of_a_runs_pools_leaves_from_a_proxy_of_the_runs_kind_and_provid
 /// Run's provider's `isp` server, as its browser's document goes: nothing
 /// reaches the site past the proxy (#2422).
 ///
-/// Covers: story:8-235, setting:proxy.provider, setting:proxy.kind,
-/// setting:site_preferences.respect_use_signals
+/// Covers: `story:8-235`, `setting:proxy.provider`, `setting:proxy.kind`,
+/// `setting:site_preferences.respect_use_signals`
 #[cfg(unix)]
 #[test]
 fn a_crawl_at_the_default_tier_reads_its_site_files_through_the_runs_proxy() {
@@ -234,15 +230,15 @@ fn a_crawl_at_the_default_tier_reads_its_site_files_through_the_runs_proxy() {
 /// `setting_not_applicable` naming the key, before the Run begins: a
 /// Run's proxy settings are its pools' identity policy.
 ///
-/// Covers: story:8-235, error:setting_not_applicable
+/// Covers: `story:8-235`, `error:setting_not_applicable`
 #[rstest]
-/// Covers: setting:proxy.kind
+/// Covers: `setting:proxy.kind`
 #[case::its_kind(json!({ "proxy": { "kind": "residential" } }), "proxy.kind")]
-/// Covers: setting:proxy.provider
+/// Covers: `setting:proxy.provider`
 #[case::its_provider(json!({ "proxy": { "provider": "list" } }), "proxy.provider")]
-/// Covers: setting:proxy.country
+/// Covers: `setting:proxy.country`
 #[case::its_country(json!({ "proxy": { "country": "US" } }), "proxy.country")]
-/// Covers: setting:proxy.server
+/// Covers: `setting:proxy.server`
 #[case::its_own_server(json!({ "proxy": { "server": "http://127.0.0.1:3128" } }), "proxy.server")]
 fn a_label_setting_a_proxy_key_fails_the_start(#[case] label: Value, #[case] key: &str) {
     let refusal = refused_start(&json!({}), &label);
@@ -355,7 +351,7 @@ fn sitemap_seed(proving_ground: &ProvingGround) -> Value {
 /// fetched through the Run's proxy as a Session's pages are, so the site
 /// never sees the address the proxy hides.
 ///
-/// Covers: story:8-235, setting:proxy.server, setting:fetch.tier
+/// Covers: `story:8-235`, `setting:proxy.server`, `setting:fetch.tier`
 #[rstest]
 #[case::the_run_forces_the_http_tier(
     json!({ "fetch": { "tier": "http" } }),
@@ -375,7 +371,7 @@ fn sitemap_seed(proving_ground: &ProvingGround) -> Value {
     json!({}),
     &["/robots.txt", "/sitemap-index.xml"]
 )]
-/// Covers: setting:site_preferences.respect_use_signals
+/// Covers: `setting:site_preferences.respect_use_signals`
 #[case::the_use_signals_are_honoured(
     json!({
         "fetch": { "tier": "http" },
@@ -408,13 +404,13 @@ fn a_run_that_sets_a_proxy_reads_its_sites_only_through_it(
 /// one that is down, HTTP or SOCKS5, which the transport reaches through
 /// its own relay, `proxy_unavailable`.
 ///
-/// Covers: setting:proxy.server
+/// Covers: `setting:proxy.server`
 #[rstest]
-/// Covers: story:3-82, error:proxy_auth_failed
+/// Covers: `story:3-82`, `error:proxy_auth_failed`
 #[case::its_407("http", "datacenter", "proxy_auth_failed")]
-/// Covers: error:proxy_unavailable
+/// Covers: `error:proxy_unavailable`
 #[case::an_http_proxy_that_is_down("http", "down", "proxy_unavailable")]
-/// Covers: error:proxy_unavailable
+/// Covers: `error:proxy_unavailable`
 #[case::a_socks5_proxy_that_is_down("socks5", "down", "proxy_unavailable")]
 fn a_hop_the_proxy_answered_or_failed_on_the_http_tier_ends_with_its_error(
     #[case] scheme: &str,
@@ -478,7 +474,7 @@ fn a_hop_the_proxy_answered_or_failed_on_the_http_tier_ends_with_its_error(
 /// A sitemap seed added to a live crawl Run that sets a proxy has its
 /// sitemap fetched through the proxy, as the start's are (#1640).
 ///
-/// Covers: setting:proxy.server, operation:run.add_seed
+/// Covers: `setting:proxy.server`, `operation:run.add_seed`
 #[test]
 fn a_sitemap_seed_added_to_a_live_run_that_sets_a_proxy_is_fetched_through_it() {
     let env = TestEnv::new();
@@ -535,7 +531,7 @@ fn a_sitemap_seed_added_to_a_live_run_that_sets_a_proxy_is_fetched_through_it() 
 /// `datacenter` retires its Session, opens the replacement on `isp`, never
 /// climbs to `residential`, and keeps `isp` across a `run.resume` (#1137).
 ///
-/// Covers: story:8-218, story:8-219, story:8-221, setting:escalation.proxy_kinds, operation:run.resume
+/// Covers: `story:8-218`, `story:8-219`, `story:8-221`, `setting:escalation.proxy_kinds`, `operation:run.resume`
 #[cfg(unix)]
 #[test]
 fn a_403_escalates_within_escalation_proxy_kinds_and_survives_resume() {
@@ -667,7 +663,7 @@ fn exits_to(proving_ground: &ProvingGround, marker: &str) -> Vec<String> {
 /// rotated exit succeeds; against `/corpus/ip-block`, once the escalation
 /// budget (1 retirement per kind) is spent, the request ends `blocked` (#1141).
 ///
-/// Covers: story:8-222
+/// Covers: `story:8-222`
 #[cfg(unix)]
 #[test]
 fn rotation_within_a_provider_uses_fresh_sticky_exits_and_ends_blocked_when_budget_is_spent() {
@@ -825,7 +821,7 @@ fn run_trial_case(
 /// it up after it is blocked again; `escalation.trial_interval: null` runs no
 /// trial (#1141).
 ///
-/// Covers: story:8-220, setting:escalation.trial_interval
+/// Covers: `story:8-220`, `setting:escalation.trial_interval`
 #[cfg(unix)]
 #[test]
 fn periodic_trial_steps_down_on_success_stays_up_on_block_and_null_runs_no_trial() {
@@ -969,7 +965,7 @@ fn list_settings(proving_ground: &ProvingGround, kinds: &[&str], retry: &Value) 
 /// `crawl.retry.max = 2`, and the Run report counts requests by Block cause
 /// (`requests.by_block_cause`) (#1145).
 ///
-/// Covers: story:8-223, story:8-224
+/// Covers: `story:8-223`, `story:8-224`
 #[cfg(unix)]
 #[test]
 fn stopping_causes_never_escalate_or_retry_and_report_counts_by_block_cause() {
@@ -1079,7 +1075,7 @@ fn stopping_causes_never_escalate_or_retry_and_report_counts_by_block_cause() {
 /// A run that escalates twice (`datacenter` -> `isp` -> `residential`) still
 /// has its full `crawl.retry.max` (= 1) left for the request (#1145).
 ///
-/// Covers: story:8-217
+/// Covers: `story:8-217`
 #[cfg(unix)]
 #[test]
 fn escalating_twice_keeps_full_crawl_retry_max_for_the_request() {
@@ -1186,7 +1182,7 @@ fn escalating_twice_keeps_full_crawl_retry_max_for_the_request() {
 /// escalation, and a money Limit on `proxy_bytes` stops the escalation climb
 /// with `limit_reached` (#1145).
 ///
-/// Covers: story:8-224
+/// Covers: `story:8-224`
 #[cfg(unix)]
 #[test]
 fn usage_tracks_proxy_bytes_per_kind_and_money_limit_stops_escalation_with_limit_reached() {
@@ -1337,7 +1333,7 @@ fn mid_attempt_escalation_response(handle: &Value, esc_calls: &mut Vec<(String, 
 /// `isp`) instead of terminating as `blocked`, without spending
 /// `crawl.retry.max` (spec #600).
 ///
-/// Covers: story:8-218, story:8-217
+/// Covers: `story:8-218`, `story:8-217`
 #[cfg(unix)]
 #[test]
 fn mid_attempt_transport_to_browser_escalation_re_admits_on_ip_block() {
@@ -1436,7 +1432,7 @@ fn mid_attempt_transport_to_browser_escalation_re_admits_on_ip_block() {
 /// a subsequent retryable failure still has the full retry budget (ADR 0093;
 /// #1145).
 ///
-/// Covers: story:8-217
+/// Covers: `story:8-217`
 #[cfg(unix)]
 #[test]
 fn transport_refusal_resample_release_preserves_crawl_retry_max() {
@@ -1532,7 +1528,7 @@ fn transport_refusal_resample_release_preserves_crawl_retry_max() {
 /// site block (`BlockCause::IpBlock`) climbs the configured ladder (ADR 0127;
 /// #1137).
 ///
-/// Covers: story:8-241
+/// Covers: `story:8-241`
 #[cfg(unix)]
 #[test]
 fn typed_transport_and_proxy_failures_never_trigger_escalation() {

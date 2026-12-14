@@ -15,10 +15,6 @@
     clippy::disallowed_types,
     reason = "local httpmock stand-in receivers and TestDisk filesystem source run outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -239,7 +235,7 @@ async fn run_engine_session<F, Fut>(
 /// claim, AWS signing, or connection (`0` ledger rows, `0` requests), and
 /// `Closing::end` completes cleanly without hanging or panicking.
 ///
-/// Covers: story:11-264, story:11-269, setting:notifications.channels, setting:egress.no_private_endpoints
+/// Covers: `story:11-264`, `story:11-269`, `setting:notifications.channels`, `setting:egress.no_private_endpoints`
 #[test]
 fn private_endpoints_refused_before_ledger_claim_or_connection() {
     let env = TestEnv::new();
@@ -388,7 +384,7 @@ fn webhook_channel_with_url(url_ref: &str) -> ChannelSettings {
 /// or >65535-char URIs) are refused by `build_channel` as `BuildOutcome::Failed`
 /// without panicking.
 ///
-/// Covers: story:11-264, setting:notifications.channels
+/// Covers: `story:11-264`, `setting:notifications.channels`
 #[test]
 fn build_channel_refuses_hostile_aws_and_webhook_endpoints_without_panic() {
     let overlong = format!("https://127.0.0.1:9/{}", "a".repeat(66_000));
@@ -545,7 +541,7 @@ impl FilesystemSource for TestDisk {
 /// `runs: tagged:<tag>` and deduplicating on resume) without a duplicate
 /// `storage_critical_stop_notification` from `Recording::end`.
 ///
-/// Covers: story:11-264, story:11-269, setting:notifications.channels, setting:storage.critical_free
+/// Covers: `story:11-264`, `story:11-269`, `setting:notifications.channels`, `setting:storage.critical_free`
 #[test]
 fn storage_critical_stop_delivers_single_run_incomplete_through_ledger() {
     let env = TestEnv::new();
@@ -664,7 +660,7 @@ secret = "env:HOOK_SECRET"
 /// and delivers a valid Standard Webhooks `v2a` signature verified with the
 /// channel's name as endpoint ID.
 ///
-/// Covers: story:11-269, story:11-272, setting:notifications.channels
+/// Covers: `story:11-269`, `story:11-272`, `setting:notifications.channels`
 #[test]
 fn webhook_channel_with_v2a_whsk_signing_secret_delivers_verifiable_signature() {
     let env = TestEnv::new();
@@ -753,7 +749,7 @@ secret = "env:HOOK_SECRET"
 /// an extra synced SQLite transaction (`journal_position` stays identical to a
 /// Run with no channels configured, preserving `F2.transactions`).
 ///
-/// Covers: story:11-264, setting:notifications.channels
+/// Covers: `story:11-264`, `setting:notifications.channels`
 #[test]
 fn non_matching_notification_channels_add_zero_extra_run_state_transactions() {
     let baseline_env = TestEnv::new();

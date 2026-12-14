@@ -1,10 +1,6 @@
 //! The table of fabricated CDP failures (ticket #695): each is what an
 //! in-process browser end answers over a real CDP connection, then the
 //! Error code the call that met it raises.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -109,7 +105,7 @@ fn action() -> Call {
     }
 }
 
-/// Covers: error:navigation_failed, error:page_crashed
+/// Covers: `error:navigation_failed`, `error:page_crashed`
 #[rstest]
 #[case::unknown_refusal_of_a_navigation(
     navigation(),
@@ -121,7 +117,7 @@ fn action() -> Call {
     Browser::Refuses("Cannot navigate to invalid URL"),
     "navigation_failed"
 )]
-/// Covers: error:deadline_exceeded
+/// Covers: `error:deadline_exceeded`
 #[case::navigation_timeout(navigation(), Browser::Silent, "deadline_exceeded")]
 #[case::target_closed_under_a_navigation(
     navigation(),
@@ -129,13 +125,13 @@ fn action() -> Call {
     "page_crashed"
 )]
 #[case::browser_lost_under_a_navigation(navigation(), Browser::Exits, "page_crashed")]
-/// Covers: error:browser_launch_failed
+/// Covers: `error:browser_launch_failed`
 #[case::unknown_refusal_of_a_new_page(
     open_page(),
     Browser::Refuses("Something new"),
     "browser_launch_failed"
 )]
-/// Covers: error:deadline_exceeded
+/// Covers: `error:deadline_exceeded`
 #[case::new_page_timeout(open_page(), Browser::Silent, "deadline_exceeded")]
 #[case::session_gone_under_a_new_page(
     open_page(),
@@ -148,13 +144,13 @@ fn action() -> Call {
     Browser::Refuses("Could not find node with given id"),
     "page_crashed"
 )]
-/// Covers: error:deadline_exceeded
+/// Covers: `error:deadline_exceeded`
 #[case::document_read_timeout(document(), Browser::Silent, "deadline_exceeded")]
 #[case::browser_lost_under_a_document_read(document(), Browser::Exits, "page_crashed")]
-/// Covers: error:deadline_exceeded
+/// Covers: `error:deadline_exceeded`
 #[case::action_timeout(action(), Browser::Silent, "deadline_exceeded")]
 #[case::browser_lost_under_an_action(action(), Browser::Exits, "page_crashed")]
-/// Covers: error:navigation_interrupted
+/// Covers: `error:navigation_interrupted`
 #[case::not_attached_under_a_navigation(
     navigation(),
     Browser::Refuses("Not attached to an active page"),
@@ -191,7 +187,7 @@ fn each_cdp_failure_raises_the_code_of_the_call_that_met_it(
 /// A browser lost before it came up, such as one that exits at start for a
 /// missing library, raises `browser_launch_failed`, not retryable, naming
 /// its executable and how it ended; a refusal while it comes up does too.
-/// Covers: error:browser_launch_failed
+/// Covers: `error:browser_launch_failed`
 #[rstest]
 #[case::lost_at_start(Browser::Exits)]
 #[case::refusing_at_start(Browser::Refuses("Target closed"))]
@@ -229,7 +225,7 @@ fn a_browser_lost_while_it_comes_up_raises_browser_launch_failed_naming_how_it_e
 
 /// A navigation through the page's history whose read failed names no URL,
 /// since only the history names it, rather than an empty one.
-/// Covers: error:navigation_failed
+/// Covers: `error:navigation_failed`
 #[test]
 fn a_failed_history_read_names_no_url() {
     let refused = call_error(

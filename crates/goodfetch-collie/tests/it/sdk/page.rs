@@ -123,7 +123,7 @@ impl Product {
 /// field, clicks a box, presses Enter on the button, reads the page's
 /// Markdown once it shows its end state, closes the page and finishes the
 /// Run, as the TypeScript SDK's form program does.
-/// Covers: story:11-77
+/// Covers: `story:11-77`
 #[test]
 fn a_program_fills_the_proving_grounds_form_and_reads_its_markdown() {
     let _case = ClientCaseRun::start(
@@ -167,7 +167,7 @@ fn a_program_fills_the_proving_grounds_form_and_reads_its_markdown() {
 
 /// The `goto-404-returns-the-response` client conformance case, linked: a
 /// 404 is a value, the document's Response, which is not `ok`.
-/// Covers: story:11-84
+/// Covers: `story:11-84`
 #[test]
 fn goto_answers_the_response_of_a_404() {
     let _case = ClientCaseRun::start(
@@ -207,7 +207,7 @@ fn goto_answers_the_response_of_a_404() {
 /// past `timeout.navigation`, at once (ADRs 0086, 0118); a `goto` to a PDF
 /// answers no response and the page keeps its document, which a reload
 /// loads again (ADR 0119).
-/// Covers: story:11-84, operation:page.goto
+/// Covers: `story:11-84`, `operation:page.goto`
 #[test]
 fn goto_skips_a_redirects_retry_after_and_answers_none_for_a_file() {
     let _case = ClientCaseRun::start(
@@ -253,7 +253,7 @@ fn goto_skips_a_redirects_retry_after_and_answers_none_for_a_file() {
 /// The `second-new-page-in-the-default-session` client conformance case,
 /// linked: a Run's second page shares the first's Session, its storage
 /// included, and a page of a new Session reads none of it.
-/// Covers: story:11-77
+/// Covers: `story:11-77`
 #[test]
 fn a_runs_second_page_opens_in_its_session_and_a_new_sessions_page_in_another() {
     let _case = ClientCaseRun::start(
@@ -299,7 +299,7 @@ fn a_runs_second_page_opens_in_its_session_and_a_new_sessions_page_in_another() 
 /// answers the declared fields in one call, read into the program's type,
 /// which the oracle verifies, a number field a number and a field no
 /// element gives `None`, with why.
-/// Covers: story:11-77, operation:page.read
+/// Covers: `story:11-77`, `operation:page.read`
 #[test]
 fn page_read_answers_the_declared_fields_typed_in_one_call() {
     let _case =
@@ -341,7 +341,7 @@ fn page_read_answers_the_declared_fields_typed_in_one_call() {
 
 /// The `page-read-fields` client conformance case through `blocking`:
 /// the same fields, read into the same type, by a program without async.
-/// Covers: story:11-77, operation:page.read
+/// Covers: `story:11-77`, `operation:page.read`
 #[test]
 fn page_read_answers_the_declared_fields_typed_through_blocking() {
     let _case =
@@ -373,7 +373,7 @@ fn page_read_answers_the_declared_fields_typed_through_blocking() {
 /// The `closed-page-raises-closed` client conformance case, linked: a
 /// closed page, and a Locator built on it before, refuse their calls with
 /// `closed` before sending them.
-/// Covers: story:11-77, story:11-17
+/// Covers: `story:11-77`, `story:11-17`
 #[test]
 fn a_closed_page_and_its_locators_refuse_their_calls_with_closed() {
     let _case = ClientCaseRun::start(
@@ -414,7 +414,7 @@ fn a_closed_page_and_its_locators_refuse_their_calls_with_closed() {
 /// ground's open proxy, `page.request` sends the cookie a page of its
 /// Session got, and leaves through that proxy, as the Proving ground's
 /// record shows (ADR 0085).
-/// Covers: story:11-87, operation:page.request
+/// Covers: `story:11-87`, `operation:page.request`
 #[test]
 fn page_request_sends_the_sessions_cookie_through_its_proxy() {
     let _case = ClientCaseRun::start(
@@ -476,7 +476,7 @@ fn page_request_sends_the_sessions_cookie_through_its_proxy() {
 /// the option, 0 answers the 3xx itself, 5 answers the chain's end, and 3
 /// raises `too_many_redirects` naming the chain, its 3 hops and the option
 /// with its count (ADR 0118).
-/// Covers: story:11-87, operation:page.request, error:too_many_redirects, error:setting_invalid
+/// Covers: `story:11-87`, `operation:page.request`, `error:too_many_redirects`, `error:setting_invalid`
 #[test]
 fn page_request_follows_its_max_redirects_and_refuses_a_count_above_19() {
     let _case = ClientCaseRun::start(
@@ -542,7 +542,7 @@ fn page_request_follows_its_max_redirects_and_refuses_a_count_above_19() {
 /// A navigation's Response gives its head, and its text decodes the
 /// document with the encoding the browser decoded it with; `ok` is true
 /// for a 200.
-/// Covers: story:11-84, story:11-85, operation:response.body
+/// Covers: `story:11-84`, `story:11-85`, `operation:response.body`
 #[test]
 fn a_navigations_response_gives_its_head_and_its_documents_text() {
     let env = TestEnv::new();
@@ -579,7 +579,7 @@ fn a_navigations_response_gives_its_head_and_its_documents_text() {
 /// `Content-Type`, and `json()` ignores a leading BOM, on the Responses
 /// `page.request` answers; `json()` of a body that is no JSON fails with
 /// `response_not_json`, naming the response's URL.
-/// Covers: story:11-85, operation:page.request, operation:response.body
+/// Covers: `story:11-85`, `operation:page.request`, `operation:response.body`
 #[test]
 fn text_honours_a_legacy_charset_and_json_ignores_a_bom() {
     let env = TestEnv::new();
@@ -612,7 +612,7 @@ fn text_honours_a_legacy_charset_and_json_ignores_a_bom() {
 /// text, so `encoding()` is `Some("Shift_JIS")`, `body()` equals the served
 /// `Shift_JIS` bytes, and `text()` decodes to `"日本語"` (ADRs 0118 and
 /// 0119, issue #2919).
-/// Covers: story:11-85, operation:page.goto, operation:page.wait_for_response, operation:page.wait_for_request_finished, operation:response.body
+/// Covers: `story:11-85`, `operation:page.goto`, `operation:page.wait_for_response`, `operation:page.wait_for_request_finished`, `operation:response.body`
 #[test]
 fn goto_and_waiters_keep_shift_jis_wire_bytes_and_decode_text() {
     const SHIFT_JIS: [u8; 6] = [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA];
@@ -664,7 +664,7 @@ fn goto_and_waiters_keep_shift_jis_wire_bytes_and_decode_text() {
 /// the page has navigated away, where the navigation's own Response's
 /// body is dropped: the waiter armed before the action catches its
 /// request, and gives that request beside its response.
-/// Covers: story:11-85, operation:page.wait_for_request_finished, operation:response.body
+/// Covers: `story:11-85`, `operation:page.wait_for_request_finished`, `operation:response.body`
 #[test]
 fn a_finished_requests_response_reads_whole_after_the_page_moves_on() {
     let env = TestEnv::new();
@@ -701,7 +701,7 @@ fn a_finished_requests_response_reads_whole_after_the_page_moves_on() {
 
 /// A body cut mid-transfer raises `response_truncated` from `body()`,
 /// `text()` and `json()`, never read as whole.
-/// Covers: story:11-85, operation:response.body, error:response_truncated
+/// Covers: `story:11-85`, `operation:response.body`, `error:response_truncated`
 #[test]
 fn a_cut_body_raises_response_truncated_from_body_text_and_json() {
     let env = TestEnv::new();
@@ -727,7 +727,7 @@ fn a_cut_body_raises_response_truncated_from_body_text_and_json() {
 
 /// A body the browser dropped once the page navigated away raises
 /// `body_unavailable`, whose fix names `page.wait_for_request_finished`.
-/// Covers: story:11-85, operation:response.body, error:body_unavailable
+/// Covers: `story:11-85`, `operation:response.body`, `error:body_unavailable`
 #[test]
 fn a_dropped_body_raises_body_unavailable_naming_the_waiter() {
     let env = TestEnv::new();
@@ -753,7 +753,7 @@ fn a_dropped_body_raises_body_unavailable_naming_the_waiter() {
 
 /// Back and forward answer the document's Response, and none at the end
 /// of the history.
-/// Covers: story:11-84, operation:page.go_back, operation:page.go_forward
+/// Covers: `story:11-84`, `operation:page.go_back`, `operation:page.go_forward`
 #[test]
 fn back_and_forward_answer_the_documents_response_and_none_past_the_history() {
     let env = TestEnv::new();
@@ -831,11 +831,7 @@ fn browser_setup_settings() -> Settings {
 /// Browser setup settings given where a Session opens are observed on a
 /// Proving ground page (viewport, scale factor, locale, time zone, colour
 /// scheme, permissions and network throttle; issue 1305).
-/// Covers: story:11-89, setting:browser.viewport, setting:browser.device_scale_factor, setting:browser.locale, setting:browser.timezone_id, setting:browser.color_scheme, setting:browser.geolocation, setting:browser.permissions, setting:browser.headless, setting:browser.block_resources, setting:browser.service_workers, setting:network.throttle
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `story:11-89`, `setting:browser.viewport`, `setting:browser.device_scale_factor`, `setting:browser.locale`, `setting:browser.timezone_id`, `setting:browser.color_scheme`, `setting:browser.geolocation`, `setting:browser.permissions`, `setting:browser.headless`, `setting:browser.block_resources`, `setting:browser.service_workers`, `setting:network.throttle`
 #[test]
 fn session_browser_setup_is_observed_on_a_proving_ground_page() {
     let mut case = ClientCaseRun::start(
@@ -965,11 +961,7 @@ struct ProvingGroundLocatorsOutcome {
 /// (with matches in Rust's spelling) and instant `is_visible`/`is_hidden`/
 /// `count`/`all` on `actionability/34`, and checks `target_unsupported` and
 /// `selector_invalid` on `actionability/35`.
-/// Covers: story:11-78, story:11-79, story:11-80, operation:locator.select_option, operation:locator.fill, operation:locator.click, operation:locator.count, operation:locator.is_visible, operation:locator.is_hidden, error:target_not_unique, error:target_unsupported, error:selector_invalid
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `story:11-78`, `story:11-79`, `story:11-80`, `operation:locator.select_option`, `operation:locator.fill`, `operation:locator.click`, `operation:locator.count`, `operation:locator.is_visible`, `operation:locator.is_hidden`, `error:target_not_unique`, `error:target_unsupported`, `error:selector_invalid`
 #[expect(
     clippy::too_many_lines,
     reason = "single client conformance case combining quotes/1, actionability/34, and actionability/35 on one Run"

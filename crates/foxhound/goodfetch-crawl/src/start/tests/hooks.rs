@@ -72,7 +72,7 @@ fn stamp() -> Value {
 /// reaches, in the order declared, with the attempt it belongs to; one
 /// scoped to another Dataset gets none.
 ///
-/// Covers: story:3-168
+/// Covers: `story:3-168`
 #[test]
 fn each_record_about_to_commit_goes_through_its_hooks_in_order() {
     let env = TestEnv::new();
@@ -148,7 +148,7 @@ fn each_record_about_to_commit_goes_through_its_hooks_in_order() {
 /// `deadline_exceeded`, naming the setting, the Label's value and the
 /// stage it waited for, and is retried, its next attempt committing once.
 ///
-/// Covers: story:3-169, setting:timeout.hook, error:deadline_exceeded
+/// Covers: `story:3-169`, `setting:timeout.hook`, `error:deadline_exceeded`
 #[test]
 fn a_hook_past_its_labels_timeout_fails_the_attempt_which_is_retried() {
     let env = TestEnv::new();
@@ -201,7 +201,7 @@ fn a_hook_past_its_labels_timeout_fails_the_attempt_which_is_retried() {
 /// exception, a bug, is retried only where `crawl.retry.handler_failed`
 /// says, a Label's own value before the Run's.
 ///
-/// Covers: story:3-170, error:hook_failed, setting:crawl.retry.handler_failed
+/// Covers: `story:3-170`, `error:hook_failed`, `setting:crawl.retry.handler_failed`
 #[rstest]
 #[case::not_retried_by_default(json!({}), ("failed", 1, Some("hook_failed")))]
 #[case::retried_where_its_label_says(
@@ -268,7 +268,7 @@ fn a_hooks_own_exception_is_retried_only_where_its_label_says(
 /// failures: a handler failure and then two Hook failures use the Run's two
 /// retries up.
 ///
-/// Covers: story:3-170, setting:crawl.retry.max
+/// Covers: `story:3-170`, `setting:crawl.retry.max`
 #[test]
 fn a_hooks_wrapped_code_is_retried_by_its_flag_on_the_runs_retries() {
     let env = TestEnv::new();
@@ -320,7 +320,7 @@ fn a_hooks_wrapped_code_is_retried_by_its_flag_on_the_runs_retries() {
 /// write commit nothing, and the retried attempt, which stages none of
 /// them, commits only its own Record.
 ///
-/// Covers: story:3-171
+/// Covers: `story:3-171`
 #[test]
 fn a_failed_record_stage_commits_nothing_its_attempt_staged() {
     let env = TestEnv::new();
@@ -436,7 +436,7 @@ fn handler_call(attempt: u32) -> (String, Value, Value, Value) {
 /// scoped to another Label, and a navigation Hook on a tier that does not
 /// navigate, are sent nothing.
 ///
-/// Covers: story:3-168
+/// Covers: `story:3-168`
 #[test]
 fn a_requests_hooks_run_per_stage_in_the_order_declared_before_its_handler() {
     let env = TestEnv::new();
@@ -490,7 +490,7 @@ fn a_requests_hooks_run_per_stage_in_the_order_declared_before_its_handler() {
 /// handler failed is fetched again after its before-request Hook ran once
 /// more, with the new attempt's number.
 ///
-/// Covers: story:3-168
+/// Covers: `story:3-168`
 #[test]
 fn a_before_request_hook_runs_again_before_each_retry() {
     let env = TestEnv::new();
@@ -528,7 +528,7 @@ fn a_before_request_hook_runs_again_before_each_retry() {
 /// `hook_failed`, naming its stage and the Hook, and the handler is never
 /// sent the request.
 ///
-/// Covers: story:3-170, error:hook_failed
+/// Covers: `story:3-170`, `error:hook_failed`
 #[rstest]
 #[case::before_request("before_request")]
 #[case::after_response("after_response")]
@@ -627,7 +627,7 @@ fn stamped_start(run_id: &str) -> Value {
 /// re-admitted. Once a start under its ID declares them again, the retry
 /// reopens it and its Record goes through them (ADR 0104's note of #2912).
 ///
-/// Covers: error:hook_undeclared, operation:run.retry_failed
+/// Covers: `error:hook_undeclared`, `operation:run.retry_failed`
 #[test]
 fn a_retry_of_a_crawl_with_hooks_waits_for_a_start_to_declare_them() {
     let env = TestEnv::new();
@@ -695,7 +695,7 @@ fn a_retry_of_a_crawl_with_hooks_waits_for_a_start_to_declare_them() {
 /// `run_interrupted`), so no Record ever commits without passing through the
 /// Hook (#3542).
 ///
-/// Covers: error:hook_undeclared, operation:run.retry_failed
+/// Covers: `error:hook_undeclared`, `operation:run.retry_failed`
 #[test]
 fn two_concurrent_retries_after_one_start_never_reopen_without_hooks() {
     let env = TestEnv::new();
@@ -781,7 +781,7 @@ fn two_concurrent_retries_after_one_start_never_reopen_without_hooks() {
 /// and the Run stays stopped. A start under its ID resumes it, and its
 /// Record goes through them (ADR 0104's note of #2912).
 ///
-/// Covers: error:hook_undeclared, operation:run.resume
+/// Covers: `error:hook_undeclared`, `operation:run.resume`
 #[test]
 fn a_resume_of_a_crawl_with_hooks_waits_for_a_start_to_declare_them() {
     let env = TestEnv::new();
@@ -843,7 +843,7 @@ fn a_resume_of_a_crawl_with_hooks_waits_for_a_start_to_declare_them() {
 /// Checkpoint still answer `hook_undeclared`, and `crawl.start` with
 /// `checkpoint` but no `run_id` answers `invalid_params` (#3541).
 ///
-/// Covers: error:hook_undeclared, operation:crawl.start, operation:run.resume
+/// Covers: `error:hook_undeclared`, `operation:crawl.start`, `operation:run.resume`
 #[test]
 fn a_crawl_with_hooks_resumes_from_a_checkpoint_on_a_second_engine_through_start() {
     let first_engine = TestEnv::new();

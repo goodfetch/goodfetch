@@ -88,7 +88,7 @@ fn a_record_goes_through_the_hooks_its_label_and_dataset_reach_in_declared_order
 /// A Hook's call waits under its Label's own `timeout.hook`, set at the
 /// run layer from the crawl's settings, else under the Run's.
 ///
-/// Covers: setting:timeout.hook
+/// Covers: `setting:timeout.hook`
 #[test]
 fn a_hook_waits_under_its_labels_timeout_else_the_runs() {
     let declared = labels(&[("detail", json!({ "timeout": { "hook": 50 } }))]);
@@ -231,6 +231,7 @@ fn validation_fixture() -> (
     )
 }
 
+/// Covers: `error:hook_duplicate`, `error:hook_ineffective`
 #[test]
 fn validate_refuses_duplicate_names_empty_scopes_and_unknown_handles() {
     let (declared_labels, label_settings, datasets, run_settings) = validation_fixture();

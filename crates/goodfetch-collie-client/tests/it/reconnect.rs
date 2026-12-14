@@ -14,10 +14,6 @@
 //! reaching the engine again past `timeout.connect`, a call's own timeout
 //! while it waits for the new link, and a page's listener lost, play over
 //! the in-memory network on the paused clock, the test the engine.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -273,7 +269,7 @@ async fn two_pages(network: Network, endpoint: Endpoint, hello: HelloParams) -> 
 /// still had, and sends `session.on` again by its id, so the listener
 /// loses no page.
 ///
-/// Covers: story:11-6, story:3-9
+/// Covers: `story:11-6`, `story:3-9`
 #[rstest::rstest]
 fn a_dropped_link_resubscribes_after_the_last_event_read(
     #[values(Reached::WebSocket, Reached::InMemory)] reached: Reached,
@@ -323,7 +319,7 @@ fn assert_resent_and_lost((lost, listed): &ResentAndLost) {
 /// The `dropped-link-resends-reads` client conformance case, played by
 /// the Scripted engine as an Exposed Daemon.
 ///
-/// Covers: story:11-6, story:11-32, error:connection_lost
+/// Covers: `story:11-6`, `story:11-32`, `error:connection_lost`
 #[test]
 fn a_dropped_link_resends_a_read_and_loses_an_effect() {
     let _case = ClientCaseRun::start(
@@ -345,7 +341,7 @@ fn a_dropped_link_resends_a_read_and_loses_an_effect() {
 
 /// The same over the in-memory network.
 ///
-/// Covers: story:11-6, story:11-32, error:connection_lost
+/// Covers: `story:11-6`, `story:11-32`, `error:connection_lost`
 #[test]
 fn a_dropped_in_memory_link_resends_a_read_and_loses_an_effect() {
     let read = playing(
@@ -393,7 +389,7 @@ async fn records(network: Network, endpoint: Endpoint, hello: HelloParams) -> Ve
 /// again and sends `run.records` again by its id, after that Record, with
 /// the credits it still had, so the stream loses no Record.
 ///
-/// Covers: story:11-6
+/// Covers: `story:11-6`
 #[rstest::rstest]
 fn a_dropped_link_resumes_a_stream_of_records_after_the_last_read(
     #[values(Reached::WebSocket, Reached::InMemory)] reached: Reached,
@@ -491,7 +487,7 @@ async fn opened(timeout: ConnectTimeout) -> (ClientConnection, Peer, PeerLink) {
 /// counted from the drop, the Client stops trying, and the read it held to
 /// send again fails with `closed`, as does every later call.
 ///
-/// Covers: story:11-6, setting:timeout.connect
+/// Covers: `story:11-6`, `setting:timeout.connect`
 #[test]
 fn a_link_not_reached_again_within_timeout_connect_closes_the_connection() {
     let runtime = goodfetch_test_support::runtime();
@@ -515,7 +511,7 @@ fn a_link_not_reached_again_within_timeout_connect_closes_the_connection() {
 /// drop, whose timeout the engine kept, and the call made meanwhile each
 /// fail unsent with `deadline_exceeded`, waiting for `hello`.
 ///
-/// Covers: story:11-6, error:deadline_exceeded
+/// Covers: `story:11-6`, `error:deadline_exceeded`
 #[test]
 fn a_call_waiting_for_a_new_link_fails_past_its_own_timeout() {
     let runtime = goodfetch_test_support::runtime();
@@ -564,7 +560,7 @@ fn a_call_waiting_for_a_new_link_fails_past_its_own_timeout() {
 /// `connection_lost` once the link drops, and the new link is never sent
 /// it.
 ///
-/// Covers: story:11-6, error:connection_lost
+/// Covers: `story:11-6`, `error:connection_lost`
 #[test]
 fn a_dropped_link_loses_a_page_listener() {
     let runtime = goodfetch_test_support::runtime();

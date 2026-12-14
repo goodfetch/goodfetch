@@ -16,7 +16,6 @@ if (out === undefined || (chosen !== "found" && chosen !== "none")) {
   throw new TypeError("the project program takes the file it writes, then `found` or `none`");
 }
 
-// oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
 const collie = await Collie.connect(chosen === "found" ? {} : { project: null });
 await collie.explainSettings(["timeout.navigation"]);
 const report = await (await collie.start()).finish();

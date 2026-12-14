@@ -56,7 +56,7 @@ fn ladder_trace_entries(env: &TestEnv, run_id: &str) -> Vec<Value> {
 /// `timeout.challenge_wait` with no solver and returns HTTP 200, recording the
 /// passed `timed_wait` step in the Run trace.
 ///
-/// Covers: story:8-66, story:8-68, story:8-95
+/// Covers: `story:8-66`, `story:8-68`, `story:8-95`
 #[test]
 fn invisible_challenge_clears_within_challenge_wait_with_no_solve() {
     let env = TestEnv::new();
@@ -111,7 +111,7 @@ fn invisible_challenge_clears_within_challenge_wait_with_no_solve() {
 /// `block_cause`, `url`, `status` and `steps` with each step's outcome and why
 /// it ended, records the step in the Run trace, and keeps the Session open.
 ///
-/// Covers: story:8-74, story:8-75, story:8-95, error:challenge_unsolved
+/// Covers: `story:8-74`, `story:8-75`, `story:8-95`, `error:challenge_unsolved`
 #[test]
 fn uncleared_challenge_raises_challenge_unsolved_with_steps_and_keeps_session_open() {
     let env = TestEnv::new();
@@ -177,7 +177,7 @@ fn uncleared_challenge_raises_challenge_unsolved_with_steps_and_keeps_session_op
 /// `timeout.navigation` does not expire while the Challenge ladder runs, and
 /// `timeout.challenge` bounds the whole ladder.
 ///
-/// Covers: story:8-77
+/// Covers: `story:8-77`
 #[test]
 fn challenge_timeout_bounds_the_ladder_without_expiring_navigation_timeout() {
     let env = TestEnv::new();
@@ -273,7 +273,7 @@ fn challenge_timeout_bounds_the_ladder_without_expiring_navigation_timeout() {
 /// Cancelling a navigation call while the Challenge ladder is running returns
 /// `call_cancelled` and records `cancelled` in the Run trace.
 ///
-/// Covers: story:8-95
+/// Covers: `story:8-95`
 #[test]
 fn cancelling_call_under_ladder_returns_call_cancelled_and_records_trace() {
     let env = TestEnv::new();
@@ -340,7 +340,7 @@ fn cancelling_call_under_ladder_returns_call_cancelled_and_records_trace() {
 /// Settings validation and per-Session overrides for `timeout.challenge_wait`
 /// and `timeout.challenge`.
 ///
-/// Covers: story:8-77, setting:timeout.challenge_wait, setting:timeout.challenge
+/// Covers: `story:8-77`, `setting:timeout.challenge_wait`, `setting:timeout.challenge`
 #[test]
 fn challenge_timeout_settings_validate_and_override_per_session() {
     let env = TestEnv::new();
@@ -534,7 +534,7 @@ fn solve_proving_ground_turnstile(proving_ground: &ProvingGround) -> String {
 /// channel is enabled, a Challenge the earlier steps cannot pass raises
 /// `challenge_unsolved` at once with `steps` showing no Human pause (#1067).
 ///
-/// Covers: story:8-73, error:challenge_unsolved, setting:session.recovery.human_pause
+/// Covers: `story:8-73`, `error:challenge_unsolved`, `setting:session.recovery.human_pause`
 #[test]
 fn unattended_human_pause_false_raises_challenge_unsolved_at_once_even_on_daemon() {
     let env = TestEnv::new();
@@ -596,7 +596,7 @@ fn unattended_human_pause_false_raises_challenge_unsolved_at_once_even_on_daemon
 /// check when a person answers Done without clearing the challenge, and passes
 /// once a person completes the CAPTCHA (#1067).
 ///
-/// Covers: story:8-72, story:8-75, story:8-77, operation:needs_you.list, operation:page.pause_answer
+/// Covers: `story:8-72`, `story:8-75`, `story:8-77`, `operation:needs_you.list`, `operation:page.pause_answer`
 #[test]
 fn human_pause_appears_in_needs_you_with_challenge_step_and_passes_only_by_page_check() {
     let env = TestEnv::new();
@@ -798,7 +798,7 @@ fn human_pause_appears_in_needs_you_with_challenge_step_and_passes_only_by_page_
 /// Declining a Challenge ladder Human pause or letting `timeout.human_pause`
 /// run out both end the ladder `unsolved` (`challenge_unsolved`, #1067).
 ///
-/// Covers: story:8-72, error:challenge_unsolved, setting:timeout.human_pause
+/// Covers: `story:8-72`, `error:challenge_unsolved`, `setting:timeout.human_pause`
 #[test]
 fn human_pause_decline_and_timeout_end_challenge_unsolved() {
     let env = TestEnv::new();
@@ -921,7 +921,7 @@ fn human_pause_decline_and_timeout_end_challenge_unsolved() {
 /// (`take_unjudged() == None`), answering Done reloads the challenged URL
 /// rather than stepping back a second history entry (spec #599, #1067).
 ///
-/// Covers: story:8-72, operation:page.go_back
+/// Covers: `story:8-72`, `operation:page.go_back`
 #[test]
 fn go_back_human_pause_reloads_challenged_page_instead_of_stepping_back_again() {
     let env = TestEnv::new();
@@ -1090,7 +1090,7 @@ fn go_back_human_pause_reloads_challenged_page_instead_of_stepping_back_again() 
 /// must not be fabricated into `BlockCause::Challenge`, must not enter the
 /// Challenge ladder, and must settle on the replacement document instead.
 ///
-/// Covers: story:8-66
+/// Covers: `story:8-66`
 #[test]
 #[expect(
     clippy::disallowed_types,
@@ -1211,7 +1211,7 @@ fn non_challenge_403_js_redirect_does_not_enter_challenge_ladder() {
 /// `"reason": "page_crashed"` in Provenance rather than falling through to
 /// `CancelTrace::drop`'s `"call_cancelled"`.
 ///
-/// Covers: story:8-95
+/// Covers: `story:8-95`
 #[cfg(unix)]
 #[test]
 fn renderer_crash_during_timed_wait_records_page_crashed_reason_not_call_cancelled() {

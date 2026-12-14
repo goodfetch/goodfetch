@@ -13,7 +13,7 @@ use goodfetch_test_support::JourneyRun;
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
-/// Covers: story:3-89, row:RT-22
+/// Covers: `story:3-89`, `row:RT-22`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-009", "cli", Path::new(COLLIE), ResultDocument::journey)

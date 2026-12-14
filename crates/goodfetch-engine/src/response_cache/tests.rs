@@ -12,10 +12,6 @@
     clippy::disallowed_methods,
     reason = "the tests read the corpus files and the cache's folder, and relabel its index as a newer engine would"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -158,7 +154,7 @@ fn rows(env: &TestEnv) -> Vec<(String, String)> {
 /// A fresh entry is served with no request: its stored head with an `Age`
 /// of its own, its body and the Run that fetched it, from one lookup of
 /// the index and one body file opened.
-/// Covers: story:6-37, setting:cache.mode
+/// Covers: `story:6-37`, `setting:cache.mode`
 #[tokio::test]
 async fn a_fresh_entry_is_served_from_one_lookup_and_one_body_file() {
     let env = TestEnv::new();
@@ -197,7 +193,7 @@ async fn a_fresh_entry_is_served_from_one_lookup_and_one_body_file() {
 /// in another order and each name's values in theirs; a form whose
 /// repeated values come in another order, or another variant of what the
 /// answer's `Vary` names, misses with no body file opened.
-/// Covers: story:6-36, setting:cache.mode
+/// Covers: `story:6-36`, `setting:cache.mode`
 #[tokio::test]
 async fn a_replayed_form_post_is_served_as_stored_for_its_fields_and_variant() {
     let env = TestEnv::new();
@@ -262,7 +258,7 @@ async fn a_replayed_form_post_is_served_as_stored_for_its_fields_and_variant() {
 /// A miss opens no body file: a URL the cache holds nothing for costs one
 /// lookup and nothing more, and a cache never written is not even looked
 /// up, nor created.
-/// Covers: story:6-37
+/// Covers: `story:6-37`
 #[tokio::test]
 async fn a_miss_opens_no_body_file() {
     let env = TestEnv::new();
@@ -285,7 +281,7 @@ async fn a_miss_opens_no_body_file() {
 /// A stale entry is revalidated with its validators; a 304 serves its
 /// stored body with the headers the 304 updates, which keep it fresh from
 /// then on, and a 304 for another `ETag` serves nothing.
-/// Covers: story:6-37
+/// Covers: `story:6-37`
 #[tokio::test]
 async fn a_304_answering_a_stale_entry_serves_its_stored_body() {
     let env = TestEnv::new();
@@ -343,7 +339,7 @@ async fn a_304_answering_a_stale_entry_serves_its_stored_body() {
 /// An entry answers its own partition only: another person, exit country,
 /// language or device class misses, and so does a request with a cookie,
 /// which the public partition never answers.
-/// Covers: story:6-38
+/// Covers: `story:6-38`
 #[tokio::test]
 async fn an_entry_answers_its_own_partition_only() {
     let env = TestEnv::new();
@@ -387,7 +383,7 @@ async fn an_entry_answers_its_own_partition_only() {
 /// A response that varies on `Cookie`, stored for a request with none, is
 /// keyed on its absence: a request with a cookie never gets it, and one
 /// without does.
-/// Covers: story:6-38
+/// Covers: `story:6-38`
 #[tokio::test]
 async fn a_response_varying_on_cookie_is_keyed_on_it() {
     let env = TestEnv::new();
@@ -455,7 +451,7 @@ async fn served_to(
 /// never to another Session, another Run's, an anonymous one or another
 /// identity. A page that carries nothing of a person's, fetched by the
 /// same Session, is public and served to all of them.
-/// Covers: story:6-39
+/// Covers: `story:6-39`
 #[tokio::test]
 async fn a_logged_in_page_is_served_to_its_own_keeper_only() {
     let env = TestEnv::new();
@@ -586,7 +582,7 @@ fn sorted(mut names: Vec<String>) -> Vec<String> {
 /// counting as a use, and their body files with them: of three MiB under
 /// a cap of two and a half, the one stored second and never served again
 /// leaves.
-/// Covers: story:6-42, setting:cache.max_size
+/// Covers: `story:6-42`, `setting:cache.max_size`
 #[tokio::test]
 async fn past_the_size_cap_the_least_recently_used_entry_leaves_with_its_body_file() {
     let env = TestEnv::new();
@@ -613,7 +609,7 @@ async fn past_the_size_cap_the_least_recently_used_entry_leaves_with_its_body_fi
 
 /// A body two entries share counts once toward the cap, and its file
 /// leaves only with the last entry holding it.
-/// Covers: story:6-42, setting:cache.max_size
+/// Covers: `story:6-42`, `setting:cache.max_size`
 #[tokio::test]
 async fn a_shared_body_leaves_with_the_last_entry_holding_it() {
     let env = TestEnv::new();
@@ -640,7 +636,7 @@ async fn a_shared_body_leaves_with_the_last_entry_holding_it() {
 }
 
 /// A body larger than the cap is never stored.
-/// Covers: story:6-42, setting:cache.max_size
+/// Covers: `story:6-42`, `setting:cache.max_size`
 #[tokio::test]
 async fn a_body_larger_than_the_cap_is_not_stored() {
     let env = TestEnv::new();
@@ -653,7 +649,7 @@ async fn a_body_larger_than_the_cap_is_not_stored() {
 /// Past `cache.max_age_ceiling`, an entry is served in neither mode,
 /// however fresh its headers say it is, and the next store deletes it
 /// with its body file.
-/// Covers: story:6-42, setting:cache.max_age_ceiling
+/// Covers: `story:6-42`, `setting:cache.max_age_ceiling`
 #[tokio::test]
 async fn past_the_age_ceiling_an_entry_is_served_in_neither_mode_and_leaves() {
     let env = TestEnv::new();
@@ -691,7 +687,7 @@ fn urls(env: &TestEnv) -> Vec<String> {
 /// quarter MiB under a cap with room for seventy and seven eighths, a body
 /// of sixty-six takes the sixty-six least recently used and leaves the
 /// last four.
-/// Covers: story:6-42, setting:cache.max_size
+/// Covers: `story:6-42`, `setting:cache.max_size`
 #[tokio::test]
 async fn an_eviction_past_one_page_takes_only_the_entries_it_needs() {
     const QUARTER: usize = MIB / 4;
@@ -722,7 +718,7 @@ async fn an_eviction_past_one_page_takes_only_the_entries_it_needs() {
 /// before it weighs what to evict, so no live entry leaves to make room
 /// they held: under a cap of two and a half MiB, the entry stored half an
 /// hour in stays beside the new one when the first passes the ceiling.
-/// Covers: story:6-42, setting:cache.max_size, setting:cache.max_age_ceiling
+/// Covers: `story:6-42`, `setting:cache.max_size`, `setting:cache.max_age_ceiling`
 #[tokio::test]
 async fn the_entries_past_the_age_ceiling_make_room_before_any_eviction() {
     let env = TestEnv::new();
@@ -761,7 +757,7 @@ fn sample(folder: PathBuf, level: StorageLevel) -> Arc<StorageSample> {
 /// While its filesystem is at `low` or `critical`, the cache stores
 /// nothing new and evicts nothing, and still serves what it holds
 /// (ADR 0122).
-/// Covers: story:6-43
+/// Covers: `story:6-43`
 #[rstest::rstest]
 #[case::low(StorageLevel::Low)]
 #[case::critical(StorageLevel::Critical)]
@@ -797,7 +793,7 @@ fn relabel(env: &TestEnv, version: &str) {
 /// An index of a version this engine cannot read is neither read nor
 /// written: every lookup misses, every store is skipped, no body file is
 /// written, and the engine runs on without the cache.
-/// Covers: story:6-49, format:response-cache
+/// Covers: `story:6-49`, `format:response-cache`
 #[tokio::test]
 async fn an_index_of_a_newer_version_is_neither_read_nor_written() {
     let env = TestEnv::new();
@@ -840,7 +836,7 @@ async fn an_index_of_a_newer_version_is_neither_read_nor_written() {
 /// Each generated refusal case of the Response cache (ADR 0066): an index
 /// relabelled with the fabricated version is served from when the rule's
 /// table makes it compatible, and otherwise run without.
-/// Covers: format:response-cache, story:6-49
+/// Covers: `format:response-cache`, `story:6-49`
 #[rstest::rstest]
 #[tokio::test]
 async fn each_generated_refusal_of_the_response_cache_gets_its_verdict(
@@ -870,7 +866,7 @@ async fn each_generated_refusal_of_the_response_cache_gets_its_verdict(
 /// The `head/` set the corpus writer wrote, read by today's engine (ADR
 /// 0066): its entries are found in their partitions, stale by now, with
 /// their validators, and it takes another.
-/// Covers: format:response-cache
+/// Covers: `format:response-cache`
 #[tokio::test]
 async fn the_head_sets_index_opens_and_takes_another_entry() {
     let env = TestEnv::new();
@@ -953,7 +949,7 @@ async fn the_index_opens_once_for_its_writes_and_once_for_its_lookups_through_it
 
 /// Nothing is shared across persons, proxy exit countries, languages or
 /// device classes, even for public responses (ADR 0046).
-/// Covers: story:6-39
+/// Covers: `story:6-39`
 #[tokio::test]
 async fn different_persons_countries_languages_and_devices_never_share_an_entry() {
     let env = TestEnv::new();
@@ -1009,7 +1005,7 @@ async fn different_persons_countries_languages_and_devices_never_share_an_entry(
 /// A response setting a cookie is kept for the life of a Session with no
 /// Saved identity, never served to another Session or an anonymous lookup,
 /// and gone when the Session ends (ADR 0046).
-/// Covers: story:6-39
+/// Covers: `story:6-39`
 #[tokio::test]
 async fn a_set_cookie_response_lives_only_for_its_session() {
     use goodfetch_protocol::response_cache::CacheMode;
@@ -1055,7 +1051,7 @@ async fn a_set_cookie_response_lives_only_for_its_session() {
 /// A request carrying a resolved secret in its URL, headers or body is never
 /// stored in `revalidate` or `replay`, and searching the cache's bodies and
 /// SQLite index with Secret canaries (ADR 0067, #379) finds none.
-/// Covers: story:6-40
+/// Covers: `story:6-40`
 #[tokio::test]
 async fn a_request_carrying_a_resolved_secret_leaves_no_canary_in_cache_bodies_or_index() {
     use goodfetch_protocol::response_cache::CacheMode;
@@ -1147,7 +1143,7 @@ async fn a_request_carrying_a_resolved_secret_leaves_no_canary_in_cache_bodies_o
 /// own tag and is served only when `wall.refetch_domains` also covers it; none
 /// is served for a denied domain (even under `*`); and a refetch never reads
 /// the cache (ADR 0052, issue 803).
-/// Covers: story:6-47
+/// Covers: `story:6-47`
 #[tokio::test]
 async fn wall_allowance_entries_are_scoped_denied_domains_blocked_and_refetch_never_reads_cache() {
     use goodfetch_protocol::response_cache::CacheMode;
@@ -1261,7 +1257,7 @@ async fn wall_allowance_entries_are_scoped_denied_domains_blocked_and_refetch_ne
 /// consent acceptance outside the saving Run's `consent.domains` (and Wall
 /// entries outside its Wall allowance) and keeps the others (ADRs 0048 and
 /// 0052, issue 803).
-/// Covers: story:6-48
+/// Covers: `story:6-48`
 #[tokio::test]
 async fn saving_identity_drops_unapproved_consent_entries_and_keeps_others() {
     use serde_json::json;
@@ -1361,7 +1357,7 @@ async fn saving_identity_drops_unapproved_consent_entries_and_keeps_others() {
 /// flushes `used_at` through the existing writer actor with zero tasks or
 /// actors started on `C5.spawns` (ADR 0140, #796).
 ///
-/// Covers: story:6-41
+/// Covers: `story:6-41`
 #[tokio::test]
 async fn a_warmed_caches_store_and_hit_flush_start_no_task() {
     let env = TestEnv::new();

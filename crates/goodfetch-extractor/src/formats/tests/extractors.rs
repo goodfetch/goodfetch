@@ -43,7 +43,7 @@ fn read_with(html: &str, chosen: Chosen) -> PageFormats {
     )
 }
 
-/// Covers: story:6-11
+/// Covers: `story:6-11`
 #[test]
 fn each_built_in_is_chosen_by_its_name_and_dom_smoothie_by_default() {
     assert_eq!(BuiltIn::named("dom_smoothie"), Some(BuiltIn::DomSmoothie));
@@ -52,7 +52,7 @@ fn each_built_in_is_chosen_by_its_name_and_dom_smoothie_by_default() {
     assert_eq!(BuiltIn::default(), BuiltIn::DomSmoothie);
 }
 
-/// Covers: story:6-11
+/// Covers: `story:6-11`
 #[test]
 fn the_two_built_ins_find_another_main_content_on_one_article() {
     let html = include_str!("../fixtures/navigation-and-related.html");
@@ -81,7 +81,7 @@ fn the_two_built_ins_find_another_main_content_on_one_article() {
 /// rs-trafilatura on a list of links alone, answers what the document
 /// holds outside its navigation landmarks, never `none` (pitfall D02).
 ///
-/// Covers: story:6-11
+/// Covers: `story:6-11`
 #[rstest]
 fn a_document_with_text_outside_its_landmarks_has_main_content_whatever_the_step(
     #[values(BuiltIn::DomSmoothie, BuiltIn::Trafilatura)] built_in: BuiltIn,
@@ -101,7 +101,7 @@ fn a_document_with_text_outside_its_landmarks_has_main_content_whatever_the_step
     );
 }
 
-/// Covers: story:6-11, story:6-12
+/// Covers: `story:6-11`, `story:6-12`
 #[rstest]
 fn a_document_with_no_main_content_answers_none_whatever_the_step(
     #[values(BuiltIn::DomSmoothie, BuiltIn::Trafilatura)] built_in: BuiltIn,
@@ -121,7 +121,7 @@ fn a_document_with_no_main_content_answers_none_whatever_the_step(
 /// script and opens a paragraph is a script on the tree, and a paragraph
 /// only once the serialization is parsed again.
 ///
-/// Covers: story:6-11
+/// Covers: `story:6-11`
 #[test]
 fn trafilatura_reads_the_tree_it_is_given_never_a_parse_of_its_serialization() {
     let html = r#"<!doctype html><html lang="en"><head><title>Bridles</title></head><body>
@@ -148,7 +148,7 @@ fn trafilatura_reads_the_tree_it_is_given_never_a_parse_of_its_serialization() {
     assert!(!found.text.contains("only a parse"), "{found:?}");
 }
 
-/// Covers: setting:extraction.readability
+/// Covers: `setting:extraction.readability`
 #[test]
 fn each_number_of_attempts_is_chosen_by_its_name_and_retry_by_default() {
     assert_eq!(Attempts::named("retry"), Some(Attempts::Retry));
@@ -178,7 +178,7 @@ const SHORT_PAGE: &str = r#"<!doctype html><html lang="en"><head><title>Knots</t
 /// and keeps the best it found; `single_attempt` keeps what its one
 /// attempt, the first `retry` makes, finds.
 ///
-/// Covers: setting:extraction.readability
+/// Covers: `setting:extraction.readability`
 #[test]
 fn a_retry_keeps_text_a_single_attempt_drops_on_a_short_page() {
     let retry = read_with(SHORT_PAGE, chosen(BuiltIn::DomSmoothie));
@@ -200,7 +200,7 @@ fn a_retry_keeps_text_a_single_attempt_drops_on_a_short_page() {
 
 /// rs-trafilatura tries once whatever `extraction.readability` says.
 ///
-/// Covers: setting:extraction.readability
+/// Covers: `setting:extraction.readability`
 #[test]
 fn trafilatura_reads_the_same_whatever_the_attempts() {
     let html = include_str!("../fixtures/navigation-and-related.html");
@@ -221,7 +221,7 @@ fn trafilatura_reads_the_same_whatever_the_attempts() {
 /// the same step on a page no Clean-up rule changes, under each value of
 /// `extraction.readability`, white space aside.
 ///
-/// Covers: setting:extraction.readability
+/// Covers: `setting:extraction.readability`
 #[rstest]
 fn the_page_signature_reads_the_main_text_the_formats_read_with_one_step(
     #[values(BuiltIn::DomSmoothie, BuiltIn::Trafilatura)] built_in: BuiltIn,
@@ -257,7 +257,7 @@ fn the_page_signature_reads_the_main_text_the_formats_read_with_one_step(
 /// main-content, text, HTML, and Markdown extraction in bounded time without
 /// losing the page's text (#3614).
 ///
-/// Covers: story:6-11
+/// Covers: `story:6-11`
 #[rstest]
 fn deeply_nested_html_extracts_main_content_text_and_markdown_in_bounded_time(
     #[values(BuiltIn::DomSmoothie, BuiltIn::Trafilatura)] built_in: BuiltIn,
@@ -374,7 +374,7 @@ fn nested_objects_html() -> String {
 /// structures stay linear in `dom_smoothie`'s bottom-up `clean_conditionally`
 /// and iterative `clean_styles` / `is_phrasing_content` passes.
 ///
-/// Covers: story:6-11
+/// Covers: `story:6-11`
 #[rstest]
 #[case::wide_siblings(wide_siblings_html())]
 #[case::sibling_towers(sibling_towers_html())]
@@ -413,7 +413,7 @@ fn wide_sibling_and_nested_container_shapes_extract_in_bounded_time(#[case] html
 /// are dropped, and `clean_styles` strips presentational attributes while
 /// leaving `<svg>` untouched.
 ///
-/// Covers: story:6-11
+/// Covers: `story:6-11`
 #[test]
 fn clean_conditionally_and_clean_styles_preserve_readability_semantics() {
     let html = r#"<!doctype html>
@@ -491,7 +491,7 @@ fn clean_conditionally_and_clean_styles_preserve_readability_semantics() {
 /// words, nested media inside otherwise-empty paragraphs, and single-cell
 /// table rewriting (#4439).
 ///
-/// Covers: story:6-11
+/// Covers: `story:6-11`
 #[test]
 fn inline_short_text_empty_paragraphs_and_phrasing_tables_preserve_semantics() {
     let html = concat!(

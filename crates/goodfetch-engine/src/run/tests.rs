@@ -48,12 +48,8 @@ fn a_refused_key_reads_in_the_form_of_who_set_it(#[case] layer: SettingsLayer, #
 /// state on answers with the filesystem, the folder and a fix that names
 /// the setting to move it with (ADR 0049).
 ///
-/// Covers: story:3-33, error:run_state_filesystem_unsupported
+/// Covers: `story:3-33`, `error:run_state_filesystem_unsupported`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 fn a_start_refused_for_its_folders_filesystem_names_the_setting_that_moves_it() {
     let refused = UnsupportedFolder {
         folder: PathBuf::from("/mnt/bucket/runs/nightly"),

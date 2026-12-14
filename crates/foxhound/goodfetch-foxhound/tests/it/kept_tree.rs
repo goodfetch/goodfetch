@@ -10,10 +10,6 @@
     clippy::disallowed_methods,
     reason = "the engine runs on the test Clock and Entropy (ADR 0059)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::clock::Clock;
@@ -265,8 +261,8 @@ fn crawled(env: &TestEnv, metrics: Metrics, blocking: BlockingPolicy) -> Handled
 /// main-content step's landmarks fallback reads the tree its built-in kept
 /// as handed, with no copy of its own (#2639).
 ///
-/// Covers: story:5-115, operation:locator.wait_for,
-/// operation:locator.wait_for_count, operation:page.formats
+/// Covers: `story:5-115`, `operation:locator.wait_for`,
+/// `operation:locator.wait_for_count`, `operation:page.formats`
 #[test]
 fn a_handlers_calls_read_its_pages_one_tree_untouched() {
     let env = TestEnv::new();
@@ -331,8 +327,8 @@ fn a_handlers_calls_read_its_pages_one_tree_untouched() {
 /// still read it: every call is answered with its result (issue 2673, a
 /// regression from issue 2189).
 ///
-/// Covers: story:5-115, operation:locator.wait_for,
-/// operation:locator.wait_for_count, operation:page.formats
+/// Covers: `story:5-115`, `operation:locator.wait_for`,
+/// `operation:locator.wait_for_count`, `operation:page.formats`
 #[test]
 fn a_tree_kept_on_an_analysis_thread_answers_the_handlers_calls() {
     let env = TestEnv::new();

@@ -7,10 +7,6 @@
 //! Record as JSON, the reason, the request's ID and its URL. A `succeeded`
 //! outcome counts the request's rejections per Dataset, and
 //! `run.rejected_records` reads the table as a cursor with `after`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::TestEnv;
@@ -115,7 +111,7 @@ fn counts(engine: &mut Attached, run_id: &str) -> Vec<Value> {
 /// request's rejections per Dataset, so the counts equal the table's
 /// entries for each request, and a request that kept nothing says so.
 ///
-/// Covers: story:6-270, story:6-269, operation:run.rejected_records, operation:crawl_request.push, error:record_invalid
+/// Covers: `story:6-270`, `story:6-269`, `operation:run.rejected_records`, `operation:crawl_request.push`, `error:record_invalid`
 #[test]
 fn a_record_the_engine_rejects_enters_its_datasets_rejection_table_numbered_with_its_request() {
     let env = TestEnv::new();
@@ -206,7 +202,7 @@ fn a_record_the_engine_rejects_enters_its_datasets_rejection_table_numbered_with
 /// the last entry, as the count is after an erase, never makes it wait: its
 /// page ends at the last committed entry.
 ///
-/// Covers: story:6-270, operation:run.rejected_records, operation:dataset.list
+/// Covers: `story:6-270`, `operation:run.rejected_records`, `operation:dataset.list`
 #[test]
 fn a_read_through_a_number_ends_there_even_while_its_run_is_live() {
     let env = TestEnv::new();
@@ -311,7 +307,7 @@ fn a_read_through_a_number_ends_there_even_while_its_run_is_live() {
 /// rejections enter once; a Dataset the crawl does not declare is refused
 /// with `dataset_unknown`.
 ///
-/// Covers: story:6-270, operation:run.rejected_records, error:dataset_unknown
+/// Covers: `story:6-270`, `operation:run.rejected_records`, `error:dataset_unknown`
 #[test]
 fn the_rejection_table_is_read_after_a_number_and_holds_only_the_committing_attempts_rejections() {
     let env = TestEnv::new();

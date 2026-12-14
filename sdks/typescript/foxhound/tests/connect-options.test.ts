@@ -33,7 +33,6 @@ describe("Foxhound.connect()'s options on an Attached engine", { tags: ["hermeti
     "accepts the program's own Fetch backends and Sinks, each by name",
     { tags: ["attached", "story:11-1008"] },
     async ({ env }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({
         env,
         fetchBackends: { "empty-page": emptyPage },
@@ -54,14 +53,12 @@ describe("Foxhound.connect()'s options on an Attached engine", { tags: ["hermeti
     { tags: ["attached", "story:11-1009", "error:setting_not_applicable"] },
     async ({ env }) => {
       const refused = await failure(
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         Foxhound.connect({
           env,
           // @ts-expect-error a configuration-only key is no key of `connect()`'s settings
           settings: { storage: { lowFree: 1_000 } },
         }),
       );
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const foxhound = await Foxhound.connect({ env });
       const explained = await foxhound.explainSettings(["storage.low_free"]);
       await foxhound.close();

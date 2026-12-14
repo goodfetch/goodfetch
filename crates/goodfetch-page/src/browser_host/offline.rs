@@ -230,10 +230,6 @@ pub(crate) fn browser_host_unreachable(message: impl Into<String>) -> CallError 
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;
@@ -243,7 +239,7 @@ mod tests {
     use super::*;
     use crate::sessions::lifecycle::Suspended;
 
-    /// Covers: story:5-111, error:browser_host_unreachable
+    /// Covers: `story:5-111`, `error:browser_host_unreachable`
     #[test]
     fn browser_host_unreachable_is_unavailable_and_retryable() {
         assert_eq!(BROWSER_HOST_UNREACHABLE.name, "browser_host_unreachable");
@@ -251,7 +247,7 @@ mod tests {
         const { assert!(BROWSER_HOST_UNREACHABLE.retryable) };
     }
 
-    /// Covers: story:5-111, error:browser_host_unreachable
+    /// Covers: `story:5-111`, `error:browser_host_unreachable`
     #[test]
     fn hosted_browser_host_link_loss_open_and_opening_cases() {
         goodfetch_test_support::runtime().block_on(async {
@@ -277,7 +273,7 @@ mod tests {
         });
     }
 
-    /// Covers: story:5-111, error:browser_host_unreachable
+    /// Covers: `story:5-111`, `error:browser_host_unreachable`
     #[test]
     fn personal_browser_host_offline_pause_lease_bound_lent_end_quit_and_reopen_cases() {
         goodfetch_test_support::runtime().block_on(async {

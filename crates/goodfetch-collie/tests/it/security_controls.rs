@@ -6,10 +6,6 @@
 //! off with `setting_locked`, and where nothing locks it the run switches
 //! it off.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests write the Goodfetch home's Operator policy themselves"
 )]
@@ -24,7 +20,7 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 /// `config explain security` lists the seven controls of both Products, each
 /// on by default, and the one the user configuration switched off with that
 /// layer, marked as weakening.
-/// Covers: story:4-74, command:config.explain, setting:security.field_encryption, setting:security.secure_delete, setting:security.resolved_ip_check, setting:security.raw_cdp_egress_proxy, setting:security.browser_sandbox, setting:security.audit_chain, setting:security.redaction
+/// Covers: `story:4-74`, `command:config.explain`, `setting:security.field_encryption`, `setting:security.secure_delete`, `setting:security.resolved_ip_check`, `setting:security.raw_cdp_egress_proxy`, `setting:security.browser_sandbox`, `setting:security.audit_chain`, `setting:security.redaction`
 #[test]
 fn config_explain_security_lists_every_switchable_control_with_the_layer_that_set_it() {
     let env = TestEnv::new();
@@ -133,13 +129,13 @@ fn started_without(env: &TestEnv, control: &str) -> Value {
 /// An Operator policy that locks the switch on refuses the run that
 /// switches it off with `setting_locked`, naming the lock; on a home
 /// whose policy does not lock it, the same run starts (positive control).
-/// Covers: story:4-75, error:setting_locked, command:run.start
+/// Covers: `story:4-75`, `error:setting_locked`, `command:run.start`
 #[rstest]
-/// Covers: setting:security.audit_chain
+/// Covers: `setting:security.audit_chain`
 #[case::audit_chain("audit_chain")]
-/// Covers: story:4-67, setting:security.field_encryption
+/// Covers: `story:4-67`, `setting:security.field_encryption`
 #[case::field_encryption("field_encryption")]
-/// Covers: story:4-67, setting:security.secure_delete
+/// Covers: `story:4-67`, `setting:security.secure_delete`
 #[case::secure_delete("secure_delete")]
 fn an_operator_policy_that_locks_a_switch_refuses_a_run_that_switches_it_off(
     #[case] control: &str,
@@ -167,7 +163,7 @@ fn an_operator_policy_that_locks_a_switch_refuses_a_run_that_switches_it_off(
     );
 }
 
-/// Covers: story:4-76
+/// Covers: `story:4-76`
 #[test]
 fn with_security_redaction_off_secrets_remain_masked_in_call_returns() {
     use goodfetch_protocol::catalog::Product;

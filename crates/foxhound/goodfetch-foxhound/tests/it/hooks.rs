@@ -4,10 +4,6 @@
 //! them, before request and before navigation before the site sees the
 //! request, after response and after navigation once it answered, and page
 //! ready just before the handler.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -35,7 +31,7 @@ const PATH: &str = "/catalog/1";
 /// sent before request and before navigation, answered from after
 /// response on; then the handler, once.
 ///
-/// Covers: story:3-168
+/// Covers: `story:3-168`
 #[test]
 fn a_browser_requests_hooks_run_at_each_stage_in_order_around_its_navigation() {
     let env = TestEnv::new();
@@ -248,7 +244,7 @@ fn assert_no_secret_leaks(canaries: &Canaries, env: &TestEnv, replies: &[Value],
 /// read or overwrite the resolved value, and the value leaks into no reply,
 /// log, Run trace, Dataset or file in the test folder (ADRs 0067, 0092, 0104).
 ///
-/// Covers: story:4-111, setting:secrets.placeholders
+/// Covers: `story:4-111`, `setting:secrets.placeholders`
 #[test]
 fn a_before_request_hook_secret_placeholder_reaches_bound_domain_and_later_hooks_cannot_read_or_overwrite_it()
  {
@@ -346,7 +342,7 @@ fn a_before_request_hook_secret_placeholder_reaches_bound_domain_and_later_hooks
 /// anonymous Label's redirect without the secret both succeed (ADRs 0092,
 /// 0104).
 ///
-/// Covers: story:4-111, error:secret_domain_not_allowed
+/// Covers: `story:4-111`, `error:secret_domain_not_allowed`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -503,7 +499,7 @@ fn sign_api_token_hook(params: &Value) -> Value {
 /// inherits an authenticated Label's placeholder bindings even when both
 /// Labels open pooled browser Sessions concurrently (ADRs 0092 and 0093).
 ///
-/// Covers: story:4-111, setting:secrets.placeholders
+/// Covers: `story:4-111`, `setting:secrets.placeholders`
 #[test]
 fn concurrent_multi_label_browser_sessions_isolate_secrets_placeholders() {
     let env = TestEnv::new();
@@ -605,7 +601,7 @@ fn concurrent_multi_label_browser_sessions_isolate_secrets_placeholders() {
 /// in `secret_headers` fails the attempt with `invalid_params` instead of
 /// silently dropping one key (ADR 0092).
 ///
-/// Covers: story:4-111
+/// Covers: `story:4-111`
 #[test]
 fn single_before_request_hook_duplicate_secret_headers_fails_with_invalid_params() {
     let env = TestEnv::new();
@@ -849,7 +845,7 @@ fn drive_bearer_crawl(
 /// view, reply, log or file on disk, and resolves once per Run (ADRs 0092,
 /// 0104, 0118).
 ///
-/// Covers: story:5-139, setting:secrets.placeholders
+/// Covers: `story:5-139`, `setting:secrets.placeholders`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -981,7 +977,7 @@ fn bearer_placeholder_from_enqueue_and_hook_reaches_api_drops_cross_origin_and_n
 /// raises `secret_domain_not_allowed` without sending a request (ADRs 0033,
 /// 0092, 0104).
 ///
-/// Covers: story:5-139, error:header_forbidden, error:secret_domain_not_allowed
+/// Covers: `story:5-139`, `error:header_forbidden`, `error:secret_domain_not_allowed`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -1541,7 +1537,7 @@ fn assert_route_own_fetch_outcomes(
     );
 }
 
-/// Covers: story:5-140, error:page_value_invalid
+/// Covers: `story:5-140`, `error:page_value_invalid`
 #[test]
 fn route_overrides_on_crawl_own_fetch_follow_hook_rules_while_collie_page_is_unchanged() {
     let env = TestEnv::new();
@@ -1611,7 +1607,7 @@ fn route_overrides_on_crawl_own_fetch_follow_hook_rules_while_collie_page_is_unc
 /// `timeout.hook` receives `$/cancel` and is retried, committing only the
 /// succeeding retry's record.
 ///
-/// Covers: story:3-169
+/// Covers: `story:3-169`
 #[test]
 fn a_before_record_commit_hook_past_its_timeout_cancels_and_retries() {
     let env = TestEnv::new();
@@ -1939,7 +1935,7 @@ fn drive_hook_fail_with_rollback(
 /// and rolls back everything staged by the failed attempt: pushed records,
 /// enqueued URLs, and Key-value store writes.
 ///
-/// Covers: story:3-170, story:3-171
+/// Covers: `story:3-170`, `story:3-171`
 #[test]
 fn a_failed_before_record_commit_hook_rolls_back_staged_writes_and_respects_handler_failed_retry() {
     let env = TestEnv::new();

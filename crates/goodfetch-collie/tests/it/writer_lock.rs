@@ -96,7 +96,7 @@ fn daemon_with_live_run(env: &TestEnv) -> (RuntimeFile, DaemonClient) {
     (found, client)
 }
 
-/// Covers: operation:run.abort
+/// Covers: `operation:run.abort`
 #[test]
 fn an_abort_of_a_run_the_daemon_writes_goes_to_the_daemon_the_run_index_names() {
     let env = TestEnv::new();
@@ -122,7 +122,7 @@ fn an_abort_of_a_run_the_daemon_writes_goes_to_the_daemon_the_run_index_names() 
 
 /// A raw abort an Attached engine forwards to the Daemon that owns the Run
 /// is a line of the Run trace the Daemon writes, marked raw (ADR 0099).
-/// Covers: story:11-181
+/// Covers: `story:11-181`
 #[test]
 fn a_raw_abort_forwarded_to_the_runs_owner_is_a_line_of_its_run_trace() {
     let env = TestEnv::new();
@@ -142,7 +142,7 @@ fn a_raw_abort_forwarded_to_the_runs_owner_is_a_line_of_its_run_trace() {
     );
 }
 
-/// Covers: operation:run.abort
+/// Covers: `operation:run.abort`
 #[test]
 fn a_killed_daemons_stale_row_never_blocks_another_engines_takeover() {
     let env = TestEnv::new();
@@ -167,7 +167,7 @@ fn a_killed_daemons_stale_row_never_blocks_another_engines_takeover() {
     );
 }
 
-/// Covers: command:runs.reindex, format:run-index
+/// Covers: `command:runs.reindex`, `format:run-index`
 #[test]
 fn runs_reindex_rebuilds_the_run_index_keeping_missing_rows_and_erased_ones() {
     let env = TestEnv::new();

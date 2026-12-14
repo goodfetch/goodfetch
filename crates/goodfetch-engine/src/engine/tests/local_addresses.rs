@@ -30,7 +30,7 @@ fn start_and_finish(env: &TestEnv, settings: &Value) -> (Value, Value) {
 }
 
 /// A documentation prefix and address, which no host holds.
-/// Covers: story:4-46, error:local_address_unavailable, setting:egress.local_addresses
+/// Covers: `story:4-46`, `error:local_address_unavailable`, `setting:egress.local_addresses`
 #[rstest]
 #[case::a_prefix_with_no_usable_address(json!("2001:db8:ffff::/64"), "2001:db8:ffff::/64", "prefix_unusable")]
 #[case::an_address_the_host_does_not_hold(json!(["127.0.0.1", "192.0.2.77"]), "192.0.2.77", "not_held")]
@@ -68,7 +68,7 @@ fn local_addresses_that_yield_no_usable_address_refuse_the_run(
     );
 }
 
-/// Covers: story:4-44, story:4-47, setting:egress.local_addresses, setting:egress.rotation_block.ipv4, setting:egress.rotation_block.ipv6
+/// Covers: `story:4-44`, `story:4-47`, `setting:egress.local_addresses`, `setting:egress.rotation_block.ipv4`, `setting:egress.rotation_block.ipv6`
 #[test]
 fn a_run_with_local_addresses_records_them_and_its_block_sizes_in_its_report() {
     let env = TestEnv::new();

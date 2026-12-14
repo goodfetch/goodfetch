@@ -33,7 +33,6 @@ test(
 
     let collie: Collie | undefined;
     try {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
       collie = await Collie.connect({ env: run.env });
       const client = collie;
 

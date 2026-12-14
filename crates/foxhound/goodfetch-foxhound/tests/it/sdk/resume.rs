@@ -7,10 +7,6 @@
 //! with no Record committed twice, and invalid resumes or conflicts arrive
 //! as their typed error codes with details before any work.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "integration tests collect handler counts and tracing events on the real runtime, not under loom"
 )]
@@ -252,7 +248,7 @@ fn resuming_crawl() -> (
     (crawl, first_label, items, first_calls, second_attempt)
 }
 
-/// Covers: story:11-127, story:3-176, story:3-177, operation:crawl.start, operation:run.started_as, operation:run.stop
+/// Covers: `story:11-127`, `story:3-176`, `story:3-177`, `operation:crawl.start`, `operation:run.started_as`, `operation:run.stop`
 #[test]
 fn clean_stop_resumes_without_handler_lost_and_ended_logs_warning() {
     let env = TestEnv::new();
@@ -362,7 +358,7 @@ fn clean_stop_resumes_without_handler_lost_and_ended_logs_warning() {
     );
 }
 
-/// Covers: story:3-176, story:11-127, operation:crawl.start, error:handler_lost
+/// Covers: `story:3-176`, `story:11-127`, `operation:crawl.start`, `error:handler_lost`
 #[test]
 fn crash_in_flight_attempt_counts_handler_lost_against_retry_max() {
     let env = TestEnv::new();
@@ -474,7 +470,7 @@ fn crash_in_flight_attempt_counts_handler_lost_against_retry_max() {
     });
 }
 
-/// Covers: story:3-167, story:3-177, operation:crawl.start, operation:run.start, error:run_in_use, error:run_conflict, error:run_state_unavailable, error:limit_reached
+/// Covers: `story:3-167`, `story:3-177`, `operation:crawl.start`, `operation:run.start`, `error:run_in_use`, `error:run_conflict`, `error:run_state_unavailable`, `error:limit_reached`
 #[test]
 fn start_refuses_in_use_conflict_unavailable_and_limit_reached() {
     let env = TestEnv::new();
@@ -589,7 +585,7 @@ fn start_refuses_in_use_conflict_unavailable_and_limit_reached() {
     });
 }
 
-/// Covers: story:6-272, story:3-172, operation:crawl.start, error:label_unknown, error:dataset_unknown, error:dataset_key_invalid, error:setting_not_applicable
+/// Covers: `story:6-272`, `story:3-172`, `operation:crawl.start`, `error:label_unknown`, `error:dataset_unknown`, `error:dataset_key_invalid`, `error:setting_not_applicable`
 #[test]
 fn resume_validates_labels_datasets_keys_and_fixed_scope_settings() {
     let env = TestEnv::new();

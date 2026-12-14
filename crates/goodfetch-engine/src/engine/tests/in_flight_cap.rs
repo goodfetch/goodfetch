@@ -73,7 +73,7 @@ async fn in_flight_at_the_cap(client: &mut Client) -> Value {
 /// With as many calls in flight as the cap, each waiting for its `$/cancel`,
 /// the `$/cancel` of one is read and its call answers `call_cancelled`.
 ///
-/// Covers: error:call_cancelled
+/// Covers: `error:call_cancelled`
 #[test]
 fn a_cancel_is_honoured_with_as_many_calls_in_flight_as_the_cap() {
     let engine = engine_with(Product::Collie, Some(operations()));
@@ -169,7 +169,7 @@ fn a_call_whose_meta_is_refused_keeps_that_refusal_at_the_cap() {
 /// retryable, naming the cap; the reply to a handler request still reaches
 /// the call that waits for it.
 ///
-/// Covers: error:too_many_calls
+/// Covers: `error:too_many_calls`
 #[test]
 fn a_call_past_the_cap_is_refused_at_once_and_a_reply_still_reaches_its_waiter() {
     let engine = engine_with(Product::Collie, Some(operations()));

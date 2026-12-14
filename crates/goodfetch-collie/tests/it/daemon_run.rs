@@ -9,10 +9,6 @@
     clippy::disallowed_methods,
     reason = "the tests start processes, signal them, and read the Daemon's files and logs themselves; its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -83,7 +79,7 @@ fn run_row(env: &TestEnv, run_id: &str) -> Value {
 /// logs JSON lines to stdout, writes no runtime file and is still serving
 /// long after its idle timeout with no Client connected.
 ///
-/// Covers: story:3-98, command:daemon.run, setting:daemon.address
+/// Covers: `story:3-98`, `command:daemon.run`, `setting:daemon.address`
 #[test]
 fn daemon_run_listens_on_the_configured_address_logs_json_to_stdout_and_never_stops_idle() {
     let env = TestEnv::new();
@@ -120,7 +116,7 @@ fn daemon_run_listens_on_the_configured_address_logs_json_to_stdout_and_never_st
 /// loopback, naming the keys that would let it listen there, and starts
 /// nothing.
 ///
-/// Covers: story:3-98, story:4-25, error:setting_invalid
+/// Covers: `story:3-98`, `story:4-25`, `error:setting_invalid`
 #[test]
 fn daemon_run_refuses_an_address_that_is_not_loopback() {
     let env = TestEnv::new();
@@ -151,7 +147,7 @@ fn daemon_run_refuses_an_address_that_is_not_loopback() {
 /// exits; its next start resumes both runs by their Run IDs, at the
 /// next run epoch, and each finishes.
 ///
-/// Covers: story:3-99, setting:daemon.drain_grace, operation:run.resume
+/// Covers: `story:3-99`, `setting:daemon.drain_grace`, `operation:run.resume`
 #[test]
 fn on_sigterm_daemon_run_checkpoints_each_run_and_its_next_start_resumes_them() {
     let env = TestEnv::new();
@@ -243,7 +239,7 @@ pub(crate) fn form_group_and_lock_redirect_ledger(
 /// redirect* row in `usage-ledger.sqlite`) before announcing readiness on
 /// stdout (`DaemonStatus` under `--json` and `"the foreground Daemon serves"`).
 ///
-/// Covers: story:3-98, command:daemon.run
+/// Covers: `story:3-98`, `command:daemon.run`
 #[test]
 fn daemon_run_announces_readiness_only_after_group_resume_completes() {
     use std::io::{BufRead as _, BufReader};
@@ -440,7 +436,7 @@ mod pid_one {
     /// gives to PID 1 the same way when the browser exits first: this
     /// version pins no browser for Linux yet.
     ///
-    /// Covers: story:3-100
+    /// Covers: `story:3-100`
     #[test]
     fn as_pid_one_of_a_container_daemon_run_reaps_every_orphan() {
         let env = TestEnv::new();

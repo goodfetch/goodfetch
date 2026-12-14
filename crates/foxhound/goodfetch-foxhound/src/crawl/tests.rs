@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::any::Any;
 
 use goodfetch_protocol::foxhound::crawl::HandlerFailedDetails;
@@ -35,7 +30,7 @@ fn editions(key: &str) -> DatasetDeclaration<Edition> {
 /// crawl declares the others alone, a Dataset without a schema keyed by
 /// any field.
 ///
-/// Covers: story:11-1057, error:dataset_duplicate, error:dataset_key_invalid
+/// Covers: `story:11-1057`, `error:dataset_duplicate`, `error:dataset_key_invalid`
 #[test]
 fn a_second_dataset_and_a_key_its_schema_does_not_require_are_refused_as_declared() {
     let mut crawl = Crawl::new();
@@ -113,7 +108,7 @@ fn a_handlers_panic_is_handler_failed_of_the_exception_type_panic() {
 /// raises it itself, so no exercise record of a test that connects can show it (ADR
 /// 0072): this test, which never reaches `rpc`, declares it.
 ///
-/// Covers: error:label_unhandled
+/// Covers: `error:label_unhandled`
 #[test]
 fn a_label_left_unhandled_beside_a_handled_one_refuses_the_start_with_label_unhandled() {
     let mut crawl = Crawl::new();

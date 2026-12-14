@@ -225,7 +225,7 @@ async fn kept_then_finished(client: &mut super::Client, run_id: &str, times: u64
 /// Run ended, its missing folders made, whole, with its size and SHA-256,
 /// and no temporary file left beside it.
 ///
-/// Covers: story:6-17, story:6-18, operation:download.save_as
+/// Covers: `story:6-17`, `story:6-18`, `operation:download.save_as`
 #[test]
 fn a_download_kept_with_its_run_is_saved_whole_after_the_run_ended() {
     let env = TestEnv::new();
@@ -262,7 +262,7 @@ fn a_download_kept_with_its_run_is_saved_whole_after_the_run_ended() {
 /// record, deletes the file those bytes had is kept all the same: the
 /// record never names a file that is gone (deep review 580-8).
 ///
-/// Covers: story:6-17
+/// Covers: `story:6-17`
 #[test]
 fn a_file_kept_beside_a_forget_of_the_same_bytes_is_kept() {
     let env = TestEnv::new();
@@ -287,7 +287,7 @@ fn a_file_kept_beside_a_forget_of_the_same_bytes_is_kept() {
 
 /// A save over a file the path held replaces it.
 ///
-/// Covers: story:6-18, operation:download.save_as
+/// Covers: `story:6-18`, `operation:download.save_as`
 #[test]
 fn a_save_replaces_the_file_the_path_held() {
     let env = TestEnv::new();
@@ -341,15 +341,15 @@ fn a_folder_the_user_cannot_write(folder: &Path) -> PathBuf {
 /// keeps what it held, with no temporary file beside it.
 #[cfg(unix)]
 #[rstest]
-/// Covers: story:6-18, error:path_not_writable
+/// Covers: `story:6-18`, `error:path_not_writable`
 #[case::a_folder_at_the_path(a_folder_at_the_path, "is_a_directory", "EISDIR")]
-/// Covers: story:6-18, error:path_not_writable
+/// Covers: `story:6-18`, `error:path_not_writable`
 #[case::a_file_where_a_folder_should_be(
     a_file_where_a_folder_should_be,
     "not_a_directory",
     "ENOTDIR"
 )]
-/// Covers: story:6-18, error:path_not_writable
+/// Covers: `story:6-18`, `error:path_not_writable`
 #[case::a_folder_the_user_cannot_write(
     a_folder_the_user_cannot_write,
     "permission_denied",
@@ -408,7 +408,7 @@ fn a_path_the_program_cannot_write_raises_path_not_writable_and_keeps_what_it_he
 /// test's (`ci/os-services.sh setup`'s `unshare`), reached through its
 /// `/proc/<pid>/root`.
 ///
-/// Covers: story:6-18, error:file_write_failed
+/// Covers: `story:6-18`, `error:file_write_failed`
 #[cfg(target_os = "linux")]
 #[test]
 fn a_full_filesystem_fails_the_save_with_file_write_failed_and_keeps_the_earlier_file() {
@@ -525,7 +525,7 @@ impl Drop for SmallFilesystem {
 /// credit and one per credit, then answers it was not written; the chunks
 /// are the file.
 ///
-/// Covers: story:6-20, operation:download.save_as
+/// Covers: `story:6-20`, `operation:download.save_as`
 #[test]
 fn a_daemon_writes_no_path_and_sends_the_file_one_chunk_per_credit() {
     let env = TestEnv::new();
@@ -620,7 +620,7 @@ async fn within(client: &mut super::Client) -> Value {
 /// checkpointed on one machine and resumed from that Checkpoint on
 /// another, which never saw the Run's folder.
 ///
-/// Covers: story:6-17, operation:download.save_as, operation:run.resume
+/// Covers: `story:6-17`, `operation:download.save_as`, `operation:run.resume`
 #[test]
 fn a_download_is_saved_whole_after_its_run_resumed_on_another_machine() {
     let (first, second) = (TestEnv::new(), TestEnv::new());
@@ -673,7 +673,7 @@ fn a_download_is_saved_whole_after_its_run_resumed_on_another_machine() {
 /// like any other: after a resume from it on another machine, the resumed
 /// Run checkpoints again and the file is saved, empty.
 ///
-/// Covers: story:6-17, operation:download.save_as, operation:run.checkpoint
+/// Covers: `story:6-17`, `operation:download.save_as`, `operation:run.checkpoint`
 #[test]
 fn an_empty_download_survives_a_checkpoint_and_a_resume_on_another_machine() {
     let (first, second) = (TestEnv::new(), TestEnv::new());
@@ -735,7 +735,7 @@ fn an_empty_download_survives_a_checkpoint_and_a_resume_on_another_machine() {
 /// is written there (ADR 0122). The filesystem crosses `critical` while
 /// the keeping holds the live Run, which the crossing then stops.
 ///
-/// Covers: story:6-17, error:file_write_failed, setting:storage.critical_free
+/// Covers: `story:6-17`, `error:file_write_failed`, `setting:storage.critical_free`
 #[test]
 fn a_file_kept_while_the_run_folder_is_at_critical_fails_and_writes_nothing() {
     let env = TestEnv::new();
@@ -842,9 +842,9 @@ async fn discard_after_keeping(
 /// a Secret canary, are found nowhere in the Goodfetch home, and saving it
 /// raises `run_not_found`, writing nothing.
 #[rstest]
-/// Covers: story:6-22, operation:run.discard
+/// Covers: `story:6-22`, `operation:run.discard`
 #[case::per_run(discarded_per_run)]
-/// Covers: story:6-22, operation:run.discard, setting:run_state.layout
+/// Covers: `story:6-22`, `operation:run.discard`, `setting:run_state.layout`
 #[case::per_install(discarded_per_install)]
 fn a_discarded_runs_downloads_are_gone_from_the_home(#[case] layout: Layout) {
     let env = TestEnv::new();

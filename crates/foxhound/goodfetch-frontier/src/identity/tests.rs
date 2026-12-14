@@ -2,10 +2,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::egress::Policy;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod};
@@ -54,7 +50,7 @@ fn key(text: &str) -> String {
 
 /// Two URLs the key's fixed rules make one request (ADR 0120).
 ///
-/// Covers: story:6-213
+/// Covers: `story:6-213`
 #[rstest]
 #[case::an_encoded_tilde_lowercase_and_the_tilde("http://a.test/%7e", "http://a.test/~")]
 #[case::an_encoded_tilde_uppercase_and_the_tilde("http://a.test/%7E", "http://a.test/~")]
@@ -90,7 +86,7 @@ fn the_key_makes_one_request_of(#[case] one: &str, #[case] other: &str) {
 /// Two URLs the key keeps apart, since RFC 3986 or HTTP says they may
 /// differ, or since only evidence merges them (ADR 0120).
 ///
-/// Covers: story:6-213
+/// Covers: `story:6-213`
 #[rstest]
 #[case::an_encoded_slash_and_a_slash("http://a.test/a%2Fb", "http://a.test/a/b")]
 #[case::a_plus_and_an_encoded_space("http://a.test/?q=a+b", "http://a.test/?q=a%20b")]
@@ -120,7 +116,7 @@ fn the_key_keeps_apart(#[case] one: &str, #[case] other: &str) {
 
 /// The key a URL gets, written out.
 ///
-/// Covers: story:6-213
+/// Covers: `story:6-213`
 #[rstest]
 #[case::every_rule_at_once(
     "http://a.test/%7e/a%2fb;JSessionID=1;v=2?utm_term=x&b=%41&&a=2&a=1#top",
@@ -166,7 +162,7 @@ fn href_like() -> impl Strategy<Value = String> {
 proptest! {
     /// A key is a URL whose key is itself, whatever the `href`.
     ///
-    /// Covers: story:6-213
+    /// Covers: `story:6-213`
     #[test]
     fn the_key_of_a_key_is_itself(href in prop_oneof![any::<String>(), href_like()]) {
         let base = Url::parse("http://a.test/shelf/page?b=2&a=1").unwrap();
@@ -183,7 +179,7 @@ proptest! {
 /// is a duplicate at its chain's end, the key left the first's (ADR 0120's
 /// #832 note, closed at the chain's end).
 ///
-/// Covers: story:6-220
+/// Covers: `story:6-220`
 #[test]
 fn of_two_chains_reaching_one_key_at_once_the_second_to_arrive_is_a_duplicate() {
     let connection = run_file();
@@ -253,7 +249,7 @@ fn of_two_chains_reaching_one_key_at_once_the_second_to_arrive_is_a_duplicate() 
 /// another request included, while one inside it is followed (ADR 0093;
 /// pitfall U15).
 ///
-/// Covers: story:6-224
+/// Covers: `story:6-224`
 #[test]
 fn a_redirect_hop_leaving_the_scope_is_out_of_scope() {
     let connection = run_file();
@@ -349,7 +345,7 @@ fn seeded(connection: &Connection, scope: &Scope, urls: &[&str]) {
 /// off-site hop the policy refuses too stays `out_of_scope`; and a hop to
 /// another spelling of a seed's host is in scope and followed.
 ///
-/// Covers: story:4-95, story:4-97, setting:egress.blocked_domains
+/// Covers: `story:4-95`, `story:4-97`, `setting:egress.blocked_domains`
 #[test]
 fn a_redirect_hop_the_domain_policy_refuses_is_domain_policy_after_the_scope() {
     let connection = run_file();
@@ -413,7 +409,7 @@ fn a_redirect_hop_the_domain_policy_refuses_is_domain_policy_after_the_scope() {
 /// `domain_policy`, an off-site host the policy refuses too staying
 /// `out_of_scope`; one in scope to an allowed host is followed.
 ///
-/// Covers: story:4-97, setting:egress.blocked_domains
+/// Covers: `story:4-97`, `setting:egress.blocked_domains`
 #[test]
 fn a_hook_rewrite_is_judged_by_the_scope_then_the_domain_policy() {
     let connection = run_file();
@@ -493,7 +489,7 @@ fn added_keeping(urls: &[&str], keeps_fragment: bool) -> Vec<bool> {
 /// the other rules still apply: a tracking parameter still splits nothing.
 /// With the setting off, the fragment is dropped and they are one.
 ///
-/// Covers: story:6-221
+/// Covers: `story:6-221`
 #[test]
 fn a_request_keeping_its_fragment_is_one_request_per_fragment() {
     let routes = [

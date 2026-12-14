@@ -5,10 +5,6 @@
 //! key, runs Collie's shipped executable as `daemon run` again, and a
 //! program of theirs, a Client speaking the protocol over TLS, connects
 //! before and after the certificate is renewed in place.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -23,7 +19,7 @@ use crate::tls::{Certificate, hello_over_lines, renew, serving_tls};
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
-/// Covers: story:4-25, command:daemon.run, setting:daemon.tls.cert_file, setting:daemon.tls.key_file
+/// Covers: `story:4-25`, `command:daemon.run`, `setting:daemon.tls.cert_file`, `setting:daemon.tls.key_file`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-040", "cli", Path::new(COLLIE), ResultDocument::journey)

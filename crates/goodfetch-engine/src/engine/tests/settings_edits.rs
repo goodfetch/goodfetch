@@ -14,10 +14,6 @@
     clippy::disallowed_methods,
     reason = "the tests write and read the Goodfetch home's settings files themselves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -100,7 +96,7 @@ async fn read_write_read(mut client: Client, edit: impl FnOnce()) -> [Value; 3] 
 /// of the file kept, and the Audit log receives each key's values before
 /// and after; the policy read again has the written digest and entries.
 ///
-/// Covers: story:12-96, operation:config.policy_read, operation:config.policy_write
+/// Covers: `story:12-96`, `operation:config.policy_read`, `operation:config.policy_write`
 #[test]
 fn a_policy_write_with_the_digest_read_writes_atomically_with_a_diff_in_the_audit_log() {
     let env = TestEnv::new();
@@ -147,7 +143,7 @@ fn a_policy_write_with_the_digest_read_writes_atomically_with_a_diff_in_the_audi
 /// again, and writes nothing: the hand edit stays, and the Audit log
 /// records no write.
 ///
-/// Covers: story:12-96, operation:config.policy_write, error:policy_conflict
+/// Covers: `story:12-96`, `operation:config.policy_write`, `error:policy_conflict`
 #[test]
 fn a_policy_write_with_a_stale_digest_is_a_policy_conflict_and_changes_nothing() {
     let env = TestEnv::new();
@@ -185,7 +181,7 @@ fn a_policy_write_with_a_stale_digest_is_a_policy_conflict_and_changes_nothing()
 /// leaves as it is, so the person is not told nothing was written, and the
 /// Audit log records the one write that was made.
 ///
-/// Covers: story:12-96, operation:config.policy_write
+/// Covers: `story:12-96`, `operation:config.policy_write`
 #[test]
 fn a_policy_write_sent_again_after_it_was_made_answers_as_written() {
     let env = TestEnv::new();
@@ -224,7 +220,7 @@ fn a_policy_write_sent_again_after_it_was_made_answers_as_written() {
 /// value an Operator policy locks is refused with `setting_locked` and
 /// writes nothing.
 ///
-/// Covers: story:12-95, operation:config.user_write, error:setting_locked
+/// Covers: `story:12-95`, `operation:config.user_write`, `error:setting_locked`
 #[test]
 fn a_user_level_value_written_takes_effect_and_a_locked_one_is_refused() {
     let env = TestEnv::new();
@@ -303,7 +299,7 @@ fn a_user_level_value_written_takes_effect_and_a_locked_one_is_refused() {
 /// `config.explain` marks a key only an Operator policy may set as no
 /// user-level value, and a crawl's scope as fixed for a Run's life.
 ///
-/// Covers: story:12-95, operation:config.explain
+/// Covers: `story:12-95`, `operation:config.explain`
 #[test]
 fn config_explain_marks_the_keys_user_configuration_may_hold_and_those_fixed_for_a_run() {
     let env = TestEnv::new();
@@ -347,7 +343,7 @@ fn config_explain_marks_the_keys_user_configuration_may_hold_and_those_fixed_for
 
 /// The person's entries are refused to an SDK, which acts for a program.
 ///
-/// Covers: operation:config.policy_write, error:person_required
+/// Covers: `operation:config.policy_write`, `error:person_required`
 #[test]
 fn a_policy_write_from_an_sdk_is_refused() {
     let env = TestEnv::new();
@@ -380,7 +376,7 @@ fn a_policy_write_from_an_sdk_is_refused() {
 /// the file its answer's digest names, so the next write against that digest
 /// is not stale.
 ///
-/// Covers: operation:config.policy_write
+/// Covers: `operation:config.policy_write`
 #[test]
 fn a_policy_write_with_no_changes_writes_the_file_its_digest_names() {
     let env = TestEnv::new();
@@ -427,7 +423,7 @@ fn a_policy_write_with_no_changes_writes_the_file_its_digest_names() {
 /// and the write answers `internal_error` saying the entry is missing
 /// rather than succeeding unrecorded.
 ///
-/// Covers: operation:config.user_write
+/// Covers: `operation:config.user_write`
 #[test]
 fn a_write_the_audit_log_cannot_record_is_made_and_says_so() {
     let env = TestEnv::new();
@@ -467,7 +463,7 @@ fn a_write_the_audit_log_cannot_record_is_made_and_says_so() {
 /// the second, under the Simulation's inline blocking policy on its one
 /// thread, does not wait on that lock for ever.
 ///
-/// Covers: operation:config.user_write
+/// Covers: `operation:config.user_write`
 #[test]
 fn two_settings_writes_at_once_both_land_and_are_both_recorded() {
     let env = TestEnv::new();
@@ -527,7 +523,7 @@ fn two_settings_writes_at_once_both_land_and_are_both_recorded() {
 /// settings, so that pass prunes the entries recorded before it, the
 /// write's own included (ADR 0140).
 ///
-/// Covers: operation:config.user_write, setting:audit.retention
+/// Covers: `operation:config.user_write`, `setting:audit.retention`
 #[test]
 fn a_retention_written_by_the_engine_is_seen_by_the_next_daily_prune() {
     let env = TestEnv::new();
@@ -632,7 +628,7 @@ fn values_at(text: &str, paths: &[&str]) -> Vec<Value> {
 /// beside the Operator policy between its read and its write of the same
 /// file, waits for that write and keeps it: both changes land.
 #[rstest]
-/// Covers: operation:needs_you.deny_wall_domain
+/// Covers: `operation:needs_you.deny_wall_domain`
 #[case::a_wall_domain_denied(
     OPERATOR_POLICY_FILE,
     POLICY,
@@ -642,7 +638,7 @@ fn values_at(text: &str, paths: &[&str]) -> Vec<Value> {
     ["cap.timeout.run", "settings.wall.denied_domains"],
     [json!(600_000), json!(["walled.test"])],
 )]
-/// Covers: operation:needs_you.allow_consent_domain
+/// Covers: `operation:needs_you.allow_consent_domain`
 #[case::a_consent_domain_allowed(
     USER_CONFIGURATION_FILE,
     CONFIGURATION,
@@ -652,7 +648,7 @@ fn values_at(text: &str, paths: &[&str]) -> Vec<Value> {
     ["settings.timeout.navigation", "settings.consent.domains"],
     [json!(30_000), json!(["example.com"])],
 )]
-/// Covers: operation:config.user_write
+/// Covers: `operation:config.user_write`
 #[case::a_user_level_value_written(
     USER_CONFIGURATION_FILE,
     CONFIGURATION,
@@ -703,7 +699,7 @@ fn a_settings_write_waits_for_a_write_in_flight_and_both_land(
 /// `settings_schema` and refuses invalid values with `setting_invalid` naming
 /// the key without modifying the file (ADR 0033, issue 861).
 ///
-/// Covers: operation:config.policy_write, operation:config.user_write, error:setting_invalid
+/// Covers: `operation:config.policy_write`, `operation:config.user_write`, `error:setting_invalid`
 #[test]
 fn config_writes_validate_installed_plugin_settings_against_schema() {
     let env = TestEnv::new();

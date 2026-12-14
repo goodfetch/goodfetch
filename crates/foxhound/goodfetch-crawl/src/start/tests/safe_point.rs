@@ -18,7 +18,7 @@ fn seeds(urls: &[&str]) -> Value {
         .collect()
 }
 
-/// Covers: story:3-52, setting:timeout.run
+/// Covers: `story:3-52`, `setting:timeout.run`
 #[test]
 fn a_crawl_past_its_run_timeout_admits_nothing_new_and_stops_with_the_stop_reason_timeout() {
     let env = TestEnv::new();
@@ -74,7 +74,7 @@ fn a_crawl_past_its_run_timeout_admits_nothing_new_and_stops_with_the_stop_reaso
 /// The Run waits for its two attempts' leases, 11 s, past its 5 s
 /// timeout, and admits neither work item again.
 ///
-/// Covers: story:3-52
+/// Covers: `story:3-52`
 #[test]
 fn an_attempt_in_flight_at_the_run_timeout_ends_under_its_lease_before_the_run_stops() {
     let env = TestEnv::new();

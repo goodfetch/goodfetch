@@ -107,7 +107,7 @@ fn span(outcomes: &[Value]) -> (String, String) {
     (ended[0].clone(), ended[ended.len() - 1].clone())
 }
 
-/// Covers: story:3-24, row:CO-09, row:compliance-site-owner-politeness
+/// Covers: `story:3-24`, `row:CO-09`, `row:compliance-site-owner-politeness`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-007", "cli", Path::new(FOXHOUND), ResultDocument::journey)

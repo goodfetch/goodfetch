@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 
@@ -98,7 +93,7 @@ fn environment(probed: &Probed) -> Option<SandboxEnvironment> {
 /// runs; a seccomp refusal is a container's default profile, a pod's when
 /// Kubernetes runs it; AppArmor's restriction leaves the decision to each
 /// browser's profile; a platform with no fix switches the sandbox off.
-/// Covers: story:4-86
+/// Covers: `story:4-86`
 #[rstest]
 #[case::a_namespace_made(facts(host(UserNamespace::Created)), "starts", None)]
 #[case::a_namespace_made_even_on_lambda(
@@ -157,7 +152,7 @@ fn the_probe_names_what_refuses_the_sandbox_and_whether_a_fix_exists(
 
 /// A refusal names the environment and its fix, which says how the
 /// Operator policy switches the sandbox off instead.
-/// Covers: story:4-86, error:browser_sandbox_unavailable
+/// Covers: `story:4-86`, `error:browser_sandbox_unavailable`
 #[test]
 fn a_refusal_is_browser_sandbox_unavailable_naming_the_environment_and_its_fix() {
     let probed = judge(&Facts {
@@ -196,7 +191,7 @@ fn a_refusal_is_browser_sandbox_unavailable_naming_the_environment_and_its_fix()
 /// at 0, still refuses the launch with the probe's error, so the browser
 /// never starts without the sandbox it was asked for: its fix says how to
 /// find what refuses the namespace or to switch the sandbox off.
-/// Covers: story:4-86, error:browser_sandbox_unavailable
+/// Covers: `story:4-86`, `error:browser_sandbox_unavailable`
 #[test]
 fn an_unknown_refusal_refuses_the_launch_with_the_probes_error() {
     let probed = judge(&facts(host(UserNamespace::Refused(EPERM))));
@@ -223,7 +218,7 @@ fn an_unknown_refusal_refuses_the_launch_with_the_probes_error() {
 /// `browser_sandbox_unavailable` when `security.browser_sandbox` resolves
 /// to `true` (for example, locked on in Operator policy), naming the
 /// platform in its message and fix.
-/// Covers: story:4-86, error:browser_sandbox_unavailable
+/// Covers: `story:4-86`, `error:browser_sandbox_unavailable`
 #[rstest]
 #[case::lambda(NoSandboxPlatform::AwsLambda, "AWS Lambda")]
 #[case::fargate(NoSandboxPlatform::Fargate, "AWS Fargate")]
@@ -265,7 +260,7 @@ fn a_no_sandbox_platform_refuses_a_sandboxed_launch_naming_the_platform(
 
 /// On a platform with no fix, the host's default switches the sandbox off;
 /// elsewhere the catalog's stays.
-/// Covers: story:4-86, setting:security.browser_sandbox
+/// Covers: `story:4-86`, `setting:security.browser_sandbox`
 #[rstest]
 #[case::lambda(Probed::NoSandbox(NoSandboxPlatform::AwsLambda), json!(false))]
 #[case::eks_on_fargate(Probed::NoSandbox(NoSandboxPlatform::EksFargate), json!(false))]
@@ -283,7 +278,7 @@ fn a_platform_with_no_sandbox_switches_it_off_by_default(
 /// The labels AppArmor gives a browser: its own profile lifts the
 /// restriction; unconfined, or stacked with `unprivileged_userns`, it is
 /// held.
-/// Covers: story:4-86
+/// Covers: `story:4-86`
 #[rstest]
 #[case::unconfined("unconfined\n", true)]
 #[case::its_own_profile("goodfetch-chrome-for-testing (unconfined)\n", false)]
@@ -303,7 +298,7 @@ fn a_browser_unconfined_or_stacked_with_the_restriction_is_held(
 /// Each platform with no fix is known by the variable it sets, EKS on
 /// Fargate by the profile its pod's label names, which the downward API
 /// leaves empty on any other node.
-/// Covers: story:4-86
+/// Covers: `story:4-86`
 #[cfg(target_os = "linux")]
 #[rstest]
 #[case::lambda("AWS_LAMBDA_FUNCTION_NAME", "shop", Some(NoSandboxPlatform::AwsLambda))]

@@ -7,7 +7,6 @@
 // `getByTestId`, piercing open shadow roots) and an ordered chain of steps
 // (`filter`, `and`, `or`, `first`, `last`, `nth`, nested `locator`) in one
 // synchronous DOM pass.
-/* oxlint-disable unicorn/consistent-function-scoping -- composed as one function expression by Rust */
 // oxlint-disable-next-line no-unused-vars -- composed into engine page scripts by Rust
 function resolveLocator(scope, selector, steps, shown, by, testIdAttribute) {
   const testIdAttr = testIdAttribute || "data-testid";

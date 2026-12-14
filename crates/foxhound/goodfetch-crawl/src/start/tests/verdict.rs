@@ -61,7 +61,7 @@ fn reasons(report: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// Covers: story:11-128
+/// Covers: `story:11-128`
 #[test]
 fn a_crawl_with_block_classification_off_needs_review_naming_the_key() {
     let report = finished_with(
@@ -86,7 +86,7 @@ fn a_crawl_with_block_classification_off_needs_review_naming_the_key() {
     );
 }
 
-/// Covers: story:11-128
+/// Covers: `story:11-128`
 #[test]
 fn a_crawl_with_only_provenance_off_is_verified_with_the_key_in_weakened() {
     let report = finished_with("unlogged", &json!({ "provenance": { "log": false } }));
@@ -102,7 +102,7 @@ fn a_crawl_with_only_provenance_off_is_verified_with_the_key_in_weakened() {
     );
 }
 
-/// Covers: story:11-128
+/// Covers: `story:11-128`
 #[test]
 fn a_crawl_with_nothing_switched_off_is_verified_with_no_reason() {
     let report = finished_with("checked", &json!({}));
@@ -122,7 +122,7 @@ fn a_crawl_with_nothing_switched_off_is_verified_with_no_reason() {
 /// Block classification switched off: the Run returns to `running`, and
 /// its next end gives the Verdict anew, `needs_review` naming the key.
 ///
-/// Covers: story:11-128, story:6-306, operation:run.retry_failed
+/// Covers: `story:11-128`, `story:6-306`, `operation:run.retry_failed`
 #[test]
 fn a_retried_crawl_is_given_its_verdict_anew_when_it_ends_again() {
     let env = TestEnv::new();
@@ -303,7 +303,7 @@ fn an_unwritten_crawl_with_nothing_switched_off_does_not_claim_verified() {
 /// pages unchecked, lists `session.page_check` in `weakened`, and ends
 /// `needs_review` with a reason naming `session.page_check`.
 ///
-/// Covers: story:11-128, setting:session.page_check
+/// Covers: `story:11-128`, `setting:session.page_check`
 #[test]
 fn a_crawl_with_page_check_off_delivers_unchecked_and_needs_review_naming_the_key() {
     let report = finished_with(
@@ -333,7 +333,7 @@ fn a_crawl_with_page_check_off_delivers_unchecked_and_needs_review_naming_the_ke
 /// Issue 3107: combining `off: true` with `login_page` or `expected_page` on
 /// `session.page_check` is refused as `setting_invalid`.
 ///
-/// Covers: setting:session.page_check
+/// Covers: `setting:session.page_check`
 #[test]
 fn page_check_off_cannot_be_combined_with_matchers() {
     let env = TestEnv::new();

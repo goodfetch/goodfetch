@@ -7,10 +7,6 @@
     clippy::disallowed_methods,
     reason = "tests read run files and trace files on disk, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::point_in_time;
 use std::cell::Cell;
@@ -61,7 +57,7 @@ fn pushed(data: &Value) -> Vec<RecordData> {
 /// status and when it was read checks against it, while one missing a
 /// format asked for, or holding one not asked for, is refused.
 ///
-/// Covers: story:6-304
+/// Covers: `story:6-304`
 #[test]
 fn the_pages_schema_is_generated_from_the_formats_request_and_a_pages_record_holds_to_it() {
     let extraction = extraction(json!({ "formats": { "markdown": true, "links": true } }));
@@ -124,7 +120,7 @@ fn the_pages_schema_is_generated_from_the_formats_request_and_a_pages_record_hol
 /// The start declares the Label `page` and the Dataset `pages`, and
 /// refuses a Dataset of the program's own with `invalid_params`.
 ///
-/// Covers: story:6-304
+/// Covers: `story:6-304`
 #[test]
 fn the_start_declares_page_and_pages_and_refuses_a_dataset_of_its_own() {
     let extraction = extraction(json!({ "formats": { "markdown": true } }));
@@ -168,7 +164,7 @@ fn the_start_declares_page_and_pages_and_refuses_a_dataset_of_its_own() {
 /// request seeds, every entry given the Label `page`; the other modes
 /// add none.
 ///
-/// Covers: story:6-304
+/// Covers: `story:6-304`
 #[test]
 fn follow_sitemap_seeds_each_seed_sites_robots_txt_once() {
     let seeds: Vec<Seed> = serde_json::from_value(json!([
@@ -202,7 +198,7 @@ fn follow_sitemap_seeds_each_seed_sites_robots_txt_once() {
 /// to it, while one missing a field, or holding a text where a number is
 /// typed, is refused.
 ///
-/// Covers: story:6-304
+/// Covers: `story:6-304`
 #[test]
 fn the_pages_schema_holds_each_fields_type() {
     let extraction = extraction(json!({
@@ -279,7 +275,7 @@ fn the_pages_schema_holds_each_fields_type() {
 /// property, `status` or `fetched_at` takes, and a field the engine could
 /// never read.
 ///
-/// Covers: story:6-304
+/// Covers: `story:6-304`
 #[rstest::rstest]
 #[case::a_formats_property(json!({ "url": { "locator": { "kind": "css", "selector": "a" } } }))]
 #[case::status(json!({ "status": { "locator": { "kind": "css", "selector": "p" } } }))]
@@ -332,7 +328,7 @@ fn two_starts_of_one_extraction_build_the_dataset_pages_once() {
 /// its fields' values in the order its extraction declared them, which
 /// need not be alphabetical (issue 2394).
 ///
-/// Covers: story:6-304
+/// Covers: `story:6-304`
 #[test]
 fn a_pages_record_holds_its_formats_then_its_fields_in_the_order_declared() {
     let extraction: CrawlExtraction = serde_json::from_str(
@@ -377,7 +373,7 @@ fn a_pages_record_holds_its_formats_then_its_fields_in_the_order_declared() {
 /// neither, leaves only what it brought: the resumed Run reads what its
 /// last start declared.
 ///
-/// Covers: story:11-1069
+/// Covers: `story:11-1069`
 #[test]
 fn a_run_file_keeps_the_code_free_crawl_its_last_start_brought() {
     let connection = Connection::open_in_memory().unwrap();
@@ -426,7 +422,7 @@ fn merged(start: Value) -> Result<CrawlStartParams, &'static str> {
 /// the start's value whole, and a key only the declaration sets takes the
 /// declaration's; its seeds follow the start's.
 ///
-/// Covers: story:11-1069
+/// Covers: `story:11-1069`
 #[test]
 fn a_declaration_lies_beneath_its_start() {
     let params = merged(json!({
@@ -464,7 +460,7 @@ fn a_declaration_lies_beneath_its_start() {
 /// one field name read two ways across one Label's extracts; the same
 /// field read alike in two extracts is one field.
 ///
-/// Covers: story:11-1069
+/// Covers: `story:11-1069`
 #[rstest::rstest]
 #[case::a_setting_a_recipe_never_sets(
     json!({ "proxy": { "country": "US" } }),
@@ -684,7 +680,7 @@ fn run_declared_crawl(
 /// `CodeFree::reads_formats`, and `LabelHandling::demand` omit Record-only
 /// fields and Markdown formats while preserving `follow` link selectors (#4887).
 ///
-/// Covers: setting:dataset.records
+/// Covers: `setting:dataset.records`
 #[test]
 fn code_free_omits_fields_and_formats_when_records_are_off_while_preserving_follow_links() {
     use goodfetch_counted_work::CountedWork;
@@ -777,7 +773,7 @@ fn code_free_omits_fields_and_formats_when_records_are_off_while_preserving_foll
 /// warnings, Audit events, Verdict, and independent `provenance.log` and
 /// `fetch.block_classification` behavior (#4887).
 ///
-/// Covers: setting:dataset.records, setting:provenance.log, setting:fetch.block_classification
+/// Covers: `setting:dataset.records`, `setting:provenance.log`, `setting:fetch.block_classification`
 #[test]
 fn records_and_provenance_controls_skip_discarded_work_independently() {
     let both_on = run_declared_crawl("both-on", true, true, true);
@@ -1055,7 +1051,7 @@ async fn check_undeclared_datasets_refused(
 /// from its untouched-page demand while preserving `follow` selectors, Page
 /// checks, and Dataset name validation (#4887).
 ///
-/// Covers: setting:dataset.records, setting:session.page_check
+/// Covers: `setting:dataset.records`, `setting:session.page_check`
 #[test]
 fn declared_crawl_with_records_off_skips_fields_while_preserving_follow_page_check_and_dataset_checks()
  {
@@ -1203,7 +1199,7 @@ fn continuous_revisit_start_params() -> Value {
 /// `frontier.learning: false` skips discarded Markdown/fields while preserving
 /// Revisit signature checks (`revisit.change_check: "signature"`) (#4887).
 ///
-/// Covers: setting:dataset.records, setting:revisit.change_check
+/// Covers: `setting:dataset.records`, `setting:revisit.change_check`
 #[test]
 fn continuous_code_free_crawl_with_records_off_and_learning_off_preserves_revisit_signatures() {
     let env = TestEnv::new();

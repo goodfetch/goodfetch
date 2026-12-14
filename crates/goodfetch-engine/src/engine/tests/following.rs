@@ -27,7 +27,7 @@ fn settled(progress: &Value) -> Value {
 /// progress at once, with its writer, its run epoch, the time of its last
 /// Checkpoint, its Human pauses and its program's message.
 ///
-/// Covers: story:3-161, operation:run.progress
+/// Covers: `story:3-161`, `operation:run.progress`
 #[test]
 fn the_first_progress_value_comes_at_once_with_the_writer_epoch_checkpoint_pauses_and_message() {
     let (checkpoint, progress) = attached(&engine(Product::Collie), |mut client| async move {
@@ -90,7 +90,7 @@ async fn set_messages(client: &mut Client, first_id: i64, run_id: &str, messages
 /// A reader that asks after the value it last read gets the latest one:
 /// the changes since are coalesced into it.
 ///
-/// Covers: story:3-161, story:3-8, operation:run.progress
+/// Covers: `story:3-161`, `story:3-8`, `operation:run.progress`
 #[test]
 fn a_later_progress_value_is_the_latest_after_a_change_coalescing_those_between() {
     let (first, later) = attached(&engine(Product::Collie), |mut client| async move {
@@ -121,7 +121,7 @@ fn a_later_progress_value_is_the_latest_after_a_change_coalescing_those_between(
 /// A reader waiting after the last value it read gets the Run's end: the
 /// sequence's last value, which says how the Run ended.
 ///
-/// Covers: story:3-161, operation:run.progress
+/// Covers: `story:3-161`, `operation:run.progress`
 #[test]
 fn the_last_progress_value_says_how_the_run_ended() {
     let last = attached(&engine(Product::Collie), |mut client| async move {
@@ -172,7 +172,7 @@ fn the_last_progress_value_says_how_the_run_ended() {
 /// A value read from committed state once the Run ended comes after every
 /// value a reader read while the engine worked it: positions only go up.
 ///
-/// Covers: story:3-161, operation:run.progress
+/// Covers: `story:3-161`, `operation:run.progress`
 #[test]
 fn a_value_read_after_the_run_ended_comes_after_those_read_while_it_ran() {
     let (live, ended) = attached(&engine(Product::Collie), |mut client| async move {

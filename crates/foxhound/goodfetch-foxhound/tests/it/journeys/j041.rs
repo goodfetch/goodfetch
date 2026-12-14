@@ -47,7 +47,7 @@ fn found_in(records: &Value) -> Vec<(String, u64)> {
     found
 }
 
-/// Covers: story:12-209, story:12-210, command:record.search, command:dataset.query
+/// Covers: `story:12-209`, `story:12-210`, `command:record.search`, `command:dataset.query`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-041", "cli", Path::new(FOXHOUND), ResultDocument::journey)

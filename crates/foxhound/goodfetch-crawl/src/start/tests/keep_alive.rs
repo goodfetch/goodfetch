@@ -39,7 +39,7 @@ async fn idle_for(duration: Duration) {
 /// Once drained and idle, the Run is still live in the engine, so a start
 /// under its Run ID fails with `run_in_use` (ADR 0102's start table).
 ///
-/// Covers: story:3-128, setting:crawl.keep_alive
+/// Covers: `story:3-128`, `setting:crawl.keep_alive`
 #[test]
 fn a_keep_alive_crawl_stays_running_once_drained_until_run_finish_lets_it_end() {
     let env = TestEnv::new();
@@ -86,7 +86,7 @@ fn a_keep_alive_crawl_stays_running_once_drained_until_run_finish_lets_it_end() 
 /// `crawl.serve` waits for the Run's end without letting it finish, so
 /// only the `timeout.run` of a minute ends the idle crawl.
 ///
-/// Covers: story:3-128, setting:crawl.keep_alive, setting:timeout.run
+/// Covers: `story:3-128`, `setting:crawl.keep_alive`, `setting:timeout.run`
 #[test]
 fn a_keep_alive_crawls_idle_time_counts_toward_its_run_timeout() {
     let env = TestEnv::new();
@@ -118,7 +118,7 @@ fn a_keep_alive_crawls_idle_time_counts_toward_its_run_timeout() {
     );
 }
 
-/// Covers: story:3-128, operation:run.abort
+/// Covers: `story:3-128`, `operation:run.abort`
 #[test]
 fn an_idle_keep_alive_crawl_aborted_stops_incomplete() {
     let env = TestEnv::new();

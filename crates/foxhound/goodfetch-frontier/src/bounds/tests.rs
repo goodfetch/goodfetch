@@ -1,10 +1,6 @@
 //! The caps on a URL's shape as a pure function of the URL and the caps
 //! (spec #581's Testing Decisions: pure rules in process), against ADR
 //! 0120's table and TESTING.md's URL identity cases.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::foxhound::frontier::NotAddedReason;
 use proptest::prelude::*;
@@ -36,7 +32,7 @@ fn url_of_length(length: usize) -> String {
 /// The built-in caps refuse what ADR 0120's table says, by the name of the
 /// setting past which a URL is, and admit what stays within them.
 ///
-/// Covers: story:6-228, setting:crawl.max_url_length, setting:crawl.max_path_segments, setting:crawl.max_segment_repeats
+/// Covers: `story:6-228`, `setting:crawl.max_url_length`, `setting:crawl.max_path_segments`, `setting:crawl.max_segment_repeats`
 #[rstest]
 #[case::the_longest_url(&url_of_length(2_083), None)]
 #[case::one_character_longer(&url_of_length(2_084), Some(NotAddedReason::MaxUrlLength))]
@@ -75,7 +71,7 @@ fn the_built_in_caps_refuse_a_url_past_one(
 /// Each cap set to `null` admits the URL it refused, and a cap set lower
 /// refuses what the built-in one admits.
 ///
-/// Covers: story:6-228, setting:crawl.max_url_length, setting:crawl.max_path_segments, setting:crawl.max_segment_repeats
+/// Covers: `story:6-228`, `setting:crawl.max_url_length`, `setting:crawl.max_path_segments`, `setting:crawl.max_segment_repeats`
 #[test]
 fn a_cap_set_to_null_admits_its_url_and_one_set_lower_refuses_more() {
     let long = Url::parse(&url_of_length(3_000)).unwrap();
@@ -140,7 +136,7 @@ proptest! {
     /// `crawl.max_segment_repeats` refuses exactly the paths in which a
     /// segment, or a run of them, appears more than the cap back to back.
     ///
-    /// Covers: story:6-228, setting:crawl.max_segment_repeats
+    /// Covers: `story:6-228`, `setting:crawl.max_segment_repeats`
     #[test]
     fn the_repeat_cap_refuses_a_run_past_it_and_nothing_else(
         segments in prop::collection::vec(prop::sample::select(vec!["a", "b", "c"]), 0..12),

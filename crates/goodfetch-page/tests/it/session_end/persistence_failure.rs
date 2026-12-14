@@ -20,10 +20,6 @@
     reason = "test code, where STYLE.md allows unwrap"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::too_many_lines,
     reason = "each integration test drives one multi-step JSON-RPC scenario end to end"
 )]
@@ -388,7 +384,7 @@ fn read_provenance_entries(home: &Path, run_id: &str) -> Vec<Value> {
         .collect()
 }
 
-/// Covers: error:session_persistence_failed
+/// Covers: `error:session_persistence_failed`
 #[test]
 fn post_input_capture_failure_reports_non_retryable_without_repeating_action() {
     let _env = TestEnv::new();
@@ -542,7 +538,7 @@ fn post_input_capture_failure_reports_non_retryable_without_repeating_action() {
     );
 }
 
-/// Covers: error:session_persistence_failed
+/// Covers: `error:session_persistence_failed`
 #[test]
 fn post_input_storage_failure_reports_non_retryable_and_distinguishes_durable_from_observed() {
     let _env = TestEnv::new();
@@ -703,7 +699,7 @@ fn post_input_storage_failure_reports_non_retryable_and_distinguishes_durable_fr
     );
 }
 
-/// Covers: error:session_persistence_failed
+/// Covers: `error:session_persistence_failed`
 #[test]
 fn post_input_encryption_failure_reports_non_retryable_without_repeating_action() {
     let _env = TestEnv::new();
@@ -867,7 +863,7 @@ fn post_input_encryption_failure_reports_non_retryable_without_repeating_action(
     );
 }
 
-/// Covers: error:session_persistence_failed
+/// Covers: `error:session_persistence_failed`
 #[test]
 fn consent_scope_restart_loss_withholds_unsafe_save_and_retains_saved_identity() {
     let _env = TestEnv::new();
@@ -1118,7 +1114,7 @@ fn consent_scope_restart_loss_withholds_unsafe_save_and_retains_saved_identity()
     }
 }
 
-/// Covers: error:session_persistence_failed, error:session_not_savable, error:domain_not_allowed
+/// Covers: `error:session_persistence_failed`, `error:session_not_savable`, `error:domain_not_allowed`
 #[test]
 fn failed_explicit_save_retains_previous_saved_identity_and_keeps_pre_input_refusals_distinct() {
     let _env = TestEnv::new();
@@ -1350,7 +1346,7 @@ fn failed_explicit_save_retains_previous_saved_identity_and_keeps_pre_input_refu
     }
 }
 
-/// Covers: error:session_persistence_failed
+/// Covers: `error:session_persistence_failed`
 #[test]
 fn multi_session_consent_audit_loss_is_isolated_to_accepting_session_across_restart() {
     let _env = TestEnv::new();
@@ -1532,7 +1528,7 @@ fn multi_session_consent_audit_loss_is_isolated_to_accepting_session_across_rest
     });
 }
 
-/// Covers: error:session_persistence_failed
+/// Covers: `error:session_persistence_failed`
 #[test]
 fn post_input_local_storage_capture_failure_reports_non_retryable_capture_stage() {
     let _env = TestEnv::new();
@@ -1611,7 +1607,7 @@ fn post_input_local_storage_capture_failure_reports_non_retryable_capture_stage(
     });
 }
 
-/// Covers: error:session_persistence_failed
+/// Covers: `error:session_persistence_failed`
 #[test]
 fn unconfirmed_recovery_survives_restart_without_session_calls_when_closed_and_after_save_identity_storage_failure()
  {
@@ -1952,7 +1948,7 @@ fn unconfirmed_recovery_survives_restart_without_session_calls_when_closed_and_a
     }
 }
 
-/// Covers: error:session_persistence_failed
+/// Covers: `error:session_persistence_failed`
 #[test]
 fn consent_on_wall_ask_sqlite_source_failure_reports_session_persistence_failed() {
     use std::time::Duration;
@@ -2194,7 +2190,7 @@ fn consent_on_wall_ask_sqlite_source_failure_reports_session_persistence_failed(
     });
 }
 
-/// Covers: error:session_persistence_failed
+/// Covers: `error:session_persistence_failed`
 ///
 /// Transient `capture_origin_local_storage(A)` failure after `A -> B` must keep
 /// `A` in `pending_departed` so the next persist on `B`, an `A -> B -> C` chain,

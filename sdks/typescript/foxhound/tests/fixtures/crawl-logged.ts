@@ -68,7 +68,6 @@ const pressedSettings: CrawlSettings = {
 
 const runId = "ts-logs-crawl";
 
-// oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
 const foxhound = await Foxhound.connect({ env, logger, settings: siteSettings });
 try {
   // 1. Start with pressed-harder settings and stop mid-crawl so we can resume.

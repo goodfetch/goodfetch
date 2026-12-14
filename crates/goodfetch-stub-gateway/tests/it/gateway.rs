@@ -12,10 +12,6 @@
     clippy::disallowed_methods,
     reason = "a synchronous test writes the gateway's token file and polls its ready file"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -276,7 +272,7 @@ fn wait_for(ready: &Path) -> Value {
     panic!("the gateway wrote no ready file at {}", ready.display());
 }
 
-/// Covers: story:12-232
+/// Covers: `story:12-232`
 #[test]
 fn serves_no_file() {
     let env = TestEnv::new();
@@ -299,7 +295,7 @@ fn serves_no_file() {
 /// Foxhound's engine refuses a crawl key on a Run that is not a crawl with
 /// `setting_not_applicable`, where Collie's would answer `not_in_product`.
 ///
-/// Covers: story:12-232, error:setting_not_applicable
+/// Covers: `story:12-232`, `error:setting_not_applicable`
 #[test]
 fn a_foxhound_programs_run_setting_a_crawl_key_starts_on_foxhounds_engine() {
     let env = TestEnv::new();
@@ -318,7 +314,7 @@ fn a_foxhound_programs_run_setting_a_crawl_key_starts_on_foxhounds_engine() {
     );
 }
 
-/// Covers: story:12-232
+/// Covers: `story:12-232`
 #[test]
 fn run_list_answers_every_run_its_index_holds_on_either_engine() {
     let env = TestEnv::new();
@@ -385,7 +381,7 @@ fn a_program_signs_in_with_the_token_its_hello_presents(
 /// starts the run once and answers the other that it runs it already,
 /// `run_in_use`.
 ///
-/// Covers: story:12-232
+/// Covers: `story:12-232`
 #[test]
 fn two_starts_of_one_new_run_id_at_once_start_one_run() {
     let env = TestEnv::new();

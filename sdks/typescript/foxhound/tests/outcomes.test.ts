@@ -95,7 +95,6 @@ describe(
           crawl: { handler: { concurrency: 1 }, retry },
         };
 
-        // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
         const foxhound = await Foxhound.connect({ env });
         try {
           const run = await foxhound.startCrawl(crawl, {

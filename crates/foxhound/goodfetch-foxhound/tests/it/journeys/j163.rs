@@ -5,10 +5,6 @@
 //! `failed_requests()`, re-admits them with `retry_failed()` once the incident
 //! clears, verifies the ended Run returns to `running` and finishes with every
 //! Record once, and confirms a second `retry_failed()` returns 0.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -84,7 +80,7 @@ fn settings_for(proving_ground: &ProvingGround, retry_max: u64) -> Settings {
         .set(crawl_settings::retry::MAX, retry_max)
 }
 
-/// Covers: story:11-1079, operation:run.failed_requests, operation:run.retry_failed, operation:run.outcomes
+/// Covers: `story:11-1079`, `operation:run.failed_requests`, `operation:run.retry_failed`, `operation:run.outcomes`
 #[test]
 #[expect(
     clippy::too_many_lines,

@@ -10,10 +10,6 @@
     clippy::disallowed_methods,
     reason = "the tests read the private endpoint's token file and the run file themselves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -228,7 +224,7 @@ fn records(env: &TestEnv, run_id: &str) -> Vec<String> {
         .collect()
 }
 
-/// Covers: story:3-17, operation:crawl.serve, operation:crawl.start
+/// Covers: `story:3-17`, `operation:crawl.serve`, `operation:crawl.start`
 #[test]
 fn a_handler_process_on_the_private_endpoint_leases_work_items_from_the_same_run() {
     let env = TestEnv::new();
@@ -273,7 +269,7 @@ fn a_handler_process_on_the_private_endpoint_leases_work_items_from_the_same_run
     );
 }
 
-/// Covers: story:3-16, error:client_gone
+/// Covers: `story:3-16`, `error:client_gone`
 #[test]
 fn a_handler_process_whose_connection_ends_leaves_its_attempt_client_gone_retried_on_another() {
     let env = TestEnv::new();
@@ -319,7 +315,7 @@ fn a_handler_process_whose_connection_ends_leaves_its_attempt_client_gone_retrie
     );
 }
 
-/// Covers: operation:crawl.serve, error:run_not_found
+/// Covers: `operation:crawl.serve`, `error:run_not_found`
 #[test]
 fn crawl_serve_of_a_run_the_engine_runs_no_crawl_of_answers_run_not_found() {
     let env = TestEnv::new();

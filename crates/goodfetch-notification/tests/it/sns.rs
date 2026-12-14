@@ -78,7 +78,7 @@ fn error(code: &str) -> String {
 /// the channel's region: its message the `full` Notification payload, its
 /// link without credentials, under the title as its subject, and no
 /// deduplication ID for a standard topic.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn a_notification_is_one_signed_publish() {
     let (server, posted) = stand_in(200, &[("content-type", "text/xml")], PUBLISHED);
@@ -122,7 +122,7 @@ fn a_notification_is_one_signed_publish() {
 /// To a FIFO topic the event ID goes as the deduplication ID and the Run's
 /// ID as the message group, the same on the driver's next attempt, so SNS
 /// publishes a retried event once.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn a_fifo_topic_gets_the_event_id_on_every_attempt() {
     let (server, posted) = stand_in(200, &[("content-type", "text/xml")], PUBLISHED);
@@ -155,7 +155,7 @@ fn a_fifo_topic_gets_the_event_id_on_every_attempt() {
 
 /// A title holding a line break, longer than SNS's subject takes, is one
 /// line cut under 100 characters.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn a_long_title_is_one_line_under_100_characters() {
     let (server, posted) = stand_in(200, &[], PUBLISHED);
@@ -177,7 +177,7 @@ fn a_long_title_is_one_line_under_100_characters() {
 
 /// A region or topic ARN the channel cannot use, or an endpoint the egress
 /// policy refuses, fails the configuration rather than each delivery.
-/// Covers: setting:notifications.channels, setting:egress.no_private_endpoints
+/// Covers: `setting:notifications.channels`, `setting:egress.no_private_endpoints`
 #[rstest]
 #[case::empty_region(TOPIC, "", HTTP_ENDPOINT, json!({}), ApiUnusable::Region)]
 #[case::upper_case_region(TOPIC, "EU-WEST-1", HTTP_ENDPOINT, json!({}), ApiUnusable::Region)]
@@ -217,7 +217,7 @@ fn an_unusable_channel_fails_the_configuration(
 
 /// An SNS endpoint exceeding `MAX_AWS_ENDPOINT_LEN` / `http::uri::MAX_LEN` is
 /// refused at construction so `aws_signing` can never panic.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_overlong_sns_endpoint_fails_the_configuration() {
     let clock = Clock::system();
@@ -240,7 +240,7 @@ fn an_overlong_sns_endpoint_fails_the_configuration() {
 /// code SNS names in its XML or by its status, maps to its failure,
 /// retried or not, with the wait a `Retry-After` asks for; an answer it
 /// does not know is `unrecognized` and retried.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::authorization_error(403, &[], &error("AuthorizationError"), ("unauthorized", false, None))]
 #[case::invalid_security(403, &[], &error("InvalidSecurity"), ("unauthorized", false, None))]
@@ -294,7 +294,7 @@ fn each_sns_answer_maps_to_its_failure(
 
 /// An access key no HTTP header may carry is never sent: `unauthorized`,
 /// not retried.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_unsignable_access_key_is_unauthorized() {
     let (server, posted) = stand_in(200, &[], PUBLISHED);

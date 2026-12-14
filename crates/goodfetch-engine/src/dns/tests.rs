@@ -2,10 +2,6 @@
 //! suite opens no socket): the `resolve` mapping before any lookup, a
 //! Session behind a proxy, and the names a resolver answers itself. Lookups
 //! from a name server are `tests/it`'s `dns` module.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -35,7 +31,7 @@ fn lookup(dns: &Dns, name: &str, route: Route) -> Result<Resolution, LookupError
 /// `localhost` is a name both resolvers answer themselves, so a mapping
 /// that wins over it applied before either resolver ran.
 ///
-/// Covers: story:3-134
+/// Covers: `story:3-134`
 #[rstest]
 #[case::direct(Route::Direct)]
 #[case::from_a_local_address(Route::LocalAddress)]
@@ -53,7 +49,7 @@ fn a_mapped_name_resolves_to_its_mapped_addresses_before_any_lookup(#[case] rout
     );
 }
 
-/// Covers: story:3-134
+/// Covers: `story:3-134`
 #[rstest]
 #[case::upper_case("Staging.Proving.TEST")]
 #[case::trailing_dot("staging.proving.test.")]
@@ -73,7 +69,7 @@ fn a_mapping_matches_a_name_whatever_its_case_or_trailing_dot(#[case] name: &str
 
 /// ADR 0059: the proxy resolves the name, so the mapping does not reach it.
 ///
-/// Covers: story:3-134
+/// Covers: `story:3-134`
 #[test]
 fn a_session_behind_a_proxy_hands_even_a_mapped_name_to_the_proxy() {
     let dns = dns(HostMapping::new([("staging.proving.test", vec![PINNED])]));
@@ -125,7 +121,7 @@ fn a_direct_lookup_on_linux_asks_the_engines_own_resolver() {
 
 /// The Error code a Client sees, with the resolver that found nothing.
 ///
-/// Covers: error:name_not_resolved
+/// Covers: `error:name_not_resolved`
 #[test]
 fn a_name_not_resolved_answers_with_name_not_resolved() {
     let failure = LookupError::NameNotResolved {
@@ -138,7 +134,7 @@ fn a_name_not_resolved_answers_with_name_not_resolved() {
     insta::assert_debug_snapshot!(error);
 }
 
-/// Covers: error:name_lookup_failed
+/// Covers: `error:name_lookup_failed`
 #[test]
 fn a_lookup_its_name_servers_failed_answers_with_name_lookup_failed() {
     let failure = LookupError::LookupFailed {

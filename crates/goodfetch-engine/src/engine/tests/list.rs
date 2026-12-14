@@ -170,7 +170,7 @@ fn listed(params: Value) -> Vec<String> {
 /// Each filter narrows the rows to those it names, newest first; missing
 /// and erased rows are kept, and Watch runs are left out unless asked for.
 ///
-/// Covers: story:12-12, story:12-13, operation:run.list
+/// Covers: `story:12-12`, `story:12-13`, `operation:run.list`
 #[rstest]
 #[case::no_filter_newest_first_without_watch_runs(json!({}), &["f-erased", "e-missing", "d-crawl", "b-target", "a-live"])]
 #[case::watch_runs_asked_for(json!({ "watch_runs": true }), &["f-erased", "e-missing", "d-crawl", "b-target", "c-watch", "a-live"])]
@@ -197,7 +197,7 @@ fn run_list_filters_the_run_index_in_the_engine(#[case] params: Value, #[case] e
 /// Each sort key orders the rows, ties in Run ID order; a value a Run does
 /// not have yet sorts after every other in ascending order.
 ///
-/// Covers: story:12-12, operation:run.list
+/// Covers: `story:12-12`, `operation:run.list`
 #[rstest]
 #[case::run_id(json!({ "sort": "run_id", "order": "ascending" }), &["a-live", "b-target", "d-crawl", "e-missing", "f-erased"])]
 #[case::started_at_ascending(json!({ "order": "ascending" }), &["a-live", "b-target", "d-crawl", "e-missing", "f-erased"])]

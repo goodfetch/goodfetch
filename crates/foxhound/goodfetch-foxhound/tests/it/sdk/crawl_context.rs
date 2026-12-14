@@ -10,14 +10,10 @@
 //!   Run without opening a second Run.
 //! - `ctx.response()` holds status, headers as received, the redirect chain
 //!   with refresh hops marked, and body; `text()` agrees with `page.content()`
-//!   on the Proving ground's Latin-1, Shift_JIS and UTF-16 BOM pages, and
+//!   on the Proving ground's Latin-1, `Shift_JIS` and UTF-16 BOM pages, and
 //!   `json()` decodes UTF-8 JSON (including a UTF-8 BOM).
 //! - Protocol-count snapshot for a document-tier request through the SDK with
 //!   `records()` read (ADR 0071).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 #![expect(
     clippy::disallowed_types,
     reason = "integration tests record handler observations and wire frames across async tasks"
@@ -225,7 +221,7 @@ fn run_book_crawl_on(
 /// `ctx.response().text()` on `http` and `browser` with identical Records,
 /// reporting each tier as an open string and keeping all calls in one Run.
 ///
-/// Covers: story:11-1026, story:11-1027, operation:page.content, command:page.content, operation:response.body
+/// Covers: `story:11-1026`, `story:11-1027`, `operation:page.content`, `command:page.content`, `operation:response.body`
 #[test]
 fn same_handler_reads_book_title_on_http_and_browser_with_identical_records_and_one_run() {
     let (http_records, http_tiers, http_runs) = run_book_crawl_on(fetch::Tier::Http, "ctx-http");
@@ -354,9 +350,9 @@ fn build_response_observer_crawl(
 
 /// `ctx.response()` exposes status, received headers, redirect chains with
 /// refresh hops marked, and bodies whose `text()` agrees with `page.content()`
-/// on Latin-1, Shift_JIS and UTF-16 BOM pages while `json()` decodes UTF-8.
+/// on Latin-1, `Shift_JIS` and UTF-16 BOM pages while `json()` decodes UTF-8.
 ///
-/// Covers: story:11-1029, operation:page.content, operation:response.body
+/// Covers: `story:11-1029`, `operation:page.content`, `operation:response.body`
 #[test]
 fn response_exposes_status_headers_redirect_chain_encodings_and_utf8_json() {
     let env = TestEnv::new();
@@ -673,7 +669,7 @@ pub(super) fn start_unix_daemon_tap(
 /// `ctx.response().text()`, pushes a Record, and reads it back with
 /// `run.records()`.
 ///
-/// Covers: story:11-1026, story:11-1027
+/// Covers: `story:11-1026`, `story:11-1027`
 #[cfg(unix)]
 #[test]
 fn protocol_counts_for_document_tier_request_and_records_read() {
@@ -758,7 +754,7 @@ fn protocol_counts_for_document_tier_request_and_records_read() {
 /// (Area 6's ADR 0119 answer), returning its bytes and leaving `page` with no
 /// document until navigating back to HTML.
 ///
-/// Covers: story:11-1030, setting:crawl.content_types, error:response_not_document, operation:page.content, operation:response.body, operation:page.goto
+/// Covers: `story:11-1030`, `setting:crawl.content_types`, `error:response_not_document`, `operation:page.content`, `operation:response.body`, `operation:page.goto`
 #[rstest::rstest]
 #[case::http(fetch::Tier::Http, FetchTier::Http)]
 #[case::auto(fetch::Tier::Auto, FetchTier::Http)]
@@ -983,7 +979,7 @@ fn content_types_pdf_reads_bytes_skips_others_and_fails_document_calls(
 /// and a Label without `fetch.kept_responses.urls` fails `responses_not_kept`
 /// with `{ label }` and a `fix` naming `fetch.kept_responses.urls`.
 ///
-/// Covers: story:11-1031, setting:fetch.kept_responses.urls, error:responses_not_kept, operation:crawl_request.kept_response, operation:crawl_request.kept_responses, operation:response.body
+/// Covers: `story:11-1031`, `setting:fetch.kept_responses.urls`, `error:responses_not_kept`, `operation:crawl_request.kept_response`, `operation:crawl_request.kept_responses`, `operation:response.body`
 #[test]
 fn kept_responses_reads_page_json_and_refuses_label_without_urls() {
     let env = TestEnv::new();
@@ -1132,7 +1128,7 @@ struct AttemptItem {
 /// (`details.reason`), and `retry_requested` draws on `crawl.retry.max` (2) before
 /// ending `failed` (ADR 0093, ADR 0109; ticket #1477).
 ///
-/// Covers: story:11-1033, story:11-1034
+/// Covers: `story:11-1033`, `story:11-1034`
 #[expect(
     clippy::too_many_lines,
     reason = "exercises skip, retry, stale context across attempts and verifies committed records and outcomes in one live crawl"
@@ -1403,7 +1399,7 @@ fn attempt_endings_skip_retry_and_stale_context_discard_staged_outputs() {
 /// only under `crawl.retry.handler_failed`, and a Goodfetch `Error` it returns
 /// keeps its own code and retryable flag (ADRs 0079, 0093, 0109; ticket #1477).
 ///
-/// Covers: story:11-1035
+/// Covers: `story:11-1035`
 #[expect(
     clippy::too_many_lines,
     reason = "runs live crawls with crawl.retry.handler_failed off and on for plain errors and retryable/non-retryable GoodfetchErrors"
@@ -1658,7 +1654,7 @@ type LatePushError = Arc<Mutex<Option<(String, Option<String>)>>>;
 /// `lease_lost`, its staged Records discarded), and the retried attempt's commit
 /// is the one that counts (#217's case through `CrawlContext`; ticket #1477).
 ///
-/// Covers: story:11-1033, story:11-1035
+/// Covers: `story:11-1033`, `story:11-1035`
 #[expect(
     clippy::too_many_lines,
     reason = "runs a live timeout-and-retry crawl verifying staged record discard, late push refusal, and winning retry commit"
@@ -1812,7 +1808,7 @@ fn handler_past_timeout_ends_attempt_and_retried_commit_counts() {
 ///   `response_unavailable` with `status: null` and the same `retry_after`
 ///   (and `fix` naming `politeness.retry_after.max`).
 ///
-/// Covers: story:11-1036, story:11-1037
+/// Covers: `story:11-1036`, `story:11-1037`
 #[test]
 fn status_rules_redirects_truncated_and_bad_encoding_reach_handler_honestly() {
     use std::time::SystemTime;
@@ -2483,7 +2479,7 @@ fn assert_crawl_context_page_doc_rule() {
 ///   `robots_txt`;
 /// - Navigating to the exact same URL from a Collie program is never refused.
 ///
-/// Covers: story:11-1038
+/// Covers: `story:11-1038`
 #[test]
 fn handler_site_preferences_refusal_escapes_to_skipped_while_collie_is_not_refused() {
     let env = TestEnv::new();
@@ -2643,7 +2639,7 @@ async fn handle_lent_attempt(
 /// - Calls on the lent page stop once the attempt's lease ends;
 /// - A discarded attempt's Usage (`requests`) is counted in the Run report.
 ///
-/// Covers: story:11-1039
+/// Covers: `story:11-1039`
 #[test]
 fn lent_page_in_handler_stays_gated_stops_at_lease_and_discarded_usage_counts() {
     let env = TestEnv::new();
@@ -2737,7 +2733,7 @@ fn lent_page_in_handler_stays_gated_stops_at_lease_and_discarded_usage_counts() 
 /// `CrawlContext.page`'s doc comment opens with its navigation rule in every
 /// SDK (ADRs 0080, 0093, 0102 and 0117; #1479).
 ///
-/// Covers: story:11-1040
+/// Covers: `story:11-1040`
 #[test]
 fn permit_wait_is_not_counted_against_timeouts_and_progress_names_wait_and_setting() {
     let env = TestEnv::new();

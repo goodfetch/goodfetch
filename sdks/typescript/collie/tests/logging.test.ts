@@ -24,7 +24,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/log-level-follows-the-logger.json");
         const { logger, logged } = capturingLogger("debug");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         await (await collie.start({ runId: "first" })).finish();
@@ -46,7 +45,6 @@ describe(
       async ({ testEnv }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/log-level-refused.json");
         const { logger, logged } = capturingLogger("debug");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
 
         logger.level = "warn";
@@ -72,7 +70,6 @@ describe(
           "connect/engine-logs-reach-the-logger.json",
         );
         const { logger, logged } = capturingLogger("trace");
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
         await collie.close();
 

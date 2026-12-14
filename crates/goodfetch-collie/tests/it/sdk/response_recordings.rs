@@ -31,11 +31,7 @@ use super::options;
 const SEED: u64 = 1291;
 
 /// The `response-recordings-live` client conformance case, linked mode.
-/// Covers: story:11-158, story:11-159, story:11-160, story:11-161, story:11-162, operation:recording.save_as
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `story:11-158`, `story:11-159`, `story:11-160`, `story:11-161`, `story:11-162`, `operation:recording.save_as`
 #[expect(
     clippy::disallowed_methods,
     reason = "test fixture setup and file assertions in an integration test"

@@ -64,7 +64,7 @@ fn recorded(path: &std::path::Path) -> i64 {
         .unwrap()
 }
 
-/// Covers: story:6-243, setting:site_preferences.max_crawl_delay
+/// Covers: `story:6-243`, `setting:site_preferences.max_crawl_delay`
 #[tokio::test(start_paused = true)]
 async fn a_runs_crawl_delay_reaches_the_file_once_a_copy_of_its_robots_txt() {
     let env = TestEnv::new();
@@ -96,7 +96,7 @@ async fn a_runs_crawl_delay_reaches_the_file_once_a_copy_of_its_robots_txt() {
 /// the other's newer ask in place, and once it reads a newer copy, even
 /// one asking what it recorded before, the file holds that copy's ask.
 ///
-/// Covers: story:6-243
+/// Covers: `story:6-243`
 #[tokio::test(start_paused = true)]
 async fn a_newer_copy_a_run_reads_is_recorded_even_when_it_asks_what_the_run_recorded_before() {
     let env = TestEnv::new();
@@ -124,7 +124,7 @@ async fn a_newer_copy_a_run_reads_is_recorded_even_when_it_asks_what_the_run_rec
 /// no Run's own, even when it asks none and changes nothing: its
 /// transaction counts on `E6.origin_transactions` (#1899).
 ///
-/// Covers: story:6-243
+/// Covers: `story:6-243`
 #[tokio::test(start_paused = true)]
 async fn a_crawl_delay_read_that_changes_nothing_counts_as_a_sites_ask() {
     let env = TestEnv::new();

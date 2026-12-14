@@ -9,10 +9,6 @@
     reason = "integration test opens its own WebSocket to the lending endpoint (ADR 0060)"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::too_many_lines,
     reason = "end-to-end lending proof exercises command classes, interception, secrets, trace, and re-apply together"
 )]
@@ -117,7 +113,7 @@ pub(crate) fn attach_lent_page_session(ws: &mut WebSocket<TcpStream>, id_base: u
     attached["result"]["sessionId"].as_str().unwrap().to_owned()
 }
 
-/// Covers: story:5-105, operation:page.lend, operation:cdp_endpoint.close, error:session_reserved, error:secret_input_refused
+/// Covers: `story:5-105`, `operation:page.lend`, `operation:cdp_endpoint.close`, `error:session_reserved`, `error:secret_input_refused`
 #[test]
 fn lent_page_command_table_interception_cleanup_and_provenance() {
     let env = TestEnv::new();
@@ -554,7 +550,7 @@ fn lent_page_command_table_interception_cleanup_and_provenance() {
     engine.finish();
 }
 
-/// Covers: story:5-104, operation:page.lend
+/// Covers: `story:5-104`, `operation:page.lend`
 #[test]
 fn lent_page_listener_passes_endpoint_table() {
     let env = TestEnv::new();
@@ -610,7 +606,7 @@ fn lent_page_listener_passes_endpoint_table() {
 /// A `stealth` (`basic`) Lent page keeps its Identity profile after a library
 /// attaches, mutates overrides, and detaches, with re-apply running before the
 /// next engine action and recorded in Provenance (ADR 0089; ticket #921).
-/// Covers: story:8-101, setting:browser.access_mode, setting:stealth.fingerprint_method, setting:stealth.allow_runtime, operation:page.lend
+/// Covers: `story:8-101`, `setting:browser.access_mode`, `setting:stealth.fingerprint_method`, `setting:stealth.allow_runtime`, `operation:page.lend`
 #[test]
 fn stealth_basic_lent_page_keeps_identity_and_records_reapply_in_provenance() {
     let env = TestEnv::new();

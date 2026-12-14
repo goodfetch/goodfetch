@@ -4,8 +4,11 @@
 # blocks of at least 15 lines and 100 tokens that match token for token, and
 # ci/copies.json lists the copies `main` held when the check came, each by a
 # fingerprint of its text, which survives a moved line. The check fails on a
-# copy the list does not hold, naming both sides, and on a listed copy the
-# tree no longer holds, so the list only shrinks.
+# copy the list does not hold, naming both sides; a listed copy the tree no
+# longer holds prints a shrink note and passes (never blocking CI), while
+# `xtask floor-guard` enforces a merge-base non-growth ratchet on
+# `ci/copies.json` (removals silent; additions/growth require a
+# `Quality-change: ci/copies.json: <reason>` trailer).
 #
 #   ci/copies.sh            the check
 #   ci/copies.sh --shrink   removes from the list the copies that are gone
@@ -14,9 +17,9 @@
 # A copy a decision asks for is not listed: it sits between
 # `// jscpd:ignore-start` and `// jscpd:ignore-end`, under a comment that
 # names the decision, where a review reads it. A marker with no comment on
-# the line above it is refused. The list and this script are files of the
-# gate (TESTING.md, Floor): a commit that edits either carries a
-# `Quality-change` trailer naming it.
+# the line above it is refused. This script is a file of the gate (TESTING.md,
+# Floor / `ci/protected-files.toml`), and `ci/copies.json` is enforced by
+# `xtask floor-guard`'s merge-base non-growth ratchet.
 #
 # Left out: generated code, tests, benches, fixtures, the test-support and
 # conformance crates, and the two Rust SDK crates, whose façades mirror each
@@ -104,7 +107,6 @@ if [[ -n $unlisted ]]; then
   failed=1
 fi
 if [[ $gone != 0 ]]; then
-  echo "error[copies] $gone of the copies in $list are gone from the tree: run \`just copies-shrink\` and commit the list with a \`Quality-change: $list: <what removed the copy>\` trailer" >&2
-  failed=1
+  echo "note[copies] $gone of the copies in $list are gone from the tree; run \`just copies-shrink\` to tighten the baseline (pure shrink requires no Quality-change trailer)" >&2
 fi
 exit "$failed"

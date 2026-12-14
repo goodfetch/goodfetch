@@ -1252,6 +1252,7 @@ fn protected_files_manifest_is_complete_and_every_listed_path_exists() {
     }
 
     for excluded in [
+        "ci/copies.json",
         "ci/quality-register.toml",
         "ci/deslop-please.sh",
         "ci/deslop-please.allow",
@@ -1381,6 +1382,70 @@ fn deleted_test_prefix_and_bulk_manifest_trailers_are_scoped_to_deleted_tests() 
             .contains(&finding("deleted-test", "tests/bulk_a.rs")),
         "{}",
         refused.stdout
+    );
+}
+
+/// Merge-base non-growth ratchet for `ci/copies.json`: pure shrinks (removals
+/// or count decreases) pass silently without a `Quality-change` trailer, while
+/// additions or count increases require `Quality-change: ci/copies.json: ...`
+/// and malformed/deleted baselines fail unconditionally.
+#[test]
+fn copies_baseline_shrink_is_silent_while_growth_and_malformed_json_are_flagged() {
+    let base_json = r#"{"version": 1, "fingerprints": {"aaaa": 2, "bbbb": 1}}"#;
+    let shrunk_json = r#"{"version": 1, "fingerprints": {"aaaa": 1}}"#;
+    let grown_new_key = r#"{"version": 1, "fingerprints": {"aaaa": 2, "bbbb": 1, "cccc": 1}}"#;
+    let grown_count = r#"{"version": 1, "fingerprints": {"aaaa": 3, "bbbb": 1}}"#;
+
+    // 1. Pure shrink (removed key + decremented count) passes with NO trailer.
+    let (workspace, base) = workspace_with_real_floor_bullet(&[("ci/copies.json", base_json)]);
+    workspace.write("ci/copies.json", shrunk_json.as_bytes());
+    assert_clean(&guard(
+        &workspace,
+        &base,
+        "refactor: shrink copies baseline",
+    ));
+
+    // 2. Adding a new fingerprint fails without a trailer and passes with one.
+    for grown in [grown_new_key, grown_count] {
+        let (workspace, base) = workspace_with_real_floor_bullet(&[("ci/copies.json", base_json)]);
+        workspace.write("ci/copies.json", grown.as_bytes());
+        let rejected = guard(&workspace, &base, "feat: add duplicate");
+        assert_eq!(rejected.code, 1, "{}", rejected.stdout);
+        assert_eq!(
+            rejected.findings(),
+            vec![finding("copies-baseline-grown", "ci/copies.json")],
+            "{}",
+            rejected.stdout
+        );
+
+        let (workspace, base) = workspace_with_real_floor_bullet(&[("ci/copies.json", base_json)]);
+        workspace.write("ci/copies.json", grown.as_bytes());
+        let accepted = guard(
+            &workspace,
+            &base,
+            "feat: approved copy\n\nQuality-change: ci/copies.json: temporary baseline during migration",
+        );
+        assert_clean(&accepted);
+        assert_eq!(
+            accepted.notes(),
+            vec![finding("quality-change", "ci/copies.json")]
+        );
+    }
+
+    // 3. Malformed JSON fails unconditionally even with a trailer.
+    let (workspace, base) = workspace_with_real_floor_bullet(&[("ci/copies.json", base_json)]);
+    workspace.write("ci/copies.json", b"{ not json");
+    let invalid = guard(
+        &workspace,
+        &base,
+        "fix: corrupt baseline\n\nQuality-change: ci/copies.json: attempt bypass",
+    );
+    assert_eq!(invalid.code, 1, "{}", invalid.stdout);
+    assert_eq!(
+        invalid.findings(),
+        vec![finding("copies-baseline-invalid", "ci/copies.json")],
+        "{}",
+        invalid.stdout
     );
 }
 

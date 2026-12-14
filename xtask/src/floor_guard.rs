@@ -17,7 +17,7 @@ pub(crate) mod moves;
 /// Quality register and Floor text-section readers for `xtask floor-guard`.
 pub(crate) mod register;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -29,6 +29,89 @@ use crate::known_failures;
 use crate::quarantine;
 use crate::register::{MANIFEST, TESTING_FILE};
 use register::{PROTECTED_FILES_MANIFEST, ProtectedFiles};
+
+/// The copy-check baseline file governed by a merge-base non-growth ratchet
+/// (removals/decrements silent; additions/increments require a `Quality-change`
+/// trailer).
+const COPIES_BASELINE: &str = "ci/copies.json";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopiesBaseline {
+    version: u32,
+    fingerprints: BTreeMap<String, u64>,
+}
+
+struct CopiesRatchet {
+    added: Vec<Finding>,
+    invalid: Vec<Finding>,
+}
+
+fn check_copies_diff(base: Option<&str>, head: Option<&str>) -> CopiesRatchet {
+    let mut ratchet = CopiesRatchet {
+        added: Vec::new(),
+        invalid: Vec::new(),
+    };
+    let Some(head_text) = head else {
+        if base.is_some() {
+            ratchet.invalid.push(Finding::new(
+                "copies-baseline-invalid",
+                COPIES_BASELINE,
+                format!("{COPIES_BASELINE} was removed; shrink it rather than deleting it"),
+            ));
+        }
+        return ratchet;
+    };
+    let head_parsed: CopiesBaseline = match serde_json::from_str(head_text) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            ratchet.invalid.push(Finding::new(
+                "copies-baseline-invalid",
+                COPIES_BASELINE,
+                format!("invalid JSON in {COPIES_BASELINE}: {err}"),
+            ));
+            return ratchet;
+        }
+    };
+    if head_parsed.version != 1 {
+        ratchet.invalid.push(Finding::new(
+            "copies-baseline-invalid",
+            COPIES_BASELINE,
+            format!(
+                "unsupported {COPIES_BASELINE} version {} (expected 1)",
+                head_parsed.version
+            ),
+        ));
+        return ratchet;
+    }
+    let base_fingerprints = match base {
+        Some(base_text) => match serde_json::from_str::<CopiesBaseline>(base_text) {
+            Ok(parsed) => parsed.fingerprints,
+            Err(_) => BTreeMap::new(),
+        },
+        None => BTreeMap::new(),
+    };
+    let grown: Vec<String> = head_parsed
+        .fingerprints
+        .iter()
+        .filter_map(|(fp, &head_count)| {
+            let base_count = base_fingerprints.get(fp).copied().unwrap_or(0);
+            (head_count > base_count).then(|| format!("{fp} ({base_count} -> {head_count})"))
+        })
+        .collect();
+    if !grown.is_empty() {
+        ratchet.added.push(Finding::new(
+            "copies-baseline-grown",
+            COPIES_BASELINE,
+            format!(
+                "{} copy baseline entry(s) added or increased ({}); pure shrinks are silent, while growth requires a `Quality-change: {COPIES_BASELINE}: <reason>` trailer",
+                grown.len(),
+                grown.join(", ")
+            ),
+        ));
+    }
+    ratchet
+}
 
 /// Prefix for a `Quality-change: manifest:<path>: <reason>` trailer naming a
 /// typed TOML bulk-deletion manifest committed at `head`.
@@ -259,6 +342,33 @@ impl Trailers {
     }
 }
 
+/// Validates `head`'s typed protected-files manifest fail-closed and loads the
+/// merge base's protected-files list (falling back to the legacy `TESTING.md`
+/// Floor bullet only for transition merge bases predating
+/// `ci/protected-files.toml`).
+fn load_protected_files(
+    root: &Path,
+    merge_base: &str,
+    head: &str,
+    base_sections: Option<&register::TestingSections>,
+) -> Result<Option<ProtectedFiles>> {
+    let head_protected_text = file_at(root, head, PROTECTED_FILES_MANIFEST)?
+        .ok_or_else(|| anyhow!("{head} has no {PROTECTED_FILES_MANIFEST}"))?;
+    let _head_protected = ProtectedFiles::parse(&head_protected_text)
+        .with_context(|| format!("reading {head}'s {PROTECTED_FILES_MANIFEST}"))?;
+    match file_at(root, merge_base, PROTECTED_FILES_MANIFEST)? {
+        Some(toml_text) => Ok(Some(ProtectedFiles::parse(&toml_text).with_context(
+            || format!("reading {merge_base}'s {PROTECTED_FILES_MANIFEST}"),
+        )?)),
+        None => match base_sections {
+            Some(sections) => Ok(Some(sections.legacy_gate_files().with_context(|| {
+                format!("reading {merge_base}'s legacy gate-files bullet in {TESTING_FILE}")
+            })?)),
+            None => Ok(None),
+        },
+    }
+}
+
 pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
     let merge_base = git(root, &["merge-base", base, head])?.trim().to_owned();
     let head_testing = file_at(root, head, TESTING_FILE)?
@@ -271,28 +381,7 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
             .with_context(|| format!("reading {merge_base}'s {TESTING_FILE} register sections"))?,
         None => None,
     };
-
-    // Fail closed on `head`'s typed protected-files manifest so the manifest
-    // cannot be deleted, emptied, or corrupted without failing the guard.
-    let head_protected_text = file_at(root, head, PROTECTED_FILES_MANIFEST)?
-        .ok_or_else(|| anyhow!("{head} has no {PROTECTED_FILES_MANIFEST}"))?;
-    let _head_protected = ProtectedFiles::parse(&head_protected_text)
-        .with_context(|| format!("reading {head}'s {PROTECTED_FILES_MANIFEST}"))?;
-    // At the merge base, read `ci/protected-files.toml` when present; fall
-    // back to the legacy `TESTING.md` Floor bullet (still failing closed when
-    // missing/empty) only for transition merge bases predating the manifest.
-    let base_protected = match file_at(root, &merge_base, PROTECTED_FILES_MANIFEST)? {
-        Some(toml_text) => Some(
-            ProtectedFiles::parse(&toml_text)
-                .with_context(|| format!("reading {merge_base}'s {PROTECTED_FILES_MANIFEST}"))?,
-        ),
-        None => match &base_sections {
-            Some(sections) => Some(sections.legacy_gate_files().with_context(|| {
-                format!("reading {merge_base}'s legacy gate-files bullet in {TESTING_FILE}")
-            })?),
-            None => None,
-        },
-    };
+    let base_protected = load_protected_files(root, &merge_base, head, base_sections.as_ref())?;
 
     let head_manifest_text =
         file_at(root, head, MANIFEST)?.ok_or_else(|| anyhow!("{head} has no {MANIFEST}"))?;
@@ -364,11 +453,17 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
         quarantine::check_diff(base_quarantine.as_deref(), head_quarantine.as_deref());
     lowered.extend(quarantine_ratchet.added);
 
+    let base_copies = file_at(root, &merge_base, COPIES_BASELINE)?;
+    let head_copies = file_at(root, head, COPIES_BASELINE)?;
+    let copies_ratchet = check_copies_diff(base_copies.as_deref(), head_copies.as_deref());
+    lowered.extend(copies_ratchet.added);
+
     let trailers = Trailers::read_at(root, &format!("{merge_base}..{head}"), head)?;
     let (accepted, refused) = trailers.judge(lowered);
     let mut findings = trailers.invalid;
     findings.extend(ratchet.invalid);
     findings.extend(quarantine_ratchet.invalid);
+    findings.extend(copies_ratchet.invalid);
     findings.extend(refused);
     check::note(&accepted);
     Ok(check::report(&findings))

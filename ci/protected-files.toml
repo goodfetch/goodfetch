@@ -9,7 +9,6 @@ paths = [
   ".config/nextest.toml",
   ".githooks/pre-commit",
   ".githooks/pre-push",
-  "ci/copies.json",
   "ci/copies.sh",
   "ci/fuzz-nightly.sh",
   "ci/gate-build-env.sh",

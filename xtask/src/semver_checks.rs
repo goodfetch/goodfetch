@@ -516,11 +516,6 @@ fn item_key_with_scopes(crate_name: &str, raw: &str, scopes: Option<&SpanScopes>
     }
 }
 
-#[cfg(test)]
-fn item_key(crate_name: &str, raw: &str) -> String {
-    item_key_with_scopes(crate_name, raw, None)
-}
-
 fn contains_crate_qualified_path(text: &str, crate_ident: &str) -> bool {
     let needle = format!("{crate_ident}::");
     let mut start = 0;
@@ -587,14 +582,16 @@ fn strip_source_spans(raw: &str) -> (String, Vec<ExtractedSpan>) {
 
 /// Consumes one or more `<path>:<line>` spans starting at the beginning of
 /// `input` (supporting single spans, comma-separated spans, `and`-separated
-/// spans, and bracketed `[a:1, b:2]` lists from `multiple_spans`). Returns the
-/// number of bytes consumed and the extracted spans, or `None` if `input` does
-/// not start with a source span.
+/// spans, and bracketed `[a:1, b:2]` or `[ a:1 , b:2 ]` lists from
+/// `multiple_spans`). Allows optional ASCII whitespace after `[`, around
+/// `,`/`and`, and before `]`. Returns the number of bytes consumed and the
+/// extracted spans, or `None` if `input` does not start with a source span.
 fn consume_span_list(input: &str, previously: bool) -> Option<(usize, Vec<ExtractedSpan>)> {
-    let mut pos = 0;
-    let bracketed = input.starts_with('[');
+    let mut pos = skip_ascii_ws(input);
+    let bracketed = input[pos..].starts_with('[');
     if bracketed {
         pos += 1;
+        pos += skip_ascii_ws(&input[pos..]);
     }
     let mut spans = Vec::new();
     let (first_len, first_span) = parse_leading_span(&input[pos..], previously)?;
@@ -603,13 +600,7 @@ fn consume_span_list(input: &str, previously: bool) -> Option<(usize, Vec<Extrac
 
     loop {
         let rem = &input[pos..];
-        let sep_len = if rem.starts_with(", and ") {
-            6
-        } else if rem.starts_with(", ") {
-            2
-        } else if rem.starts_with(" and ") {
-            5
-        } else {
+        let Some(sep_len) = consume_span_separator(rem) else {
             break;
         };
         if let Some((next_len, next_span)) = parse_leading_span(&rem[sep_len..], previously) {
@@ -621,12 +612,44 @@ fn consume_span_list(input: &str, previously: bool) -> Option<(usize, Vec<Extrac
     }
 
     if bracketed {
+        pos += skip_ascii_ws(&input[pos..]);
         if !input[pos..].starts_with(']') {
             return None;
         }
         pos += 1;
     }
     Some((pos, spans))
+}
+
+fn skip_ascii_ws(input: &str) -> usize {
+    input.bytes().take_while(u8::is_ascii_whitespace).count()
+}
+
+/// Consumes a span-list separator (`,`, `, and`, or `and`) with optional ASCII
+/// whitespace around `,` and required ASCII whitespace around `and`.
+fn consume_span_separator(rem: &str) -> Option<usize> {
+    let ws_before = skip_ascii_ws(rem);
+    let after_ws = &rem[ws_before..];
+    if after_ws.starts_with(',') {
+        let mut consumed = ws_before + 1;
+        consumed += skip_ascii_ws(&rem[consumed..]);
+        if let Some(after_and) = rem[consumed..].strip_prefix("and") {
+            let ws_after_and = skip_ascii_ws(after_and);
+            if ws_after_and > 0 {
+                consumed += 3 + ws_after_and;
+            }
+        }
+        return Some(consumed);
+    }
+    if ws_before > 0
+        && let Some(after_and) = after_ws.strip_prefix("and")
+    {
+        let ws_after_and = skip_ascii_ws(after_and);
+        if ws_after_and > 0 {
+            return Some(ws_before + 3 + ws_after_and);
+        }
+    }
+    None
 }
 
 /// Parses one leading `<file>:<line>` token, stopping before whitespace, `,`,
@@ -665,7 +688,13 @@ fn parse_leading_span(input: &str, previously: bool) -> Option<(usize, Extracted
 
 #[cfg(test)]
 mod tests {
-    use super::{failures, item_key};
+    use std::collections::BTreeMap;
+
+    use super::{SpanScopes, failures, item_key_with_scopes};
+
+    fn item_key(crate_name: &str, raw: &str) -> String {
+        item_key_with_scopes(crate_name, raw, None)
+    }
 
     #[test]
     fn item_key_strips_all_real_cargo_semver_checks_0_51_span_forms_and_disambiguates_unqualified_items()
@@ -774,6 +803,61 @@ mod tests {
                 "feature test-util in the package's Cargo.toml"
             ),
             "feature test-util in the package's Cargo.toml"
+        );
+    }
+
+    #[test]
+    fn item_key_strips_spaced_multiple_spans_and_disambiguates_with_span_scopes() {
+        // Real cargo-semver-checks@0.51.0 `multiple_spans` brackets with spaces around `[`, `,`, `]`.
+        assert_eq!(
+            item_key(
+                "goodfetch-collie-client",
+                "Multi::fast in [ crates/goodfetch-collie-client/src/lib.rs:4 , crates/goodfetch-collie-client/src/lib.rs:8 ]"
+            ),
+            "Multi::fast (src/lib.rs)"
+        );
+        assert_eq!(
+            item_key(
+                "goodfetch-collie-client",
+                "Multi::step takes 1 parameter in [ crates/goodfetch-collie-client/src/lib.rs:3 , crates/goodfetch-collie-client/src/lib.rs:7 ], but now takes 2 parameters in [ crates/goodfetch-collie-client/src/lib.rs:3 , crates/goodfetch-collie-client/src/lib.rs:7 ]"
+            ),
+            "Multi::step takes 1 parameter, but now takes 2 parameters (src/lib.rs)"
+        );
+        assert_eq!(
+            item_key(
+                "goodfetch-collie-client",
+                "Multi::fast in [ crates/goodfetch-collie-client/src/a.rs:4 , and crates/goodfetch-collie-client/src/b.rs:8 ]"
+            ),
+            "Multi::fast (src/a.rs, src/b.rs)"
+        );
+        assert_eq!(
+            item_key(
+                "goodfetch-collie-client",
+                "Multi::fast in  crates/goodfetch-collie-client/src/lib.rs:4"
+            ),
+            "Multi::fast (src/lib.rs)"
+        );
+        // `SpanScopes` disambiguation runs on stripped `multiple_spans` entries.
+        let scopes = SpanScopes {
+            before: BTreeMap::new(),
+            current: BTreeMap::from([
+                (
+                    ("src/lib.rs".to_owned(), 4),
+                    "goodfetch_collie_client::Multi".to_owned(),
+                ),
+                (
+                    ("src/lib.rs".to_owned(), 8),
+                    "goodfetch_collie_client::Multi".to_owned(),
+                ),
+            ]),
+        };
+        assert_eq!(
+            item_key_with_scopes(
+                "goodfetch-collie-client",
+                "Multi::fast in [ crates/goodfetch-collie-client/src/lib.rs:4 , crates/goodfetch-collie-client/src/lib.rs:8 ]",
+                Some(&scopes)
+            ),
+            "Multi::fast (goodfetch_collie_client::Multi)"
         );
     }
 

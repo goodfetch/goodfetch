@@ -878,3 +878,97 @@ fn git_release_tag_enforces_semver_checks_even_with_empty_releases_manifest() {
         enforced.stderr
     );
 }
+
+#[test]
+fn multiple_spans_from_multi_impl_strips_spaced_brackets_and_disambiguates_with_span_scopes() {
+    let workspace = released("");
+    workspace.edit(
+        CLIENT,
+        "pub fn close() {}\n",
+        r"pub fn close() {}
+
+/// A multi-impl type.
+pub struct Multi<T>(std::marker::PhantomData<T>);
+
+impl Multi<u8> {
+    /// Fast path for u8.
+    pub const fn fast(&self) {}
+    /// Step for u8.
+    pub fn step(&self, _x: u8) {}
+}
+
+impl Multi<u16> {
+    /// Fast path for u16.
+    pub const fn fast(&self) {}
+    /// Step for u16.
+    pub fn step(&self, _x: u16) {}
+}
+",
+    );
+    let previous = workspace.commit_all();
+    workspace.write(API, format!("previous = \"{previous}\"\n").as_bytes());
+    // Break both impls' `fast` (const removed) and `step` (parameter count changed),
+    // triggering cargo-semver-checks@0.51.0 `multiple_spans` (`[ <file>:<line> , <file>:<line> ]`).
+    workspace.edit(
+        CLIENT,
+        "    pub const fn fast(&self) {}\n    /// Step for u8.\n    pub fn step(&self, _x: u8) {}\n",
+        "    pub fn fast(&self) {}\n    /// Step for u8.\n    pub fn step(&self, _x: u8, _y: u8) {}\n",
+    );
+    workspace.edit(
+        CLIENT,
+        "    pub const fn fast(&self) {}\n    /// Step for u16.\n    pub fn step(&self, _x: u16) {}\n",
+        "    pub fn fast(&self) {}\n    /// Step for u16.\n    pub fn step(&self, _x: u16, _y: u16) {}\n",
+    );
+
+    let first = workspace.xtask(&["semver-checks"]);
+    assert_eq!(first.code, 1, "{}\n{}", first.stdout, first.stderr);
+    let findings = first.findings();
+    let const_subject = findings
+        .iter()
+        .find(|f| {
+            f.kind == "unannounced-break"
+                && f.subject
+                    .starts_with("rust goodfetch-collie-client inherent_method_const_removed ")
+        })
+        .expect("expected inherent_method_const_removed finding")
+        .subject
+        .clone();
+    let param_subject = findings
+        .iter()
+        .find(|f| {
+            f.kind == "unannounced-break"
+                && f.subject
+                    .starts_with("rust goodfetch-collie-client method_parameter_count_changed ")
+        })
+        .expect("expected method_parameter_count_changed finding")
+        .subject
+        .clone();
+    assert_eq!(
+        const_subject,
+        "rust goodfetch-collie-client inherent_method_const_removed Multi::fast (goodfetch_collie_client::Multi)"
+    );
+    assert_eq!(
+        param_subject,
+        "rust goodfetch-collie-client method_parameter_count_changed goodfetch_collie_client::Multi::step takes 1 parameters, but now takes [2, 2] parameters"
+    );
+
+    // Announce both normalized subjects, then shift line numbers: announcements must still match.
+    workspace.write(
+        API,
+        format!(
+            "previous = \"{previous}\"\n\n[[announced]]\nentry = \"{const_subject}\"\nreason = \"fast is no longer const.\"\n\n[[announced]]\nentry = \"{param_subject}\"\nreason = \"step takes two inputs.\"\n"
+        )
+        .as_bytes(),
+    );
+    workspace.edit(
+        CLIENT,
+        "impl Multi<u8> {\n",
+        "// shifted line 1\n// shifted line 2\nimpl Multi<u8> {\n",
+    );
+    let shifted_ok = workspace.xtask(&["semver-checks"]);
+    assert_eq!(
+        shifted_ok.code, 0,
+        "line shift must not break normalized multiple_spans announcements:\n{}\n{}",
+        shifted_ok.stdout, shifted_ok.stderr
+    );
+}

@@ -63,11 +63,14 @@ When an action has already reached the site (for example a click, form fill, scr
 
 ### Handling `session_persistence_failed`
 
-```ts
+```ts no_run
+import type { Page } from "{{npm}}";
+declare const page: Page;
+// ---cut---
 import { SessionPersistenceFailedError } from "{{npm}}";
 
 try {
-  await page.click("#submit");
+  await page.locator("#submit").click();
 } catch (error) {
   if (error instanceof SessionPersistenceFailedError) {
     // Non-retryable: inspect `inputDispatched` before deciding next steps.
@@ -79,22 +82,28 @@ try {
 }
 ```
 
-```python
+```python no_run
 from goodfetch_collie_client.generated.errors import SessionPersistenceFailedError
+from goodfetch_collie_client.generated.handles import AsyncPage
 
-try:
-    await page.click("#submit")
-except SessionPersistenceFailedError as err:
-    # Non-retryable: never repeat dispatched input automatically.
-    if err.details.get("input_dispatched"):
-        # Verify the site outcome and inspect RunReport.session_recovery.
+
+async def submit_form(page: AsyncPage) -> None:
+    try:
+        await page.locator("#submit").click()
+    except SessionPersistenceFailedError as err:
+        # Non-retryable: never repeat dispatched input automatically.
+        if err.typed_details is not None and err.typed_details.input_dispatched:
+            # Verify the site outcome and inspect RunReport.session_recovery.
+            raise
         raise
 ```
 
-```rust
-use goodfetch_collie_client::ErrorCode;
+```rust no_run
+# use {{import}}::Error;
+use {{import}}::ErrorCode;
 use goodfetch_protocol::page::session::SessionPersistenceFailedDetails;
 
+# fn handle(error: &Error) {
 if error.code() == ErrorCode::SESSION_PERSISTENCE_FAILED {
     if let Some(details) = error.details::<SessionPersistenceFailedDetails>() {
         if details.input_dispatched {
@@ -103,4 +112,5 @@ if error.code() == ErrorCode::SESSION_PERSISTENCE_FAILED {
         }
     }
 }
+# }
 ```

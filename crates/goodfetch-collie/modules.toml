@@ -14,7 +14,7 @@ plugin_suites = []
 readme_doctests = []
 runtime = []
 sample = []
-testing = ["collie", "engine_choice", "linked"]
+testing = ["collie", "linked"]
 trace_context = []
 
 [submodules.executable]

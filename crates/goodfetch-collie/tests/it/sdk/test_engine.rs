@@ -22,6 +22,7 @@ use goodfetch_collie::testing::{TestEngine, TestEngineOptions};
 use goodfetch_collie::{Collie, ConnectOptions, EngineChoice, EngineKind, ErrorCode};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_protocol::run::Lifecycle;
+use goodfetch_protocol::secrets::KEY_REFERENCE_IN_FILE;
 use goodfetch_test_support::{
     Daemon, Product, ProvingGround, TestEnv, browser_cache, case_logs, chrome_for_testing_files,
     empty_browser_cache, real_time_runtime,
@@ -103,6 +104,15 @@ fn a_test_runs_its_code_on_the_test_engine_s_connection_and_close_removes_its_ho
         let connection: &Collie = engine.connection();
         let home = connection.engine().home.clone().unwrap();
         let existed = home.is_dir();
+
+        // A linked engine shares the test process. Its Run key must stay
+        // in the temporary home even when that process has a real keychain.
+        let explanation = connection
+            .explain_settings()
+            .keys(["run_state.key_reference"])
+            .await
+            .unwrap();
+        assert_eq!(explanation.settings[0].value, KEY_REFERENCE_IN_FILE);
 
         let lifecycle = finished(connection).await;
         engine.close().await.unwrap();

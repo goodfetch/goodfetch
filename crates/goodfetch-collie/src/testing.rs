@@ -36,7 +36,6 @@ use goodfetch_protocol::settings::{
 use tempfile::TempDir;
 
 use crate::collie::Collie;
-use crate::engine_choice::EngineChoice;
 use crate::linked::{self, ConnectOptions};
 
 /// A real Collie engine for a test, linked in its process: in a temporary
@@ -204,8 +203,7 @@ pub fn connect_options(
     engine_path_variable: &str,
 ) -> ConnectOptions {
     let caller = parts.env.unwrap_or_else(process_environment);
-    let options = ConnectOptions::default()
-        .engine(EngineChoice::Linked)
+    let options = ConnectOptions::isolated()
         .environment(engine_environment(&caller, home, engine_path_variable))
         .settings(parts.settings);
     match parts.project {

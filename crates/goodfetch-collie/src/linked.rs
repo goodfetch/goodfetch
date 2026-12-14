@@ -72,6 +72,7 @@ use crate::trace_context;
 #[derive(Clone, Default)]
 pub struct ConnectOptions {
     environment: Option<BTreeMap<OsString, OsString>>,
+    linked_keychain: Option<Keychain>,
     limits: Limits,
     timeout: ConnectTimeout,
     max_listener_queue: Option<usize>,
@@ -95,6 +96,7 @@ impl fmt::Debug for ConnectOptions {
             .field("timeout", &self.timeout)
             .field("max_listener_queue", &self.max_listener_queue)
             .field("engine", &self.engine)
+            .field("linked_keychain", &self.linked_keychain)
             .field("settings", &self.settings)
             .field("project", &self.project)
             .field("handlers", &self.handlers)
@@ -105,6 +107,16 @@ impl fmt::Debug for ConnectOptions {
 }
 
 impl ConnectOptions {
+    /// A testing kit runs in the caller's process. Clearing the engine's
+    /// environment cannot hide the process's OS keychain.
+    pub(crate) fn isolated() -> Self {
+        Self {
+            engine: EngineChoice::Linked,
+            linked_keychain: Some(Keychain::absent()),
+            ..Self::default()
+        }
+    }
+
     /// The engine the connection reaches, in place of
     /// [`EngineChoice::Auto`], whatever `GOODFETCH_URL` says.
     #[must_use]
@@ -285,6 +297,7 @@ impl ConnectOptions {
             .with_project(project.as_ref().and_then(Project::connect_timeout))?;
         Ok(Parts {
             environment,
+            linked_keychain: self.linked_keychain,
             asked: Asked {
                 limits: self.limits,
                 timeout,
@@ -341,6 +354,7 @@ fn environment_refused(error: SettingsError) -> Error {
 /// What a connection opens with, once checked.
 struct Parts {
     environment: BTreeMap<OsString, OsString>,
+    linked_keychain: Option<Keychain>,
     asked: Asked,
     engine: EngineChoice,
     /// The connection's own settings, nested by key.
@@ -605,7 +619,7 @@ impl ProductConnection {
                     let Some(environment) = auto else {
                         return Err(refused.with_fix(fix));
                     };
-                    let dependencies = dependencies(environment)?;
+                    let dependencies = dependencies(environment, Keychain::os())?;
                     let url = daemon.url();
                     let (code, message) = (refused.code(), refused.message());
                     tracing::warn!(
@@ -863,6 +877,7 @@ impl Opening {
     fn of(engine: Composed, needs: Product, options: ConnectOptions) -> Result<Self, Error> {
         let Parts {
             environment,
+            linked_keychain,
             asked,
             engine: choice,
             settings,
@@ -884,7 +899,8 @@ impl Opening {
         )?;
         let (runtime, target) = match reach {
             Reach::Linked => {
-                let dependencies = dependencies(environment)?;
+                let dependencies =
+                    dependencies(environment, linked_keychain.unwrap_or_else(Keychain::os))?;
                 // Built last, as nothing after it fails: dropping a
                 // runtime inside another one panics.
                 let runtime = production_runtime(engine.product, &dependencies.home);
@@ -933,14 +949,17 @@ fn production_runtime(product: Product, home: &Home) -> Runtime {
 /// # Errors
 ///
 /// `engine_exited` with no Goodfetch home, or no entropy from the OS.
-fn dependencies(environment: BTreeMap<OsString, OsString>) -> Result<Dependencies, Error> {
+fn dependencies(
+    environment: BTreeMap<OsString, OsString>,
+    keychain: Keychain,
+) -> Result<Dependencies, Error> {
     let home = home(&environment).ok_or_else(|| {
         Error::engine_failed("no Goodfetch home: set GOODFETCH_HOME, or a home folder the OS knows")
     })?;
     let entropy = Entropy::from_os().map_err(Error::engine_failed)?;
     Ok(Dependencies {
         environment,
-        keychain: Keychain::os(),
+        keychain,
         home,
         clock: Clock::system(),
         entropy,

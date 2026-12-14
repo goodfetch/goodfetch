@@ -20,6 +20,12 @@ use serde::Deserialize;
 
 use crate::check::{self, Finding};
 use crate::git;
+use crate::products;
+
+/// The pre-release placeholder version used before the first preview/release
+/// (ADR 0030). Any version other than this enforces API breakage checks even
+/// before `compat/releases.toml` records the published release.
+const PRE_RELEASE_ZERO: &str = "0.0.0";
 
 /// The previous release's commit and the announced breaks.
 const API: &str = "compat/api.toml";
@@ -76,12 +82,16 @@ pub(crate) enum Mode {
     ReportOnly,
 }
 
-/// Determines the API breakage enforcement mode from [`RELEASES`]:
-/// - missing file -> [`Mode::Enforce`] (fail-closed, preserving hermetic
-///   enforcement fixtures);
-/// - malformed file -> `Err`;
-/// - existing file with zero `[[release]]` entries -> [`Mode::ReportOnly`];
-/// - existing file with at least one `[[release]]` entry -> [`Mode::Enforce`].
+/// Determines the API breakage enforcement mode from [`RELEASES`], git
+/// release tags (`v*`), and the workspace / product version:
+/// - missing [`RELEASES`] -> [`Mode::Enforce`] (fail-closed, preserving
+///   hermetic enforcement fixtures);
+/// - malformed [`RELEASES`] or manifest -> `Err`;
+/// - at least one `[[release]]` entry in [`RELEASES`] -> [`Mode::Enforce`];
+/// - any `v*` release tag in git -> [`Mode::Enforce`];
+/// - a non-`0.0.0` Collie or workspace version -> [`Mode::Enforce`];
+/// - otherwise (pre-release `0.0.0`, no `v*` tag, empty [`RELEASES`]) ->
+///   [`Mode::ReportOnly`].
 pub(crate) fn enforcement_mode(root: &Path) -> Result<Mode> {
     let path = root.join(RELEASES);
     if !path.exists() {
@@ -90,11 +100,60 @@ pub(crate) fn enforcement_mode(root: &Path) -> Result<Mode> {
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {RELEASES}"))?;
     let releases: ReleasesFile =
         toml::from_str(&text).with_context(|| format!("parsing {RELEASES}"))?;
-    if releases.release.is_empty() {
-        Ok(Mode::ReportOnly)
-    } else {
-        Ok(Mode::Enforce)
+    if !releases.release.is_empty() {
+        return Ok(Mode::Enforce);
     }
+    if has_release_tag(root)? || has_non_zero_version(root)? {
+        return Ok(Mode::Enforce);
+    }
+    Ok(Mode::ReportOnly)
+}
+
+fn has_release_tag(root: &Path) -> Result<bool> {
+    if !git::succeeds(root, &["rev-parse", "--git-dir"])? {
+        return Ok(false);
+    }
+    let tags = git::text(root, &["tag", "-l", "v*"]).context("listing git v* release tags")?;
+    Ok(tags.lines().any(|line| !line.trim().is_empty()))
+}
+
+fn has_non_zero_version(root: &Path) -> Result<bool> {
+    let collie_manifest = root.join(products::COLLIE.folder).join("Cargo.toml");
+    if collie_manifest.is_file() {
+        let text = std::fs::read_to_string(&collie_manifest)
+            .with_context(|| format!("reading {}", collie_manifest.display()))?;
+        let table: toml::Table = toml::from_str(&text)
+            .with_context(|| format!("parsing {}", collie_manifest.display()))?;
+        if let Some(version) = table
+            .get("package")
+            .and_then(|pkg| pkg.get("version"))
+            .and_then(toml::Value::as_str)
+        {
+            return Ok(version != PRE_RELEASE_ZERO);
+        }
+    }
+    let root_manifest = root.join("Cargo.toml");
+    if root_manifest.is_file() {
+        let text = std::fs::read_to_string(&root_manifest)
+            .with_context(|| format!("reading {}", root_manifest.display()))?;
+        let table: toml::Table = toml::from_str(&text)
+            .with_context(|| format!("parsing {}", root_manifest.display()))?;
+        let version = table
+            .get("workspace")
+            .and_then(|ws| ws.get("package"))
+            .and_then(|pkg| pkg.get("version"))
+            .and_then(toml::Value::as_str)
+            .or_else(|| {
+                table
+                    .get("package")
+                    .and_then(|pkg| pkg.get("version"))
+                    .and_then(toml::Value::as_str)
+            });
+        if let Some(version) = version {
+            return Ok(version != PRE_RELEASE_ZERO);
+        }
+    }
+    Ok(false)
 }
 
 /// Emits a pre-release report-only note and returns exit 0 when no stable
@@ -183,26 +242,24 @@ impl Baseline {
         self.mode == Mode::ReportOnly
     }
 
-    /// Judges the changes of each entry against the announcements whose
-    /// subject `owns` gives to the calling check: a break fails unless
-    /// announced, an announcement fails without a reason or without a break
-    /// to pass, and additions and announced breaks are notes. In
-    /// [`Mode::ReportOnly`], unannounced breaks and stale announcements are
-    /// reported as notes rather than blocking findings, while duplicate and
-    /// reasonless announcements still fail.
-    pub(crate) fn verdict(
+    /// Validates the announcements owned by the calling check, returning any
+    /// `announcement-without-reason` or `duplicate-announcement` findings.
+    /// These structural errors always fail, even in [`Mode::ReportOnly`].
+    pub(crate) fn announcement_errors(&self, owns: impl Fn(&str) -> bool) -> Vec<Finding> {
+        self.collect_announced(owns).1
+    }
+
+    fn collect_announced(
         &self,
         owns: impl Fn(&str) -> bool,
-        entries: &BTreeMap<String, Changes>,
-    ) -> Outcome {
-        let owned: Vec<&Announced> = self
+    ) -> (BTreeMap<&str, &Announced>, Vec<Finding>) {
+        let mut announced: BTreeMap<&str, &Announced> = BTreeMap::new();
+        let mut findings = Vec::new();
+        for announcement in self
             .announced
             .iter()
             .filter(|announcement| owns(&announcement.entry))
-            .collect();
-        let mut announced: BTreeMap<&str, &Announced> = BTreeMap::new();
-        let mut findings = Vec::new();
-        for announcement in &owned {
+        {
             if announcement.reason.trim().is_empty() {
                 findings.push(Finding::new(
                     "announcement-without-reason",
@@ -219,9 +276,25 @@ impl Baseline {
                     ),
                 ));
             } else {
-                announced.insert(announcement.entry.as_str(), *announcement);
+                announced.insert(announcement.entry.as_str(), announcement);
             }
         }
+        (announced, findings)
+    }
+
+    /// Judges the changes of each entry against the announcements whose
+    /// subject `owns` gives to the calling check: a break fails unless
+    /// announced, an announcement fails without a reason or without a break
+    /// to pass, and additions and announced breaks are notes. In
+    /// [`Mode::ReportOnly`], unannounced breaks and stale announcements are
+    /// reported as notes rather than blocking findings, while duplicate and
+    /// reasonless announcements still fail.
+    pub(crate) fn verdict(
+        &self,
+        owns: impl Fn(&str) -> bool,
+        entries: &BTreeMap<String, Changes>,
+    ) -> Outcome {
+        let (mut announced, mut findings) = self.collect_announced(owns);
         let mut notes = Vec::new();
         for (entry, changes) in entries {
             if !changes.breaks.is_empty() {
@@ -390,6 +463,68 @@ attestation = { url = "https://github.com/goodfetch/goodfetch/releases/download/
         // Malformed compat/releases.toml -> Err
         std::fs::write(&releases_path, "not valid = [toml\n").unwrap();
         assert!(enforcement_mode(dir.path()).is_err());
+    }
+
+    #[test]
+    fn enforcement_mode_enforces_on_non_zero_version_or_git_release_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("compat")).unwrap();
+        std::fs::write(dir.path().join(RELEASES), "# Nothing is released yet.\n").unwrap();
+
+        // Workspace version 0.0.0 -> ReportOnly.
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\n\n[workspace.package]\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(enforcement_mode(dir.path()).unwrap(), Mode::ReportOnly);
+
+        // Non-0.0.0 workspace version (e.g. 0.1.0-rc.1) -> Enforce even with empty releases.toml.
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\n\n[workspace.package]\nversion = \"0.1.0-rc.1\"\n",
+        )
+        .unwrap();
+        assert_eq!(enforcement_mode(dir.path()).unwrap(), Mode::Enforce);
+
+        // Reset workspace to 0.0.0, set Collie crate version to 0.1.0-rc.1 (as `release prepare` does).
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[workspace]\n\n[workspace.package]\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        let collie_dir = dir.path().join("crates/goodfetch-collie");
+        std::fs::create_dir_all(&collie_dir).unwrap();
+        std::fs::write(
+            collie_dir.join("Cargo.toml"),
+            "[package]\nname = \"goodfetch-collie\"\nversion = \"0.1.0-rc.1\"\n",
+        )
+        .unwrap();
+        assert_eq!(enforcement_mode(dir.path()).unwrap(), Mode::Enforce);
+
+        // Reset Collie crate to workspace-inherited 0.0.0 -> back to ReportOnly.
+        std::fs::write(
+            collie_dir.join("Cargo.toml"),
+            "[package]\nname = \"goodfetch-collie\"\nversion.workspace = true\n",
+        )
+        .unwrap();
+        assert_eq!(enforcement_mode(dir.path()).unwrap(), Mode::ReportOnly);
+
+        // Initialize a git repo with a commit and no v* tag -> ReportOnly.
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.name", "Test"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["add", "."][..],
+            &["commit", "-q", "-m", "init"][..],
+        ] {
+            crate::git::bytes(dir.path(), args).unwrap();
+        }
+        assert_eq!(enforcement_mode(dir.path()).unwrap(), Mode::ReportOnly);
+
+        // Add a v* release tag -> Enforce even with empty releases.toml and 0.0.0 version.
+        crate::git::bytes(dir.path(), &["tag", "v0.1.0-rc.1"]).unwrap();
+        assert_eq!(enforcement_mode(dir.path()).unwrap(), Mode::Enforce);
     }
 
     #[test]

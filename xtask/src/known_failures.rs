@@ -355,7 +355,7 @@ pub(crate) fn run(command: &Command, root: &Path) -> Result<ExitCode> {
                 };
                 collect_junit_files(&resolved, &mut xml_files)?;
             }
-            let outcomes = parse_junit_outcomes(&xml_files)?;
+            let outcomes = parse_junit_outcomes(&xml_files, None)?;
             let findings = check_unexpected_passes(&known, &outcomes);
             Ok(check::report(&findings))
         }
@@ -388,12 +388,17 @@ fn collect_junit_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     bail!("JUnit path does not exist: {}", path.display());
 }
 
-fn parse_junit_outcomes(xml_files: &[PathBuf]) -> Result<Vec<ObservedOutcome>> {
+/// Parses JUnit XML files into [`ObservedOutcome`] records using either an
+/// explicit `forced_runner` or [`junit::infer_runner`].
+pub(crate) fn parse_junit_outcomes(
+    xml_files: &[PathBuf],
+    forced_runner: Option<&str>,
+) -> Result<Vec<ObservedOutcome>> {
     let mut outcomes = Vec::new();
     for file in xml_files {
         let text = std::fs::read_to_string(file)
             .with_context(|| format!("reading JUnit XML {}", file.display()))?;
-        let runner = junit::infer_runner(file);
+        let runner = forced_runner.unwrap_or_else(|| junit::infer_runner(file));
         for case in junit::test_case_outcomes(runner, &text)
             .with_context(|| format!("parsing JUnit XML {}", file.display()))?
         {
@@ -712,5 +717,55 @@ reason = "Previously broken."
         )
         .unwrap();
         assert_eq!(mixed, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn check_command_recognizes_windows_runner_while_linux_nextest_leaves_wine_entry_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("ci")).unwrap();
+        std::fs::write(
+            dir.path().join(MANIFEST),
+            r##"
+[[failure]]
+runner = "windows"
+id = "goodfetch-filter-broker::it"
+issue = "#4263"
+recorded_at = "2026-11-30"
+reason = "Pre-existing Wine test-listing failure."
+"##,
+        )
+        .unwrap();
+
+        // Linux nextest XML passing does not trip the Windows Wine entry.
+        let linux_xml = dir.path().join("nextest.xml");
+        std::fs::write(
+            &linux_xml,
+            r#"<testsuites><testsuite name="goodfetch-filter-broker::it"><testcase name="smoke"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let linux_ok = run(
+            &Command::Check {
+                junit: vec![linux_xml],
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(linux_ok, ExitCode::SUCCESS);
+
+        // Windows JUnit XML reporting #4263 passing DOES fail closed.
+        let windows_xml = dir.path().join("windows-wine.xml");
+        std::fs::write(
+            &windows_xml,
+            r#"<testsuites><testsuite name="windows"><testcase name="goodfetch-filter-broker::it"/></testsuite></testsuites>"#,
+        )
+        .unwrap();
+        let windows_unexpected = run(
+            &Command::Check {
+                junit: vec![windows_xml],
+            },
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(windows_unexpected, ExitCode::from(1));
     }
 }

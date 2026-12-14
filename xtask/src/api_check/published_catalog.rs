@@ -24,31 +24,35 @@ use serde_json::{Map, Value};
 
 use super::{compare_projection, connection};
 use crate::api_baseline::Changes;
+use crate::check::Finding;
 use crate::compat;
 
 /// Validates `current`'s `goodfetch-catalog.json` on its own: valid
 /// [`PublishedCatalog`], every `#/$defs/...` reference resolves in `$defs`,
 /// and every entry in every array section of `catalog` carries a valid
-/// `product` mark.
+/// `product` mark. Structural defects are appended to `structural` and fail
+/// unconditionally even in [`crate::api_baseline::Mode::ReportOnly`].
 pub(super) fn validate_current(
     bytes: &[u8],
     current: &Value,
-    entries: &mut BTreeMap<String, Changes>,
+    structural: &mut Vec<Finding>,
 ) -> Result<()> {
     let parsed: PublishedCatalog = serde_json::from_slice(bytes)
         .context("validating current crates/goodfetch-protocol/generated/goodfetch-catalog.json")?;
     let defs: Map<String, Value> = parsed.defs.into_iter().collect();
     if let Err(error) = compat::reached(&current["catalog"], &defs) {
-        entries
-            .entry("published-catalog $defs".to_owned())
-            .or_default()
-            .breaks("catalog", error.to_string());
+        structural.push(Finding::new(
+            "published-catalog-invalid",
+            "published-catalog $defs",
+            format!("catalog: {error}"),
+        ));
     }
     if let Err(error) = compat::reached(&current["connection"], &defs) {
-        entries
-            .entry("published-catalog $defs".to_owned())
-            .or_default()
-            .breaks("connection", error.to_string());
+        structural.push(Finding::new(
+            "published-catalog-invalid",
+            "published-catalog $defs",
+            format!("connection: {error}"),
+        ));
     }
     for (section, items) in &parsed.catalog {
         let Some(items) = items.as_array() else {
@@ -63,10 +67,11 @@ pub(super) fn validate_current(
                     .get("name")
                     .and_then(Value::as_str)
                     .unwrap_or("<unnamed>");
-                entries
-                    .entry(format!("published-catalog {section} {name}"))
-                    .or_default()
-                    .breaks("product", "missing or invalid Product mark");
+                structural.push(Finding::new(
+                    "published-catalog-invalid",
+                    format!("published-catalog {section} {name}"),
+                    "product: missing or invalid Product mark",
+                ));
             }
         }
     }

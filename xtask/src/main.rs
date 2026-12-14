@@ -345,15 +345,14 @@ enum Command {
     /// `[workspace.lints]`, the version of a dependency both declare, or its
     /// `rust-version` (ADR 0141).
     KennelManifest,
-    /// LazyFS, built from pinned source archives, which power-cuts a real
-    /// executable on Linux (ADR 0060).
     /// The Known-failure ratchet (`ci/known-failures.toml`, ADR 0135): validates
     /// the manifest and fails if any recorded known failure unexpectedly passes.
     KnownFailures {
         #[command(subcommand)]
         command: known_failures::Command,
     },
-    /// LazyFS fault injection harnesses.
+    /// LazyFS, built from pinned source archives, which power-cuts a real
+    /// executable on Linux (ADR 0060).
     Lazyfs {
         #[command(subcommand)]
         command: lazyfs::Command,

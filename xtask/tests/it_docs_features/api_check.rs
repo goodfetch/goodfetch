@@ -1025,3 +1025,100 @@ fn populated_releases_manifest_enforces_api_check() {
         outcome.stderr
     );
 }
+
+#[test]
+fn report_only_mode_still_fails_on_published_catalog_structural_errors() {
+    let workspace = released_with(write_published_catalog, "");
+    workspace.write(RELEASES, b"# Nothing is released yet.\n");
+
+    // Break both `$defs` completeness and a catalog entry's `product` mark in ReportOnly mode.
+    edit_json(&workspace, PUBLISHED_CATALOG, |doc| {
+        doc["$defs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("SampleCrawlParams");
+        let ops = doc["catalog"]["operations"].as_array_mut().unwrap();
+        ops[0].as_object_mut().unwrap().remove("product");
+    });
+
+    let outcome = workspace.xtask(&["api-check"]);
+
+    assert_eq!(
+        outcome.code, 1,
+        "structural errors in goodfetch-catalog.json must NEVER be downgraded in ReportOnly mode:\n{}\n{}",
+        outcome.stdout, outcome.stderr
+    );
+    let findings = outcome.findings();
+    assert!(
+        findings.iter().any(
+            |f| f.kind == "published-catalog-invalid" && f.subject == "published-catalog $defs"
+        ),
+        "expected published-catalog $defs structural finding in {findings:?}\n{}",
+        outcome.stdout
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.kind == "published-catalog-invalid"
+                && f.subject.starts_with("published-catalog operations ")),
+        "expected missing product mark structural finding in {findings:?}\n{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn git_release_tag_or_non_zero_version_enforces_api_check_even_with_empty_releases_manifest() {
+    let workspace = released();
+    workspace.write(RELEASES, b"# Nothing is released yet.\n");
+    for path in [COLLIE, FOXHOUND] {
+        edit_json(&workspace, path, |projection| {
+            remove(projection, "error_codes", "sample_refused");
+        });
+    }
+
+    // 1. Non-0.0.0 workspace version enforces even when compat/releases.toml is empty.
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\n\n[workspace.package]\nversion = \"0.1.0-rc.1\"\n",
+    );
+    let by_version = workspace.xtask(&["api-check"]);
+    assert_eq!(
+        by_version.code, 1,
+        "{}\n{}",
+        by_version.stdout, by_version.stderr
+    );
+    assert!(
+        by_version.findings().contains(&finding(
+            "unannounced-break",
+            "collie error_codes sample_refused"
+        )),
+        "{:?}\n{}",
+        by_version.findings(),
+        by_version.stdout
+    );
+
+    // 2. Reset version to 0.0.0 -> ReportOnly again, then add a v* git tag -> Enforce.
+    workspace.write(
+        "Cargo.toml",
+        b"[workspace]\n\n[workspace.package]\nversion = \"0.0.0\"\n",
+    );
+    let report_only = workspace.xtask(&["api-check"]);
+    assert_eq!(
+        report_only.code, 0,
+        "{}\n{}",
+        report_only.stdout, report_only.stderr
+    );
+
+    workspace.git(&["tag", "v0.1.0-rc.1"]);
+    let by_tag = workspace.xtask(&["api-check"]);
+    assert_eq!(by_tag.code, 1, "{}\n{}", by_tag.stdout, by_tag.stderr);
+    assert!(
+        by_tag.findings().contains(&finding(
+            "unannounced-break",
+            "collie error_codes sample_refused"
+        )),
+        "{:?}\n{}",
+        by_tag.findings(),
+        by_tag.stdout
+    );
+}

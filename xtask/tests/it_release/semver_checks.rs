@@ -293,7 +293,7 @@ fn a_stable_item_made_experimental_is_a_break() {
         outcome.findings(),
         vec![finding(
             "unannounced-break",
-            "rust goodfetch-collie function_now_doc_hidden function open"
+            "rust goodfetch-collie function_now_doc_hidden function open (goodfetch_collie::open)"
         )],
         "{}\n{}",
         outcome.stdout,
@@ -524,7 +524,7 @@ pub mod plugins {
     assert!(
         stable_outcome.findings().contains(&finding(
             "unannounced-break",
-            "rust goodfetch-collie-client inherent_method_missing Call::verbose"
+            "rust goodfetch-collie-client inherent_method_missing Call::verbose (goodfetch_collie_client::Call)"
         )),
         "{:?}",
         stable_outcome.findings()
@@ -675,5 +675,206 @@ fn populated_releases_manifest_enforces_semver_checks() {
         "{}\n{}",
         outcome.stdout,
         outcome.stderr
+    );
+}
+
+#[test]
+fn unqualified_inherent_methods_in_different_modules_have_distinct_keys() {
+    let workspace = released("");
+    workspace.edit(
+        CLIENT,
+        "pub fn close() {}\n",
+        r"pub fn close() {}
+
+/// Module A.
+pub mod a {
+    /// Call handle in module A.
+    pub struct Call;
+    impl Call {
+        /// Verbose flag on module A's Call.
+        pub fn verbose(&self) {}
+    }
+}
+
+/// Module B.
+pub mod b {
+    /// Call handle in module B.
+    pub struct Call;
+    impl Call {
+        /// Verbose flag on module B's Call.
+        pub fn verbose(&self) {}
+    }
+}
+",
+    );
+    let previous = workspace.commit_all();
+    // Announce ONLY `a::Call::verbose`; removing both `a::Call::verbose` and `b::Call::verbose`
+    // must still fail on `b::Call::verbose`.
+    workspace.write(
+        API,
+        format!(
+            "previous = \"{previous}\"\n\n[[announced]]\nentry = \"rust goodfetch-collie-client inherent_method_missing Call::verbose (goodfetch_collie_client::a::Call)\"\nreason = \"Module A verbose method retired.\"\n"
+        )
+        .as_bytes(),
+    );
+    workspace.edit(
+        CLIENT,
+        "        /// Verbose flag on module A's Call.\n        pub fn verbose(&self) {}\n",
+        "",
+    );
+    workspace.edit(
+        CLIENT,
+        "        /// Verbose flag on module B's Call.\n        pub fn verbose(&self) {}\n",
+        "",
+    );
+
+    let outcome = workspace.xtask(&["semver-checks"]);
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert!(
+        outcome.notes().contains(&finding(
+            "announced-break",
+            "rust goodfetch-collie-client inherent_method_missing Call::verbose (goodfetch_collie_client::a::Call)"
+        )),
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "unannounced-break",
+            "rust goodfetch-collie-client inherent_method_missing Call::verbose (goodfetch_collie_client::b::Call)"
+        )],
+        "{}\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+}
+
+#[test]
+fn method_parameter_count_changed_strips_both_spans_and_survives_line_shifts() {
+    let workspace = released("");
+    workspace.edit(
+        CLIENT,
+        "pub fn close() {}\n",
+        r"pub fn close() {}
+
+/// A run handle.
+pub struct Run;
+impl Run {
+    /// Opens a page.
+    pub fn page_of(&self, _id: &str) {}
+}
+",
+    );
+    let previous = workspace.commit_all();
+    workspace.write(API, format!("previous = \"{previous}\"\n").as_bytes());
+    workspace.edit(
+        CLIENT,
+        "    pub fn page_of(&self, _id: &str) {}\n",
+        "    pub fn page_of(&self, _id: &str, _session: &str) {}\n",
+    );
+
+    let first = workspace.xtask(&["semver-checks"]);
+    assert_eq!(first.code, 1, "{}\n{}", first.stdout, first.stderr);
+    let subject = first
+        .findings()
+        .into_iter()
+        .find(|f| f.kind == "unannounced-break")
+        .expect("expected method_parameter_count_changed finding")
+        .subject;
+    assert!(
+        subject.starts_with("rust goodfetch-collie-client method_parameter_count_changed "),
+        "unexpected subject: {subject}"
+    );
+    assert!(
+        !subject.contains(".rs:"),
+        "subject must not leak volatile file:line spans: {subject}"
+    );
+
+    // Announce the normalized subject, then shift the method's line number by adding comments:
+    // the announcement must still match cleanly.
+    workspace.write(
+        API,
+        format!(
+            "previous = \"{previous}\"\n\n[[announced]]\nentry = \"{subject}\"\nreason = \"page_of takes session ID.\"\n"
+        )
+        .as_bytes(),
+    );
+    workspace.edit(
+        CLIENT,
+        "    /// Opens a page.\n",
+        "    // shifted line 1\n    // shifted line 2\n    // shifted line 3\n    /// Opens a page.\n",
+    );
+    let shifted_ok = workspace.xtask(&["semver-checks"]);
+    assert_eq!(
+        shifted_ok.code, 0,
+        "line shift must not break normalized announcement:\n{}\n{}",
+        shifted_ok.stdout, shifted_ok.stderr
+    );
+}
+
+#[test]
+fn report_only_semver_checks_still_rejects_duplicate_and_reasonless_rust_announcements() {
+    let workspace = released(
+        r#"
+[[announced]]
+entry = "rust goodfetch-collie-client function_missing function goodfetch_collie_client::close"
+reason = "First reason."
+
+[[announced]]
+entry = "rust goodfetch-collie-client function_missing function goodfetch_collie_client::close"
+reason = "   "
+"#,
+    );
+    workspace.write(RELEASES, b"# Nothing is released yet.\n");
+
+    let outcome = workspace.xtask(&["semver-checks"]);
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert!(
+        outcome.findings().contains(&finding(
+            "duplicate-announcement",
+            "rust goodfetch-collie-client function_missing function goodfetch_collie_client::close"
+        )),
+        "{:?}\n{}",
+        outcome.findings(),
+        outcome.stdout
+    );
+    assert!(
+        outcome.findings().contains(&finding(
+            "announcement-without-reason",
+            "rust goodfetch-collie-client function_missing function goodfetch_collie_client::close"
+        )),
+        "{:?}\n{}",
+        outcome.findings(),
+        outcome.stdout
+    );
+}
+
+#[test]
+fn git_release_tag_enforces_semver_checks_even_with_empty_releases_manifest() {
+    let workspace = released("");
+    workspace.write(RELEASES, b"# Nothing is released yet.\n");
+    workspace.edit(CLIENT, "/// Closes.\npub fn close() {}\n", "");
+
+    // Empty compat/releases.toml with no v* tag -> ReportOnly skip.
+    let skipped = workspace.xtask(&["semver-checks"]);
+    assert_eq!(skipped.code, 0, "{}\n{}", skipped.stdout, skipped.stderr);
+
+    // Adding a v* git tag enforces semver-checks immediately.
+    workspace.git(&["tag", "v0.1.0"]);
+
+    let enforced = workspace.xtask(&["semver-checks"]);
+    assert_eq!(enforced.code, 1, "{}\n{}", enforced.stdout, enforced.stderr);
+    assert_eq!(
+        enforced.findings(),
+        vec![finding(
+            "unannounced-break",
+            "rust goodfetch-collie-client function_missing function goodfetch_collie_client::close"
+        )],
+        "{}\n{}",
+        enforced.stdout,
+        enforced.stderr
     );
 }

@@ -44,6 +44,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
 
 use crate::api_baseline::{self, Changes, RUST};
+use crate::check;
 use crate::codegen::EXPERIMENTAL;
 
 /// The crates under semver: each Product's, and the Collie client's, which
@@ -61,6 +62,10 @@ const INSTALL: &str = "cargo install --locked cargo-semver-checks@0.51.0";
 pub(crate) fn run(root: &Path, cargo: &OsStr) -> Result<ExitCode> {
     let baseline = api_baseline::baseline(root)?;
     if baseline.is_report_only() {
+        let errors = baseline.announcement_errors(|entry| entry.starts_with(RUST));
+        if !errors.is_empty() {
+            return Ok(check::report(&errors));
+        }
         return Ok(api_baseline::pre_release_skip_note("Rust semver-checks"));
     }
     let target = crate::metadata::target_directory(cargo, root)?.join("semver-checks");
@@ -69,6 +74,7 @@ pub(crate) fn run(root: &Path, cargo: &OsStr) -> Result<ExitCode> {
     for name in CRATES {
         let current = rustdoc(cargo, root, name, &target, "current")?;
         let before = rustdoc(cargo, &previous, name, &target, "previous")?;
+        let scopes = SpanScopes::from_rustdoc(&before, &current)?;
         let output = crate::child_cargo::command(cargo)
             .current_dir(root)
             .args([
@@ -101,7 +107,7 @@ pub(crate) fn run(root: &Path, cargo: &OsStr) -> Result<ExitCode> {
                     .breaks(&lint, "failed");
             } else {
                 for item in items {
-                    let key = item_key(&item);
+                    let key = item_key_with_scopes(name, &item, Some(&scopes));
                     let subject = if key.is_empty() {
                         format!("{RUST}{name} {lint}")
                     } else {
@@ -254,44 +260,407 @@ fn failures(report: &str) -> BTreeMap<String, Vec<String>> {
     failures
 }
 
-/// Normalizes one `Failed in:` line from `cargo-semver-checks` into a stable
-/// item + signature key by stripping volatile source-location suffixes
-/// (`, previously in file <path>:<line>`, ` previously in file <path>:<line>`,
-/// `, in file <path>:<line>`, ` in file <path>:<line>`,
-/// `, previously in <path>:<line>`, ` previously in <path>:<line>`,
-/// `, in <path>:<line>`, ` in <path>:<line>`).
-fn item_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    for marker in [
-        ", previously in file ",
-        " previously in file ",
-        ", in file ",
-        " in file ",
-        ", previously in ",
-        " previously in ",
-    ] {
-        if let Some((prefix, _)) = trimmed.rsplit_once(marker) {
-            return prefix.trim().to_owned();
-        }
-    }
-    for marker in [", in ", " in "] {
-        if let Some((prefix, tail)) = trimmed.rsplit_once(marker)
-            && looks_like_source_location(tail)
-        {
-            return prefix.trim().to_owned();
-        }
-    }
-    trimmed.to_owned()
+/// A single `<path>:<line>` span extracted from a `cargo-semver-checks`
+/// `Failed in:` line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExtractedSpan {
+    path: String,
+    line: u32,
+    previously: bool,
 }
 
-fn looks_like_source_location(tail: &str) -> bool {
-    let trimmed = tail.trim();
-    if trimmed.starts_with("file ") {
-        return true;
+/// Maps `(normalized_source_path, line)` in baseline/current rustdoc JSON to
+/// the item's or owner's fully-qualified Rust module path so unqualified
+/// `cargo-semver-checks` lints (such as `inherent_method_missing` or
+/// `function_now_doc_hidden`) never collide across modules, even within the
+/// same file.
+#[derive(Default)]
+struct SpanScopes {
+    before: BTreeMap<(String, u32), String>,
+    current: BTreeMap<(String, u32), String>,
+}
+
+impl SpanScopes {
+    fn from_rustdoc(before_path: &Path, current_path: &Path) -> Result<Self> {
+        Ok(Self {
+            before: index_rustdoc_scopes(before_path)?,
+            current: index_rustdoc_scopes(current_path)?,
+        })
     }
-    trimmed.rsplit_once(':').is_some_and(|(path, line)| {
-        !path.is_empty() && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit())
-    })
+
+    fn lookup(&self, span: &ExtractedSpan) -> Option<&str> {
+        let key = (normalize_span_path(&span.path), span.line);
+        if span.previously {
+            self.before
+                .get(&key)
+                .or_else(|| self.current.get(&key))
+                .map(String::as_str)
+        } else {
+            self.current
+                .get(&key)
+                .or_else(|| self.before.get(&key))
+                .map(String::as_str)
+        }
+    }
+}
+
+fn index_rustdoc_scopes(path: &Path) -> Result<BTreeMap<(String, u32), String>> {
+    let text = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let rustdoc: Value =
+        serde_json::from_slice(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let mut scopes = BTreeMap::new();
+    let Some(index) = rustdoc.get("index").and_then(Value::as_object) else {
+        return Ok(scopes);
+    };
+    let Some(paths) = rustdoc.get("paths").and_then(Value::as_object) else {
+        return Ok(scopes);
+    };
+    // Pass 1: direct path entries (structs, enums, traits, functions, consts, statics, macros).
+    for (id, item) in index {
+        if let Some(full_path) = rustdoc_path_for_id(paths, id)
+            && let Some(key) = rustdoc_item_span_key(item)
+        {
+            scopes.entry(key).or_insert(full_path);
+        }
+    }
+    // Pass 2: associate nested children (impl items, trait items, fields, variants)
+    // with their owning type/trait's canonical module path.
+    for (id, item) in index {
+        register_nested_scopes(id, item, index, paths, &mut scopes);
+    }
+    Ok(scopes)
+}
+
+fn rustdoc_path_for_id(paths: &serde_json::Map<String, Value>, id: &str) -> Option<String> {
+    let segments = paths.get(id)?.get("path")?.as_array()?;
+    let parts: Option<Vec<&str>> = segments.iter().map(Value::as_str).collect();
+    let parts = parts?;
+    (!parts.is_empty()).then(|| parts.join("::"))
+}
+
+fn rustdoc_item_span_key(item: &Value) -> Option<(String, u32)> {
+    let span = item.get("span")?;
+    let filename = span.get("filename")?.as_str()?;
+    let line = u32::try_from(span.get("begin")?.as_array()?.first()?.as_u64()?).ok()?;
+    Some((normalize_span_path(filename), line))
+}
+
+fn register_child_scopes(
+    child_ids: &[Value],
+    owner: &str,
+    index: &serde_json::Map<String, Value>,
+    scopes: &mut BTreeMap<(String, u32), String>,
+) {
+    for child_id in child_ids {
+        if let Some(child_key) = value_id_key(child_id)
+            && let Some(child_item) = index.get(&child_key)
+            && let Some(span_key) = rustdoc_item_span_key(child_item)
+        {
+            scopes.entry(span_key).or_insert_with(|| owner.to_owned());
+        }
+    }
+}
+
+fn register_nested_scopes(
+    id: &str,
+    item: &Value,
+    index: &serde_json::Map<String, Value>,
+    paths: &serde_json::Map<String, Value>,
+    scopes: &mut BTreeMap<(String, u32), String>,
+) {
+    let Some(inner) = item.get("inner").and_then(Value::as_object) else {
+        return;
+    };
+    if let Some(imp) = inner.get("impl").and_then(Value::as_object)
+        && let Some(owner_id) = imp
+            .get("for")
+            .and_then(|ty| ty.get("resolved_path"))
+            .and_then(|rp| rp.get("id"))
+            .and_then(value_id_key)
+        && let Some(owner_path) = rustdoc_path_for_id(paths, &owner_id)
+        && let Some(items) = imp.get("items").and_then(Value::as_array)
+    {
+        register_child_scopes(items, &owner_path, index, scopes);
+    }
+    let Some(owner_path) = rustdoc_path_for_id(paths, id) else {
+        return;
+    };
+    if let Some(items) = inner
+        .get("trait")
+        .and_then(|tr| tr.get("items"))
+        .and_then(Value::as_array)
+    {
+        register_child_scopes(items, &owner_path, index, scopes);
+    }
+    if let Some(kind) = inner
+        .get("struct")
+        .and_then(|st| st.get("kind"))
+        .and_then(Value::as_object)
+    {
+        for fields in [
+            kind.get("plain").and_then(|p| p.get("fields")),
+            kind.get("tuple"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        {
+            register_child_scopes(fields, &owner_path, index, scopes);
+        }
+    }
+    if let Some(variants) = inner
+        .get("enum")
+        .and_then(|en| en.get("variants"))
+        .and_then(Value::as_array)
+    {
+        register_child_scopes(variants, &owner_path, index, scopes);
+        for variant_id in variants {
+            if let Some(vid) = value_id_key(variant_id)
+                && let Some(vkind) = index
+                    .get(&vid)
+                    .and_then(|v| v.get("inner"))
+                    .and_then(|i| i.get("variant"))
+                    .and_then(|v| v.get("kind"))
+                    .and_then(Value::as_object)
+            {
+                for fields in [
+                    vkind.get("struct").and_then(|s| s.get("fields")),
+                    vkind.get("tuple"),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_array)
+                {
+                    register_child_scopes(fields, &owner_path, index, scopes);
+                }
+            }
+        }
+    }
+    if let Some(fields) = inner
+        .get("union")
+        .and_then(|un| un.get("fields"))
+        .and_then(Value::as_array)
+    {
+        register_child_scopes(fields, &owner_path, index, scopes);
+    }
+}
+
+fn value_id_key(value: &Value) -> Option<String> {
+    if let Some(n) = value.as_u64() {
+        Some(n.to_string())
+    } else {
+        value.as_str().map(str::to_owned)
+    }
+}
+
+/// Normalizes a source file path from a `cargo-semver-checks` span into a
+/// workspace-independent crate-relative path without volatile temp/archive
+/// prefixes or line numbers (e.g. `.../crates/goodfetch-collie/src/a.rs` ->
+/// `src/a.rs`).
+fn normalize_span_path(path: &str) -> String {
+    let slash = path.replace('\\', "/");
+    if let Some(idx) = slash.rfind("/src/") {
+        return slash[idx + 1..].to_owned();
+    }
+    if let Some(rest) = slash.strip_prefix("./") {
+        return rest.to_owned();
+    }
+    if slash.starts_with("src/") {
+        return slash;
+    }
+    // Strip absolute or archive prefixes when no `src/` segment exists.
+    if slash.starts_with('/') || slash.as_bytes().get(1) == Some(&b':') {
+        return slash
+            .rsplit('/')
+            .next()
+            .unwrap_or(slash.as_str())
+            .to_owned();
+    }
+    slash
+}
+
+/// Normalizes one `Failed in:` line from `cargo-semver-checks` into a stable
+/// item + signature key by stripping ALL volatile `<file>:<line>` span clauses
+/// (including multiple spans on `method_parameter_count_changed`, `, previously
+/// at <file>:<line>`, `, previously in file <file>:<line>`, `in file
+/// <file>:<line>`, `in <file>:<line>`, and `multiple_spans` lists).
+///
+/// For unqualified lints (those whose text does not already include the crate's
+/// module path `<crate_ident>::`), disambiguates the key with the item's
+/// rustdoc module/owner path when available, falling back to its normalized
+/// crate-relative source path (without line number) so identically-named items
+/// in different modules (`a::Call::verbose` vs `b::Call::verbose`) never
+/// collide.
+fn item_key_with_scopes(crate_name: &str, raw: &str, scopes: Option<&SpanScopes>) -> String {
+    let (base, spans) = strip_source_spans(raw);
+    if base.is_empty() || spans.is_empty() {
+        return base;
+    }
+    let crate_ident = crate_name.replace('-', "_");
+    if contains_crate_qualified_path(&base, &crate_ident) {
+        return base;
+    }
+    let mut disambiguators: Vec<String> = Vec::new();
+    for span in &spans {
+        let label = scopes
+            .and_then(|s| s.lookup(span))
+            .map_or_else(|| normalize_span_path(&span.path), str::to_owned);
+        if !label.is_empty() && !disambiguators.contains(&label) {
+            disambiguators.push(label);
+        }
+    }
+    if disambiguators.is_empty() {
+        base
+    } else {
+        format!("{base} ({})", disambiguators.join(", "))
+    }
+}
+
+#[cfg(test)]
+fn item_key(crate_name: &str, raw: &str) -> String {
+    item_key_with_scopes(crate_name, raw, None)
+}
+
+fn contains_crate_qualified_path(text: &str, crate_ident: &str) -> bool {
+    let needle = format!("{crate_ident}::");
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(&needle) {
+        let abs = start + pos;
+        let boundary_ok = abs == 0
+            || !text[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if boundary_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Strips every volatile source-span clause from a `cargo-semver-checks`
+/// `Failed in:` line while preserving surrounding punctuation/text (such as
+/// `, but now takes 3 parameters`) and non-location `in ...` phrases (such as
+/// `in trait foo::Bar` or `in crate::foo`).
+fn strip_source_spans(raw: &str) -> (String, Vec<ExtractedSpan>) {
+    const MARKERS: [(&str, bool); 10] = [
+        (", previously in file ", true),
+        (" previously in file ", true),
+        (", previously at ", true),
+        (" previously at ", true),
+        (", previously in ", true),
+        (" previously in ", true),
+        (", in file ", false),
+        (" in file ", false),
+        (", in ", false),
+        (" in ", false),
+    ];
+
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut spans = Vec::new();
+    let mut idx = 0;
+
+    while idx < trimmed.len() {
+        let rest = &trimmed[idx..];
+        let mut matched = None;
+        for (marker, previously) in MARKERS {
+            if let Some(after_marker) = rest.strip_prefix(marker)
+                && let Some((consumed, mut found)) = consume_span_list(after_marker, previously)
+            {
+                matched = Some((marker.len() + consumed, std::mem::take(&mut found)));
+                break;
+            }
+        }
+        if let Some((skip, found)) = matched {
+            spans.extend(found);
+            idx += skip;
+        } else {
+            let ch = rest.chars().next().expect("invariant: idx < trimmed.len()");
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    (out.trim().to_owned(), spans)
+}
+
+/// Consumes one or more `<path>:<line>` spans starting at the beginning of
+/// `input` (supporting single spans, comma-separated spans, `and`-separated
+/// spans, and bracketed `[a:1, b:2]` lists from `multiple_spans`). Returns the
+/// number of bytes consumed and the extracted spans, or `None` if `input` does
+/// not start with a source span.
+fn consume_span_list(input: &str, previously: bool) -> Option<(usize, Vec<ExtractedSpan>)> {
+    let mut pos = 0;
+    let bracketed = input.starts_with('[');
+    if bracketed {
+        pos += 1;
+    }
+    let mut spans = Vec::new();
+    let (first_len, first_span) = parse_leading_span(&input[pos..], previously)?;
+    spans.push(first_span);
+    pos += first_len;
+
+    loop {
+        let rem = &input[pos..];
+        let sep_len = if rem.starts_with(", and ") {
+            6
+        } else if rem.starts_with(", ") {
+            2
+        } else if rem.starts_with(" and ") {
+            5
+        } else {
+            break;
+        };
+        if let Some((next_len, next_span)) = parse_leading_span(&rem[sep_len..], previously) {
+            spans.push(next_span);
+            pos += sep_len + next_len;
+        } else {
+            break;
+        }
+    }
+
+    if bracketed {
+        if !input[pos..].starts_with(']') {
+            return None;
+        }
+        pos += 1;
+    }
+    Some((pos, spans))
+}
+
+/// Parses one leading `<file>:<line>` token, stopping before whitespace, `,`,
+/// `]`, `)`, or `;`. Rejects non-file tokens like `crate::foo` or `trait`.
+fn parse_leading_span(input: &str, previously: bool) -> Option<(usize, ExtractedSpan)> {
+    let end = input
+        .find(|c: char| c.is_whitespace() || matches!(c, ',' | ']' | ')' | ';'))
+        .unwrap_or(input.len());
+    let token = &input[..end];
+    let (path, line_str) = token.rsplit_once(':')?;
+    if path.is_empty()
+        || path.ends_with(':')
+        || line_str.is_empty()
+        || !line_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let looks_like_file = path.contains('/')
+        || path.contains('\\')
+        || Path::new(path)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs") || ext.eq_ignore_ascii_case("toml"));
+    if !looks_like_file {
+        return None;
+    }
+    let line: u32 = line_str.parse().ok()?;
+    Some((
+        end,
+        ExtractedSpan {
+            path: path.to_owned(),
+            line,
+            previously,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -299,40 +668,112 @@ mod tests {
     use super::{failures, item_key};
 
     #[test]
-    fn item_key_strips_volatile_source_locations_and_keeps_item_and_signature_detail() {
+    fn item_key_strips_all_real_cargo_semver_checks_0_51_span_forms_and_disambiguates_unqualified_items()
+     {
+        // Qualified item: single `previously in file` span.
         assert_eq!(
             item_key(
-                "function goodfetch_collie::testing::engine, previously in file /tmp/a/src/lib.rs:50"
+                "goodfetch-collie",
+                "function goodfetch_collie::testing::engine, previously in file /tmp/a/crates/goodfetch-collie/src/lib.rs:50"
             ),
             "function goodfetch_collie::testing::engine"
         );
+        // Real `method_parameter_count_changed` (cargo-semver-checks@0.51.0) with TWO `in <file>:<line>` spans!
         assert_eq!(
-            item_key("function goodfetch_collie::open, in file /tmp/b/src/lib.rs:27"),
-            "function goodfetch_collie::open"
+            item_key(
+                "goodfetch-collie-client",
+                "goodfetch_collie_client::Run::page_of takes 2 parameters in crates/goodfetch-collie-client/src/run.rs:120, but now takes 3 parameters in crates/goodfetch-collie-client/src/run.rs:145"
+            ),
+            "goodfetch_collie_client::Run::page_of takes 2 parameters, but now takes 3 parameters"
         );
+        // Line-number shifts on BOTH spans of `method_parameter_count_changed` keep the exact same key.
         assert_eq!(
-            item_key("function open in file crates/goodfetch-collie/src/lib.rs:6"),
-            "function open"
+            item_key(
+                "goodfetch-collie-client",
+                "goodfetch_collie_client::Run::page_of takes 2 parameters in target/semver-checks/previous-deadbeef/crates/goodfetch-collie-client/src/run.rs:999, but now takes 3 parameters in crates/goodfetch-collie-client/src/run.rs:1024"
+            ),
+            "goodfetch_collie_client::Run::page_of takes 2 parameters, but now takes 3 parameters"
+        );
+        // Same method with a different parameter count yields a distinct key.
+        assert_ne!(
+            item_key(
+                "goodfetch-collie-client",
+                "goodfetch_collie_client::Run::page_of takes 2 parameters in src/run.rs:10, but now takes 3 parameters in src/run.rs:12"
+            ),
+            item_key(
+                "goodfetch-collie-client",
+                "goodfetch_collie_client::Run::page_of takes 2 parameters in src/run.rs:10, but now takes 4 parameters in src/run.rs:12"
+            )
+        );
+        // Real `, previously at <file>:<line>` lints (`trait_removed_associated_type`,
+        // `trait_removed_associated_constant`, `inherent_associated_pub_const_missing`,
+        // `inherent_associated_const_now_doc_hidden`).
+        assert_eq!(
+            item_key(
+                "goodfetch-collie",
+                "associated type MyTrait::Item, previously at crates/goodfetch-collie/src/a.rs:42"
+            ),
+            "associated type MyTrait::Item (src/a.rs)"
         );
         assert_eq!(
             item_key(
-                "method goodfetch_collie_client::Run::page_of now takes 3 arguments instead of 2, in /work/crates/goodfetch-collie-client/src/lib.rs:42"
+                "goodfetch-collie",
+                "associated constant MyTrait::LIMIT, previously at crates/goodfetch-collie/src/a.rs:18"
             ),
-            "method goodfetch_collie_client::Run::page_of now takes 3 arguments instead of 2"
+            "associated constant MyTrait::LIMIT (src/a.rs)"
         );
         assert_eq!(
-            item_key("struct goodfetch_collie::Foo, previously in src/lib.rs:12"),
-            "struct goodfetch_collie::Foo"
+            item_key(
+                "goodfetch-collie",
+                "Client::DEFAULT_TIMEOUT, previously at crates/goodfetch-collie/src/client.rs:9"
+            ),
+            "Client::DEFAULT_TIMEOUT (src/client.rs)"
         );
-        // Same item with a different signature change yields a distinct key.
-        assert_ne!(
-            item_key("function foo::bar now takes 3 arguments instead of 2, in src/lib.rs:10"),
-            item_key("function foo::bar now takes 4 arguments instead of 2, in src/lib.rs:10")
-        );
-        // Non-location `, in ...` clause is preserved.
+        // Multiple spans from `multiple_spans` helper are all stripped.
         assert_eq!(
-            item_key("variant Foo::Bar, in crate::foo"),
+            item_key(
+                "goodfetch-collie-client",
+                "goodfetch_collie_client::Run::page_of no longer takes &self in crates/goodfetch-collie-client/src/a.rs:10, crates/goodfetch-collie-client/src/b.rs:20"
+            ),
+            "goodfetch_collie_client::Run::page_of no longer takes &self"
+        );
+        // Unqualified `inherent_method_missing` across different modules/files MUST NOT collide,
+        // while staying invariant to line-number shifts and temp archive prefixes.
+        let first_mod_initial = item_key(
+            "goodfetch-collie-client",
+            "Call::verbose, previously in file /tmp/work-1/crates/goodfetch-collie-client/src/a.rs:10",
+        );
+        let first_mod_shifted = item_key(
+            "goodfetch-collie-client",
+            "Call::verbose, previously in file target/semver-checks/previous-abc/crates/goodfetch-collie-client/src/a.rs:99",
+        );
+        let second_mod_initial = item_key(
+            "goodfetch-collie-client",
+            "Call::verbose, previously in file /tmp/work-1/crates/goodfetch-collie-client/src/b.rs:10",
+        );
+        assert_eq!(first_mod_initial, "Call::verbose (src/a.rs)");
+        assert_eq!(first_mod_initial, first_mod_shifted);
+        assert_eq!(second_mod_initial, "Call::verbose (src/b.rs)");
+        assert_ne!(first_mod_initial, second_mod_initial);
+
+        // Non-location `in` clauses are preserved.
+        assert_eq!(
+            item_key(
+                "goodfetch-collie",
+                "associated constant LIMIT in trait goodfetch_collie::MyTrait in crates/goodfetch-collie/src/lib.rs:15"
+            ),
+            "associated constant LIMIT in trait goodfetch_collie::MyTrait"
+        );
+        assert_eq!(
+            item_key("goodfetch-collie", "variant Foo::Bar, in crate::foo"),
             "variant Foo::Bar, in crate::foo"
+        );
+        assert_eq!(
+            item_key(
+                "goodfetch-collie",
+                "feature test-util in the package's Cargo.toml"
+            ),
+            "feature test-util in the package's Cargo.toml"
         );
     }
 
@@ -356,7 +797,7 @@ Failed in:
         assert_eq!(
             parsed["function_missing"]
                 .iter()
-                .map(|raw| item_key(raw))
+                .map(|raw| item_key("goodfetch-collie-client", raw))
                 .collect::<Vec<_>>(),
             vec![
                 "function goodfetch_collie_client::close",

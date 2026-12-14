@@ -21,6 +21,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
+use super::areas::AreaResolver;
 use super::client_scan;
 use super::files::{
     self, AreasFile, ExceptionsFile, Feature, Inventory, Kind, RowsFile, Status, StoryFile,
@@ -89,10 +90,14 @@ pub(crate) fn check(
         .as_ref()
         .map(|file| excepted(file, &features, &tested, &mut findings))
         .unwrap_or_default();
+    let resolver = areas
+        .as_ref()
+        .map(|file| AreaResolver::load(root, file))
+        .transpose()?;
     let mut untested = Vec::new();
     generated(
         &inventory,
-        areas.as_ref(),
+        resolver.as_ref(),
         &tested,
         &excepted,
         &mut untested,
@@ -182,7 +187,7 @@ fn excepted<'a>(
 /// `untested` entry), and one owning area.
 fn generated(
     inventory: &Inventory,
-    areas: Option<&AreasFile>,
+    areas: Option<&AreaResolver<'_>>,
     tested: &BTreeSet<&str>,
     excepted: &BTreeSet<&str>,
     untested: &mut Vec<Finding>,
@@ -212,7 +217,10 @@ fn generated(
             0 => findings.push(Finding::new(
                 "no-area",
                 id,
-                format!("no entry of {} owns the generated Feature", files::AREAS),
+                format!(
+                    "no derived rule or entry of {} owns the generated Feature",
+                    files::AREAS
+                ),
             )),
             _ => findings.push(Finding::new(
                 "two-areas",

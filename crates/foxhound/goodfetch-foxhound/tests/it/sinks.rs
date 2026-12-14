@@ -244,6 +244,62 @@ fn a_replace_sink_holds_the_last_finished_runs_records_alone() {
     assert_eq!(held, expected);
 }
 
+/// A SQLite Sink can accept every staged Record and still fail when it
+/// replaces the destination at the end of the Run.
+///
+/// Covers: story:6-286, story:6-290
+#[test]
+fn a_failed_replace_is_reported_even_when_every_record_was_staged() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let database = env.folder().join("sink.sqlite");
+    precreate_sqlite_sink(&database);
+    let destination = Connection::open(&database).unwrap();
+    destination
+        .execute_batch(
+            "CREATE TRIGGER refuse_swap BEFORE INSERT ON records
+             BEGIN SELECT RAISE(ABORT, 'destination refused replacement'); END;",
+        )
+        .unwrap();
+    let mut engine = crate::attached_with(&env, None, |command| {
+        command.env(DESTINATION, &database);
+    });
+    let index = proving_ground.start_url(MARKDOWN_TASK).unwrap();
+    let (started, _) = crawl_read(
+        &mut engine,
+        &proving_ground,
+        ("failed-swap", &[json!({ "url": index, "label": "page" })]),
+        &json!({ "formats": { "markdown": true }, "follow": "none" }),
+        &json!({
+            "fetch": { "tier": "http" },
+            "sinks": { "mine": {
+                "type": "sqlite",
+                "mode": "replace",
+                "datasets": ["pages"],
+                "destination": format!("env:{DESTINATION}"),
+            } },
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let report = engine.ask("report", "run.report", &json!({ "run_id": "failed-swap" }));
+    assert!(engine.finished());
+    let staged: i64 = destination
+        .query_row(
+            "SELECT count(*) FROM records__goodfetch_staging",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(staged, 1);
+    assert!(rows(&database).is_empty());
+    assert_eq!(report["result"]["sinks"][0]["status"], "failed");
+    let run_db = crate::run_file(&env, "failed-swap");
+    let notes = goodfetch_sink::report::list_notifications(&run_db).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].0, "mine");
+    assert_eq!(notes[0].1, "sink_failed");
+}
+
 /// A Sink of a `type` this engine does not deliver to yet refuses the
 /// crawl at its start with `capability_unavailable`, naming the entry's
 /// `type`, rather than run with Records going nowhere.

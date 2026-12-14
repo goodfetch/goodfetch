@@ -7,8 +7,7 @@
 # manifest's `exclude` keeps it out of the workspace, as it would be, and its
 # own empty `[workspace]` makes it a root even inside a nested checkout. Cargo
 # passes no `[workspace.lints]` to a crate outside the workspace, so the
-# root's lints are copied below, but for its `check-cfg` list of cfgs this
-# crate never reads, as the Kennel's manifest copies them.
+# root's `[workspace.lints]` are copied below, as the Kennel's manifest copies them.
 [workspace]
 
 [package]
@@ -27,6 +26,7 @@ goodfetch-protocol = { version = "0.0", path = "../../../../../goodfetch-protoco
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(goodfetch_callgrind_names)", "cfg(goodfetch_loom)", "cfg(goodfetch_without_opentelemetry)", "cfg(tokio_unstable)"] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -44,4 +44,6 @@ allow_attributes_without_reason = "deny"
 clone_on_ref_ptr = "deny"
 exit = "deny"
 iter_over_hash_type = "deny"
+mod_module_files = "deny"
 undocumented_unsafe_blocks = "deny"
+unused_result_ok = "deny"

@@ -176,6 +176,38 @@ const BOLD_LEVEL: usize = 7;
 static TASK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[-*+]\s+\[[ xX]\]").expect("invariant: a valid pattern"));
 
+/// Matches a negation governing the load-proof phrase immediately after it
+/// within the same clause (e.g. `"zero busy-wait loops"`, `"no sleep or
+/// busy-wait"`, `"without polling or busy-waiting"`, `"does not use busy
+/// loops"`), without bridging across prepositions like `"in"` / `"across"` /
+/// `"under"` (`"zero failures across 50 runs in a row"` still fails).
+static NEGATION_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:^|[\s.,;:!?(\[\u{2013}\u{2014}])",
+        r"(?:no|zero|0|without|never|not|don't|doesn't|didn't|won't|cannot|can't|",
+        r"avoids?|avoiding|bans?|banning|forbids?|forbidding|prohibits?|prohibiting|",
+        r"eliminates?|eliminating|removes?|removing|removed|free\s+of)",
+        r"(?:\s+(?:any|a|an|the|more|extra|additional|further|artificial|manual|",
+        r"explicit|new|remaining|unbounded|synchronous|blocking|thread|cpu|",
+        r"use|using|uses|run|running|runs|add|adding|adds|have|having|has|",
+        r"need|needs|needing|require|requires|requiring|rely|relying|relies|on|",
+        r"ask|asking|asks|for|contain|contains|containing|introduce|introduces|introducing)){0,4}",
+        r"(?:\s+[a-z0-9_-]+\s*(?:,|/|\bor\b|\bnor\b|\band\b)){0,2}",
+        r"[\s`'\x22]*$",
+    ))
+    .expect("invariant: a valid pattern")
+});
+
+/// Whether the match starting at byte offset `start` in `line` is directly
+/// negated within its own clause.
+fn is_negated(line: &str, start: usize) -> bool {
+    let prefix = &line[..start];
+    let clause = prefix
+        .rsplit_once(['.', ';', '!', '?'])
+        .map_or(prefix, |(_, tail)| tail);
+    NEGATION_PREFIX.is_match(clause)
+}
+
 /// Each line of `body` that asks for a proof under artificial load.
 fn asks(body: &str) -> Vec<Ask> {
     // The level of the heading that opened the acceptance criteria, while
@@ -199,7 +231,7 @@ fn asks(body: &str) -> Vec<Ask> {
         if !(acceptance.is_some() || TASK.is_match(line)) {
             continue;
         }
-        if let Some(found) = PROOF.find(line) {
+        if let Some(found) = PROOF.find_iter(line).find(|m| !is_negated(line, m.start())) {
             asks.push(Ask {
                 line: index + 1,
                 words: found.as_str().to_owned(),
@@ -226,5 +258,41 @@ mod tests {
         let found: Vec<usize> = asks(body).iter().map(|ask| ask.line).collect();
 
         assert_eq!(found, lines);
+    }
+
+    #[rstest::rstest]
+    #[case::zero_busy_wait_loops("- [ ] Uses zero busy-wait loops in the poll loop.\n")]
+    #[case::no_busy_waiting("- [ ] No busy-waiting or sleep calls remain.\n")]
+    #[case::no_sleep_or_busy_wait("- [ ] No sleep or busy-wait loops in shutdown.\n")]
+    #[case::without_polling("- [ ] Resolves without polling or busy-waiting.\n")]
+    #[case::without_stress_ng("- [ ] Verified without `stress-ng`.\n")]
+    #[case::do_not_use_busy_loop("- [ ] Does not use busy loops when waiting for readiness.\n")]
+    #[case::avoid_busy_wait("- [ ] Eliminates busy-wait loops on the connection path.\n")]
+    #[case::no_sleep_plain("- [ ] No sleep in tests; waits on an explicit channel signal.\n")]
+    fn negated_load_terms_are_allowed(#[case] body: &str) {
+        assert_eq!(asks(body), vec![]);
+    }
+
+    #[rstest::rstest]
+    #[case::zero_failures_in_runs(
+        "- [ ] Zero failures across 50 runs in a row.\n",
+        "50 runs in a row"
+    )]
+    #[case::never_flakes_consecutive(
+        "- [ ] Never flakes over 20 consecutive runs.\n",
+        "20 consecutive runs"
+    )]
+    #[case::no_errors_under_stress_ng("- [ ] No errors under `stress-ng --cpu 8`.\n", "stress-ng")]
+    #[case::negated_then_positive(
+        "- [ ] Zero busy-wait loops, and passes 50 runs in a row.\n",
+        "50 runs in a row"
+    )]
+    fn positive_load_proofs_beside_negation_still_fail(
+        #[case] body: &str,
+        #[case] expected_words: &str,
+    ) {
+        let found = asks(body);
+        assert_eq!(found.len(), 1, "unexpected findings: {found:?}");
+        assert_eq!(found[0].words, expected_words);
     }
 }

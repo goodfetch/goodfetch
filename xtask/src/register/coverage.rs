@@ -33,6 +33,11 @@ pub(crate) struct Arguments {
     /// Writes the figure in the row when the row has none or a lower one.
     #[arg(long)]
     write: bool,
+    /// Compares against `coverage.project` and prints an informational note on
+    /// regressions without calling GitHub's issues API (used by local `just
+    /// coverage all` and `just coverage compare`).
+    #[arg(long)]
+    compare_only: bool,
     /// The repository whose issues the job keeps, and GitHub's API.
     #[command(flatten)]
     github: github::Arguments,
@@ -114,6 +119,30 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
         std::fs::write(&manifest_path, written)
             .with_context(|| format!("writing {}", manifest_path.display()))?;
         output::line(&format!("wrote {figure:.2} % in {ROW}"));
+        return Ok(ExitCode::SUCCESS);
+    }
+    if arguments.compare_only {
+        match recorded {
+            None => check::note(&[Finding::new(
+                "coverage-first-figure",
+                ROW,
+                format!(
+                    "measured {figure:.2} % of {} lines; run with `--write` to record the initial figure",
+                    total.found
+                ),
+            )]),
+            Some(recorded) if figure < recorded * (1.0 - TOLERANCE) => {
+                check::note(&[Finding::new(
+                    "coverage-fell",
+                    ROW,
+                    format!(
+                        "measured {figure:.2} %, below {recorded:.2} % past the {:.1} % tolerance",
+                        TOLERANCE * 100.0
+                    ),
+                )])
+            }
+            Some(_) => {}
+        }
         return Ok(ExitCode::SUCCESS);
     }
     let (key, title, body) = match recorded {

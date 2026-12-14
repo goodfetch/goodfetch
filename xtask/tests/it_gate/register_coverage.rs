@@ -346,3 +346,23 @@ fn the_row_of_this_repository_can_be_read_and_written() {
         outcome.stdout
     );
 }
+
+#[test]
+fn compare_only_notes_a_fall_without_calling_github() {
+    let workspace = workspace(r#"{ value = 88.61, note = "%" }"#, 80, 100);
+    let github = github("[]");
+
+    let outcome = coverage(&workspace, &github, &["--compare-only"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
+    assert_eq!(
+        outcome.notes(),
+        vec![finding("coverage-fell", "coverage.project")]
+    );
+    assert!(
+        github.writes().is_empty(),
+        "compare-only must never call GitHub API: {:?}",
+        github.writes()
+    );
+}

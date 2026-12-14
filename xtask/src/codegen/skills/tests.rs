@@ -66,7 +66,7 @@ fn skill(name: &str, description: &str, body: &str) -> String {
 }
 
 fn render_at(root: &Path) -> (BTreeMap<String, String>, Vec<(&'static str, String)>) {
-    let (files, findings) = rendered(root, &catalog(), Some(&command_lines())).unwrap();
+    let (files, findings, _) = rendered(root, &catalog(), Some(&command_lines())).unwrap();
     (
         files
             .into_iter()
@@ -270,7 +270,7 @@ fn the_topic_list_is_each_products_rendering_of_the_skills() {
     ))
     .unwrap();
 
-    let (files, findings) = rendered(&root, &catalog, Some(&command_lines)).unwrap();
+    let (files, findings, _) = rendered(&root, &catalog, Some(&command_lines)).unwrap();
 
     let topics: Vec<&str> = files
         .keys()
@@ -302,4 +302,49 @@ fn each_plugin_carries_the_product_version() {
         let manifest: Value = serde_json::from_slice(&text).unwrap();
         assert_eq!(manifest["version"], "1.4.0-rc.2", "{path}");
     }
+}
+
+#[test]
+fn rendered_collie_skill_notes_bare_first_mention_and_blocks_goodfetch_cloud() {
+    let root = workspace(&[(
+        "skills/goodfetch-collie/SKILL.md",
+        &skill(
+            "{{executable}}",
+            "Drives a browser.",
+            "Collie drives one browser page.",
+        ),
+    )]);
+    let (_, findings, notes) = rendered(root.path(), &catalog(), Some(&command_lines())).unwrap();
+    assert!(
+        findings.is_empty(),
+        "bare Collie first mention must not block rendering"
+    );
+    assert_eq!(
+        notes
+            .into_iter()
+            .map(|note| (note.kind, note.subject))
+            .collect::<Vec<_>>(),
+        vec![(
+            "wording",
+            format!("{COLLIE_FOLDER}/goodfetch-collie/SKILL.md:5")
+        )]
+    );
+
+    let cloud_root = workspace(&[(
+        "skills/goodfetch-collie/SKILL.md",
+        &skill(
+            "{{executable}}",
+            "Drives a browser.",
+            "Goodfetch Collie connects to Goodfetch Cloud.",
+        ),
+    )]);
+    let (_, cloud_findings, cloud_notes) =
+        rendered(cloud_root.path(), &catalog(), Some(&command_lines())).unwrap();
+    assert!(cloud_notes.is_empty());
+    assert!(
+        cloud_findings
+            .iter()
+            .any(|finding| finding.kind == "wording" && finding.subject.ends_with("SKILL.md:5")),
+        "Goodfetch Cloud in rendered skill must stay blocking"
+    );
 }

@@ -992,7 +992,11 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::TestTools { command } => test_tools::run(command, environment),
         Command::Tlc { command } => tlc::run(command, environment),
         Command::Watchlist(arguments) => watchlist::run(&arguments, environment),
-        Command::Wording => Ok(check::report(&wording::check(root)?)),
+        Command::Wording => {
+            let checked = wording::check(root)?;
+            check::note(&checked.notes);
+            Ok(check::report(&checked.findings))
+        }
         Command::WorkflowPolicy => Ok(check::report(&workflow_policy::check(root)?)),
     }
 }

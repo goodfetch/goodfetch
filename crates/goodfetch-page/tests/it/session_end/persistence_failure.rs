@@ -2193,3 +2193,609 @@ fn consent_on_wall_ask_sqlite_source_failure_reports_session_persistence_failed(
         assert!(ended.is_ok(), "engine exited with error: {ended:?}");
     });
 }
+
+/// Covers: error:session_persistence_failed
+///
+/// Transient `capture_origin_local_storage(A)` failure after `A -> B` must keep
+/// `A` in `pending_departed` so the next persist on `B`, an `A -> B -> C` chain,
+/// or a zero-page `session.add_cookies` after tab close still captures fresh `A`
+/// (and fails closed while the departed origin remains unreadable) without
+/// overwriting durable state with stale `A` (#4784, #4785).
+#[test]
+fn departed_origin_local_storage_survives_transient_capture_failure_chain_and_tab_close() {
+    use std::collections::BTreeSet;
+
+    #[derive(Default)]
+    struct DepartedFakeState {
+        current_origin: String,
+        origin_storage: BTreeMap<String, Vec<(String, String)>>,
+        session_origin: BTreeMap<String, String>,
+        fail_departed_origins: BTreeSet<String>,
+        cookies: Vec<Value>,
+    }
+
+    let start_departed_ws = |state: Arc<Mutex<DepartedFakeState>>| {
+        CertifiedFakeCdpWs::start_with_hook(
+            CertifiedFakeCdp::new(),
+            Box::new(
+                move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                    let Some(id) = cmd.id else {
+                        return CdpPipeAction::Forward;
+                    };
+                    match cmd.method.as_str() {
+                        "Page.navigate" => {
+                            let raw_url = cmd
+                                .params
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or("about:blank");
+                            let origin = url::Url::parse(raw_url)
+                                .ok()
+                                .map(|parsed| parsed.origin().ascii_serialization())
+                                .unwrap_or_else(|| "null".to_owned());
+                            let host = url::Url::parse(raw_url)
+                                .ok()
+                                .and_then(|parsed| parsed.host_str().map(str::to_owned))
+                                .unwrap_or_default();
+                            if let Some(sid) = cmd.session_id.as_deref() {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .session_origin
+                                    .insert(sid.to_owned(), origin.clone());
+                            }
+                            CdpPipeAction::Respond {
+                                messages: vec![
+                                    json!({
+                                        "method": "Page.frameNavigated",
+                                        "sessionId": cmd.session_id,
+                                        "params": {
+                                            "frame": {
+                                                "id": "frame-departed",
+                                                "loaderId": "loader-departed",
+                                                "url": raw_url,
+                                                "domainAndRegistry": host,
+                                                "securityOrigin": origin,
+                                                "mimeType": "text/html",
+                                                "secureContextType": "Secure",
+                                                "crossOriginIsolatedContextType": "NotIsolated",
+                                                "gatedAPIFeatures": []
+                                            },
+                                            "type": "Navigation"
+                                        }
+                                    }),
+                                    json!({
+                                        "id": id,
+                                        "sessionId": cmd.session_id,
+                                        "result": {
+                                            "frameId": "frame-departed",
+                                            "loaderId": "loader-departed"
+                                        }
+                                    }),
+                                ],
+                                close_transport: false,
+                            }
+                        }
+                        "Storage.setCookies" => {
+                            if let Some(list) = cmd.params.get("cookies").and_then(Value::as_array)
+                            {
+                                let mut guard = state.lock().unwrap();
+                                for item in list {
+                                    let name = item["name"].as_str().unwrap_or_default().to_owned();
+                                    let domain = item["domain"]
+                                        .as_str()
+                                        .unwrap_or("example.test")
+                                        .to_owned();
+                                    let path = item["path"].as_str().unwrap_or("/").to_owned();
+                                    guard.cookies.retain(|c| {
+                                        !(c["name"] == name
+                                            && c["domain"] == domain
+                                            && c["path"] == path)
+                                    });
+                                    guard.cookies.push(json!({
+                                        "name": name,
+                                        "value": item["value"].as_str().unwrap_or_default(),
+                                        "domain": domain,
+                                        "path": path,
+                                        "expires": -1.0,
+                                        "size": 1,
+                                        "httpOnly": false,
+                                        "secure": true,
+                                        "session": true,
+                                        "priority": "Medium",
+                                        "sourceScheme": "Secure",
+                                        "sourcePort": 443,
+                                    }));
+                                }
+                            }
+                            CdpPipeAction::Respond {
+                                messages: vec![json!({ "id": id, "result": {} })],
+                                close_transport: false,
+                            }
+                        }
+                        "Storage.getCookies" => {
+                            let cookies = state.lock().unwrap().cookies.clone();
+                            CdpPipeAction::Respond {
+                                messages: vec![
+                                    json!({ "id": id, "result": { "cookies": cookies } }),
+                                ],
+                                close_transport: false,
+                            }
+                        }
+                        "Input.dispatchMouseEvent" => CdpPipeAction::Respond {
+                            messages: vec![json!({
+                                "id": id,
+                                "sessionId": cmd.session_id,
+                                "result": {}
+                            })],
+                            close_transport: false,
+                        },
+                        "Runtime.callFunctionOn" => {
+                            let decl = cmd
+                                .params
+                                .get("functionDeclaration")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if decl.contains("localStorage.setItem") {
+                                let mut guard = state.lock().unwrap();
+                                if let Some(origin) = cmd
+                                    .session_id
+                                    .as_deref()
+                                    .and_then(|sid| guard.session_origin.get(sid))
+                                    .cloned()
+                                {
+                                    let entry = guard.origin_storage.entry(origin).or_default();
+                                    if let Some(items) = cmd
+                                        .params
+                                        .get("arguments")
+                                        .and_then(Value::as_array)
+                                        .and_then(|args| args.first())
+                                        .and_then(|arg| arg.get("value"))
+                                        .and_then(Value::as_array)
+                                    {
+                                        for pair in items {
+                                            if let Some(arr) = pair.as_array()
+                                                && arr.len() == 2
+                                                && let (Some(k), Some(v)) =
+                                                    (arr[0].as_str(), arr[1].as_str())
+                                            {
+                                                entry.retain(|(existing, _)| existing != k);
+                                                entry.push((k.to_owned(), v.to_owned()));
+                                            }
+                                        }
+                                    }
+                                }
+                                return CdpPipeAction::Respond {
+                                    messages: vec![json!({
+                                        "id": id,
+                                        "sessionId": cmd.session_id,
+                                        "result": { "result": { "type": "boolean", "value": true } }
+                                    })],
+                                    close_transport: false,
+                                };
+                            }
+                            if decl.contains("localStorageItems") {
+                                let guard = state.lock().unwrap();
+                                let origin = cmd
+                                    .session_id
+                                    .as_deref()
+                                    .and_then(|sid| guard.session_origin.get(sid))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if guard.fail_departed_origins.contains(&origin) {
+                                    return CdpPipeAction::Respond {
+                                        messages: vec![json!({
+                                            "id": id,
+                                            "sessionId": cmd.session_id,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": "injected departed capture failure"
+                                            }
+                                        })],
+                                        close_transport: false,
+                                    };
+                                }
+                                let items = guard
+                                    .origin_storage
+                                    .get(&origin)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                return CdpPipeAction::Respond {
+                                    messages: vec![json!({
+                                        "id": id,
+                                        "sessionId": cmd.session_id,
+                                        "result": {
+                                            "result": {
+                                                "type": "object",
+                                                "value": {
+                                                    "localStorage": items,
+                                                    "indexedDB": []
+                                                }
+                                            }
+                                        }
+                                    })],
+                                    close_transport: false,
+                                };
+                            }
+                            if decl.contains("localStorage") {
+                                let guard = state.lock().unwrap();
+                                let origin = guard.current_origin.clone();
+                                let items = guard
+                                    .origin_storage
+                                    .get(&origin)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                return CdpPipeAction::Respond {
+                                    messages: vec![json!({
+                                        "id": id,
+                                        "sessionId": cmd.session_id,
+                                        "result": {
+                                            "result": {
+                                                "type": "object",
+                                                "value": { "origin": origin, "items": items }
+                                            }
+                                        }
+                                    })],
+                                    close_transport: false,
+                                };
+                            }
+                            CdpPipeAction::Forward
+                        }
+                        _ => CdpPipeAction::Forward,
+                    }
+                },
+            ),
+        )
+        .expect("CertifiedFakeCdpWs starts")
+    };
+
+    let _env = TestEnv::new();
+    let home = tempfile::tempdir().expect("temp home");
+    let run_id = "run-departed-pending-chain";
+    let session1_holder = Arc::new(Mutex::new(String::new()));
+    let session2_holder = Arc::new(Mutex::new(String::new()));
+
+    // Phase 1: exercise A->B transient failure + retry on B, B->C->D chain,
+    // and failed departed capture followed by tab close + zero-page add_cookies.
+    {
+        let state = Arc::new(Mutex::new(DepartedFakeState::default()));
+        let fake = start_departed_ws(Arc::clone(&state));
+        let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+        let home_path = home.path().to_path_buf();
+        let s1_out = Arc::clone(&session1_holder);
+        let s2_out = Arc::clone(&session2_holder);
+        let rt = live_runtime();
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let deps = Dependencies {
+                clock: Clock::system(),
+                ..dependencies(&home_path)
+            };
+            let driver = async {
+                let mut rpc = RpcClient::connect(&dialer).await;
+                let started = rpc
+                    .call(
+                        "run.start",
+                        json!({
+                            "run_id": run_id,
+                            "settings": { "browser": { "headless": false } }
+                        }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "run.start: {started}");
+
+                // Session 1: A -> B (transient capture fail) -> retry on B -> C (fail B) -> D (drains B & C).
+                let s1 = rpc
+                    .call("run.new_session", json!({ "run_id": run_id }))
+                    .await["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                *s1_out.lock().unwrap() = s1.clone();
+                let p1 = rpc
+                    .call("session.new_page", json!({ "session_id": s1 }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                {
+                    let mut g = state.lock().unwrap();
+                    g.current_origin = "https://a.example".to_owned();
+                    g.origin_storage.insert(
+                        "https://a.example".to_owned(),
+                        vec![("k_a".to_owned(), "a-v1".to_owned())],
+                    );
+                }
+                let ok1 = rpc
+                    .call(
+                        "page.mouse.click",
+                        json!({ "page_id": p1, "x": 10.0, "y": 10.0 }),
+                    )
+                    .await;
+                assert!(ok1.get("result").is_some(), "initial click on A: {ok1}");
+
+                // Mutate A, depart to B, inject transient capture_origin_local_storage(A) failure.
+                {
+                    let mut g = state.lock().unwrap();
+                    g.origin_storage.insert(
+                        "https://a.example".to_owned(),
+                        vec![("k_a".to_owned(), "a-v2-fresh".to_owned())],
+                    );
+                    g.current_origin = "https://b.example".to_owned();
+                    g.origin_storage.insert(
+                        "https://b.example".to_owned(),
+                        vec![("k_b".to_owned(), "b-v1".to_owned())],
+                    );
+                    g.fail_departed_origins
+                        .insert("https://a.example".to_owned());
+                }
+                let fail_a = rpc
+                    .call(
+                        "page.mouse.click",
+                        json!({ "page_id": p1, "x": 10.0, "y": 10.0 }),
+                    )
+                    .await;
+                assert_eq!(
+                    fail_a["error"]["data"]["code"], "session_persistence_failed",
+                    "transient departed A capture failure must fail closed: {fail_a}"
+                );
+                assert_eq!(fail_a["error"]["data"]["stage"], "capture", "{fail_a}");
+
+                // Disarm fault and persist again on B (same origin): pending A must be drained now.
+                state
+                    .lock()
+                    .unwrap()
+                    .fail_departed_origins
+                    .remove("https://a.example");
+                let retry_b = rpc
+                    .call(
+                        "page.mouse.click",
+                        json!({ "page_id": p1, "x": 10.0, "y": 10.0 }),
+                    )
+                    .await;
+                assert!(
+                    retry_b.get("result").is_some(),
+                    "retry on B should drain pending A: {retry_b}"
+                );
+
+                // Chain B -> C (fail B) -> D (disarm B; both B and C must drain).
+                {
+                    let mut g = state.lock().unwrap();
+                    g.origin_storage.insert(
+                        "https://b.example".to_owned(),
+                        vec![("k_b".to_owned(), "b-v2-chain".to_owned())],
+                    );
+                    g.current_origin = "https://c.example".to_owned();
+                    g.origin_storage.insert(
+                        "https://c.example".to_owned(),
+                        vec![("k_c".to_owned(), "c-v1".to_owned())],
+                    );
+                    g.fail_departed_origins
+                        .insert("https://b.example".to_owned());
+                }
+                let fail_b = rpc
+                    .call(
+                        "page.mouse.click",
+                        json!({ "page_id": p1, "x": 10.0, "y": 10.0 }),
+                    )
+                    .await;
+                assert_eq!(
+                    fail_b["error"]["data"]["code"], "session_persistence_failed",
+                    "chain B capture failure must fail closed: {fail_b}"
+                );
+                {
+                    let mut g = state.lock().unwrap();
+                    g.origin_storage.insert(
+                        "https://c.example".to_owned(),
+                        vec![("k_c".to_owned(), "c-v2-chain".to_owned())],
+                    );
+                    g.current_origin = "https://d.example".to_owned();
+                    g.origin_storage.insert(
+                        "https://d.example".to_owned(),
+                        vec![("k_d".to_owned(), "d-v1".to_owned())],
+                    );
+                    g.fail_departed_origins.remove("https://b.example");
+                }
+                let drain_chain = rpc
+                    .call(
+                        "page.mouse.click",
+                        json!({ "page_id": p1, "x": 10.0, "y": 10.0 }),
+                    )
+                    .await;
+                assert!(
+                    drain_chain.get("result").is_some(),
+                    "D click must drain both pending B and newly departed C: {drain_chain}"
+                );
+
+                // Session 2: departed D fails on D -> E, then tab closes (`pages.is_empty()`),
+                // zero-page `add_cookies` fails closed while D fails and drains D once healthy.
+                let s2 = rpc
+                    .call("run.new_session", json!({ "run_id": run_id }))
+                    .await["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                *s2_out.lock().unwrap() = s2.clone();
+                let p2 = rpc
+                    .call("session.new_page", json!({ "session_id": s2 }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                {
+                    let mut g = state.lock().unwrap();
+                    g.current_origin = "https://d2.example".to_owned();
+                    g.origin_storage.insert(
+                        "https://d2.example".to_owned(),
+                        vec![("k_d2".to_owned(), "d2-v1".to_owned())],
+                    );
+                }
+                assert!(
+                    rpc.call(
+                        "page.mouse.click",
+                        json!({ "page_id": p2, "x": 10.0, "y": 10.0 }),
+                    )
+                    .await
+                    .get("result")
+                    .is_some()
+                );
+                {
+                    let mut g = state.lock().unwrap();
+                    g.origin_storage.insert(
+                        "https://d2.example".to_owned(),
+                        vec![("k_d2".to_owned(), "d2-v2-closed-tab".to_owned())],
+                    );
+                    g.current_origin = "https://e2.example".to_owned();
+                    g.origin_storage.insert(
+                        "https://e2.example".to_owned(),
+                        vec![("k_e2".to_owned(), "e2-v1".to_owned())],
+                    );
+                    g.fail_departed_origins
+                        .insert("https://d2.example".to_owned());
+                }
+                let fail_d2 = rpc
+                    .call(
+                        "page.mouse.click",
+                        json!({ "page_id": p2, "x": 10.0, "y": 10.0 }),
+                    )
+                    .await;
+                assert_eq!(fail_d2["error"]["data"]["stage"], "capture", "{fail_d2}");
+
+                // Close tab so `pages.is_empty()` is true while `d2.example` is pending.
+                let closed = rpc.call("page.close", json!({ "page_id": p2 })).await;
+                assert!(closed.get("result").is_some(), "page.close: {closed}");
+
+                let blocked_add = rpc
+                    .call(
+                        "session.add_cookies",
+                        json!({
+                            "session_id": s2,
+                            "cookies": [{
+                                "name": "c_blocked",
+                                "value": "1",
+                                "domain": "e2.example",
+                                "path": "/"
+                            }]
+                        }),
+                    )
+                    .await;
+                assert_eq!(
+                    blocked_add["error"]["data"]["code"], "session_persistence_failed",
+                    "zero-page add_cookies must fail closed while pending departed origin fails: {blocked_add}"
+                );
+                assert_eq!(
+                    blocked_add["error"]["data"]["stage"], "capture",
+                    "{blocked_add}"
+                );
+
+                // Disarm d2 fault: zero-page add_cookies now drains pending d2.
+                state
+                    .lock()
+                    .unwrap()
+                    .fail_departed_origins
+                    .remove("https://d2.example");
+                let ok_add = rpc
+                    .call(
+                        "session.add_cookies",
+                        json!({
+                            "session_id": s2,
+                            "cookies": [{
+                                "name": "c_ok",
+                                "value": "1",
+                                "domain": "e2.example",
+                                "path": "/"
+                            }]
+                        }),
+                    )
+                    .await;
+                assert!(
+                    ok_add.get("result").is_some(),
+                    "zero-page add_cookies should drain pending d2 once readable: {ok_add}"
+                );
+
+                let paused = rpc.call("run.pause", json!({ "run_id": run_id })).await;
+                assert!(paused.get("result").is_some(), "run.pause: {paused}");
+                rpc.close().await;
+            };
+            let (ended, ()) =
+                tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+            assert!(ended.is_ok(), "engine exited with error: {ended:?}");
+        });
+        fake.shutdown();
+    }
+
+    // Phase 2: Fresh engine resumes and seats both Sessions; `driver.restore` writes
+    // the durably persisted `localStorage` into `resumed_state.origin_storage`.
+    let s1 = session1_holder.lock().unwrap().clone();
+    let s2 = session2_holder.lock().unwrap().clone();
+    let resumed_state = Arc::new(Mutex::new(DepartedFakeState::default()));
+    {
+        let fake = start_departed_ws(Arc::clone(&resumed_state));
+        let eng = engine(Metrics::none(), Launcher::cdp_endpoint(fake.url(), None));
+        let home_path = home.path().to_path_buf();
+        let rt = live_runtime();
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let deps = Dependencies {
+                clock: Clock::system(),
+                ..dependencies(&home_path)
+            };
+            let driver = async {
+                let mut rpc = RpcClient::connect(&dialer).await;
+                let resumed = rpc
+                    .call(
+                        "run.resume",
+                        json!({
+                            "run_id": run_id,
+                            "settings": { "browser": { "headless": false } }
+                        }),
+                    )
+                    .await;
+                assert!(resumed.get("result").is_some(), "run.resume: {resumed}");
+                let p1 = rpc
+                    .call("session.new_page", json!({ "session_id": s1 }))
+                    .await;
+                assert!(p1.get("result").is_some(), "resumed s1 new_page: {p1}");
+                let p2 = rpc
+                    .call("session.new_page", json!({ "session_id": s2 }))
+                    .await;
+                assert!(p2.get("result").is_some(), "resumed s2 new_page: {p2}");
+                let finished = rpc.call("run.finish", json!({ "run_id": run_id })).await;
+                assert!(finished.get("result").is_some(), "run.finish: {finished}");
+                rpc.close().await;
+            };
+            let (ended, ()) =
+                tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+            assert!(ended.is_ok(), "engine exited with error: {ended:?}");
+        });
+        fake.shutdown();
+    }
+
+    let restored = &resumed_state.lock().unwrap().origin_storage;
+    assert_eq!(
+        restored.get("https://a.example"),
+        Some(&vec![("k_a".to_owned(), "a-v2-fresh".to_owned())]),
+        "retried departed A must persist fresh localStorage: {restored:?}"
+    );
+    assert_eq!(
+        restored.get("https://b.example"),
+        Some(&vec![("k_b".to_owned(), "b-v2-chain".to_owned())]),
+        "chained departed B must persist fresh localStorage: {restored:?}"
+    );
+    assert_eq!(
+        restored.get("https://c.example"),
+        Some(&vec![("k_c".to_owned(), "c-v2-chain".to_owned())]),
+        "chained departed C must persist fresh localStorage: {restored:?}"
+    );
+    assert_eq!(
+        restored.get("https://d.example"),
+        Some(&vec![("k_d".to_owned(), "d-v1".to_owned())]),
+        "current origin D must persist localStorage: {restored:?}"
+    );
+    assert_eq!(
+        restored.get("https://d2.example"),
+        Some(&vec![("k_d2".to_owned(), "d2-v2-closed-tab".to_owned())]),
+        "departed D2 drained after tab close via add_cookies must survive resume: {restored:?}"
+    );
+}

@@ -899,3 +899,137 @@ fn capture_origin_local_storage_returns_error_when_commit_fails() {
         );
     });
 }
+
+/// `SessionDriver::capture_if_seated` must fail closed with `Err` when
+/// `on_origin` fails to commit an origin's temporary storage document instead
+/// of silently continuing and dropping that origin's storage (#4784, #4785).
+#[test]
+fn capture_if_seated_returns_error_when_commit_fails() {
+    runtime().block_on(async {
+        let ((connection, driver), mut played) = replay::connected();
+        let browser = Browser::played(connection);
+        let origins = Origins::default();
+        origins.seed([ORIGIN.to_owned()]);
+        let session_driver = SessionDriver::new(
+            Played(browser.clone()),
+            SessionEgress::default(),
+            crate::emulation::SessionEmulation::default(),
+            None,
+        );
+        session_driver
+            .context
+            .set("context".to_owned())
+            .expect("invariant: the driver was just made");
+        let done = Notify::new();
+        let stopped = Notify::new();
+        let (_, outcome, ()) = tokio::join!(
+            driver.run(),
+            async {
+                let res = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    session_driver.capture_if_seated(&origins),
+                )
+                .await;
+                done.notify_one();
+                stopped.notified().await;
+                drop((session_driver, browser));
+                res
+            },
+            async {
+                let cookies = played.command().await;
+                assert_eq!(cookies["method"], "Storage.getCookies");
+                assert!(
+                    played
+                        .send(&[replay::answer(&cookies, json!({ "cookies": [] }))])
+                        .await
+                );
+                let create = played.command().await;
+                assert_eq!(create["method"], "Target.createTarget");
+                assert!(
+                    played
+                        .send(&[replay::answer(&create, json!({ "targetId": "target-1" }))])
+                        .await
+                );
+                let attach = played.command().await;
+                assert_eq!(attach["method"], "Target.attachToTarget");
+                assert!(
+                    played
+                        .send(&[replay::answer(&attach, json!({ "sessionId": SESSION }))])
+                        .await
+                );
+                let fetch_en = played.command().await;
+                assert_eq!(fetch_en["method"], "Fetch.enable");
+                assert!(played.send(&[replay::answer(&fetch_en, json!({}))]).await);
+                let page_en = played.command().await;
+                assert_eq!(page_en["method"], "Page.enable");
+                assert!(played.send(&[replay::answer(&page_en, json!({}))]).await);
+                let nav = played.command().await;
+                assert_eq!(nav["method"], "Page.navigate");
+                assert!(
+                    played
+                        .send(&[replay::answer(
+                            &nav,
+                            json!({
+                                "frameId": FRAME,
+                                "loaderId": "loader-o",
+                                "errorText": "net::ERR_ABORTED"
+                            }),
+                        )])
+                        .await
+                );
+                let close = played.command().await;
+                assert_eq!(close["method"], "Target.closeTarget");
+                assert!(
+                    played
+                        .send(&[replay::answer(&close, json!({ "success": true }))])
+                        .await
+                );
+                done.notified().await;
+                stopped.notify_one();
+                drop(played);
+            },
+        );
+        let result = outcome.expect("capture_if_seated must not hang");
+        let error =
+            result.expect_err("origin commit failure in capture_if_seated must fail closed");
+        assert_eq!(
+            error.code(),
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError.name(),
+            "expected InternalError code, got: {error:?}"
+        );
+        assert!(
+            error.message().contains(ORIGIN),
+            "expected error to name origin {ORIGIN}, got: {}",
+            error.message()
+        );
+    });
+}
+
+/// `SessionDriver::capture_if_seated` must fail closed with `Err` when
+/// `on_origin` returns a `null` payload instead of silently continuing and
+/// dropping that origin's storage (#4784, #4785).
+#[test]
+fn capture_if_seated_returns_error_when_payload_is_null() {
+    runtime().block_on(async {
+        let (result, methods) = capture_origin_once(json!({
+            "result": { "type": "object", "subtype": "null", "value": null },
+        }))
+        .await;
+        let error = result.expect_err("null storage payload in capture_if_seated must fail closed");
+        assert_eq!(
+            error.code(),
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError.name(),
+            "expected InternalError code, got: {error:?}"
+        );
+        assert!(
+            error.message().contains(ORIGIN),
+            "expected error to name origin {ORIGIN}, got: {}",
+            error.message()
+        );
+        assert_eq!(
+            methods.last().map(String::as_str),
+            Some("Target.closeTarget"),
+            "temporary storage target must still close on null payload: {methods:?}"
+        );
+    });
+}

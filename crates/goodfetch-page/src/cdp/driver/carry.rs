@@ -641,27 +641,7 @@ impl<B: Connect> SessionDriver<B> {
         let mut stored = Vec::new();
         let mut indexed_db = Vec::new();
         for origin in origins.list() {
-            let Some(mut values) = on_origin(
-                &browser,
-                context,
-                &origin,
-                &[(READ_ORIGIN_STORAGE, Value::Null)],
-            )
-            .await?
-            else {
-                continue;
-            };
-            let read = values.pop().unwrap_or(Value::Null);
-            if read.is_null() {
-                continue;
-            }
-            let captured: CapturedOriginStorage =
-                serde_json::from_value(read).map_err(|error| {
-                    CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!("a Session's storage of {origin} had an unexpected shape: {error}"),
-                    )
-                })?;
+            let captured = read_origin_storage_for(&browser, context, &origin).await?;
             if !captured.local_storage.is_empty() {
                 stored.push((origin.clone(), captured.local_storage));
             }
@@ -686,34 +666,7 @@ impl<B: Connect> SessionDriver<B> {
             return Ok(None);
         };
         let browser = self.browser.connect().await?;
-        let Some(mut values) = on_origin(
-            &browser,
-            context,
-            origin,
-            &[(READ_ORIGIN_STORAGE, Value::Null)],
-        )
-        .await?
-        else {
-            return Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!(
-                    "a Session's departed origin {origin} could not commit to capture localStorage"
-                ),
-            ));
-        };
-        let read = values.pop().unwrap_or(Value::Null);
-        if read.is_null() {
-            return Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("a Session's storage of {origin} returned an empty payload"),
-            ));
-        }
-        let captured: CapturedOriginStorage = serde_json::from_value(read).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("a Session's storage of {origin} had an unexpected shape: {error}"),
-            )
-        })?;
+        let captured = read_origin_storage_for(&browser, context, origin).await?;
         Ok(Some(captured.local_storage))
     }
 
@@ -1108,6 +1061,42 @@ impl PageDriver {
         let failure = last_gone.expect("invariant: loop exits only after recording ContextGone");
         Err(self.browser.failed(call, &failure).await)
     }
+}
+
+/// Reads `localStorage` and `IndexedDB` for `origin` on a temporary empty
+/// document in `context`, failing closed if the document fails to commit or
+/// returns an empty/malformed payload (#4784, #4785).
+async fn read_origin_storage_for(
+    browser: &Browser,
+    context: &browser::BrowserContextID,
+    origin: &str,
+) -> Result<CapturedOriginStorage, CallError> {
+    let Some(mut values) = on_origin(
+        browser,
+        context,
+        origin,
+        &[(READ_ORIGIN_STORAGE, Value::Null)],
+    )
+    .await?
+    else {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("a Session's origin {origin} could not commit to capture storage"),
+        ));
+    };
+    let read = values.pop().unwrap_or(Value::Null);
+    if read.is_null() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("a Session's storage of {origin} returned an empty payload"),
+        ));
+    }
+    serde_json::from_value(read).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("a Session's storage of {origin} had an unexpected shape: {error}"),
+        )
+    })
 }
 
 /// Calls each `(function, argument)` pair in order in the guard's world of a

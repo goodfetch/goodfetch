@@ -794,6 +794,10 @@ impl RecordedSourceBase {
 #[derive(Default)]
 struct SavedState {
     storage: BTreeMap<String, Vec<(String, String)>>,
+    /// Departed origins whose live `localStorage` has not yet been durably
+    /// captured (#4784, #4785), surviving transient capture failures,
+    /// `A -> B -> C` chains, tab close, and session-wide captures.
+    pending_departed: BTreeSet<String>,
     /// Snapshot last confirmed written to `page_sessions.state` in SQLite.
     last_durable: Carried,
     /// Latest snapshot observed from the live browser context.
@@ -804,6 +808,7 @@ impl SavedState {
     fn seeded(initial: Carried) -> Self {
         Self {
             storage: initial.storage_map(),
+            pending_departed: BTreeSet::new(),
             last_durable: initial.clone(),
             latest_observation: initial,
         }
@@ -3743,15 +3748,14 @@ async fn drop_unapproved_saved_identity_cache(open: &Session, name: &str) {
     }
 }
 
-/// Captures `page`'s cookies and current-origin `localStorage`, refreshes any
-/// departed origin's `localStorage` across cross-origin navigations, and
-/// updates `saved.latest_observation` without modifying `saved.last_durable`.
-async fn capture_page_with_departed(
-    open: &Session,
+/// Captures `page`'s cookies and current-origin `localStorage`, then records
+/// any departed origin into `saved.pending_departed` and updates
+/// `page.last_origin` only after the capture succeeds (#4784, #4785).
+async fn capture_page_and_track_departed(
     page: &OpenPage,
     saved: &mut SavedState,
-) -> Result<Carried, SessionPersistenceStage> {
-    let (mut carried, current_origin) = page
+) -> Result<(Carried, Option<String>), SessionPersistenceStage> {
+    let (carried, current_origin) = page
         .driver
         .capture_page_state_with_origin(&mut saved.storage)
         .await
@@ -3762,67 +3766,120 @@ async fn capture_page_with_departed(
     let previous_origin = {
         let mut slot = page.last_origin.lock();
         let prev = slot.clone();
-        if let Some(origin) = &current_origin {
-            *slot = Some(origin.clone());
-        }
+        *slot = current_origin.clone();
         prev
     };
     if let Some(departed) = previous_origin
         && current_origin.as_deref() != Some(departed.as_str())
     {
+        saved.pending_departed.insert(departed);
+    }
+    Ok((carried, current_origin))
+}
+
+/// Drains every origin in `saved.pending_departed` by reading its live
+/// `localStorage` in the Session's browser context, removing an origin only on
+/// `Ok(Some(_))` and failing closed on `Ok(None)` or `Err` (#4784, #4785).
+async fn drain_pending_departed(
+    open: &Session,
+    saved: &mut SavedState,
+    mut carried: Carried,
+) -> Result<Carried, SessionPersistenceStage> {
+    if saved.pending_departed.is_empty() {
+        return Ok(carried);
+    }
+    let pending: Vec<String> = saved.pending_departed.iter().cloned().collect();
+    let mut storage_updated = false;
+    for departed in pending {
         match open.seat.capture_origin_local_storage(&departed).await {
             Ok(Some(items)) => {
                 if items.is_empty() {
                     saved.storage.remove(&departed);
                 } else {
-                    saved.storage.insert(departed, items);
+                    saved.storage.insert(departed.clone(), items);
                 }
-                carried = crate::cdp::carried::Carried::from_captured_storage(
-                    carried,
-                    saved
-                        .storage
-                        .iter()
-                        .map(|(origin, items)| (origin.clone(), items.clone()))
-                        .collect(),
-                );
+                saved.pending_departed.remove(&departed);
+                storage_updated = true;
             }
-            Ok(None) => {}
+            Ok(None) => {
+                tracing::debug!(
+                    origin = %departed,
+                    "departed origin localStorage unavailable because browser context is not seated"
+                );
+                return Err(SessionPersistenceStage::Capture);
+            }
             Err(error) => {
-                tracing::debug!(%error, "could not capture departed origin localStorage");
+                tracing::debug!(
+                    %error,
+                    origin = %departed,
+                    "could not capture departed origin localStorage"
+                );
                 return Err(SessionPersistenceStage::Capture);
             }
         }
     }
+    if storage_updated {
+        carried = crate::cdp::carried::Carried::from_captured_storage(
+            carried,
+            saved
+                .storage
+                .iter()
+                .map(|(origin, items)| (origin.clone(), items.clone()))
+                .collect(),
+        );
+    }
+    Ok(carried)
+}
+
+/// Captures `page`'s cookies and current-origin `localStorage`, refreshes any
+/// departed origins' `localStorage` across cross-origin navigations, and
+/// updates `saved.latest_observation` without modifying `saved.last_durable`.
+async fn capture_page_with_departed(
+    open: &Session,
+    page: &OpenPage,
+    saved: &mut SavedState,
+) -> Result<Carried, SessionPersistenceStage> {
+    let (carried, current_origin) = capture_page_and_track_departed(page, saved).await?;
+    if let Some(origin) = &current_origin {
+        saved.pending_departed.remove(origin);
+    }
+    let mut carried = drain_pending_departed(open, saved, carried).await?;
     carried.inherit_extra_storage_from(&saved.latest_observation);
     saved.latest_observation = carried.clone();
     Ok(carried)
 }
 
-async fn capture_session_carried(open: &Session) -> Result<Carried, CallError> {
+async fn capture_session_carried(open: &Session) -> Result<Carried, SessionPersistenceStage> {
     let mut saved = open.saved_state.lock().await;
     let pages = open.pages.all();
     let mut captured = if pages.is_empty() {
-        match open.seat.capture_carried_if_seated().await? {
-            Some(live) => {
+        match open.seat.capture_carried_if_seated().await {
+            Ok(Some(live)) => {
                 saved.storage = live.storage_map();
                 live
             }
-            None => saved.latest_observation.clone(),
+            Ok(None) => saved.latest_observation.clone(),
+            Err(error) => {
+                tracing::debug!(%error, "could not capture Session cookies and storage");
+                return Err(SessionPersistenceStage::Capture);
+            }
         }
     } else {
         let mut latest = saved.latest_observation.clone();
+        let mut live_origins = BTreeSet::new();
         for (_, page) in &pages {
-            let (state, origin) = page
-                .driver
-                .capture_page_state_with_origin(&mut saved.storage)
-                .await?;
-            if let Some(origin) = origin {
-                *page.last_origin.lock() = Some(origin);
+            let (state, current_origin) = capture_page_and_track_departed(page, &mut saved).await?;
+            if let Some(origin) = current_origin {
+                live_origins.insert(origin);
             }
             latest = state;
         }
+        for origin in &live_origins {
+            saved.pending_departed.remove(origin);
+        }
         latest
     };
+    captured = drain_pending_departed(open, &mut saved, captured).await?;
     captured.inherit_extra_storage_from(&saved.latest_observation);
     saved.latest_observation = captured.clone();
     Ok(captured)

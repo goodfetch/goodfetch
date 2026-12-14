@@ -2083,3 +2083,300 @@ fn resumed_profile_directory_session_reopens_in_place_and_fails_closed_when_unav
         }));
     }
 }
+
+/// Real-browser test: an in-page cross-origin transition `A -> B` followed
+/// directly by `session.save_identity` or `session.add_cookies` must capture
+/// departed origin `A`'s fresh `localStorage` instead of dropping it (#4784, #4785).
+#[test]
+fn departed_origin_local_storage_captured_on_direct_save_identity_and_add_cookies() {
+    use std::time::Duration;
+
+    use goodfetch_engine::{Channel, Composition, Engine, Identity};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{HELLO, ProductVersion, Surface};
+    use goodfetch_recording_gate::RecordingGate;
+    use goodfetch_test_client::Hello;
+    use goodfetch_test_support::{ProvingGround, browser_cache};
+
+    use crate::handler_page::{
+        NoBlocks, dependencies as pg_dependencies, pins, proving_ground_settings,
+    };
+
+    type RealPhaseWork = Box<
+        dyn FnOnce(RpcClient) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
+    >;
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 47840).expect("the Proving ground starts");
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let settings = proving_ground_settings(&proving_ground, serde_json::Map::new());
+    let origin_a = proving_ground.url("1.navigation.test", "/");
+    let origin_b = proving_ground.url("2.navigation.test", "/");
+    let run_id = "run-departed-direct-save-cookies";
+    let saved_name = "departed-direct-save";
+
+    let run_real_phase = |work: RealPhaseWork| {
+        let gate = RecordingGate::new();
+        let composition = Composition::default()
+            .with(goodfetch_engine::contribution())
+            .with(goodfetch_page::contribution_with(
+                (pins(), Launcher::Executable),
+                gate,
+                Arc::new(NoBlocks),
+            ));
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.0.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let eng = Engine::new(identity, &composition)
+            .unwrap()
+            .with_metrics(Metrics::none());
+        let rt = live_runtime();
+        rt.block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let deps = pg_dependencies(env.home(), &cache, Clock::system());
+            let driver = async {
+                let (read, write) = dialer
+                    .connect()
+                    .await
+                    .expect("invariant: the engine listens")
+                    .split();
+                let mut rpc = RpcClient {
+                    reader: BufReader::new(read),
+                    writer: write,
+                    next_id: 1,
+                };
+                let hello = rpc
+                    .call(
+                        HELLO,
+                        serde_json::to_value(
+                            Hello::needing(Product::Collie)
+                                .surface(Surface::Cli)
+                                .params(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                assert!(hello.get("result").is_some(), "hello: {hello}");
+                tokio::time::timeout(Duration::from_secs(90), work(rpc))
+                    .await
+                    .expect("real browser phase timed out");
+            };
+            let (ended, ()) =
+                tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+            assert!(ended.is_ok(), "engine exited with error: {ended:?}");
+        });
+    };
+
+    let sid_holder = Arc::new(Mutex::new(String::new()));
+
+    // Phase 1: A -> in-page jump to B -> direct `session.save_identity`, then
+    // back to A -> in-page jump to B -> direct `session.add_cookies` -> pause.
+    {
+        let settings_p1 = settings.clone();
+        let origin_a_p1 = origin_a.clone();
+        let origin_b_p1 = origin_b.clone();
+        let sid_out = Arc::clone(&sid_holder);
+        run_real_phase(Box::new(move |mut rpc| {
+            Box::pin(async move {
+                let started = rpc
+                    .call(
+                        "run.start",
+                        json!({ "run_id": run_id, "settings": settings_p1 }),
+                    )
+                    .await;
+                assert!(started.get("result").is_some(), "run.start: {started}");
+                let sid = rpc
+                    .call("run.new_session", json!({ "run_id": run_id }))
+                    .await["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                *sid_out.lock().unwrap() = sid.clone();
+                let pid = rpc
+                    .call("session.new_page", json!({ "session_id": sid }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+
+                let g1 = rpc
+                    .call("page.goto", json!({ "page_id": pid, "url": origin_a_p1 }))
+                    .await;
+                assert!(g1.get("result").is_some(), "goto A: {g1}");
+
+                // Mutate A and navigate in-page to B without calling `page.goto`.
+                let nav_script = format!(
+                    "() => {{ localStorage.setItem('k1', 'v2-before-save'); window.location.href = {}; return true; }}",
+                    serde_json::to_string(&origin_b_p1).unwrap()
+                );
+                let _ = rpc
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": pid, "function": nav_script }),
+                    )
+                    .await;
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        let host = rpc
+                            .call(
+                                "page.evaluate",
+                                json!({ "page_id": pid, "function": "() => location.hostname" }),
+                            )
+                            .await;
+                        if host.pointer("/result/value") == Some(&json!("2.navigation.test")) {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("in-page navigation A -> B did not settle on 2.navigation.test");
+
+                // Call `session.save_identity` directly while `last_origin` is still A.
+                let saved = rpc
+                    .call(
+                        "session.save_identity",
+                        json!({ "session_id": sid, "name": saved_name }),
+                    )
+                    .await;
+                assert!(saved.get("result").is_some(), "save_identity: {saved}");
+
+                // Return to A, mutate again, jump in-page to B, then call `session.add_cookies` directly.
+                let g2 = rpc
+                    .call("page.goto", json!({ "page_id": pid, "url": origin_a_p1 }))
+                    .await;
+                assert!(g2.get("result").is_some(), "goto A second time: {g2}");
+                let nav_script2 = format!(
+                    "() => {{ localStorage.setItem('k1', 'v3-before-add-cookies'); window.location.href = {}; return true; }}",
+                    serde_json::to_string(&origin_b_p1).unwrap()
+                );
+                let _ = rpc
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": pid, "function": nav_script2 }),
+                    )
+                    .await;
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        let host = rpc
+                            .call(
+                                "page.evaluate",
+                                json!({ "page_id": pid, "function": "() => location.hostname" }),
+                            )
+                            .await;
+                        if host.pointer("/result/value") == Some(&json!("2.navigation.test")) {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("second in-page navigation A -> B did not settle on 2.navigation.test");
+
+                let added = rpc
+                    .call(
+                        "session.add_cookies",
+                        json!({
+                            "session_id": sid,
+                            "cookies": [{
+                                "name": "direct_cookie",
+                                "value": "1",
+                                "domain": "2.navigation.test",
+                                "path": "/"
+                            }]
+                        }),
+                    )
+                    .await;
+                assert!(added.get("result").is_some(), "add_cookies: {added}");
+
+                let paused = rpc.call("run.pause", json!({ "run_id": run_id })).await;
+                assert!(paused.get("result").is_some(), "run.pause: {paused}");
+                rpc.close().await;
+            })
+        }));
+    }
+
+    // Phase 2: Fresh engine resumes `sid` (must have `v3-before-add-cookies`) and
+    // opens a Session from Saved identity `departed-direct-save` (must have `v2-before-save`).
+    let sid = sid_holder.lock().unwrap().clone();
+    {
+        let settings_p2 = settings;
+        let origin_a_p2 = origin_a;
+        run_real_phase(Box::new(move |mut rpc| {
+            Box::pin(async move {
+                let resumed = rpc
+                    .call(
+                        "run.resume",
+                        json!({ "run_id": run_id, "settings": settings_p2 }),
+                    )
+                    .await;
+                assert!(resumed.get("result").is_some(), "run.resume: {resumed}");
+
+                let pid = rpc
+                    .call("session.new_page", json!({ "session_id": sid }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let g = rpc
+                    .call("page.goto", json!({ "page_id": pid, "url": origin_a_p2 }))
+                    .await;
+                assert!(g.get("result").is_some(), "resumed goto A: {g}");
+                let read_resumed = rpc
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": pid, "function": "() => localStorage.getItem('k1')" }),
+                    )
+                    .await;
+                assert_eq!(
+                    read_resumed["result"]["value"],
+                    json!("v3-before-add-cookies"),
+                    "direct add_cookies after A -> B must capture departed A localStorage: {read_resumed}"
+                );
+
+                let sid_saved = rpc
+                    .call(
+                        "run.new_session",
+                        json!({
+                            "run_id": run_id,
+                            "source": { "kind": "saved_identity", "name": saved_name }
+                        }),
+                    )
+                    .await["result"]["session_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let pid_saved = rpc
+                    .call("session.new_page", json!({ "session_id": sid_saved }))
+                    .await["result"]["page_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let g_saved = rpc
+                    .call(
+                        "page.goto",
+                        json!({ "page_id": pid_saved, "url": origin_a_p2 }),
+                    )
+                    .await;
+                assert!(g_saved.get("result").is_some(), "saved goto A: {g_saved}");
+                let read_saved = rpc
+                    .call(
+                        "page.evaluate",
+                        json!({ "page_id": pid_saved, "function": "() => localStorage.getItem('k1')" }),
+                    )
+                    .await;
+                assert_eq!(
+                    read_saved["result"]["value"],
+                    json!("v2-before-save"),
+                    "direct save_identity after A -> B must capture departed A localStorage: {read_saved}"
+                );
+
+                let finished = rpc.call("run.finish", json!({ "run_id": run_id })).await;
+                assert!(finished.get("result").is_some(), "run.finish: {finished}");
+                rpc.close().await;
+            })
+        }));
+    }
+}

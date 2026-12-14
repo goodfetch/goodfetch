@@ -326,6 +326,7 @@ fn a_crawls_other_commands_each_print_one_value_of_their_type(#[case] mode: Mode
 /// order each first came.
 fn protocol_counts(stderr: &str) -> String {
     let mut counted: Vec<(String, usize, usize)> = Vec::new();
+    let mut next_id = 0_usize;
     for line in stderr.lines() {
         let Some((_, record)) = line.split_once("goodfetch::cli::wire: message ") else {
             continue;
@@ -344,9 +345,17 @@ fn protocol_counts(stderr: &str) -> String {
             field("kind"),
             field("method")
         );
-        let bytes: usize = field("bytes")
+        let mut bytes: usize = field("bytes")
             .parse()
             .expect("a wire record names its bytes");
+        // The CLI numbers requests from hello (0). Progress reads vary
+        // with crawl speed. Count the final report with a one-digit id.
+        if key == "sent request run.report" {
+            bytes -= next_id.to_string().len() - 1;
+        }
+        if key.starts_with("sent request ") {
+            next_id += 1;
+        }
         match counted.iter_mut().find(|(seen, ..)| *seen == key) {
             Some((_, count, total)) => {
                 *count += 1;
@@ -381,6 +390,38 @@ fn followed_counts(stderr: &str) -> String {
             }
         })
         .collect()
+}
+
+/// A slower crawl can take one more progress read and cross a decimal
+/// boundary in the final request id. Only those extra id digits vary.
+#[test]
+fn followed_counts_keep_report_payload_bytes_across_request_id_widths() {
+    let counts = |reads: usize, run: &str| {
+        let mut wire = String::new();
+        let mut request = |method: &str, bytes: usize| {
+            writeln!(
+                wire,
+                "goodfetch::cli::wire: message direction=sent kind=request method={method} bytes={bytes}"
+            )
+            .unwrap();
+        };
+        request("hello", 213);
+        request("crawl.start", 100);
+        for _ in 0..reads {
+            request("run.progress", 60);
+        }
+        let id = reads + 2;
+        let report = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"run.report","params":{{"run_id":"{run}"}}}}"#
+        );
+        request("run.report", report.len());
+        followed_counts(&wire)
+    };
+
+    let expected = counts(7, "counted");
+    assert_eq!(counts(8, "counted"), expected);
+    assert_eq!(counts(98, "counted"), expected);
+    assert_ne!(counts(8, "counted2"), expected);
 }
 
 /// Protocol counts (ADR 0071): the messages `crawl start --follow`, `run

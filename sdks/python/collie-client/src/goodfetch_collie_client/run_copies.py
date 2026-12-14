@@ -231,7 +231,7 @@ class Checkpoint:
         return self._checkpoint.time
 
     def save_as(self, path: str | os.PathLike[str]) -> CheckpointSaved:
-        """Saves this Checkpoint's file to `path`, as `AsyncCheckpoint.save_as` says.
+        """Saves this Checkpoint's file to `path`, whole or not at all (ADR 0116).
 
         Saves a Checkpoint's file, which the engine keeps on its machine, whole
         or not at all (ADRs 0102 and 0116). An Attached engine given the
@@ -253,7 +253,7 @@ class Checkpoint:
             raise closed_error("checkpoint.save_as") from None
 
     def stream(self) -> Sequence[bytes]:
-        """Streams this Checkpoint's bytes in order, read with `for`.
+        """Streams this Checkpoint's bytes in order, read with `for` (ADR 0116).
 
         Sends a Checkpoint's bytes in order, in `$/chunk` notifications of at
         most 64 KiB, one per credit granted with `$/credit`, and answers its
@@ -395,7 +395,7 @@ class RunTrace:
         return self._trace.digest
 
     def save_as(self, path: str | os.PathLike[str]) -> TraceSaved:
-        """Saves this Run trace's file to `path`, as `AsyncRunTrace.save_as` says.
+        """Saves this Run trace's file to `path`, whole or not at all (ADR 0116).
 
         Saves a Run trace's file, which the engine keeps on its machine, whole
         or not at all (ADRs 0102 and 0116). An Attached engine given the
@@ -417,7 +417,7 @@ class RunTrace:
             raise closed_error("trace.save_as") from None
 
     def stream(self) -> Sequence[bytes]:
-        """Streams this Run trace's bytes in order, read with `for`.
+        """Streams this Run trace's bytes in order, read with `for` (ADR 0116).
 
         Sends a Run trace's bytes in order, in `$/chunk` notifications of at
         most 64 KiB, one per credit granted with `$/credit`, and answers its

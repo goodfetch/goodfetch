@@ -306,7 +306,7 @@ class Connection(ABC):
         detached: bool = False,
         group_member: str | None = None,
     ) -> Run:
-        """Starts a Recipe's run, as `AsyncConnection.start_recipe` says.
+        """Starts a Recipe's run and returns once it is started (ADR 0102).
 
         Starts a Recipe's run, a Run with no handler in the program, and answers once
         it is started. Its Run ID works as `run.start`'s. With `detached`, the Run
@@ -314,6 +314,11 @@ class Connection(ABC):
         value, `run.finish` waits for its end and `run.stop` stops it.
 
         Experimental: outside semver until it is promoted (ADR 0030).
+
+        It takes `start`'s options, a Response `recording` (ADR 0105), the
+        Run's own `timeout`, `timeout.run`'s value when left out and none
+        for `None`, and `detached`. Raises `closed` once the Connection is
+        closed.
         """
 
     @abstractmethod
@@ -330,7 +335,7 @@ class Connection(ABC):
         detached: bool = False,
         group_member: str | None = None,
     ) -> Run:
-        """Starts a code-free catalog run, as `AsyncConnection.start_catalog_run` says.
+        """Starts a code-free catalog run and returns once it is started (ADR 0036).
 
         Starts a code-free catalog run, a Run with no handler in the program whose
         verbs come from the catalog (ADR 0036): an Extraction of a page by a schema,
@@ -341,11 +346,19 @@ class Connection(ABC):
         and `run.stop` stops it.
 
         Experimental: outside semver until it is promoted (ADR 0030).
+
+        `target` is an `ExtractTarget`, an `AgentTarget` or a
+        `PlanReplayTarget`; its options are `start_recipe`'s.
         """
 
     @abstractmethod
     def open_run(self, run_id: str) -> RunView:
-        """Opens a view of a Run by its ID, as `AsyncConnection.open_run` says."""
+        """Opens a view of the Run `run_id` names, with no round trip (ADR 0102).
+
+        The Run is one another program started, such as a detached Run. The
+        view takes no writer role, and closing it frees only the view.
+        Raises `closed` once the Connection is closed.
+        """
 
     @abstractmethod
     def call(
@@ -355,13 +368,20 @@ class Connection(ABC):
         *,
         timeout: timedelta | NotGiven | None = not_given,
     ) -> JsonValue:
-        """Sends `operation` as `AsyncConnection.call` does; waits for its result."""
+        """Sends `operation`, one acting on no value, as the wire's JSON (ADR 0099).
+
+        The way down to an operation the SDK does not generate. `params`
+        are sent and the result answered as on the wire, in snake_case.
+        `timeout` is sent as the operation's own; interrupting the call
+        cancels it. It is never retried, and raises `closed` once the
+        Connection is closed.
+        """
 
     @abstractmethod
     def explain_settings(
         self, keys: Iterable[str] | None = None
     ) -> SettingsExplanation:
-        """What the Connection runs with, as `AsyncConnection.explain_settings` says.
+        """What the Connection runs with (ADR 0083), as `config explain` shows it.
 
         Shows each setting's effective value, the layer that set it and the
         layer that locked it, from the built-in defaults, the Operator policy,
@@ -370,22 +390,27 @@ class Connection(ABC):
         live Run's as it opened when `run_id` names one, or an open Session's
         over its Run's and Connection's when `session_id` names one; and lists
         the keys only the other Product honours as that Product's.
+
+        It explains each setting under `keys`, each a key or a prefix of keys
+        such as `timeout`, every one when left out, with the origin that set
+        it too. The Connection's own `settings` are what each Run it starts
+        inherits. Raises `closed` once the Connection is closed.
         """
 
     @property
     @abstractmethod
     def schedules(self) -> Schedules:
-        """The Schedules of the engine's major, as `AsyncConnection.schedules` are.
+        """The Schedules of the engine's major: create, list and get each one.
 
-        Reached without a round trip.
+        Spec 589. Reached without a round trip.
         """
 
     @property
     @abstractmethod
     def identities(self) -> Identities:
-        """The Saved identities of the engine's major.
+        """The Saved identities of the engine's major: list, import, delete and export.
 
-        As `AsyncConnection.identities` are. Reached without a round trip.
+        ADRs 0035 and 0056. Reached without a round trip.
         """
 
     @abstractmethod

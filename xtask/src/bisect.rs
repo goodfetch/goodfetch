@@ -2385,9 +2385,9 @@ impl FacfProbes {
         self.last = Some((index, observation));
     }
 
-    /// Consecutive agreement rules out strict alternation. Returning across
-    /// the boundary (good, bad, good or its reverse) also rules out periodic
-    /// runs of two or more identical outcomes independent of the checkout.
+    /// Consecutive agreement rules out strict alternation. Require a return
+    /// to each checkout through the other one so a short streak on either
+    /// side cannot stand in for repeated evidence across the boundary.
     fn supports(&self, left: usize, right: usize, minimum: usize) -> bool {
         let good = self.evidence[left];
         let bad = self.evidence[right];
@@ -2395,7 +2395,8 @@ impl FacfProbes {
             && bad.count >= minimum
             && good.confirms(FacfObservation::Good)
             && bad.confirms(FacfObservation::Bad)
-            && (good.returned_via == Some(right) || bad.returned_via == Some(left))
+            && good.returned_via == Some(right)
+            && bad.returned_via == Some(left)
     }
 
     /// Re-evaluate the current boundary after every observation. Before
@@ -3488,6 +3489,10 @@ mod tests {
     #[case::middle_culprit(16, 9, 0.18, 0x5555_6666_7777_8888)]
     #[case::late_culprit(16, 16, 0.15, 0x9999_aaaa_bbbb_cccc)]
     #[case::longer_history(32, 23, 0.15, 0xdead_beef_cafe_babe)]
+    // The same early noise makes the wrong boundary look convincing in
+    // either direction. A return across just one side would implicate it.
+    #[case::false_passes_at_the_first_bad_commit(2, 1, 0.15, 1_191)]
+    #[case::false_failures_at_the_last_good_commit(2, 2, 0.15, 1_191)]
     fn facf_isolates_planted_noisy_step_regression_without_false_early_stop(
         #[case] commit_count: usize,
         #[case] planted_culprit: usize,

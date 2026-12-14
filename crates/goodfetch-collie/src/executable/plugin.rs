@@ -235,6 +235,7 @@ pub(super) fn run(
                 json,
                 arguments,
             },
+            dependencies,
             machine,
             suites,
             human,

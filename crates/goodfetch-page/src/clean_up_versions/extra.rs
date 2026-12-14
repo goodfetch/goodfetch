@@ -1,10 +1,12 @@
 //! User-configured extra Filter lists (`filter_lists.extra`, ADR 0047):
 //! fetched from URLs (checked as Operator-configured endpoints when set in
-//! Operator policy, user or project configuration, and as page-reachable
-//! addresses when set in a Recipe or Run) or read from local files, cached in
-//! the Browser cache under their content digest, and compiled once per digest
-//! beside the Run's base Clean-up rules. Their scriptlets run only when set in
-//! Operator policy, user or project configuration (ADRs 0028, 0047).
+//! Operator policy, user or local non-model project configuration, and as
+//! page-reachable addresses when set in a Recipe, Run, or a project
+//! configuration supplied by a model Client or an Exposed Daemon's Client) or
+//! read from local files, cached in the Browser cache under their content
+//! digest, and compiled once per digest beside the Run's base Clean-up rules.
+//! Their scriptlets run only when set in Operator policy, user or project
+//! configuration (ADRs 0028, 0047).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -119,6 +121,17 @@ pub(super) fn asked(settings: Option<&Resolved>) -> Option<ExtraAsked> {
     })
 }
 
+/// The egress class of `filter_lists.extra` URLs: Operator-configured from a
+/// configuration layer, except a project configuration supplied by a model
+/// Client or an Exposed Daemon's Client, which is downgraded to page-reachable
+/// (matching `plugin_gate::SettingsSource::class` and `egress::cdp_url`).
+fn url_egress_class(layer: SettingsLayer, for_model: bool, exposed: bool) -> EgressClass {
+    if layer == SettingsLayer::ProjectConfiguration && (for_model || exposed) {
+        return EgressClass::PageReachable;
+    }
+    ConfiguredKind::CleanUpRulesSource.classed().class(layer)
+}
+
 /// Fetches or reads every entry of `asked` and keeps them in the Browser cache.
 ///
 /// # Errors
@@ -134,9 +147,7 @@ pub(super) async fn fetch(
     context: &RulesContext<'_>,
     now: jiff::Timestamp,
 ) -> Result<FetchedExtra, CallError> {
-    let operator = ConfiguredKind::CleanUpRulesSource
-        .classed()
-        .class(asked.layer)
+    let operator = url_egress_class(asked.layer, asked.for_model, asked.exposed)
         == EgressClass::OperatorConfigured;
     let page_policy = if operator {
         None
@@ -207,6 +218,9 @@ async fn fetch_url(
         Ok(Err(refused)) => return Err(refused),
         Err(Unobtained::Offline { layer }) => {
             return Err(offline_refusal(url, layer, context));
+        }
+        Err(Unobtained::ClientCertificate(error)) => {
+            return Err(error);
         }
         Err(failure) => {
             return Err(download_failed(
@@ -353,10 +367,209 @@ fn download_failed(
 }
 
 #[cfg(test)]
-mod tests {
-    use goodfetch_protocol::settings::SettingsLayer;
+pub(super) mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
-    use super::{local_file_allowed, scriptlets_allowed};
+    use goodfetch_engine::CallError;
+    use goodfetch_engine::audit::AuditLog;
+    use goodfetch_engine::browser_cache::VerifyMode;
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::Home;
+    use goodfetch_engine::pinned_download::Fetching;
+    use goodfetch_engine::response_limits::Limits;
+    use goodfetch_engine::runs::RulesContext;
+    use goodfetch_engine::secrets::{Carried, DriverSlot, Keychain, Secrets};
+    use goodfetch_engine::settings::{Layers, Values, resolve};
+    use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::run::RunKind;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_test_support::TestEnv;
+    use serde_json::{Value, json};
+
+    use super::{asked, fetch, local_file_allowed, scriptlets_allowed};
+    use crate::clean_up_versions::{Kept, Sources};
+
+    pub(in crate::clean_up_versions) fn test_driver_slot(
+        home: &Home,
+        owner: &TaskOwner,
+    ) -> DriverSlot {
+        let audit = Arc::new(AuditLog::of(home, None, Arc::new(owner.child())));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the test's Secrets draw their retry jitter from a seeded Entropy (ADR 0059)"
+        )]
+        let entropy = Entropy::seeded(0);
+        let driver = Secrets::new(
+            Carried {
+                environment: BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: home.clone(),
+                entropy,
+            },
+            audit,
+            Arc::new(owner.child()),
+            Clock::system(),
+        );
+        let keys = DriverSlot::default();
+        keys.fill(&driver);
+        keys
+    }
+
+    async fn fetch_project_extra_with_operator_client_cert(
+        layer: SettingsLayer,
+        for_model: bool,
+        exposed: bool,
+    ) -> CallError {
+        let env = TestEnv::new();
+        #[expect(
+            clippy::disallowed_types,
+            reason = "the test binds a loopback listener so the TCP handshake opens before TLS client-certificate resolution"
+        )]
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let home = Home::new(env.home().to_path_buf());
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let keys = test_driver_slot(&home, &owner);
+        let url = format!("https://extra.test:{port}/rules.txt");
+        let Value::Object(user) = json!({
+            "egress": { "private_ranges": ["127.0.0.1/32"] },
+            "network": { "resolve": { "extra.test": ["127.0.0.1"] } },
+            "tls": {
+                "client_certificates": {
+                    "extra.test": {
+                        "certificate": env.folder().join("unused.pem").display().to_string(),
+                        "key": "vault:secret/endpoint#key",
+                    }
+                }
+            }
+        }) else {
+            unreachable!("a JSON object");
+        };
+        let Value::Object(project_obj) = json!({ "filter_lists": { "extra": [url] } }) else {
+            unreachable!("a JSON object");
+        };
+        let mut project = Values::read(
+            SettingsLayer::ProjectConfiguration,
+            &project_obj,
+            Product::Collie,
+        )
+        .unwrap();
+        if for_model {
+            project = project.from_model();
+        }
+        let layers = Layers {
+            user_configuration: Values::read(
+                SettingsLayer::UserConfiguration,
+                &user,
+                Product::Collie,
+            )
+            .unwrap(),
+            project_configuration: project,
+            ..Layers::default()
+        };
+        let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+        let mut extra = asked(Some(&resolved)).unwrap();
+        extra.layer = layer;
+        extra.exposed = exposed;
+        let fetching = Fetching::of(&resolved, Clock::system(), &owner, Some(&keys)).await;
+        let sources = Sources {
+            fetching,
+            kept: Kept::in_home(&home, owner.child(), VerifyMode::Changed),
+            state: env.folder().join("clean-up-rules.json"),
+            channel: String::new(),
+            lists: BTreeMap::new(),
+            limits: Limits::default(),
+        };
+        let version = ProductVersion::parse("1.4.0").unwrap();
+        let ctx = RulesContext {
+            settings: None,
+            kind: RunKind::Collie,
+            home: &home,
+            clock: Clock::system(),
+            product: Product::Collie,
+            product_version: &version,
+            owner: &owner,
+            secrets: &keys,
+        };
+        let result = tokio::select! {
+            result = fetch(&extra, Some(&resolved), &sources, &ctx, jiff::Timestamp::UNIX_EPOCH) => result,
+            () = async {
+                while let Ok((stream, _)) = listener.accept().await {
+                    drop(stream);
+                }
+            } => unreachable!("listener loop exits only when dropped"),
+        };
+        result
+            .err()
+            .expect("extra fetch must fail against EOF/vault listener")
+    }
+
+    #[tokio::test]
+    async fn project_extra_from_model_or_exposed_daemon_downgrades_to_page_reachable() {
+        let from_model = fetch_project_extra_with_operator_client_cert(
+            SettingsLayer::ProjectConfiguration,
+            true,
+            false,
+        )
+        .await;
+        assert_eq!(
+            from_model.code(),
+            "artifact_download_failed",
+            "model-supplied project filter_lists.extra must strip Operator client certs (not refuse vault key): {from_model:?}"
+        );
+
+        let from_exposed = fetch_project_extra_with_operator_client_cert(
+            SettingsLayer::ProjectConfiguration,
+            false,
+            true,
+        )
+        .await;
+        assert_eq!(
+            from_exposed.code(),
+            "artifact_download_failed",
+            "exposed-daemon project filter_lists.extra must strip Operator client certs (not refuse vault key): {from_exposed:?}"
+        );
+
+        let from_local_project = fetch_project_extra_with_operator_client_cert(
+            SettingsLayer::ProjectConfiguration,
+            false,
+            false,
+        )
+        .await;
+        assert_eq!(
+            (
+                from_local_project.code(),
+                from_local_project
+                    .details()
+                    .and_then(|details| details.get("key"))
+                    .and_then(Value::as_str),
+            ),
+            ("setting_invalid", Some("tls.client_certificates")),
+            "local non-model project filter_lists.extra stays Operator-configured: {from_local_project:?}"
+        );
+
+        let from_operator = fetch_project_extra_with_operator_client_cert(
+            SettingsLayer::OperatorPolicy,
+            false,
+            true,
+        )
+        .await;
+        assert_eq!(
+            (
+                from_operator.code(),
+                from_operator
+                    .details()
+                    .and_then(|details| details.get("key"))
+                    .and_then(Value::as_str),
+            ),
+            ("setting_invalid", Some("tls.client_certificates")),
+            "Operator policy filter_lists.extra on an exposed daemon stays Operator-configured: {from_operator:?}"
+        );
+    }
 
     #[test]
     fn scriptlets_require_operator_policy_when_accounts_are_enabled() {

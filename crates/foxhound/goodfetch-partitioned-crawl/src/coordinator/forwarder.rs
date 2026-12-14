@@ -3607,65 +3607,65 @@ mod tests {
         assert_eq!(handle.terminal_error(), Some(err));
     }
 
+    #[rstest::rstest]
+    #[case::committed_locally(false)]
+    #[case::refused_locally(true)]
     #[tokio::test]
-    async fn incomplete_forward_after_exit_reports_once_from_outside_tokio_even_if_store_refuses() {
+    async fn incomplete_forward_after_exit_reports_once_from_outside_tokio(#[case] refuse: bool) {
         use crate::store::load_record;
 
-        for refuse in [false, true] {
-            let env = TestEnv::new();
-            let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-            let owner = TaskOwner::root(BlockingPolicy::Inline);
-            let reports = Arc::new(Mutex::new(Vec::new()));
-            let prepared =
-                stopping_forwarder(&env, &store_owner, &owner, Arc::clone(&reports)).await;
-            // Keep the host alive after the worker releases its handles.
-            let state = Arc::clone(prepared.task.state.as_ref().unwrap());
-            let peer = Arc::clone(&prepared.task.peer);
-            let store = state.bound_store().unwrap();
-            let crawl_id = prepared.task.target.crawl_id.clone();
-            let mut record = load_record(&store, &crawl_id).await.unwrap().unwrap();
-            if refuse {
-                store
-                    .write(|db| {
-                        db.execute_batch(
-                            "CREATE TRIGGER refuse_late BEFORE INSERT ON partitioned_crawls
-                             BEGIN SELECT RAISE(ABORT, 'late report refused'); END;",
-                        )
-                    })
-                    .await
-                    .unwrap();
-            }
-            let handle = Arc::clone(prepared.handle());
-            let router = Arc::clone(prepared.router());
-            let mut exited = handle.exit_tx.subscribe();
-            prepared.spawn(None);
-            handle.cancel();
-            exited.wait_for(|&done| done).await.unwrap();
-            assert!(handle.terminal_error().is_none());
-            std::thread::spawn(move || {
-                router.forward(forwarded_items(2, "beta.test", 1));
-                router.forward(forwarded_items(4, "gamma.test", 1));
-            })
-            .join()
-            .unwrap();
-            let failure = handle.terminal_error().unwrap();
-            assert_eq!(failure.reason, ForwardingIncompleteReason::ForwarderClosed);
-            assert_eq!(failure.undelivered_count, 2);
-            assert_eq!(handle.pending_count(), 0);
-            owner.wait().await;
-            drop(peer);
-            if !refuse {
-                record.incomplete_forwards.push(failure.clone());
-            }
-            assert_eq!(
-                load_record(&store, &crawl_id).await.unwrap().as_ref(),
-                Some(&record)
-            );
-            assert_eq!(state.get_known(&crawl_id), Some(record));
-            let expected = json!({ "crawl_id": crawl_id, "record": failure });
-            assert_eq!(*reports.lock(), vec![expected]);
-            store_owner.stop().await;
+        let env = TestEnv::new();
+        let store_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let prepared = stopping_forwarder(&env, &store_owner, &owner, Arc::clone(&reports)).await;
+        // Keep the host alive after the worker releases its handles.
+        let state = Arc::clone(prepared.task.state.as_ref().unwrap());
+        let peer = Arc::clone(&prepared.task.peer);
+        let store = state.bound_store().unwrap();
+        let crawl_id = prepared.task.target.crawl_id.clone();
+        let mut record = load_record(&store, &crawl_id).await.unwrap().unwrap();
+        if refuse {
+            store
+                .write(|db| {
+                    db.execute_batch(
+                        "CREATE TRIGGER refuse_late BEFORE INSERT ON partitioned_crawls
+                         BEGIN SELECT RAISE(ABORT, 'late report refused'); END;",
+                    )
+                })
+                .await
+                .unwrap();
         }
+        let handle = Arc::clone(prepared.handle());
+        let router = Arc::clone(prepared.router());
+        let mut exited = handle.exit_tx.subscribe();
+        prepared.spawn(None);
+        handle.cancel();
+        exited.wait_for(|&done| done).await.unwrap();
+        assert!(handle.terminal_error().is_none());
+        std::thread::spawn(move || {
+            router.forward(forwarded_items(2, "beta.test", 1));
+            router.forward(forwarded_items(4, "gamma.test", 1));
+        })
+        .join()
+        .unwrap();
+        let failure = handle.terminal_error().unwrap();
+        assert_eq!(failure.reason, ForwardingIncompleteReason::ForwarderClosed);
+        assert_eq!(failure.undelivered_count, 2);
+        assert_eq!(handle.pending_count(), 0);
+        owner.wait().await;
+        drop(peer);
+        if !refuse {
+            record.incomplete_forwards.push(failure.clone());
+        }
+        assert_eq!(
+            load_record(&store, &crawl_id).await.unwrap().as_ref(),
+            Some(&record)
+        );
+        assert_eq!(state.get_known(&crawl_id), Some(record));
+        let expected = json!({ "crawl_id": crawl_id, "record": failure });
+        assert_eq!(*reports.lock(), vec![expected]);
+        store_owner.stop().await;
     }
 
     #[tokio::test]

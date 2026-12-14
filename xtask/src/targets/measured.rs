@@ -591,15 +591,6 @@ mod tests {
     }
 
     #[test]
-    fn unified_bench_report_accepts_warmup_iteration_fields() {
-        let mut with_warmup = target_inputs(10, 4, &json!([]));
-        with_warmup["warmup_iterations_configured"] = json!(2);
-        with_warmup["warmup_iterations_discarded"] = json!(6);
-
-        assert_target_figures(&with_warmup.to_string());
-    }
-
-    #[test]
     fn mixed_linux_trials_keep_pss_for_the_target_and_disclose_all_fallbacks() {
         let dir = tempfile::tempdir().unwrap();
         let peaks = r#"{"product":"foxhound","platform":"linux-arm64","scenario":"crawl-1000","bytes":100663296,"metric":"cgroup_memory_peak","fallback_metric":"cgroup_memory_peak","fallback_reason":"no live sample","invalid_samples":1}

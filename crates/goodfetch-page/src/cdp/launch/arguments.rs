@@ -428,8 +428,9 @@ const NO_SANDBOX: &str = "--no-sandbox";
 /// Chromium's Global Privacy Control base feature, passed ONLY for a
 /// Session with its own browser whose GPC plan enables it (ADR 0048,
 /// issue 758): by itself the feature exposes `navigator.globalPrivacyControl`,
-/// which is absent from stock Chrome.
-const GPC_FEATURE: &str = "--enable-features=GlobalPrivacyControlTest";
+/// which is absent from stock Chrome. Chrome 159 renamed this feature from
+/// `GlobalPrivacyControlTest` to `GlobalPrivacyControlApi`.
+const GPC_FEATURE: &str = "--enable-features=GlobalPrivacyControlApi";
 
 /// The variables the browser starts with beside the engine's own. On
 /// Linux, a character type of UTF-8 whatever the host's locale: under one
@@ -446,7 +447,7 @@ const ENVIRONMENT: &[(&str, &str)] = &[("LC_ALL", "C.UTF-8")];
 #[cfg(not(target_os = "linux"))]
 const ENVIRONMENT: &[(&str, &str)] = &[];
 
-/// Whether this dedicated Chromium launch enables `GlobalPrivacyControlTest`
+/// Whether this dedicated Chromium launch enables `GlobalPrivacyControlApi`
 /// for `Browser.setGlobalPrivacyControl` (ADR 0048, issue 758).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GlobalPrivacyControl {

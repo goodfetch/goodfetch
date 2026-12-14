@@ -443,3 +443,103 @@ fn audit_each_propagates_rust_and_osv_batch_failures() {
         "expected stderr to name osv-batch (exit 17), got:\n{osv_stderr}"
     );
 }
+
+fn setup_inventory_workspace(snapshot_date: &str, audit_ignore: &str) -> Workspace {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.write("Cargo.toml", b"[workspace]\n");
+    workspace.write("Cargo.lock", b"version = 4\n");
+    workspace.write("pnpm-lock.yaml", b"lockfileVersion: '9.0'\n");
+    workspace.write("uv.lock", b"version = 1\n");
+    workspace.write(
+        "deny.toml",
+        b"[advisories]\nignore = [\n  { id = \"RUSTSEC-2026-0374\", reason = \"build-time\" },\n]\n",
+    );
+    workspace.write(
+        ".cargo/audit.toml",
+        format!("[advisories]\nignore = [{audit_ignore}]\n").as_bytes(),
+    );
+    workspace.write(
+        PINS_FILE,
+        format!(
+            "[snapshot]\ndate = \"{snapshot_date}\"\nmax_age_days = 30\n\n\
+             [rustsec]\nrepository = \"https://example.invalid/rustsec\"\ncommit = \"{}\"\n\n\
+             [[osv]]\nname = \"npm.zip\"\nurl = \"https://example.invalid/npm.zip\"\nsha256 = \"{NPM_DATABASE_SHA256}\"\n",
+            "a".repeat(40)
+        )
+        .as_bytes(),
+    );
+    workspace.write(
+        "ci/lockfiles.toml",
+        b"exclude_prefixes = [\"ci/proofs/\"]\n\n\
+          [[lockfile]]\necosystem = \"rust\"\npath = \"Cargo.lock\"\n\n\
+          [[lockfile]]\necosystem = \"npm\"\npath = \"pnpm-lock.yaml\"\n\n\
+          [[lockfile]]\necosystem = \"python\"\npath = \"uv.lock\"\n",
+    );
+    workspace.commit_all();
+    workspace
+}
+
+#[test]
+fn advisories_check_passes_for_complete_inventory_synced_audit_toml_and_fresh_snapshot() {
+    let workspace = setup_inventory_workspace("2026-12-01", "\"RUSTSEC-2026-0374\"");
+
+    let outcome = workspace.xtask(&["advisories", "check", "--today", "2026-12-14"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.findings(), vec![]);
+    assert_eq!(
+        outcome.notes(),
+        vec![finding("advisories-snapshot-age", PINS_FILE)]
+    );
+
+    let targets = workspace.xtask(&["advisories", "targets"]);
+    assert_eq!(targets.code, 0, "{}", targets.stderr);
+    assert_eq!(
+        targets.stdout.lines().collect::<Vec<_>>(),
+        vec!["rust=Cargo.toml", "npm=pnpm-lock.yaml", "python=uv.lock"]
+    );
+}
+
+#[test]
+fn advisories_check_fails_when_tracked_lockfile_is_omitted_or_audit_toml_drifts() {
+    let workspace = setup_inventory_workspace("2026-12-01", "\"RUSTSEC-9999-0001\"");
+    workspace.write("extra/uv.lock", b"version = 1\n");
+    workspace.write("ci/proofs/ignored/uv.lock", b"version = 1\n");
+    workspace.commit_all();
+
+    let outcome = workspace.xtask(&["advisories", "check", "--today", "2026-12-14"]);
+
+    assert_eq!(outcome.code, 1);
+    assert_eq!(
+        outcome.findings(),
+        vec![
+            finding("lockfile-unlisted", "extra/uv.lock"),
+            finding("audit-toml-drift", ".cargo/audit.toml"),
+        ]
+    );
+}
+
+#[test]
+fn advisories_check_reports_stale_snapshot_normally_and_fails_with_fail_stale() {
+    let workspace = setup_inventory_workspace("2026-11-01", "\"RUSTSEC-2026-0374\"");
+
+    let normal = workspace.xtask(&["advisories", "check", "--today", "2026-12-14"]);
+    assert_eq!(normal.code, 0, "{}", normal.stderr);
+    assert_eq!(
+        normal.notes(),
+        vec![finding("advisories-snapshot-age", PINS_FILE)]
+    );
+
+    let strict = workspace.xtask(&[
+        "advisories",
+        "check",
+        "--today",
+        "2026-12-14",
+        "--fail-stale",
+    ]);
+    assert_eq!(strict.code, 1);
+    assert_eq!(
+        strict.findings(),
+        vec![finding("advisories-snapshot-stale", PINS_FILE)]
+    );
+}

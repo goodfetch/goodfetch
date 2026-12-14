@@ -16,7 +16,8 @@
 #   ci/audit.sh rust [<workspace Cargo.toml>]   cargo-deny's advisories and cargo-audit, over RustSec's pinned commit
 #   ci/audit.sh npm [<pnpm-lock.yaml>]           OSV-Scanner, over OSV's pinned npm database
 #   ci/audit.sh python [<uv.lock>]               OSV-Scanner, over OSV's pinned PyPI database
-#   ci/audit.sh each <ecosystem>[=<lockfile>]...  the above over several lockfiles at once (`just audit`)
+#   ci/audit.sh each <ecosystem>[=<lockfile>]...  the above over several lockfiles at once
+#   ci/audit.sh all [--fail-stale]               verifies `ci/lockfiles.toml` + snapshot age + audits every listed lockfile (`just audit`)
 #   ci/audit.sh live rust [<workspace Cargo.toml>]      cargo-deny's advisories and cargo-audit, over RustSec's newest
 #   ci/audit.sh live npm [<pnpm workspace folder>]      pnpm audit (the npm registry's advisories)
 #   ci/audit.sh live python [<requirements file>]       pip-audit (the PyPI and OSV advisories)
@@ -31,19 +32,22 @@ advisories="$repository/target/advisories"
 # (deny.toml reads GOODFETCH_ADVISORY_DBS), named after its default URL.
 rustsec_folder=advisory-db-3157b0e258782691
 
-# Keeps the pinned snapshot; a no-op, offline, while it is kept as pinned,
-# and skipped in the scans `each` starts, which it fetched for.
-fetch() {
-  [[ ${GOODFETCH_ADVISORIES_FETCHED:-} == 1 ]] && return 0
+run_xtask() {
   local -a xtask_cmd
   if [[ -n ${GOODFETCH_XTASK_BIN:-} && -x ${GOODFETCH_XTASK_BIN} ]]; then
     xtask_cmd=("$GOODFETCH_XTASK_BIN")
   else
     xtask_cmd=(cargo run --locked --quiet --bin xtask --)
   fi
-  (cd "$repository" &&
-    GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
-      "${xtask_cmd[@]}" advisories fetch)
+  (cd "$repository" && "${xtask_cmd[@]}" "$@")
+}
+
+# Keeps the pinned snapshot; a no-op, offline, while it is kept as pinned,
+# and skipped in the scans `each` starts, which it fetched for.
+fetch() {
+  [[ ${GOODFETCH_ADVISORIES_FETCHED:-} == 1 ]] && return 0
+  GITHUB_TOKEN="${GITHUB_TOKEN:-$(gh auth token 2>/dev/null || true)}" \
+    run_xtask advisories fetch
 }
 
 # OSV-Scanner over one lockfile, offline, with OSV's pinned database of
@@ -238,6 +242,32 @@ discover_competitor_targets() {
   done
 }
 
+# Audits every lockfile declared in `ci/lockfiles.toml` after verifying the
+# inventory against all tracked non-fixture lockfiles, `.cargo/audit.toml` sync,
+# and the pinned snapshot age (failing on >30d age when `--fail-stale` or
+# `GOODFETCH_ADVISORIES_FAIL_STALE=1` is set).
+all_lockfiles() {
+  local -a check_args=(advisories check)
+  local fail_stale=${GOODFETCH_ADVISORIES_FAIL_STALE:-0}
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --fail-stale) fail_stale=1 ;;
+      *)
+        echo "error: unknown argument to ci/audit.sh all: $arg" >&2
+        return 2
+        ;;
+    esac
+  done
+  if [[ $fail_stale == 1 || ${GOODFETCH_AUDIT_MODE:-} == release || ${GOODFETCH_AUDIT_MODE:-} == t3 ]]; then
+    check_args+=(--fail-stale)
+  fi
+  run_xtask "${check_args[@]}"
+  local -a targets=()
+  mapfile -t targets < <(run_xtask advisories targets)
+  each "${targets[@]}"
+}
+
 mode=pinned
 case ${1:-} in
   each)
@@ -245,10 +275,19 @@ case ${1:-} in
     each "$@"
     exit
     ;;
+  all)
+    shift
+    all_lockfiles "$@"
+    exit
+    ;;
   all-with-competitors)
     shift
-    mapfile -t comp_targets < <(discover_competitor_targets)
-    each "$@" "${comp_targets[@]}"
+    if [[ -f "$repository/ci/lockfiles.toml" ]]; then
+      all_lockfiles
+    else
+      mapfile -t comp_targets < <(discover_competitor_targets)
+      each "$@" "${comp_targets[@]}"
+    fi
     exit
     ;;
   live)

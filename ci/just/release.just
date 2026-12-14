@@ -41,6 +41,7 @@ release:
     rm -f target/skipped.txt
     trap '"$just" _skips-report' EXIT
     "$just" lint
+    GOODFETCH_ADVISORIES_FAIL_STALE=1 "$just" audit
     "$just" semver-checks
     "$just" test quick
     "$just" test release

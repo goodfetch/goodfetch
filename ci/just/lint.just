@@ -155,12 +155,11 @@ fuzz-check:
 notices *arguments:
     {{ _xtask }} notices {{ arguments }}
 
-# The security advisories of the Cargo, pnpm and uv lockfiles (the workspace's
-# and external competitor adapters discovered declaratively from
-# `goodfetch-bench/competitors/*/competitor.toml`), against the advisory
-# snapshot ci/advisories.toml pins (ADR 0064), offline.
+# The security advisories of every Cargo, pnpm and uv lockfile declared in
+# `ci/lockfiles.toml` (verified against all tracked non-fixture lockfiles),
+# against the advisory snapshot `ci/advisories.toml` pins (ADR 0064), offline.
 audit:
-    {{ if xtask_bin != "" { "GOODFETCH_XTASK_BIN=" + quote(xtask_bin) + " " } else { "" } }}ci/audit.sh all-with-competitors rust rust=kennel/Cargo.toml npm python
+    {{ if xtask_bin != "" { "GOODFETCH_XTASK_BIN=" + quote(xtask_bin) + " " } else { "" } }}ci/audit.sh all
 
 # cargo-hack over every feature combination of each Product's SDK crate
 # (ADR 0087), then the Rust SDK's test of a program without its

@@ -3829,6 +3829,185 @@ fn local_busy_map_and_item(
     (map_e2, item)
 }
 
+/// The owner Partition of every forwarded link, reached as `member`. It
+/// accepts each link once and records how many links a batch offered and how
+/// many of them it did not hold yet.
+pub(super) fn deduplicating_owner(
+    member: &str,
+    exchanges: Arc<Mutex<Vec<(usize, usize)>>>,
+    reports: Arc<Mutex<Vec<Value>>>,
+) -> Arc<dyn GroupPeer> {
+    use crate::forwarding::{ForwardLinksRequest, ForwardLinksResponse, PEER_FORWARD_LINKS};
+    use crate::handoff::PEER_REPORT_INCOMPLETE_FORWARD;
+
+    let held = Mutex::new(BTreeSet::new());
+    Arc::new(ScriptedPeer::with_lead(
+        member,
+        move |method, payload| {
+            assert_eq!(method, PEER_FORWARD_LINKS);
+            let request: ForwardLinksRequest = serde_json::from_value(payload.clone()).unwrap();
+            let offered = request.links.len();
+            let mut held = held.lock();
+            let before = held.len();
+            held.extend(request.links.into_iter().map(|link| link.url));
+            let accepted = held.len() - before;
+            exchanges.lock().push((offered, accepted));
+            Ok(serde_json::to_value(ForwardLinksResponse {
+                accepted,
+                rerouted: 0,
+                credits_granted: request.credits_requested,
+                current_map_epoch: request.partition_map_epoch,
+            })
+            .unwrap())
+        },
+        move |method, payload| {
+            assert_eq!(method, PEER_REPORT_INCOMPLETE_FORWARD);
+            reports.lock().push(payload.clone());
+            Ok(json!({ "ok": true }))
+        },
+        |_, _| unreachable!("forwarding uses only peer extensions"),
+    ))
+}
+
+/// Leaves `links` durable in the forward outbox of `folder` the way a
+/// replaced worker does, then has SQLite refuse to delete their second row.
+/// The first row is deleted before the refusal, so a batch committed in part
+/// would lose it.
+pub(super) async fn durable_links_with_refused_delete(
+    folder: &Path,
+    owner: &goodfetch_engine::tasks::TaskStarter,
+    predecessor: super::forwarder::PreparedForwarder,
+    links: Vec<goodfetch_crawl::partition::ForwardedItem>,
+) -> tokio::sync::watch::Receiver<bool> {
+    use goodfetch_crawl::partition::PartitionRouter as _;
+
+    predecessor.router().forward(links);
+    let mut exited = predecessor.handle().cancel_for_replacement();
+    predecessor.spawn(None);
+    exited.wait_for(|&done| done).await.unwrap();
+    let path = folder.join(super::forwarder::FORWARD_OUTBOX_FILE);
+    owner
+        .blocking_threads()
+        .run(move || {
+            Connection::open(path)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_delete BEFORE DELETE ON pending_forwards
+                     WHEN OLD.seq = 2 BEGIN SELECT RAISE(ABORT, 'delete refused'); END;",
+                )
+                .unwrap();
+        })
+        .await;
+    exited
+}
+
+/// The local Partition admits two recovered links whose outbox rows SQLite
+/// then refuses to delete. They are delivered, so forwarding ends reporting
+/// only the link still pending for another Partition, without offering it.
+#[tokio::test]
+async fn failed_outbox_delete_after_local_admission_reports_only_the_link_still_pending() {
+    use super::forwarder::{
+        DEFAULT_FORWARD_DELIVERY_DEADLINE, ForwardDurabilityPolicy, ForwarderTarget,
+        prepare_forwarder,
+    };
+    use crate::handoff::ReportIncompleteForwardRequest;
+    use crate::store::ForwardingIncompleteReason;
+    use crate::sync::RwLock;
+    use goodfetch_crawl::partition::ForwardedItem;
+    use goodfetch_frontier::DomainKeys;
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    let crawl_id = RunId::parse("local-delete").unwrap();
+    let run_id = RunId::parse("local-delete-p0").unwrap();
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4480,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        Arc::new(ScriptedPeer::ok("lead")),
+        move |mut session| async move {
+            let env = TestEnv::new();
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let (store_owner, store) = inline_store(&env);
+            let state = Arc::new(State::new(session.runtime.clone()));
+            state.bind_store(store.clone());
+            let record = registered_crawl(&state, crawl_id.as_str());
+            crate::store::save_record(&store, record).await.unwrap();
+            let (mut map, local) =
+                local_busy_map_and_item(&run_id, RunId::parse("local-delete-p1").unwrap());
+            map.domain_overrides.insert("away.test".to_owned(), 1);
+            let also_local = ForwardedItem {
+                url: "https://local.test/reclassified-2".to_owned(),
+                ..local.clone()
+            };
+            let away = ForwardedItem {
+                url: "https://away.test/page-1".to_owned(),
+                domain_key: "away.test".to_owned(),
+                ..local.clone()
+            };
+            let exchanges = Arc::new(Mutex::new(Vec::new()));
+            let reports = Arc::new(Mutex::new(Vec::new()));
+            let peer = deduplicating_owner("lead", Arc::clone(&exchanges), Arc::clone(&reports));
+            let prepare = || {
+                prepare_forwarder(
+                    ForwarderTarget {
+                        crawl_id: crawl_id.clone(),
+                        local_partition: 0,
+                        local_run_id: run_id.clone(),
+                        map: Arc::new(RwLock::new(Arc::new(map.clone()))),
+                        domain_keys: Arc::new(DomainKeys::default()),
+                        run_folder: Some(env.folder().to_path_buf()),
+                        durability: ForwardDurabilityPolicy::default(),
+                        delivery_deadline: DEFAULT_FORWARD_DELIVERY_DEADLINE,
+                    },
+                    Arc::clone(&state),
+                    Arc::clone(&peer),
+                    (*owner).clone(),
+                    Clock::system(),
+                )
+            };
+            let links = vec![local, also_local, away];
+            let exited =
+                durable_links_with_refused_delete(env.folder(), &owner, prepare(), links).await;
+            let successor = prepare();
+            let handle = Arc::clone(successor.handle());
+
+            successor.spawn(Some(exited));
+            owner.wait().await;
+
+            let persisted = crate::store::load_record(&store, &crawl_id)
+                .await
+                .unwrap()
+                .unwrap();
+            session.abort_run(&run_id).await;
+            store_owner.stop().await;
+            assert_eq!(*exchanges.lock(), []);
+            let failure = handle.terminal_error().unwrap();
+            assert_eq!(failure.code, PARTITION_FORWARD_INCOMPLETE.name);
+            let reason = ForwardingIncompleteReason::OutboxSpillFailed;
+            assert_eq!(failure.reason, reason);
+            assert_eq!(failure.source_partition, 0);
+            assert_eq!(failure.source_run_id, run_id);
+            assert_eq!(failure.undelivered_count, 1);
+            assert_eq!(failure.domains, ["away.test"]);
+            let reports = reports.lock();
+            assert_eq!(reports.len(), 1);
+            let report: ReportIncompleteForwardRequest =
+                serde_json::from_value(reports[0].clone()).unwrap();
+            assert_eq!(report.crawl_id, crawl_id);
+            assert_eq!(report.record, failure);
+            assert_eq!(persisted.incomplete_forwards, [failure]);
+        },
+    )
+    .await;
+}
+
 /// Regression for #4478 (Disprove #208 #1): when links reclassify onto
 /// `local_partition` while that domain is temporarily fenced (`held_incoming`),
 /// `admit_local_reclassified` receives `RUN_BUSY` and must retry until unfenced

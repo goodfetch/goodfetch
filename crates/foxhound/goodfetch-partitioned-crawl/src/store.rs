@@ -127,7 +127,8 @@ pub enum ForwardingIncompleteReason {
     ForwarderClosed,
     /// The bounded overflow inbox exceeded its capacity while the channel was full.
     OverflowInboxFull,
-    /// Persisting or recovering spilled links in `forward-outbox.sqlite` failed.
+    /// Persisting or recovering spilled links in `forward-outbox.sqlite`
+    /// failed, or deleting accepted ones failed while other links were pending.
     OutboxSpillFailed,
 }
 

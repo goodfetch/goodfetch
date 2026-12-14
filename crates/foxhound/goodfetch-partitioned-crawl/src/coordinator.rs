@@ -6389,6 +6389,7 @@ mod tests {
         use goodfetch_test_support::TestEnv;
 
         use super::handoff::{PublishMapHandler, SourceCleanup};
+        use super::handoff_tests::idle_forwarder;
         use super::*;
         use crate::handoff::{DomainMove, PublishMapRequest};
 
@@ -6474,11 +6475,9 @@ mod tests {
         // 2b: active live forwarder (keep cancel_rx alive!)
         let fwd_rec = make_record("prot-forwarder", 2);
         state.cache_record(fwd_rec.clone());
-        let (live_fwd, live_fwd_cancel_rx) = ForwarderHandle::for_target(
+        let (live_fwd, live_fwd_cancel_rx) = idle_forwarder(
             fwd_rec.crawl_id.clone(),
-            0,
             fwd_rec.map.slots[0].run_id.clone(),
-            None,
         );
         assert_eq!(live_fwd.crawl_id(), &fwd_rec.crawl_id);
         state
@@ -6559,11 +6558,9 @@ mod tests {
             },
             OutboundHandoffPhase::Completed,
         );
-        let (finished_fwd, finished_fwd_rx) = ForwarderHandle::for_target(
+        let (finished_fwd, finished_fwd_rx) = idle_forwarder(
             evict_completed_rec.crawl_id.clone(),
-            0,
             evict_completed_rec.map.slots[0].run_id.clone(),
-            None,
         );
         drop(finished_fwd_rx);
         assert!(finished_fwd.is_finished());
@@ -6678,11 +6675,9 @@ mod tests {
         let mut held_maps = Vec::with_capacity(MAX_KNOWN_CRAWLS);
         let oldest_protected = make_record("all-prot-0", 1);
         all_protected_state.cache_record(oldest_protected.clone());
-        let (oldest_fwd, oldest_fwd_cancel_rx) = ForwarderHandle::for_target(
+        let (oldest_fwd, oldest_fwd_cancel_rx) = idle_forwarder(
             oldest_protected.crawl_id.clone(),
-            0,
             oldest_protected.map.slots[0].run_id.clone(),
-            None,
         );
         all_protected_state
             .active_forwarders

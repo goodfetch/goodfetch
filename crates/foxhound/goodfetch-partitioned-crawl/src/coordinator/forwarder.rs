@@ -186,6 +186,17 @@ pub(super) struct LateReporter {
     peer: Weak<dyn GroupPeer>,
 }
 
+impl LateReporter {
+    pub(super) fn new(state: &Arc<State>, peer: &Arc<dyn GroupPeer>, starter: TaskStarter) -> Self {
+        Self {
+            runtime: tokio::runtime::Handle::current(),
+            starter,
+            state: Arc::downgrade(state),
+            peer: Arc::downgrade(peer),
+        }
+    }
+}
+
 /// Live handle to one Partition's outbound link forwarder task so `run.progress`,
 /// `run.report`, `run.stop`/`run.abort`, `run.resume`, and tests observe pending
 /// work, cancel or replace cleanly, and surface structured incomplete errors
@@ -198,7 +209,7 @@ pub(super) struct ForwarderHandle {
     crawl_id: RunId,
     source_partition: u32,
     source_run_id: RunId,
-    late_reporter: Option<LateReporter>,
+    late_reporter: LateReporter,
 }
 
 impl std::fmt::Debug for ForwarderHandle {
@@ -207,7 +218,6 @@ impl std::fmt::Debug for ForwarderHandle {
             .field("crawl_id", &self.crawl_id)
             .field("source_partition", &self.source_partition)
             .field("source_run_id", &self.source_run_id)
-            .field("has_late_reporter", &self.late_reporter.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -231,7 +241,7 @@ impl ForwarderHandle {
         crawl_id: RunId,
         source_partition: u32,
         source_run_id: RunId,
-        late_reporter: Option<LateReporter>,
+        late_reporter: LateReporter,
     ) -> (Arc<Self>, watch::Receiver<ForwarderStop>) {
         let (stop_tx, stop_rx) = watch::channel(ForwarderStop::Running);
         let (exit_tx, _exit_rx) = watch::channel(false);
@@ -355,9 +365,7 @@ impl ForwarderHandle {
     }
 
     fn publish_rejected(self: &Arc<Self>) {
-        let Some(reporter) = &self.late_reporter else {
-            return;
-        };
+        let reporter = &self.late_reporter;
         if reporter.starter.is_cancelled() {
             // `publishing` stays set: no report can start from here on, and
             // `terminal_error` still counts every refused link.
@@ -1634,7 +1642,7 @@ impl ForwardOutbox {
 
 pub(super) struct ForwarderDrainContext<'a> {
     pub(super) target: &'a ForwarderTarget,
-    pub(super) state: Option<&'a Arc<State>>,
+    pub(super) state: &'a Arc<State>,
     pub(super) runtime: &'a CrawlRuntime,
     pub(super) peer: &'a Arc<dyn GroupPeer>,
     pub(super) clock: &'a Clock,
@@ -1869,22 +1877,15 @@ async fn refresh_ownership_for_target(
             ));
         }
     }
-    if latest_map.map_epoch > current_map.map_epoch {
-        if let Some(state) = ctx.state {
-            if let Err(error) = state
-                .apply_published_map(&ctx.target.crawl_id, latest_map.clone(), None)
-                .await
-            {
-                return RefreshOutcome::Retryable(format!(
-                    "cannot install the refreshed Partition map: {error}"
-                ));
-            }
-        } else {
-            let mut slot = ctx.target.map.write();
-            if latest_map.map_epoch > slot.map_epoch {
-                *slot = Arc::new(latest_map.clone());
-            }
-        }
+    if latest_map.map_epoch > current_map.map_epoch
+        && let Err(error) = ctx
+            .state
+            .apply_published_map(&ctx.target.crawl_id, latest_map, None)
+            .await
+    {
+        return RefreshOutcome::Retryable(format!(
+            "cannot install the refreshed Partition map: {error}"
+        ));
     }
     if let Some(err) = any_unresolved_retryable {
         RefreshOutcome::Retryable(err)
@@ -2175,7 +2176,13 @@ async fn publish_incomplete(
     } else {
         DrainOutcome::TerminalIncomplete
     };
-    report_terminal(&ctx.target.crawl_id, Some(ctx.peer), ctx.state, record).await;
+    report_terminal(
+        &ctx.target.crawl_id,
+        Some(ctx.peer),
+        Some(ctx.state),
+        record,
+    )
+    .await;
     outcome
 }
 
@@ -2564,7 +2571,7 @@ async fn try_drain_outbound_windows(
 
 struct ForwarderTask {
     target: ForwarderTarget,
-    state: Option<Arc<State>>,
+    state: Arc<State>,
     runtime: CrawlRuntime,
     peer: Arc<dyn GroupPeer>,
     clock: Clock,
@@ -2647,7 +2654,7 @@ impl ForwarderTask {
     ) -> ForwarderDrainContext<'a> {
         ForwarderDrainContext {
             target: &self.target,
-            state: self.state.as_ref(),
+            state: &self.state,
             runtime: &self.runtime,
             peer: &self.peer,
             clock: &self.clock,
@@ -2811,12 +2818,7 @@ pub(super) fn prepare_forwarder(
         target.crawl_id.clone(),
         target.local_partition,
         target.local_run_id.clone(),
-        Some(LateReporter {
-            runtime: tokio::runtime::Handle::current(),
-            starter: starter.clone(),
-            state: Arc::downgrade(&state),
-            peer: Arc::downgrade(&peer),
-        }),
+        LateReporter::new(&state, &peer, starter.clone()),
     );
     // The coordinator publishes this handle before spawning its worker.
     handle.mark_recovering();
@@ -2832,7 +2834,7 @@ pub(super) fn prepare_forwarder(
     let task = ForwarderTask {
         target,
         runtime: state.runtime.clone(),
-        state: Some(state),
+        state,
         peer,
         clock,
         starter,
@@ -2865,7 +2867,8 @@ mod tests {
 
     use super::*;
     use crate::coordinator::handoff_tests::{
-        ScriptedPeer, deduplicating_owner, durable_links_with_refused_delete,
+        ScriptedPeer, deduplicating_owner, durable_links_with_refused_delete, idle_forwarder,
+        inline_store,
     };
     use crate::rendezvous::PartitionSlot;
 
@@ -2897,11 +2900,9 @@ mod tests {
     }
 
     fn test_handle() -> (Arc<ForwarderHandle>, watch::Receiver<ForwarderStop>) {
-        ForwarderHandle::for_target(
+        idle_forwarder(
             RunId::parse("test-forwarder-crawl").expect("invariant: valid test crawl id"),
-            0,
             RunId::parse("test-forwarder-crawl-p0").expect("invariant: valid test run id"),
-            None,
         )
     }
 
@@ -2951,20 +2952,15 @@ mod tests {
             handle.finish_recovery(outbox.total_unacked_count());
         }
         let (_tx, mut rx) = mpsc::channel(8);
-        let runtime = CrawlRuntime::default();
-        let clock = Clock::system();
-        let starter: TaskStarter = (**owner).clone();
-        let mut ctx = ForwarderDrainContext {
-            target: &target,
-            state: None,
-            runtime: &runtime,
-            peer: &peer,
-            clock: &clock,
-            starter: &starter,
-            handle: &handle,
-            stop_rx: &mut stop_rx,
-        };
-        let outcome = drain_outbound_windows(&mut outbox, &mut rx, &mut ctx).await;
+        let outcome = run_custom_drain(
+            &target,
+            (&mut outbox, &mut rx, &mut stop_rx),
+            &peer,
+            &Clock::system(),
+            &owner,
+            &handle,
+        )
+        .await;
         owner.stop().await;
         (outcome, outbox)
     }
@@ -3623,8 +3619,6 @@ mod tests {
     }
 
     async fn stopping_forwarder(env: &TestEnv, owner: &TaskStarter) -> StoppingForwarder {
-        use crate::coordinator::handoff_tests::inline_store;
-
         let target = stopping_target(env);
         let (store_owner, store) = inline_store(env);
         let state = Arc::new(State::new(CrawlRuntime::default()));
@@ -4447,12 +4441,8 @@ mod tests {
             target.durability,
             owner.blocking_threads(),
         );
-        let (handle, mut stop) = ForwarderHandle::for_target(
-            target.crawl_id.clone(),
-            0,
-            target.local_run_id.clone(),
-            None,
-        );
+        let (handle, mut stop) =
+            idle_forwarder(target.crawl_id.clone(), target.local_run_id.clone());
         let reports = Arc::new(Mutex::new(Vec::new()));
         let peer = gated_delivery_peer(
             Arc::default(),
@@ -4547,7 +4537,6 @@ mod tests {
         #[case] count: u64,
         #[case] domains: &[&str],
     ) {
-        use crate::coordinator::handoff_tests::inline_store;
         use crate::store::load_record;
 
         let env = TestEnv::new();
@@ -4681,7 +4670,7 @@ mod tests {
                 durability: ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0),
                 delivery_deadline: Duration::from_secs(2),
             },
-            state: None,
+            state: Arc::new(State::new(CrawlRuntime::default())),
             runtime: CrawlRuntime::default(),
             peer,
             clock: Clock::system(),
@@ -4737,19 +4726,30 @@ mod tests {
         owner: &Arc<TaskOwner>,
         handle: &Arc<ForwarderHandle>,
     ) -> DrainOutcome {
-        let runtime = CrawlRuntime::default();
+        let store_env = TestEnv::new();
+        let (store_owner, store) = inline_store(&store_env);
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        state.bind_store(store);
+        // A refreshed map reaches the drain through this handle.
+        state
+            .registry
+            .write()
+            .live_maps
+            .insert(target.crawl_id.clone(), Arc::clone(&target.map));
         let starter: TaskStarter = (**owner).clone();
         let mut ctx = ForwarderDrainContext {
             target,
-            state: None,
-            runtime: &runtime,
+            state: &state,
+            runtime: &state.runtime,
             peer,
             clock,
             starter: &starter,
             handle,
             stop_rx,
         };
-        drain_outbound_windows(outbox, rx, &mut ctx).await
+        let outcome = drain_outbound_windows(outbox, rx, &mut ctx).await;
+        store_owner.stop().await;
+        outcome
     }
 
     async fn assert_spill_overflow_fails_closed(
@@ -5371,11 +5371,9 @@ mod tests {
         // Also verify `absorb_ready_channels` + `handle.pending_count()` stays exact:
         // enqueue `remote_count` remote + 1 local through handle/rx, check pending_count
         // after local admission equals `remote_count` (not double-decremented).
-        let (handle, _cancel_rx) = ForwarderHandle::for_target(
+        let (handle, _cancel_rx) = idle_forwarder(
             RunId::parse("fwd-local-seq").unwrap(),
-            0,
             RunId::parse("fwd-local-seq-p0").unwrap(),
-            None,
         );
         let (tx, mut rx) = mpsc::channel(4);
         let r_items = forwarded_items(remote_count, "remote.test", 1);
@@ -5448,8 +5446,7 @@ mod tests {
         let local_run_id = RunId::parse("fwd-overflow-close-p0").unwrap();
         let map_handle = Arc::new(RwLock::new(Arc::new(map)));
         let (tx, mut rx) = mpsc::channel(1);
-        let (handle, cancel_rx) =
-            ForwarderHandle::for_target(crawl_id.clone(), 0, local_run_id.clone(), None);
+        let (handle, cancel_rx) = idle_forwarder(crawl_id.clone(), local_run_id.clone());
         let router = LivePartitionRouter {
             local_partition: 0,
             member_name: "part-0".to_owned(),
@@ -5481,7 +5478,7 @@ mod tests {
                 durability: ForwardDurabilityPolicy::default(),
                 delivery_deadline: Duration::from_secs(2),
             },
-            state: None,
+            state: Arc::new(State::new(CrawlRuntime::default())),
             runtime: CrawlRuntime::default(),
             peer,
             clock: Clock::system(),
@@ -5535,8 +5532,7 @@ mod tests {
         let local_run_id = RunId::parse("fwd-recover-count-p0").unwrap();
         let map_handle = Arc::new(RwLock::new(Arc::new(map)));
         let (tx, rx) = mpsc::channel(8);
-        let (handle, cancel_rx) =
-            ForwarderHandle::for_target(crawl_id.clone(), 0, local_run_id.clone(), None);
+        let (handle, cancel_rx) = idle_forwarder(crawl_id.clone(), local_run_id.clone());
         let router = LivePartitionRouter {
             local_partition: 0,
             member_name: "part-0".to_owned(),
@@ -5591,7 +5587,7 @@ mod tests {
                 durability: policy,
                 delivery_deadline: Duration::from_secs(2),
             },
-            state: None,
+            state: Arc::new(State::new(CrawlRuntime::default())),
             runtime: CrawlRuntime::default(),
             peer,
             clock: Clock::system(),
@@ -5676,7 +5672,7 @@ mod tests {
             owner.blocking_threads(),
         );
         let (tx, mut rx) = mpsc::channel(4);
-        let (handle, mut cancel_rx) = ForwarderHandle::for_target(crawl_id, 0, local_run_id, None);
+        let (handle, mut cancel_rx) = idle_forwarder(crawl_id, local_run_id);
         let items = forwarded_items(1, "local.test", 0);
         assert!(handle.try_begin_enqueue(&items));
         tx.send(items).await.unwrap();
@@ -5797,7 +5793,7 @@ mod tests {
                 durability: off_policy,
                 delivery_deadline: Duration::from_secs(5),
             },
-            state: None,
+            state: Arc::new(State::new(CrawlRuntime::default())),
             runtime: CrawlRuntime::default(),
             peer: Arc::clone(&peer),
             clock: Clock::system(),
@@ -5806,8 +5802,7 @@ mod tests {
         };
 
         let (tx1, rx1) = mpsc::channel(1);
-        let (handle1, stop_rx1) =
-            ForwarderHandle::for_target(crawl_id.clone(), 0, local_run_id.clone(), None);
+        let (handle1, stop_rx1) = idle_forwarder(crawl_id.clone(), local_run_id.clone());
         let router1 = LivePartitionRouter {
             local_partition: 0,
             member_name: "part-0".to_owned(),
@@ -5837,8 +5832,7 @@ mod tests {
         // Spawn replacement task immediately with `Some(exit_rx1)` and enable delivery.
         *allow_delivery.lock() = true;
         let (tx2, rx2) = mpsc::channel(4);
-        let (handle2, stop_rx2) =
-            ForwarderHandle::for_target(crawl_id.clone(), 0, local_run_id.clone(), None);
+        let (handle2, stop_rx2) = idle_forwarder(crawl_id.clone(), local_run_id.clone());
         handle2.mark_recovering();
         owner.spawn(run_forwarder_task(
             mk_task(&handle2),

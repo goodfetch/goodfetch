@@ -21,7 +21,7 @@ use goodfetch_engine::home::{Home, RunStateLocation};
 use goodfetch_engine::politeness::PolitenessOptions;
 use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::secrets::Keychain;
-use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner, TaskStarter};
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
@@ -42,7 +42,9 @@ use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::sync::watch;
 
+use super::forwarder::{ForwarderHandle, ForwarderStop, LateReporter};
 use super::handoff::{
     ListDomainsHandler, PartitionMembershipHook, RemoveMemberMapHandler, ResolveForwardOwnerHandler,
 };
@@ -780,6 +782,19 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
         },
     )
     .await;
+}
+
+/// A forwarder handle without its worker, for tests in which it refuses no
+/// link: nothing its reporter could reach outlives this call.
+pub(super) fn idle_forwarder(
+    crawl_id: RunId,
+    run_id: RunId,
+) -> (Arc<ForwarderHandle>, watch::Receiver<ForwarderStop>) {
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("part-0"));
+    let owner = TaskOwner::root(BlockingPolicy::Inline);
+    let reporter = LateReporter::new(&state, &peer, TaskStarter::clone(&owner));
+    ForwarderHandle::for_target(crawl_id, 0, run_id, reporter)
 }
 
 pub(super) fn inline_store(env: &TestEnv) -> (Arc<TaskOwner>, UserStore) {
@@ -4017,7 +4032,7 @@ async fn failed_outbox_delete_after_local_admission_reports_only_the_link_still_
 async fn local_reclassified_run_busy_retries_until_unfenced() {
     use super::forwarder::{
         DrainOutcome, ForwardDurabilityPolicy, ForwardOutbox, ForwarderDrainContext,
-        ForwarderHandle, ForwarderTarget, drain_outbound_windows,
+        ForwarderTarget, drain_outbound_windows,
     };
     use crate::sync::RwLock;
     use goodfetch_frontier::DomainKeys;
@@ -4061,12 +4076,9 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
                 policy,
                 owner.blocking_threads(),
             );
-            let (handle, mut cancel_rx) = ForwarderHandle::for_target(
-                target.crawl_id.clone(),
-                0,
-                local_for_body.clone(),
-                None,
-            );
+            let (handle, mut cancel_rx) =
+                idle_forwarder(target.crawl_id.clone(), local_for_body.clone());
+            let state = Arc::new(State::new(session.runtime.clone()));
             let (tx, mut rx) = tokio::sync::mpsc::channel(4);
             tx.send(vec![item]).await.unwrap();
 
@@ -4085,7 +4097,7 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
             let starter = goodfetch_engine::tasks::TaskStarter::clone(&owner);
             let mut ctx = ForwarderDrainContext {
                 target: &target,
-                state: None,
+                state: &state,
                 runtime: &session.runtime,
                 peer: &peer_for_body,
                 clock: &clock,

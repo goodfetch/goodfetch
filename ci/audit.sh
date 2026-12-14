@@ -27,6 +27,7 @@
 set -euo pipefail
 
 repository=$(cd "$(dirname "$0")/.." && pwd)
+script="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 advisories="$repository/target/advisories"
 # Where cargo-deny 0.20 looks for RustSec's database under its db-path
 # (deny.toml reads GOODFETCH_ADVISORY_DBS), named after its default URL.
@@ -124,7 +125,7 @@ each() {
         fi
         if [[ -f "$(dirname "$lockfile")/osv-scanner.toml" ]]; then
           item_kinds+=("single")
-          GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" osv-scanner "$0" "$ecosystem" "$lockfile" \
+          GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" osv-scanner "$script" "$ecosystem" "$lockfile" \
             >"$each_scratch/$idx.log" 2>&1 &
           pids+=("$!")
           pid_kinds+=("single")
@@ -136,7 +137,7 @@ each() {
         ;;
       *)
         item_kinds+=("single")
-        GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" osv-scanner "$0" "$ecosystem" ${target:+"$target"} \
+        GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" osv-scanner "$script" "$ecosystem" ${target:+"$target"} \
           >"$each_scratch/$idx.log" 2>&1 &
         pids+=("$!")
         pid_kinds+=("single")
@@ -151,7 +152,7 @@ each() {
         r_idx=${rust_indices[r_pos]}
         r_target=${rust_targets[r_pos]}
         r_status=0
-        GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" cargo-audit "$0" rust ${r_target:+"$r_target"} \
+        GOODFETCH_ADVISORIES_FETCHED=1 "$repository/ci/tool.sh" cargo-audit "$script" rust ${r_target:+"$r_target"} \
           >"$each_scratch/$r_idx.log" 2>&1 || r_status=$?
         printf '%s\n' "$r_status" >"$each_scratch/$r_idx.status"
       done
@@ -262,6 +263,7 @@ all_lockfiles() {
   if [[ $fail_stale == 1 || ${GOODFETCH_AUDIT_MODE:-} == release || ${GOODFETCH_AUDIT_MODE:-} == t3 ]]; then
     check_args+=(--fail-stale)
   fi
+  cd "$repository"
   run_xtask "${check_args[@]}"
   local -a targets=()
   mapfile -t targets < <(run_xtask advisories targets)

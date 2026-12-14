@@ -366,3 +366,19 @@ fn compare_only_notes_a_fall_without_calling_github() {
         github.writes()
     );
 }
+
+#[test]
+fn compare_only_fails_closed_when_an_lcov_report_is_missing() {
+    let workspace = workspace(r#"{ value = 88.61, note = "%" }"#, 90, 100);
+    workspace.remove("target/coverage/vitest/lcov.info");
+    let github = github("[]");
+
+    let outcome = coverage(&workspace, &github, &["--compare-only"]);
+
+    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("coverage-report-missing", "TypeScript")]
+    );
+    assert!(github.writes().is_empty(), "{}", outcome.stdout);
+}

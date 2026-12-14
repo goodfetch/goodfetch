@@ -127,13 +127,9 @@ rm -rf "$failures" "$failures.md"
 [[ $status -ne 0 ]] || status=$summary
 
 if [[ "${1:-}" == all ]]; then
-  if [[ -f "$out/rust/lcov.info" && -f "$out/vitest/lcov.info" && -f "$out/python/lcov.info" ]]; then
-    compare_status=0
-    compare_ratchet "$out" || compare_status=$?
-    [[ $status -ne 0 ]] || status=$compare_status
-  else
-    echo "Coverage ratchet: skipped compare because one or more language lcov.info reports were not produced"
-  fi
+  compare_status=0
+  compare_ratchet "$out" || compare_status=$?
+  [[ $status -ne 0 ]] || status=$compare_status
 fi
 
 echo "Coverage reports: $out/rust/html, $out/vitest and $out/python/html"

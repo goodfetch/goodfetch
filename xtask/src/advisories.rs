@@ -59,10 +59,10 @@ pub(crate) enum Command {
         #[arg(long, default_value = github::API_URL)]
         api_url: String,
     },
-    /// Prints every lockfile target declared in `ci/lockfiles.toml` as
+    /// Prints every lockfile target declared in `ci/deny/lockfiles.toml` as
     /// `<ecosystem>=<target>` lines for `ci/audit.sh`.
     Targets,
-    /// Verifies `ci/lockfiles.toml` covers every tracked non-fixture lockfile,
+    /// Verifies `ci/deny/lockfiles.toml` covers every tracked non-fixture lockfile,
     /// `.cargo/audit.toml` matches `deny.toml`'s `[advisories].ignore`, and
     /// reports (or fails under `--fail-stale`) snapshot age from
     /// `ci/advisories.toml`.

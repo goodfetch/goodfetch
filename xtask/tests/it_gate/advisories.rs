@@ -543,3 +543,63 @@ fn advisories_check_reports_stale_snapshot_normally_and_fails_with_fail_stale() 
         vec![finding("advisories-snapshot-stale", PINS_FILE)]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn audit_all_runs_targets_from_repository_root_regardless_of_caller_cwd() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    setup_audit_fixture(root);
+    std::fs::create_dir_all(root.join("website")).expect("mkdir website");
+    std::fs::write(root.join("Cargo.toml"), b"[package]\nname=\"p\"\n").expect("write Cargo.toml");
+    std::fs::write(root.join("Cargo.lock"), b"").expect("write Cargo.lock");
+    std::fs::write(root.join("pnpm-lock.yaml"), b"").expect("write pnpm-lock.yaml");
+
+    let stub_bin = root.join("stub-bin");
+    std::fs::create_dir_all(&stub_bin).expect("mkdir stub-bin");
+    let stub_xtask = stub_bin.join("stub-xtask");
+    write_executable(
+        &stub_xtask,
+        "#!/usr/bin/env bash\n\
+         if [[ $1 == advisories && $2 == targets ]]; then\n\
+           printf 'rust=Cargo.toml\\nnpm=pnpm-lock.yaml\\n'\n\
+         fi\n\
+         exit 0\n",
+    );
+    write_executable(
+        &stub_bin.join("cargo"),
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         [[ -f Cargo.toml && -f Cargo.lock ]]\n\
+         exit 0\n",
+    );
+    write_executable(
+        &stub_bin.join("osv-scanner"),
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         [[ -f pnpm-lock.yaml ]]\n\
+         exit 0\n",
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        stub_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new("../ci/audit.sh")
+        .arg("all")
+        .current_dir(root.join("website"))
+        .env("PATH", &path_env)
+        .env("GOODFETCH_XTASK_BIN", &stub_xtask)
+        .env("GOODFETCH_ADVISORIES_FETCHED", "1")
+        .output()
+        .expect("run ../ci/audit.sh all from website/");
+    assert!(
+        output.status.success(),
+        "../ci/audit.sh all failed from non-root CWD:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

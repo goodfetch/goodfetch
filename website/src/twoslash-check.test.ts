@@ -332,4 +332,50 @@ describe("twoslashCheck", () => {
       rmSync(workDir, { recursive: true, force: true });
     }
   });
+
+  test("invalidates cached Twoslash output when compilerOptions change or schema version is stale", () => {
+    const workDir = mkdtempSync(join(tmpdir(), "goodfetch-twoslash-opts-"));
+    try {
+      const cachePath = join(workDir, "twoslash-cache.json");
+      const strictOnlyFailure = [
+        "const items: string[] = ['a'];",
+        "export const first: string = items[0];",
+      ].join("\n");
+
+      const relaxed = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "fixed-context",
+        compilerOptions: { noUncheckedIndexedAccess: false },
+      });
+      relaxed.remarkPlugin()(
+        { type: "root", children: [tsNode(strictOnlyFailure, "ts", 9)] },
+        { path: `${docsDir}/collie/opts.md` },
+      );
+      relaxed.write();
+      expect(relaxed.report().cacheMisses).toBe(1);
+
+      const persisted: unknown = JSON.parse(readFileSync(cachePath, "utf8"));
+      expect(persisted).toMatchObject({ version: 2 });
+
+      // Same cachePath and contextFingerprint, but default strict compilerOptions
+      // (noUncheckedIndexedAccess: true) MUST miss the cache and fail type-checking.
+      const strict = createTwoslashCheckController({
+        docsDir,
+        repoRoot,
+        cachePath,
+        contextFingerprint: "fixed-context",
+      });
+      expect(() =>
+        strict.remarkPlugin()(
+          { type: "root", children: [tsNode(strictOnlyFailure, "ts", 9)] },
+          { path: `${docsDir}/collie/opts.md` },
+        ),
+      ).toThrow(/opts\.md:9/);
+      expect(strict.report().cacheHits).toBe(0);
+    } finally {
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
 });

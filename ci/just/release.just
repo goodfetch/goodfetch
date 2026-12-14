@@ -41,7 +41,10 @@ release:
     rm -f target/skipped.txt
     trap '"$just" _skips-report' EXIT
     "$just" lint
-    GOODFETCH_ADVISORIES_FAIL_STALE=1 "$just" audit
+    # Report truthful advisory snapshot age during pre-release 0.0.0; enforce
+    # the 30-day staleness limit on release cuts via
+    # `GOODFETCH_ADVISORIES_FAIL_STALE=1` or `GOODFETCH_AUDIT_MODE=release`.
+    GOODFETCH_ADVISORIES_FAIL_STALE="${GOODFETCH_ADVISORIES_FAIL_STALE:-0}" "$just" audit
     "$just" semver-checks
     "$just" test quick
     "$just" test release

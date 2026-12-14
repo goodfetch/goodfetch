@@ -313,13 +313,13 @@ class AsyncCrawlRun(AsyncRun):
             self,
             CrawlRunInternals(
                 crawl=self._crawl,
-                add_seed=self._add_seed,
-                add_seeds=self._add_seeds,
-                committed_records=self._committed_records,
-                rejected=self._rejected,
-                set_workers=self._set_workers,
-                handle=self._handle,
-                handle_hook=self._handle_hook,
+                add_seed=AsyncCrawlRun._add_seed,
+                add_seeds=AsyncCrawlRun._add_seeds,
+                committed_records=AsyncCrawlRun._committed_records,
+                rejected=AsyncCrawlRun._rejected,
+                set_workers=AsyncCrawlRun._set_workers,
+                handle=AsyncCrawlRun._handle,
+                handle_hook=AsyncCrawlRun._handle_hook,
             ),
         )
         if hold:
@@ -1576,7 +1576,9 @@ class CrawlRun(Run):
             key,
         )
         try:
-            return self._loop.call(lambda: internals.add_seed(candidate, attempt=None))
+            return self._loop.call(
+                lambda: internals.add_seed(run, candidate, attempt=None)
+            )
         except LoopStopped:
             raise closed_error("run.add_seed") from None
 
@@ -1604,7 +1606,7 @@ class CrawlRun(Run):
         run = self._crawl_run
 
         async def opening() -> AsyncSequence[Enqueued]:
-            return crawl_run_internals(run).add_seeds(seeds, attempt=None)
+            return crawl_run_internals(run).add_seeds(run, seeds, attempt=None)
 
         return _on_thread(self._loop, "run.add_seeds", opening)
 
@@ -2003,20 +2005,24 @@ class _AttemptReads:
         self, dataset: Dataset[R], after: int | None
     ) -> AsyncSequence[DatasetRecord[R]]:
         """The Records of `dataset` committed when it is sent, past `after`."""
-        return crawl_run_internals(self._run).committed_records(dataset, after)
+        return crawl_run_internals(self._run).committed_records(
+            self._run, dataset, after
+        )
 
     def rejected_records(
         self, dataset: Dataset[Any], after: int | None
     ) -> AsyncSequence[RejectedRecord]:
         """The rejected Records of `dataset` committed when it is sent, past `after`."""
-        return crawl_run_internals(self._run).rejected(dataset, after, committed=True)
+        return crawl_run_internals(self._run).rejected(
+            self._run, dataset, after, committed=True
+        )
 
     async def add_seed(
         self, candidate: RequestSeed | SitemapSeed | SyndicationSeed
     ) -> Enqueued:
         """Adds one seed staged with this attempt."""
         return await crawl_run_internals(self._run).add_seed(
-            candidate, attempt=self._attempt
+            self._run, candidate, attempt=self._attempt
         )
 
     def add_seeds(
@@ -2025,7 +2031,9 @@ class _AttemptReads:
         | AsyncIterable[RequestSeed | SitemapSeed | SyndicationSeed],
     ) -> AsyncSequence[Enqueued]:
         """Streams seeds staged with this attempt."""
-        return crawl_run_internals(self._run).add_seeds(seeds, attempt=self._attempt)
+        return crawl_run_internals(self._run).add_seeds(
+            self._run, seeds, attempt=self._attempt
+        )
 
     def build_seed(
         self,
@@ -2591,7 +2599,7 @@ class CrawlRuns:
             else:
                 try:
                     await pool.join(run.id)
-                    crawl_run_internals(run).set_workers(pool)
+                    crawl_run_internals(run).set_workers(run, pool)
                 except BaseException:
                     await pool.stop()
                     await run.close()
@@ -2711,7 +2719,9 @@ class CrawlRuns:
             # handler runs so `_threaded[ephemeral]` stays alive.
             sync_wrapper = CrawlRun(loop, ephemeral) if loop is not None else None
             try:
-                return await crawl_run_internals(ephemeral).handle(request, attempt)
+                return await crawl_run_internals(ephemeral).handle(
+                    ephemeral, request, attempt
+                )
             finally:
                 del sync_wrapper
         run_id = request.run_id.root
@@ -2755,7 +2765,7 @@ class CrawlRuns:
             sync_wrapper = CrawlRun(loop, ephemeral) if loop is not None else None
             try:
                 return await crawl_run_internals(ephemeral).handle_hook(
-                    request, attempt
+                    ephemeral, request, attempt
                 )
             finally:
                 del sync_wrapper

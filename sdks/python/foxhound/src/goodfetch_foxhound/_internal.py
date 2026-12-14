@@ -18,7 +18,7 @@ if TYPE_CHECKING:
         Dataset,
         DatasetRecord,
     )
-    from goodfetch_foxhound.crawl_run import CrawlRuns
+    from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CrawlRuns
     from goodfetch_foxhound.generated.models import (
         CrawlHookHandleParams,
         CrawlRequestHandleParams,
@@ -43,20 +43,22 @@ class EmptyReplayCapable(Protocol):
 
 
 class CommittedRecordsFn(Protocol):
-    """Callback reading committed Dataset records for an attempt."""
+    """Unbound callback reading committed Dataset records for an attempt."""
 
     def __call__(
-        self, dataset: Dataset[R], after: int | None
+        self, run: AsyncCrawlRun, /, dataset: Dataset[R], after: int | None
     ) -> AsyncSequence[DatasetRecord[R]]:
         """Returns the committed records of `dataset` after `after`."""
         ...
 
 
 class AddSeedFn(Protocol):
-    """Callback staging or adding a single seed on a crawl Run."""
+    """Unbound callback staging or adding a single seed on a crawl Run."""
 
     def __call__(
         self,
+        run: AsyncCrawlRun,
+        /,
         candidate: RequestSeed | SitemapSeed | SyndicationSeed,
         *,
         attempt: SeedAttempt | None,
@@ -66,10 +68,12 @@ class AddSeedFn(Protocol):
 
 
 class AddSeedsFn(Protocol):
-    """Callback streaming seeds to a crawl Run."""
+    """Unbound callback streaming seeds to a crawl Run."""
 
     def __call__(
         self,
+        run: AsyncCrawlRun,
+        /,
         seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
         | AsyncIterable[RequestSeed | SitemapSeed | SyndicationSeed],
         *,
@@ -80,10 +84,16 @@ class AddSeedsFn(Protocol):
 
 
 class RejectedFn(Protocol):
-    """Callback reading rejected Dataset records on a crawl Run."""
+    """Unbound callback reading rejected Dataset records on a crawl Run."""
 
     def __call__(
-        self, dataset: Dataset[Any], after: int | None, *, committed: bool
+        self,
+        run: AsyncCrawlRun,
+        /,
+        dataset: Dataset[Any],
+        after: int | None,
+        *,
+        committed: bool,
     ) -> AsyncSequence[RejectedRecord]:
         """Reads rejected records for `dataset`."""
         ...
@@ -100,16 +110,25 @@ class FoxhoundInternals:
 
 @dataclass(frozen=True, slots=True)
 class CrawlRunInternals:
-    """Package-internal bridge for `AsyncCrawlRun` collaborators."""
+    """Stateless package-internal bridge for `AsyncCrawlRun` collaborators.
+
+    Stores unbound functions (taking `run` explicitly) rather than bound methods
+    of `self` so entries in `_crawl_runs` never create strong reference cycles
+    back to their weak keys.
+    """
 
     crawl: AsyncCrawl | Crawl | None
     add_seed: AddSeedFn
     add_seeds: AddSeedsFn
     committed_records: CommittedRecordsFn
     rejected: RejectedFn
-    set_workers: Callable[[WorkerPool], None]
-    handle: Callable[[CrawlRequestHandleParams, Any], Awaitable[dict[str, object]]]
-    handle_hook: Callable[[CrawlHookHandleParams, Any], Awaitable[dict[str, object]]]
+    set_workers: Callable[[AsyncCrawlRun, WorkerPool], None]
+    handle: Callable[
+        [AsyncCrawlRun, CrawlRequestHandleParams, Any], Awaitable[dict[str, object]]
+    ]
+    handle_hook: Callable[
+        [AsyncCrawlRun, CrawlHookHandleParams, Any], Awaitable[dict[str, object]]
+    ]
 
 
 _foxhounds: WeakKeyDictionary[object, FoxhoundInternals] = WeakKeyDictionary()

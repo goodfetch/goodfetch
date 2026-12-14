@@ -59,10 +59,16 @@ impl CdpPage {
     ///
     /// The code of opening a page when the browser refuses.
     pub(crate) async fn take_styles_opening(&self) -> Result<(), CallError> {
-        self.page
-            .opening_command(&dom::EnableParams::default())
+        let dom = self
+            .page
+            .start_opening_command(&dom::EnableParams::default())
             .await?;
-        self.page.opening_command(&css::EnableParams {}).await?;
+        let css = self
+            .page
+            .start_opening_command(&css::EnableParams {})
+            .await?;
+        self.page.finish_opening_command(dom).await?;
+        self.page.finish_opening_command(css).await?;
         Ok(())
     }
 

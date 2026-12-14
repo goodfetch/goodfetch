@@ -1,15 +1,17 @@
 //! Pure CDP command planning for a Session's device emulation, network
 //! throttling, and permissions (ADRs 0083 and 0089; spec #578, tickets
-//! #3289 and #3290).
+//! #3289, #3290, and #4054).
 //!
-//! At default headless settings (`1280×720`, scale `1`, light, JS enabled,
-//! desktop, no touch/locale/timezone/geolocation/throttle),
-//! [`page_commands`] with `force_all = false` returns an empty plan so
-//! `C7.opening_commands` stays unchanged: the headless launch's
-//! `--window-size=1280,720` establishes the default window size. When
-//! `force_all = true` (after a Lent page's attach ends), every emulation
-//! command is emitted explicitly to restore the Session's settings over
-//! anything the attached library mutated.
+//! For every non-borrowed page with an explicit viewport (including default
+//! headless `1280×720`, where full headless Chromium's `--window-size`
+//! sizes outer window bounds and leaves `innerHeight` short of `720`),
+//! [`page_commands`] with `force_all = false` emits
+//! `Emulation.setDeviceMetricsOverride` on open while skipping settings
+//! already at Chromium's defaults; Borrowed sessions and headful
+//! `viewport: null` with default scale and desktop mode emit zero commands.
+//! When `force_all = true` (after a Lent page's attach ends), every
+//! emulation command is emitted explicitly to restore the Session's
+//! settings over anything the attached library mutated.
 
 use std::collections::BTreeMap;
 

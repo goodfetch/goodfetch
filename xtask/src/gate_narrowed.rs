@@ -10,7 +10,7 @@
 
 /// Gate-input paths verified by Guard v2 to be reached by zero gate steps and
 /// zero bootstrap recipes, with no mapped workspace member.
-pub(crate) const ZERO_STEP_NARROWED: [&str; 12] = [
+pub(crate) const ZERO_STEP_NARROWED: [&str; 11] = [
     "ci/just/dev.just",
     "ci/just/release.just",
     "ci/coverage.sh",
@@ -22,7 +22,6 @@ pub(crate) const ZERO_STEP_NARROWED: [&str; 12] = [
     "ci/v8-corruption.sh",
     "ci/junit-summary.sh",
     "ci/nightly",
-    "ci/python-pyright-venvs.sh",
 ];
 
 /// Returns the matching [`ZERO_STEP_NARROWED`] entry if `path` equals it or

@@ -17,12 +17,7 @@ from pydantic import BaseModel
 from goodfetch_collie_client._framing import object_members
 from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.generated.errors import ValueInvalidError
-from goodfetch_collie_client.generated.operations import (
-    DEPRECATED_OPERATIONS,
-    EXPERIMENTAL_OPERATIONS,
-)
 from goodfetch_collie_client.json_values import JSONValue, non_json
-from goodfetch_collie_client.markers import warn_entry
 from goodfetch_collie_client.schema import (
     SchemaCodec,
     SchemaRejectedError,
@@ -123,12 +118,6 @@ class StoreCalls:
         """The fields naming the Run, `key`, and the attempt when there is one."""
         on = {} if self.attempt is None else {"attempt": self.attempt}
         return {"run_id": self.run_id, "key": key, **on}
-
-
-def prepare_keys_params(calls: StoreCalls, prefix: str | None) -> dict[str, object]:
-    """Emits the `keys` stability warning and builds its wire parameters."""
-    warn_entry(KEYS, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
-    return calls.keys_params(prefix)
 
 
 def key_of(method: str, params: object) -> str | None:

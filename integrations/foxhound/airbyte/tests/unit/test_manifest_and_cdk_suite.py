@@ -11,6 +11,8 @@ from source_goodfetch_foxhound import (
     validate_metadata,
 )
 
+pytestmark = pytest.mark.xdist_group("airbyte-runtime")
+
 
 @pytest.mark.covers("story:11-1141")
 def test_manifest_and_metadata_offline_qa_pass() -> None:

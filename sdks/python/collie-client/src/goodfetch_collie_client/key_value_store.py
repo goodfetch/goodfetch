@@ -36,8 +36,10 @@ from goodfetch_collie_client._key_value_store_core import (
     existed,
     key_of,
     on_wire,
-    prepare_keys_params,
     read_back,
+)
+from goodfetch_collie_client._key_value_store_core import (
+    KEY as KEY,
 )
 from goodfetch_collie_client.generated.operations import (
     DEPRECATED_OPERATIONS,
@@ -245,7 +247,8 @@ class AsyncKeyValueStore:
             ClosedError: The Run is closed.
             RuntimeError: No asyncio or Trio loop runs on this thread.
         """
-        return self._host.read(KEYS, prepare_keys_params(self._calls, prefix), key_of)
+        warn_entry(KEYS, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        return self._host.read(KEYS, self._calls.keys_params(prefix), key_of)
 
 
 class KeyValueStore:
@@ -376,7 +379,8 @@ class KeyValueStore:
         Raises:
             ClosedError: The Run is closed.
         """
-        return self._host.read(KEYS, prepare_keys_params(self._calls, prefix), key_of)
+        warn_entry(KEYS, EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        return self._host.read(KEYS, self._calls.keys_params(prefix), key_of)
 
 
 class AsyncKeyValueStoreView:

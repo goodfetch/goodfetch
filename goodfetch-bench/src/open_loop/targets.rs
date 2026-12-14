@@ -89,6 +89,11 @@ const LIVE_VIEW_TOKEN: &str = "open-loop-live-view-token";
 const LIVE_VIEW_SESSION: &str = "session-live-bench";
 const POLITENESS_DOMAIN_DELAY: Duration = Duration::from_millis(12);
 
+/// Most arrivals [`drive_isolated_open_loop`] serves at once, whatever
+/// concurrency a run asks for. Each holds at most one JSON-RPC call, so a
+/// queue of this length never makes a call wait for room.
+const MAX_IN_FLIGHT: usize = 32;
+
 /// Maximum supported Live view acknowledgement-gate window concurrency.
 pub const MAX_LIVE_VIEW_ACK_WINDOW: usize = 64;
 
@@ -242,7 +247,7 @@ fn bench_engine_dependencies(home: &Path, clock: Clock) -> Dependencies {
 /// request ID with zero mutexes held across `.await`.
 #[derive(Clone)]
 struct JsonRpcClient {
-    cmd_tx: mpsc::UnboundedSender<RpcCommand>,
+    cmd_tx: mpsc::Sender<RpcCommand>,
     brick: String,
 }
 
@@ -263,8 +268,8 @@ impl JsonRpcClient {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RpcCommand>();
-        let (write_tx, mut write_rx) = mpsc::unbounded_channel::<String>();
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<RpcCommand>(MAX_IN_FLIGHT);
+        let (write_tx, mut write_rx) = mpsc::channel::<String>(MAX_IN_FLIGHT);
 
         tasks.spawn(async move {
             while let Some(mut line) = write_rx.recv().await {
@@ -276,6 +281,9 @@ impl JsonRpcClient {
                     break;
                 }
             }
+            // Tells the reader below that no pending call can be answered,
+            // before a shutdown that may wait on the same failed transport.
+            drop(write_rx);
             let _ = writer.shutdown().await;
         });
 
@@ -283,19 +291,20 @@ impl JsonRpcClient {
             let mut lines = BufReader::new(reader).lines();
             let mut pending: BTreeMap<u64, oneshot::Sender<String>> = BTreeMap::new();
             loop {
+                // Room for the line comes before its command, so a full writer
+                // holds commands back and never the replies.
+                let next_command = async {
+                    let room = write_tx.reserve().await.ok()?;
+                    Some((room, cmd_rx.recv().await?))
+                };
                 tokio::select! {
-                    cmd = cmd_rx.recv() => match cmd {
-                        Some(RpcCommand::Call { id, line, reply }) => {
+                    () = write_tx.closed() => break,
+                    command = next_command => match command {
+                        Some((room, RpcCommand::Call { id, line, reply })) => {
                             pending.insert(id, reply);
-                            if write_tx.send(line).is_err() {
-                                break;
-                            }
+                            room.send(line);
                         }
-                        Some(RpcCommand::Notify { line }) => {
-                            if write_tx.send(line).is_err() {
-                                break;
-                            }
-                        }
+                        Some((room, RpcCommand::Notify { line })) => room.send(line),
                         None => break,
                     },
                     next = lines.next_line() => match next {
@@ -333,6 +342,7 @@ impl JsonRpcClient {
                 line,
                 reply: tx,
             })
+            .await
             .map_err(|_| MicroError::WorkerFailed {
                 brick: self.brick.clone(),
                 detail: format!("JSON-RPC driver closed before request {id}"),
@@ -371,9 +381,10 @@ impl JsonRpcClient {
         })
     }
 
-    fn notify(&self, line: String) -> Result<(), MicroError> {
+    async fn notify(&self, line: String) -> Result<(), MicroError> {
         self.cmd_tx
             .send(RpcCommand::Notify { line })
+            .await
             .map_err(|_| MicroError::WorkerFailed {
                 brick: self.brick.clone(),
                 detail: "JSON-RPC driver closed before notification".to_owned(),
@@ -642,7 +653,7 @@ fn run_mcp_trial(
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
-        client.notify(initialized_notif.to_string())?;
+        client.notify(initialized_notif.to_string()).await?;
 
         let outcome = drive_json_rpc_open_loop(
             &client,
@@ -1444,7 +1455,7 @@ enum PolitenessCmd {
 }
 
 async fn acquire_politeness_permit(
-    tx: &mpsc::UnboundedSender<PolitenessCmd>,
+    tx: &mpsc::Sender<PolitenessCmd>,
     domain: &str,
 ) -> Result<(Permit, SystemTime, SystemTime), MicroError> {
     let mut earliest_allowed = now_system_time();
@@ -1456,6 +1467,7 @@ async fn acquire_politeness_permit(
             now,
             reply: reply_tx,
         })
+        .await
         .map_err(|_| MicroError::WorkerFailed {
             brick: "open-loop/politeness-jitter".to_owned(),
             detail: "politeness actor channel closed".to_owned(),
@@ -1503,7 +1515,9 @@ fn run_politeness_jitter_trial(
         .map(|d| format!("politeness-{d}.l2-openloop.invalid"))
         .collect();
 
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PolitenessCmd>();
+    // An arrival may queue the permit it gives back, and the next in its slot
+    // its own take behind it.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<PolitenessCmd>(2 * MAX_IN_FLIGHT);
     let mut sut_set = JoinSet::new();
     sut_set.spawn_on(
         async move {
@@ -1536,7 +1550,7 @@ fn run_politeness_jitter_trial(
     let result = gen_runtime.block_on(async {
         drive_isolated_open_loop(
             offsets_ns,
-            concurrency.clamp(1, 32),
+            concurrency.clamp(1, MAX_IN_FLIGHT),
             "open-loop/politeness-jitter",
             gen_cfg,
             |req_idx| {
@@ -1549,10 +1563,12 @@ fn run_politeness_jitter_trial(
                     let jitter_ns = actual_send
                         .duration_since(earliest_allowed)
                         .map_or(0, duration_to_ns);
-                    let _ = tx.send(PolitenessCmd::GiveBack {
-                        permit,
-                        now: actual_send,
-                    });
+                    let _ = tx
+                        .send(PolitenessCmd::GiveBack {
+                            permit,
+                            now: actual_send,
+                        })
+                        .await;
                     Ok(ArrivalOutcome::Succeeded {
                         jitter_ns: Some(jitter_ns),
                     })
@@ -1627,5 +1643,69 @@ mod tests {
                 ..HelloParams::new(Surface::Rust, ProductVersion::parse("0.0.0").unwrap())
             }
         );
+    }
+
+    #[test]
+    fn rpc_call_fails_once_its_line_cannot_be_written_though_the_reader_stays_open() {
+        goodfetch_test_support::runtime().block_on(async {
+            let (reader, _open) = tokio::io::duplex(64);
+            let (writer, closed) = tokio::io::duplex(64);
+            drop(closed);
+            let mut tasks = JoinSet::new();
+            let client = JsonRpcClient::spawn(reader, writer, "test", &mut tasks);
+
+            let call = client.call_raw(
+                42,
+                r#"{"jsonrpc":"2.0","id":42,"method":"engine.info"}"#.to_owned(),
+            );
+            let reply = tokio::time::timeout(Duration::from_secs(1), call)
+                .await
+                .expect("the failed write ends the call");
+
+            assert!(
+                matches!(reply, Err(MicroError::WorkerFailed { .. })),
+                "{reply:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn rpc_replies_are_read_while_the_writer_and_its_queues_are_full() {
+        goodfetch_test_support::runtime().block_on(async {
+            let request = r#"{"jsonrpc":"2.0","id":7,"method":"engine.info"}"#;
+            let answer = r#"{"jsonrpc":"2.0","id":7,"result":true}"#;
+            let (io, peer) = tokio::io::duplex(64);
+            let (reader, writer) = tokio::io::split(io);
+            // The peer reads nothing, so the writer stalls on its second line.
+            let (_unread, mut answers) = tokio::io::split(peer);
+            let mut tasks = JoinSet::new();
+            let client = JsonRpcClient::spawn(reader, writer, "test", &mut tasks);
+            let mut call = std::pin::pin!(client.call_raw(7, request.to_owned()));
+            tokio::select! {
+                biased;
+                early = &mut call => panic!("nothing has answered yet: {early:?}"),
+                () = fill_queues(&client) => {}
+            }
+
+            answers
+                .write_all(format!("{answer}\n").as_bytes())
+                .await
+                .expect("the pipe to the client has room");
+            let reply = tokio::time::timeout(Duration::from_secs(1), call)
+                .await
+                .expect("the reader does not wait for the writer");
+
+            assert_eq!(reply.expect("a reply"), answer);
+        });
+    }
+
+    /// Queues notifications until the client makes one wait.
+    async fn fill_queues(client: &JsonRpcClient) {
+        loop {
+            let notice = r#"{"jsonrpc":"2.0","method":"notice"}"#.to_owned();
+            let queued = tokio::time::timeout(Duration::from_secs(1), client.notify(notice)).await;
+            let Ok(accepted) = queued else { return };
+            accepted.expect("the client is open");
+        }
     }
 }

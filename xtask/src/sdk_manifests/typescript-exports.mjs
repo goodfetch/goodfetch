@@ -16,12 +16,10 @@
 // carries `library`, a line may name it and none has to. A member is
 // generated when every declaration of it is under a `generated/` folder.
 // Each member carries `id`, the same for one declaration however many
-// entries export it, `home`, the folder of the package whose entry exports
-// it, `package`, the folder of the package declaring it, `doc`, its TSDoc
-// text without its tags, and `markers`, its tags' names, such as
-// `experimental` and `deprecated`.
+// entries export it, `doc`, its TSDoc text without its tags, and `markers`,
+// its tags' names, such as `experimental` and `deprecated`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { API, SymbolFlags } from "typescript/unstable/sync";
 
 // SyntaxKind's numbers of the nodes read here.
@@ -36,7 +34,6 @@ const sdk = resolve(process.argv[process.argv.length - 1]);
 const inSdk = (path) => path.startsWith(sdk + sep) && !path.split(sep).includes("node_modules");
 const generated = (paths) => paths.every((path) => path.split(sep).includes("generated"));
 const idOf = (declarations) => declarations.map((d) => `${d.path}#${d.index}`).join(",");
-const packageOf = (path) => relative(sdk, path).split(sep)[0];
 const isPublic = (node) =>
   node.name?.kind !== PRIVATE_IDENTIFIER &&
   ![...(node.modifiers ?? [])].some(
@@ -67,22 +64,43 @@ try {
           exported.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported;
         const paths = symbol.declarations.map((declaration) => declaration.path);
         const id = idOf(symbol.declarations);
-        const add = (receiver, member, memberPaths, memberId, documented, library = false) =>
+        const add = (
+          receiver,
+          member,
+          memberPaths,
+          memberId,
+          documented,
+          library = false,
+          memberBases = [],
+        ) =>
           members.push({
             entry,
             receiver,
             member,
             id: memberId,
-            home: folder.name,
-            package: library ? undefined : packageOf(memberPaths[0]),
             generated: !library && generated(memberPaths),
             library,
             doc: documented?.getDocumentationComment(checker) ?? "",
             markers: (documented?.getJsDocTags(checker) ?? []).map((tag) => tag.name),
+            bases: memberBases,
           });
-        add(MODULE, exported.name, paths, id, symbol);
         const isClass = (symbol.flags & SymbolFlags.Class) !== 0;
-        if (!isClass && !(symbol.flags & SymbolFlags.Interface)) continue;
+        const isInterface = (symbol.flags & SymbolFlags.Interface) !== 0;
+        const bases = [];
+        if (isClass || isInterface) {
+          for (const declaration of symbol.declarations) {
+            const node = declaration.resolve();
+            for (const clause of node?.heritageClauses ?? []) {
+              for (const type of clause.types ?? []) {
+                const raw = type.expression?.text ?? emitter.printNode(type.expression);
+                const base = raw.split(".").pop();
+                if (base && base !== exported.name && !bases.includes(base)) bases.push(base);
+              }
+            }
+          }
+        }
+        add(MODULE, exported.name, paths, id, symbol, false, bases);
+        if (!isClass && !isInterface) continue;
         const own = [];
         const library = [];
         for (const property of checker.getPropertiesOfType(

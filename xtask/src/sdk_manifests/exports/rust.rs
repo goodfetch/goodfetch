@@ -438,12 +438,11 @@ impl Crate {
                 receiver,
                 member,
                 id,
-                home: krate.to_owned(),
-                package: Some(krate.to_owned()),
                 generated,
                 library: false,
                 doc: doc.text.clone(),
                 markers: doc.markers.clone(),
+                bases: Vec::new(),
             };
         let mut exported = Vec::new();
         for Reached {

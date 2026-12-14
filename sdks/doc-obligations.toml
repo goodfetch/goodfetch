@@ -4,10 +4,14 @@
 # `opens`, one that does not start with it.
 #
 # An obligation binds:
-# - `members`: the hand-written members each SDK's manifest lists, chosen
-#   by their `entry`, their `receiver` as every SDK names it (`Run` for
-#   Rust's `blocking::Run` and Python's `AsyncRun`) and their `member`, its
-#   words joined by `_`;
+# - `members`: hand-written members across SDKs — selectors with `entry`
+#   choose manifest members serving that catalog operation plus export-backed
+#   twin and subclass overrides on the same member name (requiring every
+#   concrete exported twin when `member` is set), while non-op selectors
+#   (`entry` omitted, requiring `receiver`) match hand-written public exports
+#   directly by `receiver` (`Run` for Rust's `blocking::Run` and Python's
+#   `AsyncRun`) and `member` (its words joined by `_`) across every concrete
+#   exported receiver of every SDK language;
 # - `operations` and `settings`: the catalog's description, the one text
 #   the generator copies into each SDK's doc text, an MCP tool's
 #   description and the reference page (ADR 0038);

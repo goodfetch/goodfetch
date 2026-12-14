@@ -5172,34 +5172,10 @@ impl Sessions {
         }
         let mut needs_external_driver = Vec::new();
         for open in reopened {
-            let mut claimed_for_external_driver = false;
-            if open.reopen_failed.get().is_none()
-                && let Some(target) = open.recorded_source_base.borrowed.as_ref()
+            if let Some(open) = self
+                .register_reopened_session(run.identity.id(), &mut state, open)
+                .await
             {
-                match state.claim_borrowed_browser(run.identity.id(), target) {
-                    Ok(Some(key)) => {
-                        *open.borrowed_browser_key.lock() = Some(key);
-                        let _ = open.borrowed_browser_verified.set(());
-                        claimed_for_external_driver = !target.cdp_url.exclusive;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        let _ = open.reopen_failed.set(error);
-                    }
-                }
-            }
-            let session = session_id(run.identity.id(), open.position);
-            if let Some(report) = open.unconfirmed_recovery.lock().clone() {
-                self.recovery_ledger.record(run.identity.id(), report);
-            }
-            let open = Arc::new(open);
-            let carried_non_empty = !open.saved_state.lock().await.last_durable.is_empty();
-            if open.is_profile_directory || open.borrowed_source.is_some() || carried_non_empty {
-                open.pages.mark_login_held();
-            }
-            self.index.opened(&session, Arc::clone(&open));
-            self.watch_session(session, &open);
-            if claimed_for_external_driver {
                 needs_external_driver.push(open);
             }
         }
@@ -5216,6 +5192,45 @@ impl Sessions {
         self.end_pages_past_their_cap(run);
         self.watch_spares(run, &pool, evicting_spares);
         Ok(())
+    }
+
+    /// Claims borrowed-browser ownership (if statically identifiable), indexes,
+    /// and watches a reopened Session under `state`, returning it when
+    /// `ensure_external_driver` must run after `state` is released.
+    async fn register_reopened_session(
+        &self,
+        run_id: &RunId,
+        state: &mut State,
+        open: Session,
+    ) -> Option<Arc<Session>> {
+        let mut claimed_for_external_driver = false;
+        if open.reopen_failed.get().is_none()
+            && let Some(target) = open.recorded_source_base.borrowed.as_ref()
+        {
+            match state.claim_borrowed_browser(run_id, target) {
+                Ok(Some(key)) => {
+                    *open.borrowed_browser_key.lock() = Some(key);
+                    let _ = open.borrowed_browser_verified.set(());
+                    claimed_for_external_driver = !target.cdp_url.exclusive;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = open.reopen_failed.set(error);
+                }
+            }
+        }
+        let session = session_id(run_id, open.position);
+        if let Some(report) = open.unconfirmed_recovery.lock().clone() {
+            self.recovery_ledger.record(run_id, report);
+        }
+        let open = Arc::new(open);
+        let carried_non_empty = !open.saved_state.lock().await.last_durable.is_empty();
+        if open.is_profile_directory || open.borrowed_source.is_some() || carried_non_empty {
+            open.pages.mark_login_held();
+        }
+        self.index.opened(&session, Arc::clone(&open));
+        self.watch_session(session, &open);
+        claimed_for_external_driver.then_some(open)
     }
 
     /// A browser pool of its own for `run`, whose browsers the engine's

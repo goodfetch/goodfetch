@@ -1825,6 +1825,90 @@ tolerance = 0.005
 checked_by = "`just counts --deep`"
 
 [[row]]
+id = "E1.instructions.http_rpc"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "instructions per dispatched message over HTTP RPC, small params (#4056)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
+today = { value = 101915.08 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.instructions_large.http_rpc"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "instructions per dispatched message over HTTP RPC, large params (#4056)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
+today = { value = 1123177.32 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.allocations.http_rpc"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "allocations per dispatched message over HTTP RPC, small params (#4056)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
+today = { value = 74.08 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.allocations_large.http_rpc"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "allocations per dispatched message over HTTP RPC, large params (#4056)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
+today = { value = 62.61 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.bytes_allocated.http_rpc"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "bytes allocated per dispatched message over HTTP RPC, small params (#4056)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
+today = { value = 32518.54 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
+id = "E1.bytes_allocated_large.http_rpc"
+path = "E1"
+family = "B3"
+unit = "messages"
+metric = "bytes allocated per dispatched message over HTTP RPC, large params (#4056)"
+tier = "telemetry"
+runs_at = "counts_deep"
+scaling = "marginal_slope"
+contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
+today = { value = 506657.06 }
+tolerance = 0.005
+checked_by = "`just counts --deep`"
+
+[[row]]
 id = "E2.configuration_reads"
 path = "E2"
 family = "B3"

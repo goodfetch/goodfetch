@@ -432,6 +432,11 @@ enum Command {
         #[command(subcommand)]
         command: pgo::Command,
     },
+    /// Runs the consolidated fast static checks for `.githooks/pre-push` in one
+    /// invocation (`modules`, `dependency-direction`, `received-requests`,
+    /// `mask-writers`, `interrupted-locks`, `wording`, `register check`,
+    /// `no-retry`, and `test-tiers --rust-only`), reporting every failure.
+    PrePushStatic,
     /// Confinement and browser-sandbox probe generation and checking (ADR 0067).
     Probes {
         #[command(subcommand)]
@@ -951,6 +956,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::PackageDependencies => Ok(check::report(&package_dependencies::check(root)?)),
         Command::Perf { command } => perf::run(command, environment),
         Command::Pgo { command } => pgo::run(command, environment),
+        Command::PrePushStatic => Ok(run_pre_push_static(environment)),
         Command::Probes { command } => probes::run(&command, environment),
         Command::Quarantine { command } => quarantine::run(command, environment),
         Command::ReceivedRequests => Ok(check::report(&received_requests::check(root)?)),
@@ -998,6 +1004,62 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Watchlist(arguments) => watchlist::run(&arguments, environment),
         Command::Wording => Ok(check::report(&wording::check(root)?)),
         Command::WorkflowPolicy => Ok(check::report(&workflow_policy::check(root)?)),
+    }
+}
+
+/// Runs the consolidated fast static checks for `.githooks/pre-push` in one
+/// process, reporting every failure before exiting non-zero.
+fn run_pre_push_static(environment: &Environment) -> ExitCode {
+    let root = environment.root.as_path();
+    let cargo = environment.cargo.as_os_str();
+    let mut failed = false;
+
+    let checks: [(&str, anyhow::Result<Vec<check::Finding>>); 8] = [
+        ("modules", modules::check(cargo, root)),
+        (
+            "dependency-direction",
+            dependency_direction::check(cargo, root),
+        ),
+        ("received-requests", received_requests::check(root)),
+        ("mask-writers", mask_writers::check(root)),
+        ("interrupted-locks", interrupted_locks::check(root)),
+        ("wording", wording::check(root)),
+        ("no-retry", no_retry::check(root)),
+        (
+            "test-tiers --rust-only",
+            test_tiers::check(root, cargo, true),
+        ),
+    ];
+    for (name, result) in checks {
+        match result {
+            Ok(findings) => {
+                if check::report(&findings) != ExitCode::SUCCESS {
+                    failed = true;
+                }
+            }
+            Err(err) => {
+                output::error(&format!("error[pre-push-static] {name}: {err:#}"));
+                failed = true;
+            }
+        }
+    }
+    match register::run(
+        &register::Command::Check { today: None },
+        environment,
+        &Cli::command(),
+    ) {
+        Ok(code) if code == ExitCode::SUCCESS => {}
+        Ok(_) => failed = true,
+        Err(err) => {
+            output::error(&format!("error[pre-push-static] register check: {err:#}"));
+            failed = true;
+        }
+    }
+
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 

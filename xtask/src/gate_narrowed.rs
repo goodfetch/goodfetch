@@ -10,10 +10,12 @@
 
 /// Gate-input paths verified by Guard v2 to be reached by zero gate steps and
 /// zero bootstrap recipes, with no mapped workspace member.
-pub(crate) const ZERO_STEP_NARROWED: [&str; 11] = [
+pub(crate) const ZERO_STEP_NARROWED: [&str; 13] = [
     "ci/just/dev.just",
     "ci/just/release.just",
     "ci/coverage.sh",
+    "ci/deslop-please.allow",
+    "ci/deslop-please.sh",
     "ci/mutants-typescript.sh",
     "ci/asan.sh",
     "ci/t3-debt.sh",

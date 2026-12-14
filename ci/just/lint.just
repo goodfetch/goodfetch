@@ -155,6 +155,21 @@ fuzz-check:
 notices *arguments:
     {{ _xtask }} notices {{ arguments }}
 
+# Installs locked dependencies for every competitor adapter under
+# `goodfetch-bench/competitors/` (on-demand; outside routine `just lint`).
+competitors-install:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for d in goodfetch-bench/competitors/*; do
+      [[ -f "$d/competitor.toml" ]] || continue
+      if [[ -f "$d/pnpm-lock.yaml" ]]; then
+        pnpm install --frozen-lockfile --reporter=silent --dir "$d"
+      fi
+      if [[ -f "$d/uv.lock" ]]; then
+        uv sync --frozen --quiet --directory "$d"
+      fi
+    done
+
 # The security advisories of every Cargo, pnpm and uv lockfile declared in
 # `ci/deny/lockfiles.toml` (verified against all tracked non-fixture lockfiles),
 # against the advisory snapshot `ci/advisories.toml` pins (ADR 0064), offline.
@@ -211,10 +226,10 @@ commit-messages base="" head="HEAD":
 floor-guard base="origin/main" head="HEAD":
     {{ _xtask }} floor-guard --base "{{ base }}" --head "{{ head }}"
 
-# The module structure check (ci/deslop-please.sh, ADR 0126's note of
-# 2026-11-26): a step of the full gate alone, and an implementer's at a spec's
-# end, before code-review, as it indexes the whole workspace again after any
-# change (about 6 minutes and 10 GB; seconds on a tree it indexed).
+# On-demand advisory Rust module structure check (ci/deslop-please.sh, OD-01):
+# never wired into the implementer loop or merge gate, as it indexes the whole
+# workspace again after any change (about 6 minutes and 10 GB; seconds on a
+# tree it indexed).
 deslop-please:
     ci/tool.sh deslop-please ci/deslop-please.sh
 

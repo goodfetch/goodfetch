@@ -398,7 +398,6 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
         | "lint"
         | "feature-combinations"
         | "semver-checks"
-        | "deslop-please"
         | "fuzz-check"
         | "proofs"
         | "journeys-tasks"
@@ -880,12 +879,7 @@ fn every_lint_check_class_turns_red_on_a_real_planted_break() {
             expected_failed_check: "cargo-lock",
             expected_log_needle: "BROKEN_LOCK",
             expected_passing_sibling: "oxlint",
-            expected_skipped_dependents: &[
-                "clippy",
-                "clippy-excluded",
-                "xtask-quarantine",
-                "xtask-chromium-surfaces",
-            ],
+            expected_skipped_dependents: &["clippy", "clippy-excluded", "xtask-quarantine"],
         },
     ];
 

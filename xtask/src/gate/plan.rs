@@ -71,13 +71,12 @@ const fn read_by(path: &'static str, steps: &'static [Step]) -> Narrowed {
 
 /// Every gate step that is not [`Reach::Always`]: used for `ci/just/gate.just`,
 /// which holds the bootstrap orchestration recipes reached by every gate step.
-const ALL_REUSABLE_STEPS: [Step; 32] = [
+const ALL_REUSABLE_STEPS: [Step; 31] = [
     Step::CrossCompile,
     Step::Lint,
     Step::LintDocuments,
     Step::FeatureCombinations,
     Step::SemverChecks,
-    Step::DeslopPlease,
     Step::FuzzCheck,
     Step::Proofs,
     Step::Msrv,
@@ -128,7 +127,7 @@ const ZERO_STEP_ENTRY: Narrowed = Narrowed {
 /// and non-gate helper scripts) live canonically in
 /// [`gate_narrowed::ZERO_STEP_NARROWED`] so `xtask affected` and the planner
 /// share one Guard-v2-verified source of truth.
-const NARROWED: [Narrowed; 53] = [
+const NARROWED: [Narrowed; 51] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -202,11 +201,8 @@ const NARROWED: [Narrowed; 53] = [
         steps: &[Step::Lint, Step::Linux],
         member: Some(XTASK),
     },
-    // - `ci/deslop-please.allow`: read locally only by `ci/deslop-please.sh`
-    //   (`Step::DeslopPlease`, `Reach::Tree`) and guarded by the always-run
-    //   `Step::FloorGuard` (`TESTING.md`, Floor), with no test reader.
-    read_by("ci/deslop-please.allow", &[Step::DeslopPlease]),
-    read_by("ci/deslop-please.sh", &[Step::DeslopPlease]),
+    // `ci/deslop-please.allow` and `ci/deslop-please.sh` are on-demand
+    // advisory files (OD-01) listed in `gate_narrowed::ZERO_STEP_NARROWED`.
     read_by("ci/live", &[Step::Lint, Step::LintDocuments]),
     // Literally imported domain recipe files (`R4`, owner decision `P18`,
     // #4347): `ci/just/dev.just` and `ci/just/release.just` live in
@@ -218,7 +214,6 @@ const NARROWED: [Narrowed; 53] = [
             Step::LintDocuments,
             Step::FeatureCombinations,
             Step::SemverChecks,
-            Step::DeslopPlease,
             Step::FuzzCheck,
             Step::Proofs,
             Step::JourneysTasks,
@@ -402,6 +397,7 @@ pub(crate) const GLOBAL_CI_FILES: &[&str] = &[
     "ci/pgo",
     "ci/postgres",
     "ci/pre-merge.sh",
+    "ci/protected-files.toml",
     "ci/pypiserver",
     "ci/quick-nextest.sh",
     "ci/quick-targets.sh",

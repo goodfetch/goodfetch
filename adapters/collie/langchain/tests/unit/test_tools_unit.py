@@ -26,6 +26,7 @@ from goodfetch_collie_client.generated.mcp_tools import (
 )
 from goodfetch_collie_client.generated.models import SettingLimit
 from goodfetch_collie_langchain import CollieTool, collie_tools
+from langchain_core.tools import ToolException
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langchain_tests.unit_tests import ToolsUnitTests
 
@@ -250,6 +251,37 @@ def test_zero_timeout_returns_the_setting_error_and_limit() -> None:
         "origin": "argument",
         "value": 0,
     }
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-242")
+@pytest.mark.parametrize(
+    "asynchronous", [pytest.param(False, id="invoke"), pytest.param(True, id="ainvoke")]
+)
+def test_string_input_names_the_only_required_argument(asynchronous: bool) -> None:
+    """Send a string input under its argument's name rather than drop it."""
+    connection = _StubConnection()
+    tools = collie_tools(connection, profile="browser")
+    content = next(tool for tool in tools if tool.name == "page_content")
+
+    if asynchronous:
+        anyio.run(content.ainvoke, "page-1")
+    else:
+        content.invoke("page-1")
+
+    assert connection.calls == [("page.content", {"page_id": "page-1"}, "tool")]
+
+
+@pytest.mark.covers("adapter:langchain", "story:11-242")
+def test_string_input_without_one_required_argument_calls_nothing() -> None:
+    """Refuse an unnamed input: dropping it here would clear the whole cache."""
+    connection = _StubConnection()
+    tools = collie_tools(connection, profile="full")
+    clear = next(tool for tool in tools if tool.name == "cache_clear")
+
+    with pytest.raises(ToolException, match="cache_clear: a string input needs"):
+        clear.invoke("example.test")
+
+    assert connection.calls == []
 
 
 @pytest.mark.covers("adapter:langchain", "story:11-242")

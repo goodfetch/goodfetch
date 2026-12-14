@@ -20,7 +20,7 @@ from goodfetch_collie_client.generated.mcp_tools import (
     collie_mcp_tools,
 )
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, ToolException
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, create_model
 
 if TYPE_CHECKING:
@@ -215,11 +215,31 @@ class CollieTool(BaseTool):
                 return model
         return value
 
+    def _sole_required_argument(self) -> str:
+        schema = self.args_schema
+        required = (
+            [name for name, field in schema.model_fields.items() if field.is_required()]
+            if isinstance(schema, type) and issubclass(schema, BaseModel)
+            else []
+        )
+        if len(required) != 1:
+            msg = (
+                f"{self.name}: a string input needs exactly one required argument, "
+                f"and this tool has {len(required)}; pass a dictionary of named "
+                "arguments"
+            )
+            raise ToolException(msg)
+        return required[0]
+
     def _parse_input(
         self, tool_input: str | dict[str, Any], tool_call_id: str | None
     ) -> str | dict[str, Any]:
+        if isinstance(tool_input, str):
+            # LangChain would pass a string positionally. The engine takes named
+            # arguments only.
+            tool_input = {self._sole_required_argument(): tool_input}
         parsed = super()._parse_input(tool_input, tool_call_id)
-        if isinstance(tool_input, dict) and isinstance(parsed, dict):
+        if isinstance(parsed, dict):
             # LangChain adds None defaults. Only an explicit null disables a timeout.
             return {key: value for key, value in parsed.items() if key in tool_input}
         return parsed

@@ -19,12 +19,21 @@
     "dist"
   ],
   "type": "module",
-  "main": "dist/index.js",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": "./index.ts"
   },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && cp credentials/*.svg dist/credentials/ && cp nodes/GoodfetchCollie/*.svg dist/nodes/GoodfetchCollie/ && node -e \"require('node:fs').writeFileSync('dist/package.json','{\\\"type\\\":\\\"commonjs\\\"}\\n')\"",
+    "build": "node ../../../scripts/build-n8n.mts",
     "lint": "n8n-node lint",
     "typecheck": "tsc -p tsconfig.json"
   },

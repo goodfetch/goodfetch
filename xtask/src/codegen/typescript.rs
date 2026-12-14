@@ -311,7 +311,7 @@ fn shared_types(layer: &Layer) -> String {
 /// executable and its engine-path variable (ADR 0090). The Connection's
 /// messages are among the layer's types.
 fn connection(layer: &Layer) -> String {
-    let (shared, name, constant, variable) = match layer.product {
+    let (mut shared, name, constant, variable) = match layer.product {
         Product::Collie => (
             format!(
                 "/** The protocol version `major.minor` this package's `hello` names (ADRs 0024 and 0066). */\nexport const PROTOCOL_VERSION = {:?};\n\n/** The WebSocket subprotocol a Client offers an Exposed Daemon, `goodfetch.v<major>` of the protocol version (ADR 0049). */\nexport const WEBSOCKET_SUBPROTOCOL = {:?};\n\n/** The Product version this package carries, `hello`'s `product_version`, which each Product's package pins exactly (ADRs 0090 and 0095). */\nexport const PRODUCT_VERSION = {:?};\n\n/** The executable's hidden command that serves one Connection over stdio. */\nexport const ATTACHED_ENGINE_COMMAND = {:?};\n\n/** The prefix every deployment variable has, which ADR 0034 reserves. */\nexport const DEPLOYMENT_PREFIX = {DEPLOYMENT_PREFIX:?};\n\n/** The deployment variables, the closed list of `GOODFETCH_` variables `connect()` takes from its environment map (ADR 0083). */\nexport const DEPLOYMENT_VARIABLES = [\n{}\n] as const;\n\n/** The channels an executable can come from, the names `GOODFETCH_CHANNEL` takes (ADR 0090). */\nexport const CHANNELS = [\n{}\n] as const;\n\n/** The project configuration's file `connect()` reads, found in the working directory or the nearest folder above it (ADR 0083). */\nexport const PROJECT_FILE = {PROJECT_CONFIGURATION_FILE:?};\n\n/** The format a project configuration's file is written in, which an unreadable version names (ADR 0030). */\nexport const PROJECT_FORMAT = {:?};\n\n/** The version `major.minor` of that format this package reads (ADR 0030). */\nexport const PROJECT_FORMAT_VERSION = {:?};\n\n",
@@ -343,6 +343,15 @@ fn connection(layer: &Layer) -> String {
             FOXHOUND_ENGINE_PATH_VARIABLE,
         ),
     };
+    if layer.product == Product::Collie {
+        let _ = write!(
+            shared,
+            "/** Calls the Client holds waiting for answers (ADR 0081). */\nexport const DEFAULT_MAX_PENDING_CALLS = {};\n\n/** Bytes the Client holds waiting to write (ADR 0081). */\nexport const DEFAULT_MAX_QUEUED_WRITE_BYTES = {};\n\n/** Events queued for one listener (ADR 0081). */\nexport const DEFAULT_MAX_LISTENER_QUEUE = {};\n\n",
+            (goodfetch_protocol::connection::CONNECTION_MAX_PENDING_CALLS.default)(),
+            (goodfetch_protocol::connection::CONNECTION_MAX_QUEUED_WRITE_BYTES.default)(),
+            (goodfetch_protocol::connection::CONNECTION_MAX_LISTENER_QUEUE.default)(),
+        );
+    }
     format!(
         "{HEADER}\n{shared}/** The variable naming {name}'s executable (ADR 0090). */\nexport const {constant}_ENGINE_PATH_VARIABLE = {variable:?};\n\n/** The name of {name}'s executable (ADR 0090). */\nexport const {constant}_EXECUTABLE = {:?};\n",
         layer.product.executable_name(),

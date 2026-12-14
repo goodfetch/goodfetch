@@ -211,6 +211,55 @@ pub(crate) fn scripted() -> (
     )
 }
 
+/// A failed write or flush ends a link even when the peer keeps its
+/// output open. The pending place and the calls behind it cannot wait
+/// forever for a reply that will never come.
+#[rstest::rstest]
+#[case::write(0)]
+#[case::flush(1024)]
+fn a_failed_writer_ends_calls_even_while_the_engine_output_stays_open(#[case] capacity: usize) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, BufWriter, duplex};
+
+    let (reader, mut peer_output) = duplex(64 * 1024);
+    let (writer, peer_input) = duplex(64 * 1024);
+    let link = Link::new(reader, BufWriter::with_capacity(capacity, writer));
+    #[expect(
+        clippy::disallowed_types,
+        reason = "integration test double holding a one-shot in-memory Link"
+    )]
+    let network = Network::in_memory(Scripted(tokio::sync::Mutex::new(Some(link))));
+    goodfetch_test_support::runtime().block_on(async {
+        let (opened, ()) = tokio::join!(
+            ClientConnection::open(
+                ConnectionRuntime::driven(tokio::runtime::Handle::current()),
+                &network,
+                &Endpoint::InMemory,
+                hello(),
+            ),
+            async {
+                let mut lines = BufReader::new(peer_input).lines();
+                let greeting = lines.next_line().await.unwrap().unwrap();
+                drop(lines);
+                peer_output
+                    .write_all(&reply(&greeting, &said()))
+                    .await
+                    .unwrap();
+            },
+        );
+        let (connection, _) = opened.unwrap();
+        let request =
+            || connection.call::<EngineInfo>(ENGINE_INFO.name, &EngineInfoParams::default());
+        let error = tokio::time::timeout(Duration::from_secs(1), request())
+            .await
+            .expect("the Connection waited for input after its writer failed")
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::CLOSED);
+        assert_eq!(request().await.unwrap_err().code(), ErrorCode::CLOSED);
+        connection.close().await.unwrap();
+        drop(peer_output);
+    });
+}
+
 /// The reply to the request `line` with `result`.
 pub(crate) fn reply(line: &str, result: &serde_json::Value) -> Vec<u8> {
     let request: serde_json::Value = serde_json::from_str(line).unwrap();

@@ -7,9 +7,12 @@
 //! readers, a Run's progress read in flight, each held only to read or write a few words, or to queue a
 //! message, never across an `.await`, whether a value a Run holds is
 //! closed, the handles a handle keeps of its answers, such as the Run's
-//! default Session, and the bytes a Connection's output holds unwritten. Locks are taken inside another only in the Subscription, in one
-//! order: the Connection's, then its readers', then a reader's queue; and
-//! in an opened call, in one order: the call's, then its readers' wakers.
+//! default Session, and the calls and bytes a Connection admits.
+//! The Subscription takes the Connection lock before its readers' lock,
+//! then a reader's queue lock. An opened call takes its own lock before
+//! its readers' wakers.
+//! Both can submit commands while locked. The command queue never takes
+//! either lock or wakes a task under its own lock.
 //! Under `--cfg goodfetch_loom` the locks and atomics map to loom's, so the
 //! opened call's loom tests explore every interleaving of its readers; the
 //! locks in a `static` stay std's, since loom's cannot be built in one.

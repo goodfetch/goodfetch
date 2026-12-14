@@ -11,11 +11,9 @@ use goodfetch_protocol::connection::{EngineInstance, HELLO, HelloResult};
 use goodfetch_protocol::jsonrpc::{Message, Request, RequestId, Version};
 use goodfetch_protocol::log::LOG;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tokio::sync::mpsc;
 
 use super::notification::{credited, encoded};
-use super::{Calls, Command, Ended, Held, Input, Pending, write};
+use super::{Admission, Calls, Ended, Held, Inbox, Input, Pending, write};
 use crate::error::Error;
 use crate::line;
 use crate::logging;
@@ -118,16 +116,8 @@ impl Again {
 }
 
 impl Calls {
-    /// What the call `id`, sent or queued, is sent again with, if it is.
-    pub(super) fn again_of(&mut self, id: i64) -> Option<&mut Again> {
-        match self.pending.get_mut(&id) {
-            Some(sent) => sent.again.as_mut(),
-            None => self.queued.get_mut(&id)?.again.as_mut(),
-        }
-    }
-
     /// Holds every call from now on, once the link dropped: queues again,
-    /// by its id, each call in flight it may send again, ahead of those
+    /// in admission order, each call it may send again, ahead of those
     /// queued before, which keep their timers, and fails every other one
     /// with `connection_lost`. A call whose engine kept its deadline is
     /// timed by the Client again, from when it was taken. The dropped
@@ -136,6 +126,7 @@ impl Calls {
     fn hold(&mut self) {
         self.holding = true;
         let (closed, _unwritten) = write_queue::write_queue();
+        self.admission.writer(&closed);
         self.writes = closed;
         // A call cancelled and not answered yet holds no place on the new
         // link.
@@ -143,47 +134,36 @@ impl Calls {
         let instance = self.instance.take();
         for (id, call) in std::mem::take(&mut self.pending) {
             let Pending {
-                method,
-                reply,
-                deadline,
+                mut waiting,
                 engine_keeps,
-                notified,
-                cancellable,
                 again,
             } = call;
-            let deadline = deadline.or_else(|| {
-                engine_keeps.map(|(at, kept)| (self.deadlines.insert_at(id, at), kept))
+            let ticket = waiting.permit.ticket;
+            waiting.deadline = waiting.deadline.or_else(|| {
+                engine_keeps.map(|(at, kept)| (self.deadlines.insert_at(ticket, at), kept))
             });
             let resent = again.and_then(|again| again.resent(id, instance.as_ref()));
             let Some((line, notes, again)) = resent else {
-                self.stop_timer(deadline.map(|(key, _)| key));
-                let lost = if notified.is_some() {
+                self.stop_timer(waiting.deadline.map(|(key, _)| key));
+                let lost = if waiting.notified.is_some() {
                     Error::lost_stream()
                 } else {
                     Error::lost_call()
                 };
-                let _gone = reply.send(Err(lost.in_call(&method)));
+                waiting.fail(lost);
                 continue;
             };
-            let bytes = notes
-                .iter()
-                .fold(line.len(), |bytes, note| bytes.saturating_add(note.len()));
-            self.queued_bytes = self.queued_bytes.saturating_add(bytes);
+            if !self.admission.requeue(id, line, notes, again) {
+                self.stop_timer(waiting.deadline.map(|(key, _)| key));
+                continue;
+            }
             self.queued.insert(
-                id,
+                ticket,
                 Held {
-                    method,
-                    line,
-                    reply,
-                    deadline,
-                    notified,
+                    waiting,
                     on_sent: None,
                     credits: None,
-                    cancellable,
-                    notes,
-                    bytes,
-                    again: Some(again),
-                    id_heard: true,
+                    streams_itself: false,
                 },
             );
         }
@@ -206,7 +186,7 @@ impl Calls {
 /// gave, or `None` once the Client closed the Connection meanwhile.
 async fn meanwhile<T>(
     work: impl Future<Output = T>,
-    commands: &mut mpsc::UnboundedReceiver<Command>,
+    commands: &mut Inbox,
     calls: &mut Calls,
 ) -> Option<T> {
     let mut work = pin!(work);
@@ -230,7 +210,7 @@ async fn meanwhile<T>(
 pub(super) async fn relink(
     relinking: &Relinking,
     mut cause: String,
-    commands: &mut mpsc::UnboundedReceiver<Command>,
+    commands: &mut Inbox,
     calls: &mut Calls,
 ) -> Result<Input, Ended> {
     calls.hold();
@@ -247,7 +227,7 @@ pub(super) async fn relink(
         meanwhile(wait, commands, calls)
             .await
             .ok_or(Ended::Closed)?;
-        let greeting = greet(relinking, calls.next_id());
+        let greeting = greet(relinking, calls.admission.clone());
         let greeted = match expiry {
             Some(expiry) => meanwhile(tokio::time::timeout_at(expiry, greeting), commands, calls)
                 .await
@@ -295,15 +275,17 @@ enum Attempt {
     Ended(Ended),
 }
 
-/// Opens a new link as `relinking` says and greets it with `hello`, the
-/// call `id`, ahead of every call held; the engine's logs meanwhile are
-/// relayed, and nothing else it sends is read.
-async fn greet(relinking: &Relinking, id: i64) -> Result<Greeted, Attempt> {
+/// Greets a new link with `hello` before sending any held call. Until
+/// the answer arrives the Connection relays only the engine's logs.
+async fn greet(relinking: &Relinking, admission: Admission) -> Result<Greeted, Attempt> {
+    let id = admission.next_id();
     let failed = |cause: &dyn std::fmt::Display| Attempt::Failed(cause.to_string());
     let link = relinking.reopen().await.map_err(|error| failed(&error))?;
     let (engine_output, engine_input, _exit) = link.split();
     let (writes, unwritten) = write_queue::write_queue();
-    relinking.spawn(write(engine_input, unwritten));
+    admission.writer(&writes);
+    let writing = relinking.spawn(write(engine_input, unwritten));
+    let mut input = Input::new(engine_output, writing);
     let hello = Request {
         jsonrpc: Version,
         id: RequestId::Number(id),
@@ -313,14 +295,14 @@ async fn greet(relinking: &Relinking, id: i64) -> Result<Greeted, Attempt> {
     let greeting = line::encode(&hello).map_err(|error| failed(&error))?;
     writes
         .send(greeting)
-        .map_err(|_| failed(&"the new link's output closed"))?;
-    let mut input = BufReader::new(engine_output).lines();
+        .map_err(|()| failed(&"the new link's output closed"))?;
     loop {
-        let read = input
-            .next_line()
-            .await
-            .map_err(|error| failed(&error))?
-            .ok_or_else(|| failed(&"the engine closed the new link before it answered `hello`"))?;
+        let read = tokio::select! {
+            () = writes.closed() => return Err(failed(&"the new link's output closed")),
+            read = input.lines.next_line() => read,
+        }
+        .map_err(|error| failed(&error))?
+        .ok_or_else(|| failed(&"the engine closed the new link before it answered `hello`"))?;
         match serde_json::from_str::<Message>(&read) {
             Ok(Message::Response(answer)) if answer.id == hello.id => {
                 let said = serde_json::from_value(answer.result)

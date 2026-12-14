@@ -668,6 +668,14 @@ fn connection(layer: &Layer) -> String {
     ));
     text.push_str("\nfrom typing import Final\n");
     text.push_str(&shared);
+    if layer.product == Product::Collie {
+        let _ = write!(
+            text,
+            "\nDEFAULT_MAX_PENDING_CALLS: Final = {}\n\"\"\"Calls the Client holds waiting for answers (ADR 0081).\"\"\"\n\nDEFAULT_MAX_QUEUED_WRITE_BYTES: Final = {}\n\"\"\"Bytes the Client holds waiting to write (ADR 0081).\"\"\"\n",
+            (goodfetch_protocol::connection::CONNECTION_MAX_PENDING_CALLS.default)(),
+            (goodfetch_protocol::connection::CONNECTION_MAX_QUEUED_WRITE_BYTES.default)(),
+        );
+    }
     let _ = write!(
         text,
         "\n{constant}_ENGINE_PATH_VARIABLE: Final = {variable:?}\n\"\"\"The variable naming {name}'s executable (ADR 0090).\"\"\"\n\n{constant}_EXECUTABLE: Final = {:?}\n\"\"\"The name of {name}'s executable (ADR 0090).\"\"\"\n",

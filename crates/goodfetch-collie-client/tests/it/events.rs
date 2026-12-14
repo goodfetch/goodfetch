@@ -201,7 +201,7 @@ fn line(message: &Value) -> Vec<u8> {
 /// `page.on` with [`answered`], answers `$/cancel` by ending its call, and
 /// first writes what `streamed` returns for each message; returns every
 /// message it heard.
-async fn engine(
+pub(crate) async fn engine(
     mut lines: tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     mut writer: impl tokio::io::AsyncWrite + Unpin,
     mut streamed: impl FnMut(&Value) -> Vec<Vec<u8>>,

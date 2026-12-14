@@ -9,66 +9,109 @@ use tokio::sync::mpsc;
 
 use crate::sync::AtomicUsize;
 
-/// What sends lines to the Connection's writer, and reads how many of
-/// their bytes it has not written yet.
+/// One count for frames awaiting dispatch, and one per writer. Replacing
+/// the writer retires its count even if it finishes a write much later.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Unwritten(Arc<AtomicUsize>);
+
+impl Unwritten {
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn charge(&self, line: Vec<u8>) -> Frame {
+        self.0.fetch_add(line.len(), Ordering::Relaxed);
+        Frame {
+            line,
+            count: self.clone(),
+        }
+    }
+}
+
+/// A line keeps its full charge until the writer flushes it, or until
+/// cancellation or a failed write discards it.
+pub(crate) struct Frame {
+    line: Vec<u8>,
+    count: Unwritten,
+}
+
+impl Frame {
+    pub(crate) fn line(&self) -> &[u8] {
+        &self.line
+    }
+
+    /// Called under the admission lock, so admission sees one charge.
+    pub(crate) fn dispatch(&mut self, writer: &Unwritten) {
+        writer.0.fetch_add(self.line.len(), Ordering::Relaxed);
+        self.count.0.fetch_sub(self.line.len(), Ordering::Relaxed);
+        self.count = writer.clone();
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        self.count.0.fetch_sub(self.line.len(), Ordering::Relaxed);
+    }
+}
+
+/// What sends lines to the Connection's writer.
 #[derive(Clone, Debug)]
 pub(crate) struct WriteQueue {
-    lines: mpsc::UnboundedSender<Vec<u8>>,
-    unwritten: Arc<AtomicUsize>,
+    lines: mpsc::UnboundedSender<Frame>,
+    unwritten: Unwritten,
 }
 
 /// A [`WriteQueue`] that does not keep the Connection's writer going.
 #[derive(Debug)]
 pub(crate) struct WeakWriteQueue {
-    lines: mpsc::WeakUnboundedSender<Vec<u8>>,
-    unwritten: Arc<AtomicUsize>,
+    lines: mpsc::WeakUnboundedSender<Frame>,
+    unwritten: Unwritten,
 }
 
-/// What the writer takes lines from, and tells of each line written.
+/// What the writer takes lines from.
 #[derive(Debug)]
 pub(crate) struct QueuedLines {
-    lines: mpsc::UnboundedReceiver<Vec<u8>>,
-    unwritten: Arc<AtomicUsize>,
+    lines: mpsc::UnboundedReceiver<Frame>,
 }
 
 /// A new write queue and what its writer takes lines from.
 pub(crate) fn write_queue() -> (WriteQueue, QueuedLines) {
     let (lines, taken) = mpsc::unbounded_channel();
-    let unwritten = Arc::new(AtomicUsize::new(0));
     (
         WriteQueue {
             lines,
-            unwritten: Arc::clone(&unwritten),
+            unwritten: Unwritten::default(),
         },
-        QueuedLines {
-            lines: taken,
-            unwritten,
-        },
+        QueuedLines { lines: taken },
     )
 }
 
 impl WriteQueue {
-    /// Hands `line` to the writer, or gives it back once the writer is
-    /// gone.
-    pub(crate) fn send(&self, line: Vec<u8>) -> Result<(), Vec<u8>> {
-        let length = line.len();
-        self.unwritten.fetch_add(length, Ordering::Relaxed);
-        self.lines.send(line).map_err(|refused| {
-            self.unwritten.fetch_sub(length, Ordering::Relaxed);
-            refused.0
-        })
+    /// Control traffic and replies count towards the next admission but
+    /// must always be able to pass a saturated queue.
+    pub(crate) fn send(&self, line: Vec<u8>) -> Result<(), ()> {
+        self.send_frame(self.unwritten.charge(line))
     }
 
-    /// How many bytes it was handed and has not written yet.
-    pub(crate) fn unwritten(&self) -> usize {
-        self.unwritten.load(Ordering::Relaxed)
+    pub(crate) fn send_frame(&self, frame: Frame) -> Result<(), ()> {
+        self.lines.send(frame).map_err(|_| ())
+    }
+
+    /// The writer can fail independently of the link's input. While a
+    /// sender is live, only an early exit closes the receiver.
+    pub(crate) async fn closed(&self) {
+        self.lines.closed().await;
+    }
+
+    pub(crate) fn unwritten(&self) -> Unwritten {
+        self.unwritten.clone()
     }
 
     /// The queue, without keeping the writer going.
     pub(crate) fn downgrade(&self) -> WeakWriteQueue {
         WeakWriteQueue {
             lines: self.lines.downgrade(),
-            unwritten: Arc::clone(&self.unwritten),
+            unwritten: self.unwritten.clone(),
         }
     }
 }
@@ -78,19 +121,14 @@ impl WeakWriteQueue {
     pub(crate) fn upgrade(&self) -> Option<WriteQueue> {
         Some(WriteQueue {
             lines: self.lines.upgrade()?,
-            unwritten: Arc::clone(&self.unwritten),
+            unwritten: self.unwritten.clone(),
         })
     }
 }
 
 impl QueuedLines {
     /// The next line to write, once every sender is gone none.
-    pub(crate) async fn next(&mut self) -> Option<Vec<u8>> {
+    pub(crate) async fn next(&mut self) -> Option<Frame> {
         self.lines.recv().await
-    }
-
-    /// Notes that `line` was written.
-    pub(crate) fn wrote(&self, line: &[u8]) {
-        self.unwritten.fetch_sub(line.len(), Ordering::Relaxed);
     }
 }

@@ -54,7 +54,7 @@ use crate::published::Published;
 use crate::raw_call::RawCall;
 use crate::redirect::{RedirectConfig, RedirectSlot};
 use crate::relink::Relinking;
-use crate::rpc::{self, Heard, Outgoing, OutgoingParams, Sender};
+use crate::rpc::{self, CallId, Heard, Outgoing, OutgoingParams, Sender};
 use crate::sync::{AtomicBool, Mutex, MutexGuard};
 use crate::trace_context::{self, TraceContextSource};
 use crate::transport::{self, Endpoint, Network};
@@ -949,7 +949,7 @@ impl Core {
         };
         let (notified, mut heard) = mpsc::channel(CHUNKS_AHEAD as usize + 1);
         let (reply, mut replied) = oneshot::channel();
-        self.0.sender.call(Outgoing {
+        saving.id = self.0.sender.stream(Outgoing {
             method: method_arc,
             params: call_params,
             timeout: deadline,
@@ -964,11 +964,6 @@ impl Core {
                 Some(heard) = heard.recv() => self.hear(heard, &mut saving).await?,
                 result = &mut replied => break result.map_err(|_| Error::closed()),
             }
-        };
-        saving.answered = match &result {
-            Ok(Ok(_)) => true,
-            Ok(Err(error)) => error.is_answer(),
-            Err(_) => false,
         };
         let result = match result? {
             Ok(value) => value,
@@ -985,11 +980,9 @@ impl Core {
                     .open_channel(&advertise_url, deadline, error)
                     .await?;
                 saving.sender = guard.sender().clone();
-                saving.id = None;
-                saving.answered = false;
                 let (notified, mut redir_heard) = mpsc::channel(CHUNKS_AHEAD as usize + 1);
                 let (reply, mut redir_replied) = oneshot::channel();
-                guard.sender().call(Outgoing {
+                saving.id = guard.sender().stream(Outgoing {
                     method: redir_method,
                     params: OutgoingParams::Shared(shared),
                     timeout: deadline,
@@ -1004,11 +997,6 @@ impl Core {
                         Some(heard) = redir_heard.recv() => self.hear(heard, &mut saving).await?,
                         result = &mut redir_replied => break result.map_err(|_| Error::closed()),
                     }
-                };
-                saving.answered = match &redir_result {
-                    Ok(Ok(_)) => true,
-                    Ok(Err(err)) => err.is_answer(),
-                    Err(_) => false,
                 };
                 let value = redir_result??;
                 while let Ok(heard) = redir_heard.try_recv() {
@@ -1033,7 +1021,6 @@ impl Core {
     async fn hear(&self, heard: Heard, saving: &mut Saving) -> Result<(), Error> {
         match heard {
             Heard::Sent(id) => {
-                saving.id = Some(id);
                 saving.sender.credit(id, CHUNKS_AHEAD);
                 Ok(())
             }
@@ -1056,7 +1043,7 @@ impl Core {
                     })
                     .await?;
                 saving.file = Some(file);
-                if let Some(id) = saving.id {
+                if let Some(id) = saving.id.get() {
                     saving.sender.credit(id, 1);
                 }
                 Ok(())
@@ -1303,9 +1290,8 @@ impl<T: DeserializeOwned + Send + 'static> IntoFuture for SaveFile<T> {
                 given,
                 path,
                 call,
-                id: None,
+                id: CallId::default(),
                 file: None,
-                answered: false,
                 sender: core.0.sender.clone(),
             };
             let result = core.saved(method, params, timeout, saving).await?;
@@ -1325,25 +1311,20 @@ fn decode_chunk(params: Value) -> Result<Vec<u8>, Error> {
 }
 
 /// A save under way: the path as given and resolved, the call that writes
-/// it, its call's id once sent, the file it has started, if any chunk
-/// came, and whether its reply came. Dropped before its reply, it stops
-/// the engine's call.
+/// it, its id once admitted and the file it has started, if any chunk
+/// came. The Connection retires the id before delivering a reply.
 struct Saving {
     given: PathBuf,
     path: PathBuf,
     call: String,
-    id: Option<i64>,
+    id: CallId,
     file: Option<FileSaving>,
-    answered: bool,
     sender: Sender,
 }
 
 impl Drop for Saving {
     fn drop(&mut self) {
-        let Some(id) = self.id.filter(|_| !self.answered) else {
-            return;
-        };
-        self.sender.cancel(id);
+        self.sender.cancel_call(&self.id);
     }
 }
 

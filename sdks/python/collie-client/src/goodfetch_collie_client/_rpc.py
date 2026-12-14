@@ -67,6 +67,10 @@ from goodfetch_collie_client._framing import (
 from goodfetch_collie_client._interruption import when_interrupted
 from goodfetch_collie_client._relink import lost_call, lost_stream, reconnect_delay
 from goodfetch_collie_client.caller import result_of
+from goodfetch_collie_client.generated.connection import (
+    DEFAULT_MAX_PENDING_CALLS,
+    DEFAULT_MAX_QUEUED_WRITE_BYTES,
+)
 from goodfetch_collie_client.generated.errors import (
     ERROR_GROUP_CLASSES,
     ERROR_GROUP_OF_PROTOCOL_FAILURE,
@@ -119,10 +123,12 @@ class _Bound:
         return self.key.removeprefix("connection.")
 
 
-_PENDING_CALLS = _Bound("connection.max_pending_calls", 10_000)
+_PENDING_CALLS = _Bound("connection.max_pending_calls", DEFAULT_MAX_PENDING_CALLS)
 """The bound on calls waiting for their answer, sent or queued."""
 
-_QUEUED_WRITE_BYTES = _Bound("connection.max_queued_write_bytes", 64 * 1024 * 1024)
+_QUEUED_WRITE_BYTES = _Bound(
+    "connection.max_queued_write_bytes", DEFAULT_MAX_QUEUED_WRITE_BYTES
+)
 """The bound on bytes waiting to be written to the engine."""
 
 

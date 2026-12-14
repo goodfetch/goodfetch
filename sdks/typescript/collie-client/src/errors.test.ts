@@ -575,7 +575,7 @@ describe("the generated error classes", () => {
       saved_identity_retained: "acct-main",
     });
 
-    const refusal = errorOfReply(
+    const notSavableError = errorOfReply(
       {
         code: -32001,
         message: "Borrowed browser cannot be saved directly.",
@@ -588,8 +588,8 @@ describe("the generated error classes", () => {
       },
       collieErrorClasses,
     );
-    expect(refusal.name).toBe("SessionNotSavableError");
-    expect(refusal instanceof ProgramError).toBe(true);
-    expect(refusal.retryable).toBe(false);
+    expect(notSavableError.name).toBe("SessionNotSavableError");
+    expect(notSavableError instanceof ProgramError).toBe(true);
+    expect(notSavableError.retryable).toBe(false);
   });
 });

@@ -50,8 +50,8 @@ use crate::release_gate::{
 use crate::runner::{MicroRunRequest, WorkerRebuildPolicy, run_micro_with_backend_locked};
 use crate::schema::{MeasurementMode, MicroError, TrialArtifact};
 use crate::session::{
-    HostSessionParams, format_utc_now, native_backend, open_host_session, resolve_git_head_sha,
-    write_pretty_json,
+    HostSessionParams, acquire_host_lock, format_utc_now, native_backend, open_host_session,
+    resolve_git_head_sha, write_pretty_json,
 };
 use crate::stats::ClaimsManifest;
 use crate::trial_schema::{
@@ -1690,7 +1690,8 @@ pub fn execute_baseline_0_layer3_profiles_with_backend(
         .unwrap_or_else(|| resolve_git_head_sha(&workspace_root));
     let publishable = !req.allow_dev_slot;
     verify_baseline_0_shipped_binaries(req, &commit, publishable)?;
-    execute_live_layer3_profiles(req, backend, plan, false)
+    let _host_lock = acquire_host_lock(req.lock_path.as_deref(), "baseline-0-layer3")?;
+    execute_live_layer3_profiles(req, backend, plan, true)
 }
 
 #[expect(
@@ -2308,38 +2309,6 @@ mod tests {
         assert!(verified.collie.base.is_some());
         assert!(verified.collie.peak.is_some());
 
-        // Missing any one of the four flags fails closed naming the exact CLI flag.
-        for (missing_flag, mutate) in [
-            (
-                "--foxhound-base-bin",
-                (|r: &mut Baseline0Request| r.foxhound_base_bin = None)
-                    as fn(&mut Baseline0Request),
-            ),
-            (
-                "--foxhound-peak-bin",
-                (|r: &mut Baseline0Request| r.foxhound_peak_bin = None)
-                    as fn(&mut Baseline0Request),
-            ),
-            (
-                "--collie-base-bin",
-                (|r: &mut Baseline0Request| r.collie_base_bin = None) as fn(&mut Baseline0Request),
-            ),
-            (
-                "--collie-peak-bin",
-                (|r: &mut Baseline0Request| r.collie_peak_bin = None) as fn(&mut Baseline0Request),
-            ),
-        ] {
-            let mut incomplete = valid.clone();
-            mutate(&mut incomplete);
-            let err = verify_baseline_0_shipped_binaries(&incomplete, head, true)
-                .expect_err("missing shipped binary must fail closed in publishable mode")
-                .to_string();
-            assert!(
-                err.contains(missing_flag),
-                "expected `{missing_flag}` in diagnostic, got: {err}"
-            );
-        }
-
         // Cross-product binary reuse (passing Foxhound Base as Collie Base) fails closed.
         let mut reused_product = valid;
         reused_product.collie_base_bin = Some(fh_base);
@@ -2349,6 +2318,59 @@ mod tests {
         assert!(
             reuse_err.contains("cross-product binary reuse"),
             "expected cross-product binary reuse diagnostic, got: {reuse_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[rstest::rstest]
+    #[case::foxhound_base("--foxhound-base-bin", |r: &mut Baseline0Request| r.foxhound_base_bin = None)]
+    #[case::foxhound_peak("--foxhound-peak-bin", |r: &mut Baseline0Request| r.foxhound_peak_bin = None)]
+    #[case::collie_base("--collie-base-bin", |r: &mut Baseline0Request| r.collie_base_bin = None)]
+    #[case::collie_peak("--collie-peak-bin", |r: &mut Baseline0Request| r.collie_peak_bin = None)]
+    fn verify_baseline_0_shipped_binaries_fails_closed_when_split_flag_missing(
+        #[case] missing_flag: &str,
+        #[case] clear_flag: fn(&mut Baseline0Request),
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let mut req = Baseline0Request {
+            foxhound_base_bin: Some(write_musl_stub(
+                dir.path(),
+                "foxhound-base",
+                "fh-base",
+                head,
+                false,
+            )),
+            foxhound_peak_bin: Some(write_musl_stub(
+                dir.path(),
+                "foxhound-peak",
+                "fh-peak",
+                head,
+                true,
+            )),
+            collie_base_bin: Some(write_musl_stub(
+                dir.path(),
+                "collie-base",
+                "co-base",
+                head,
+                false,
+            )),
+            collie_peak_bin: Some(write_musl_stub(
+                dir.path(),
+                "collie-peak",
+                "co-peak",
+                head,
+                true,
+            )),
+            ..Baseline0Request::default()
+        };
+        clear_flag(&mut req);
+        let err = verify_baseline_0_shipped_binaries(&req, head, true)
+            .expect_err("missing shipped binary must fail closed in publishable mode")
+            .to_string();
+        assert!(
+            err.contains(missing_flag),
+            "expected `{missing_flag}` in diagnostic, got: {err}"
         );
     }
 }

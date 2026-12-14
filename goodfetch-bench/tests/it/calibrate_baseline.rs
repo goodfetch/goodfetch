@@ -2079,6 +2079,7 @@ mod baseline_0_split_shipped_binaries {
     use goodfetch_bench::chrome::resolve_canonical_chrome;
     use goodfetch_bench::compare::ShippedBinaryBuildInfo;
     use goodfetch_bench::competitor::LifecycleKind;
+    use goodfetch_bench::lock::HostLockManager;
     use goodfetch_bench::release_gate::{ReleaseGateMode, evaluate_release_gate_input};
     use goodfetch_bench::session::resolve_git_head_sha;
     use goodfetch_bench::types::SHIPPED_LINUX_MUSL_TARGET;
@@ -2272,12 +2273,14 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
     }
 
     struct LiveBaseline0Layer3Backend {
+        lock_path: PathBuf,
         dispatches: Mutex<Vec<RecordedDispatch>>,
     }
 
     impl LiveBaseline0Layer3Backend {
-        fn new() -> Self {
+        fn new(lock_path: PathBuf) -> Self {
             Self {
+                lock_path,
                 dispatches: Mutex::new(Vec::new()),
             }
         }
@@ -2404,6 +2407,16 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
         }
 
         fn run_workload(&self, cmd: &CommandSpec) -> Result<WorkloadRun, HostError> {
+            let lock_probe = HostLockManager::acquire(&self.lock_path, "contention-probe")
+                .expect_err("outer baseline-0-layer3 HostLockGuard must stay held across cells");
+            match lock_probe {
+                HostError::HostLockHeld { holder, .. } => assert!(
+                    holder.contains("owner=baseline-0-layer3"),
+                    "expected continuous outer `baseline-0-layer3` lock across Foxhound/Collie cells, got holder `{holder}`"
+                ),
+                other => panic!("expected HostLockHeld during Layer 3 workload, got {other:?}"),
+            }
+
             let arg_value = |flag: &str| {
                 cmd.args
                     .iter()
@@ -2573,6 +2586,7 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
         let co_peak =
             write_distinct_musl_stub(dir.path(), "goodfetch-collie-peak", "co-peak", &head, true);
 
+        let lock_path = dir.path().join("b0-layer3-split.lock");
         let cal = crate::common::calibrated_config(12);
         let req = Baseline0Request {
             dry_run: false,
@@ -2585,16 +2599,21 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
             collie_peak_bin: Some(co_peak.clone()),
             registry_dir: Some(registry),
             workspace_root: Some(ws_root),
-            lock_path: Some(dir.path().join("b0-layer3-split.lock")),
+            lock_path: Some(lock_path.clone()),
             ..Baseline0Request::default()
         };
         let mut plan = plan_baseline_0_campaign(&cal, &req);
         plan.layer3_network_profiles = vec![NetworkLatencyProfile::None];
 
-        let backend = LiveBaseline0Layer3Backend::new();
+        let backend = LiveBaseline0Layer3Backend::new(lock_path.clone());
         let (trials, claims_manifest) =
             execute_baseline_0_layer3_profiles_with_backend(&req, &backend, &plan)
                 .expect("strict-exclusive split Baseline 0 Layer 3 must execute without deadlock");
+        // Verify outer lock is released cleanly once Layer 3 returns.
+        drop(
+            HostLockManager::acquire(&lock_path, "post-run-check")
+                .expect("outer baseline-0-layer3 lock must be released after completion"),
+        );
 
         let fh_base_canon = std::fs::canonicalize(&fh_base).expect("canonical fh_base");
         let fh_peak_canon = std::fs::canonicalize(&fh_peak).expect("canonical fh_peak");
@@ -2717,6 +2736,72 @@ not_supported_reason = "Browser tool does not run HTTP extraction crawl.""#;
             self_check.passed,
             "Baseline 0 self-checks must pass on live split Layer 3 output: {:?}",
             self_check.failures
+        );
+    }
+
+    #[test]
+    fn baseline_0_layer3_fails_closed_when_external_host_lock_is_already_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        write_core_split_registry(&registry);
+
+        let ws_root = default_workspace_root();
+        let head = resolve_git_head_sha(&ws_root);
+        let fh_base = write_distinct_musl_stub(
+            dir.path(),
+            "goodfetch-foxhound-base",
+            "fh-base",
+            &head,
+            false,
+        );
+        let fh_peak = write_distinct_musl_stub(
+            dir.path(),
+            "goodfetch-foxhound-peak",
+            "fh-peak",
+            &head,
+            true,
+        );
+        let co_base =
+            write_distinct_musl_stub(dir.path(), "goodfetch-collie-base", "co-base", &head, false);
+        let co_peak =
+            write_distinct_musl_stub(dir.path(), "goodfetch-collie-peak", "co-peak", &head, true);
+
+        let lock_path = dir.path().join("b0-layer3-contended.lock");
+        let _external_guard =
+            HostLockManager::acquire(&lock_path, "external-holder").expect("acquire external lock");
+
+        let cal = crate::common::calibrated_config(12);
+        let req = Baseline0Request {
+            dry_run: false,
+            allow_dev_slot: false,
+            allow_userspace_shaper: true,
+            lifecycle: LifecycleKind::Cold,
+            foxhound_base_bin: Some(fh_base),
+            foxhound_peak_bin: Some(fh_peak),
+            collie_base_bin: Some(co_base),
+            collie_peak_bin: Some(co_peak),
+            registry_dir: Some(registry),
+            workspace_root: Some(ws_root),
+            lock_path: Some(lock_path.clone()),
+            ..Baseline0Request::default()
+        };
+        let mut plan = plan_baseline_0_campaign(&cal, &req);
+        plan.layer3_network_profiles = vec![NetworkLatencyProfile::None];
+
+        let backend = LiveBaseline0Layer3Backend::new(lock_path);
+        let err = execute_baseline_0_layer3_profiles_with_backend(&req, &backend, &plan)
+            .expect_err("externally held host lock must fail closed before dispatching any cell");
+        assert!(
+            matches!(err, MicroError::Host(HostError::HostLockHeld { .. })),
+            "expected MicroError::Host(HostLockHeld), got {err:?}"
+        );
+        assert!(
+            backend
+                .dispatches
+                .lock()
+                .expect("invariant: lock not poisoned")
+                .is_empty(),
+            "external lock contention must fail before launching any Layer 3 workload"
         );
     }
 }

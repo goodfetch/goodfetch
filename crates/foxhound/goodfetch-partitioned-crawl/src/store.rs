@@ -344,17 +344,32 @@ pub fn read_partition_limit_scopes(connection: &Connection) -> rusqlite::Result<
         .collect())
 }
 
-fn decode_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PartitionedCrawlRecord> {
+/// The removed slot and its overrides disappear from the new map. Keep
+/// exactly the holds that still need to reach its survivors, scoped to this
+/// epoch. This is local delivery state, never part of peer registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PendingRemoval {
+    pub(crate) member: String,
+    pub(crate) epoch: u64,
+    pub(crate) holds: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+struct StoredRecord {
+    #[serde(flatten)]
+    record: PartitionedCrawlRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_removal: Option<PendingRemoval>,
+}
+
+fn decode_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
     let json: String = row.get(0)?;
     serde_json::from_str(&json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })
 }
 
-fn read_record(
-    connection: &Connection,
-    key: &str,
-) -> rusqlite::Result<Option<PartitionedCrawlRecord>> {
+fn read_record(connection: &Connection, key: &str) -> rusqlite::Result<Option<StoredRecord>> {
     connection
         .prepare_cached("SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1")?
         .query_row([key], decode_record)
@@ -363,22 +378,25 @@ fn read_record(
 
 /// Stage the newest entries for the ownership guards, bounded like the
 /// registry. Decode every row, including older ones, before changing memory.
-pub(crate) fn load_for_guard(
+pub(crate) async fn load_for_guard(
     store: &UserStore,
     limit: usize,
 ) -> Result<Vec<PartitionedCrawlRecord>, UserStoreError> {
-    store.read_for_guard(Vec::new(), |connection| {
-        let mut newest = BTreeMap::new();
-        let mut rows = connection.prepare_cached("SELECT record_json FROM partitioned_crawls")?;
-        for record in rows.query_map([], decode_record)? {
-            let record = record?;
-            newest.insert((record.created_at, record.crawl_id.clone()), record);
-            if newest.len() > limit {
-                newest.pop_first();
+    store
+        .read(Vec::new(), move |connection| {
+            let mut newest = BTreeMap::new();
+            let mut rows =
+                connection.prepare_cached("SELECT record_json FROM partitioned_crawls")?;
+            for record in rows.query_map([], decode_record)? {
+                let record = record?.record;
+                newest.insert((record.created_at, record.crawl_id.clone()), record);
+                if newest.len() > limit {
+                    newest.pop_first();
+                }
             }
-        }
-        Ok(newest.into_values().collect())
-    })
+            Ok(newest.into_values().collect())
+        })
+        .await
 }
 
 /// Persists `record` unless the store already has a newer Partition map.
@@ -409,23 +427,81 @@ pub(crate) async fn save_current(
     store
         .write(move |connection| {
             let record = current().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-            let crawl_id = record.crawl_id.as_str();
-            if let Some(existing) = read_record(connection, crawl_id)?
-                && (existing.map.map_epoch > record.map.map_epoch || existing == record)
+            let existing = read_record(connection, record.crawl_id.as_str())?;
+            if existing
+                .as_ref()
+                .is_some_and(|old| old.record.map.map_epoch > record.map.map_epoch)
             {
                 return Ok(());
             }
-            let record_json = serde_json::to_string(&record)
-                .expect("invariant: PartitionedCrawlRecord encodes as JSON");
-            connection
-                .prepare_cached(
-                    "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
-                     VALUES (?1, ?2, ?3)
-                     ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
-                )?
-                .execute((crawl_id, record_json, record.created_at))?;
-            Ok(())
+            let pending = existing
+                .as_ref()
+                .and_then(|row| row.pending_removal.clone());
+            write_record(connection, existing.as_ref(), record, pending).map(drop)
         })
+        .await
+}
+
+fn write_record(
+    connection: &Connection,
+    existing: Option<&StoredRecord>,
+    record: PartitionedCrawlRecord,
+    pending: Option<PendingRemoval>,
+) -> rusqlite::Result<PartitionedCrawlRecord> {
+    let stored = StoredRecord {
+        pending_removal: pending.filter(|removal| removal.epoch == record.map.map_epoch),
+        record,
+    };
+    if existing == Some(&stored) {
+        return Ok(stored.record);
+    }
+    let record_json =
+        serde_json::to_string(&stored).expect("invariant: PartitionedCrawlRecord encodes as JSON");
+    connection
+        .prepare_cached(
+            "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
+        )?
+        .execute((
+            stored.record.crawl_id.as_str(),
+            record_json,
+            stored.record.created_at,
+        ))?;
+    Ok(stored.record)
+}
+
+/// Evaluate the change on the writer and publish it only after commit, even
+/// when the caller stops waiting. A domain refusal leaves the row alone.
+pub(crate) async fn change_record<R: Send + 'static, E: Send + 'static>(
+    store: &UserStore,
+    crawl_id: RunId,
+    change: impl FnOnce(
+        Option<&PartitionedCrawlRecord>,
+        &mut Option<PendingRemoval>,
+    ) -> Result<(R, PartitionedCrawlRecord), E>
+    + Send
+    + 'static,
+    publish: impl FnOnce(PartitionedCrawlRecord) -> PartitionedCrawlRecord + Send + 'static,
+) -> Result<Result<(R, PartitionedCrawlRecord), E>, UserStoreError> {
+    store
+        .write_then(
+            move |connection| {
+                let previous = read_record(connection, crawl_id.as_str())?;
+                let mut pending = previous
+                    .as_ref()
+                    .and_then(|row| row.pending_removal.clone());
+                let current = previous.as_ref().map(|row| &row.record);
+                match change(current, &mut pending) {
+                    Ok((outcome, record)) => {
+                        let record = write_record(connection, previous.as_ref(), record, pending)?;
+                        Ok(Ok((outcome, record)))
+                    }
+                    Err(error) => Ok(Err(error)),
+                }
+            },
+            move |changed| changed.map(|(outcome, record)| (outcome, publish(record))),
+        )
         .await
 }
 
@@ -444,7 +520,9 @@ pub async fn load_record(
 ) -> Result<Option<PartitionedCrawlRecord>, UserStoreError> {
     let key = crawl_id.as_str().to_owned();
     store
-        .read(None, move |connection| read_record(connection, &key))
+        .read(None, move |connection| {
+            Ok(read_record(connection, &key)?.map(|row| row.record))
+        })
         .await
 }
 
@@ -514,7 +592,7 @@ pub(crate) async fn remove_record<T: Send + 'static>(
                     let Some(existing) = read_record(connection, &key)? else {
                         return Ok(Removal::Missing);
                     };
-                    if !existing.matches_failed_start(&guard) {
+                    if !existing.record.matches_failed_start(&guard) {
                         return Ok(Removal::Changed);
                     }
                 }

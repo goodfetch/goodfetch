@@ -185,23 +185,6 @@ impl UserStore {
             .await
     }
 
-    /// Reads on the caller's thread for a synchronous operation guard
-    /// that must resolve ownership before dispatch. This blocks during
-    /// initialization. Async callers should use [`Self::read`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::read`].
-    pub fn read_for_guard<T>(
-        &self,
-        missing: T,
-        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-    ) -> Result<T, UserStoreError> {
-        self.store.read_for_guard(missing, |file, connection| {
-            work(connection).map_err(|error| file.failed(&error))
-        })
-    }
-
     /// Runs `work` in one `IMMEDIATE` transaction on the writer's
     /// connection, the file and its tables made when they are not there,
     /// and answers what it returned once it committed. A `work` that fails
@@ -210,6 +193,11 @@ impl UserStore {
     /// # Errors
     ///
     /// As [`Self::read`], and once the engine's writer stopped.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after enqueueing loses the reply. The writer
+    /// still runs the transaction.
     pub async fn write<T, W>(&self, work: W) -> Result<T, UserStoreError>
     where
         T: Send + 'static,
@@ -225,6 +213,11 @@ impl UserStore {
     /// # Errors
     ///
     /// As [`Self::write`]. A failed transaction skips the callback.
+    ///
+    /// # Cancel safety
+    ///
+    /// Once enqueued, the transaction and its commit callback run even
+    /// if the caller drops the future. Only the reply is lost.
     pub async fn write_then<T, U, W, C>(&self, work: W, committed: C) -> Result<U, UserStoreError>
     where
         U: Send + 'static,

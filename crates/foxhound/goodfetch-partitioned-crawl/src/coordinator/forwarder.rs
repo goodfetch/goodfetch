@@ -1788,7 +1788,14 @@ async fn refresh_ownership_for_target(
     }
     if latest_map.map_epoch > current_map.map_epoch {
         if let Some(state) = ctx.state {
-            let _ = state.apply_published_map(&ctx.target.crawl_id, latest_map.clone());
+            if let Err(error) = state
+                .apply_published_map(&ctx.target.crawl_id, latest_map.clone())
+                .await
+            {
+                return RefreshOutcome::Retryable(format!(
+                    "cannot install the refreshed Partition map: {error}"
+                ));
+            }
         } else {
             let mut slot = ctx.target.map.write();
             if latest_map.map_epoch > slot.map_epoch {

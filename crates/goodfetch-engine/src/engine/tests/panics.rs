@@ -305,7 +305,7 @@ fn a_connection_whose_own_task_panics_ends_alone() {
     let (sent, closed, served, answered) = goodfetch_test_support::runtime().block_on(async {
         let dependencies = dependencies(&env);
         let owner = TaskOwner::root(dependencies.blocking);
-        let (runs, events, context) = engine.start_runs(dependencies, &owner, None, None);
+        let (runs, events, context) = engine.start_runs(dependencies, &owner, None, None).await;
         let (failing_owner, staying_owner) = (
             owner.child_for(OwnerKind::Connection),
             owner.child_for(OwnerKind::Connection),
@@ -759,7 +759,7 @@ fn a_private_endpoints_stop_waits_for_no_call_of_its_connections() {
         let dependencies = dependencies(&env);
         let clock = dependencies.clock;
         let owner = TaskOwner::root(dependencies.blocking);
-        let (runs, events, context) = engine.start_runs(dependencies, &owner, None, None);
+        let (runs, events, context) = engine.start_runs(dependencies, &owner, None, None).await;
         let (network, dialer) = transport::in_memory();
         let (listener, _) = Network::InMemory(network)
             .listen(Path::new("private"))

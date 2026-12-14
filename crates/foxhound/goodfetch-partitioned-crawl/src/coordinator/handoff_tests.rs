@@ -776,8 +776,17 @@ fn registered_crawl(state: &State, name: &str) -> PartitionedCrawlRecord {
             peer_address: "lead:9671".to_owned(),
         }],
     );
-    state.apply_published_map(&id, map).unwrap();
-    state.get_known(&id).unwrap()
+    state.cache_record(PartitionedCrawlRecord {
+        crawl_id: id,
+        map,
+        created_at: 1,
+        start_token: None,
+        domain_keys: BTreeMap::new(),
+        start_params: None,
+        known_domains: BTreeSet::new(),
+        departed: Vec::new(),
+        incomplete_forwards: Vec::new(),
+    })
 }
 
 #[tokio::test]
@@ -785,7 +794,7 @@ async fn unregister_does_not_forget_a_crawl_when_the_persisted_attempt_changed()
     let env = TestEnv::new();
     let (owner, store) = inline_store(&env);
     let state = Arc::new(State::new(CrawlRuntime::default()));
-    state.host.lock().store = Some(store.clone());
+    state.bind_store(store.clone());
     let mut record = registered_crawl(&state, "attempt");
     let guard = crate::store::FailedStartGuard::for_record(&record);
     record.start_token = Some("other".to_owned());
@@ -814,7 +823,7 @@ async fn a_cancelled_unregister_cannot_be_undone_by_an_older_save() {
     let env = TestEnv::new();
     let (owner, store) = inline_store(&env);
     let state = Arc::new(State::new(CrawlRuntime::default()));
-    state.host.lock().store = Some(store.clone());
+    state.bind_store(store.clone());
     let record = registered_crawl(&state, "cancelled");
     crate::store::save_record(&store, record.clone())
         .await
@@ -825,7 +834,14 @@ async fn a_cancelled_unregister_cannot_be_undone_by_an_older_save() {
         result = state.unregister(&record.crawl_id, None) => panic!("expected queued delete, got {result:?}"),
         () = std::future::ready(()) => {}
     }
-    assert!(state.persist_record(&record.crawl_id).await.is_err());
+    assert_eq!(
+        state
+            .persist_record(&record.crawl_id)
+            .await
+            .unwrap_err()
+            .code(),
+        ProtocolFailure::InternalError.name()
+    );
     assert_eq!(
         crate::store::load_record(&store, &record.crawl_id)
             .await
@@ -844,9 +860,20 @@ async fn unreadable_crawl_state_is_retried_after_repair() {
         .write(|db| db.execute_batch("INSERT INTO partitioned_crawls VALUES ('damaged', '{', 1)"))
         .await
         .unwrap();
-    let state = State::new(CrawlRuntime::default());
-    state.host.lock().store = Some(store.clone());
-    assert!(state.hydrate().is_err());
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store.clone());
+    let handler = RemoveMemberMapHandler(state);
+    let request = || {
+        handler.handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"crawl_id": "damaged", "member": "absent", "from_removal_drain": true}),
+        )
+    };
+    assert_eq!(
+        request().await.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
+    );
     let repaired = registered_crawl(&State::new(CrawlRuntime::default()), "damaged");
     crate::store::delete_record(&store, &repaired.crawl_id)
         .await
@@ -854,8 +881,10 @@ async fn unreadable_crawl_state_is_retried_after_repair() {
     crate::store::save_record(&store, repaired.clone())
         .await
         .unwrap();
-    state.hydrate().unwrap();
-    assert_eq!(state.get_known(&repaired.crawl_id), Some(repaired));
+    assert_eq!(
+        request().await.unwrap()["map"],
+        serde_json::to_value(repaired.map).unwrap()
+    );
     owner.stop().await;
 }
 
@@ -882,7 +911,7 @@ async fn removing_a_member_after_restart_retries_the_refused_map_write() {
         .await
         .unwrap();
     let state = Arc::new(State::new(CrawlRuntime::default()));
-    state.host.lock().store = Some(store.clone());
+    state.bind_store(store.clone());
     let handler = RemoveMemberMapHandler(Arc::clone(&state));
     let remove = || {
         handler.handle(
@@ -891,8 +920,11 @@ async fn removing_a_member_after_restart_retries_the_refused_map_write() {
             json!({"crawl_id": id, "member": "leaving", "from_removal_drain": true}),
         )
     };
-    assert!(remove().await.is_err());
-    assert_eq!(state.get_known(&id).unwrap().map.map_epoch, 2);
+    assert_eq!(
+        remove().await.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
+    );
+    assert_eq!(state.get_known(&id).unwrap().map.map_epoch, 1);
     store
         .write(|db| db.execute_batch("DROP TRIGGER refuse_update"))
         .await
@@ -905,6 +937,145 @@ async fn removing_a_member_after_restart_retries_the_refused_map_write() {
     assert_eq!(saved.map.map_epoch, 2);
     assert_eq!(saved.map.slots.len(), 1);
     owner.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_removal_publication_retries_its_exact_holds_after_lead_restart() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let mut record = registered_crawl(&State::new(CrawlRuntime::default()), "refused");
+    record.map.slots.push(PartitionSlot {
+        partition: 1,
+        member: "leaving".to_owned(),
+        run_id: RunId::parse("refused-p1").unwrap(),
+        peer_address: "leaving:9671".to_owned(),
+    });
+    record.map.domain_overrides =
+        BTreeMap::from([("moving.test".to_owned(), 1), ("stay.test".to_owned(), 0)]);
+    let id = record.crawl_id.clone();
+    crate::store::save_record(&store, record).await.unwrap();
+    let publications = Arc::new(Mutex::new(Vec::<PublishMapRequest>::new()));
+    let sent = Arc::clone(&publications);
+    let peer = ScriptedPeer::new(
+        "coordinator",
+        move |method, payload| {
+            if method == PEER_PUBLISH_MAP {
+                let mut requests = sent.lock();
+                requests.push(serde_json::from_value(payload.clone()).unwrap());
+                if requests.len() == 1 {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "survivor refused the map",
+                    ));
+                }
+            }
+            Ok(json!({ "ok": true, "map_epoch": 2 }))
+        },
+        |_, _| Ok(json!({})),
+    );
+    let version = ProductVersion::parse("0.1.0").unwrap();
+    let ctx = GroupMembershipContext {
+        home: Home::new(env.home().to_path_buf()),
+        run_index: RunIndex::of(
+            env.home().join("0.1/run-index.sqlite"),
+            &version,
+            None,
+            Arc::clone(&owner),
+        ),
+        product_version: version,
+        peer: Arc::new(peer),
+        clock: Clock::system(),
+        task_starter: goodfetch_engine::tasks::TaskStarter::clone(&owner),
+    };
+    let remove = || async {
+        let state = Arc::new(State::new(CrawlRuntime::default()));
+        state.bind_store(store.clone());
+        state.remember_membership_context(&ctx).await.unwrap();
+        RemoveMemberMapHandler(state)
+            .handle(
+                "leaving".to_owned(),
+                LeadEpoch::new(1),
+                json!({
+                    "crawl_id": id,
+                    "member": "leaving",
+                    "from_removal_drain": true,
+                    "moving_domains": ["moving.test", "stay.test"]
+                }),
+            )
+            .await
+    };
+
+    let refusal = remove().await;
+    let committed = crate::store::load_record(&store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let retry = remove().await.unwrap();
+    owner.stop().await;
+
+    assert_eq!(
+        refusal.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
+    );
+    assert_eq!(committed.map.map_epoch, 2);
+    assert_eq!(retry["map"], serde_json::to_value(&committed.map).unwrap());
+    let requests = publications.lock();
+    let [_, replay] = requests.as_slice() else {
+        panic!("expected the refused publication and its retry");
+    };
+    assert_eq!(replay.map, committed.map);
+    assert_eq!(replay.hold_incoming_domains, ["moving.test"]);
+    assert_eq!(replay.hold_incoming_from["moving.test"], "leaving");
+}
+
+#[tokio::test]
+async fn replaying_a_removal_map_does_not_hold_an_activated_domain_again() {
+    let crawl_id = RunId::parse("removal-replay").unwrap();
+    let run_id = RunId::parse("removal-replay-p0").unwrap();
+    with_live_partition(
+        LivePartitionSpec {
+            seed: 4516,
+            crawl_id: crawl_id.clone(),
+            partition: 0,
+            member: "lead",
+            run_id: run_id.clone(),
+            map_epoch: 1,
+            initial_seed_url: "https://stay.test/page-1",
+            initial_held_domains: vec!["stay.test".to_owned()],
+        },
+        Arc::new(ScriptedPeer::ok("lead")),
+        move |mut session| async move {
+            publish_single_slot_return_map(&session, &crawl_id, &run_id, 2, "worker-b").await;
+            let response = install_moving_handoff_from(
+                &session,
+                &crawl_id,
+                &run_id,
+                "worker-b",
+                1,
+                2,
+                DomainHandoffSnapshot {
+                    domain_key: "moving.test".to_owned(),
+                    seen_fingerprints: Vec::new(),
+                    pending: Vec::new(),
+                    domain_state: BTreeMap::new(),
+                },
+            )
+            .await;
+            assert!(response.acked);
+            activate_moving_from(&session, &crawl_id, &run_id, "worker-b", 1, 2).await;
+
+            publish_single_slot_return_map(&session, &crawl_id, &run_id, 2, "worker-b").await;
+
+            let admitted = session
+                .runtime
+                .admit_forwarded(&run_id, vec![seed("https://moving.test/after-retry")])
+                .await
+                .expect("the activated owner must still accept forwarded links");
+            assert_eq!(admitted, 1);
+            session.abort_run(&run_id).await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -921,7 +1092,7 @@ async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch
         .await
         .unwrap();
     let state = Arc::new(State::new(CrawlRuntime::default()));
-    state.host.lock().store = Some(store.clone());
+    state.bind_store(store.clone());
     let crawl_id = RunId::parse("retry-publish").unwrap();
     let map = PartitionMap::new(
         4,
@@ -947,10 +1118,11 @@ async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch
             .unwrap(),
         )
     };
-    assert!(
-        publish().await.is_err(),
-        "a refused write must not be acknowledged"
+    assert_eq!(
+        publish().await.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
     );
+    assert!(state.get_known(&crawl_id).is_none());
     assert!(
         crate::store::load_record(&store, &crawl_id)
             .await
@@ -962,10 +1134,17 @@ async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch
         .await
         .unwrap();
     publish().await.unwrap();
-    let restarted = State::new(CrawlRuntime::default());
-    restarted.host.lock().store = Some(store);
-    restarted.hydrate().unwrap();
-    assert_eq!(restarted.get_known(&crawl_id).unwrap().map, map);
+    let restarted = Arc::new(State::new(CrawlRuntime::default()));
+    restarted.bind_store(store);
+    let reply = RemoveMemberMapHandler(restarted)
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            json!({"crawl_id": crawl_id, "member": "absent", "from_removal_drain": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["map"], serde_json::to_value(map).unwrap());
     owner.stop().await;
 }
 
@@ -976,7 +1155,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
     let env = TestEnv::new();
     let (owner, store) = inline_store(&env);
     let state = State::new(CrawlRuntime::default());
-    state.host.lock().store = Some(store.clone());
+    state.bind_store(store.clone());
 
     let crawl_id = RunId::parse("h3-epoch-crawl").unwrap();
     let slot = |partition, member: &str, suffix: &str| PartitionSlot {
@@ -1044,7 +1223,7 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
     assert_eq!(persisted.departed.len(), 1);
 
     let fresh_state = State::new(CrawlRuntime::default());
-    fresh_state.host.lock().store = Some(store.clone());
+    fresh_state.bind_store(store.clone());
     fresh_state.cache_record(record_e3);
     fresh_state.persist_record(&crawl_id).await.unwrap();
     assert_eq!(
@@ -1240,6 +1419,17 @@ async fn run_on_member_added_fixture(
     part_id_str: &str,
     peer: Arc<dyn GroupPeer>,
 ) -> (Arc<State>, RunId) {
+    let (state, crawl_id, owner, _env) =
+        start_member_addition(crawl_id_str, part_id_str, peer).await;
+    owner.stop().await;
+    (state, crawl_id)
+}
+
+async fn start_member_addition(
+    crawl_id_str: &str,
+    part_id_str: &str,
+    peer: Arc<dyn GroupPeer>,
+) -> (Arc<State>, RunId, Arc<TaskOwner>, TestEnv) {
     let env = TestEnv::new();
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
     let version = ProductVersion::parse("0.1.0").unwrap();
@@ -1285,8 +1475,64 @@ async fn run_on_member_added_fixture(
     let hook = PartitionMembershipHook(Arc::clone(&state));
     hook.on_member_added("worker-b".to_owned(), "worker-b:9671".to_owned(), ctx)
         .await;
+    (state, crawl_id, owner, env)
+}
+
+#[rstest::rstest]
+#[case::source("publish-p0")]
+#[case::destination("publish-p1")]
+#[tokio::test(start_paused = true)]
+async fn added_partition_waits_for_publication_before_drain(#[case] refusing_run: &'static str) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&events);
+    let peer = Arc::new(ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            assert_ne!(method, super::PEER_UNPREPARE_MEMBER);
+            if method == PEER_LIST_DOMAINS {
+                return Ok(json!({ "domains": ["moving.test"] }));
+            }
+            if method == super::PEER_PREPARE_MEMBER {
+                assert_eq!(payload["initial_held_domains"], json!(["moving.test"]));
+            }
+            if method == PEER_PUBLISH_MAP && payload["target_run_id"] == refusing_run {
+                let mut log = recorded.lock();
+                log.push("publish");
+                if log.len() <= 2 {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "peer refused publication",
+                    ));
+                }
+            }
+            if method == PEER_DRAIN_DOMAINS {
+                recorded.lock().push("drain");
+                return Ok(json!({ "handed_off": ["moving.test"] }));
+            }
+            Ok(json!({ "ok": true, "map_epoch": 2 }))
+        },
+        |method, params| {
+            assert_ne!(method, goodfetch_protocol::run::RUN_ABORT.name);
+            if method == RUN_PROGRESS_READ.name {
+                return Ok(running_progress_json(params["run_id"].as_str().unwrap()));
+            }
+            Ok(json!({ "ok": true }))
+        },
+    ));
+
+    let (state, crawl_id, owner, _env) = start_member_addition("publish", "publish-p0", peer).await;
+    assert_eq!(events.lock().as_slice(), ["publish"]);
+    let committed = state.get_known(&crawl_id).unwrap();
+    assert_eq!(committed.map.slot(1).unwrap().run_id.as_str(), "publish-p1");
+    assert_eq!(state.pending_added_handoffs(&crawl_id).len(), 1);
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
     owner.stop().await;
-    (state, crawl_id)
+    assert_eq!(
+        events.lock().as_slice(),
+        ["publish", "publish", "publish", "drain"]
+    );
+    assert!(state.pending_added_handoffs(&crawl_id).is_empty());
 }
 
 #[tokio::test]
@@ -1356,6 +1602,77 @@ async fn rebalance_for_added_member_warms_host_handles_and_retries_list_domains(
         domains.contains(&"discovered.test".to_owned()),
         "retried list_domains must record discovered.test, got: {domains:?}"
     );
+}
+
+#[tokio::test]
+async fn a_failed_member_registration_rolls_back_before_any_partition_is_prepared() {
+    let env = TestEnv::new();
+    let runtime = CrawlRuntime::default();
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::clone(&messages);
+    let peer = ScriptedPeer::new(
+        "lead",
+        move |method, payload| {
+            received.lock().push((method.to_owned(), payload.clone()));
+            if method == super::PEER_REGISTER {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "member could not persist the registration",
+                ));
+            }
+            Ok(json!({ "ok": true }))
+        },
+        |_, _| Ok(json!({ "ok": true })),
+    )
+    .with_eligible(
+        ["lead", "worker-a"]
+            .into_iter()
+            .map(|member| MemberRoute {
+                member: member.to_owned(),
+                peer_address: format!("{member}:9671"),
+                advertise_url: None,
+            })
+            .collect(),
+    );
+    let (engine, dependencies, _) = build_test_engine(&env, &runtime, Arc::new(peer), 98);
+    let (network, dialer) = transport::in_memory();
+    let driver = async move {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "crawl.start",
+            json!({
+                "run_id": "failed-registration",
+                "partitions": 2,
+                "seeds": [{ "url": "https://alpha.test/1", "label": "page" }],
+                "extraction": { "formats": { "text": true } }
+            }),
+        )
+        .await
+    };
+
+    let (served, response) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        driver
+    );
+
+    served.unwrap();
+    assert_eq!(
+        response["error"]["data"]["code"], "internal_error",
+        "{response}"
+    );
+    let messages = messages.lock();
+    let [(register, sent), (unregister, removed)] = messages.as_slice() else {
+        panic!("expected only registration and guarded removal, got {messages:?}");
+    };
+    assert_eq!(register, super::PEER_REGISTER);
+    assert_eq!(unregister, super::PEER_UNREGISTER);
+    assert_eq!(removed["crawl_id"], "failed-registration");
+    assert!(sent["start_token"].is_string());
+    assert_eq!(removed["expected_start_token"], sent["start_token"]);
+    assert_eq!(removed["expected_created_at"], sent["created_at"]);
 }
 
 #[tokio::test]
@@ -1630,6 +1947,54 @@ async fn phase2_crawl_start_fails_closed_when_prepared_missing_without_breaking_
     served.unwrap();
 }
 
+#[tokio::test]
+async fn resolving_a_drained_owner_retries_a_refused_publication_without_advancing_again() {
+    let fixture = ended_owner_resolve_fixture();
+    *fixture.allow_drain.lock() = true;
+    *fixture.allow_publish.lock() = false;
+    let handler = ResolveForwardOwnerHandler(Arc::clone(&fixture.state));
+    let resolve = || {
+        handler.handle(
+            "worker-a".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(ResolveForwardOwnerRequest {
+                crawl_id: fixture.crawl_id.clone(),
+                domain_key: "alpha.test".to_owned(),
+                ended_partition: 1,
+                known_map_epoch: 1,
+            })
+            .unwrap(),
+        )
+    };
+
+    assert_eq!(
+        resolve().await.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
+    );
+    fixture.events.lock().clear();
+    *fixture.allow_publish.lock() = true;
+    let reply: ResolveForwardOwnerResponse =
+        serde_json::from_value(resolve().await.unwrap()).unwrap();
+    let map = reply.map.unwrap();
+
+    assert_eq!(map.map_epoch, 2);
+    assert_eq!(map.owner_of("alpha.test").partition, 0);
+    let publications: Vec<_> = fixture
+        .events
+        .lock()
+        .iter()
+        .filter(|(method, _)| method == PEER_PUBLISH_MAP)
+        .map(|(_, payload)| serde_json::from_value::<PublishMapRequest>(payload.clone()).unwrap())
+        .collect();
+    assert_eq!(publications.len(), map.slots.len());
+    assert!(
+        publications
+            .iter()
+            .all(|request| request.map == map && request.hold_incoming_domains.is_empty())
+    );
+    fixture.owner.stop().await;
+}
+
 /// Regression for #4478 (Disprove #208 #1): `admit_forwarded` must refuse
 /// domains currently held incoming or draining out with retryable `RUN_BUSY`,
 /// and admit them cleanly once unfenced or rolled back.
@@ -1732,12 +2097,13 @@ async fn admit_forwarded_refuses_held_incoming_and_draining_domains_with_run_bus
 }
 
 struct EndedOwnerResolveFixture {
-    _env: TestEnv,
+    env: TestEnv,
     _peer: Arc<dyn GroupPeer>,
     owner: Arc<TaskOwner>,
     state: Arc<State>,
     crawl_id: RunId,
     allow_drain: Arc<Mutex<bool>>,
+    allow_publish: Arc<Mutex<bool>>,
     events: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
@@ -1783,6 +2149,8 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
 
     let allow_drain = Arc::new(Mutex::new(false));
     let allow_drain_peer = Arc::clone(&allow_drain);
+    let allow_publish = Arc::new(Mutex::new(true));
+    let publish_peer = Arc::clone(&allow_publish);
     let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let events_peer = Arc::clone(&events);
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
@@ -1791,6 +2159,12 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
             events_peer
                 .lock()
                 .push((method.to_owned(), payload.clone()));
+            if method == PEER_PUBLISH_MAP && !*publish_peer.lock() {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "peer refused publication",
+                ));
+            }
             if method == PEER_DRAIN_DOMAINS {
                 let handed_off = if *allow_drain_peer.lock() {
                     vec!["alpha.test".to_owned()]
@@ -1833,14 +2207,83 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
         || goodfetch_engine::tasks::TaskStarter::clone(&owner),
     );
     EndedOwnerResolveFixture {
-        _env: env,
+        env,
         _peer: peer,
         owner,
         state,
         crawl_id,
         allow_drain,
+        allow_publish,
         events,
     }
+}
+
+#[tokio::test]
+async fn an_ended_owner_is_not_replaced_until_the_new_map_is_durable() {
+    let fixture = ended_owner_resolve_fixture();
+    let id = &fixture.crawl_id;
+    let store = UserStore::open(
+        fixture.env.folder().join(crate::store::STORE.file()),
+        &crate::store::STORE,
+        None,
+        Arc::clone(&fixture.owner),
+    );
+    store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER refuse_map BEFORE INSERT ON partitioned_crawls
+         BEGIN SELECT RAISE(ABORT, 'write refused'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    *fixture.allow_drain.lock() = true;
+    let handler = ResolveForwardOwnerHandler(Arc::clone(&fixture.state));
+    let resolve = || {
+        handler.handle(
+            "worker-a".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(ResolveForwardOwnerRequest {
+                crawl_id: id.clone(),
+                domain_key: "alpha.test".to_owned(),
+                ended_partition: 1,
+                known_map_epoch: 1,
+            })
+            .unwrap(),
+        )
+    };
+    assert_eq!(
+        resolve().await.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
+    );
+    assert!(
+        fixture
+            .events
+            .lock()
+            .iter()
+            .all(|(m, _)| m != PEER_PUBLISH_MAP)
+    );
+    store
+        .write(|db| db.execute_batch("DROP TRIGGER refuse_map"))
+        .await
+        .unwrap();
+    let answer: ResolveForwardOwnerResponse =
+        serde_json::from_value(resolve().await.unwrap()).unwrap();
+
+    let saved = crate::store::load_record(&store, id)
+        .await
+        .unwrap()
+        .expect("map was committed");
+    assert_eq!(saved.map.map_epoch, 2);
+    assert_eq!(answer.map, Some(saved.map));
+    assert!(
+        fixture
+            .events
+            .lock()
+            .iter()
+            .any(|(m, _)| m == PEER_PUBLISH_MAP)
+    );
+    fixture.owner.stop().await;
 }
 
 /// Regression for #4478 (Disprove #208 #1): `ResolveForwardOwnerHandler` must
@@ -1851,12 +2294,13 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
 #[tokio::test]
 async fn resolve_forward_owner_drains_before_publishing_map_and_omits_map_on_unavailable() {
     let EndedOwnerResolveFixture {
-        _env,
+        env: _env,
         _peer,
         owner,
         state,
         crawl_id,
         allow_drain,
+        allow_publish: _allow_publish,
         events,
     } = ended_owner_resolve_fixture();
     let handler = ResolveForwardOwnerHandler(Arc::clone(&state));
@@ -2152,7 +2596,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         run_index: run_index.clone(),
         clock,
     };
-    state.remember_membership_context(&ctx).unwrap();
+    state.remember_membership_context(&ctx).await.unwrap();
     state.cache_record(PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
         map: map_e2,
@@ -3837,9 +4281,9 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
                             run_id: p2_for_race.clone(),
                             peer_address: "worker-c:9673".to_owned(),
                         });
-                        let _ = state_for_race.mutate_known_record(&crawl_for_race, |cur| {
-                            cur.map = PartitionMap::new(2, slots);
-                        });
+                        let mut current = state_for_race.get_known(&crawl_for_race).unwrap();
+                        current.map = PartitionMap::new(2, slots);
+                        state_for_race.cache_record(current);
                     }
                     OrphanedSlotRaceKind::CrawlRemoved => {
                         let _ = state_for_race.remove_crawl_metadata(&crawl_for_race, None);
@@ -3852,9 +4296,9 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
                             run_id: p2_for_race.clone(),
                             peer_address: "worker-b:9672".to_owned(),
                         });
-                        let _ = state_for_race.mutate_known_record(&crawl_for_race, |cur| {
-                            cur.map = PartitionMap::new(2, slots);
-                        });
+                        let mut current = state_for_race.get_known(&crawl_for_race).unwrap();
+                        current.map = PartitionMap::new(2, slots);
+                        state_for_race.cache_record(current);
                     }
                 }
                 return Ok(json!({ "ok": true }));

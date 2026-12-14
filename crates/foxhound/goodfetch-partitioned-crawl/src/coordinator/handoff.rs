@@ -58,7 +58,7 @@ use crate::handoff::{
     trace_publish_map, trace_send_handoff,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
-use crate::store::{ArchivedPartition, PartitionedCrawlRecord};
+use crate::store::{ArchivedPartition, PartitionedCrawlRecord, PendingRemoval};
 
 /// Result of installing a transferred domain snapshot on a receiving Partition.
 pub(super) enum HandoffInstall {
@@ -145,11 +145,10 @@ impl PeerExtensionHandler for PublishMapHandler {
                     format!("invalid `partition.publish_map` payload: {error}"),
                 )
             })?;
-            state.hydrate()?;
-            let (effective_epoch, _) = state.apply_published_map(&req.crawl_id, req.map.clone())?;
-            // An earlier attempt may have advanced the live map and then
-            // failed to commit. A duplicate still needs durable confirmation.
-            state.persist_record(&req.crawl_id).await?;
+            state.hydrate().await?;
+            let effective_epoch = state
+                .apply_published_map(&req.crawl_id, req.map.clone())
+                .await?;
             if effective_epoch == req.map.map_epoch
                 && !req.hold_incoming_domains.is_empty()
                 && let Some(target_run_id) = req.target_run_id
@@ -158,6 +157,11 @@ impl PeerExtensionHandler for PublishMapHandler {
                     let domain_lock = state.domain_handoff_lock(&target_run_id, &domain);
                     let _domain_guard = domain_lock.lock().await;
                     let from_member = req.hold_incoming_from.get(&domain).cloned();
+                    if from_member.as_ref().is_some_and(|from| {
+                        state.activated_from(&target_run_id, &domain, from, req.map.map_epoch)
+                    }) {
+                        continue;
+                    }
                     state.record_held_incoming_fences(
                         &target_run_id,
                         req.map.map_epoch,
@@ -166,7 +170,7 @@ impl PeerExtensionHandler for PublishMapHandler {
                     );
                     state
                         .hold_incoming_domains_if_live(&target_run_id, vec![domain])
-                        .await;
+                        .await?;
                 }
             }
             Ok(json!({ "ok": true, "map_epoch": effective_epoch }))
@@ -540,6 +544,79 @@ impl PeerExtensionHandler for ActivateDomainHandler {
     }
 }
 
+fn removal_holds(
+    old_map: &PartitionMap,
+    new_map: &PartitionMap,
+    member: &str,
+    domains: &[String],
+    mut holds: BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    for mv in compute_moves(old_map, new_map, domains) {
+        if mv.from_member == member {
+            holds.entry(mv.to_member).or_default().push(mv.domain_key);
+        }
+    }
+    for domains in holds.values_mut() {
+        domains.sort_unstable();
+        domains.dedup();
+    }
+    holds
+}
+
+async fn remove_member(
+    state: &Arc<State>,
+    peer: Option<&Arc<dyn GroupPeer>>,
+    crawl_id: &RunId,
+    member: &str,
+    moving: Vec<String>,
+    proposed: BTreeMap<String, Vec<String>>,
+) -> Result<PartitionedCrawlRecord, CallError> {
+    let domains = state.known_domains_of(crawl_id).await;
+    let removed = member.to_owned();
+    let (publication, updated) = state
+        .commit_known_record(crawl_id, move |record, pending| {
+            record.known_domains.extend(moving);
+            if let Some(new_map) = map_without_member(&record.map, &removed) {
+                let mut keys: BTreeSet<_> = domains.into_iter().collect();
+                keys.extend(record.known_domains.iter().cloned());
+                let holds = removal_holds(
+                    &record.map,
+                    &new_map,
+                    &removed,
+                    &keys.into_iter().collect::<Vec<_>>(),
+                    proposed,
+                );
+                record.map = new_map;
+                *pending = Some(PendingRemoval {
+                    member: removed.clone(),
+                    epoch: record.map.map_epoch,
+                    holds,
+                });
+            }
+            pending
+                .as_ref()
+                .filter(|item| item.member == removed && item.epoch == record.map.map_epoch)
+                .cloned()
+        })
+        .await?;
+    if let Some(publication) = publication
+        && let Some(peer) = peer
+    {
+        trace_publish_map(publication.epoch);
+        let sources = hold_sources_from_member(&publication.holds, member);
+        broadcast_publish_map(peer, crawl_id, &updated.map, &publication.holds, &sources).await?;
+        // Never clear a newer publication while finishing a slow broadcast.
+        state
+            .commit_known_record(crawl_id, move |_, pending| {
+                if pending.as_ref() == Some(&publication) {
+                    *pending = None;
+                }
+            })
+            .await?;
+    }
+    Ok(updated)
+}
+
 pub(super) struct RemoveMemberMapHandler(pub(super) Arc<State>);
 
 impl PeerExtensionHandler for RemoveMemberMapHandler {
@@ -557,7 +634,7 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
                     format!("invalid `partition.remove_member_map` payload: {error}"),
                 )
             })?;
-            state.hydrate()?;
+            state.hydrate().await?;
             let Some(initial_record) = state.get_known(&req.crawl_id) else {
                 return Err(CallError::protocol(
                     ProtocolFailure::InvalidParams,
@@ -573,57 +650,16 @@ impl PeerExtensionHandler for RemoveMemberMapHandler {
                 })
                 .expect("invariant: RemoveMemberMapResponse encodes"));
             }
-            if !req.moving_domains.is_empty() {
-                state.record_domains(&req.crawl_id, req.moving_domains.iter().cloned());
-            }
-            let mut all_domains: BTreeSet<String> = state
-                .known_domains_of(&req.crawl_id)
-                .await
-                .into_iter()
-                .collect();
-            all_domains.extend(req.moving_domains.iter().cloned());
-            let domain_list: Vec<String> = all_domains.into_iter().collect();
-            let mut hold_by_member = req.hold_by_member;
-            let (published_map, updated_record) =
-                match state.mutate_known_record(&req.crawl_id, |record| {
-                    record
-                        .known_domains
-                        .extend(req.moving_domains.iter().cloned());
-                    let old_map = record.map.clone();
-                    let new_map = map_without_member(&old_map, &req.member)?;
-                    for mv in compute_moves(&old_map, &new_map, &domain_list) {
-                        if mv.from_member == req.member {
-                            let entry = hold_by_member.entry(mv.to_member).or_default();
-                            if !entry.contains(&mv.domain_key) {
-                                entry.push(mv.domain_key);
-                            }
-                        }
-                    }
-                    record.map = new_map.clone();
-                    Some(new_map)
-                }) {
-                    Some((Some(new_map), updated)) => (Some(new_map), updated),
-                    Some((None, updated)) => (None, updated),
-                    None => (None, initial_record),
-                };
-            // A retry can already see the member removed in memory even
-            // though the previous transaction failed.
-            state.persist_record(&updated_record.crawl_id).await?;
-            if let Some(new_map) = published_map {
-                trace_publish_map(new_map.map_epoch);
-                let hold_from_by_member = hold_sources_from_member(&hold_by_member, &req.member);
-                if let Some(peer) = state.peer() {
-                    broadcast_publish_map(
-                        &peer,
-                        &req.crawl_id,
-                        &new_map,
-                        &hold_by_member,
-                        &hold_from_by_member,
-                    )
-                    .await;
-                }
-                wake_or_spawn_added_handoff_reconciler(&state, &req.crawl_id, None);
-            }
+            let updated_record = remove_member(
+                &state,
+                state.peer().as_ref(),
+                &req.crawl_id,
+                &req.member,
+                req.moving_domains,
+                req.hold_by_member,
+            )
+            .await?;
+            wake_or_spawn_added_handoff_reconciler(&state, &req.crawl_id, None);
             if !req.from_removal_drain
                 && let Some(peer) = state.peer()
             {
@@ -696,24 +732,20 @@ impl PeerExtensionHandler for ArchivePartitionHandler {
                         format!("invalid `partition.archive_partition` payload: {error}"),
                     )
                 })?;
-            state.hydrate()?;
-            let Some(((), updated)) = state.mutate_known_record(&req.crawl_id, |record| {
-                if let Some(existing) = record
-                    .departed
-                    .iter_mut()
-                    .find(|entry| entry.run_id == req.archived.run_id)
-                {
-                    *existing = req.archived;
-                } else {
-                    record.departed.push(req.archived);
-                }
-            }) else {
-                return Err(CallError::protocol(
-                    ProtocolFailure::InvalidParams,
-                    format!("unknown Partitioned crawl `{}`", req.crawl_id),
-                ));
-            };
-            state.persist_record(&updated.crawl_id).await?;
+            state.hydrate().await?;
+            let ((), updated) = state
+                .commit_known_record(&req.crawl_id, move |record, _| {
+                    if let Some(existing) = record
+                        .departed
+                        .iter_mut()
+                        .find(|entry| entry.run_id == req.archived.run_id)
+                    {
+                        *existing = req.archived;
+                    } else {
+                        record.departed.push(req.archived);
+                    }
+                })
+                .await?;
             if let Some(peer) = state.peer() {
                 let record_json = serde_json::to_value(&updated)
                     .expect("invariant: PartitionedCrawlRecord encodes");
@@ -757,29 +789,27 @@ async fn is_partition_slot_live(
     .is_some_and(|progress| progress.lifecycle == Lifecycle::Running)
 }
 
-fn commit_domain_override_at_epoch(
-    state: &State,
+async fn commit_domain_override_at_epoch(
+    state: &Arc<State>,
     crawl_id: &RunId,
     base_epoch: u64,
     domain_key: &str,
     target_partition: u32,
 ) -> Result<Option<(PartitionMap, PartitionedCrawlRecord)>, CallError> {
-    let Some((commit_result, updated_record)) = state.mutate_known_record(crawl_id, |current| {
-        if current.map.map_epoch != base_epoch {
-            return None;
-        }
-        let new_map = current
-            .map
-            .with_domain_override(domain_key.to_owned(), target_partition)?;
-        current.map = new_map.clone();
-        current.known_domains.insert(domain_key.to_owned());
-        Some(new_map)
-    }) else {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!("unknown Partitioned crawl `{crawl_id}`"),
-        ));
-    };
+    let domain_key = domain_key.to_owned();
+    let (commit_result, updated_record) = state
+        .commit_known_record(crawl_id, move |current, _| {
+            if current.map.map_epoch != base_epoch {
+                return None;
+            }
+            let new_map = current
+                .map
+                .with_domain_override(domain_key.to_owned(), target_partition)?;
+            current.map = new_map.clone();
+            current.known_domains.insert(domain_key.to_owned());
+            Some(new_map)
+        })
+        .await?;
     Ok(commit_result.map(|new_map| (new_map, updated_record)))
 }
 
@@ -799,7 +829,7 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                         format!("invalid `partition.reroute_adopted_domain` payload: {error}"),
                     )
                 })?;
-            state.hydrate()?;
+            state.hydrate().await?;
             let Some(peer) = state.peer() else {
                 return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
                     map: None,
@@ -840,20 +870,20 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     })
                     .expect("invariant: RerouteAdoptedDomainResponse encodes"));
                 };
-                let Some((new_map, updated_record)) = commit_domain_override_at_epoch(
+                let Some((new_map, _)) = commit_domain_override_at_epoch(
                     &state,
                     &req.crawl_id,
                     base_epoch,
                     &req.domain_key,
                     target.partition,
-                )?
+                )
+                .await?
                 else {
                     // Concurrent epoch bump occurred while awaiting liveness RPCs;
                     // retry against the updated map.
                     continue;
                 };
                 trace_publish_map(new_map.map_epoch);
-                state.persist_record(&updated_record.crawl_id).await?;
                 let mut hold_by_member = BTreeMap::new();
                 hold_by_member.insert(target.member.clone(), vec![req.domain_key]);
                 broadcast_publish_map(
@@ -863,7 +893,7 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     &hold_by_member,
                     &BTreeMap::new(),
                 )
-                .await;
+                .await?;
                 return Ok(serde_json::to_value(RerouteAdoptedDomainResponse {
                     map: Some(new_map),
                     target: Some(target),
@@ -927,38 +957,35 @@ async fn commit_and_broadcast_drained_owner(
     domain_key: &str,
     target: PartitionSlot,
 ) -> Result<Option<ResolveForwardOwnerResponse>, CallError> {
-    let Some((outcome, updated_record)) = state.mutate_known_record(crawl_id, |current| {
-        let slot = current.map.slot(target.partition)?;
-        if slot.run_id != target.run_id {
-            return None;
-        }
-        if current.map.owner_of(domain_key).partition == target.partition {
-            current.known_domains.insert(domain_key.to_owned());
-            return Some((current.map.clone(), false));
-        }
-        let new_map = current
-            .map
-            .with_domain_override(domain_key.to_owned(), target.partition)?;
-        current.map = new_map.clone();
-        current.known_domains.insert(domain_key.to_owned());
-        Some((new_map, true))
-    }) else {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!("unknown Partitioned crawl `{crawl_id}`"),
-        ));
-    };
-    let Some((new_map, published)) = outcome else {
+    let destination = target.clone();
+    let domain = domain_key.to_owned();
+    let (outcome, updated) = state
+        .commit_known_record(crawl_id, move |current, _| {
+            let slot = current.map.slot(destination.partition)?;
+            if slot.run_id != destination.run_id {
+                return None;
+            }
+            let changed = current.map.owner_of(&domain).partition != destination.partition;
+            if changed {
+                current.map = current
+                    .map
+                    .with_domain_override(domain.clone(), destination.partition)?;
+            }
+            current.known_domains.insert(domain);
+            Some(changed)
+        })
+        .await?;
+    let Some(changed) = outcome else {
         return Ok(None);
     };
-    state.persist_record(&updated_record.crawl_id).await?;
-    if published {
+    let new_map = updated.map;
+    if changed {
         trace_publish_map(new_map.map_epoch);
-        // The domain was already installed, activated, and unfenced on `target`
-        // by `drain_ended_owner_to_live_target`, so pass an empty hold map to
-        // avoid re-fencing it after activation (#4478).
-        broadcast_publish_map(peer, crawl_id, &new_map, &BTreeMap::new(), &BTreeMap::new()).await;
     }
+    // A prior attempt may have committed but failed to notify a peer. The
+    // target already activated the domain, so never re-fence it (#4478).
+    broadcast_publish_map(peer, crawl_id, &new_map, &BTreeMap::new(), &BTreeMap::new()).await?;
+    state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
     Ok(Some(ResolveForwardOwnerResponse {
         map: Some(new_map),
         owner: Some(target),
@@ -990,7 +1017,6 @@ async fn retry_pending_ended_owner_handoff(
     )
     .await
     {
-        state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
         return commit_and_broadcast_drained_owner(
             state,
             peer,
@@ -1065,7 +1091,6 @@ async fn drain_and_publish_ended_owner(
             reason: Some(ResolveForwardOwnerReason::HandoffUnavailable),
         }));
     }
-    state.clear_pending_ended_owner_handoff(crawl_id, domain_key);
     commit_and_broadcast_drained_owner(state, peer, crawl_id, domain_key, target).await
 }
 
@@ -1153,7 +1178,7 @@ impl PeerExtensionHandler for ResolveForwardOwnerHandler {
                         format!("invalid `partition.resolve_owner` payload: {error}"),
                     )
                 })?;
-            state.hydrate()?;
+            state.hydrate().await?;
             let Some(peer) = state.peer() else {
                 return Err(CallError::protocol(
                     ProtocolFailure::InternalError,
@@ -1187,7 +1212,7 @@ impl PeerExtensionHandler for ReportIncompleteForwardHandler {
                         format!("invalid `partition.report_incomplete_forward` payload: {error}"),
                     )
                 })?;
-            state.hydrate()?;
+            state.hydrate().await?;
             if let Some(updated) = state.record_incomplete_forward(&req.crawl_id, req.record) {
                 state.persist_record(&updated.crawl_id).await?;
             }
@@ -1569,9 +1594,13 @@ async fn cleanup_acked_source_domain(
                     [(domain_key.to_owned(), None)],
                     false,
                 );
-                state
+                if let Err(error) = state
                     .hold_incoming_domains_if_live(source_run_id, vec![domain_key.to_owned()])
-                    .await;
+                    .await
+                {
+                    tracing::warn!(%error, "could not preserve the new owner's incoming hold");
+                    return false;
+                }
                 preserve_held_incoming = true;
             }
             if let Err(error) = state
@@ -2293,7 +2322,8 @@ async fn broadcast_publish_map(
     new_map: &PartitionMap,
     hold_by_member: &BTreeMap<String, Vec<String>>,
     hold_from_by_member: &BTreeMap<String, BTreeMap<String, String>>,
-) {
+) -> Result<(), CallError> {
+    let mut result = Ok(());
     for slot in &new_map.slots {
         let req = PublishMapRequest {
             crawl_id: crawl_id.clone(),
@@ -2308,7 +2338,7 @@ async fn broadcast_publish_map(
                 .unwrap_or_default(),
             target_run_id: Some(slot.run_id.clone()),
         };
-        let _ = peer
+        let reply = peer
             .call_member_extension(
                 slot.member.clone(),
                 slot.peer_address.clone(),
@@ -2316,7 +2346,21 @@ async fn broadcast_publish_map(
                 serde_json::to_value(&req).expect("invariant: PublishMapRequest encodes"),
             )
             .await;
+        // Continue delivery to every surviving member. Older peers may
+        // acknowledge without reporting their effective epoch (ADR 0055).
+        result = result.and(reply.and_then(|payload| {
+            if let Some(epoch) = payload.get("map_epoch").and_then(Value::as_u64)
+                && epoch != new_map.map_epoch
+            {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    format!("member `{}` has epoch {epoch} for Partitioned crawl `{crawl_id}`, expected {}", slot.member, new_map.map_epoch),
+                ));
+            }
+            Ok(())
+        }));
     }
+    result
 }
 
 /// [`GroupMembershipHook`] handling Group member additions, removals, and
@@ -2450,29 +2494,35 @@ async fn rebalance_crawl_for_added_member(
         return;
     }
 
-    let commit = state.mutate_known_record(&record.crawl_id, |current| {
-        current.known_domains.extend(domains.iter().cloned());
-        if current.map.map_epoch != old_map.map_epoch {
-            let already_present = current
-                .map
-                .slots
-                .iter()
-                .any(|slot| slot.run_id == new_slot.run_id && slot.member == new_slot.member);
-            return if already_present {
-                AddedSlotCommit::AlreadyPresent
-            } else {
-                AddedSlotCommit::Orphaned
-            };
+    let added = new_slot.clone();
+    let commit = state
+        .commit_known_record(&record.crawl_id, move |current, _| {
+            current.known_domains.extend(domains.iter().cloned());
+            if current.map.map_epoch != old_map.map_epoch {
+                let already_present = current
+                    .map
+                    .slots
+                    .iter()
+                    .any(|slot| slot.run_id == added.run_id && slot.member == added.member);
+                return if already_present {
+                    AddedSlotCommit::AlreadyPresent
+                } else {
+                    AddedSlotCommit::Orphaned
+                };
+            }
+            current.map = new_map.clone();
+            AddedSlotCommit::Committed(new_map)
+        })
+        .await;
+    let committed_map = match commit {
+        Ok((AddedSlotCommit::Committed(map), _)) => map,
+        Ok((AddedSlotCommit::AlreadyPresent, _)) => return,
+        Err(error) => {
+            tracing::error!(%error, "could not commit the added Partition");
+            abort_and_unprepare_orphan_slot(&ctx.peer, &new_slot).await;
+            return;
         }
-        current.map = new_map.clone();
-        AddedSlotCommit::Committed(new_map.clone())
-    });
-    let (committed_map, updated_record) = match commit {
-        Some((AddedSlotCommit::Committed(committed_map), updated_record)) => {
-            (committed_map, updated_record)
-        }
-        Some((AddedSlotCommit::AlreadyPresent, _)) => return,
-        Some((AddedSlotCommit::Orphaned, _)) | None => {
+        Ok((AddedSlotCommit::Orphaned, _)) => {
             // A concurrent epoch bump or crawl removal beat us after `new_slot`
             // was already prepared and started on `new_slot.member`. Abort and
             // unprepare the orphaned slot so it does not linger outside the
@@ -2482,15 +2532,11 @@ async fn rebalance_crawl_for_added_member(
         }
     };
     trace_publish_map(committed_map.map_epoch);
-    if let Err(error) = state.persist_record(&updated_record.crawl_id).await {
-        tracing::error!(%error, "could not persist the added Partition, stopping publication");
-        return;
-    }
 
     let mut hold_by_member = BTreeMap::new();
     hold_by_member.insert(new_slot.member.clone(), held_for_new.clone());
     let hold_from_by_member = hold_sources_from_moves(&new_slot.member, &moves);
-    broadcast_publish_map(
+    let publication = broadcast_publish_map(
         &ctx.peer,
         &record.crawl_id,
         &committed_map,
@@ -2504,7 +2550,7 @@ async fn rebalance_crawl_for_added_member(
         &record.crawl_id,
         &old_map,
         &committed_map,
-        &new_slot,
+        publication,
         moves,
     )
     .await;
@@ -2714,6 +2760,17 @@ async fn run_added_drain_batch(
     reconcile_withdrawn_target: bool,
 ) -> BTreeSet<(u64, u32, String)> {
     type BatchKey = (u64, u32);
+    // A previous publication may have reached only some members. The added
+    // Partition started with its incoming domains held. Replaying those holds
+    // here could fence a domain already activated before a lost drain reply.
+    if let Some(map) = publish_map
+        && !reconcile_withdrawn_target
+        && let Err(error) =
+            broadcast_publish_map(peer, crawl_id, map, &BTreeMap::new(), &BTreeMap::new()).await
+    {
+        tracing::warn!(%crawl_id, %error, "could not republish the added Partition");
+        return BTreeSet::new();
+    }
     let mut grouped: BTreeMap<BatchKey, Vec<&PendingAddedHandoff>> = BTreeMap::new();
     for item in items {
         grouped
@@ -2732,7 +2789,9 @@ async fn run_added_drain_batch(
             .map_or(first.source_peer_address.as_str(), |slot| {
                 slot.peer_address.as_str()
             });
-        if let Some(map) = publish_map {
+        if let Some(map) = publish_map
+            && reconcile_withdrawn_target
+        {
             let req = PublishMapRequest {
                 crawl_id: crawl_id.clone(),
                 map: map.clone(),
@@ -2748,7 +2807,7 @@ async fn run_added_drain_batch(
                     serde_json::to_value(&req).expect("invariant: PublishMapRequest encodes"),
                 )
                 .await;
-            if published.is_err() && reconcile_withdrawn_target {
+            if published.is_err() {
                 continue;
             }
         }
@@ -2778,7 +2837,7 @@ async fn drain_and_activate_added_domains(
     crawl_id: &RunId,
     old_map: &PartitionMap,
     new_map: &PartitionMap,
-    new_slot: &PartitionSlot,
+    publication: Result<(), CallError>,
     moves: Vec<crate::handoff::DomainMove>,
 ) {
     let pending_items: Vec<PendingAddedHandoff> = moves
@@ -2792,10 +2851,13 @@ async fn drain_and_activate_added_domains(
             })
         })
         .collect();
-    if pending_items.is_empty() {
-        return;
-    }
-    let confirmed = run_added_drain_batch(&ctx.peer, crawl_id, &pending_items, None, false).await;
+    let confirmed = match publication {
+        Ok(()) => run_added_drain_batch(&ctx.peer, crawl_id, &pending_items, None, false).await,
+        Err(error) => {
+            tracing::warn!(%crawl_id, %error, "could not publish the added Partition");
+            BTreeSet::new()
+        }
+    };
     let remaining: Vec<PendingAddedHandoff> = pending_items
         .into_iter()
         .filter(|item| {
@@ -2812,8 +2874,8 @@ async fn drain_and_activate_added_domains(
     for item in &remaining {
         tracing::warn!(
             crawl_id = %crawl_id,
-            target_run_id = %new_slot.run_id,
-            to_member = %new_slot.member,
+            target_run_id = %item.mv.to_run_id,
+            to_member = %item.mv.to_member,
             domain = %item.mv.domain_key,
             map_epoch = new_map.map_epoch,
             "domain was not acked during member-addition drain; scheduling bounded reconciliation while keeping destination fenced"
@@ -3129,11 +3191,22 @@ async fn reconcile_added_handoffs_once(
 }
 
 impl GroupMembershipHook for PartitionMembershipHook {
-    fn bind_stores(&self, engine: &goodfetch_engine::EngineContext) {
+    fn bind_stores(
+        &self,
+        engine: &goodfetch_engine::EngineContext,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let store = engine
             .user_store(&super::STORE)
             .expect("invariant: Partitioned crawl contribution registers its store");
-        self.0.host.lock().store = Some(store.clone());
+        let state = Arc::clone(&self.0);
+        state.bind_store(store.clone());
+        Box::pin(async move {
+            let failure = state.hydrate().await.err();
+            if let Some(error) = &failure {
+                tracing::error!(%error, "could not restore Partition ownership");
+            }
+            *state.startup_failure.lock() = failure;
+        })
     }
 
     fn on_member_added(
@@ -3144,7 +3217,7 @@ impl GroupMembershipHook for PartitionMembershipHook {
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
-            if let Err(error) = state.remember_membership_context(&ctx) {
+            if let Err(error) = state.remember_membership_context(&ctx).await {
                 tracing::error!(%error, "could not restore Partitions for membership change");
                 return;
             }
@@ -3168,52 +3241,23 @@ impl GroupMembershipHook for PartitionMembershipHook {
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
-            if let Err(error) = state.remember_membership_context(&ctx) {
+            if let Err(error) = state.remember_membership_context(&ctx).await {
                 tracing::error!(%error, "could not restore Partitions for membership change");
                 return;
             }
             for record in state.all_known_crawls() {
-                let domains = state.known_domains_of(&record.crawl_id).await;
-                let Some((Some((new_map, hold_by_member)), updated)) =
-                    state.mutate_known_record(&record.crawl_id, |current| {
-                        let old_map = current.map.clone();
-                        let new_map = map_without_member(&old_map, &member)?;
-                        let mut hold_by_member: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                        for mv in compute_moves(&old_map, &new_map, &domains) {
-                            if mv.from_member == member {
-                                hold_by_member
-                                    .entry(mv.to_member)
-                                    .or_default()
-                                    .push(mv.domain_key);
-                            }
-                        }
-                        current.map = new_map.clone();
-                        Some((new_map, hold_by_member))
-                    })
-                else {
-                    if state.has_pending_added_handoffs(&record.crawl_id) {
-                        wake_or_spawn_added_handoff_reconciler(
-                            &state,
-                            &record.crawl_id,
-                            Some(&ctx),
-                        );
-                    }
-                    continue;
-                };
-                trace_publish_map(new_map.map_epoch);
-                if let Err(error) = state.persist_record(&updated.crawl_id).await {
-                    tracing::error!(%error, "could not persist the removed Partition, stopping publication");
-                    continue;
-                }
-                let hold_from_by_member = hold_sources_from_member(&hold_by_member, &member);
-                broadcast_publish_map(
-                    &ctx.peer,
+                if let Err(error) = remove_member(
+                    &state,
+                    Some(&ctx.peer),
                     &record.crawl_id,
-                    &new_map,
-                    &hold_by_member,
-                    &hold_from_by_member,
+                    &member,
+                    Vec::new(),
+                    BTreeMap::new(),
                 )
-                .await;
+                .await
+                {
+                    tracing::error!(%error, "could not commit and publish the removed Partition");
+                }
                 wake_or_spawn_added_handoff_reconciler(&state, &record.crawl_id, Some(&ctx));
             }
         })
@@ -3227,7 +3271,7 @@ impl GroupMembershipHook for PartitionMembershipHook {
     ) -> Pin<Box<dyn Future<Output = Vec<RunId>> + Send>> {
         let state = Arc::clone(&self.0);
         Box::pin(async move {
-            if let Err(error) = state.remember_membership_context(&ctx) {
+            if let Err(error) = state.remember_membership_context(&ctx).await {
                 tracing::error!(%error, "could not restore Partitions for removal");
                 return Vec::new();
             }
@@ -3416,17 +3460,9 @@ async fn request_removal_map(
     old_map: &PartitionMap,
     domain_list: &[String],
 ) -> Option<PartitionMap> {
-    let mut hold_by_member: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if let Some(expected_new_map) = map_without_member(old_map, member) {
-        for mv in compute_moves(old_map, &expected_new_map, domain_list) {
-            if mv.from_member == member {
-                hold_by_member
-                    .entry(mv.to_member)
-                    .or_default()
-                    .push(mv.domain_key);
-            }
-        }
-    }
+    let hold_by_member = map_without_member(old_map, member)
+        .map(|new_map| removal_holds(old_map, &new_map, member, domain_list, BTreeMap::new()))
+        .unwrap_or_default();
     // Ask Lead Daemon to publish a new map without `member` and fence incoming
     // domains on their new owners.
     let raw = peer

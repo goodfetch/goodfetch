@@ -499,13 +499,15 @@ impl Engine {
     ) -> Result<(), TransportError> {
         let owner = TaskOwner::root(dependencies.blocking);
         let trace_mirror = crate::run_trace::TraceMirror::default();
-        let (runs, events, context) = self.start_runs_with_trace_mirror(
-            dependencies,
-            &owner,
-            None,
-            None,
-            Some(trace_mirror.clone()),
-        );
+        let (runs, events, context) = self
+            .start_runs_with_trace_mirror(
+                dependencies,
+                &owner,
+                None,
+                None,
+                Some(trace_mirror.clone()),
+            )
+            .await;
         let token: Arc<str> = Arc::from(token);
         let mut outcome = Ok(());
         loop {
@@ -625,13 +627,15 @@ impl Engine {
         let connection = Connection::rejoin(reader, writer);
         let owner = TaskOwner::root(dependencies.blocking);
         let trace_mirror = crate::run_trace::TraceMirror::default();
-        let (runs, events, context) = self.start_runs_with_trace_mirror(
-            dependencies,
-            &owner,
-            None,
-            None,
-            Some(trace_mirror.clone()),
-        );
+        let (runs, events, context) = self
+            .start_runs_with_trace_mirror(
+                dependencies,
+                &owner,
+                None,
+                None,
+                Some(trace_mirror.clone()),
+            )
+            .await;
         let connection_owner = owner.child_for(OwnerKind::Connection);
         tokio::select! {
             biased;
@@ -718,12 +722,14 @@ impl Engine {
         on_ready: Option<&mut (dyn FnMut() -> bool + Send)>,
     ) -> DaemonEnd {
         let owner = TaskOwner::root(dependencies.blocking);
-        let (runs, events, context) = self.start_runs(
-            dependencies,
-            &owner,
-            Some(RunOwner::Daemon(options.endpoint.clone())),
-            options.install.take(),
-        );
+        let (runs, events, context) = self
+            .start_runs(
+                dependencies,
+                &owner,
+                Some(RunOwner::Daemon(options.endpoint.clone())),
+                options.install.take(),
+            )
+            .await;
         context.set_daemon_flags(options.accounts.is_some(), options.websocket.is_some());
         // A Daemon in a Daemon group serves its peer link again before
         // accepting calls, so its listener and lead-confirmation state are
@@ -835,7 +841,7 @@ impl Engine {
     /// the per-install layout. On any engine but a Daemon, the calls the
     /// major's Daemon keeps go to the Daemon its reach reaches, if it has
     /// one.
-    fn start_runs(
+    async fn start_runs(
         &self,
         dependencies: Dependencies,
         owner: &TaskOwner,
@@ -843,9 +849,10 @@ impl Engine {
         install: Option<InstallDatabase>,
     ) -> (Runs, Events, EngineContext) {
         self.start_runs_with_trace_mirror(dependencies, owner, reached_at, install, None)
+            .await
     }
 
-    fn start_runs_with_trace_mirror(
+    async fn start_runs_with_trace_mirror(
         &self,
         mut dependencies: Dependencies,
         owner: &TaskOwner,
@@ -909,6 +916,9 @@ impl Engine {
             ),
             owner,
         );
+        for hook in self.group_membership_hooks.iter() {
+            hook.bind_stores(&context).await;
+        }
         let runs = self.start_runs_registry(
             context.clone(),
             secrets,
@@ -1151,9 +1161,6 @@ impl Engine {
                 secrets.with_configured(*provider, Arc::clone(factory))
             });
         self.driver_slot.fill(&secrets);
-        for hook in self.group_membership_hooks.iter() {
-            hook.bind_stores(&context);
-        }
         if let Some(peer) = &self.initial_group_peer {
             context.set_group_peer(Some(Arc::clone(peer)));
         }
@@ -1264,14 +1271,16 @@ impl Engine {
         } else {
             None
         };
-        let (runs, events, context) = self.start_runs(
-            dependencies,
-            &owner,
-            private
-                .as_ref()
-                .map(|(_, endpoint, _)| RunOwner::Attached(endpoint.clone())),
-            None,
-        );
+        let (runs, events, context) = self
+            .start_runs(
+                dependencies,
+                &owner,
+                private
+                    .as_ref()
+                    .map(|(_, endpoint, _)| RunOwner::Attached(endpoint.clone())),
+                None,
+            )
+            .await;
         let connection_owner = owner.child_for(OwnerKind::Connection);
         let reported = private.as_ref().map(|(_, endpoint, _)| endpoint.clone());
         let accepting = owner.part("private endpoint");

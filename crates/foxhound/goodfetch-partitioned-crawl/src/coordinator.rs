@@ -424,6 +424,8 @@ struct CrawlRegistry {
     known: BTreeMap<RunId, PartitionedCrawlRecord>,
     /// Reverse lookup from a Partition's Run ID to `(crawl_id, partition_index)`.
     by_partition_run: BTreeMap<RunId, (RunId, u32)>,
+    /// Old routers can still refuse links after a replacement starts.
+    refused_links: forwarder::Refusals,
     /// Pending Partition start preparations keyed by Partition Run ID, bounded
     /// by [`PREPARED_TTL`] and [`MAX_PREPARED_ENTRIES`] (#4426).
     prepared: BTreeMap<RunId, PreparedEntry>,
@@ -957,6 +959,14 @@ impl State {
                     && e.source_partition == entry.source_partition
                     && e.reason == entry.reason
             }) {
+                // Refusals are cumulative. A delayed packet or cached snapshot
+                // can only be older if its count is smaller. Other reasons
+                // can shrink when a replacement recovers the pending outbox.
+                if entry.reason == store::ForwardingIncompleteReason::ForwarderClosed
+                    && entry.undelivered_count < existing.undelivered_count
+                {
+                    continue;
+                }
                 *existing = entry;
             } else {
                 target.push(entry);

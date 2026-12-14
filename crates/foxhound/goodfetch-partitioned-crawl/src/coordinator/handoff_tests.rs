@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::sync::watch;
 
-use super::forwarder::{ForwarderHandle, ForwarderStop, LateReporter};
+use super::forwarder::{ForwarderHandle, ForwarderStop};
 use super::handoff::{
     ListDomainsHandler, PartitionMembershipHook, RemoveMemberMapHandler, ResolveForwardOwnerHandler,
 };
@@ -793,8 +793,14 @@ pub(super) fn idle_forwarder(
     let state = Arc::new(State::new(CrawlRuntime::default()));
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("part-0"));
     let owner = TaskOwner::root(BlockingPolicy::Inline);
-    let reporter = LateReporter::new(&state, &peer, TaskStarter::clone(&owner));
-    ForwarderHandle::for_target(crawl_id, 0, run_id, reporter)
+    ForwarderHandle::for_target(
+        crawl_id,
+        0,
+        run_id,
+        &state,
+        &peer,
+        TaskStarter::clone(&owner),
+    )
 }
 
 pub(super) fn inline_store(env: &TestEnv) -> (Arc<TaskOwner>, UserStore) {
@@ -1573,6 +1579,60 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
     assert_eq!(restarted.get_known(&crawl_id), Some(record));
     assert_eq!(restarted.pending_added_handoffs(&crawl_id), pending);
     new_owner.stop().await;
+}
+
+#[tokio::test]
+async fn delayed_refusals_do_not_erase_a_later_total_or_prevent_recovery() {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord, load_record};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let lead = Arc::new(State::new(CrawlRuntime::default()));
+    lead.bind_store(store.clone());
+    let crawl = registered_crawl(&lead, "replay");
+    let id = &crawl.crawl_id;
+    lead.persist_record(id).await.unwrap();
+    let earlier = ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        source_partition: 0,
+        source_run_id: crawl.map.slots[0].run_id.clone(),
+        reason: ForwardingIncompleteReason::ForwarderClosed,
+        undelivered_count: 5,
+        domains: vec!["beta.test".to_owned()],
+        message: "refused 5".to_owned(),
+    };
+    let total = ForwardingIncompleteRecord {
+        undelivered_count: 8,
+        domains: vec!["beta.test".to_owned(), "gamma.test".to_owned()],
+        message: "refused 8".to_owned(),
+        ..earlier.clone()
+    };
+    let other = ForwardingIncompleteRecord {
+        source_run_id: RunId::parse("other-run").unwrap(),
+        ..earlier.clone()
+    };
+    let pending = ForwardingIncompleteRecord {
+        reason: ForwardingIncompleteReason::Cancelled,
+        message: "pending".to_owned(),
+        ..earlier.clone()
+    };
+    let recovered = ForwardingIncompleteRecord {
+        undelivered_count: 1,
+        ..pending.clone()
+    };
+    report_failure(&lead, id, total.clone()).await.unwrap();
+    report_failure(&lead, id, pending).await.unwrap();
+    report_failure(&lead, id, other.clone()).await.unwrap();
+    report_failure(&lead, id, total.clone()).await.unwrap();
+    report_failure(&lead, id, recovered.clone()).await.unwrap();
+    report_failure(&lead, id, earlier).await.unwrap();
+
+    let committed = load_record(&store, id).await.unwrap().unwrap();
+    assert_eq!(committed.incomplete_forwards, [total, recovered, other]);
+    assert_eq!(lead.get_known(id), Some(committed));
+    owner.stop().await;
 }
 
 #[tokio::test]

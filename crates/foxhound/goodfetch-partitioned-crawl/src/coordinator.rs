@@ -27,6 +27,7 @@ use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::run::{run_id, run_layer, settings_error};
 use goodfetch_engine::settings::Opening;
 use goodfetch_engine::tasks::{BlockingThreads, TaskStarter};
+use goodfetch_engine::user_store::{UserStore, UserStoreError};
 use goodfetch_engine::{
     Answered, CallContext, CallError, Contribution, GroupMembershipContext, GroupPeer, Guard,
     PeerExtensionAnswer, PeerExtensionHandler, RunIndex, give_scoped_limits,
@@ -59,7 +60,8 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE, TIMEOUT_RUN};
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior};
+#[cfg(test)]
+use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -278,9 +280,8 @@ struct HostHandles {
     /// Tracked blocking threads handle from the engine's task owner (no strong
     /// `EngineContext` or `Runs` reference, so no shutdown `Arc` cycle).
     blocking: Option<BlockingThreads>,
-    /// Path to this engine's per-major `partitioned-crawls.sqlite` (populated
-    /// lazily from `EngineContext::home()` on first call).
-    store_path: Option<PathBuf>,
+    /// Shared engine-owned store, also bound before the first peer request.
+    store: Option<UserStore>,
     /// Weak handle to the engine's `GroupPeer` (never strong, avoiding any
     /// `EngineContext <-> State` shutdown `Arc` cycle).
     peer_weak: Option<Weak<dyn GroupPeer>>,
@@ -699,7 +700,7 @@ type OutboundRunLocks = Mutex<BTreeMap<RunId, Arc<AsyncMutex<()>>>>;
 /// `Arc` cycle.
 struct State {
     runtime: CrawlRuntime,
-    /// Lazily populated engine handles (`blocking`, `store_path`, `peer_weak`,
+    /// Lazily populated engine handles (`blocking`, `store`, `peer_weak`,
     /// `run_index`).
     host: Mutex<HostHandles>,
     /// Serializes one-time startup hydration from `partitioned-crawls.sqlite`
@@ -726,9 +727,6 @@ struct State {
     /// Active member-addition reconciliation task channels keyed by crawl ID
     /// (#4512).
     reconcilers: Mutex<ReconcilerTable>,
-    /// Serializes writes to `partitioned-crawls.sqlite` so concurrent map
-    /// updates never persist a lower epoch after a higher epoch (#4501).
-    store_write_lock: Arc<Mutex<()>>,
     /// Per-`State` monotonic nonce mixed with `EngineContext::draw_u64()` to
     /// mint unique per-attempt `start_token` values even within the same wall
     /// millisecond (#4426).
@@ -747,7 +745,6 @@ impl State {
             outbound_handoff_locks: Mutex::new(BTreeMap::new()),
             active_forwarders: Mutex::new(BTreeMap::new()),
             reconcilers: Mutex::new(ReconcilerTable::default()),
-            store_write_lock: Arc::new(Mutex::new(())),
             start_token_nonce: AtomicU64::new(0),
         }
     }
@@ -1836,16 +1833,16 @@ impl State {
 
     fn remember_host_handles(
         &self,
-        store_path: impl FnOnce() -> PathBuf,
+        store: Option<UserStore>,
         blocking: impl FnOnce() -> BlockingThreads,
         peer: Option<&Arc<dyn GroupPeer>>,
         run_index: impl FnOnce() -> RunIndex,
         clock: impl FnOnce() -> Clock,
         task_starter: impl FnOnce() -> TaskStarter,
-    ) -> Option<PathBuf> {
+    ) {
         let mut host = self.host.lock();
-        if host.store_path.is_none() {
-            host.store_path = Some(store_path());
+        if host.store.is_none() {
+            host.store = store;
         }
         if host.blocking.is_none() {
             host.blocking = Some(blocking());
@@ -1862,73 +1859,54 @@ impl State {
         if host.task_starter.is_none() {
             host.task_starter = Some(task_starter());
         }
-        host.store_path.clone()
     }
 
-    fn remember_store_path(&self, context: &CallContext) -> Option<PathBuf> {
+    fn remember_context(&self, context: &CallContext) {
         let peer = context.engine().group_peer();
         self.remember_host_handles(
-            || {
-                context
-                    .engine()
-                    .home()
-                    .per_major(&context.identity().product_version)
-                    .join(STORE.file())
-            },
+            context.engine().user_store(&STORE).cloned(),
             || context.engine().task_starter().blocking_threads(),
             peer.as_ref(),
             || context.engine().run_index().clone(),
             || context.engine().clock(),
             || context.engine().task_starter().clone(),
-        )
+        );
     }
 
-    fn remember_membership_context(&self, ctx: &GroupMembershipContext) {
-        let path = self.remember_host_handles(
-            || ctx.home.per_major(&ctx.product_version).join(STORE.file()),
+    fn remember_membership_context(&self, ctx: &GroupMembershipContext) -> Result<(), CallError> {
+        self.remember_host_handles(
+            None,
             || ctx.task_starter.blocking_threads(),
             Some(&ctx.peer),
             || ctx.run_index.clone(),
             || ctx.clock,
             || ctx.task_starter.clone(),
         );
-        self.hydrate_from_path_if_needed(path);
+        self.hydrate()
     }
 
-    /// Ensures `known` is hydrated from the local `partitioned-crawls.sqlite`
-    /// after a Daemon restart so guards see persisted Partitioned crawl IDs
-    /// synchronously.
-    fn hydrate_if_needed(&self, context: &CallContext) {
-        let path = self.remember_store_path(context);
-        self.hydrate_from_path_if_needed(path);
+    /// Synchronous guards need the ownership index before deciding whether
+    /// to intercept an operation. A failed read must leave startup retryable.
+    fn hydrate_if_needed(&self, context: &CallContext) -> Result<(), CallError> {
+        self.remember_context(context);
+        self.hydrate()
     }
 
-    fn hydrate_from_path_if_needed(&self, path: Option<PathBuf>) {
+    fn hydrate(&self) -> Result<(), CallError> {
         let mut hydrated = self.hydrated.lock();
         if *hydrated {
-            return;
+            return Ok(());
+        }
+        let Some(store) = self.host.lock().store.clone() else {
+            return Ok(());
+        };
+        let records =
+            store::load_for_guard(&store, MAX_KNOWN_CRAWLS).map_err(|error| store_error(&error))?;
+        for record in records {
+            self.cache_record(record);
         }
         *hydrated = true;
-        let Some(path) = path else {
-            return;
-        };
-        if !path.exists() {
-            return;
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the Partitioned crawl store opens a one-off read-only connection to hydrate at startup (ADR 0138)"
-        )]
-        if let Ok(conn) = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            && let Ok(mut stmt) = conn.prepare("SELECT record_json FROM partitioned_crawls")
-            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
-        {
-            for raw in rows.flatten() {
-                if let Ok(record) = serde_json::from_str::<PartitionedCrawlRecord>(&raw) {
-                    let _ = self.cache_record(record);
-                }
-            }
-        }
+        Ok(())
     }
 
     fn get_known(&self, crawl_id: &RunId) -> Option<PartitionedCrawlRecord> {
@@ -1945,115 +1923,43 @@ impl State {
             .map(|record| (record, *idx))
     }
 
-    async fn persist_record_async(&self, record: PartitionedCrawlRecord) {
-        let path = self.host.lock().store_path.clone();
-        let Some(path) = path else {
-            return;
+    async fn persist_record(&self, crawl_id: &RunId) -> Result<(), CallError> {
+        let Some(store) = self.host.lock().store.clone() else {
+            return Ok(());
         };
-        let write_lock = Arc::clone(&self.store_write_lock);
         let registry = Arc::clone(&self.registry);
-        self.run_blocking(move || {
-            let _guard = write_lock.lock();
-            let latest = registry
-                .read()
-                .known
-                .get(&record.crawl_id)
-                .cloned()
-                .filter(|known| known.map.map_epoch >= record.map.map_epoch)
-                .unwrap_or(record);
-            if let Ok(mut conn) = Connection::open(&path) {
-                let _ = conn.busy_timeout(Duration::from_secs(5));
-                for stmt in store::STORE_STATEMENTS {
-                    let _ = conn.execute_batch(stmt);
-                }
-                if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                    let persisted_epoch = tx
-                        .prepare_cached(
-                            "SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1",
-                        )
-                        .ok()
-                        .and_then(|mut stmt| {
-                            stmt.query_row([latest.crawl_id.as_str()], |row| {
-                                row.get::<_, String>(0)
-                            })
-                            .optional()
-                            .ok()
-                            .flatten()
-                        })
-                        .and_then(|json| serde_json::from_str::<PartitionedCrawlRecord>(&json).ok())
-                        .map(|existing| existing.map.map_epoch);
-                    if persisted_epoch.is_none_or(|epoch| latest.map.map_epoch >= epoch) {
-                        let record_json = serde_json::to_string(&latest)
-                            .expect("invariant: PartitionedCrawlRecord encodes");
-                        if let Ok(mut stmt) = tx.prepare_cached(
-                            "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
-                             VALUES (?1, ?2, ?3)
-                             ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
-                        ) {
-                            let _ = stmt.execute((
-                                latest.crawl_id.as_str(),
-                                record_json,
-                                latest.created_at,
-                            ));
-                        }
-                    }
-                    let _ = tx.commit();
-                }
-            }
-        })
-        .await;
+        let id = crawl_id.clone();
+        store::save_current(&store, move || registry.read().known.get(&id).cloned())
+            .await
+            .map_err(|error| store_error(&error))
     }
 
-    async fn delete_record_async(&self, crawl_id: RunId, guard: Option<FailedStartGuard>) {
-        let path = self.host.lock().store_path.clone();
-        let Some(path) = path else {
-            return;
+    async fn unregister(
+        self: &Arc<Self>,
+        crawl_id: &RunId,
+        guard: Option<&FailedStartGuard>,
+    ) -> Result<bool, CallError> {
+        let Some(store) = self.host.lock().store.clone() else {
+            return Ok(self.remove_crawl_metadata(crawl_id, guard));
         };
-        let write_lock = Arc::clone(&self.store_write_lock);
-        let registry = Arc::clone(&self.registry);
-        self.run_blocking(move || {
-            let _guard = write_lock.lock();
-            if let Some(ref failed_guard) = guard
-                && let Some(known) = registry.read().known.get(&crawl_id)
-                && !known.matches_failed_start(failed_guard)
-            {
-                return;
-            }
-            if !path.exists() {
-                return;
-            }
-            if let Ok(mut conn) = Connection::open(&path) {
-                let _ = conn.busy_timeout(Duration::from_secs(5));
-                if let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) {
-                    let should_delete = match guard.as_ref() {
-                        None => true,
-                        Some(failed_guard) => tx
-                            .prepare_cached(
-                                "SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1",
-                            )
-                            .ok()
-                            .and_then(|mut stmt| {
-                                stmt.query_row([crawl_id.as_str()], |row| row.get::<_, String>(0))
-                                    .optional()
-                                    .ok()
-                                    .flatten()
-                            })
-                            .and_then(|json| {
-                                serde_json::from_str::<PartitionedCrawlRecord>(&json).ok()
-                            })
-                            .is_some_and(|existing| existing.matches_failed_start(failed_guard)),
-                    };
-                    if should_delete
-                        && let Ok(mut stmt) =
-                            tx.prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")
-                    {
-                        let _ = stmt.execute([crawl_id.as_str()]);
-                    }
-                    let _ = tx.commit();
-                }
+        if let Some(guard) = guard
+            && !self
+                .get_known(crawl_id)
+                .is_some_and(|known| known.matches_failed_start(guard))
+        {
+            return Ok(false);
+        }
+        let state = Arc::clone(self);
+        let id = crawl_id.clone();
+        let expected = guard.cloned();
+        store::remove_record(&store, crawl_id, guard, move |result| match result {
+            store::Removal::Changed => false,
+            store::Removal::Deleted | store::Removal::Missing => {
+                state.remove_crawl_metadata(&id, expected.as_ref())
             }
         })
-        .await;
+        .await
+        .map_err(|error| store_error(&error))
     }
 
     fn attach_forwarder(
@@ -2599,9 +2505,9 @@ impl State {
     fn per_major(&self) -> Option<PathBuf> {
         self.host
             .lock()
-            .store_path
+            .store
             .as_ref()
-            .and_then(|path| path.parent())
+            .and_then(|store| store.path().parent())
             .map(Path::to_path_buf)
     }
 
@@ -2667,12 +2573,19 @@ impl State {
     }
 }
 
+fn store_error(error: &UserStoreError) -> CallError {
+    CallError::protocol(ProtocolFailure::InternalError, error.to_string())
+}
+
 fn register_resume_context_observer(state: &Arc<State>) {
     let resume_state = Arc::clone(state);
     state
         .runtime
         .on_call_context(Arc::new(move |run_id, context| {
-            resume_state.hydrate_if_needed(context);
+            if let Err(error) = resume_state.hydrate_if_needed(context) {
+                tracing::error!(%error, "could not restore Partition ownership");
+                return;
+            }
             if let Some((record, partition_idx)) = resume_state.partition_of(run_id)
                 && let Some(peer) = context.engine().group_peer()
             {
@@ -2788,7 +2701,9 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
 
 fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
     Arc::new(move |_op, _params, typed, context| {
-        crawl_start_state.hydrate_if_needed(context);
+        if let Err(error) = crawl_start_state.hydrate_if_needed(context) {
+            return Some(Box::pin(async move { Err(error) }));
+        }
         let mut params = typed.get::<CrawlStartParams>()?.clone();
         let expect_prepared_marker = params
             .settings
@@ -2856,7 +2771,9 @@ fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
 
 fn build_run_ops_guard(run_ops_state: Arc<State>) -> Guard {
     Arc::new(move |op, _params, typed, context| {
-        run_ops_state.hydrate_if_needed(context);
+        if let Err(error) = run_ops_state.hydrate_if_needed(context) {
+            return Some(Box::pin(async move { Err(error) }));
+        }
 
         // On `run.resume` for an individual Partition Run, cache any explicit
         // `domain_keys` / `durability` overrides from `RunResumeParams` and let
@@ -3011,9 +2928,10 @@ impl PeerExtensionHandler for RegisterHandler {
                         format!("invalid `partition.register` payload: {error}"),
                     )
                 })?;
+            state.hydrate()?;
             let local_member = state.peer().map(|peer| peer.member_name().to_owned());
             let merged = state.cache_fresh_registration(record, local_member.as_deref());
-            state.persist_record_async(merged).await;
+            state.persist_record(&merged.crawl_id).await?;
             Ok(json!({ "ok": true }))
         })
     }
@@ -3038,10 +2956,8 @@ impl PeerExtensionHandler for UnregisterHandler {
             })?;
             let guard =
                 FailedStartGuard::from_wire(req.expected_created_at, req.expected_start_token);
-            let removed = state.remove_crawl_metadata(&req.crawl_id, guard.as_ref());
-            if removed {
-                state.delete_record_async(req.crawl_id, guard).await;
-            }
+            state.hydrate()?;
+            let removed = state.unregister(&req.crawl_id, guard.as_ref()).await?;
             Ok(json!({ "ok": true, "removed": removed }))
         })
     }
@@ -3187,6 +3103,7 @@ impl PeerExtensionHandler for ForwardLinksHandler {
                     "forwarded link batch must carry a positive `sender_run_epoch`",
                 ));
             }
+            state.hydrate()?;
             let current_record = state.get_known(&req.partitioned_crawl_id);
             let current_map_epoch = current_record
                 .as_ref()
@@ -3284,7 +3201,7 @@ async fn start_prepared_partition(
     params: CrawlStartParams,
     context: CallContext,
 ) -> Result<RunStarted, CallError> {
-    state.remember_store_path(&context);
+    state.remember_context(&context);
     let resolved_settings = open_settings_for_check(&params, &context).await?;
     let domain_keys = Arc::new(DomainKeys::of(resolved_settings.resolved()));
     let durability = ForwardDurabilityPolicy::from_resolved(resolved_settings.resolved());
@@ -3381,7 +3298,7 @@ async fn start_partitioned_crawl(
     params: CrawlStartParams,
     context: CallContext,
 ) -> Result<CrawlStarted, CallError> {
-    state.remember_store_path(&context);
+    state.remember_context(&context);
     let requested_run_id = run_id(params.run_id.as_deref())?;
     if let Some(Some(millis)) = params.timeout {
         let _ = Deadline::argument(&TIMEOUT_RUN, millis)?;
@@ -3493,7 +3410,7 @@ async fn start_partitioned_crawl(
     reason = "cohesively groups register + launch + failed-start rollback inputs from start_partitioned_crawl"
 )]
 async fn register_and_launch_partitioned_crawl(
-    state: &State,
+    state: &Arc<State>,
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     map: &PartitionMap,
@@ -3515,9 +3432,9 @@ async fn register_and_launch_partitioned_crawl(
         departed: Vec::new(),
         incomplete_forwards: Vec::new(),
     };
-    if let Err(error) = register_partitioned_record(state, peer, &record, context).await {
+    if let Err(error) = register_partitioned_record(state, peer, &record).await {
         if !existed_before {
-            unregister_failed_start(state, peer, &record, context).await;
+            unregister_failed_start(state, peer, &record).await;
         }
         return Err(error);
     }
@@ -3527,7 +3444,7 @@ async fn register_and_launch_partitioned_crawl(
         Ok(started) => Ok(started),
         Err(error) => {
             if !existed_before {
-                unregister_failed_start(state, peer, &record, context).await;
+                unregister_failed_start(state, peer, &record).await;
             }
             Err(error)
         }
@@ -3636,12 +3553,9 @@ async fn register_partitioned_record(
     state: &State,
     peer: &Arc<dyn GroupPeer>,
     record: &PartitionedCrawlRecord,
-    context: &CallContext,
 ) -> Result<(), CallError> {
     let merged = state.cache_fresh_registration(record.clone(), Some(peer.member_name()));
-    if let Some(user_store) = context.engine().user_store(&STORE) {
-        let _ = store::save_record(user_store, merged.clone()).await;
-    }
+    state.persist_record(&merged.crawl_id).await?;
     let record_json =
         serde_json::to_value(&merged).expect("invariant: PartitionedCrawlRecord encodes");
     let _ = peer
@@ -3667,21 +3581,17 @@ async fn register_partitioned_record(
 }
 
 async fn unregister_failed_start(
-    state: &State,
+    state: &Arc<State>,
     peer: &Arc<dyn GroupPeer>,
     record: &PartitionedCrawlRecord,
-    context: &CallContext,
 ) {
     let guard = FailedStartGuard::for_record(record);
-    if !state.remove_crawl_metadata(&record.crawl_id, Some(&guard)) {
-        return;
-    }
-    if let Some(user_store) = context.engine().user_store(&STORE) {
-        let _ = store::delete_record_if_unmodified(user_store, &record.crawl_id, &guard).await;
-    } else {
-        state
-            .delete_record_async(record.crawl_id.clone(), Some(guard))
-            .await;
+    match state.unregister(&record.crawl_id, Some(&guard)).await {
+        Ok(false) => return,
+        Ok(true) => {}
+        Err(error) => {
+            tracing::warn!(%error, "failed to remove the local Partitioned crawl registration");
+        }
     }
     let payload = serde_json::to_value(UnregisterCrawlRequest {
         crawl_id: record.crawl_id.clone(),
@@ -4655,7 +4565,7 @@ mod tests {
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
 
-    use super::try_join_all_slots;
+    use super::{STORE, UserStore, try_join_all_slots};
 
     type SlotFuture = Pin<Box<dyn Future<Output = Result<u32, &'static str>>>>;
 
@@ -4933,8 +4843,13 @@ mod tests {
             None,
             Arc::clone(&owner),
         );
-        let _ = state.remember_host_handles(
-            || env.home().join("0.1").join("partitioned-crawls.sqlite"),
+        state.remember_host_handles(
+            Some(UserStore::open(
+                env.home().join("0.1").join(STORE.file()),
+                &STORE,
+                None,
+                Arc::clone(&owner),
+            )),
             || owner.blocking_threads(),
             Some(&peer),
             || run_index,
@@ -5382,8 +5297,8 @@ mod tests {
             Arc::clone(&owner),
         );
         let state = Arc::new(State::new(CrawlRuntime::default()));
-        let _ = state.remember_host_handles(
-            || store_path.clone(),
+        state.remember_host_handles(
+            Some(user_store.clone()),
             || owner.blocking_threads(),
             None,
             || run_index,
@@ -6218,8 +6133,13 @@ mod tests {
             None,
             Arc::clone(&owner),
         );
-        let _ = state.remember_host_handles(
-            || env.home().join("0.1").join(STORE.file()),
+        state.remember_host_handles(
+            Some(UserStore::open(
+                env.home().join("0.1").join(STORE.file()),
+                &STORE,
+                None,
+                Arc::clone(&owner),
+            )),
             || owner.blocking_threads(),
             None,
             || run_index,

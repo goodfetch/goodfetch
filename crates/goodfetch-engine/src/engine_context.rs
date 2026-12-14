@@ -154,6 +154,10 @@ pub struct GroupMembershipContext {
 /// Contribution callback invoked when Daemon group membership changes or when a
 /// Group member drains for removal (ADRs 0054, 0055 and 0087).
 pub trait GroupMembershipHook: Send + Sync {
+    /// Bind contributed stores before any peer message or operation can
+    /// arrive. Retain only the store handles, never the engine context.
+    fn bind_stores(&self, engine: &EngineContext);
+
     /// Called on the Lead Daemon after a new Group member joins the group.
     fn on_member_added(
         &self,

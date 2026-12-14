@@ -118,14 +118,18 @@ impl<F: StoreFile> KeptStore<F> {
     {
         let (file, reader) = (Arc::clone(&self.file), Arc::clone(&self.reader));
         self.writer
-            .blocking(move || {
-                let mut kept = reader.lock();
-                match missing {
-                    Some(missing) if kept.is_none() && !file.exists() => Ok(missing),
-                    _ => on(&*file, &mut kept, F::open_read, work),
-                }
-            })
+            .blocking(move || read_kept(&*file, &reader, missing, work))
             .await
+    }
+
+    /// Reads on the caller's thread when a synchronous guard needs the
+    /// answer before dispatch. Shares the ordinary reader and format check.
+    pub(crate) fn read_for_guard<T>(
+        &self,
+        missing: T,
+        work: impl FnOnce(&F, &Connection) -> Result<T, F::Error>,
+    ) -> Result<T, F::Error> {
+        read_kept(&*self.file, &self.reader, Some(missing), work)
     }
 
     /// Runs `work` on the writer's connection, the file opened, and
@@ -151,6 +155,19 @@ impl<F: StoreFile> KeptStore<F> {
             })
             .await;
         answer.map_err(|stopped| self.file.stopped(&stopped))?
+    }
+}
+
+fn read_kept<F: StoreFile, T>(
+    file: &F,
+    reader: &Mutex<Kept>,
+    missing: Option<T>,
+    work: impl FnOnce(&F, &Connection) -> Result<T, F::Error>,
+) -> Result<T, F::Error> {
+    let mut kept = reader.lock();
+    match missing {
+        Some(missing) if kept.is_none() && !file.exists() => Ok(missing),
+        _ => on(file, &mut kept, F::open_read, work),
     }
 }
 

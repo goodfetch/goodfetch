@@ -1151,6 +1151,9 @@ impl Engine {
                 secrets.with_configured(*provider, Arc::clone(factory))
             });
         self.driver_slot.fill(&secrets);
+        for hook in self.group_membership_hooks.iter() {
+            hook.bind_stores(&context);
+        }
         if let Some(peer) = &self.initial_group_peer {
             context.set_group_peer(Some(Arc::clone(peer)));
         }

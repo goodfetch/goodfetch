@@ -185,6 +185,23 @@ impl UserStore {
             .await
     }
 
+    /// Reads on the caller's thread for a synchronous operation guard
+    /// that must resolve ownership before dispatch. This blocks during
+    /// initialization. Async callers should use [`Self::read`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read`].
+    pub fn read_for_guard<T>(
+        &self,
+        missing: T,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, UserStoreError> {
+        self.store.read_for_guard(missing, |file, connection| {
+            work(connection).map_err(|error| file.failed(&error))
+        })
+    }
+
     /// Runs `work` in one `IMMEDIATE` transaction on the writer's
     /// connection, the file and its tables made when they are not there,
     /// and answers what it returned once it committed. A `work` that fails
@@ -198,9 +215,27 @@ impl UserStore {
         T: Send + 'static,
         W: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
     {
+        self.write_then(work, std::convert::identity).await
+    }
+
+    /// Like [`Self::write`], then updates in-memory state on the writer
+    /// after commit and before the next job, even if the caller stopped
+    /// waiting. The callback must not wait on another writer job.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write`]. A failed transaction skips the callback.
+    pub async fn write_then<T, U, W, C>(&self, work: W, committed: C) -> Result<U, UserStoreError>
+    where
+        U: Send + 'static,
+        W: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+        C: FnOnce(T) -> U + Send + 'static,
+    {
         self.store
             .write(None, move |file, connection| {
-                sqlite_store::immediate(connection, work).map_err(|error| file.failed(&error))
+                sqlite_store::immediate(connection, work)
+                    .map(committed)
+                    .map_err(|error| file.failed(&error))
             })
             .await
     }
@@ -227,7 +262,7 @@ impl StoreFile for UserStoreFile {
     /// counts it there, so that opening it reports that error.
     fn exists(&self) -> bool {
         match self.vfs.as_deref() {
-            None => self.path.exists(),
+            None => self.path.try_exists().unwrap_or(true),
             Some(vfs) => !matches!(
                 File::new(&self.path, Some(vfs)).connect_existing(Access::ReadOnly),
                 Ok(None)

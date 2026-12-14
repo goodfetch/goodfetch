@@ -23,6 +23,7 @@ use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::secrets::Keychain;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport::{self, Network};
+use goodfetch_engine::user_store::UserStore;
 use goodfetch_engine::{
     CallError, Channel, Composition, Dependencies, Engine, GroupMembershipContext,
     GroupMembershipHook as _, GroupPeer, Identity, PeerExtensionHandler, RunIndex,
@@ -54,7 +55,7 @@ use crate::handoff::{
     ResolveForwardOwnerRequest, ResolveForwardOwnerResponse,
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
-use crate::store::{ArchivedPartition, PartitionedCrawlRecord, STORE_STATEMENTS};
+use crate::store::{ArchivedPartition, PartitionedCrawlRecord};
 use crate::sync::Mutex;
 
 type ExtFn = Box<dyn Fn(&str, &Value) -> Result<Value, CallError> + Send + Sync>;
@@ -757,37 +758,225 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
     .await;
 }
 
-/// Regression for HIGH #3 (Disprove #5): `persist_record_async` MUST re-read
-/// `latest` from `registry` AFTER acquiring `store_write_lock` and guard the
-/// SQLite write by persisted `map_epoch` in a `BEGIN IMMEDIATE` transaction so
-/// an earlier blocking task can NEVER overwrite a newer `map_epoch` on disk.
+fn inline_store(env: &TestEnv) -> (Arc<TaskOwner>, UserStore) {
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let path = env.folder().join(crate::store::STORE.file());
+    let store = UserStore::open(path, &crate::store::STORE, None, Arc::clone(&owner));
+    (owner, store)
+}
+
+fn registered_crawl(state: &State, name: &str) -> PartitionedCrawlRecord {
+    let id = RunId::parse(name).unwrap();
+    let map = PartitionMap::new(
+        1,
+        vec![PartitionSlot {
+            partition: 0,
+            member: "lead".to_owned(),
+            run_id: RunId::parse(&format!("{name}-p0")).unwrap(),
+            peer_address: "lead:9671".to_owned(),
+        }],
+    );
+    state.apply_published_map(&id, map).unwrap();
+    state.get_known(&id).unwrap()
+}
+
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "verifies lock-scoped re-read and SQLite map_epoch monotonicity under overlapping persist_record_async calls"
-)]
+async fn unregister_does_not_forget_a_crawl_when_the_persisted_attempt_changed() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.host.lock().store = Some(store.clone());
+    let mut record = registered_crawl(&state, "attempt");
+    let guard = crate::store::FailedStartGuard::for_record(&record);
+    record.start_token = Some("other".to_owned());
+    crate::store::save_record(&store, record.clone())
+        .await
+        .unwrap();
+
+    assert!(
+        !state
+            .unregister(&record.crawl_id, Some(&guard))
+            .await
+            .unwrap()
+    );
+    assert!(state.get_known(&record.crawl_id).is_some());
+    assert_eq!(
+        crate::store::load_record(&store, &record.crawl_id)
+            .await
+            .unwrap(),
+        Some(record)
+    );
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_unregister_cannot_be_undone_by_an_older_save() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.host.lock().store = Some(store.clone());
+    let record = registered_crawl(&state, "cancelled");
+    crate::store::save_record(&store, record.clone())
+        .await
+        .unwrap();
+    // Drop the reply after enqueueing. The writer still runs both jobs in order.
+    tokio::select! {
+        biased;
+        result = state.unregister(&record.crawl_id, None) => panic!("expected queued delete, got {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(state.persist_record(&record.crawl_id).await.is_err());
+    assert_eq!(
+        crate::store::load_record(&store, &record.crawl_id)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(state.get_known(&record.crawl_id).is_none());
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn unreadable_crawl_state_is_retried_after_repair() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    store
+        .write(|db| db.execute_batch("INSERT INTO partitioned_crawls VALUES ('damaged', '{', 1)"))
+        .await
+        .unwrap();
+    let state = State::new(CrawlRuntime::default());
+    state.host.lock().store = Some(store.clone());
+    assert!(state.hydrate().is_err());
+    let repaired = registered_crawl(&State::new(CrawlRuntime::default()), "damaged");
+    crate::store::delete_record(&store, &repaired.crawl_id)
+        .await
+        .unwrap();
+    crate::store::save_record(&store, repaired.clone())
+        .await
+        .unwrap();
+    state.hydrate().unwrap();
+    assert_eq!(state.get_known(&repaired.crawl_id), Some(repaired));
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn removing_a_member_after_restart_retries_the_refused_map_write() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let mut record = registered_crawl(&State::new(CrawlRuntime::default()), "removal");
+    record.map.slots.push(PartitionSlot {
+        partition: 1,
+        member: "leaving".to_owned(),
+        run_id: RunId::parse("removal-p1").unwrap(),
+        peer_address: "leaving:9671".to_owned(),
+    });
+    let id = record.crawl_id.clone();
+    crate::store::save_record(&store, record).await.unwrap();
+    store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER refuse_update BEFORE UPDATE ON partitioned_crawls
+         BEGIN SELECT RAISE(ABORT, 'write refused'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.host.lock().store = Some(store.clone());
+    let handler = RemoveMemberMapHandler(Arc::clone(&state));
+    let remove = || {
+        handler.handle(
+            "leaving".to_owned(),
+            LeadEpoch::new(1),
+            json!({"crawl_id": id, "member": "leaving", "from_removal_drain": true}),
+        )
+    };
+    assert!(remove().await.is_err());
+    assert_eq!(state.get_known(&id).unwrap().map.map_epoch, 2);
+    store
+        .write(|db| db.execute_batch("DROP TRIGGER refuse_update"))
+        .await
+        .unwrap();
+    remove().await.unwrap();
+    let saved = crate::store::load_record(&store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.map.map_epoch, 2);
+    assert_eq!(saved.map.slots.len(), 1);
+    owner.stop().await;
+}
+
+#[tokio::test]
+async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER refuse_publish BEFORE INSERT ON partitioned_crawls
+         BEGIN SELECT RAISE(ABORT, 'write refused'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.host.lock().store = Some(store.clone());
+    let crawl_id = RunId::parse("retry-publish").unwrap();
+    let map = PartitionMap::new(
+        4,
+        vec![PartitionSlot {
+            partition: 0,
+            member: "lead".to_owned(),
+            run_id: RunId::parse("retry-publish-p0").unwrap(),
+            peer_address: "lead:9671".to_owned(),
+        }],
+    );
+    let handler = super::handoff::PublishMapHandler(Arc::clone(&state));
+    let publish = || {
+        handler.handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(PublishMapRequest {
+                crawl_id: crawl_id.clone(),
+                map: map.clone(),
+                hold_incoming_domains: Vec::new(),
+                hold_incoming_from: BTreeMap::new(),
+                target_run_id: None,
+            })
+            .unwrap(),
+        )
+    };
+    assert!(
+        publish().await.is_err(),
+        "a refused write must not be acknowledged"
+    );
+    assert!(
+        crate::store::load_record(&store, &crawl_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    store
+        .write(|db| db.execute_batch("DROP TRIGGER refuse_publish"))
+        .await
+        .unwrap();
+    publish().await.unwrap();
+    let restarted = State::new(CrawlRuntime::default());
+    restarted.host.lock().store = Some(store);
+    restarted.hydrate().unwrap();
+    assert_eq!(restarted.get_known(&crawl_id).unwrap().map, map);
+    owner.stop().await;
+}
+
+/// A queued write picks up the newest fields when its turn arrives, and
+/// a stale registry in another instance cannot overwrite a newer epoch.
+#[tokio::test]
 async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
     let env = TestEnv::new();
-    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
-    let version = ProductVersion::parse("0.1.0").unwrap();
-    let store_path = env.home().join("0.1").join("partitioned-crawls.sqlite");
-    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-    let run_index = RunIndex::of(
-        env.home().join("0.1").join("run-index.sqlite"),
-        &version,
-        None,
-        Arc::clone(&owner),
-    );
-    let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::ok("lead"));
-    let state = Arc::new(State::new(CrawlRuntime::default()));
-    let _ = state.remember_host_handles(
-        || store_path.clone(),
-        || owner.blocking_threads(),
-        Some(&peer),
-        || run_index,
-        Clock::system,
-        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
-    );
+    let (owner, store) = inline_store(&env);
+    let state = State::new(CrawlRuntime::default());
+    state.host.lock().store = Some(store.clone());
 
     let crawl_id = RunId::parse("h3-epoch-crawl").unwrap();
     let slot = |partition, member: &str, suffix: &str| PartitionSlot {
@@ -813,15 +1002,13 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
     };
     state.cache_record(record_e3.clone());
 
-    let write_guard = state.store_write_lock.lock();
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let state_a = Arc::clone(&state);
-    let record_a = record_e3.clone();
-    owner.spawn(async move {
-        state_a.persist_record_async(record_a).await;
-        let _ = done_tx.send(());
-    });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Poll up to enqueueing without letting the inline writer take its turn.
+    let mut queued = std::pin::pin!(state.persist_record(&crawl_id));
+    tokio::select! {
+        biased;
+        result = &mut queued => panic!("write ran before yielding: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
 
     let mut map_e4 = PartitionMap::new(4, vec![slot_0, slot_1, slot_2.clone()]);
     map_e4
@@ -847,64 +1034,24 @@ async fn persist_record_async_never_clobbers_newer_epoch_on_disk() {
         incomplete_forwards: Vec::new(),
     };
     state.cache_record(record_e4.clone());
-    {
-        let conn = Connection::open(&store_path).unwrap();
-        for stmt in STORE_STATEMENTS {
-            conn.execute_batch(stmt).unwrap();
-        }
-        let json_e4 = serde_json::to_string(&record_e4).unwrap();
-        conn.execute(
-            "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
-            (crawl_id.as_str(), json_e4, record_e4.created_at),
-        )
+    queued.await.unwrap();
+    let persisted = crate::store::load_record(&store, &crawl_id)
+        .await
+        .unwrap()
         .unwrap();
-    }
-    drop(write_guard);
-    done_rx.await.unwrap();
-
-    let read_persisted = || -> PartitionedCrawlRecord {
-        let conn = Connection::open(&store_path).unwrap();
-        let raw: String = conn
-            .query_row(
-                "SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1",
-                [crawl_id.as_str()],
-                |row| row.get(0),
-            )
-            .unwrap();
-        serde_json::from_str(&raw).unwrap()
-    };
-    let persisted = read_persisted();
-    assert_eq!(
-        persisted.map.map_epoch, 4,
-        "delayed epoch-3 persist task must NEVER overwrite epoch 4 on disk"
-    );
+    assert_eq!(persisted, record_e4);
     assert!(persisted.map.slot(slot_2.partition).is_some());
     assert_eq!(persisted.departed.len(), 1);
 
-    let fresh_state = Arc::new(State::new(CrawlRuntime::default()));
-    let run_index_2 = RunIndex::of(
-        env.home().join("0.1").join("run-index.sqlite"),
-        &version,
-        None,
-        Arc::clone(&owner),
-    );
-    let _ = fresh_state.remember_host_handles(
-        || store_path.clone(),
-        || owner.blocking_threads(),
-        Some(&peer),
-        || run_index_2,
-        Clock::system,
-        || goodfetch_engine::tasks::TaskStarter::clone(&owner),
-    );
-    fresh_state.persist_record_async(record_e3).await;
+    let fresh_state = State::new(CrawlRuntime::default());
+    fresh_state.host.lock().store = Some(store.clone());
+    fresh_state.cache_record(record_e3);
+    fresh_state.persist_record(&crawl_id).await.unwrap();
     assert_eq!(
-        read_persisted().map.map_epoch,
-        4,
+        crate::store::load_record(&store, &crawl_id).await.unwrap(),
+        Some(record_e4),
         "SQLite BEGIN IMMEDIATE epoch guard must refuse regressing persisted epoch 4 to 3"
     );
-
     owner.stop().await;
 }
 
@@ -1673,7 +1820,12 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
         Arc::clone(&owner),
     );
     state.remember_host_handles(
-        || env.folder().join("partitioned-crawls.sqlite"),
+        Some(UserStore::open(
+            env.folder().join("partitioned-crawls.sqlite"),
+            &crate::store::STORE,
+            None,
+            Arc::clone(&owner),
+        )),
         || owner.blocking_threads(),
         Some(&peer),
         || run_index.clone(),
@@ -2000,7 +2152,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         run_index: run_index.clone(),
         clock,
     };
-    state.remember_membership_context(&ctx);
+    state.remember_membership_context(&ctx).unwrap();
     state.cache_record(PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
         map: map_e2,

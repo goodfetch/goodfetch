@@ -344,7 +344,46 @@ pub fn read_partition_limit_scopes(connection: &Connection) -> rusqlite::Result<
         .collect())
 }
 
-/// Persists `record` into the Lead Daemon's `partitioned-crawls` user store.
+fn decode_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PartitionedCrawlRecord> {
+    let json: String = row.get(0)?;
+    serde_json::from_str(&json).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
+fn read_record(
+    connection: &Connection,
+    key: &str,
+) -> rusqlite::Result<Option<PartitionedCrawlRecord>> {
+    connection
+        .prepare_cached("SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1")?
+        .query_row([key], decode_record)
+        .optional()
+}
+
+/// Stage the newest entries for the ownership guards, bounded like the
+/// registry. Decode every row, including older ones, before changing memory.
+pub(crate) fn load_for_guard(
+    store: &UserStore,
+    limit: usize,
+) -> Result<Vec<PartitionedCrawlRecord>, UserStoreError> {
+    store.read_for_guard(Vec::new(), |connection| {
+        let mut newest = BTreeMap::new();
+        let mut rows = connection.prepare_cached("SELECT record_json FROM partitioned_crawls")?;
+        for record in rows.query_map([], decode_record)? {
+            let record = record?;
+            newest.insert((record.created_at, record.crawl_id.clone()), record);
+            if newest.len() > limit {
+                newest.pop_first();
+            }
+        }
+        Ok(newest.into_values().collect())
+    })
+}
+
+/// Persists `record` unless the store already has a newer Partition map.
+/// The writer checks the epoch in the same immediate transaction as the save.
+/// Updates within one epoch may add domains and archived outputs.
 ///
 /// # Errors
 ///
@@ -358,19 +397,33 @@ pub async fn save_record(
     store: &UserStore,
     record: PartitionedCrawlRecord,
 ) -> Result<(), UserStoreError> {
-    let crawl_id = record.crawl_id.as_str().to_owned();
-    let record_json =
-        serde_json::to_string(&record).expect("invariant: PartitionedCrawlRecord encodes as JSON");
-    let created_at = record.created_at;
+    save_current(store, move || Some(record)).await
+}
+
+/// Select the latest same-epoch fields on the writer, after any earlier
+/// delete has also removed the record from memory.
+pub(crate) async fn save_current(
+    store: &UserStore,
+    current: impl FnOnce() -> Option<PartitionedCrawlRecord> + Send + 'static,
+) -> Result<(), UserStoreError> {
     store
         .write(move |connection| {
+            let record = current().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let crawl_id = record.crawl_id.as_str();
+            if let Some(existing) = read_record(connection, crawl_id)?
+                && (existing.map.map_epoch > record.map.map_epoch || existing == record)
+            {
+                return Ok(());
+            }
+            let record_json = serde_json::to_string(&record)
+                .expect("invariant: PartitionedCrawlRecord encodes as JSON");
             connection
                 .prepare_cached(
                     "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
                      VALUES (?1, ?2, ?3)
                      ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
                 )?
-                .execute((crawl_id, record_json, created_at))?;
+                .execute((crawl_id, record_json, record.created_at))?;
             Ok(())
         })
         .await
@@ -391,24 +444,7 @@ pub async fn load_record(
 ) -> Result<Option<PartitionedCrawlRecord>, UserStoreError> {
     let key = crawl_id.as_str().to_owned();
     store
-        .read(None, move |connection| {
-            let row: Option<String> = connection
-                .prepare_cached("SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1")?
-                .query_row([key], |row| row.get(0))
-                .optional()?;
-            let Some(record_json) = row else {
-                return Ok(None);
-            };
-            let record: PartitionedCrawlRecord =
-                serde_json::from_str(&record_json).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?;
-            Ok(Some(record))
-        })
+        .read(None, move |connection| read_record(connection, &key))
         .await
 }
 
@@ -425,15 +461,7 @@ pub async fn load_record(
 /// Dropping the future stops waiting for confirmation; a delete already queued
 /// on the store actor may still commit.
 pub async fn delete_record(store: &UserStore, crawl_id: &RunId) -> Result<(), UserStoreError> {
-    let key = crawl_id.as_str().to_owned();
-    store
-        .write(move |connection| {
-            connection
-                .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
-                .execute([key])?;
-            Ok(())
-        })
-        .await
+    remove_record(store, crawl_id, None, |_| ()).await
 }
 
 /// Deletes a Partitioned crawl record by `crawl_id` from the Lead Daemon's
@@ -457,33 +485,50 @@ pub async fn delete_record_if_unmodified(
     crawl_id: &RunId,
     guard: &FailedStartGuard,
 ) -> Result<bool, UserStoreError> {
+    remove_record(store, crawl_id, Some(guard), |result| {
+        matches!(result, Removal::Deleted)
+    })
+    .await
+}
+
+pub(crate) enum Removal {
+    Missing,
+    Changed,
+    Deleted,
+}
+
+/// After the transaction, reconcile the in-memory registration on this
+/// writer before another job can save it again.
+pub(crate) async fn remove_record<T: Send + 'static>(
+    store: &UserStore,
+    crawl_id: &RunId,
+    guard: Option<&FailedStartGuard>,
+    committed: impl FnOnce(Removal) -> T + Send + 'static,
+) -> Result<T, UserStoreError> {
     let key = crawl_id.as_str().to_owned();
-    let guard = guard.clone();
+    let guard = guard.cloned();
     store
-        .write(move |connection| {
-            let row: Option<String> = connection
-                .prepare_cached("SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1")?
-                .query_row([key.as_str()], |row| row.get(0))
-                .optional()?;
-            let Some(record_json) = row else {
-                return Ok(false);
-            };
-            let existing: PartitionedCrawlRecord =
-                serde_json::from_str(&record_json).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?;
-            if !existing.matches_failed_start(&guard) {
-                return Ok(false);
-            }
-            let deleted = connection
-                .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
-                .execute([key.as_str()])?;
-            Ok(deleted > 0)
-        })
+        .write_then(
+            move |connection| {
+                if let Some(guard) = guard {
+                    let Some(existing) = read_record(connection, &key)? else {
+                        return Ok(Removal::Missing);
+                    };
+                    if !existing.matches_failed_start(&guard) {
+                        return Ok(Removal::Changed);
+                    }
+                }
+                let deleted = connection
+                    .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
+                    .execute([key])?;
+                Ok(if deleted > 0 {
+                    Removal::Deleted
+                } else {
+                    Removal::Missing
+                })
+            },
+            committed,
+        )
         .await
 }
 
@@ -613,9 +658,13 @@ mod tests {
                 .await
                 .unwrap()
         );
+        // A delayed save from before the rebalance cannot make this crawl
+        // eligible for failed-start cleanup again.
+        save_record(&store, record.clone()).await.unwrap();
         assert_eq!(load_record(&store, &crawl_id).await.unwrap(), Some(epoch2));
 
         // Exact unmodified epoch-1 match deletes the row and returns true; repeat returns false.
+        delete_record(&store, &crawl_id).await.unwrap();
         save_record(&store, record.clone()).await.unwrap();
         assert!(
             delete_record_if_unmodified(&store, &crawl_id, &FailedStartGuard::for_record(&record))

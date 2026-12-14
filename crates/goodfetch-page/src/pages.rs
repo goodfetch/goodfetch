@@ -2180,9 +2180,7 @@ impl Pages {
         let navigator = Navigator {
             acting_for_model: context.surface().acts_for_model(),
             recipe_run: page.run.identity.is_recipe_run(),
-            // No engine serves accounts before area 12's: a person's own
-            // engine serves the program's own code alone (`engine_context::CALLER`).
-            accounts: false,
+            accounts: context.serves_accounts(),
         };
         let request_reservation =
             admit_navigation(&page, destination, navigator, charge, context).await?;

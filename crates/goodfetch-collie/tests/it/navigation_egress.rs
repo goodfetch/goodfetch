@@ -30,13 +30,15 @@ use std::time::{Duration, Instant};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_test_support::{
-    Answer, BROWSERS_PATH_VARIABLE, Outcome, ProvingGround, Refusal, Route, Runner, SsrfCase,
-    SsrfTable, TestEnv, browser_cache,
+    Answer, BROWSERS_PATH_VARIABLE, Outcome, ProvingGround, Refusal, Route, Runner, RuntimeFile,
+    SsrfCase, SsrfTable, TestEnv, browser_cache, cli,
 };
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 
 use crate::COLLIE;
+use crate::daemon::{StopsTheDaemon, runtime_file};
+use crate::daemon_client;
 use crate::egress_relay::provenance;
 use crate::page::{BROWSER_DEADLINE, opened};
 use goodfetch_test_client::{Attached, Hello};
@@ -933,6 +935,143 @@ fn a_client_acting_for_a_model_is_refused_a_file_url() {
             ),
             Ok(false)
         )
+    );
+}
+
+/// Navigates to `file` from the program's own code on a machine's Daemon whose
+/// user configuration sets `accounts.enabled = accounts`: returns
+/// `(status["accounts"], goto_answer, loaded_report)`.
+fn goto_file_on_daemon(accounts: bool) -> (Value, Value, Result<bool, Value>, String) {
+    let env = TestEnv::new();
+    env.user_configuration(&format!(
+        "daemon.idle_timeout = 60000\naccounts.enabled = {accounts}\n"
+    ));
+    let cache = browser_cache(&env).unwrap();
+    let file = local_file(&env, REPORT);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+    let started = cli(&env, COLLIE)
+        .env(BROWSERS_PATH_VARIABLE, &cache)
+        .args(["daemon", "start", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(started.exit, Some(0), "{}", started.stderr);
+    let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
+    let mut client = daemon_client(&found);
+    let status = client.call(1, "daemon.status", &json!({}));
+    let run = client.call(
+        2,
+        "run.start",
+        &json!({
+            "run_id": "daemon-files",
+            "settings": { "egress": { "allowed_domains": ["*"] } },
+        }),
+    );
+    assert!(run.get("result").is_some(), "{run}");
+    let page = opened(&client.call(3, "run.new_page", &json!({ "run_id": "daemon-files" })))
+        .page_id
+        .0;
+
+    let went = client.call(4, "page.goto", &json!({ "page_id": page, "url": file }));
+    let read = client.call(
+        5,
+        "page.formats",
+        &json!({ "page_id": page, "formats": { "markdown": true } }),
+    );
+    let loaded = match read["result"]["markdown"].as_str() {
+        Some(markdown) => Ok(markdown.contains(REPORT)),
+        None => Err(read),
+    };
+    let _ = client.call(6, "run.finish", &json!({ "run_id": "daemon-files" }));
+    drop(client);
+    (status["result"]["accounts"].clone(), went, loaded, file)
+}
+
+/// Covers: story:4-6, error:egress_refused, operation:page.goto, setting:accounts.enabled
+#[test]
+fn a_daemon_with_accounts_enabled_refuses_a_file_url_from_the_programs_own_code() {
+    let (accounts, went, loaded, file) = goto_file_on_daemon(true);
+
+    assert_eq!(
+        (accounts, error(&went), loaded),
+        (
+            json!(true),
+            (
+                json!("egress_refused"),
+                json!({ "url": file, "rule": "scheme" })
+            ),
+            Ok(false),
+        ),
+        "{went}"
+    );
+}
+
+/// Covers: story:4-6, operation:page.goto, setting:accounts.enabled
+#[test]
+fn a_daemon_with_accounts_disabled_loads_a_file_url_from_the_programs_own_code() {
+    let (accounts, went, loaded, _file) = goto_file_on_daemon(false);
+
+    assert_eq!(
+        (accounts, went.get("error"), loaded),
+        (json!(false), None, Ok(true)),
+        "{went}"
+    );
+}
+
+/// A Recipe run's page on an Attached engine is refused a `file:` URL with
+/// `egress_refused` (`rule: "scheme"`) and never loads it (ADR 0056, #2365).
+///
+/// Covers: story:4-6, error:egress_refused, operation:page.goto
+#[test]
+fn a_recipe_run_is_refused_a_file_url_on_an_attached_engine() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let file = local_file(&env, REPORT);
+    let mut engine = Attached::start_with(&env, COLLIE, BROWSER_DEADLINE, |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+    engine.send(
+        &Hello::needing(Product::Collie)
+            .surface(Surface::SdkPython)
+            .message(),
+    );
+    let _ = engine.next();
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "recipe-files",
+            "tags": ["goodfetch.recipe:local-files"],
+            "settings": { "egress": { "allowed_domains": ["*"] } },
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "recipe-files" })))
+        .page_id
+        .0;
+
+    let went = engine.ask(3, "page.goto", &json!({ "page_id": page, "url": file }));
+    let read = engine.ask(
+        4,
+        "page.formats",
+        &json!({ "page_id": page, "formats": { "markdown": true } }),
+    );
+    let loaded = match read["result"]["markdown"].as_str() {
+        Some(markdown) => Ok(markdown.contains(REPORT)),
+        None => Err(read),
+    };
+    let _ = engine.ask(5, "run.finish", &json!({ "run_id": "recipe-files" }));
+    let _ = engine.finish();
+
+    assert_eq!(
+        (error(&went), loaded),
+        (
+            (
+                json!("egress_refused"),
+                json!({ "url": file, "rule": "scheme" })
+            ),
+            Ok(false),
+        ),
+        "{went}"
     );
 }
 

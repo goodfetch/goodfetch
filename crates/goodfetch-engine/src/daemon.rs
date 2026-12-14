@@ -809,6 +809,10 @@ impl DaemonSide for ConnectionSide {
     fn live_view(&self) -> LiveView {
         self.live_view.clone()
     }
+
+    fn serves_accounts(&self) -> bool {
+        self.shared.accounts.is_some()
+    }
 }
 
 fn count(live: usize) -> u32 {

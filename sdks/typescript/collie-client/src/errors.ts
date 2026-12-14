@@ -1,8 +1,10 @@
 // The errors a Connection raises (ADR 0079): an engine's JSON-RPC error
 // turned into its code's generated class, or its group's class keeping the
-// code when the SDK does not know it; nothing in the reply is validated
-// beyond what picking the class needs (STYLE.md, SDK idioms). And the
-// other way, the JSON-RPC error a request the engine sent is answered with.
+// code when the SDK does not know it. No reply is refused for its shape
+// (STYLE.md, SDK idioms): a field every error carries is read where the
+// value has the field's shape, and stays the code's own detail otherwise.
+// And the other way, the JSON-RPC error a request the engine sent is
+// answered with.
 import { isRecord } from "./framing.ts";
 import {
   errorGroupClasses,
@@ -15,7 +17,9 @@ import {
   type ErrorGroup,
   type ErrorLimit,
 } from "./generated/errors.ts";
-import type { ModelUsage } from "./generated/types.ts";
+import type { ModelCounts, ModelUsage, UsageAmount } from "./generated/types.ts";
+import { collieWire, type CollieWireType } from "./generated/wire.ts";
+import { fromWire, toWire, type WirePath } from "./wire.ts";
 
 /** The error classes a Connection raises by code: its Product's own. */
 export type ErrorClasses = Readonly<Record<string, ErrorClass>>;
@@ -43,11 +47,67 @@ function settingLimit(value: unknown): ErrorLimit | undefined {
     : undefined;
 }
 
+/** Where the wire table holds a `ModelUsage`'s fields (ADR 0099). */
+const MODEL_USAGE: WirePath = { type: "ModelUsage" satisfies CollieWireType };
+
+/** The fields of a `ModelCounts` that are counts. */
+type CountField = {
+  [Field in keyof ModelCounts]-?: ModelCounts[Field] extends number ? Field : never;
+}[keyof ModelCounts];
+
+/** Every count of a `ModelCounts`, which the compiler keeps whole as the catalog adds one. */
+const COUNT_FIELDS: Readonly<Record<CountField, true>> = {
+  calls: true,
+  tokens: true,
+  inputTokens: true,
+  cacheReadTokens: true,
+  cacheWriteTokens: true,
+  outputTokens: true,
+  reasoningTokens: true,
+};
+
+function isUsageAmount(value: unknown): value is UsageAmount {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const { amount, currency } = value;
+  return (
+    typeof amount === "number" &&
+    (currency === undefined || currency === null || typeof currency === "string")
+  );
+}
+
+function isModelCounts(value: unknown): value is ModelCounts {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const { price } = value;
+  return (
+    Object.keys(COUNT_FIELDS).every((count) => typeof value[count] === "number") &&
+    (price === undefined || price === null || isUsageAmount(price))
+  );
+}
+
+function isModelUsage(value: unknown): value is ModelUsage {
+  if (!isRecord(value)) {
+    return false;
+  }
+  const { byModel } = value;
+  return (
+    isModelCounts(value) &&
+    (byModel === undefined ||
+      (isRecord(byModel) && Object.values(byModel).every((counts) => isModelCounts(counts))))
+  );
+}
+
+/**
+ * An error's `usage`, read through the wire table as every `ModelUsage` is
+ * (ADRs 0099 and 0101): its fields in camelCase, each Model reference as
+ * sent. A value that is no `ModelUsage` is not the field, as with `limit`.
+ */
 function modelUsage(value: unknown): ModelUsage | undefined {
-  return isRecord(value)
-    ? // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- engine messages are not validated beyond `hello`'s protocol version (STYLE.md): an error's `usage` object is a model usage.
-      (value as unknown as ModelUsage)
-    : undefined;
+  const read = fromWire(value, MODEL_USAGE, collieWire.types);
+  return isModelUsage(read) ? read : undefined;
 }
 
 /**
@@ -99,7 +159,7 @@ function dataOfFields(error: GoodfetchError): Readonly<Record<string, unknown>> 
     observed: error.observed,
     limit: error.limit,
     call_log: error.callLog.length === 0 ? undefined : error.callLog,
-    usage: error.usage,
+    usage: toWire(error.usage, MODEL_USAGE, collieWire.types),
     agent_task: error.agentTask,
   };
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined));

@@ -1210,6 +1210,17 @@ pub const PARTITIONS_EXCEED_GROUP_MEMBERS: ErrorCodeDefinition = ErrorCodeDefini
     arrived_in: ARRIVED_IN,
 };
 
+/// Ending Error when forwarded links in a Partitioned crawl could not be
+/// accepted by a live owner Partition (ADR 0054).
+pub const PARTITION_FORWARD_INCOMPLETE: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "partition_forward_incomplete",
+    description: "Forwarded links in a Partitioned crawl could not be accepted by a live owner Partition before forwarding ended. The crawl report records `completeness: incomplete` and the undelivered link count and domains in the error details.",
+    group: ErrorGroup::Unavailable,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What `partitions_exceed_group_members` details.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PartitionsExceedGroupMembersDetails {
@@ -1249,6 +1260,7 @@ pub const ENTRIES: Entries = Entries {
         STAGING_FULL,
         PARTITIONS_NEED_GROUP,
         PARTITIONS_EXCEED_GROUP_MEMBERS,
+        PARTITION_FORWARD_INCOMPLETE,
     ],
     plugin_kinds: &[],
     metrics: &[

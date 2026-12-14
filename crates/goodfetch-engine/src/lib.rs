@@ -125,7 +125,7 @@ mod settings_editor;
 pub mod signed_set;
 mod signing_key_operations;
 mod sqlite_store;
-mod sqlite_wal;
+pub mod sqlite_wal;
 pub mod staging;
 mod stored_time;
 pub mod sync;

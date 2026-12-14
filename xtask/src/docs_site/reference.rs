@@ -33,11 +33,11 @@ use goodfetch_protocol::entries::MODULES;
 use goodfetch_protocol::naming;
 use serde_json::{Value, json};
 
-use crate::codegen::SdkSignatures;
+use crate::codegen::{SdkReference, SdkSignatures};
 use crate::products::Product;
 
 use self::signatures::{
-    SchemaSummary, format_cli_signature, format_mcp_signature, format_py_signature,
+    ModelNames, SchemaSummary, format_cli_signature, format_mcp_signature, format_py_signature,
     format_rust_signature, format_ts_signature, inspect_schema, is_cli_eligible,
     is_mcp_surface_eligible, is_sdk_eligible, slug_of,
 };
@@ -52,10 +52,7 @@ pub(crate) struct ProductReference {
 
 /// Generates all reference pages, native API reference pages, and sidebar
 /// entries for `product`.
-pub(crate) fn generate(
-    product: Product,
-    generated: &BTreeMap<String, SdkSignatures>,
-) -> ProductReference {
+pub(crate) fn generate(product: Product, generated: &SdkReference) -> ProductReference {
     let key = product.key();
     let mut operations: BTreeMap<String, (ProtocolProduct, &'static Operation)> = BTreeMap::new();
     let mut settings: BTreeMap<String, (ProtocolProduct, &'static Setting)> = BTreeMap::new();
@@ -80,100 +77,108 @@ pub(crate) fn generate(
     let sdk = operations
         .values()
         .filter(|(_, op)| is_sdk_eligible(op))
-        .filter_map(|(_, op)| {
-            let signature = generated
-                .get(op.name)
-                .cloned()
-                .or_else(|| other_signatures(op))?;
+        .filter_map(|(owner, op)| {
+            let signature = generated.handles.get(op.name).cloned().or_else(|| {
+                other_signatures(op, ModelNames::Sdk(*owner, &generated.foxhound_imports))
+            })?;
             Some((op.name, signature))
         })
         .collect::<BTreeMap<_, _>>();
-    let mut files = Vec::with_capacity(4 + operations.len() + settings.len() + metrics.len());
-    files.push((
-        format!("{key}/reference/index.md"),
+    let mut pages = ReferencePages::new(
+        format!("{key}/reference/index"),
         render_index(product, operations.len(), settings.len(), metrics.len()),
-    ));
-    files.push((
-        format!("{key}/api/typescript/index.md"),
-        render_ts_api(product, &sdk),
-    ));
-    files.push((
-        format!("{key}/api/python/index.md"),
-        render_py_api(product, &sdk),
-    ));
-    files.push((
-        format!("{key}/api/cli/index.md"),
-        render_cli_api(product, &operations),
-    ));
-
-    let mut op_ids = Vec::with_capacity(operations.len());
-    for (owner, op) in operations.values() {
-        let slug = slug_of(op.name);
-        let id = format!("{key}/reference/operations/{slug}");
-        files.push((
-            format!("{id}.mdx"),
-            render_operation(product, *owner, op, sdk.get(op.name)),
-        ));
-        op_ids.push(Value::String(id));
-    }
-
-    let mut setting_ids = Vec::with_capacity(settings.len());
-    for (owner, setting) in settings.values() {
-        let slug = slug_of(setting.name);
-        let id = format!("{key}/reference/settings/{slug}");
-        files.push((format!("{id}.md"), render_setting(*owner, setting)));
-        setting_ids.push(Value::String(id));
-    }
-
-    let mut metric_ids = Vec::with_capacity(metrics.len());
-    for (owner, metric) in metrics.values() {
-        let slug = slug_of(metric.name);
-        let id = format!("{key}/reference/metrics/{slug}");
-        files.push((format!("{id}.md"), render_metric(*owner, metric)));
-        metric_ids.push(Value::String(id));
-    }
-
-    let sidebar = reference_sidebar(key, &op_ids, &setting_ids, &metric_ids);
-    ProductReference { files, sidebar }
+    );
+    pages.group(
+        "API References",
+        "md",
+        [
+            (
+                format!("{key}/api/typescript/index"),
+                render_sdk_api(product, SdkPage::TypeScript, &sdk),
+            ),
+            (
+                format!("{key}/api/python/index"),
+                render_sdk_api(product, SdkPage::Python, &sdk),
+            ),
+            (
+                format!("{key}/api/cli/index"),
+                render_cli_api(product, &operations),
+            ),
+        ],
+    );
+    pages.group(
+        "Operations",
+        "mdx",
+        operations.values().map(|(owner, op)| {
+            let id = format!("{key}/reference/operations/{}", slug_of(op.name));
+            (id, render_operation(product, *owner, op, sdk.get(op.name)))
+        }),
+    );
+    pages.group(
+        "Settings",
+        "md",
+        settings.values().map(|(owner, setting)| {
+            let id = format!("{key}/reference/settings/{}", slug_of(setting.name));
+            (id, render_setting(*owner, setting))
+        }),
+    );
+    pages.group(
+        "Metrics",
+        "md",
+        metrics.values().map(|(owner, metric)| {
+            let id = format!("{key}/reference/metrics/{}", slug_of(metric.name));
+            (id, render_metric(*owner, metric))
+        }),
+    );
+    pages.finish()
 }
 
-fn reference_sidebar(
-    key: &str,
-    op_ids: &[Value],
-    setting_ids: &[Value],
-    metric_ids: &[Value],
-) -> Value {
-    json!({
-        "type": "category",
-        "label": "Reference",
-        "link": { "type": "doc", "id": format!("{key}/reference/index") },
-        "items": [
-            {
+/// Register each document and its navigation entry from the same ID.
+/// The index is the category's link, followed by its groups in display order.
+struct ReferencePages {
+    index: String,
+    files: Vec<(String, String)>,
+    groups: Vec<Value>,
+}
+
+impl ReferencePages {
+    fn new(index: String, overview: String) -> Self {
+        Self {
+            files: vec![(format!("{index}.md"), overview)],
+            index,
+            groups: Vec::new(),
+        }
+    }
+
+    fn group(
+        &mut self,
+        label: &str,
+        extension: &str,
+        pages: impl IntoIterator<Item = (String, String)>,
+    ) {
+        let mut ids = Vec::new();
+        for (id, contents) in pages {
+            self.files.push((format!("{id}.{extension}"), contents));
+            ids.push(id);
+        }
+        self.groups.push(json!({
+            "type": "category",
+            "label": label,
+            "items": ids,
+        }));
+    }
+
+    fn finish(self) -> ProductReference {
+        ProductReference {
+            files: self.files,
+            sidebar: json!({
                 "type": "category",
-                "label": "API References",
-                "items": [
-                    format!("{key}/api/typescript/index"),
-                    format!("{key}/api/python/index"),
-                    format!("{key}/api/cli/index"),
-                ],
-            },
-            {
-                "type": "category",
-                "label": "Operations",
-                "items": op_ids,
-            },
-            {
-                "type": "category",
-                "label": "Settings",
-                "items": setting_ids,
-            },
-            {
-                "type": "category",
-                "label": "Metrics",
-                "items": metric_ids,
-            },
-        ],
-    })
+                "label": "Reference",
+                "link": { "type": "doc", "id": self.index },
+                "items": self.groups,
+            }),
+        }
+    }
 }
 
 fn carried_by(entry_product: ProtocolProduct, section_product: Product) -> bool {
@@ -220,13 +225,13 @@ fn render_index(product: Product, ops: usize, settings: usize, metrics: usize) -
 
 /// Connection operations and streams have their own surface forms.
 /// A local read or event listener needs a generated handle declaration.
-fn other_signatures(op: &Operation) -> Option<SdkSignatures> {
+fn other_signatures(op: &Operation, names: ModelNames<'_>) -> Option<SdkSignatures> {
     if matches!(op.kind, OperationKind::Read | OperationKind::Event) {
         return None;
     }
     let base_pascal = naming::pascal(&op.name.replace('.', "_"));
-    let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
-    let result = inspect_schema(op.result, &format!("{base_pascal}Result"));
+    let params = inspect_schema(op.params, &format!("{base_pascal}Params"), names);
+    let result = inspect_schema(op.result, &format!("{base_pascal}Result"), names);
     Some(SdkSignatures {
         typescript: format_ts_signature(op, &params, &result),
         python: format_py_signature(op, &params, &result),
@@ -234,47 +239,44 @@ fn other_signatures(op: &Operation) -> Option<SdkSignatures> {
     })
 }
 
-fn render_ts_api(product: Product, signatures: &BTreeMap<&str, SdkSignatures>) -> String {
-    let names = product.names();
-    let mut out = String::new();
-    let _ = writeln!(out, "---");
-    let _ = writeln!(out, "title: \"{} TypeScript API\"", names.product_full);
-    let _ = writeln!(out, "---\n");
-    let _ = writeln!(out, "# `{}` TypeScript API Reference\n", names.npm);
-    let _ = writeln!(
-        out,
-        "TypeDoc-aligned API reference for **`{}`** (`{}`).\n",
-        names.npm, names.product_full
-    );
-    for (name, signature) in signatures {
-        let slug = slug_of(name);
-        let _ = writeln!(
-            out,
-            "## [`{name}`](../../reference/operations/{slug}.mdx)\n\n```text\n{}\n```\n",
-            signature.typescript
-        );
-    }
-    out
+#[derive(Clone, Copy)]
+enum SdkPage {
+    TypeScript,
+    Python,
 }
 
-fn render_py_api(product: Product, signatures: &BTreeMap<&str, SdkSignatures>) -> String {
+fn render_sdk_api(
+    product: Product,
+    page: SdkPage,
+    signatures: &BTreeMap<&str, SdkSignatures>,
+) -> String {
     let names = product.names();
-    let mut out = String::new();
-    let _ = writeln!(out, "---");
-    let _ = writeln!(out, "title: \"{} Python API\"", names.product_full);
-    let _ = writeln!(out, "---\n");
-    let _ = writeln!(out, "# `{}` Python API Reference\n", names.import);
-    let _ = writeln!(
-        out,
-        "Griffe-aligned API reference for **`{}`** (package `{}`).\n",
-        names.import, names.executable
+    let (language, package, local, imported) = match page {
+        SdkPage::TypeScript => ("TypeScript", names.npm, "types", "collieTypes"),
+        SdkPage::Python => ("Python", names.import, "models", "collie_models"),
+    };
+    let mut out = format!(
+        "---\ntitle: \"{} {language} API\"\n---\n\n# `{package}` {language} API Reference\n\n\
+         Generated handle methods show their public declarations. Protocol projections describe the operation's data. An SDK can wrap it in a different method or return a handle.\n\n\
+         `{local}` names the defining Product's generated models.",
+        names.product_full
     );
+    if product == Product::Foxhound {
+        let _ = write!(
+            out,
+            " `{imported}` names models imported from the Collie client."
+        );
+    }
+    out.push_str("\n\n");
     for (name, signature) in signatures {
         let slug = slug_of(name);
+        let definition = match page {
+            SdkPage::TypeScript => &signature.typescript,
+            SdkPage::Python => &signature.python,
+        };
         let _ = writeln!(
             out,
-            "## [`{name}`](../../reference/operations/{slug}.mdx)\n\n```text\n{}\n```\n",
-            signature.python
+            "## [`{name}`](../../reference/operations/{slug}.mdx)\n\n```text\n{definition}\n```\n",
         );
     }
     out
@@ -300,7 +302,7 @@ fn render_cli_api(
             continue;
         }
         let base_pascal = naming::pascal(&op.name.replace('.', "_"));
-        let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
+        let params = inspect_schema(op.params, &format!("{base_pascal}Params"), ModelNames::Wire);
         let slug = slug_of(op.name);
         let _ = writeln!(
             out,
@@ -364,8 +366,8 @@ fn render_operation(
     sdk: Option<&SdkSignatures>,
 ) -> String {
     let base_pascal = naming::pascal(&op.name.replace('.', "_"));
-    let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
-    let result = inspect_schema(op.result, &format!("{base_pascal}Result"));
+    let params = inspect_schema(op.params, &format!("{base_pascal}Params"), ModelNames::Wire);
+    let result = inspect_schema(op.result, &format!("{base_pascal}Result"), ModelNames::Wire);
     let field_minors = op.param_field_minors();
     let has_tabs = sdk.is_some() || is_cli_eligible(op) || is_mcp_surface_eligible(op);
 

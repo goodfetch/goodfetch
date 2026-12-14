@@ -25,7 +25,14 @@ pub(crate) struct SdkSignatures {
     pub(crate) rust: String,
 }
 
-pub(crate) fn sdk_signatures(root: &Path) -> Result<BTreeMap<String, SdkSignatures>> {
+/// Handle declarations and the models Foxhound imports from the client
+/// package. The same layer partitions names for SDK generation.
+pub(crate) struct SdkReference {
+    pub(crate) handles: BTreeMap<String, SdkSignatures>,
+    pub(crate) foxhound_imports: BTreeSet<String>,
+}
+
+pub(crate) fn sdk_signatures(root: &Path) -> Result<SdkReference> {
     let emitted = emit::emit();
     let collie = projection::project(&emitted.catalog, &emitted.bundle, Product::Collie)?;
     let layer = Layer::new(&emitted.bundle, &collie, &Value::Null, Product::Collie, "")?;
@@ -90,7 +97,12 @@ pub(crate) fn sdk_signatures(root: &Path) -> Result<BTreeMap<String, SdkSignatur
             )?;
         }
     }
-    Ok(signatures)
+    let foxhound = projection::project(&emitted.catalog, &emitted.bundle, Product::Foxhound)?;
+    let layer = Layer::new(&emitted.bundle, &collie, &foxhound, Product::Foxhound, "")?;
+    Ok(SdkReference {
+        handles: signatures,
+        foxhound_imports: layer.collie_types,
+    })
 }
 
 /// A member a generator writes on a handle.

@@ -52,6 +52,7 @@ fn docs_site_render_generates_scoped_reference_pages_for_each_product() {
 
     assert_operation_reference_pages(&docs);
     assert_handle_signatures(&docs);
+    assert_crawl_signatures(&docs.join("foxhound"));
 
     // Foxhound-only setting (`crawl.max_requests`) appears ONLY in Foxhound's reference,
     // with type, authority, and per-language spellings.
@@ -101,10 +102,53 @@ fn docs_site_render_generates_scoped_reference_pages_for_each_product() {
         .unwrap(),
     )
     .unwrap();
-    let collie_bar = sidebars["collie"].as_array().unwrap();
-    let fox_bar = sidebars["foxhound"].as_array().unwrap();
-    assert!(collie_bar.iter().any(|item| item["label"] == "Reference"));
-    assert!(fox_bar.iter().any(|item| item["label"] == "Reference"));
+    for product in ["collie", "foxhound"] {
+        assert_reference_links(&docs, product, sidebars[product].as_array().unwrap());
+    }
+}
+
+fn assert_reference_links(docs: &Path, product: &str, sidebar: &[Value]) {
+    let reference = sidebar
+        .iter()
+        .find(|item| item["label"] == "Reference")
+        .unwrap();
+    assert_eq!(
+        reference["link"]["id"],
+        format!("{product}/reference/index")
+    );
+    let groups = reference["items"].as_array().unwrap();
+    assert_eq!(groups.len(), 4);
+    assert_eq!(groups[0]["label"], "API References");
+    assert_eq!(
+        groups[0]["items"],
+        json!([
+            format!("{product}/api/typescript/index"),
+            format!("{product}/api/python/index"),
+            format!("{product}/api/cli/index")
+        ])
+    );
+    // Every generated entry appears exactly once, in its Product and category.
+    for (group, label) in groups[1..]
+        .iter()
+        .zip(["Operations", "Settings", "Metrics"])
+    {
+        assert_eq!(group["label"], label);
+        let directory = format!("{product}/reference/{}", label.to_ascii_lowercase());
+        let mut files: Vec<_> = fs::read_dir(docs.join(directory))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let extension = if label == "Operations" { "mdx" } else { "md" };
+        let mut linked: Vec<_> = group["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| docs.join(format!("{}.{extension}", id.as_str().unwrap())))
+            .collect();
+        linked.sort_unstable();
+        files.sort_unstable();
+        assert_eq!(linked, files, "{product} {label}");
+    }
 }
 
 /// `xtask docs-samples check --language-check` passes against a complete
@@ -273,6 +317,32 @@ fn assert_operation_reference_pages(docs: &Path) {
             );
         }
     }
+}
+
+/// A protocol projection can refer to models from both SDK layers.
+fn assert_crawl_signatures(root: &Path) {
+    let page = fs::read_to_string(root.join("reference/operations/crawl-start.mdx")).unwrap();
+    let heading = "## [`crawl.start`](../../reference/operations/crawl-start.mdx)";
+    for (language, namespace, client) in [
+        ("typescript", "types", "collieTypes"),
+        ("python", "models", "collie_models"),
+    ] {
+        let index = fs::read_to_string(root.join(format!("api/{language}/index.md"))).unwrap();
+        let tab = tab_signature(&page, language);
+        assert_eq!(text_block(between(&index, heading, "\n## ")), tab);
+        assert!(tab.contains(&format!("seeds: {namespace}.Seeds")), "{tab}");
+        assert!(tab.contains(&format!("{client}.RunLimit")), "{tab}");
+        assert!(tab.contains(&format!("{client}.ProjectSettings")), "{tab}");
+        assert!(
+            tab.contains(&format!("{namespace}.CrawlDeclaration |")),
+            "{tab}"
+        );
+        assert!(tab.contains(&format!("{namespace}.CrawlStarted")), "{tab}");
+        assert!(tab.contains("Protocol projection of crawl.start"), "{tab}");
+    }
+    let rust = tab_signature(&page, "rust");
+    assert!(rust.contains("seeds: Seeds"), "{rust}");
+    assert!(page.contains("Returns `CrawlStarted`."), "{page}");
 }
 
 /// Compare the public async handles shipped with both Products. Only

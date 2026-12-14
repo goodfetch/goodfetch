@@ -746,24 +746,25 @@ const TIMEOUT_OF: &str = "timeoutOf";
 /// The documented signatures that come before `member`'s implementation:
 /// its doc alone, or each overload: the current one, then one per
 /// deprecated form, which a call resolves to and a linter reports, then one
-/// that takes every form; the implementation's signature is then hidden
-/// (ADR 0099).
+/// that takes every form. Only in that case do the overloads replace the
+/// implementation's signature in the public reference (ADR 0099).
 fn overloads(
     member: &Member<'_>,
     name: &str,
     generics: &str,
     returns: &str,
     signature_of: impl Fn(Overload<'_>) -> (String, String),
-) -> String {
+) -> (String, Option<String>) {
     let operation = member.operation;
     let forms = &member.deprecated_forms;
     if forms.is_empty() {
-        return doc(
+        let comment = doc(
             "  ",
             &operation.description,
             operation.stability,
             operation.deprecated.as_ref(),
         );
+        return (comment, None);
     }
     let (current, _) = signature_of(Overload::Current(forms));
     let mut text = doc("  ", &operation.description, operation.stability, None);
@@ -796,7 +797,8 @@ fn overloads(
         None,
     ));
     let _ = writeln!(text, "  {name}{generics}({every}): {returns};");
-    text
+    let declarations = text.trim().replace("\n  ", "\n");
+    (text, Some(declarations))
 }
 
 /// One member, a method of the class that holds `host`.
@@ -888,11 +890,11 @@ pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method
             ),
         ),
     };
-    let mut source = overloads(member, &name, &generics, &returns, signature_of);
-    let declaration = format!("async {name}{generics}({declared}): {returns}");
-    let _ = write!(source, "  {declaration} {{\n{warn}{body}  }}\n");
+    let (mut source, public) = overloads(member, &name, &generics, &returns, signature_of);
+    let implementation = format!("async {name}{generics}({declared}): {returns}");
+    let _ = write!(source, "  {implementation} {{\n{warn}{body}  }}\n");
     Ok(super::Method {
-        declaration,
+        declaration: public.unwrap_or(implementation),
         source,
     })
 }

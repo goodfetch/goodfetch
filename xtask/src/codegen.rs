@@ -92,7 +92,7 @@ use goodfetch_protocol::{daemon, naming};
 pub(crate) use inputs::{is_input, matching_stdin};
 use layer::Layer;
 pub(crate) use members::{
-    HandleMember, SdkSignatures, handle_entries, handle_members, sdk_signatures,
+    HandleMember, SdkReference, SdkSignatures, handle_entries, handle_members, sdk_signatures,
 };
 pub(crate) use naming::{camel, pascal, rust_snake, rust_type, snake};
 
@@ -963,9 +963,86 @@ fn settle_daemon_address(catalog: &mut Value, version: &str) -> Result<()> {
 mod tests {
     use rstest::rstest;
 
-    use serde_json::json;
+    use goodfetch_protocol::catalog::Product;
+    use serde_json::{Value, json};
 
-    use super::settle_daemon_address;
+    use super::{Layer, emit, handles, projection, python, settle_daemon_address, typescript};
+
+    /// Exercise both kinds of deprecated call without changing the linked catalog.
+    fn deprecated_navigation() -> Layer {
+        let emitted = emit::emit();
+        let mut collie =
+            projection::project(&emitted.catalog, &emitted.bundle, Product::Collie).unwrap();
+        let deprecated = json!({
+            "since": "0.1", "earliest_removal": "1.0", "replacement": null, "note": ""
+        });
+        let defs = &mut collie["$defs"];
+        defs["GotoParams"]["properties"]["timeout"]["deprecation"] = deprecated.clone();
+        let choices = defs["WaitUntil"]["oneOf"].as_array_mut().unwrap();
+        let commit = choices
+            .iter_mut()
+            .find(|item| item["const"] == "commit")
+            .unwrap();
+        commit["deprecation"] = deprecated;
+        Layer::new(&emitted.bundle, &collie, &Value::Null, Product::Collie, "").unwrap()
+    }
+
+    fn navigation(layer: &Layer) -> (handles::Member<'_>, handles::HandleId) {
+        let page = handles::handles(layer)
+            .unwrap()
+            .into_iter()
+            .find(|handle| handle.namespace == "page")
+            .unwrap();
+        let goto = page
+            .members
+            .into_iter()
+            .find(|op| op.name == "goto")
+            .unwrap();
+        (goto, page.id)
+    }
+
+    #[test]
+    fn typescript_reference_shows_each_public_overload_in_resolution_order() {
+        let layer = deprecated_navigation();
+        let (goto, id) = navigation(&layer);
+        let method = typescript::member(&goto, &id).unwrap();
+        let (public, _) = method.source.split_once("  async goto(").unwrap();
+        let declarations = |text: &str| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("goto("))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let shown = declarations(&method.declaration);
+        assert_eq!(shown, declarations(public));
+        assert_eq!(shown.len(), 4);
+        assert!(!shown[0].contains("timeout"));
+        assert!(shown[1].contains("readonly timeout: Exclude<"));
+        assert!(shown[2].contains("readonly waitUntil: \"commit\""));
+        assert!(shown[3].contains("readonly timeout?:"));
+        assert_eq!(method.declaration.matches("@deprecated").count(), 2);
+        assert!(!method.declaration.contains("async goto("));
+    }
+
+    #[test]
+    fn python_reference_shows_deprecated_overloads_and_the_general_form() {
+        let layer = deprecated_navigation();
+        let (goto, id) = navigation(&layer);
+        let shown = python::member_declaration(&layer, &goto, &id).unwrap();
+        let forms: Vec<_> = shown
+            .lines()
+            .filter(|line| line.contains("def goto("))
+            .collect();
+        assert_eq!(forms.len(), 4, "{shown}");
+        assert!(forms.iter().all(|form| form.ends_with(": ...")));
+        assert!(!forms[0].contains("timeout"));
+        assert!(forms[1].contains("timeout: timedelta | None,"));
+        assert!(forms[2].contains("wait_until: Literal[\"commit\"]"));
+        assert!(forms[3].contains("timeout: timedelta | None | NotGiven"));
+        assert_eq!(shown.matches("@overload").count(), 4);
+        assert_eq!(shown.matches("@deprecated(").count(), 2);
+    }
 
     /// The catalog lists `daemon.address`'s default for the released
     /// crates' Product version, which the executable listens on, and not

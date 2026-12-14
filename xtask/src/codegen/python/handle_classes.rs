@@ -683,53 +683,48 @@ fn member(
         )
     };
     let signature = signature_of(Overload::Every, imports)?;
-    let Mode {
-        prefix,
-        asynchronous,
-        awaits,
-        ..
-    } = mode;
     let answered = answered(layer, member, imports)?;
     let result = imports.model(result);
     let returns = match &member.form {
         Form::RoundTrip | Form::Query | Form::Waiter => answered
             .as_ref()
             .map_or_else(|| result.clone(), |(returns, _)| returns.clone()),
-        Form::Opens(opened) => format!("{prefix}{}", pascal(opened)),
+        Form::Opens(opened) => format!("{}{}", mode.prefix, pascal(opened)),
         Form::Closes => "None".to_owned(),
     };
-    let (response, returns) = responded(member, prefix, returns, imports);
+    let (response, returns) = responded(member, mode.prefix, returns, imports);
     let mut text = String::new();
     if let Some(deprecated) = &operation.deprecated {
         imports.deprecated = true;
         text.push_str(&deprecated_decorator(deprecated));
     }
-    let declaration = format!(
-        "{asynchronous}def {}(self{}) -> {returns}",
-        member.name, signature.declared
-    );
-    if !member.deprecated_forms.is_empty() {
+    let header = |form: &Signature| {
+        format!(
+            "{}def {}(self{}) -> {returns}",
+            mode.asynchronous, member.name, form.declared
+        )
+    };
+    let implementation = header(&signature);
+    let public = if member.deprecated_forms.is_empty() {
+        None
+    } else {
         imports.typing.insert("overload");
         imports.deprecated = true;
         let current = signature_of(Overload::Current(&member.deprecated_forms), imports)?;
-        let _ = write!(
-            text,
-            "    @overload\n    {asynchronous}def {}(self{}) -> {returns}: ...\n\n",
-            member.name, current.declared
-        );
+        let _ = writeln!(text, "    @overload\n    {}: ...\n", header(&current));
         for form in &member.deprecated_forms {
             let deprecated = signature_of(Overload::Deprecated(form), imports)?;
-            let _ = write!(
+            let _ = writeln!(
                 text,
-                "    @overload\n{}    {asynchronous}def {}(self{}) -> {returns}: ...\n\n",
+                "    @overload\n{}    {}: ...\n",
                 deprecated_decorator(&form.deprecation),
-                member.name,
-                deprecated.declared
+                header(&deprecated),
             );
         }
-        let _ = writeln!(text, "    @overload\n    {declaration}: ...\n");
-    }
-    let _ = writeln!(text, "    {declaration}:");
+        let _ = writeln!(text, "    @overload\n    {implementation}: ...\n");
+        Some(text.trim().replace("\n    ", "\n"))
+    };
+    let _ = writeln!(text, "    {implementation}:");
     text.push_str(&docstring(
         "        ",
         &description(layer, member)?,
@@ -752,11 +747,11 @@ fn member(
             property: property.as_deref(),
             response: response.as_deref(),
         },
-        awaits,
+        mode.awaits,
         &sent,
     ));
     Ok(super::super::Method {
-        declaration,
+        declaration: public.unwrap_or(implementation),
         source: text,
     })
 }

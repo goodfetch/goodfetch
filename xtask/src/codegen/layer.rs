@@ -454,7 +454,7 @@ pub(super) struct Layer {
     /// entries across both Products (ADRs 0030 and 0099).
     pub(super) experimental_types: BTreeSet<String>,
     /// The types this layer's entries take from Collie's client package.
-    collie_types: BTreeSet<String>,
+    pub(super) collie_types: BTreeSet<String>,
     /// The definitions of `collie_types`, which say where they hold points
     /// in time.
     collie_definitions: Map<String, Value>,

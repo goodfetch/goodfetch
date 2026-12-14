@@ -12,6 +12,55 @@
 use crate::common::workspace::{Workspace, finding};
 
 const API: &str = "compat/api.toml";
+const RELEASES: &str = "compat/releases.toml";
+
+const ONE_RELEASE: &str = r#"
+[[release]]
+version = "0.1.0"
+formats = {}
+
+[release.collie.helm_chart]
+name = "ghcr.io/goodfetch/charts/goodfetch-collie"
+url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-collie/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+attestation = { url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-collie/manifests/sha256-1.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000002" }
+
+[release.collie.image]
+name = "ghcr.io/goodfetch/goodfetch-collie"
+url = "https://ghcr.io/v2/goodfetch/goodfetch-collie/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+attestation = { url = "https://ghcr.io/v2/goodfetch/goodfetch-collie/manifests/sha256-3.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000004" }
+
+[release.foxhound.helm_chart]
+name = "ghcr.io/goodfetch/charts/goodfetch-foxhound"
+url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-foxhound/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000005"
+attestation = { url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-foxhound/manifests/sha256-5.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000006" }
+
+[release.foxhound.image]
+name = "ghcr.io/goodfetch/goodfetch-foxhound"
+url = "https://ghcr.io/v2/goodfetch/goodfetch-foxhound/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000007"
+attestation = { url = "https://ghcr.io/v2/goodfetch/goodfetch-foxhound/manifests/sha256-7.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000008" }
+
+[release.collie_client.npm]
+name = "@goodfetch/collie-client"
+url = "https://registry.npmjs.org/@goodfetch/collie-client/-/collie-client-0.1.0.tgz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000009"
+attestation = { url = "https://registry.npmjs.org/-/npm/v1/attestations/@goodfetch/collie-client@0.1.0", sha256 = "000000000000000000000000000000000000000000000000000000000000000a" }
+
+[release.collie_client.pypi]
+name = "goodfetch_collie_client-0.1.0-py3-none-any.whl"
+url = "https://files.pythonhosted.org/packages/goodfetch_collie_client-0.1.0-py3-none-any.whl"
+sha256 = "000000000000000000000000000000000000000000000000000000000000000b"
+attestation = { url = "https://pypi.org/integrity/goodfetch-collie-client/0.1.0/goodfetch_collie_client-0.1.0-py3-none-any.whl/provenance", sha256 = "000000000000000000000000000000000000000000000000000000000000000c" }
+
+[release.collie_client.crates_io]
+name = "goodfetch-collie-client"
+url = "https://static.crates.io/crates/goodfetch-collie-client/goodfetch-collie-client-0.1.0.crate"
+sha256 = "000000000000000000000000000000000000000000000000000000000000000d"
+attestation = { url = "https://github.com/goodfetch/goodfetch/releases/download/v0.1.0/goodfetch-collie-client-0.1.0.crate.sigstore.json", sha256 = "000000000000000000000000000000000000000000000000000000000000000e" }
+"#;
 
 const CLIENT: &str = "crates/goodfetch-collie-client/src/lib.rs";
 const COLLIE: &str = "crates/goodfetch-collie/src/lib.rs";
@@ -137,7 +186,7 @@ fn an_item_removed_from_a_testing_kit_is_an_unannounced_break_of_its_crate() {
         outcome.findings(),
         vec![finding(
             "unannounced-break",
-            "rust goodfetch-collie function_missing"
+            "rust goodfetch-collie function_missing function goodfetch_collie::testing::engine"
         )],
         "{}\n{}",
         outcome.stdout,
@@ -244,7 +293,7 @@ fn a_stable_item_made_experimental_is_a_break() {
         outcome.findings(),
         vec![finding(
             "unannounced-break",
-            "rust goodfetch-collie function_now_doc_hidden"
+            "rust goodfetch-collie function_now_doc_hidden function open"
         )],
         "{}\n{}",
         outcome.stdout,
@@ -279,7 +328,7 @@ fn a_copy_of_a_crate_elsewhere_in_the_repository_is_not_compared() {
 #[test]
 fn an_announced_break_passes_as_a_note() {
     let workspace = released(
-        "\n[[announced]]\nentry = \"rust goodfetch-collie-client function_missing\"\nreason = \"`close` goes: dropping the connection closes it.\"\n",
+        "\n[[announced]]\nentry = \"rust goodfetch-collie-client function_missing function goodfetch_collie_client::close\"\nreason = \"`close` goes: dropping the connection closes it.\"\n",
     );
     workspace.edit(CLIENT, "/// Closes.\npub fn close() {}\n", "");
 
@@ -295,7 +344,7 @@ fn an_announced_break_passes_as_a_note() {
     assert!(
         outcome.notes().contains(&finding(
             "announced-break",
-            "rust goodfetch-collie-client function_missing"
+            "rust goodfetch-collie-client function_missing function goodfetch_collie_client::close"
         )),
         "{}",
         outcome.stdout
@@ -475,7 +524,7 @@ pub mod plugins {
     assert!(
         stable_outcome.findings().contains(&finding(
             "unannounced-break",
-            "rust goodfetch-collie-client inherent_method_missing"
+            "rust goodfetch-collie-client inherent_method_missing Call::verbose"
         )),
         "{:?}",
         stable_outcome.findings()
@@ -483,9 +532,148 @@ pub mod plugins {
     assert!(
         stable_outcome.findings().contains(&finding(
             "unannounced-break",
-            "rust goodfetch-collie-client struct_missing"
+            "rust goodfetch-collie-client struct_missing struct goodfetch_collie_client::events::DownloadProgress"
         )),
         "{:?}",
         stable_outcome.findings()
+    );
+}
+
+#[test]
+fn a_second_unannounced_break_on_another_item_in_the_same_crate_fails() {
+    let workspace = released(
+        "\n[[announced]]\nentry = \"rust goodfetch-collie-client function_missing function goodfetch_collie_client::close\"\nreason = \"`close` goes: dropping the connection closes it.\"\n",
+    );
+    // Remove both `close` (announced) and `connect` (unannounced) under the same lint.
+    workspace.edit(CLIENT, "/// Closes.\npub fn close() {}\n", "");
+    workspace.edit(CLIENT, "/// Connects.\npub fn connect() {}\n\n", "");
+
+    let outcome = workspace.xtask(&["semver-checks"]);
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert!(
+        outcome.notes().contains(&finding(
+            "announced-break",
+            "rust goodfetch-collie-client function_missing function goodfetch_collie_client::close"
+        )),
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "unannounced-break",
+            "rust goodfetch-collie-client function_missing function goodfetch_collie_client::connect"
+        )],
+        "{}\n{}",
+        outcome.stdout,
+        outcome.stderr
+    );
+}
+
+#[test]
+fn a_second_signature_change_on_the_same_item_fails() {
+    let workspace = released("");
+    workspace.edit(
+        CLIENT,
+        "pub fn close() {}\n",
+        "pub fn close(_code: u16) {}\n",
+    );
+    let previous = workspace.commit_all();
+    // First change `close` from 1 param to 2 params and observe the exact subject key.
+    workspace.write(API, format!("previous = \"{previous}\"\n").as_bytes());
+    workspace.edit(
+        CLIENT,
+        "pub fn close(_code: u16) {}\n",
+        "pub fn close(_code: u16, _reason: &str) {}\n",
+    );
+    let first = workspace.xtask(&["semver-checks"]);
+    assert_eq!(first.code, 1, "{}\n{}", first.stdout, first.stderr);
+    let announced_subject = first
+        .findings()
+        .into_iter()
+        .find(|f| f.kind == "unannounced-break")
+        .expect("expected parameter-count break")
+        .subject;
+
+    // Announce the 1 -> 2 parameter change; it passes.
+    workspace.write(
+        API,
+        format!(
+            "previous = \"{previous}\"\n\n[[announced]]\nentry = \"{announced_subject}\"\nreason = \"close takes a reason.\"\n"
+        )
+        .as_bytes(),
+    );
+    let announced_ok = workspace.xtask(&["semver-checks"]);
+    assert_eq!(
+        announced_ok.code, 0,
+        "{}\n{}",
+        announced_ok.stdout, announced_ok.stderr
+    );
+
+    // Now break the same item's signature further (1 -> 3 params): the old announcement
+    // must NOT mask the new signature change.
+    workspace.edit(
+        CLIENT,
+        "pub fn close(_code: u16, _reason: &str) {}\n",
+        "pub fn close(_code: u16, _reason: &str, _force: bool) {}\n",
+    );
+    let second = workspace.xtask(&["semver-checks"]);
+    assert_eq!(second.code, 1, "{}\n{}", second.stdout, second.stderr);
+    assert!(
+        second
+            .findings()
+            .iter()
+            .any(|f| f.kind == "unannounced-break" && f.subject != announced_subject),
+        "{:?}\n{}",
+        second.findings(),
+        second.stdout
+    );
+    assert!(
+        second
+            .findings()
+            .contains(&finding("announced-without-break", &announced_subject)),
+        "{:?}\n{}",
+        second.findings(),
+        second.stdout
+    );
+}
+
+#[test]
+fn empty_releases_manifest_skips_semver_checks_as_pre_release_note() {
+    let workspace = released("");
+    workspace.write(RELEASES, b"# Nothing is released yet.\n");
+    workspace.edit(CLIENT, "/// Closes.\npub fn close() {}\n", "");
+
+    let outcome = workspace.xtask(&["semver-checks"]);
+
+    assert_eq!(outcome.code, 0, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert_eq!(outcome.findings(), vec![], "{}", outcome.stdout);
+    assert_eq!(
+        outcome.notes(),
+        vec![finding("pre-release-skip", RELEASES)],
+        "{}",
+        outcome.stdout
+    );
+}
+
+#[test]
+fn populated_releases_manifest_enforces_semver_checks() {
+    let workspace = released("");
+    workspace.write(RELEASES, ONE_RELEASE.as_bytes());
+    workspace.edit(CLIENT, "/// Closes.\npub fn close() {}\n", "");
+
+    let outcome = workspace.xtask(&["semver-checks"]);
+
+    assert_eq!(outcome.code, 1, "{}\n{}", outcome.stdout, outcome.stderr);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "unannounced-break",
+            "rust goodfetch-collie-client function_missing function goodfetch_collie_client::close"
+        )],
+        "{}\n{}",
+        outcome.stdout,
+        outcome.stderr
     );
 }

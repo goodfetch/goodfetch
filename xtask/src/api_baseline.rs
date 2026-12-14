@@ -15,6 +15,7 @@ use std::path::Path;
 use std::process::{ExitCode, Stdio};
 
 use anyhow::{Context as _, Result, bail};
+use goodfetch_protocol::releases::ReleasesFile;
 use serde::Deserialize;
 
 use crate::check::{self, Finding};
@@ -22,6 +23,9 @@ use crate::git;
 
 /// The previous release's commit and the announced breaks.
 const API: &str = "compat/api.toml";
+
+/// The record of published stable releases (ADR 0066).
+pub(crate) const RELEASES: &str = "compat/releases.toml";
 
 /// How the subject of a Rust crate's break starts: `xtask semver-checks`
 /// judges those announcements.
@@ -55,12 +59,53 @@ struct Announced {
     /// The finding's subject: `<collie|foxhound> <section> <name>`,
     /// `bundle outputs <command>`, `bundle command_failed` or
     /// `collie-client connection <message>` for the contracts,
-    /// `rust <crate> <lint>` for a crate's ([`RUST`]),
+    /// `rust <crate> <lint> <item>` for a crate's ([`RUST`]),
     /// `typescript <entry> <name>` and `python <module> <name>` for an SDK
     /// package's ([`TYPESCRIPT`], [`PYTHON`]).
     entry: String,
     /// Why, as the release notes will say it.
     reason: String,
+}
+
+/// Whether API breakage checks fail on unannounced breaks or report them as
+/// pre-release notes before the first stable release is recorded in
+/// [`RELEASES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Enforce,
+    ReportOnly,
+}
+
+/// Determines the API breakage enforcement mode from [`RELEASES`]:
+/// - missing file -> [`Mode::Enforce`] (fail-closed, preserving hermetic
+///   enforcement fixtures);
+/// - malformed file -> `Err`;
+/// - existing file with zero `[[release]]` entries -> [`Mode::ReportOnly`];
+/// - existing file with at least one `[[release]]` entry -> [`Mode::Enforce`].
+pub(crate) fn enforcement_mode(root: &Path) -> Result<Mode> {
+    let path = root.join(RELEASES);
+    if !path.exists() {
+        return Ok(Mode::Enforce);
+    }
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {RELEASES}"))?;
+    let releases: ReleasesFile =
+        toml::from_str(&text).with_context(|| format!("parsing {RELEASES}"))?;
+    if releases.release.is_empty() {
+        Ok(Mode::ReportOnly)
+    } else {
+        Ok(Mode::Enforce)
+    }
+}
+
+/// Emits a pre-release report-only note and returns exit 0 when no stable
+/// release is recorded in [`RELEASES`].
+pub(crate) fn pre_release_skip_note(what: &str) -> ExitCode {
+    check::note(&[Finding::new(
+        "pre-release-skip",
+        RELEASES,
+        format!("{what} is report-only before the first published release in {RELEASES}"),
+    )]);
+    ExitCode::SUCCESS
 }
 
 /// What an API breakage check compares with: the previous release's commit
@@ -69,10 +114,12 @@ pub(crate) struct Baseline {
     /// The previous release's commit, its full name.
     pub(crate) commit: String,
     announced: Vec<Announced>,
+    mode: Mode,
 }
 
 /// Reads [`API`] and resolves its previous release's commit.
 pub(crate) fn baseline(root: &Path) -> Result<Baseline> {
+    let mode = enforcement_mode(root)?;
     let text = std::fs::read_to_string(root.join(API)).with_context(|| format!("reading {API}"))?;
     let api: Api = toml::from_str(&text).with_context(|| format!("parsing {API}"))?;
     let commit = git::commit(root, &api.previous)
@@ -80,6 +127,7 @@ pub(crate) fn baseline(root: &Path) -> Result<Baseline> {
     Ok(Baseline {
         commit,
         announced: api.announced,
+        mode,
     })
 }
 
@@ -129,10 +177,19 @@ pub(crate) fn archive(root: &Path, commit: &str, paths: &[&str], into: &Path) ->
 }
 
 impl Baseline {
+    /// Whether this workspace is pre-release report-only (zero published
+    /// releases in [`RELEASES`]).
+    pub(crate) fn is_report_only(&self) -> bool {
+        self.mode == Mode::ReportOnly
+    }
+
     /// Judges the changes of each entry against the announcements whose
     /// subject `owns` gives to the calling check: a break fails unless
     /// announced, an announcement fails without a reason or without a break
-    /// to pass, and additions and announced breaks are notes.
+    /// to pass, and additions and announced breaks are notes. In
+    /// [`Mode::ReportOnly`], unannounced breaks and stale announcements are
+    /// reported as notes rather than blocking findings, while duplicate and
+    /// reasonless announcements still fail.
     pub(crate) fn verdict(
         &self,
         owns: impl Fn(&str) -> bool,
@@ -175,13 +232,22 @@ impl Baseline {
                         entry,
                         format!("{breaks} (announced: {})", announcement.reason),
                     )),
-                    None => findings.push(Finding::new(
-                        "unannounced-break",
-                        entry,
-                        format!(
-                            "{breaks}; a break waits for the next major: announce it in {API}, or keep the entry compatible"
-                        ),
-                    )),
+                    None => match self.mode {
+                        Mode::Enforce => findings.push(Finding::new(
+                            "unannounced-break",
+                            entry,
+                            format!(
+                                "{breaks}; a break waits for the next major: announce it in {API}, or keep the entry compatible"
+                            ),
+                        )),
+                        Mode::ReportOnly => notes.push(Finding::new(
+                            "pre-release-break",
+                            entry,
+                            format!(
+                                "{breaks} (report-only before the first published release in {RELEASES})"
+                            ),
+                        )),
+                    },
                 }
             } else if !changes.additions.is_empty() {
                 notes.push(Finding::new(
@@ -192,11 +258,20 @@ impl Baseline {
             }
         }
         for entry in announced.keys() {
-            findings.push(Finding::new(
-                "announced-without-break",
-                *entry,
-                format!("{API} announces a break that the comparison with the previous release no longer finds"),
-            ));
+            match self.mode {
+                Mode::Enforce => findings.push(Finding::new(
+                    "announced-without-break",
+                    *entry,
+                    format!("{API} announces a break that the comparison with the previous release no longer finds"),
+                )),
+                Mode::ReportOnly => notes.push(Finding::new(
+                    "pre-release-announced-without-break",
+                    *entry,
+                    format!(
+                        "{API} announces a break that the comparison with the previous release no longer finds (report-only before the first published release in {RELEASES})"
+                    ),
+                )),
+            }
         }
         Outcome { findings, notes }
     }
@@ -243,7 +318,133 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
 
-    use super::{API, Announced, Api, Baseline, Changes, TYPESCRIPT};
+    use super::{
+        API, Announced, Api, Baseline, Changes, Mode, RELEASES, TYPESCRIPT, enforcement_mode,
+    };
+
+    const ONE_RELEASE_TOML: &str = r#"
+[[release]]
+version = "0.1.0"
+formats = {}
+
+[release.collie.helm_chart]
+name = "ghcr.io/goodfetch/charts/goodfetch-collie"
+url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-collie/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000001"
+attestation = { url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-collie/manifests/sha256-1.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000002" }
+
+[release.collie.image]
+name = "ghcr.io/goodfetch/goodfetch-collie"
+url = "https://ghcr.io/v2/goodfetch/goodfetch-collie/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000003"
+attestation = { url = "https://ghcr.io/v2/goodfetch/goodfetch-collie/manifests/sha256-3.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000004" }
+
+[release.foxhound.helm_chart]
+name = "ghcr.io/goodfetch/charts/goodfetch-foxhound"
+url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-foxhound/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000005"
+attestation = { url = "https://ghcr.io/v2/goodfetch/charts/goodfetch-foxhound/manifests/sha256-5.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000006" }
+
+[release.foxhound.image]
+name = "ghcr.io/goodfetch/goodfetch-foxhound"
+url = "https://ghcr.io/v2/goodfetch/goodfetch-foxhound/manifests/0.1.0"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000007"
+attestation = { url = "https://ghcr.io/v2/goodfetch/goodfetch-foxhound/manifests/sha256-7.att", sha256 = "0000000000000000000000000000000000000000000000000000000000000008" }
+
+[release.collie_client.npm]
+name = "@goodfetch/collie-client"
+url = "https://registry.npmjs.org/@goodfetch/collie-client/-/collie-client-0.1.0.tgz"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000009"
+attestation = { url = "https://registry.npmjs.org/-/npm/v1/attestations/@goodfetch/collie-client@0.1.0", sha256 = "000000000000000000000000000000000000000000000000000000000000000a" }
+
+[release.collie_client.pypi]
+name = "goodfetch_collie_client-0.1.0-py3-none-any.whl"
+url = "https://files.pythonhosted.org/packages/goodfetch_collie_client-0.1.0-py3-none-any.whl"
+sha256 = "000000000000000000000000000000000000000000000000000000000000000b"
+attestation = { url = "https://pypi.org/integrity/goodfetch-collie-client/0.1.0/goodfetch_collie_client-0.1.0-py3-none-any.whl/provenance", sha256 = "000000000000000000000000000000000000000000000000000000000000000c" }
+
+[release.collie_client.crates_io]
+name = "goodfetch-collie-client"
+url = "https://static.crates.io/crates/goodfetch-collie-client/goodfetch-collie-client-0.1.0.crate"
+sha256 = "000000000000000000000000000000000000000000000000000000000000000d"
+attestation = { url = "https://github.com/goodfetch/goodfetch/releases/download/v0.1.0/goodfetch-collie-client-0.1.0.crate.sigstore.json", sha256 = "000000000000000000000000000000000000000000000000000000000000000e" }
+"#;
+
+    #[test]
+    fn enforcement_mode_is_fail_closed_when_missing_malformed_or_populated() {
+        let dir = tempfile::tempdir().unwrap();
+        // Missing compat/releases.toml -> Enforce (fail-closed)
+        assert_eq!(enforcement_mode(dir.path()).unwrap(), Mode::Enforce);
+
+        std::fs::create_dir_all(dir.path().join("compat")).unwrap();
+        let releases_path = dir.path().join(RELEASES);
+
+        // Present with zero [[release]] entries -> ReportOnly
+        std::fs::write(&releases_path, "# Nothing is released yet.\n").unwrap();
+        assert_eq!(enforcement_mode(dir.path()).unwrap(), Mode::ReportOnly);
+
+        // Present with >=1 [[release]] entry -> Enforce
+        std::fs::write(&releases_path, ONE_RELEASE_TOML).unwrap();
+        assert_eq!(enforcement_mode(dir.path()).unwrap(), Mode::Enforce);
+
+        // Malformed compat/releases.toml -> Err
+        std::fs::write(&releases_path, "not valid = [toml\n").unwrap();
+        assert!(enforcement_mode(dir.path()).is_err());
+    }
+
+    #[test]
+    fn report_only_mode_downgrades_breaks_and_stale_announcements_but_keeps_structural_errors() {
+        let broken = "typescript @goodfetch/collie OpenOptions";
+        let stale = "typescript @goodfetch/collie StaleType";
+        let dup = "typescript @goodfetch/collie DupType";
+        let baseline = Baseline {
+            commit: "0000000000000000000000000000000000000000".to_owned(),
+            announced: vec![
+                Announced {
+                    entry: stale.to_owned(),
+                    reason: "No longer broken.".to_owned(),
+                },
+                Announced {
+                    entry: dup.to_owned(),
+                    reason: "First.".to_owned(),
+                },
+                Announced {
+                    entry: dup.to_owned(),
+                    reason: "   ".to_owned(),
+                },
+            ],
+            mode: Mode::ReportOnly,
+        };
+        assert!(baseline.is_report_only());
+
+        let mut entries = BTreeMap::new();
+        let mut changes = Changes::default();
+        changes.breaks("member", "removed");
+        entries.insert(broken.to_owned(), changes);
+
+        let outcome = baseline.verdict(|name| name.starts_with(TYPESCRIPT), &entries);
+
+        let note_kinds: Vec<(&str, &str)> = outcome
+            .notes
+            .iter()
+            .map(|n| (n.kind, n.subject.as_str()))
+            .collect();
+        assert!(note_kinds.contains(&("pre-release-break", broken)));
+        assert!(note_kinds.contains(&("pre-release-announced-without-break", stale)));
+
+        let finding_kinds: Vec<(&str, &str)> = outcome
+            .findings
+            .iter()
+            .map(|f| (f.kind, f.subject.as_str()))
+            .collect();
+        assert!(finding_kinds.contains(&("duplicate-announcement", dup)));
+        assert!(finding_kinds.contains(&("announcement-without-reason", dup)));
+        assert!(
+            !finding_kinds
+                .iter()
+                .any(|(kind, _)| matches!(*kind, "unannounced-break" | "announced-without-break"))
+        );
+    }
 
     #[test]
     fn duplicate_announced_entry_is_rejected() {
@@ -260,6 +461,7 @@ mod tests {
                     reason: "Second breaking change rationale.".to_owned(),
                 },
             ],
+            mode: Mode::Enforce,
         };
         let mut entries = BTreeMap::new();
         let mut changes = Changes::default();
@@ -292,6 +494,7 @@ mod tests {
         let baseline = Baseline {
             commit: api.previous,
             announced: api.announced,
+            mode: Mode::Enforce,
         };
         let outcome = baseline.verdict(|_| true, &BTreeMap::new());
         let duplicates: Vec<&str> = outcome

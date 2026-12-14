@@ -20,9 +20,10 @@
 //! cargo-semver-checks compares the two as for a minor release: a lint that
 //! requires a major version is a break, one a minor allows, such as a
 //! deprecation, passes, and an addition fails no lint. Each crate is
-//! compared on its own, so each failed lint is that crate's: its subject is
-//! `rust <crate> <lint>`, which a `compat/api.toml` announcement names to
-//! pass it, and the items it failed in are its message.
+//! compared on its own, and each broken item of a failed lint gets its own
+//! entry whose subject is `rust <crate> <lint> <item>` (stripping volatile
+//! file/line spans while keeping item path and signature change detail), so a
+//! `compat/api.toml` announcement covers only that specific item and break.
 //!
 //! An Experimental item, marked by the doc paragraph ADR 0099 gives rustdoc,
 //! is outside semver (ADR 0030): each side's rustdoc JSON marks it hidden
@@ -59,6 +60,9 @@ const INSTALL: &str = "cargo install --locked cargo-semver-checks@0.51.0";
 
 pub(crate) fn run(root: &Path, cargo: &OsStr) -> Result<ExitCode> {
     let baseline = api_baseline::baseline(root)?;
+    if baseline.is_report_only() {
+        return Ok(api_baseline::pre_release_skip_note("Rust semver-checks"));
+    }
     let target = crate::metadata::target_directory(cargo, root)?.join("semver-checks");
     let previous = previous_tree(root, &baseline.commit, &target)?;
     let mut entries: BTreeMap<String, Changes> = BTreeMap::new();
@@ -90,9 +94,21 @@ pub(crate) fn run(root: &Path, cargo: &OsStr) -> Result<ExitCode> {
             bail!("cargo-semver-checks failed on {name} with no lint failed:\n{stderr}");
         }
         for (lint, items) in failures {
-            let changes = entries.entry(format!("{RUST}{name} {lint}")).or_default();
-            for item in items {
-                changes.breaks(&lint, item);
+            if items.is_empty() {
+                entries
+                    .entry(format!("{RUST}{name} {lint}"))
+                    .or_default()
+                    .breaks(&lint, "failed");
+            } else {
+                for item in items {
+                    let key = item_key(&item);
+                    let subject = if key.is_empty() {
+                        format!("{RUST}{name} {lint}")
+                    } else {
+                        format!("{RUST}{name} {lint} {key}")
+                    };
+                    entries.entry(subject).or_default().breaks(&lint, item);
+                }
             }
         }
     }
@@ -236,4 +252,116 @@ fn failures(report: &str) -> BTreeMap<String, Vec<String>> {
         }
     }
     failures
+}
+
+/// Normalizes one `Failed in:` line from `cargo-semver-checks` into a stable
+/// item + signature key by stripping volatile source-location suffixes
+/// (`, previously in file <path>:<line>`, ` previously in file <path>:<line>`,
+/// `, in file <path>:<line>`, ` in file <path>:<line>`,
+/// `, previously in <path>:<line>`, ` previously in <path>:<line>`,
+/// `, in <path>:<line>`, ` in <path>:<line>`).
+fn item_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    for marker in [
+        ", previously in file ",
+        " previously in file ",
+        ", in file ",
+        " in file ",
+        ", previously in ",
+        " previously in ",
+    ] {
+        if let Some((prefix, _)) = trimmed.rsplit_once(marker) {
+            return prefix.trim().to_owned();
+        }
+    }
+    for marker in [", in ", " in "] {
+        if let Some((prefix, tail)) = trimmed.rsplit_once(marker)
+            && looks_like_source_location(tail)
+        {
+            return prefix.trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn looks_like_source_location(tail: &str) -> bool {
+    let trimmed = tail.trim();
+    if trimmed.starts_with("file ") {
+        return true;
+    }
+    trimmed.rsplit_once(':').is_some_and(|(path, line)| {
+        !path.is_empty() && !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{failures, item_key};
+
+    #[test]
+    fn item_key_strips_volatile_source_locations_and_keeps_item_and_signature_detail() {
+        assert_eq!(
+            item_key(
+                "function goodfetch_collie::testing::engine, previously in file /tmp/a/src/lib.rs:50"
+            ),
+            "function goodfetch_collie::testing::engine"
+        );
+        assert_eq!(
+            item_key("function goodfetch_collie::open, in file /tmp/b/src/lib.rs:27"),
+            "function goodfetch_collie::open"
+        );
+        assert_eq!(
+            item_key("function open in file crates/goodfetch-collie/src/lib.rs:6"),
+            "function open"
+        );
+        assert_eq!(
+            item_key(
+                "method goodfetch_collie_client::Run::page_of now takes 3 arguments instead of 2, in /work/crates/goodfetch-collie-client/src/lib.rs:42"
+            ),
+            "method goodfetch_collie_client::Run::page_of now takes 3 arguments instead of 2"
+        );
+        assert_eq!(
+            item_key("struct goodfetch_collie::Foo, previously in src/lib.rs:12"),
+            "struct goodfetch_collie::Foo"
+        );
+        // Same item with a different signature change yields a distinct key.
+        assert_ne!(
+            item_key("function foo::bar now takes 3 arguments instead of 2, in src/lib.rs:10"),
+            item_key("function foo::bar now takes 4 arguments instead of 2, in src/lib.rs:10")
+        );
+        // Non-location `, in ...` clause is preserved.
+        assert_eq!(
+            item_key("variant Foo::Bar, in crate::foo"),
+            "variant Foo::Bar, in crate::foo"
+        );
+    }
+
+    #[test]
+    fn failures_parses_multiple_items_under_one_lint() {
+        let report = "\
+--- failure function_missing: pub fn missing ---
+Description:
+A public function was removed.
+
+Failed in:
+  function goodfetch_collie_client::close, previously in file /tmp/a/src/lib.rs:5
+  function goodfetch_collie_client::connect, previously in file /tmp/a/src/lib.rs:2
+
+--- warning something_minor: minor ---
+Failed in:
+  function goodfetch_collie_client::other, in file /tmp/a/src/lib.rs:9
+";
+        let parsed = failures(report);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed["function_missing"]
+                .iter()
+                .map(|raw| item_key(raw))
+                .collect::<Vec<_>>(),
+            vec![
+                "function goodfetch_collie_client::close",
+                "function goodfetch_collie_client::connect",
+            ]
+        );
+    }
 }

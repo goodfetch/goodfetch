@@ -31,11 +31,11 @@
   --ifm-color-primary-lightest: #d6e7fb;
 }
 
-/* A table scrolls sideways in its focusable region (src/theme/MDXComponents),
+/* A table scrolls sideways in its focusable figure (src/theme/MDXComponents),
    not on its own. */
 .table-scroll {
   overflow-x: auto;
-  margin-bottom: var(--ifm-spacing-vertical);
+  margin: 0 0 var(--ifm-spacing-vertical);
 }
 
 .table-scroll > table {

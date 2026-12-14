@@ -236,6 +236,17 @@ else
   fail oxlint-escapes "findings: ${codes:-none}"
 fi
 
+# ADR 0073's JSX accessibility lint for `website/` JSX/TSX: refuses missing
+# alt text, ambiguous link text, non-interactive tabIndex on a div, and
+# redundant ARIA roles, while allowing a focusable scrollable `<figure>`.
+codes=$(pnpm exec oxlint -c ci/proofs/oxlint/proof.oxlintrc.json --format json ci/proofs/oxlint/website/a11y.tsx 2>/dev/null |
+  jq -r '.diagnostics[].code | select(startswith("jsx-a11y("))' | tally | tr '\n' ' ')
+if [[ "$codes" == "1 jsx-a11y(alt-text) 1 jsx-a11y(anchor-ambiguous-text) 1 jsx-a11y(no-noninteractive-tabindex) 1 jsx-a11y(prefer-tag-over-role) " ]]; then
+  pass "oxlint jsx-a11y refuses missing alt text, ambiguous link text, non-interactive div tabIndex and role=\"group\" in website TSX, and allows a focusable scrollable figure"
+else
+  fail oxlint-a11y "findings: ${codes:-none}"
+fi
+
 codes=$(uv run ruff check --no-cache --output-format json ci/proofs/ruff/mocking.py 2>/dev/null | jq -r '.[].code' | tally)
 if [[ "$codes" == "3 TID251" ]]; then
   pass "ruff refuses unittest.mock, pytest.MonkeyPatch and _pytest.monkeypatch"

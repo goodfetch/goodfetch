@@ -339,9 +339,20 @@ fn propose_refuses_fewer_than_twenty_runs() {
     assert_eq!(outcome.code, 1, "{}", outcome.stderr);
 }
 
+/// The Linux reader samples live mappings. Keep the allocation in the
+/// same process for the whole sampling window, including after the last
+/// page has been touched.
+#[cfg(target_os = "linux")]
+fn allocating(bytes: u64) -> Vec<String> {
+    let script = format!(
+        "import time\nblock = bytearray({bytes})\nfor i in range(0, len(block), 4096): block[i] = 1\ntime.sleep(0.3)"
+    );
+    vec!["python3".into(), "-S".into(), "-c".into(), script]
+}
+
 /// A child that holds `bytes` of memory, touched, before it exits: `dd`
 /// reads one block of that size from `/dev/zero`.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn allocating(bytes: u64) -> Vec<String> {
     ["dd", "if=/dev/zero", "of=/dev/null", "count=1"]
         .into_iter()
@@ -364,6 +375,14 @@ fn allocating(bytes: u64) -> Vec<String> {
     ]
 }
 
+fn probe_allocation(bytes: u64) -> Outcome {
+    let workspace = Workspace::from_fixture("empty");
+    let command = allocating(bytes);
+    let mut arguments = vec!["rss", "probe", "--"];
+    arguments.extend(command.iter().map(String::as_str));
+    workspace.xtask(&arguments)
+}
+
 /// Seam B: the peak reader, through the probe that runs one child.
 #[rstest]
 #[case::a_quarter_gibibyte(256 * MIB, 256 * MIB, 1024 * MIB)]
@@ -373,12 +392,7 @@ fn the_peak_reader_returns_a_known_allocations_order_of_magnitude(
     #[case] at_least: u64,
     #[case] under: u64,
 ) {
-    let workspace = Workspace::from_fixture("empty");
-    let command = allocating(allocated);
-    let mut arguments = vec!["rss", "probe", "--"];
-    arguments.extend(command.iter().map(String::as_str));
-
-    let outcome = workspace.xtask(&arguments);
+    let outcome = probe_allocation(allocated);
 
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     let peak = probed(&outcome, "peak-bytes").unwrap();
@@ -403,24 +417,15 @@ fn probed(outcome: &Outcome, name: &str) -> Option<u64> {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_probe_reads_the_executables_own_pages_apart_from_the_peak() {
-    let workspace = Workspace::from_fixture("empty");
-    // `dd` holds its 64 MiB block for the time it takes to read it; `sh`
-    // keeps it alive for the sampler to read it once in between.
-    let outcome = workspace.xtask(&[
-        "rss",
-        "probe",
-        "--",
-        "sh",
-        "-c",
-        "dd if=/dev/zero of=/dev/null count=1 bs=67108864 && sleep 0.3",
-    ]);
+    let outcome = probe_allocation(64 * MIB);
 
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     let peak = probed(&outcome, "peak-bytes").unwrap();
     let executable = probed(&outcome, "executable-bytes").unwrap();
     assert!(
         executable > 0 && executable < 8 * MIB && peak >= 64 * MIB,
-        "{executable} of {peak} bytes"
+        "{executable} of {peak} bytes\n{}",
+        outcome.stdout
     );
 }
 

@@ -70,7 +70,7 @@ const PAGES_PER_REFUSING_KIND: u64 = 9;
 const REFUSED_FROM: u64 = 4;
 
 /// The JA4s, without what a resumed handshake adds, of the Chrome for
-/// Testing build Collie pins (156.0.8078.4, `goodfetch-collie`'s
+/// Testing build Collie pins (159.0.8154.6, `goodfetch-collie`'s
 /// `pins.json`), measured on the Proving ground: as Collie starts it, with
 /// `--disable-field-trial-config`, and with the field-trial configuration
 /// built into the binary, which adds one extension (`0x12e0`). JA4 sorts

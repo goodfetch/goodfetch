@@ -799,10 +799,6 @@ fn books_hash(env: &TestEnv, run_id: &str) -> Option<String> {
 ///
 /// Covers: story:6-272, story:3-166, operation:crawl.start
 #[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test's own thread polls the run file until the first attempt committed, before it kills the engine"
-)]
 fn a_crawl_resumed_after_its_schema_changed_checks_new_records_against_it_and_each_keeps_its_schemas_hash()
  {
     let env = TestEnv::new();
@@ -812,7 +808,10 @@ fn a_crawl_resumed_after_its_schema_changed_checks_new_records_against_it_and_ea
         schema["properties"]["price"] = json!({ "type": price });
         json!([{ "name": "books", "schema": schema, "key": ["isbn"] }])
     };
-    let one_at_a_time = json!({ "crawl": { "handler": { "concurrency": 1 } } });
+    let one_at_a_time = json!({
+        "crawl": { "handler": { "concurrency": 1 } },
+        "run_state": { "durability": "full" },
+    });
     let start = |datasets: Value| {
         json!({
             "labels": { "page": {} },
@@ -856,14 +855,10 @@ fn a_crawl_resumed_after_its_schema_changed_checks_new_records_against_it_and_ea
             }
         }
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while hashed(&env, "evolved").is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the first seed's Record is committed"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    assert!(
+        !hashed(&env, "evolved").is_empty(),
+        "at run_state.durability = full, the first seed's Record is committed before the second seed is handled"
+    );
     let began = books_hash(&env, "evolved");
     killed.kill();
 

@@ -338,6 +338,9 @@ pub struct RunStateOptions {
     /// How long the writer's `RESTART` checkpoint waits for readers of an old
     /// snapshot (derived from `run_state.commit_interval`, ADR 0059).
     pub wal_restart_wait: std::time::Duration,
+    /// Optional observer incremented after every acknowledged commit on the
+    /// run file (zero-cost when `None`).
+    pub commit_observer: Option<std::sync::Arc<watch::Sender<u64>>>,
 }
 
 impl Default for RunStateOptions {
@@ -354,6 +357,7 @@ impl Default for RunStateOptions {
             secure_delete: true,
             switch_timeout: waits.run_state_switch,
             wal_restart_wait: waits.wal_restart_wait,
+            commit_observer: None,
         }
     }
 }
@@ -1101,6 +1105,7 @@ impl RunState {
             checkpointer,
             signals: Signals {
                 commits: committed,
+                commit_observer: options.commit_observer.clone(),
                 failures: failed,
                 rolled_back: rolled_back_tx,
                 work: options.work.clone(),
@@ -2388,6 +2393,7 @@ where
 /// failure.
 struct Signals {
     commits: watch::Sender<u64>,
+    commit_observer: Option<std::sync::Arc<watch::Sender<u64>>>,
     failures: watch::Sender<Option<String>>,
     rolled_back: watch::Sender<RedoneReport>,
     work: CountedWork,
@@ -2434,7 +2440,7 @@ fn commit_group(
     let (completions, outcome) = match commit_writes(running, ending, (epoch, marks), group) {
         Ok((completions, declaring)) => {
             signals.work.count_many(Row::RunTransactions, grouped);
-            signals.commits.send_modify(|count| *count += 1);
+            signals.note_commit();
             (completions, Ok(declaring))
         }
         Err((completions, error)) => {
@@ -2454,6 +2460,15 @@ fn commit_group(
 }
 
 impl Signals {
+    /// Increments the writer's commit counter and notifies any external commit
+    /// observer installed through [`RunStateOptions::commit_observer`].
+    pub(super) fn note_commit(&self) {
+        self.commits.send_modify(|count| *count += 1);
+        if let Some(observer) = &self.commit_observer {
+            observer.send_modify(|count| *count += 1);
+        }
+    }
+
     /// The watch of the writer's writes, once a handle installed one.
     fn watch(&self) -> Option<&dyn WriteWatch> {
         self.watching.get().map(|watch| &**watch)

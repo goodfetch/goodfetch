@@ -563,11 +563,11 @@ impl Ledger {
     /// on this machine routes through it), validating format version and
     /// heartbeat at `now`. Returns `Ok(None)` when no external redirect row is
     /// present.
-    pub(crate) fn resolve_redirect_in(
+    pub(crate) fn resolve_redirect_client(
         &self,
         stored: &[StoredLimit],
         now: Timestamp,
-    ) -> Result<Option<Arc<dyn SliceAuthority>>, Refusal> {
+    ) -> Result<Option<RedirectClient>, Refusal> {
         let own = self.own_redirect_member();
         for row in stored {
             if !is_group_redirect(row) {
@@ -578,11 +578,21 @@ impl Ledger {
                 continue;
             }
             check_redirect_heartbeat(row, &parsed, now)?;
-            return Ok(Some(Arc::new(
+            return Ok(Some(
                 RedirectClient::new(parsed).with_timeout(self.redirect_timeout()),
-            )));
+            ));
         }
         Ok(None)
+    }
+
+    pub(crate) fn resolve_redirect_in(
+        &self,
+        stored: &[StoredLimit],
+        now: Timestamp,
+    ) -> Result<Option<Arc<dyn SliceAuthority>>, Refusal> {
+        Ok(self
+            .resolve_redirect_client(stored, now)?
+            .map(|client| Arc::new(client) as Arc<dyn SliceAuthority>))
     }
 
     /// Returns the active [`SliceAuthority`] for this engine at `now`: the

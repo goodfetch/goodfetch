@@ -68,11 +68,31 @@ use crate::plugin_host::hello;
 
 const SEED: u64 = 1077;
 
-fn has_user_namespaces() -> bool {
-    matches!(
-        goodfetch_confinement::linux::host::read().user_namespace,
-        goodfetch_confinement::host::UserNamespace::Created
-    )
+fn require_user_namespaces(test_name: &str) -> bool {
+    let probe = goodfetch_confinement::linux::host::read();
+    match probe.user_namespace {
+        goodfetch_confinement::host::UserNamespace::Created => true,
+        goodfetch_confinement::host::UserNamespace::Unmapped(_)
+            if goodfetch_test_support::apparmor_restricts_user_namespaces() =>
+        {
+            #[expect(
+                clippy::print_stderr,
+                reason = "logs explicit skip reason when AppArmor restricts unprivileged user namespaces"
+            )]
+            {
+                eprintln!(
+                    "skipped {test_name}: host restricts unprivileged user namespaces via AppArmor (probe={:?})",
+                    probe.user_namespace
+                );
+            }
+            false
+        }
+        other => panic!(
+            "Linux plugin_shim confinement test `{test_name}` requires unprivileged user namespaces; \
+             host probe reported {other:?} (apparmor_restricts_user_namespaces={})",
+            goodfetch_test_support::apparmor_restricts_user_namespaces()
+        ),
+    }
 }
 
 /// Installs a `proxy_tcp` Extractor Plugin in `home`'s Plugin store and allows
@@ -143,7 +163,7 @@ fn install_proxy_tcp_extractor(home: &Path, endpoint_url: &str) {
 /// Covers: story:7-107
 #[test]
 fn linked_engine_finds_shim_via_env_var_and_confines_proxy_tcp_like_attached() {
-    if !has_user_namespaces() {
+    if !require_user_namespaces("linked_engine_env_var_shim") {
         return;
     }
 
@@ -261,7 +281,9 @@ fn linked_engine_finds_shim_via_env_var_and_confines_proxy_tcp_like_attached() {
 /// Covers: story:7-107, error:artifact_unavailable_offline
 #[test]
 fn linked_engine_offline_without_env_var_fails_with_artifact_unavailable_offline() {
-    if !has_user_namespaces() {
+    if !require_user_namespaces(
+        "linked_engine_offline_without_env_var_fails_with_artifact_unavailable_offline",
+    ) {
         return;
     }
 
@@ -445,7 +467,9 @@ fn build_proxy_tcp_launch() -> (tempfile::TempDir, PluginManifest, Launch) {
 /// Covers: story:7-107
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn downloaded_shim_confines_proxy_tcp_plugin_and_enforces_destinations() {
-    if !has_user_namespaces() {
+    if !require_user_namespaces(
+        "downloaded_shim_confines_proxy_tcp_plugin_and_enforces_destinations",
+    ) {
         return;
     }
 

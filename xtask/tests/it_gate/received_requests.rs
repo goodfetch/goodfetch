@@ -55,6 +55,26 @@ const THROUGH_THE_HELPER: &str = r#"fn received(proving_ground: &ProvingGround, 
 "#,
     2
 )]
+#[case::multiline_get(
+    "crates/foxhound/goodfetch-foxhound/tests/it/pages.rs",
+    r#"fn received(observations: &Value) -> usize {
+    observations
+        .get("requests")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len)
+}
+"#,
+    3
+)]
+#[case::multiline_index(
+    "crates/goodfetch-collie/tests/it/pages.rs",
+    r#"fn received(observations: &Value) -> &Value {
+    &observations
+        ["requests"]
+}
+"#,
+    3
+)]
 fn a_read_of_the_observations_requests_outside_the_helper_fails(
     #[case] path: &str,
     #[case] source: &str,
@@ -82,6 +102,24 @@ fn a_read_of_the_observations_requests_outside_the_helper_fails(
 "#
 )]
 #[case::the_proving_grounds_own_tests("proving-ground/tests/it/observations.rs", RAW_COUNT)]
+#[case::comments_and_string_literals_are_ignored(
+    "crates/goodfetch-collie/tests/it/pages.rs",
+    r#"fn received(observations: &Value) -> &'static str {
+    // observations["requests"]
+    /* observations.get("requests") */
+    let _ = observations;
+    "observations[\"requests\"] observations.get(\"requests\")"
+}
+"#
+)]
+#[case::nested_index_with_get_passes(
+    "crates/goodfetch-collie/tests/it/pages.rs",
+    r#"fn received(observations: &Value, report: &Value) -> Option<&Value> {
+    let _ = observations;
+    report["result"].get("requests")
+}
+"#
+)]
 fn a_read_through_the_helper_or_of_another_record_passes(#[case] path: &str, #[case] source: &str) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(path, source.as_bytes());

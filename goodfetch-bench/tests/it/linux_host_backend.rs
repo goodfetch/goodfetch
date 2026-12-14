@@ -802,7 +802,9 @@ struct LivePsiTestGuard {
 
 impl LivePsiTestGuard {
     fn acquire() -> Self {
-        let path = std::env::temp_dir().join("goodfetch-bench-linux-live-psi-it.lock");
+        let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(&dir).expect("create target tmpdir for live PSI IT lockfile");
+        let path = dir.join("goodfetch-bench-linux-live-psi-it.lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)

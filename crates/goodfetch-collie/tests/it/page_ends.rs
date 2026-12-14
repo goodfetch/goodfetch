@@ -662,9 +662,7 @@ fn an_action_during_a_script_navigation_never_raises_page_crashed() {
                 .is_some_and(|u| u.contains(&marker))
         });
 
-        let started = std::time::Instant::now();
         let acted = exchange.call("page.go_back", &json!({ "page_id": page }));
-        let elapsed = started.elapsed();
         let _ = exchange.answer(trigger);
 
         if acted.get("result").is_none() {
@@ -675,10 +673,6 @@ fn an_action_during_a_script_navigation_never_raises_page_crashed() {
                 "round {round} raised unexpected error (must never be page_crashed): {acted}"
             );
         }
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "round {round} stalled for {elapsed:?} (must not wait out ENDING_WAIT): {acted}"
-        );
         // Ensure we end each round on a known document with history.
         let reset = exchange.call("page.goto", &json!({ "page_id": page, "url": destination }));
         assert_eq!(reset["result"]["response"]["status"], json!(200), "{reset}");

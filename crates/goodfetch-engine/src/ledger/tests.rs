@@ -828,13 +828,22 @@ fn active_authority_wires_redirect_timeout_from_settings() {
         )
         .unwrap();
 
+    let stored = ledger.limits_on(&mut None).unwrap();
+    let client = ledger
+        .resolve_redirect_client(&stored, at)
+        .unwrap()
+        .expect("redirect client resolved");
+    assert_eq!(
+        client.timeout(),
+        std::time::Duration::from_millis(100),
+        "expected RedirectClient to honor timeout.hello = 100ms instead of 5s default"
+    );
+
     let authority = ledger
         .active_authority(at)
         .unwrap()
         .expect("redirect authority resolved");
-    let started = std::time::Instant::now();
     let result = authority.limits(at);
-    let elapsed = started.elapsed();
 
     let _ = done_tx.send(());
     let _ = server.join();
@@ -842,9 +851,5 @@ fn active_authority_wires_redirect_timeout_from_settings() {
     assert!(
         matches!(result, Err(crate::ledger::Refusal::LeadUnreachable(_))),
         "expected LeadUnreachable timeout, got {result:?}"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(2),
-        "expected RedirectClient to honor timeout.hello = 100ms instead of 5s default; took {elapsed:?}"
     );
 }

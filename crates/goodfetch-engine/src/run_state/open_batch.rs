@@ -697,7 +697,7 @@ impl Writer {
         match committed {
             Ok(declared) => {
                 self.deferral.declared(declared);
-                self.signals.commits.send_modify(|count| *count += 1);
+                self.signals.note_commit();
                 self.committed(true, true);
                 Ok(())
             }
@@ -745,7 +745,7 @@ impl Writer {
         let answer = match outcome {
             Ok(declared) => {
                 self.deferral.declared(declared);
-                self.signals.commits.send_modify(|count| *count += 1);
+                self.signals.note_commit();
                 self.signals.work.record_batch_seal(sealed);
                 self.committed(synced, last);
                 Ok(())

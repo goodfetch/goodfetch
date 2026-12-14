@@ -59,17 +59,15 @@ fn a_process_is_killed_at_the_seeded_moment() {
 )]
 fn no_event_after_the_moment_is_sent() {
     let env = TestEnv::new();
-    let process = env
-        .spawn(&mut probe(
-            &env,
-            "probe::sends_protocol_events_slowly_then_hangs",
-        ))
-        .unwrap();
+    let sent_path = env.folder().join(crate::probe::SENT);
+    let mut command = probe(&env, "probe::sends_protocol_events_slowly_then_hangs");
+    command.env(crate::probe::SENT_LOG_ENV, &sent_path);
+    let process = env.spawn(&mut command).unwrap();
     let mut log = ObservationLog::<()>::new();
 
     kill_at(&process, &Moment::new("delivery.begin", 2), &mut log).unwrap();
 
-    let sent = std::fs::read_to_string(env.folder().join(crate::probe::SENT)).unwrap();
+    let sent = std::fs::read_to_string(&sent_path).unwrap();
     assert_eq!(
         sent.lines().collect::<Vec<_>>(),
         ["delivery.begin 1", "delivery.commit 1", "delivery.begin 2"]

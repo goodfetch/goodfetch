@@ -251,9 +251,8 @@ fn excluded_generated_type_files_contain_zero_runtime_declarations() {
     );
 }
 
-#[test]
-fn experimental_types_and_operation_fields_carry_tsdoc_experimental_marker() {
-    let collie = json!({
+fn experimental_types_collie_fixture() -> Value {
+    json!({
         "protocol_version": "0.1",
         "operations": [
             {
@@ -304,7 +303,12 @@ fn experimental_types_and_operation_fields_carry_tsdoc_experimental_marker() {
             },
             "AbortDetail": { "type": "string", "description": "Why the Run stopped." }
         },
-    });
+    })
+}
+
+#[test]
+fn experimental_types_and_operation_fields_carry_tsdoc_experimental_marker() {
+    let collie = experimental_types_collie_fixture();
     let foxhound = json!({
         "protocol_version": "0.1",
         "operations": [],

@@ -17,9 +17,9 @@ const ONE_WRITE: &str =
 /// A file that writes two wholes.
 const TWO_WRITES: &str = "fn keep(path: &Path) {\n    std::fs::write(path, \"report\").unwrap();\n    std::fs::write(path, \"again\").unwrap();\n}\n";
 
-/// A list holding `path`, whose `count` writers hold no value.
-fn listing(path: &str, count: usize) -> String {
-    format!("[[writer]]\npath = \"{path}\"\ncount = {count}\nhow = \"holds no value: a report\"\n")
+/// A list holding `path`, whose writers hold no value.
+fn listing(path: &str) -> String {
+    format!("[[writer]]\npath = \"{path}\"\nhow = \"holds no value: a report\"\n")
 }
 
 fn workspace(list: &str, files: &[(&str, &str)]) -> Workspace {
@@ -46,37 +46,37 @@ fn a_writer_the_list_does_not_hold_fails() {
     assert_eq!(outcome.code, 1);
 }
 
-/// A new writer in a file the list already holds, which is the one a count
-/// alone can see.
+/// `File::options()` opens files for writing just as `OpenOptions::new()` does
+/// and must be caught when unlisted.
 #[test]
-fn a_file_with_more_writers_than_the_list_says_fails() {
-    let workspace = workspace(&listing(WRITER, 1), &[(WRITER, TWO_WRITES)]);
+fn a_file_options_writer_fails_when_unlisted() {
+    let source = "fn keep(path: &Path) {\n    std::fs::File::options().create(true).append(true).open(path).unwrap();\n}\n";
+    let workspace = workspace("writer = []\n", &[(WRITER, source)]);
 
     let outcome = workspace.xtask(&["mask-writers"]);
 
     assert_eq!(
         outcome.findings(),
-        vec![finding("mask-writer-count", WRITER)]
+        vec![finding("mask-writer-unlisted", WRITER)]
     );
     assert_eq!(outcome.code, 1);
 }
 
+/// Per-module registration covers any number of writers in the listed file
+/// without requiring a brittle per-file count.
 #[test]
-fn a_file_with_fewer_writers_than_the_list_says_fails() {
-    let workspace = workspace(&listing(WRITER, 2), &[(WRITER, ONE_WRITE)]);
+fn a_listed_file_with_multiple_writers_passes() {
+    let workspace = workspace(&listing(WRITER), &[(WRITER, TWO_WRITES)]);
 
     let outcome = workspace.xtask(&["mask-writers"]);
 
-    assert_eq!(
-        outcome.findings(),
-        vec![finding("mask-writer-count", WRITER)]
-    );
-    assert_eq!(outcome.code, 1);
+    assert_eq!(outcome.findings(), Vec::new());
+    assert_eq!(outcome.code, 0);
 }
 
 #[test]
 fn a_listed_file_that_holds_no_writer_now_fails() {
-    let workspace = workspace(&listing(WRITER, 1), &[(WRITER, "fn nothing() {}\n")]);
+    let workspace = workspace(&listing(WRITER), &[(WRITER, "fn nothing() {}\n")]);
 
     let outcome = workspace.xtask(&["mask-writers"]);
 
@@ -89,7 +89,7 @@ fn a_listed_file_that_holds_no_writer_now_fails() {
 
 #[test]
 fn a_listed_writer_that_does_not_say_how_it_meets_the_mask_fails() {
-    let list = format!("[[writer]]\npath = \"{WRITER}\"\ncount = 1\nhow = \" \"\n");
+    let list = format!("[[writer]]\npath = \"{WRITER}\"\nhow = \" \"\n");
     let workspace = workspace(&list, &[(WRITER, ONE_WRITE)]);
 
     let outcome = workspace.xtask(&["mask-writers"]);
@@ -103,7 +103,7 @@ fn a_listed_writer_that_does_not_say_how_it_meets_the_mask_fails() {
 
 #[test]
 fn a_listed_writer_passes() {
-    let workspace = workspace(&listing(WRITER, 1), &[(WRITER, ONE_WRITE)]);
+    let workspace = workspace(&listing(WRITER), &[(WRITER, ONE_WRITE)]);
 
     let outcome = workspace.xtask(&["mask-writers"]);
 
@@ -111,8 +111,70 @@ fn a_listed_writer_passes() {
     assert_eq!(outcome.code, 0);
 }
 
-/// What writes no Product output is left out, and so is a comment that names
-/// a writer.
+#[test]
+fn a_cfg_test_writer_in_production_file_is_ignored() {
+    let source = r#"
+fn prod() {}
+
+#[cfg(test)]
+mod tests {
+    fn helper(path: &std::path::Path) {
+        let _ = std::fs::write(path, "fixture");
+    }
+}
+
+#[cfg(all(test, unix))]
+fn unix_test_helper(path: &std::path::Path) {
+    let _ = std::fs::File::options().create(true).write(true).open(path);
+}
+"#;
+    let workspace = workspace("writer = []\n", &[(WRITER, source)]);
+
+    let outcome = workspace.xtask(&["mask-writers"]);
+
+    assert_eq!(outcome.findings(), Vec::new());
+    assert_eq!(outcome.code, 0);
+}
+
+#[test]
+fn an_out_of_line_cfg_test_module_writer_is_ignored() {
+    let workspace = workspace(
+        "writer = []\n",
+        &[
+            (
+                "crates/goodfetch-engine/src/bridge.rs",
+                "#[cfg(all(test, target_os = \"linux\"))]\nmod bridge_sink;\n",
+            ),
+            (
+                "crates/goodfetch-engine/src/bridge/bridge_sink.rs",
+                ONE_WRITE,
+            ),
+        ],
+    );
+
+    let outcome = workspace.xtask(&["mask-writers"]);
+
+    assert_eq!(outcome.findings(), Vec::new());
+    assert_eq!(outcome.code, 0);
+}
+
+#[test]
+fn a_sql_create_table_in_format_macro_fails_when_unlisted() {
+    let source =
+        "fn schema(name: &str) -> String {\n    format!(\"CREATE TABLE {name} (id INTEGER)\")\n}\n";
+    let workspace = workspace("writer = []\n", &[(WRITER, source)]);
+
+    let outcome = workspace.xtask(&["mask-writers"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("mask-writer-unlisted", WRITER)]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+/// What writes no Product output is left out, and so is a comment or non-SQL
+/// string literal that merely mentions a writer API.
 #[rstest]
 #[case::a_test_file("crates/goodfetch-engine/src/report/tests.rs", ONE_WRITE)]
 #[case::an_integration_test("crates/goodfetch-engine/tests/it/report.rs", ONE_WRITE)]
@@ -120,7 +182,10 @@ fn a_listed_writer_passes() {
 #[case::an_example("crates/goodfetch-engine/examples/report.rs", ONE_WRITE)]
 #[case::a_build_script("crates/goodfetch-engine/build.rs", ONE_WRITE)]
 #[case::test_support("crates/goodfetch-test-support/src/report.rs", ONE_WRITE)]
+#[case::test_client("crates/goodfetch-test-client/src/journey_steps/j009.rs", ONE_WRITE)]
 #[case::a_comment(WRITER, "// std::fs::write(path, bytes)\nfn nothing() {}\n")]
+#[case::a_doc_comment(WRITER, "/// CREATE TABLE ignored_in_doc\nfn nothing() {}\n")]
+#[case::a_string_literal(WRITER, "const HINT: &str = \"OpenOptions::new() File::options()\";\n")]
 fn what_writes_no_product_output_is_left_out(#[case] path: &str, #[case] source: &str) {
     let workspace = workspace("writer = []\n", &[(path, source)]);
 

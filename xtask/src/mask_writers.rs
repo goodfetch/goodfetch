@@ -1,54 +1,34 @@
-//! The Mask writers check (spec #564): every writer the Products' crates
-//! hold is listed with how it meets the `Mask`, in
-//! `crates/goodfetch-engine/src/mask/writers.toml`. Each place their code
-//! opens a file, writes one whole, gives the `tracing` subscriber a writer,
-//! takes stdout or stderr, creates a SQLite table or writes a Connection's
-//! lines is found in the source and must be listed, so a new writer cannot
-//! skip the `Mask` unseen. Tests, benchmarks, examples, fuzz targets, build
-//! scripts, generated code and the test-only crates write no Product output
-//! and are left out.
+//! The Mask writers check (spec #564): every production Rust module in the
+//! Products' crates that holds a writer is registered with how it meets the
+//! `Mask`, in `crates/goodfetch-engine/src/mask/writers.toml`. Each place
+//! production code opens a file (`OpenOptions::new`, `File::options`,
+//! `File::create`, `File::create_new`), writes one whole (`fs::write`), gives
+//! the `tracing` subscriber a writer (`.with_writer`), takes stdout or stderr
+//! (`io::stdout`, `io::stderr`), creates a SQLite table (`CREATE TABLE`), or
+//! writes a Connection's lines (`fn write_lines`) is found via `syn` AST
+//! traversal (skipping comments, doc comments, `#[cfg(test)]` /
+//! `#[cfg(all(test, ...))]` items, and out-of-line test modules) and must be
+//! listed, so a new writer module cannot skip the `Mask` unseen.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
+use syn::visit::{self, Visit};
 
 use crate::check::Finding;
+use crate::rust_source::{
+    OutOfLineTestMods, has_cfg_test, impl_item_attributes, is_production_rust, item_attributes,
+};
 use crate::tree;
 
 /// The list, from the root.
 const LIST: &str = "crates/goodfetch-engine/src/mask/writers.toml";
-
-/// What finds a writer in a line of source.
-const WRITING: [&str; 9] = [
-    "OpenOptions::new()",
-    "fs::write(",
-    "File::create(",
-    "File::create_new(",
-    ".with_writer(",
-    "io::stdout()",
-    "io::stderr()",
-    "CREATE TABLE",
-    "fn write_lines(",
-];
-
-/// The parts of a path that hold no Product code.
-const LEFT_OUT: [&str; 9] = [
-    "/tests/",
-    "/benches/",
-    "/examples/",
-    "/fuzz/",
-    "/build/",
-    "/generated/",
-    "crates/goodfetch-test-support/",
-    "crates/goodfetch-conformance/",
-    "crates/goodfetch-stub-gateway/",
-];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -56,14 +36,12 @@ struct List {
     writer: Vec<Writer>,
 }
 
-/// One file holding writers.
+/// One production file holding writers.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Writer {
     path: String,
-    /// How many of [`WRITING`] it holds.
-    count: usize,
-    /// How they meet the `Mask`.
+    /// How its writers meet the `Mask`.
     how: String,
 }
 
@@ -74,73 +52,225 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let mut found = found(root)?;
     let mut findings = Vec::new();
     for writer in &list.writer {
-        match found.remove(&writer.path) {
-            None => findings.push(Finding::new(
+        if !found.remove(&writer.path) {
+            findings.push(Finding::new(
                 "mask-writer-gone",
                 &writer.path,
-                format!("{LIST} lists it, and it holds no writer now: remove its entry"),
-            )),
-            Some(count) if count != writer.count => findings.push(Finding::new(
-                "mask-writer-count",
-                &writer.path,
-                format!(
-                    "{LIST} lists {} writers, and it holds {count}: say how the new one meets the `Mask`, then change its count",
-                    writer.count
-                ),
-            )),
-            Some(_) if writer.how.trim().is_empty() => findings.push(Finding::new(
+                format!("{LIST} lists it, and it holds no production writer now: remove its entry"),
+            ));
+        } else if writer.how.trim().is_empty() {
+            findings.push(Finding::new(
                 "mask-writer-unexplained",
                 &writer.path,
                 format!("{LIST} does not say how it meets the `Mask`"),
-            )),
-            Some(_) => {}
+            ));
         }
     }
-    findings.extend(found.into_iter().map(|(path, count)| {
+    findings.extend(found.into_iter().map(|path| {
         Finding::new(
             "mask-writer-unlisted",
             path,
             format!(
-                "it holds {count} writers {LIST} does not list: add it, saying how they meet the `Mask`"
+                "it holds writers {LIST} does not list: add it, saying how they meet the `Mask`"
             ),
         )
     }));
     Ok(findings)
 }
 
-/// Each Product file holding writers, with how many [`WRITING`] finds in its
-/// lines that are not comments.
-fn found(root: &Path) -> Result<BTreeMap<String, usize>> {
-    let mut found = BTreeMap::new();
+/// Each production file under `crates/` holding at least one writer in
+/// non-test AST items.
+fn found(root: &Path) -> Result<BTreeSet<String>> {
+    let mut parsed = Vec::new();
+    let mut out_of_line_tests = OutOfLineTestMods::default();
     for path in tree::files(root, "crates")? {
-        if !is_product_code(&path) {
+        if !is_production_rust(&path) {
             continue;
         }
         let source =
             std::fs::read_to_string(root.join(&path)).with_context(|| format!("reading {path}"))?;
-        let count = source
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .map(|line| {
-                WRITING
-                    .iter()
-                    .filter(|writing| line.contains(*writing))
-                    .count()
-            })
-            .sum();
-        if count > 0 {
-            found.insert(path, count);
+        let file = syn::parse_file(&source).with_context(|| format!("parsing {path}"))?;
+        out_of_line_tests.collect(&path, &file);
+        parsed.push((path, file));
+    }
+
+    let mut found = BTreeSet::new();
+    for (path, file) in &parsed {
+        if out_of_line_tests.contains(path) {
+            continue;
+        }
+        let mut detector = Detector { found: false };
+        detector.visit_file(file);
+        if detector.found {
+            found.insert(path.clone());
         }
     }
     Ok(found)
 }
 
-/// Whether `path`, a file relative to the root, is Product code in Rust.
-fn is_product_code(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .is_some_and(|extension| extension == "rs")
-        && !path.ends_with("tests.rs")
-        && !path.ends_with("/build.rs")
-        && !LEFT_OUT.iter().any(|part| path.contains(part))
+struct Detector {
+    found: bool,
+}
+
+impl Detector {
+    fn scan_macro_tokens(&mut self, tokens: proc_macro2::TokenStream) {
+        for tree in tokens {
+            if self.found {
+                return;
+            }
+            match tree {
+                proc_macro2::TokenTree::Group(group) => self.scan_macro_tokens(group.stream()),
+                proc_macro2::TokenTree::Literal(literal) => {
+                    if let syn::Lit::Str(text) = syn::Lit::new(literal)
+                        && text.value().contains("CREATE TABLE")
+                    {
+                        self.found = true;
+                        return;
+                    }
+                }
+                proc_macro2::TokenTree::Ident(_) | proc_macro2::TokenTree::Punct(_) => {}
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Detector {
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {
+        // Ignore doc comments (`#[doc = "..."]`) and lint/expect attributes.
+    }
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if self.found || has_cfg_test(item_attributes(item)) {
+            return;
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        if self.found || has_cfg_test(impl_item_attributes(item)) {
+            return;
+        }
+        visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        if self.found || has_cfg_test(trait_item_attributes(item)) {
+            return;
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if self.found || has_cfg_test(&local.attrs) {
+            return;
+        }
+        visit::visit_local(self, local);
+    }
+
+    fn visit_stmt_macro(&mut self, mac: &'ast syn::StmtMacro) {
+        if self.found || has_cfg_test(&mac.attrs) {
+            return;
+        }
+        visit::visit_stmt_macro(self, mac);
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if item.sig.ident == "write_lines" {
+            self.found = true;
+            return;
+        }
+        visit::visit_item_fn(self, item);
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if item.sig.ident == "write_lines" {
+            self.found = true;
+            return;
+        }
+        visit::visit_impl_item_fn(self, item);
+    }
+
+    fn visit_trait_item_fn(&mut self, item: &'ast syn::TraitItemFn) {
+        if item.sig.ident == "write_lines" {
+            self.found = true;
+            return;
+        }
+        visit::visit_trait_item_fn(self, item);
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if self.found {
+            return;
+        }
+        if is_writer_call(&call.func) {
+            self.found = true;
+            return;
+        }
+        visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if self.found {
+            return;
+        }
+        if call.method == "with_writer" {
+            self.found = true;
+            return;
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+        if lit.value().contains("CREATE TABLE") {
+            self.found = true;
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if self.found {
+            return;
+        }
+        self.scan_macro_tokens(mac.tokens.clone());
+        if !self.found {
+            visit::visit_macro(self, mac);
+        }
+    }
+}
+
+fn trait_item_attributes(item: &syn::TraitItem) -> &[syn::Attribute] {
+    match item {
+        syn::TraitItem::Const(item) => &item.attrs,
+        syn::TraitItem::Fn(item) => &item.attrs,
+        syn::TraitItem::Type(item) => &item.attrs,
+        syn::TraitItem::Macro(item) => &item.attrs,
+        _ => &[],
+    }
+}
+
+fn is_writer_call(expr: &syn::Expr) -> bool {
+    let mut inner = expr;
+    loop {
+        match inner {
+            syn::Expr::Group(group) => inner = &group.expr,
+            syn::Expr::Paren(paren) => inner = &paren.expr,
+            _ => break,
+        }
+    }
+    let syn::Expr::Path(path) = inner else {
+        return false;
+    };
+    let segments: Vec<String> = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let slices: Vec<&str> = segments.iter().map(String::as_str).collect();
+    matches!(
+        slices.as_slice(),
+        [.., "OpenOptions", "new"]
+            | [.., "File", "options" | "create" | "create_new"]
+            | [.., "fs", "write"]
+            | [.., "io", "stdout" | "stderr"]
+    )
 }

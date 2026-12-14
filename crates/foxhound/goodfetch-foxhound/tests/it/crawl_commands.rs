@@ -394,34 +394,46 @@ fn followed_counts(stderr: &str) -> String {
 
 /// A slower crawl can take one more progress read and cross a decimal
 /// boundary in the final request id. Only those extra id digits vary.
-#[test]
-fn followed_counts_keep_report_payload_bytes_across_request_id_widths() {
-    let counts = |reads: usize, run: &str| {
-        let mut wire = String::new();
-        let mut request = |method: &str, bytes: usize| {
-            writeln!(
-                wire,
-                "goodfetch::cli::wire: message direction=sent kind=request method={method} bytes={bytes}"
-            )
-            .unwrap();
-        };
-        request("hello", 213);
-        request("crawl.start", 100);
-        for _ in 0..reads {
-            request("run.progress", 60);
-        }
-        let id = reads + 2;
-        let report = format!(
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"run.report","params":{{"run_id":"{run}"}}}}"#
-        );
-        request("run.report", report.len());
-        followed_counts(&wire)
+#[rstest]
+#[case::one_digit(7, "counted", 76)]
+#[case::two_digits(8, "counted", 76)]
+#[case::three_digits(98, "counted", 76)]
+#[case::longer_run(8, "counted2", 77)]
+fn followed_counts_keep_report_payload_bytes_across_request_id_widths(
+    #[case] reads: usize,
+    #[case] run: &str,
+    #[case] report_bytes: usize,
+) {
+    let mut wire = String::new();
+    let mut request = |method: &str, bytes: usize| {
+        writeln!(
+            wire,
+            "goodfetch::cli::wire: message direction=sent kind=request method={method} bytes={bytes}"
+        )
+        .unwrap();
     };
+    request("hello", 213);
+    request("crawl.start", 100);
+    for _ in 0..reads {
+        request("run.progress", 60);
+    }
+    let id = reads + 2;
+    let report = format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"run.report","params":{{"run_id":"{run}"}}}}"#
+    );
+    request("run.report", report.len());
 
-    let expected = counts(7, "counted");
-    assert_eq!(counts(8, "counted"), expected);
-    assert_eq!(counts(98, "counted"), expected);
-    assert_ne!(counts(8, "counted2"), expected);
+    let actual = followed_counts(&wire);
+
+    assert_eq!(
+        actual,
+        format!(
+            "1 x sent request hello, 213 bytes\n\
+             1 x sent request crawl.start, 100 bytes\n\
+             N x sent request run.progress\n\
+             1 x sent request run.report, {report_bytes} bytes\n"
+        )
+    );
 }
 
 /// Protocol counts (ADR 0071): the messages `crawl start --follow`, `run

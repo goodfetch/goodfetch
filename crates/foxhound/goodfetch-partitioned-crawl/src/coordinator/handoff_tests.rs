@@ -2109,8 +2109,7 @@ struct EndedOwnerResolveFixture {
 
 fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
     let env = TestEnv::new();
-    let clock = Clock::system();
-    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let (owner, store) = inline_store(&env);
     let version = ProductVersion::parse("0.1.0").unwrap();
     let state = Arc::new(State::new(CrawlRuntime::default()));
 
@@ -2194,16 +2193,11 @@ fn ended_owner_resolve_fixture() -> EndedOwnerResolveFixture {
         Arc::clone(&owner),
     );
     state.remember_host_handles(
-        Some(UserStore::open(
-            env.folder().join("partitioned-crawls.sqlite"),
-            &crate::store::STORE,
-            None,
-            Arc::clone(&owner),
-        )),
+        Some(store),
         || owner.blocking_threads(),
         Some(&peer),
         || run_index.clone(),
-        || clock,
+        Clock::system,
         || goodfetch_engine::tasks::TaskStarter::clone(&owner),
     );
     EndedOwnerResolveFixture {
@@ -4171,12 +4165,14 @@ enum OrphanedSlotRaceKind {
     EpochBumpDifferentMember,
     CrawlRemoved,
     AlreadyPresentSameSlot,
+    CommitRefused,
 }
 
 #[rstest::rstest]
 #[case::epoch_bump_different_member(OrphanedSlotRaceKind::EpochBumpDifferentMember)]
 #[case::crawl_removed(OrphanedSlotRaceKind::CrawlRemoved)]
 #[case::already_present_same_slot(OrphanedSlotRaceKind::AlreadyPresentSameSlot)]
+#[case::commit_refused(OrphanedSlotRaceKind::CommitRefused)]
 #[tokio::test]
 async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
     #[case] kind: OrphanedSlotRaceKind,
@@ -4184,7 +4180,7 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
     use goodfetch_protocol::run::RUN_ABORT;
 
     let env = TestEnv::new();
-    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let (owner, store) = inline_store(&env);
     let version = ProductVersion::parse("0.1.0").unwrap();
     let clock = Clock::system();
     let crawl_id = RunId::parse("orphan-rebal").unwrap();
@@ -4214,6 +4210,18 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
     .unwrap();
 
     let state = Arc::new(State::new(CrawlRuntime::default()));
+    if matches!(kind, OrphanedSlotRaceKind::CommitRefused) {
+        store
+            .write(|db| {
+                db.execute_batch(
+                    "CREATE TRIGGER refuse_add BEFORE INSERT ON partitioned_crawls
+             BEGIN SELECT RAISE(ABORT, 'write refused'); END;",
+                )
+            })
+            .await
+            .unwrap();
+        state.bind_store(store);
+    }
     state.cache_record(PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
         map: map_e1.clone(),
@@ -4273,6 +4281,7 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
                 // Simulate a concurrent state change right as `new_slot`
                 // finishes starting on `worker-b`, before Lead commits.
                 match kind {
+                    OrphanedSlotRaceKind::CommitRefused => {}
                     OrphanedSlotRaceKind::EpochBumpDifferentMember => {
                         let mut slots = map_e1_for_race.slots.clone();
                         slots.push(PartitionSlot {
@@ -4336,6 +4345,11 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
         "stale rebalance must not publish map after conflict"
     );
     match kind {
+        OrphanedSlotRaceKind::CommitRefused => {
+            assert_eq!(aborted.lock().as_slice(), [p2.as_str()]);
+            assert_eq!(unprepared.lock().as_slice(), [p2.as_str()]);
+            assert_eq!(state.get_known(&crawl_id).unwrap().map, map_e1);
+        }
         OrphanedSlotRaceKind::EpochBumpDifferentMember => {
             assert_eq!(
                 aborted.lock().as_slice(),

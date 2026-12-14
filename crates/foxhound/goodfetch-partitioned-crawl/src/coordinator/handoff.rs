@@ -795,22 +795,21 @@ async fn commit_domain_override_at_epoch(
     base_epoch: u64,
     domain_key: &str,
     target_partition: u32,
-) -> Result<Option<(PartitionMap, PartitionedCrawlRecord)>, CallError> {
+) -> Result<Option<PartitionMap>, CallError> {
     let domain_key = domain_key.to_owned();
     let (commit_result, updated_record) = state
         .commit_known_record(crawl_id, move |current, _| {
             if current.map.map_epoch != base_epoch {
                 return None;
             }
-            let new_map = current
+            current.map = current
                 .map
-                .with_domain_override(domain_key.to_owned(), target_partition)?;
-            current.map = new_map.clone();
-            current.known_domains.insert(domain_key.to_owned());
-            Some(new_map)
+                .with_domain_override(domain_key.clone(), target_partition)?;
+            current.known_domains.insert(domain_key);
+            Some(())
         })
         .await?;
-    Ok(commit_result.map(|new_map| (new_map, updated_record)))
+    Ok(commit_result.map(|()| updated_record.map))
 }
 
 impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
@@ -870,7 +869,7 @@ impl PeerExtensionHandler for RerouteAdoptedDomainHandler {
                     })
                     .expect("invariant: RerouteAdoptedDomainResponse encodes"));
                 };
-                let Some((new_map, _)) = commit_domain_override_at_epoch(
+                let Some(new_map) = commit_domain_override_at_epoch(
                     &state,
                     &req.crawl_id,
                     base_epoch,
@@ -1540,6 +1539,34 @@ async fn cleanup_reowned_source_domain(
     true
 }
 
+/// Keep a newer assignment fenced while committing the older outbound handoff.
+async fn preserve_incoming_hold(
+    state: &State,
+    crawl_id: &RunId,
+    source_run_id: &RunId,
+    domain_key: &str,
+    map_epoch: u64,
+) -> Result<bool, CallError> {
+    if state.has_newer_held_incoming(source_run_id, domain_key, map_epoch) {
+        return Ok(true);
+    }
+    let Some(newer_epoch) =
+        state.domain_reassigned_to_source_in_map(crawl_id, source_run_id, domain_key, map_epoch)
+    else {
+        return Ok(false);
+    };
+    state
+        .hold_incoming_domains_if_live(source_run_id, vec![domain_key.to_owned()])
+        .await?;
+    state.record_held_incoming_fences(
+        source_run_id,
+        newer_epoch,
+        [(domain_key.to_owned(), None)],
+        false,
+    );
+    Ok(true)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "cleanup helper needs crawl/source identifiers, epoch guards, refetch-stop flag, cleanup mode, and transferred areas"
@@ -1578,31 +1605,16 @@ async fn cleanup_acked_source_domain(
     }
     match cleanup {
         SourceCleanup::Live => {
-            let mut preserve_held_incoming =
-                state.has_newer_held_incoming(source_run_id, domain_key, map_epoch);
-            if !preserve_held_incoming
-                && let Some(newer_epoch) = state.domain_reassigned_to_source_in_map(
-                    crawl_id,
-                    source_run_id,
-                    domain_key,
-                    map_epoch,
-                )
-            {
-                state.record_held_incoming_fences(
-                    source_run_id,
-                    newer_epoch,
-                    [(domain_key.to_owned(), None)],
-                    false,
-                );
-                if let Err(error) = state
-                    .hold_incoming_domains_if_live(source_run_id, vec![domain_key.to_owned()])
+            let preserve_held_incoming =
+                match preserve_incoming_hold(state, crawl_id, source_run_id, domain_key, map_epoch)
                     .await
                 {
-                    tracing::warn!(%error, "could not preserve the new owner's incoming hold");
-                    return false;
-                }
-                preserve_held_incoming = true;
-            }
+                    Ok(held) => held,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not preserve the new owner's incoming hold");
+                        return false;
+                    }
+                };
             if let Err(error) = state
                 .commit_drained_domain_if_live(
                     source_run_id,
@@ -2417,7 +2429,7 @@ async fn list_slot_domains_with_warm_retry(
 }
 
 enum AddedSlotCommit {
-    Committed(PartitionMap),
+    Committed,
     Orphaned,
     AlreadyPresent,
 }
@@ -2440,7 +2452,7 @@ async fn abort_and_unprepare_orphan_slot(peer: &Arc<dyn GroupPeer>, slot: &Parti
 
 async fn rebalance_crawl_for_added_member(
     state: &Arc<State>,
-    mut record: PartitionedCrawlRecord,
+    record: PartitionedCrawlRecord,
     member: &str,
     peer_address: &str,
     ctx: &GroupMembershipContext,
@@ -2454,7 +2466,7 @@ async fn rebalance_crawl_for_added_member(
     if !any_partition_running(&ctx.peer, &record.map).await {
         return;
     }
-    let old_map = record.map.clone();
+    let old_map = record.map;
     let Some((new_map, new_slot)) = map_with_added_member(
         &old_map,
         &record.crawl_id,
@@ -2476,7 +2488,6 @@ async fn rebalance_crawl_for_added_member(
             .extend(list_slot_domains_with_warm_retry(&ctx.peer, &record.crawl_id, slot).await);
     }
     state.record_domains(&record.crawl_id, domain_set.iter().cloned());
-    record.known_domains.extend(domain_set.iter().cloned());
     let domains: Vec<String> = domain_set.into_iter().collect();
     let moves = compute_moves(&old_map, &new_map, &domains);
     let held_for_new: Vec<String> = moves.iter().map(|m| m.domain_key.clone()).collect();
@@ -2497,7 +2508,7 @@ async fn rebalance_crawl_for_added_member(
     let added = new_slot.clone();
     let commit = state
         .commit_known_record(&record.crawl_id, move |current, _| {
-            current.known_domains.extend(domains.iter().cloned());
+            current.known_domains.extend(domains);
             if current.map.map_epoch != old_map.map_epoch {
                 let already_present = current
                     .map
@@ -2510,19 +2521,17 @@ async fn rebalance_crawl_for_added_member(
                     AddedSlotCommit::Orphaned
                 };
             }
-            current.map = new_map.clone();
-            AddedSlotCommit::Committed(new_map)
+            current.map = new_map;
+            AddedSlotCommit::Committed
         })
         .await;
     let committed_map = match commit {
-        Ok((AddedSlotCommit::Committed(map), _)) => map,
+        Ok((AddedSlotCommit::Committed, committed)) => committed.map,
         Ok((AddedSlotCommit::AlreadyPresent, _)) => return,
-        Err(error) => {
-            tracing::error!(%error, "could not commit the added Partition");
-            abort_and_unprepare_orphan_slot(&ctx.peer, &new_slot).await;
-            return;
-        }
-        Ok((AddedSlotCommit::Orphaned, _)) => {
+        Err(_) | Ok((AddedSlotCommit::Orphaned, _)) => {
+            if let Err(error) = commit {
+                tracing::error!(%error, "could not commit the added Partition");
+            }
             // A concurrent epoch bump or crawl removal beat us after `new_slot`
             // was already prepared and started on `new_slot.member`. Abort and
             // unprepare the orphaned slot so it does not linger outside the
@@ -2533,15 +2542,12 @@ async fn rebalance_crawl_for_added_member(
     };
     trace_publish_map(committed_map.map_epoch);
 
-    let mut hold_by_member = BTreeMap::new();
-    hold_by_member.insert(new_slot.member.clone(), held_for_new.clone());
-    let hold_from_by_member = hold_sources_from_moves(&new_slot.member, &moves);
     let publication = broadcast_publish_map(
         &ctx.peer,
         &record.crawl_id,
         &committed_map,
-        &hold_by_member,
-        &hold_from_by_member,
+        &BTreeMap::from([(new_slot.member.clone(), held_for_new)]),
+        &hold_sources_from_moves(&new_slot.member, &moves),
     )
     .await;
     drain_and_activate_added_domains(

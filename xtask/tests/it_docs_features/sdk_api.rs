@@ -420,3 +420,254 @@ fn an_announcement_of_an_sdk_break_that_no_longer_breaks_fails() {
     );
     assert_eq!(outcome.code, 1);
 }
+
+fn generated_experimental_workspace() -> Workspace {
+    let workspace = Workspace::from_fixture("empty");
+    workspace.link_installed_runners();
+    workspace.write(".gitignore", b"/node_modules\n/.venv\n");
+    write_ts_experimental_fixture(&workspace);
+    write_py_experimental_fixture(&workspace);
+    let previous = workspace.commit_all();
+    workspace.write(API, format!("previous = \"{previous}\"\n").as_bytes());
+    workspace
+}
+
+fn write_ts_experimental_fixture(workspace: &Workspace) {
+    workspace.write(
+        "sdks/typescript/collie/package.json",
+        br#"{
+  "name": "@goodfetch/collie",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./generated": "./src/generated/index.ts"
+  }
+}
+"#,
+    );
+    workspace.write(
+        "sdks/typescript/collie/tsconfig.json",
+        br#"{
+  "compilerOptions": {
+    "target": "es2024",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "declaration": true,
+    "isolatedDeclarations": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "types": []
+  },
+  "include": ["src"]
+}
+"#,
+    );
+    workspace.write(
+        "sdks/typescript/collie/src/generated/types.ts",
+        br"/**
+ * What `run.abort` takes.
+ *
+ * @experimental
+ */
+export interface RunAbortParams {
+  /** Whether the abort was forwarded. */
+  forwarded?: boolean;
+  /** The Run's ID. */
+  runId: string;
+}
+
+/**
+ * What `daemon.health` answers.
+ */
+export interface DaemonHealth {
+  /** Whether the daemon is healthy. */
+  ok: boolean;
+}
+",
+    );
+    workspace.write(
+        "sdks/typescript/collie/src/generated/operations.ts",
+        br#"import type { DaemonHealth, RunAbortParams } from "./types.ts";
+
+export interface CollieOperationTypes {
+  /**
+   * Stops a Run.
+   *
+   * @experimental
+   */
+  "run.abort": { params: RunAbortParams; result: DaemonHealth };
+  /**
+   * Checks daemon health.
+   */
+  "daemon.health": { params: DaemonHealth; result: DaemonHealth };
+}
+"#,
+    );
+    workspace.write(
+        "sdks/typescript/collie/src/generated/index.ts",
+        b"export type { DaemonHealth, RunAbortParams } from \"./types.ts\";\nexport * from \"./operations.ts\";\n",
+    );
+    workspace.write(
+        INDEX,
+        b"export type { DaemonHealth, RunAbortParams } from \"./generated/types.ts\";\n",
+    );
+}
+
+fn write_py_experimental_fixture(workspace: &Workspace) {
+    workspace.write(
+        "sdks/python/collie/src/goodfetch_collie/__init__.py",
+        b"\"\"\"Collie.\"\"\"\n\nfrom goodfetch_collie.generated.models import DaemonHealth, RunAbortParams, RunId\n",
+    );
+    workspace.write(
+        "sdks/python/collie/src/goodfetch_collie/generated/__init__.py",
+        b"\"\"\"Generated.\"\"\"\n",
+    );
+    workspace.write(
+        "sdks/python/collie/src/goodfetch_collie/generated/models.py",
+        br#""""Generated models."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, RootModel
+
+
+class RunAbortParams(BaseModel):
+    """What `run.abort` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    forwarded: bool | None = None
+    run_id: str
+
+
+class RunId(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
+    root: str
+    """A Run's ID.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+
+class DaemonHealth(BaseModel):
+    """What `daemon.health` answers."""
+
+    ok: bool
+"#,
+    );
+    workspace.write(
+        "sdks/python/collie/src/goodfetch_collie/generated/plugins.py",
+        br#""""Generated plugins."""
+
+from typing import TypedDict
+
+
+class SdkHandlerOptions(TypedDict, total=False):
+    """Generated connect() options."""
+
+    sample_stores: object | None
+    """Experimental plugin kind.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    stable_hooks: object | None
+    """Stable plugin kind."""
+"#,
+    );
+}
+
+#[test]
+fn a_planted_change_to_a_generated_experimental_type_passes_while_a_stable_type_fails() {
+    let workspace = generated_experimental_workspace();
+
+    // 1. Plant breaking changes on Experimental generated types, fields, and RootModel:
+    //    must pass without any announcement.
+    workspace.edit(
+        "sdks/typescript/collie/src/generated/types.ts",
+        "  forwarded?: boolean;\n",
+        "  relayed: number;\n",
+    );
+    workspace.edit(
+        "sdks/typescript/collie/src/generated/operations.ts",
+        "  \"run.abort\": { params: RunAbortParams; result: DaemonHealth };\n",
+        "  \"run.abort\": { params: RunAbortParams; result: RunAbortParams };\n",
+    );
+    workspace.edit(
+        "sdks/python/collie/src/goodfetch_collie/generated/models.py",
+        "    forwarded: bool | None = None\n",
+        "    relayed: int\n",
+    );
+    workspace.edit(
+        "sdks/python/collie/src/goodfetch_collie/generated/models.py",
+        "class RunId(RootModel[str]):\n    \"\"\"Experimental: outside semver until it is promoted (ADR 0030).\"\"\"\n\n    root: str\n",
+        "class RunId(RootModel[int]):\n    \"\"\"Experimental: outside semver until it is promoted (ADR 0030).\"\"\"\n\n    root: int\n",
+    );
+    workspace.edit(
+        "sdks/python/collie/src/goodfetch_collie/generated/plugins.py",
+        "    sample_stores: object | None\n    \"\"\"Experimental plugin kind.\n\n    Experimental: outside semver until it is promoted (ADR 0030).\n    \"\"\"\n\n",
+        "",
+    );
+
+    let exp_outcome = workspace.xtask(&["sdk-api"]);
+    assert_eq!(
+        exp_outcome.findings(),
+        vec![],
+        "Experimental generated type changes must pass without announcement:\n{}\n{}",
+        exp_outcome.stdout,
+        exp_outcome.stderr
+    );
+    assert_eq!(exp_outcome.code, 0);
+
+    // 2. Plant the exact same breaking changes on Stable generated types/fields:
+    //    must fail as unannounced breaks in both TypeScript and Python.
+    workspace.edit(
+        "sdks/typescript/collie/src/generated/types.ts",
+        "  ok: boolean;\n",
+        "  healthy: string;\n",
+    );
+    workspace.edit(
+        "sdks/python/collie/src/goodfetch_collie/generated/models.py",
+        "    ok: bool\n",
+        "    healthy: str\n",
+    );
+    workspace.edit(
+        "sdks/python/collie/src/goodfetch_collie/generated/plugins.py",
+        "    stable_hooks: object | None\n    \"\"\"Stable plugin kind.\"\"\"\n",
+        "",
+    );
+
+    let stable_outcome = workspace.xtask(&["sdk-api"]);
+    assert_eq!(
+        stable_outcome.code, 1,
+        "Stable generated type changes must fail:\n{}\n{}",
+        stable_outcome.stdout, stable_outcome.stderr
+    );
+    assert!(
+        stable_outcome.findings().contains(&finding(
+            "unannounced-break",
+            "typescript @goodfetch/collie DaemonHealth"
+        )),
+        "{:?}",
+        stable_outcome.findings()
+    );
+    assert!(
+        stable_outcome.findings().contains(&finding(
+            "unannounced-break",
+            "python goodfetch_collie.generated.models DaemonHealth"
+        )),
+        "{:?}",
+        stable_outcome.findings()
+    );
+    assert!(
+        stable_outcome.findings().contains(&finding(
+            "unannounced-break",
+            "python goodfetch_collie.generated.plugins SdkHandlerOptions"
+        )),
+        "{:?}",
+        stable_outcome.findings()
+    );
+}

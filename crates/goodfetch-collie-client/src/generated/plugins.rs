@@ -102,6 +102,8 @@ pub const PLUGIN_KIND_SPECS: &[PluginKindSpec] = &[
 ///
 /// Dropping this call unanswered fails it with `browser_backend_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct BrowserCall {
     inner: crate::HandlerCall,
@@ -119,12 +121,16 @@ impl BrowserCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::kinds::BrowserLaunchParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -140,6 +146,8 @@ impl BrowserCall {
     /// Error code; any other `BoxError` raises `browser_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -150,6 +158,8 @@ impl BrowserCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -159,12 +169,16 @@ impl BrowserCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -175,6 +189,8 @@ impl BrowserCall {
 ///
 /// Dropping this call unanswered fails it with `challenge_solver_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct ChallengeCall {
     inner: crate::HandlerCall,
@@ -192,12 +208,16 @@ impl ChallengeCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::kinds::ChallengeSolveParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -213,6 +233,8 @@ impl ChallengeCall {
     /// Error code; any other `BoxError` raises `challenge_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -223,6 +245,8 @@ impl ChallengeCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -232,12 +256,16 @@ impl ChallengeCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -248,6 +276,8 @@ impl ChallengeCall {
 ///
 /// Dropping this call unanswered fails it with `code_source_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct CodeCall {
     inner: crate::HandlerCall,
@@ -265,12 +295,16 @@ impl CodeCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::kinds::CodeReadParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -286,6 +320,8 @@ impl CodeCall {
     /// Error code; any other `BoxError` raises `code_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -296,6 +332,8 @@ impl CodeCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -305,12 +343,16 @@ impl CodeCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -321,6 +363,8 @@ impl CodeCall {
 ///
 /// Dropping this call unanswered fails it with `decision_provider_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct DecisionCall {
     inner: crate::HandlerCall,
@@ -338,12 +382,16 @@ impl DecisionCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::kinds::DecisionDecideParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -359,6 +407,8 @@ impl DecisionCall {
     /// Error code; any other `BoxError` raises `decision_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -369,6 +419,8 @@ impl DecisionCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -378,12 +430,16 @@ impl DecisionCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -394,6 +450,8 @@ impl DecisionCall {
 ///
 /// Dropping this call unanswered fails it with `extractor_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct ExtractCall {
     inner: crate::HandlerCall,
@@ -411,12 +469,16 @@ impl ExtractCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::extractor::ExtractContentParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -432,6 +494,8 @@ impl ExtractCall {
     /// Error code; any other `BoxError` raises `extract_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -442,6 +506,8 @@ impl ExtractCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -451,12 +517,16 @@ impl ExtractCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -467,6 +537,8 @@ impl ExtractCall {
 ///
 /// Dropping this call unanswered fails it with `model_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct ModelCall {
     inner: crate::HandlerCall,
@@ -484,12 +556,16 @@ impl ModelCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::kinds::ModelCompleteParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -505,6 +581,8 @@ impl ModelCall {
     /// Error code; any other `BoxError` raises `model_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -515,6 +593,8 @@ impl ModelCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -524,12 +604,16 @@ impl ModelCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -540,6 +624,8 @@ impl ModelCall {
 ///
 /// Dropping this call unanswered fails it with `notification_channel_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct NotificationCall {
     inner: crate::HandlerCall,
@@ -557,12 +643,16 @@ impl NotificationCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::notification::NotificationSendParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -575,6 +665,8 @@ impl NotificationCall {
     }
 
     /// Marks this Notification event as delivered (ADR 0027 and 0104).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -589,6 +681,8 @@ impl NotificationCall {
     /// Error code; any other `BoxError` raises `notification_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -599,6 +693,8 @@ impl NotificationCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -608,12 +704,16 @@ impl NotificationCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -624,6 +724,8 @@ impl NotificationCall {
 ///
 /// Dropping this call unanswered fails it with `proxy_provider_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct ProxyCall {
     inner: crate::HandlerCall,
@@ -641,12 +743,16 @@ impl ProxyCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::kinds::ProxyAcquireParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -662,6 +768,8 @@ impl ProxyCall {
     /// Error code; any other `BoxError` raises `proxy_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -672,6 +780,8 @@ impl ProxyCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -681,12 +791,16 @@ impl ProxyCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -697,6 +811,8 @@ impl ProxyCall {
 ///
 /// Dropping this call unanswered fails it with `sample_store_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct SampleStoreCall {
     inner: crate::HandlerCall,
@@ -714,12 +830,16 @@ impl SampleStoreCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::sample::SampleStorePutParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -735,6 +855,8 @@ impl SampleStoreCall {
     /// Error code; any other `BoxError` raises `sample_store_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -745,6 +867,8 @@ impl SampleStoreCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -754,12 +878,16 @@ impl SampleStoreCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -770,6 +898,8 @@ impl SampleStoreCall {
 ///
 /// Dropping this call unanswered fails it with `search_provider_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct SearchCall {
     inner: crate::HandlerCall,
@@ -787,12 +917,16 @@ impl SearchCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::kinds::SearchQueryParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -808,6 +942,8 @@ impl SearchCall {
     /// Error code; any other `BoxError` raises `search_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -818,6 +954,8 @@ impl SearchCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -827,12 +965,16 @@ impl SearchCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -843,6 +985,8 @@ impl SearchCall {
 ///
 /// Dropping this call unanswered fails it with `secret_unavailable` (ADR 0104).
 /// Implements `Send + 'static` and is intentionally not `Clone`.
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Debug)]
 pub struct SecretCall {
     inner: crate::HandlerCall,
@@ -860,12 +1004,16 @@ impl SecretCall {
     }
 
     /// The decoded request payload sent by the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn request(&self) -> &::goodfetch_protocol::plugin::secret::SecretResolveParams {
         &self.request
     }
 
     /// Sends the handler's answer back to the engine.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -881,6 +1029,8 @@ impl SecretCall {
     /// Error code; any other `BoxError` raises `secret_handler_failed` carrying the
     /// handler's name, error type and message (ADRs 0104 and 0109).
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended.
@@ -891,6 +1041,8 @@ impl SecretCall {
 
     /// Resolves once the engine cancels this call with `$/cancel`.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Cancel safety
     ///
     /// Dropping the future stops waiting without altering the call's
@@ -900,12 +1052,16 @@ impl SecretCall {
     }
 
     /// Whether the engine has cancelled this call.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.inner.is_cancelled()
     }
 
     /// The tracing span parented to the incoming request's W3C Trace context (ADR 0132).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn span(&self) -> ::tracing::Span {
         self.inner.span()
@@ -916,6 +1072,8 @@ impl crate::ClientConnection {
     /// Opens the single-reader stream of `browser` SDK handler calls for `name`.
     ///
     /// Supplies a Session's browser in place of the built-in browser launcher.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -932,6 +1090,8 @@ impl crate::ClientConnection {
     ///
     /// Solves a page Challenge when `challenge.solver` chooses it.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended, and `setting_invalid` when `name`
@@ -947,6 +1107,8 @@ impl crate::ClientConnection {
     ///
     /// Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended, and `setting_invalid` when `name`
@@ -958,6 +1120,8 @@ impl crate::ClientConnection {
     /// Opens the single-reader stream of `decision` SDK handler calls for `name`.
     ///
     /// Picks one of several options for a decision step.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -974,6 +1138,8 @@ impl crate::ClientConnection {
     ///
     /// Reads a page's main content in place of the main-content step, on the page Collie is on.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended, and `setting_invalid` when `name`
@@ -988,6 +1154,8 @@ impl crate::ClientConnection {
     /// Opens the single-reader stream of `model` SDK handler calls for `name`.
     ///
     /// Answers model calls for Model references naming this provider.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -1004,6 +1172,8 @@ impl crate::ClientConnection {
     ///
     /// Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended, and `setting_invalid` when `name`
@@ -1018,6 +1188,8 @@ impl crate::ClientConnection {
     /// Opens the single-reader stream of `proxy` SDK handler calls for `name`.
     ///
     /// Supplies one proxy per Session when `proxy.provider` chooses it.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -1034,6 +1206,8 @@ impl crate::ClientConnection {
     ///
     /// Keeps values by key for the sample operations.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended, and `setting_invalid` when `name`
@@ -1049,6 +1223,8 @@ impl crate::ClientConnection {
     ///
     /// Answers search queries when `search.provider` chooses it.
     ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
     /// # Errors
     ///
     /// `closed` once the Connection has ended, and `setting_invalid` when `name`
@@ -1063,6 +1239,8 @@ impl crate::ClientConnection {
     /// Opens the single-reader stream of `secret` SDK handler calls for `name`.
     ///
     /// Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
     /// # Errors
     ///
@@ -1086,6 +1264,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             ///
             /// Supplies a Session's browser in place of the built-in browser launcher.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::browser_requests`].
@@ -1099,6 +1279,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             /// Blocking iterator of `challenge` SDK handler calls for `name`.
             ///
             /// Solves a page Challenge when `challenge.solver` chooses it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1114,6 +1296,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             ///
             /// Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::code_requests`].
@@ -1127,6 +1311,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             /// Blocking iterator of `decision` SDK handler calls for `name`.
             ///
             /// Picks one of several options for a decision step.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1142,6 +1328,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             ///
             /// Reads a page's main content in place of the main-content step, on the page Collie is on.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::extract_requests`].
@@ -1155,6 +1343,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             /// Blocking iterator of `model` SDK handler calls for `name`.
             ///
             /// Answers model calls for Model references naming this provider.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1170,6 +1360,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             ///
             /// Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::notification_requests`].
@@ -1183,6 +1375,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             /// Blocking iterator of `proxy` SDK handler calls for `name`.
             ///
             /// Supplies one proxy per Session when `proxy.provider` chooses it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1198,6 +1392,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             ///
             /// Keeps values by key for the sample operations.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::sample_store_requests`].
@@ -1212,6 +1408,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             ///
             /// Answers search queries when `search.provider` chooses it.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::search_requests`].
@@ -1225,6 +1423,8 @@ macro_rules! impl_blocking_client_plugin_streams {
             /// Blocking iterator of `secret` SDK handler calls for `name`.
             ///
             /// Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1247,6 +1447,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `browser` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Supplies a Session's browser in place of the built-in browser launcher.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn browser_backend(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("browser", name.into());
@@ -1255,6 +1457,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `challenge` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Solves a page Challenge when `challenge.solver` chooses it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn challenge_solver(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("challenge", name.into());
@@ -1263,6 +1467,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `code` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn code_source(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("code", name.into());
@@ -1271,6 +1477,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `decision` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Picks one of several options for a decision step.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn decision_provider(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("decision", name.into());
@@ -1279,6 +1487,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `extract` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Reads a page's main content in place of the main-content step, on the page Collie is on.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn extractor(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("extract", name.into());
@@ -1287,6 +1497,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `model` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Answers model calls for Model references naming this provider.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn model_provider(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("model", name.into());
@@ -1295,6 +1507,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `notification` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn notification_channel(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("notification", name.into());
@@ -1303,6 +1517,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `proxy` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Supplies one proxy per Session when `proxy.provider` chooses it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn proxy_provider(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("proxy", name.into());
@@ -1311,6 +1527,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `sample_store` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Keeps values by key for the sample operations.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn sample_store(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("sample_store", name.into());
@@ -1319,6 +1537,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `search` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Answers search queries when `search.provider` chooses it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn search_provider(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("search", name.into());
@@ -1327,6 +1547,8 @@ macro_rules! impl_connect_options_plugin_builders {
             /// Declares a `secret` SDK handler named `name` on this connection (ADR 0104).
             ///
             /// Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             #[must_use]
             pub fn secret_provider(mut self, name: impl Into<String>) -> Self {
                 self.register_handler("secret", name.into());
@@ -1345,6 +1567,8 @@ macro_rules! impl_collie_plugin_streams {
             ///
             /// Supplies a Session's browser in place of the built-in browser launcher.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// `closed` once the connection has ended, and `setting_invalid` when `name`
@@ -1358,6 +1582,8 @@ macro_rules! impl_collie_plugin_streams {
             /// Opens the single-reader stream of `challenge` SDK handler calls for `name` (ADR 0104).
             ///
             /// Solves a page Challenge when `challenge.solver` chooses it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1373,6 +1599,8 @@ macro_rules! impl_collie_plugin_streams {
             ///
             /// Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// `closed` once the connection has ended, and `setting_invalid` when `name`
@@ -1386,6 +1614,8 @@ macro_rules! impl_collie_plugin_streams {
             /// Opens the single-reader stream of `decision` SDK handler calls for `name` (ADR 0104).
             ///
             /// Picks one of several options for a decision step.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1401,6 +1631,8 @@ macro_rules! impl_collie_plugin_streams {
             ///
             /// Reads a page's main content in place of the main-content step, on the page Collie is on.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// `closed` once the connection has ended, and `setting_invalid` when `name`
@@ -1414,6 +1646,8 @@ macro_rules! impl_collie_plugin_streams {
             /// Opens the single-reader stream of `model` SDK handler calls for `name` (ADR 0104).
             ///
             /// Answers model calls for Model references naming this provider.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1429,6 +1663,8 @@ macro_rules! impl_collie_plugin_streams {
             ///
             /// Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// `closed` once the connection has ended, and `setting_invalid` when `name`
@@ -1442,6 +1678,8 @@ macro_rules! impl_collie_plugin_streams {
             /// Opens the single-reader stream of `proxy` SDK handler calls for `name` (ADR 0104).
             ///
             /// Supplies one proxy per Session when `proxy.provider` chooses it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1457,6 +1695,8 @@ macro_rules! impl_collie_plugin_streams {
             ///
             /// Keeps values by key for the sample operations.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// `closed` once the connection has ended, and `setting_invalid` when `name`
@@ -1471,6 +1711,8 @@ macro_rules! impl_collie_plugin_streams {
             ///
             /// Answers search queries when `search.provider` chooses it.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// `closed` once the connection has ended, and `setting_invalid` when `name`
@@ -1484,6 +1726,8 @@ macro_rules! impl_collie_plugin_streams {
             /// Opens the single-reader stream of `secret` SDK handler calls for `name` (ADR 0104).
             ///
             /// Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1508,6 +1752,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             ///
             /// Supplies a Session's browser in place of the built-in browser launcher.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::browser_requests`].
@@ -1520,6 +1766,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             /// Opens the blocking iterator of `challenge` SDK handler calls for `name` (ADR 0104).
             ///
             /// Solves a page Challenge when `challenge.solver` chooses it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1534,6 +1782,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             ///
             /// Reads a one-time login code when `secrets.placeholders.<name>.code_source` names it.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::code_requests`].
@@ -1546,6 +1796,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             /// Opens the blocking iterator of `decision` SDK handler calls for `name` (ADR 0104).
             ///
             /// Picks one of several options for a decision step.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1560,6 +1812,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             ///
             /// Reads a page's main content in place of the main-content step, on the page Collie is on.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::extract_requests`].
@@ -1572,6 +1826,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             /// Opens the blocking iterator of `model` SDK handler calls for `name` (ADR 0104).
             ///
             /// Answers model calls for Model references naming this provider.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1586,6 +1842,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             ///
             /// Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::notification_requests`].
@@ -1598,6 +1856,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             /// Opens the blocking iterator of `proxy` SDK handler calls for `name` (ADR 0104).
             ///
             /// Supplies one proxy per Session when `proxy.provider` chooses it.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///
@@ -1612,6 +1872,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             ///
             /// Keeps values by key for the sample operations.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::sample_store_requests`].
@@ -1625,6 +1887,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             ///
             /// Answers search queries when `search.provider` chooses it.
             ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
+            ///
             /// # Errors
             ///
             /// As [`$crate::ClientConnection::search_requests`].
@@ -1637,6 +1901,8 @@ macro_rules! impl_blocking_collie_plugin_streams {
             /// Opens the blocking iterator of `secret` SDK handler calls for `name` (ADR 0104).
             ///
             /// Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+            ///
+            /// Experimental: outside semver until it is promoted (ADR 0030).
             ///
             /// # Errors
             ///

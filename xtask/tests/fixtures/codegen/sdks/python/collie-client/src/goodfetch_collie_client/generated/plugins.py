@@ -96,12 +96,20 @@ class AsyncSdkHandlerOptions(TypedDict, total=False):
     """Generated `connect()` keyword options for Collie's async SDK handlers (ADR 0104)."""
 
     sample_stores: Mapping[str, AsyncSampleStoreHandler] | None
+    """Keeps values by key for the sample operations.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class SdkHandlerOptions(TypedDict, total=False):
     """Generated `connect()` keyword options for Collie's sync SDK handlers (ADR 0104)."""
 
     sample_stores: Mapping[str, SampleStoreHandler] | None
+    """Keeps values by key for the sample operations.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 SDK_HANDLER_SPECS: Final[tuple[SdkHandlerSpec, ...]] = (

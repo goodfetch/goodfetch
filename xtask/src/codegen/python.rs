@@ -74,7 +74,16 @@ fn open_values_module(layer: &Layer, open: &[(String, OpenValues)]) -> String {
             "\n{name}: TypeAlias = Literal[{}] | str",
             values.literals().join(", ")
         );
-        let _ = writeln!(text, "\"\"\"{}\n\"\"\"", escape(&values.documentation()));
+        let stability = if layer.is_experimental_type(name) {
+            Stability::Experimental
+        } else {
+            Stability::Stable
+        };
+        let mut doc_text = values.documentation();
+        if stability == Stability::Experimental {
+            let _ = write!(doc_text, "\n\n{EXPERIMENTAL}");
+        }
+        let _ = writeln!(text, "\"\"\"{}\n\"\"\"", escape(&doc_text));
     }
     text
 }
@@ -93,9 +102,13 @@ fn closed_values_module(layer: &Layer) -> Option<String> {
     if literals.is_empty() {
         return None;
     }
-    let description = definition["description"]
+    let mut description = definition["description"]
         .as_str()
-        .unwrap_or("WAI-ARIA 1.2 role accepted by `get_by_role` (ADR 0085).");
+        .unwrap_or("WAI-ARIA 1.2 role accepted by `get_by_role` (ADR 0085).")
+        .to_owned();
+    if layer.is_experimental_type("AriaRole") {
+        let _ = write!(description, "\n\n{EXPERIMENTAL}");
+    }
     let mut text = header(&format!(
         "{}'s closed enumerations as string literal type aliases (ADR 0085).",
         layer.product.name()
@@ -106,7 +119,7 @@ fn closed_values_module(layer: &Layer) -> Option<String> {
         "\nAriaRoleName: TypeAlias = Literal[{}]",
         literals.join(", ")
     );
-    let _ = writeln!(text, "\"\"\"{}\n\"\"\"", escape(description));
+    let _ = writeln!(text, "\"\"\"{}\n\"\"\"", escape(&description));
     Some(text)
 }
 
@@ -217,6 +230,7 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
     input["additionalProperties"] = Value::Bool(false);
     allow_unknown_fields(&mut input);
     subclass_kind_values(&mut input);
+    mark_experimental_definitions(&mut input, &layer.experimental_types);
     let mut files = vec![
         ("connection.py", connection(layer)),
         ("operations.py", operations(layer)),
@@ -308,6 +322,74 @@ fn subclass_kind_values(input: &mut Value) {
         if let Some(definition) = input.pointer_mut(&format!("/$defs/{kind}")) {
             definition["customBasePath"] = Value::from(format!("{CLIENT_PACKAGE}.models.{every}"));
         }
+    }
+}
+
+/// Appends [`EXPERIMENTAL`] to every `$defs` entry in `experimental` and to
+/// every inline sub-schema inside it that `datamodel-code-generator` emits as
+/// its own class (variant objects in `oneOf`/`anyOf`/`allOf` and inline
+/// objects or enumerations), without crossing `$ref` or `customTypePath`
+/// references to other definitions (ADRs 0030 and 0099).
+fn mark_experimental_definitions(input: &mut Value, experimental: &BTreeSet<String>) {
+    let Some(definitions) = input.get_mut("$defs").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for name in experimental {
+        if let Some(schema) = definitions.get_mut(name) {
+            mark_experimental_schema(schema, true);
+        }
+    }
+}
+
+fn mark_experimental_schema(schema: &mut Value, is_class: bool) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let has_inline_def = object.contains_key("properties")
+        || object.contains_key("enum")
+        || object.contains_key("oneOf")
+        || object.contains_key("anyOf");
+    if !has_inline_def && (object.contains_key("$ref") || object.contains_key("customTypePath")) {
+        return;
+    }
+    let emits_class = is_class || has_inline_def;
+    if emits_class {
+        let description = object
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim_end();
+        if !description.lines().any(|line| line.trim() == EXPERIMENTAL) {
+            let marked = if description.is_empty() {
+                EXPERIMENTAL.to_owned()
+            } else {
+                format!("{description}\n\n{EXPERIMENTAL}")
+            };
+            object.insert("description".to_owned(), Value::String(marked));
+        }
+    }
+    for combiner in ["oneOf", "anyOf", "allOf"] {
+        if let Some(branches) = object.get_mut(combiner).and_then(Value::as_array_mut) {
+            for branch in branches {
+                let branch_is_class = combiner != "allOf"
+                    && branch.as_object().is_some_and(|branch_obj| {
+                        !branch_obj.contains_key("const")
+                            && branch_obj.get("type").and_then(Value::as_str) != Some("null")
+                    });
+                mark_experimental_schema(branch, branch_is_class);
+            }
+        }
+    }
+    if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
+        for property in properties.values_mut() {
+            mark_experimental_schema(property, false);
+        }
+    }
+    if let Some(items) = object.get_mut("items") {
+        mark_experimental_schema(items, false);
+    }
+    if let Some(additional @ Value::Object(_)) = object.get_mut("additionalProperties") {
+        mark_experimental_schema(additional, false);
     }
 }
 
@@ -1151,6 +1233,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str
                 "    {}: Mapping[str, Async{stem}Handler] | None",
                 kind.option_snake()
             );
+            text.push_str(&docstring("    ", &kind.description, kind.stability, None));
         }
     }
     let _ = write!(
@@ -1165,6 +1248,7 @@ fn push_plugin_options_and_specs(text: &mut String, layer: &Layer, product: &str
                 "    {}: Mapping[str, {stem}Handler] | None",
                 kind.option_snake()
             );
+            text.push_str(&docstring("    ", &kind.description, kind.stability, None));
         }
     }
     let specs_name = match layer.product {

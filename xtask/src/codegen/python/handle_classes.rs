@@ -945,19 +945,14 @@ fn classes(
     );
     let mut text = String::new();
     text.push_str(&listeners::declarations(layer, handle, mode, imports)?);
-    for sub_object in &handle.sub_objects {
-        let _ = write!(
-            text,
-            "\n\nclass {class}{}:\n    \"\"\"The `{}` of a `{}` (ADR 0099).\"\"\"\n{constructor}",
-            pascal(sub_object.name),
-            sub_object.name,
-            handle.namespace
-        );
-        for held in &sub_object.members {
-            text.push('\n');
-            text.push_str(&member(layer, held, &handle.id, mode, imports)?);
-        }
-    }
+    text.push_str(&sub_object_classes(
+        layer,
+        handle,
+        &class,
+        &constructor,
+        mode,
+        imports,
+    )?);
     let base = if composed_locators {
         locator_base(handle.namespace, mode, imports)
     } else {
@@ -978,11 +973,17 @@ fn classes(
         );
     }
     for sub_object in &handle.sub_objects {
+        let name = sub_object.name;
         let _ = write!(
             text,
-            "\n    @property\n    def {name}(self) -> {class}{}:\n        \"\"\"Its `{name}`.\"\"\"\n        return self._{name}\n",
-            pascal(sub_object.name),
-            name = sub_object.name
+            "\n    @property\n    def {name}(self) -> {class}{}:\n{}        return self._{name}\n",
+            pascal(name),
+            docstring(
+                "        ",
+                &format!("Its `{name}`."),
+                sub_object_stability(sub_object),
+                None,
+            ),
         );
     }
     text.push_str(&holders::members(handle, mode, imports));
@@ -1024,6 +1025,51 @@ fn classes(
         );
     }
     Ok(text)
+}
+
+fn sub_object_classes(
+    layer: &Layer,
+    handle: &Handle<'_>,
+    class: &str,
+    constructor: &str,
+    mode: Mode,
+    imports: &mut Imports,
+) -> Result<String> {
+    let mut text = String::new();
+    for sub_object in &handle.sub_objects {
+        let _ = write!(
+            text,
+            "\n\nclass {class}{}:\n{}{constructor}",
+            pascal(sub_object.name),
+            docstring(
+                "    ",
+                &format!(
+                    "The `{}` of a `{}` (ADR 0099).",
+                    sub_object.name, handle.namespace
+                ),
+                sub_object_stability(sub_object),
+                None,
+            ),
+        );
+        for held in &sub_object.members {
+            text.push('\n');
+            text.push_str(&member(layer, held, &handle.id, mode, imports)?);
+        }
+    }
+    Ok(text)
+}
+
+fn sub_object_stability(sub_object: &crate::codegen::handles::SubObject<'_>) -> Stability {
+    if !sub_object.members.is_empty()
+        && sub_object
+            .members
+            .iter()
+            .all(|member| member.operation.stability == Stability::Experimental)
+    {
+        Stability::Experimental
+    } else {
+        Stability::Stable
+    }
 }
 
 /// The base class for a handle, importing the locator mixin for `page` and `locator`.

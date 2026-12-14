@@ -25,16 +25,22 @@ export type SamplePageFilterHandler = (request: SamplePageFilterAdmitParams, opt
 export interface SinkHandler {
   /**
    * Probes the destination and reports its Guarantee class and per-Dataset watermarks for the Run copy.
+   *
+   * @experimental
    */
   probe(request: SinkPluginProbeParams, options: CallOptions): SinkPluginProbeResult | Promise<SinkPluginProbeResult>;
 
   /**
    * Delivers one commit-ordered Record batch carrying its delivery ID, run epoch, write mode and key.
+   *
+   * @experimental
    */
   deliver(request: SinkPluginDeliverParams, options: CallOptions): SinkPluginDeliverResult | Promise<SinkPluginDeliverResult>;
 
   /**
    * Finalises delivery at the end of a finished Run (such as swapping a `replace` staging target).
+   *
+   * @experimental
    */
   finish(request: SinkPluginFinishParams, options: CallOptions): SinkPluginFinishResult | Promise<SinkPluginFinishResult>;
 }

@@ -110,12 +110,12 @@ fn only_a_launch_with_the_sandbox_off_passes_no_sandbox() {
     );
 }
 
-/// Chromium's `GlobalPrivacyControlTest` feature is passed only for a
+/// Chromium's `GlobalPrivacyControlApi` feature is passed only for a
 /// dedicated GPC browser launch, never for a stock browser (ADR 0048,
 /// issue 758).
 /// Covers: story:5-103, setting:consent.gpc
 #[test]
-fn only_a_gpc_launch_enables_global_privacy_control_test_feature() {
+fn only_a_gpc_launch_enables_global_privacy_control_api_feature() {
     let stock = arguments(&launch(true, None));
     let with_gpc = arguments(&Launch {
         gpc: GlobalPrivacyControl::On,
@@ -124,8 +124,8 @@ fn only_a_gpc_launch_enables_global_privacy_control_test_feature() {
 
     assert_eq!(
         (
-            has(&stock, "--enable-features=GlobalPrivacyControlTest"),
-            has(&with_gpc, "--enable-features=GlobalPrivacyControlTest"),
+            has(&stock, "--enable-features=GlobalPrivacyControlApi"),
+            has(&with_gpc, "--enable-features=GlobalPrivacyControlApi"),
         ),
         (false, true)
     );

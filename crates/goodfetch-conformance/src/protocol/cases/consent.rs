@@ -876,7 +876,7 @@ fn check_gpc_case(
 ///   `navigator.globalPrivacyControl` is exposed, and no `gpc_forced`
 ///   warning is emitted;
 /// - under `on`, the Session gets its own browser with
-///   `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`,
+///   `GlobalPrivacyControlApi` and `Browser.setGlobalPrivacyControl`,
 ///   sending `Sec-GPC: 1` and exposing `navigator.globalPrivacyControl === true`,
 ///   and the Run report carries a `gpc_forced` warning;
 /// - a sibling `auto` Session in the same Run does not share the `on`

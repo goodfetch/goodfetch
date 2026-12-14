@@ -3,7 +3,7 @@
 /// The Chrome for Testing build Collie pins.
 ///
 /// From `crates/goodfetch-collie/src/pins.json`.
-pub const CHROME_FOR_TESTING_BUILD: &str = "156.0.8078.4";
+pub const CHROME_FOR_TESTING_BUILD: &str = "159.0.8154.6";
 
 /// The Lightpanda build Foxhound pins.
 ///

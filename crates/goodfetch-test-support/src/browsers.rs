@@ -35,9 +35,9 @@ use crate::variables::{
 };
 
 /// Playwright's revision of the Chrome for Testing build Collie pins, which
-/// Playwright's pinned release (1.64.1, `browsers.json`) also runs: the name
+/// Playwright's pinned release (1.65.2, `browsers.json`) also runs: the name
 /// of its folder.
-const PLAYWRIGHT_REVISION: &str = "1248";
+const PLAYWRIGHT_REVISION: &str = "1255";
 
 /// The variable that points an engine at a Browser cache (ADR 0059).
 pub const BROWSERS_PATH_VARIABLE: &str = "GOODFETCH_BROWSERS_PATH";

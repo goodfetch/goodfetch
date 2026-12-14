@@ -34,14 +34,25 @@ const PARTITIONED_CRAWL_STORE: Format = Format {
     schema: schema_of::<serde_json::Value>,
 };
 
-const STORE_TABLES: &[&str] = &["partitioned_crawls"];
+const STORE_TABLES: &[&str] = &["partitioned_crawls", "partition_activations"];
 
 /// SQLite DDL statements creating the Partitioned crawl user store tables.
-pub const STORE_STATEMENTS: &[&str] = &["CREATE TABLE IF NOT EXISTS partitioned_crawls (
+pub const STORE_STATEMENTS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS partitioned_crawls (
         crawl_id TEXT NOT NULL PRIMARY KEY,
         record_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
-    ) STRICT"];
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS partition_activations (
+        crawl_id TEXT NOT NULL,
+        target_run_id TEXT NOT NULL,
+        domain_key TEXT NOT NULL,
+        from_member TEXT NOT NULL,
+        from_partition INTEGER NOT NULL,
+        map_epoch BLOB NOT NULL CHECK(length(map_epoch) = 8),
+        PRIMARY KEY (crawl_id, target_run_id, domain_key, from_member, from_partition)
+    ) STRICT, WITHOUT ROWID",
+];
 
 /// The per-major user store holding Partitioned crawl coordination state on the
 /// Lead Daemon.
@@ -342,6 +353,78 @@ pub fn read_partition_limit_scopes(connection: &Connection) -> rusqlite::Result<
         })
         .into_iter()
         .collect())
+}
+
+/// Identity of one source-to-target domain handoff activation on a receiver,
+/// scoped by `(target_run_id, from_member, from_partition, domain_key, map_epoch)`
+/// so same-epoch multi-departure `runs adopt` from two different departing
+/// Partitions never short-circuits the second source's pending work (#4505).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ActivatedHandoffKey {
+    pub(crate) target_run_id: RunId,
+    pub(crate) from_member: String,
+    pub(crate) domain_key: String,
+    pub(crate) map_epoch: u64,
+    // Last so map publication can query the range of source Partitions.
+    pub(crate) from_partition: u32,
+}
+
+impl ActivatedHandoffKey {
+    // Big-endian bytes preserve the ordering of the full unsigned map epoch.
+    fn parameters<'a>(&'a self, crawl_id: &'a RunId) -> impl rusqlite::Params + 'a {
+        (
+            crawl_id.as_str(),
+            self.target_run_id.as_str(),
+            self.domain_key.as_str(),
+            self.from_member.as_str(),
+            self.from_partition,
+            self.map_epoch.to_be_bytes(),
+        )
+    }
+
+    /// The caller records completion on the kept volume after the reply.
+    /// Keep a receipt before replying so a restarted receiver can confirm it.
+    pub(crate) async fn save<T: Send + 'static>(
+        self,
+        store: &UserStore,
+        crawl_id: RunId,
+        committed: impl FnOnce(Self) -> T + Send + 'static,
+    ) -> Result<T, UserStoreError> {
+        store
+            .write_then(
+                move |connection| {
+                    connection
+                        .prepare_cached(
+                            "INSERT INTO partition_activations
+                             (crawl_id, target_run_id, domain_key, from_member, from_partition, map_epoch)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                             ON CONFLICT DO UPDATE SET map_epoch = max(map_epoch, excluded.map_epoch)",
+                        )?
+                        .execute(self.parameters(&crawl_id))?;
+                    Ok(self)
+                },
+                committed,
+            )
+            .await
+    }
+
+    pub(crate) async fn confirmed_since(
+        self,
+        store: &UserStore,
+        crawl_id: RunId,
+    ) -> Result<bool, UserStoreError> {
+        store
+            .read(false, move |connection| {
+                connection
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM partition_activations
+                         WHERE crawl_id = ?1 AND target_run_id = ?2 AND domain_key = ?3
+                         AND from_member = ?4 AND from_partition = ?5 AND map_epoch >= ?6)",
+                    )?
+                    .query_row(self.parameters(&crawl_id), |row| row.get(0))
+            })
+            .await
+    }
 }
 
 /// Only a member addition starts a new drain after publication. Other
@@ -662,6 +745,9 @@ pub(crate) async fn remove_record<T: Send + 'static>(
                         return Ok(Removal::Changed);
                     }
                 }
+                connection
+                    .prepare_cached("DELETE FROM partition_activations WHERE crawl_id = ?1")?
+                    .execute([&key])?;
                 let deleted = connection
                     .prepare_cached("DELETE FROM partitioned_crawls WHERE crawl_id = ?1")?
                     .execute([key])?;

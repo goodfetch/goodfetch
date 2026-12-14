@@ -285,6 +285,23 @@ pub struct ActivateDomainRequest {
     pub reconcile_withdrawn_source: bool,
 }
 
+impl ActivateDomainRequest {
+    /// A peer can accept the RPC while declining activation. Only a
+    /// confirmed activation permits removing the source's remaining work.
+    pub(crate) fn confirm(&self, reply: &Value) -> Result<(), CallError> {
+        if reply["activated"] == true && reply.get("ok").is_none_or(|ok| ok == true) {
+            return Ok(());
+        }
+        Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!(
+                "Partition `{}` did not confirm activation for `{}` at epoch {}",
+                self.target_run_id, self.domain_key, self.map_epoch
+            ),
+        ))
+    }
+}
+
 /// A domain handoff already fenced during `on_removal_drain` for a specific
 /// `(domain_key, from_member, to_member, map_epoch)` transition so a later
 /// `runs adopt` emits `adopt_handoff` directly without duplicating
@@ -992,7 +1009,7 @@ async fn activate_adopted_domain(
         map_epoch,
         reconcile_withdrawn_source: false,
     };
-    let _ = target
+    let reply = target
         .peer
         .call_member_extension(
             owner.member.clone(),
@@ -1001,7 +1018,7 @@ async fn activate_adopted_domain(
             serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes"),
         )
         .await?;
-    Ok(())
+    activate.confirm(&reply)
 }
 
 async fn adopt_one_domain_snapshot(

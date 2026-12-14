@@ -399,6 +399,7 @@ fn remove_ended_domain_state_rejects_epoch_mismatch() {
 
 enum FakeHandoffOutcome {
     Acked,
+    ActivationRefused,
     Unacked,
     Error(&'static str),
 }
@@ -508,7 +509,12 @@ impl AdoptPeerClient for FakeAdoptPeer {
         payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
         if extension_method == PEER_ACTIVATE_DOMAIN {
-            return Box::pin(async { Ok(json!({ "ok": true })) });
+            let domain = payload["domain_key"].as_str().unwrap();
+            let activated = !matches!(
+                self.outcomes.get(domain),
+                Some(FakeHandoffOutcome::ActivationRefused)
+            );
+            return Box::pin(async move { Ok(json!({ "ok": true, "activated": activated })) });
         }
         assert_eq!(extension_method, PEER_HANDOFF_DOMAIN);
         let req: HandoffDomainRequest = serde_json::from_value(payload).unwrap();
@@ -517,14 +523,16 @@ impl AdoptPeerClient for FakeAdoptPeer {
             .get(&(member, req.snapshot.domain_key.clone()))
             .or_else(|| self.outcomes.get(&req.snapshot.domain_key));
         let response = match outcome {
-            Some(FakeHandoffOutcome::Acked) => Ok(serde_json::to_value(HandoffDomainResponse {
-                acked: true,
-                map_epoch: req.map_epoch,
-                installed: req.snapshot.pending.len(),
-                already_activated: false,
-                already_acked: false,
-            })
-            .unwrap()),
+            Some(FakeHandoffOutcome::Acked | FakeHandoffOutcome::ActivationRefused) => {
+                Ok(serde_json::to_value(HandoffDomainResponse {
+                    acked: true,
+                    map_epoch: req.map_epoch,
+                    installed: req.snapshot.pending.len(),
+                    already_activated: false,
+                    already_acked: false,
+                })
+                .unwrap())
+            }
             Some(FakeHandoffOutcome::Unacked) => Ok(serde_json::to_value(HandoffDomainResponse {
                 acked: false,
                 map_epoch: req.map_epoch,
@@ -663,18 +671,20 @@ async fn partition_adopt_hook_partial_unacked_preserves_unacked_domain_and_popul
     );
 }
 
+#[rstest::rstest]
+#[case::rpc_failure(FakeHandoffOutcome::Error("injected peer failure"))]
+#[case::activation_refused(FakeHandoffOutcome::ActivationRefused)]
 #[tokio::test]
-async fn partition_adopt_hook_flushes_acked_domains_before_returning_mid_loop_error() {
+async fn partition_adopt_hook_flushes_acked_domains_before_returning_mid_loop_error(
+    #[case] failure: FakeHandoffOutcome,
+) {
     let (_env, folder, new_map) =
         create_kept_partition_folder("kept-mid-err", "alpha.test", "beta.test");
     let peer: Arc<dyn AdoptPeerClient> = Arc::new(FakeAdoptPeer::new(
         new_map,
         BTreeMap::from([
             ("alpha.test".to_owned(), FakeHandoffOutcome::Acked),
-            (
-                "beta.test".to_owned(),
-                FakeHandoffOutcome::Error("injected peer failure"),
-            ),
+            ("beta.test".to_owned(), failure),
         ]),
     ));
 

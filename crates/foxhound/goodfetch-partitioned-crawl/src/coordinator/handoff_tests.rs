@@ -115,7 +115,9 @@ impl ScriptedPeer {
         Self::new(
             member,
             |method, _| {
-                if method == PEER_HANDOFF_DOMAIN {
+                if method == PEER_ACTIVATE_DOMAIN {
+                    Ok(json!({ "ok": true, "activated": true }))
+                } else if method == PEER_HANDOFF_DOMAIN {
                     Ok(serde_json::to_value(HandoffDomainResponse {
                         acked: true,
                         map_epoch: 2,
@@ -507,8 +509,13 @@ fn drain_move(source_run_id: &RunId, target_run_id: &RunId) -> DomainMove {
 /// `activate_acked_domain` is dispatched on `Rebalance`, an RPC drop/timeout
 /// after remote execution MUST retry with bounded backoff and MUST NEVER roll
 /// back `__goodfetch_draining_out` or unfence the live source Partition.
+#[rstest::rstest]
+#[case::lost_reply(None)]
+#[case::negative_ack(Some(json!({"ok":true,"activated":false})))]
 #[tokio::test]
-async fn rebalance_activation_rpc_drop_never_unfences_source_and_retries_bounded() {
+async fn rebalance_activation_rpc_drop_never_unfences_source_and_retries_bounded(
+    #[case] response: Option<Value>,
+) {
     let activate_calls = Arc::new(Mutex::new(0_usize));
     let activate_calls_peer = Arc::clone(&activate_calls);
     let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
@@ -525,6 +532,9 @@ async fn rebalance_activation_rpc_drop_never_unfences_source_and_retries_bounded
                 .expect("invariant: HandoffDomainResponse encodes"))
             } else if method == PEER_ACTIVATE_DOMAIN {
                 *activate_calls_peer.lock() += 1;
+                if let Some(reply) = &response {
+                    return Ok(reply.clone());
+                }
                 Err(CallError::protocol(
                     ProtocolFailure::InternalError,
                     "simulated activate_domain RPC drop after remote execution",
@@ -1593,6 +1603,7 @@ async fn run_on_member_added_fixture(
 
 struct Addition {
     state: Arc<State>,
+    store: UserStore,
     crawl_id: RunId,
     owner: Arc<TaskOwner>,
     env: TestEnv,
@@ -1615,12 +1626,13 @@ async fn start_member_addition(
     );
     let state = Arc::new(State::new(CrawlRuntime::default()));
     let crawl_id = RunId::parse(crawl_id_str).unwrap();
-    state.bind_store(UserStore::open(
+    let store = UserStore::open(
         env.home().join("0.1").join(crate::store::STORE.file()),
         &crate::store::STORE,
         None,
         Arc::clone(&owner),
-    ));
+    );
+    state.bind_store(store.clone());
     let start_params: CrawlStartParams = serde_json::from_value(json!({
         "seeds": [{ "url": "https://alpha.test/1", "label": "page" }]
     }))
@@ -1661,6 +1673,7 @@ async fn start_member_addition(
     .await;
     Addition {
         state,
+        store,
         crawl_id,
         owner,
         env,
@@ -2080,6 +2093,90 @@ async fn removing_a_source_retries_activation_until_the_snapshot_arrives(
     );
 }
 
+#[rstest::rstest]
+#[case::original_source("worker-a", 0, "worker-b", 1)]
+#[case::previous_receiver("worker-b", 1, "worker-a", 0)]
+#[tokio::test(start_paused = true)]
+async fn losing_both_partitions_waits_for_adoption_on_the_surviving_owner(
+    #[case] delivered: &'static str,
+    #[case] source: u32,
+    #[case] empty: &'static str,
+    #[case] partition: u32,
+) {
+    // Rendezvous prefers E, then B, A and D. When A and B have both
+    // left, only D can confirm the transfer. A lost reply can leave B with the only copy.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&events);
+    let peer = moving_domain_peer(move |method, payload| {
+        if method == PEER_DRAIN_DOMAINS {
+            let item = &payload["moves"][0];
+            if item["from_member"] == "worker-a" {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InternalError,
+                    "offline",
+                ));
+            }
+            assert_eq!(item["from_member"], "worker-d");
+            assert_eq!(item["to_member"], "worker-e");
+            recorded.lock().push("drain");
+            return Ok(json!({"handed_off":["moving.test"]}));
+        }
+        if method == PEER_ACTIVATE_DOMAIN && payload["member"] == "worker-d" {
+            assert_eq!(payload["target_run_id"], "publish-p2");
+            let confirmed =
+                payload["from_member"] == delivered && payload["from_partition"] == source;
+            return Ok(json!({"ok":true, "activated":confirmed}));
+        }
+        Ok(json!({"ok":true}))
+    });
+    let Addition {
+        state,
+        owner,
+        crawl_id,
+        ctx,
+        env: _env,
+        ..
+    } = start_competing_additions(peer).await;
+    let hook = PartitionMembershipHook(Arc::clone(&state));
+    hook.on_member_added(
+        "worker-d".to_owned(),
+        "worker-d:9671".to_owned(),
+        ctx.clone(),
+    )
+    .await;
+    hook.on_member_removed("worker-a".to_owned(), ctx.clone())
+        .await;
+    hook.on_member_removed("worker-b".to_owned(), ctx).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        events.lock().is_empty(),
+        "the other Partition could still hold work"
+    );
+    let archive = crate::handoff::ArchivePartitionRequest {
+        crawl_id,
+        archived: ArchivedPartition {
+            partition,
+            member: empty.to_owned(),
+            run_id: RunId::parse(&format!("publish-p{partition}")).unwrap(),
+            report: None,
+            usage: goodfetch_protocol::run::RunUsage::default(),
+            datasets: Vec::new(),
+            records: BTreeMap::new(),
+        },
+    };
+    super::handoff::ArchivePartitionHandler(state)
+        .handle(
+            empty.to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(archive).unwrap(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    owner.stop().await;
+    assert_eq!(*events.lock(), ["drain"]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_refused_deferred_join_is_retried_without_another_notification() {
     let ready = Arc::new(Mutex::new(false));
@@ -2110,9 +2207,9 @@ async fn a_refused_deferred_join_is_retried_without_another_notification() {
         owner,
         ctx,
         env: _env,
+        store,
         ..
     } = start_member_addition("publish", "publish-p0", Arc::new(peer)).await;
-    let store = state.host.lock().store.clone().unwrap();
     store
         .write(|db| {
             db.execute_batch(
@@ -2138,6 +2235,73 @@ async fn a_refused_deferred_join_is_retried_without_another_notification() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     owner.stop().await;
     assert_eq!(*drains.lock(), ["worker-b", "worker-e"]);
+}
+
+#[tokio::test]
+async fn a_receiver_recognizes_confirmed_adoption_after_restart() {
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store.clone());
+    let record = registered_crawl(&state, "adopted");
+    let mut request = ActivateDomainRequest {
+        crawl_id: record.crawl_id.clone(),
+        from_member: "departed".to_owned(),
+        from_partition: 1,
+        target_run_id: record.map.slots[0].run_id.clone(),
+        member: "lead".to_owned(),
+        domain_key: "moving.test".to_owned(),
+        map_epoch: 1,
+        reconcile_withdrawn_source: false,
+    };
+    crate::store::save_record(&store, record).await.unwrap();
+    let activate = |state, request: &ActivateDomainRequest| {
+        super::handoff::ActivateDomainHandler(state).handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(request).unwrap(),
+        )
+    };
+    store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER refuse_activation BEFORE INSERT ON partition_activations
+         BEGIN SELECT RAISE(ABORT, 'write refused'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    let failure = activate(Arc::clone(&state), &request).await.unwrap_err();
+    assert_eq!(failure.code(), ProtocolFailure::InternalError.name());
+    request.reconcile_withdrawn_source = true;
+    assert_eq!(
+        activate(Arc::clone(&state), &request).await.unwrap()["activated"],
+        false
+    );
+    request.reconcile_withdrawn_source = false;
+    store
+        .write(|db| db.execute_batch("DROP TRIGGER refuse_activation"))
+        .await
+        .unwrap();
+    assert_eq!(activate(state, &request).await.unwrap()["activated"], true);
+    owner.stop().await;
+
+    let (owner, store) = inline_store(&env);
+    let restarted = Arc::new(State::new(CrawlRuntime::default()));
+    restarted.bind_store(store.clone());
+    request.reconcile_withdrawn_source = true;
+    let confirmed = activate(Arc::clone(&restarted), &request).await.unwrap();
+    request.from_partition = 2;
+    let unrelated = activate(Arc::clone(&restarted), &request).await.unwrap();
+    request.from_partition = 1;
+    crate::store::delete_record(&store, &request.crawl_id)
+        .await
+        .unwrap();
+    let deleted = activate(restarted, &request).await.unwrap();
+    owner.stop().await;
+    assert_eq!(deleted["activated"], false);
+    assert_eq!(unrelated["activated"], false);
+    assert_eq!(confirmed["activated"], true);
 }
 
 #[rstest::rstest]

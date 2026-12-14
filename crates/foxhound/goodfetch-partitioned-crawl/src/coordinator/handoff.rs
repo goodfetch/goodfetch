@@ -527,9 +527,8 @@ impl PeerExtensionHandler for ActivateDomainHandler {
             };
             if !state.is_activated(&activated_key) {
                 if req.reconcile_withdrawn_source && !state.is_acked(&activated_key) {
-                    return Ok(
-                        json!({ "ok": true, "activated": state.activated_since(&activated_key) }),
-                    );
+                    let confirmed = state.activated_since(req.crawl_id, activated_key).await?;
+                    return Ok(json!({ "ok": true, "activated": confirmed }));
                 }
                 if !state.has_newer_held_incoming(
                     &req.target_run_id,
@@ -552,9 +551,14 @@ impl PeerExtensionHandler for ActivateDomainHandler {
                             req.map_epoch,
                         )
                         .await?;
-                }
-                if state.record_activated(activated_key) {
-                    trace_admit_domain(&req.domain_key, &req.member, req.map_epoch);
+                    if state
+                        .confirm_activation(req.crawl_id, activated_key)
+                        .await?
+                    {
+                        trace_admit_domain(&req.domain_key, &req.member, req.map_epoch);
+                    }
+                } else {
+                    return Ok(json!({ "ok": true, "activated": false }));
                 }
             }
             Ok(json!({ "ok": true, "activated": true }))
@@ -2347,8 +2351,9 @@ async fn activate_acked_domain(
                 payload.clone(),
             )
             .await
+            .and_then(|reply| activate.confirm(&reply))
         {
-            Ok(_) => return Ok(()),
+            Ok(()) => return Ok(()),
             Err(error) => {
                 last_err = Some(error);
                 if attempt + 1 < ACTIVATE_MAX_ATTEMPTS {
@@ -3086,26 +3091,71 @@ async fn reconcile_withdrawn_source_item(
     peer: &Arc<dyn GroupPeer>,
     crawl_id: &RunId,
     target: &PartitionSlot,
+    source: &str,
+    partition: u32,
     item: &DomainMove,
 ) -> bool {
     let activate = ActivateDomainRequest {
         crawl_id: crawl_id.clone(),
-        from_member: item.from_member.clone(),
-        from_partition: item.from_partition,
-        target_run_id: item.to_run_id.clone(),
-        member: item.to_member.clone(),
+        from_member: source.to_owned(),
+        from_partition: partition,
+        target_run_id: target.run_id.clone(),
+        member: target.member.clone(),
         domain_key: item.domain_key.clone(),
         map_epoch: item.map_epoch,
         reconcile_withdrawn_source: true,
     };
     peer.call_member_extension(
-        item.to_member.clone(),
+        target.member.clone(),
         target.peer_address.clone(),
         PEER_ACTIVATE_DOMAIN.to_owned(),
         serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes"),
     )
     .await
-    .is_ok_and(|reply| reply["activated"] == true && reply.get("ok").is_none_or(|ok| ok == true))
+    .is_ok_and(|reply| activate.confirm(&reply).is_ok())
+}
+
+/// Either end can hold the last copy after a lost drain reply. Each
+/// withdrawn Partition needs confirmation or a completed archive, and
+/// an archive alone never proves that the current owner received the domain.
+async fn confirm_withdrawn_transfer(
+    peer: &Arc<dyn GroupPeer>,
+    record: &PartitionedCrawlRecord,
+    item: &DomainMove,
+) -> bool {
+    let owner = record.map.owner_of(&item.domain_key);
+    let source = reconcile_withdrawn_source_item(
+        peer,
+        &record.crawl_id,
+        owner,
+        &item.from_member,
+        item.from_partition,
+        item,
+    )
+    .await;
+    if owner.member == item.to_member && owner.run_id == item.to_run_id {
+        return source;
+    }
+    let archived = |member: &str, partition: u32, run: &RunId| {
+        record.departed.iter().any(|entry| {
+            entry.member == member && entry.partition == partition && entry.run_id == *run
+        })
+    };
+    if !source && !archived(&item.from_member, item.from_partition, &item.from_run_id) {
+        return false;
+    }
+    if source && archived(&item.to_member, item.to_partition, &item.to_run_id) {
+        return true;
+    }
+    reconcile_withdrawn_source_item(
+        peer,
+        &record.crawl_id,
+        owner,
+        &item.to_member,
+        item.to_partition,
+        item,
+    )
+    .await
 }
 
 type ResolvedAddedKey = (u64, u32, u32, String);
@@ -3121,10 +3171,11 @@ fn resolved_added_key(item: &DomainMove) -> ResolvedAddedKey {
 
 async fn drain_outstanding_moves(
     peer: &Arc<dyn GroupPeer>,
-    crawl_id: &RunId,
-    current_map: &PartitionMap,
+    record: &PartitionedCrawlRecord,
     domains: Vec<DomainMove>,
 ) -> BTreeSet<ResolvedAddedKey> {
+    let crawl_id = &record.crawl_id;
+    let current_map = &record.map;
     let mut resolved: BTreeSet<ResolvedAddedKey> = BTreeSet::new();
     let mut retry_live = Vec::new();
     let mut withdrawn_target = Vec::new();
@@ -3135,14 +3186,11 @@ async fn drain_outstanding_moves(
         let from_slot = current_map.slot_for(&item.from_run_id, &item.from_member);
         let to_slot = current_map.slot_for(&item.to_run_id, &item.to_member);
         match (from_slot, to_slot) {
-            (None, None) => {
-                resolved.insert(key);
-            }
             (Some(_), None) => {
                 withdrawn_target.push(item);
             }
-            (None, Some(to)) => {
-                if reconcile_withdrawn_source_item(peer, crawl_id, to, &item).await {
+            (None, _) => {
+                if confirm_withdrawn_transfer(peer, record, &item).await {
                     resolved.insert(key);
                 }
             }
@@ -3217,10 +3265,10 @@ async fn reconcile_added_handoffs_once(
             }
         }
     }
-    let current_map = record.map;
+    let current_map = &record.map;
     let published = pending.publication.is_some();
     if published {
-        if let Err(error) = publish_assignment(state, Some(peer), crawl_id, &current_map).await {
+        if let Err(error) = publish_assignment(state, Some(peer), crawl_id, current_map).await {
             tracing::warn!(%crawl_id, %error, "could not republish the Partition assignment");
             return (true, false);
         }
@@ -3233,14 +3281,18 @@ async fn reconcile_added_handoffs_once(
             return (true, true);
         }
     }
-    let resolved = drain_outstanding_moves(peer, crawl_id, &current_map, pending.domains).await;
+    let resolved = drain_outstanding_moves(peer, &record, pending.domains).await;
     if resolved.is_empty() {
         return (state.has_pending_added_handoffs(crawl_id), published);
     }
     // A later assignment may have added work while these RPCs were
-    // outstanding. Acknowledge only matching transfers on the writer.
+    // outstanding. Never acknowledge a different owner's transfer.
+    let epoch = current_map.map_epoch;
     match state
-        .commit_known_record(crawl_id, move |_, pending| {
+        .commit_known_record(crawl_id, move |current, pending| {
+            if current.map.map_epoch != epoch {
+                return !pending.is_empty();
+            }
             pending
                 .domains
                 .retain(|item| !resolved.contains(&resolved_added_key(item)));

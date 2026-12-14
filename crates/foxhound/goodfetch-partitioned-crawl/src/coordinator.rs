@@ -89,8 +89,9 @@ use crate::handoff::{
 };
 use crate::rendezvous::{PartitionMap, PartitionSlot};
 use crate::store::{
-    self, FailedStartGuard, ForwardingIncompleteRecord, PartitionedCrawlRecord, PendingRebalance,
-    RUN_STATE_TABLES, STORE, read_partition_limit_scopes, write_partition_membership,
+    self, ActivatedHandoffKey, FailedStartGuard, ForwardingIncompleteRecord,
+    PartitionedCrawlRecord, PendingRebalance, RUN_STATE_TABLES, STORE, read_partition_limit_scopes,
+    write_partition_membership,
 };
 use crate::sync::{AsyncMutex, AtomicU64, Mutex, Ordering, RwLock};
 use crate::validation::{
@@ -294,20 +295,6 @@ struct HostHandles {
     /// handlers (`RemoveMemberMapHandler`) can respawn the member-addition
     /// handoff reconciler without holding `EngineContext` or `Runs` (#4512).
     task_starter: Option<TaskStarter>,
-}
-
-/// Identity of one source-to-target domain handoff activation on a receiver,
-/// scoped by `(target_run_id, from_member, from_partition, domain_key, map_epoch)`
-/// so same-epoch multi-departure `runs adopt` from two different departing
-/// Partitions never short-circuits the second source's pending work (#4505).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct ActivatedHandoffKey {
-    target_run_id: RunId,
-    from_member: String,
-    domain_key: String,
-    map_epoch: u64,
-    // Last so map publication can query the range of source Partitions.
-    from_partition: u32,
 }
 
 /// Source-side identity of one outbound domain handoff so repeated
@@ -1139,17 +1126,47 @@ impl State {
 
     // Adoption under a later map can finish the interrupted transfer.
     // A different source Partition can never confirm it (#4505).
-    fn activated_since(&self, key: &ActivatedHandoffKey) -> bool {
+    async fn activated_since(
+        &self,
+        crawl_id: RunId,
+        key: ActivatedHandoffKey,
+    ) -> Result<bool, CallError> {
         let end = ActivatedHandoffKey {
             map_epoch: u64::MAX,
             from_partition: u32::MAX,
             ..key.clone()
         };
-        self.registry
+        if self
+            .registry
             .read()
             .activated_domains
             .range(key.clone()..=end)
             .any(|done| done.from_partition == key.from_partition)
+        {
+            return Ok(true);
+        }
+        let store = self.host.lock().store.clone();
+        let Some(store) = store else {
+            return Ok(false);
+        };
+        key.confirmed_since(&store, crawl_id)
+            .await
+            .map_err(|error| store_error(&error))
+    }
+
+    async fn confirm_activation(
+        self: &Arc<Self>,
+        crawl_id: RunId,
+        key: ActivatedHandoffKey,
+    ) -> Result<bool, CallError> {
+        let store = self.host.lock().store.clone();
+        let Some(store) = store else {
+            return Ok(self.record_activated(key));
+        };
+        let state = Arc::clone(self);
+        key.save(&store, crawl_id, move |key| state.record_activated(key))
+            .await
+            .map_err(|error| store_error(&error))
     }
 
     // A publish request identifies the source member but has no Partition

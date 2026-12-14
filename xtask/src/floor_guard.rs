@@ -12,7 +12,8 @@
 )]
 
 mod diff;
-mod moves;
+/// Diff-level Floor move and unified deleted-test/move detection.
+pub(crate) mod moves;
 /// Quality register and Floor text-section readers for `xtask floor-guard`.
 pub(crate) mod register;
 
@@ -20,12 +21,82 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
+use serde::Deserialize;
 
 use crate::check::{self, Finding};
 use crate::known_failures;
 use crate::quarantine;
 use crate::register::{MANIFEST, TESTING_FILE};
+use register::{PROTECTED_FILES_MANIFEST, ProtectedFiles};
+
+/// Prefix for a `Quality-change: manifest:<path>: <reason>` trailer naming a
+/// typed TOML bulk-deletion manifest committed at `head`.
+const MANIFEST_TRAILER_PREFIX: &str = "manifest:";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BulkDeletionManifest {
+    version: u32,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "optional human-readable rationale in typed bulk-deletion manifests"
+    )]
+    reason: Option<String>,
+    deleted: Vec<String>,
+}
+
+/// Parses a bulk-deletion manifest committed at `head`, returning every listed
+/// deleted test ID or module prefix. Fails closed on invalid schema or empty
+/// list.
+fn parse_bulk_deletion_manifest(path: &str, toml_text: &str) -> Result<Vec<String>> {
+    let manifest: BulkDeletionManifest = toml::from_str(toml_text)
+        .with_context(|| format!("parsing bulk-deletion manifest `{path}`"))?;
+    ensure!(
+        manifest.version == 1,
+        "bulk-deletion manifest `{path}` has unsupported version {}",
+        manifest.version
+    );
+    ensure!(
+        !manifest.deleted.is_empty(),
+        "bulk-deletion manifest `{path}` lists no deleted tests"
+    );
+    for entry in &manifest.deleted {
+        ensure!(
+            !entry.is_empty() && entry.trim() == entry,
+            "bulk-deletion manifest `{path}` contains an empty or padded entry `{entry}`"
+        );
+    }
+    Ok(manifest.deleted)
+}
+
+/// Whether `pattern` is an allowed module/suite/directory prefix that matches
+/// a `deleted-test` subject (never bare `*` or `/`).
+fn deleted_test_prefix_matches(pattern: &str, subject: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix("::*") {
+        !prefix.is_empty()
+            && subject
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with("::"))
+    } else if let Some(prefix) = pattern.strip_suffix("::") {
+        !prefix.is_empty() && subject.starts_with(pattern)
+    } else if let Some(prefix) = pattern.strip_suffix(" > *") {
+        !prefix.is_empty()
+            && subject
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with(" > "))
+    } else if let Some(prefix) = pattern.strip_suffix("/*") {
+        !prefix.is_empty()
+            && subject
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    } else if let Some(prefix) = pattern.strip_suffix('/') {
+        !prefix.is_empty() && subject.starts_with(pattern)
+    } else {
+        false
+    }
+}
 
 /// Runs `git <args>` in `root` and answers its standard output, a byte that
 /// is no UTF-8 replaced: a diff may show a file of any encoding.
@@ -54,12 +125,22 @@ pub(crate) struct Trailers {
     /// names the subject its text starts with, whole, before a `: ` and a
     /// reason.
     texts: Vec<String>,
+    /// Test IDs or module prefixes expanded from `manifest:<path>` trailers
+    /// (scoped to `deleted-test` findings only).
+    manifest_deleted: BTreeSet<String>,
     invalid: Vec<Finding>,
 }
 
 impl Trailers {
-    /// The trailers of every commit in `range` (`<base>..<head>`).
+    /// The trailers of every commit in `range` (`<base>..<head>`), resolving
+    /// any `manifest:<path>` bulk-deletion manifests at `HEAD`.
     pub(crate) fn read(root: &Path, range: &str) -> Result<Self> {
+        Self::read_at(root, range, "HEAD")
+    }
+
+    /// The trailers of every commit in `range` (`<base>..<head>`), resolving
+    /// any `manifest:<path>` bulk-deletion manifests at `head`.
+    pub(crate) fn read_at(root: &Path, range: &str, head: &str) -> Result<Self> {
         let log = git(
             root,
             &[
@@ -71,12 +152,47 @@ impl Trailers {
         )?;
         let mut named = BTreeSet::new();
         let mut texts = Vec::new();
+        let mut manifest_deleted = BTreeSet::new();
         let mut invalid = Vec::new();
         for trailer in log.lines().map(str::trim).filter(|line| !line.is_empty()) {
             match trailer.split_once(": ") {
                 Some((name, reason)) if !name.is_empty() && !reason.trim().is_empty() => {
-                    named.insert(name.trim().to_owned());
-                    texts.push(trailer.to_owned());
+                    let trimmed_name = name.trim();
+                    if let Some(manifest_path) = trimmed_name.strip_prefix(MANIFEST_TRAILER_PREFIX)
+                    {
+                        let manifest_path = manifest_path.trim();
+                        if manifest_path.is_empty() {
+                            invalid.push(Finding::new(
+                                "invalid-trailer",
+                                trailer,
+                                "a bulk-deletion manifest trailer is `Quality-change: manifest:<path>: <reason>`",
+                            ));
+                            continue;
+                        }
+                        match file_at(root, head, manifest_path)? {
+                            Some(contents) => match parse_bulk_deletion_manifest(
+                                manifest_path,
+                                &contents,
+                            ) {
+                                Ok(entries) => {
+                                    manifest_deleted.extend(entries);
+                                }
+                                Err(err) => invalid.push(Finding::new(
+                                    "invalid-trailer",
+                                    trailer,
+                                    format!("{err:#}"),
+                                )),
+                            },
+                            None => invalid.push(Finding::new(
+                                "invalid-trailer",
+                                trailer,
+                                format!("bulk-deletion manifest `{manifest_path}` does not exist at {head}"),
+                            )),
+                        }
+                    } else {
+                        named.insert(trimmed_name.to_owned());
+                        texts.push(trailer.to_owned());
+                    }
                 }
                 _ => invalid.push(Finding::new(
                     "invalid-trailer",
@@ -88,11 +204,12 @@ impl Trailers {
         Ok(Self {
             named,
             texts,
+            manifest_deleted,
             invalid,
         })
     }
 
-    /// Whether a trailer names `subject`.
+    /// Whether a trailer names `subject` directly.
     fn names(&self, subject: &str) -> bool {
         self.named.contains(subject)
             || self.texts.iter().any(|text| {
@@ -102,12 +219,32 @@ impl Trailers {
             })
     }
 
+    /// Whether a trailer (exact subject, module/suite prefix, or bulk-deletion
+    /// manifest entry) accepts `finding`. Prefix patterns and bulk-deletion
+    /// manifests are scoped strictly to `deleted-test` findings so gate files
+    /// and suppressions can never be wildcard-bypassed.
+    fn accepts(&self, finding: &Finding) -> bool {
+        if self.names(&finding.subject) {
+            return true;
+        }
+        if finding.kind != "deleted-test" {
+            return false;
+        }
+        if self.manifest_deleted.contains(&finding.subject) {
+            return true;
+        }
+        self.named
+            .iter()
+            .chain(self.manifest_deleted.iter())
+            .any(|pattern| deleted_test_prefix_matches(pattern, &finding.subject))
+    }
+
     /// Splits `flagged` into a `quality-change` note for each finding whose
     /// subject a trailer names, and the findings none names.
     pub(crate) fn judge(&self, flagged: Vec<Finding>) -> (Vec<Finding>, Vec<Finding>) {
         let (accepted, refused): (Vec<Finding>, Vec<Finding>) = flagged
             .into_iter()
-            .partition(|finding| self.names(&finding.subject));
+            .partition(|finding| self.accepts(finding));
         let accepted = accepted
             .into_iter()
             .map(|finding| {
@@ -133,6 +270,28 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
         Some(testing) => register::read_testing_sections(&testing)
             .with_context(|| format!("reading {merge_base}'s {TESTING_FILE} register sections"))?,
         None => None,
+    };
+
+    // Fail closed on `head`'s typed protected-files manifest so the manifest
+    // cannot be deleted, emptied, or corrupted without failing the guard.
+    let head_protected_text = file_at(root, head, PROTECTED_FILES_MANIFEST)?
+        .ok_or_else(|| anyhow!("{head} has no {PROTECTED_FILES_MANIFEST}"))?;
+    let _head_protected = ProtectedFiles::parse(&head_protected_text)
+        .with_context(|| format!("reading {head}'s {PROTECTED_FILES_MANIFEST}"))?;
+    // At the merge base, read `ci/protected-files.toml` when present; fall
+    // back to the legacy `TESTING.md` Floor bullet (still failing closed when
+    // missing/empty) only for transition merge bases predating the manifest.
+    let base_protected = match file_at(root, &merge_base, PROTECTED_FILES_MANIFEST)? {
+        Some(toml_text) => Some(
+            ProtectedFiles::parse(&toml_text)
+                .with_context(|| format!("reading {merge_base}'s {PROTECTED_FILES_MANIFEST}"))?,
+        ),
+        None => match &base_sections {
+            Some(sections) => Some(sections.legacy_gate_files().with_context(|| {
+                format!("reading {merge_base}'s legacy gate-files bullet in {TESTING_FILE}")
+            })?),
+            None => None,
+        },
     };
 
     let head_manifest_text =
@@ -170,11 +329,11 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
     let mut lowered = moves::findings(&files, |path, at_head| {
         file_at(root, if at_head { head } else { &merge_base }, path)
     })?;
-    if let Some(base_sections) = &base_sections {
+    if let Some(base_protected) = &base_protected {
         lowered.extend(
             files
                 .iter()
-                .filter(|file| file.existed && base_sections.is_gate_file(&file.path))
+                .filter(|file| file.existed && base_protected.is_gate_file(&file.path))
                 .map(|file| {
                     Finding::new(
                         "gate-file-edited",
@@ -183,6 +342,8 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
                     )
                 }),
         );
+    }
+    if let Some(base_sections) = &base_sections {
         lowered.extend(register::text_section_findings(
             base_sections,
             &head_sections,
@@ -203,7 +364,7 @@ pub(crate) fn run(root: &Path, base: &str, head: &str) -> Result<ExitCode> {
         quarantine::check_diff(base_quarantine.as_deref(), head_quarantine.as_deref());
     lowered.extend(quarantine_ratchet.added);
 
-    let trailers = Trailers::read(root, &format!("{merge_base}..{head}"))?;
+    let trailers = Trailers::read_at(root, &format!("{merge_base}..{head}"), head)?;
     let (accepted, refused) = trailers.judge(lowered);
     let mut findings = trailers.invalid;
     findings.extend(ratchet.invalid);

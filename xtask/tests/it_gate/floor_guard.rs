@@ -9,6 +9,17 @@ use crate::common::workspace::{Outcome, Workspace, finding};
 
 const TESTING: &str = "TESTING.md";
 const MANIFEST: &str = "ci/quality-register.toml";
+const PROTECTED_FILES: &str = "ci/protected-files.toml";
+
+const PROTECTED_FILES_TOML: &str = r#"
+version = 1
+
+paths = [
+  "ci/protected-files.toml",
+  "gate/guard.rs",
+  "gate/benches/",
+]
+"#;
 
 /// A `TESTING.md` in the real one's shape, with the text sections the guard reads.
 const REGISTER: &str = "\
@@ -22,7 +33,7 @@ Until the gate's spec builds them, this prose changes freely.
 
 - **No new suppression comment,** except these forms:
   - Rust: `#[expect(lint, reason = \"…\")]`.
-- **No edit to the gate's own files** (its benchmarks, the floor guard) without a `Quality-change` trailer. The guard reads them from this line: `gate/guard.rs`, `gate/benches/`.
+- **No edit to the gate's own files** (its benchmarks, the floor guard) without a `Quality-change` trailer. The single typed list lives in [`ci/protected-files.toml`](ci/protected-files.toml).
 
 ### Recorded changes
 
@@ -123,6 +134,7 @@ fn repository(files: &[(&str, &str)]) -> (Workspace, String) {
     let workspace = Workspace::from_fixture("empty");
     workspace.write(TESTING, REGISTER.as_bytes());
     workspace.write(MANIFEST, MANIFEST_TOML.as_bytes());
+    workspace.write(PROTECTED_FILES, PROTECTED_FILES_TOML.as_bytes());
     for (path, contents) in files {
         workspace.write(path, contents.as_bytes());
     }
@@ -555,11 +567,11 @@ fn a_kept_test_is_not_deleted(
     "Floor"
 )]
 #[case::gate_files_narrowed(
-    TESTING,
-    "`gate/guard.rs`, `gate/benches/`",
-    "`gate/guard.rs`",
-    "row-weakened",
-    "Floor"
+    PROTECTED_FILES,
+    "  \"gate/benches/\",\n",
+    "",
+    "gate-file-edited",
+    PROTECTED_FILES
 )]
 #[case::recorded_changes_edited(
     TESTING,
@@ -727,6 +739,7 @@ fn an_enforced_row_of_counted_work_weakened_is_flagged(#[case] from: &str, #[cas
     let workspace = Workspace::from_fixture("empty");
     workspace.write(TESTING, REGISTER.as_bytes());
     workspace.write(MANIFEST, base_manifest.as_bytes());
+    workspace.write(PROTECTED_FILES, PROTECTED_FILES_TOML.as_bytes());
     let base = workspace.commit_all();
     workspace.edit(MANIFEST, from, to);
 
@@ -796,30 +809,21 @@ fn a_new_gate_file_or_another_file_is_silent(#[case] path: &str) {
 #[case::the_callgrind_readers_folder("crates/goodfetch-test-support/src/callgrind/at_once.rs")]
 #[case::the_counting_vfs("crates/goodfetch-test-support/src/counting_vfs.rs")]
 #[case::the_counting_vfs_folder("crates/goodfetch-test-support/src/counting_vfs/tests.rs")]
-#[case::the_quality_register_manifest("ci/quality-register.toml")]
+#[case::the_protected_files_manifest("ci/protected-files.toml")]
 fn the_workspaces_floor_holds_what_the_counts_measure_with(#[case] path: &str) {
-    let testing = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../TESTING.md"),
-    )
-    .unwrap();
-    let bullet = "- **No edit to the gate's own files**";
-    let workspaces = testing
-        .lines()
-        .find(|line| line.starts_with(bullet))
-        .unwrap();
-    let fixtures = REGISTER
-        .lines()
-        .find(|line| line.starts_with(bullet))
-        .unwrap();
     let run = |message: &str| {
         let workspace = Workspace::from_fixture("empty");
-        workspace.write(TESTING, REGISTER.replace(fixtures, workspaces).as_bytes());
+        workspace.write(TESTING, REGISTER.as_bytes());
         workspace.write(MANIFEST, MANIFEST_TOML.as_bytes());
-        if path != MANIFEST {
+        workspace.write(
+            PROTECTED_FILES,
+            include_str!("../../../ci/protected-files.toml").as_bytes(),
+        );
+        if path != PROTECTED_FILES {
             workspace.write(path, b"fn original() {}\n");
         }
         let base = workspace.commit_all();
-        if path == MANIFEST {
+        if path == PROTECTED_FILES {
             workspace.append(path, "\n# comment edit\n");
         } else {
             workspace.write(path, b"fn loosened() {}\n");
@@ -842,11 +846,12 @@ fn the_workspaces_floor_holds_what_the_counts_measure_with(#[case] path: &str) {
 }
 
 /// The list the guard obeys is the merge base's, so a change cannot free a file
-/// by taking it off the list; that is flagged as the Floor's own edit.
+/// by taking it off `ci/protected-files.toml`; both the manifest edit and the
+/// freed file edit are flagged.
 #[test]
 fn the_merge_bases_list_of_gate_files_decides() {
     let (workspace, base) = repository(&[("gate/guard.rs", "fn original() {}\n")]);
-    workspace.edit(TESTING, "`gate/guard.rs`, ", "");
+    workspace.edit(PROTECTED_FILES, "  \"gate/guard.rs\",\n", "");
     workspace.write("gate/guard.rs", b"fn loosened() {}\n");
 
     let outcome = guard(&workspace, &base, "fix: free it");
@@ -854,8 +859,8 @@ fn the_merge_bases_list_of_gate_files_decides() {
     assert_eq!(
         outcome.findings(),
         vec![
+            finding("gate-file-edited", PROTECTED_FILES),
             finding("gate-file-edited", "gate/guard.rs"),
-            finding("row-weakened", "Floor"),
         ],
         "{}",
         outcome.stdout
@@ -956,6 +961,7 @@ fn a_merge_base_with_no_register_weakens_nothing() {
     let base = workspace.commit_all();
     workspace.write(TESTING, REGISTER.as_bytes());
     workspace.write(MANIFEST, MANIFEST_TOML.as_bytes());
+    workspace.write(PROTECTED_FILES, PROTECTED_FILES_TOML.as_bytes());
 
     assert_clean(&guard(&workspace, &base, "docs: add the register"));
 }
@@ -969,6 +975,10 @@ fn the_real_register_reads() {
     workspace.write(
         MANIFEST,
         include_str!("../../../ci/quality-register.toml").as_bytes(),
+    );
+    workspace.write(
+        PROTECTED_FILES,
+        include_str!("../../../ci/protected-files.toml").as_bytes(),
     );
     let base = workspace.commit_all();
     workspace.append(TESTING, "\nA line past the register.\n");
@@ -1113,22 +1123,13 @@ date = 2026-12-05
 "#;
 
 fn workspace_with_real_floor_bullet(files: &[(&str, &str)]) -> (Workspace, String) {
-    let testing = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../TESTING.md"),
-    )
-    .unwrap();
-    let bullet = "- **No edit to the gate's own files**";
-    let workspaces = testing
-        .lines()
-        .find(|line| line.starts_with(bullet))
-        .unwrap();
-    let fixtures = REGISTER
-        .lines()
-        .find(|line| line.starts_with(bullet))
-        .unwrap();
     let workspace = Workspace::from_fixture("empty");
-    workspace.write(TESTING, REGISTER.replace(fixtures, workspaces).as_bytes());
+    workspace.write(TESTING, REGISTER.as_bytes());
     workspace.write(MANIFEST, MANIFEST_TOML.as_bytes());
+    workspace.write(
+        PROTECTED_FILES,
+        include_str!("../../../ci/protected-files.toml").as_bytes(),
+    );
     for (path, contents) in files {
         workspace.write(path, contents.as_bytes());
     }
@@ -1136,19 +1137,30 @@ fn workspace_with_real_floor_bullet(files: &[(&str, &str)]) -> (Workspace, Strin
     (workspace, base)
 }
 
-/// Control #9 (#4531): the workspace's Floor bullet guards newly listed nested
-/// harness scripts/modules, refreshed integration-test paths, and root-level
-/// runner configuration files (with no `/` in their path), rejecting edits
-/// without a `Quality-change` trailer and accepting matching trailers.
+/// Control #9 (#4531) & OD-06/BUG-11: `ci/protected-files.toml` guards nested
+/// harness scripts/modules, lint/hook control-plane files, gate helper modules,
+/// refreshed integration-test paths, and root-level runner configuration files,
+/// rejecting edits without a `Quality-change` trailer and accepting matching
+/// trailers.
 #[rstest]
 #[case::nested_t3_run_script("ci/t3-run.sh")]
 #[case::nested_merge_pr_script("ci/merge-pr.sh")]
+#[case::nested_lint_script("ci/lint.sh")]
+#[case::nested_gate_build_env("ci/gate-build-env.sh")]
+#[case::nested_gate_plan("ci/gate-plan.sh")]
+#[case::nested_gate_records("ci/gate-records.sh")]
 #[case::nested_just_recipe("ci/just/test.just")]
 #[case::nested_gate_module("xtask/src/gate/dag.rs")]
+#[case::nested_gate_key_module("xtask/src/gate_key.rs")]
+#[case::nested_gate_narrowed_module("xtask/src/gate_narrowed.rs")]
+#[case::nested_lint_module("xtask/src/lint.rs")]
+#[case::nested_lint_table_module("xtask/src/lint/table.rs")]
 #[case::nested_stress_module("xtask/src/stress.rs")]
 #[case::nested_quarantine_module("xtask/src/quarantine.rs")]
 #[case::nested_perf_module("xtask/src/perf/measure.rs")]
 #[case::nested_nextest_config(".config/nextest.toml")]
+#[case::nested_pre_commit_hook(".githooks/pre-commit")]
+#[case::nested_pre_push_hook(".githooks/pre-push")]
 #[case::refreshed_floor_guard_it("xtask/tests/it_gate/floor_guard.rs")]
 #[case::refreshed_register_it("xtask/tests/it_gate/register.rs")]
 #[case::refreshed_counts_it("xtask/tests/it_gate/counts.rs")]
@@ -1177,16 +1189,199 @@ fn control_9_guards_expanded_nested_and_root_gate_files(#[case] path: &str) {
     assert_eq!(accepted.notes(), vec![finding("quality-change", path)]);
 }
 
-/// Prose backticks before the list-introducing colon on the Floor gate-files
-/// bullet are never parsed as gate files.
+/// Prose backticks and non-gate helpers removed from `ci/protected-files.toml`
+/// (`ci/quality-register.toml`, `xtask/src/git.rs`, `xtask/src/markdown.rs`,
+/// `crates/*/benches/`) are not flagged as `gate-file-edited`.
 #[rstest]
 #[case::prose_command("xtask counts")]
 #[case::prose_trailer("Quality-change")]
+#[case::xtask_git_helper("xtask/src/git.rs")]
+#[case::xtask_markdown_helper("xtask/src/markdown.rs")]
+#[case::bench_file("crates/goodfetch-engine/benches/sample.rs")]
 fn prose_backticks_before_colon_are_not_parsed_as_gate_files(#[case] path: &str) {
     let (workspace, base) = workspace_with_real_floor_bullet(&[(path, "original\n")]);
     workspace.write(path, b"edited\n");
 
     assert_clean(&guard(&workspace, &base, "chore: edit non-gate file"));
+}
+
+/// Completeness check for `ci/protected-files.toml` (OD-06 / BUG-11): every
+/// listed path exists on disk with matching file/directory kind, all required
+/// control-plane files are present, and retired non-gate helpers are absent.
+#[test]
+fn protected_files_manifest_is_complete_and_every_listed_path_exists() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let manifest_text = std::fs::read_to_string(root.join(PROTECTED_FILES)).unwrap();
+    let parsed: toml::Value = toml::from_str(&manifest_text).unwrap();
+    let paths: Vec<&str> = parsed["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert_ne!(paths, Vec::<&str>::new());
+
+    for path in &paths {
+        let full = root.join(path);
+        if path.ends_with('/') {
+            assert!(full.is_dir(), "protected directory missing on disk: {path}");
+        } else {
+            assert!(full.is_file(), "protected file missing on disk: {path}");
+        }
+    }
+
+    for required in [
+        "ci/protected-files.toml",
+        "ci/lint.sh",
+        "xtask/src/lint.rs",
+        "xtask/src/lint/table.rs",
+        "ci/gate-build-env.sh",
+        "ci/gate-plan.sh",
+        "ci/gate-records.sh",
+        "xtask/src/gate_key.rs",
+        "xtask/src/gate_narrowed.rs",
+        ".githooks/pre-commit",
+        ".githooks/pre-push",
+    ] {
+        assert!(
+            paths.contains(&required),
+            "required control-plane file missing from {PROTECTED_FILES}: {required}"
+        );
+    }
+
+    for excluded in [
+        "ci/quality-register.toml",
+        "ci/deslop-please.sh",
+        "ci/deslop-please.allow",
+        "xtask/src/git.rs",
+        "xtask/src/markdown.rs",
+        "crates/goodfetch-collie/benches/",
+        "crates/foxhound/goodfetch-foxhound/benches/",
+        "crates/goodfetch-page/benches/",
+        "crates/goodfetch-engine/benches/",
+    ] {
+        assert!(
+            !paths.contains(&excluded),
+            "retired/non-gate path must not appear in {PROTECTED_FILES}: {excluded}"
+        );
+    }
+}
+
+/// Fail-closed invariant (BUG-11): removing or emptying `ci/protected-files.toml`
+/// at `head`, or removing the legacy gate-files bullet on a pre-manifest merge
+/// base, exits 2 (never 0).
+#[test]
+fn floor_guard_fails_closed_on_missing_or_empty_protected_files_manifest() {
+    // Missing at head -> exit 2
+    let (workspace, base) = repository(&[]);
+    workspace.remove(PROTECTED_FILES);
+    let outcome = guard(&workspace, &base, "fix: remove manifest");
+    assert_eq!(outcome.code, 2, "{}{}", outcome.stdout, outcome.stderr);
+
+    // Empty paths at head -> exit 2
+    let (workspace, base) = repository(&[]);
+    workspace.write(PROTECTED_FILES, b"version = 1\npaths = []\n");
+    let outcome = guard(&workspace, &base, "fix: empty manifest");
+    assert_eq!(outcome.code, 2, "{}{}", outcome.stdout, outcome.stderr);
+
+    // Transition merge base with legacy TESTING.md missing the gate-files bullet -> exit 2
+    let workspace = Workspace::from_fixture("empty");
+    let broken_legacy = REGISTER.replace(
+        "- **No edit to the gate's own files** (its benchmarks, the floor guard) without a `Quality-change` trailer. The single typed list lives in [`ci/protected-files.toml`](ci/protected-files.toml).\n",
+        "",
+    );
+    workspace.write(TESTING, broken_legacy.as_bytes());
+    workspace.write(MANIFEST, MANIFEST_TOML.as_bytes());
+    let base = workspace.commit_all();
+    workspace.write(PROTECTED_FILES, PROTECTED_FILES_TOML.as_bytes());
+    let outcome = guard(&workspace, &base, "chore: add manifest");
+    assert_eq!(outcome.code, 2, "{}{}", outcome.stdout, outcome.stderr);
+}
+
+/// Module/directory prefix trailers and typed bulk-deletion manifests accept
+/// `deleted-test` findings while never waiving `gate-file-edited` or
+/// `suppression` findings.
+#[test]
+fn deleted_test_prefix_and_bulk_manifest_trailers_are_scoped_to_deleted_tests() {
+    // Directory prefix trailer accepts deleted-test on `tests/legacy/a.rs`.
+    let (workspace, base) = repository(&[("tests/legacy/a.rs", TEST)]);
+    workspace.write("tests/legacy/a.rs", b"fn helper() {}\n");
+    let accepted = guard(
+        &workspace,
+        &base,
+        "refactor: retire legacy suite\n\nQuality-change: tests/legacy/*: replaced by new integration harness",
+    );
+    assert_clean(&accepted);
+    assert_eq!(
+        accepted.notes(),
+        vec![finding("quality-change", "tests/legacy/a.rs")]
+    );
+
+    // Same directory prefix trailer must NOT accept a suppression or gate-file edit.
+    let (workspace, base) = repository(&[("gate/benches/b1.rs", "fn a() {}\n")]);
+    workspace.write("gate/benches/b1.rs", b"#[allow(dead_code)]\nfn a() {}\n");
+    let refused = guard(
+        &workspace,
+        &base,
+        "fix: try wildcard on gate file\n\nQuality-change: gate/benches/*: attempt blanket waiver",
+    );
+    assert_eq!(refused.code, 1, "{}", refused.stdout);
+    assert!(
+        refused
+            .findings()
+            .contains(&finding("gate-file-edited", "gate/benches/b1.rs")),
+        "{}",
+        refused.stdout
+    );
+    assert!(
+        refused
+            .findings()
+            .contains(&finding("suppression", "gate/benches/b1.rs")),
+        "{}",
+        refused.stdout
+    );
+
+    // Typed bulk-deletion manifest committed at head accepts listed deleted tests.
+    let (workspace, base) = repository(&[("tests/bulk_a.rs", TEST), ("tests/bulk_b.rs", TEST)]);
+    workspace.write("tests/bulk_a.rs", b"fn a() {}\n");
+    workspace.write("tests/bulk_b.rs", b"fn b() {}\n");
+    workspace.write(
+        "ci/deleted-tests.toml",
+        b"version = 1\nreason = \"consolidated\"\ndeleted = [\"tests/bulk_a.rs\", \"tests/bulk_b.rs\"]\n",
+    );
+    let accepted = guard(
+        &workspace,
+        &base,
+        "refactor: bulk retire\n\nQuality-change: manifest:ci/deleted-tests.toml: consolidated into unified suite",
+    );
+    assert_clean(&accepted);
+
+    // Missing manifest fails closed with invalid-trailer + deleted-test.
+    let (workspace, base) = repository(&[("tests/bulk_a.rs", TEST)]);
+    workspace.write("tests/bulk_a.rs", b"fn a() {}\n");
+    let refused = guard(
+        &workspace,
+        &base,
+        "refactor: bad manifest\n\nQuality-change: manifest:ci/no-such.toml: missing",
+    );
+    assert_eq!(refused.code, 1, "{}", refused.stdout);
+    assert!(
+        refused
+            .findings()
+            .iter()
+            .any(|f| f.kind == "invalid-trailer"),
+        "{}",
+        refused.stdout
+    );
+    assert!(
+        refused
+            .findings()
+            .contains(&finding("deleted-test", "tests/bulk_a.rs")),
+        "{}",
+        refused.stdout
+    );
 }
 
 /// Quarantine monotonic-ratchet Floor rule (#4531): adding or editing an entry

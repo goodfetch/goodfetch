@@ -3,25 +3,99 @@
 //! the merge base to the head, by the register's Rules: tightening is silent,
 //! loosening is loud, and a change whose direction cannot be read is loud.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use regex::Regex;
+use serde::Deserialize;
 
 use crate::check::Finding;
 use crate::markdown;
 use crate::register::manifest::{ExceptionRegression, QualityRegister, SECTION};
+
+/// The typed protected-files manifest replacing the legacy inline prose list
+/// in `TESTING.md`.
+pub(crate) const PROTECTED_FILES_MANIFEST: &str = "ci/protected-files.toml";
 
 /// The sections of `TESTING.md` whose every line is a rule of the Floor's,
 /// compared as text.
 const TEXT_SECTIONS: [&str; 3] = ["Floor", "Recorded changes", "Rules"];
 const GATE_FILES_BULLET: &str = "- **No edit to the gate's own files**";
 
-/// The Floor text sections and gate-file list extracted from `TESTING.md`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectedFilesManifest {
+    version: u32,
+    paths: Vec<String>,
+}
+
+/// The gate's own protected files and folder prefixes, read from
+/// `ci/protected-files.toml` (or, for pre-manifest merge bases during
+/// transition, parsed fail-closed from `TESTING.md`'s legacy Floor bullet).
+pub(crate) struct ProtectedFiles {
+    paths: Vec<String>,
+}
+
+impl ProtectedFiles {
+    /// Parses a typed `ci/protected-files.toml` manifest, failing closed on
+    /// unknown fields, unsupported versions, empty lists, malformed paths, or
+    /// duplicate entries.
+    pub(crate) fn parse(toml_text: &str) -> Result<Self> {
+        let manifest: ProtectedFilesManifest = toml::from_str(toml_text)
+            .with_context(|| format!("parsing {PROTECTED_FILES_MANIFEST}"))?;
+        ensure!(
+            manifest.version == 1,
+            "unsupported {PROTECTED_FILES_MANIFEST} version {}",
+            manifest.version
+        );
+        ensure!(
+            !manifest.paths.is_empty(),
+            "{PROTECTED_FILES_MANIFEST} lists no protected files"
+        );
+        let mut seen = BTreeSet::new();
+        for path in &manifest.paths {
+            ensure!(
+                !path.is_empty() && path.trim() == path,
+                "{PROTECTED_FILES_MANIFEST} contains an empty or padded path `{path}`"
+            );
+            ensure!(
+                !path.starts_with('/') && !path.split('/').any(|segment| segment == ".."),
+                "{PROTECTED_FILES_MANIFEST} contains a non-repo-relative path `{path}`"
+            );
+            ensure!(
+                seen.insert(path.as_str()),
+                "{PROTECTED_FILES_MANIFEST} lists duplicate path `{path}`"
+            );
+        }
+        Ok(Self {
+            paths: manifest.paths,
+        })
+    }
+
+    /// Whether the protected-files manifest names `path` as one of the gate's
+    /// files (exact match, or inside a folder prefix ending in `/`).
+    pub(crate) fn is_gate_file(&self, path: &str) -> bool {
+        self.paths.iter().any(|file| {
+            if file.ends_with('/') {
+                path.starts_with(file.as_str())
+            } else {
+                path == file
+            }
+        })
+    }
+
+    /// Every listed protected file or folder prefix.
+    #[cfg(test)]
+    pub(crate) fn paths(&self) -> &[String] {
+        &self.paths
+    }
+}
+
+/// The Floor text sections extracted from `TESTING.md`.
 pub(crate) struct TestingSections {
     text: BTreeMap<&'static str, BTreeMap<String, usize>>,
-    gate_files: Vec<String>,
+    floor_lines: Vec<String>,
 }
 
 /// Locates the slice after the list-introducing colon preceding a backticked
@@ -49,13 +123,11 @@ fn gate_files_list_slice(line: &str) -> Option<&str> {
 /// both nested paths and root-level files (without a `/`) are enforced, while
 /// prose backticks before the list and colons in trailing prose after it are
 /// ignored.
-fn gate_files(floor: &[&str]) -> Result<Vec<String>> {
-    let Some(line) = floor
+fn legacy_gate_files(floor: &[String]) -> Result<ProtectedFiles> {
+    let line = floor
         .iter()
         .find(|line| line.starts_with(GATE_FILES_BULLET))
-    else {
-        return Ok(Vec::new());
-    };
+        .ok_or_else(|| anyhow!("Floor section is missing required bullet `{GATE_FILES_BULLET}`"))?;
     let list = gate_files_list_slice(line).ok_or_else(|| {
         anyhow!(
             "Floor bullet `{GATE_FILES_BULLET}` has no list-introducing `: ` before backticked paths"
@@ -74,7 +146,7 @@ fn gate_files(floor: &[&str]) -> Result<Vec<String>> {
         !files.is_empty(),
         "Floor bullet `{GATE_FILES_BULLET}` lists no gate files"
     );
-    Ok(files)
+    Ok(ProtectedFiles { paths: files })
 }
 
 /// Reads the `### Floor`, `### Recorded changes`, and `### Rules` sections of
@@ -84,7 +156,7 @@ pub(crate) fn read_testing_sections(testing: &str) -> Result<Option<TestingSecti
         return Ok(None);
     };
     let mut text = BTreeMap::new();
-    let mut files = Vec::new();
+    let mut floor_lines = Vec::new();
     for section in TEXT_SECTIONS {
         let lines = markdown::section(register_lines.iter().copied(), &format!("### {section}"))
             .ok_or_else(|| anyhow!("the register has no `### {section}` section"))?;
@@ -94,25 +166,18 @@ pub(crate) fn read_testing_sections(testing: &str) -> Result<Option<TestingSecti
         }
         text.insert(section, counted);
         if section == "Floor" {
-            files = gate_files(&lines)?;
+            floor_lines = lines.into_iter().map(str::to_owned).collect();
         }
     }
-    Ok(Some(TestingSections {
-        text,
-        gate_files: files,
-    }))
+    Ok(Some(TestingSections { text, floor_lines }))
 }
 
 impl TestingSections {
-    /// Whether the Floor's bullet names this path as one of the gate's files.
-    pub(crate) fn is_gate_file(&self, path: &str) -> bool {
-        self.gate_files.iter().any(|file| {
-            if file.ends_with('/') {
-                path.starts_with(file.as_str())
-            } else {
-                path == file
-            }
-        })
+    /// Parses the legacy inline gate-files bullet from `TESTING.md` for
+    /// transition merge bases that predate `ci/protected-files.toml`. Fails
+    /// closed when the bullet or its path list is missing or empty.
+    pub(crate) fn legacy_gate_files(&self) -> Result<ProtectedFiles> {
+        legacy_gate_files(&self.floor_lines)
     }
 }
 
@@ -247,7 +312,8 @@ mod tests {
         let sections = read_testing_sections(SAMPLE_TESTING)
             .unwrap()
             .expect("sample has Quality register");
-        assert_eq!(sections.is_gate_file(path), expected, "path={path}");
+        let protected = sections.legacy_gate_files().unwrap();
+        assert_eq!(protected.is_gate_file(path), expected, "path={path}");
     }
 
     #[test]
@@ -272,9 +338,60 @@ mod tests {
         let sections = read_testing_sections(testing)
             .unwrap()
             .expect("sample has Quality register");
-        assert!(sections.is_gate_file("ci/t3-run.sh"));
-        assert!(sections.is_gate_file("xtask/src/gate/dag.rs"));
-        assert!(sections.is_gate_file("playwright.config.ts"));
-        assert!(!sections.is_gate_file("Quality-change: <file>: <reason>"));
+        let protected = sections.legacy_gate_files().unwrap();
+        assert!(protected.is_gate_file("ci/t3-run.sh"));
+        assert!(protected.is_gate_file("xtask/src/gate/dag.rs"));
+        assert!(protected.is_gate_file("playwright.config.ts"));
+        assert!(!protected.is_gate_file("Quality-change: <file>: <reason>"));
+    }
+
+    #[test]
+    fn legacy_gate_files_fails_closed_when_floor_bullet_is_missing() {
+        let testing = "\
+# Testing
+
+## Quality register
+
+### Floor
+
+- **No new suppression comment.**
+
+### Recorded changes
+
+- **A change the Floor would flag carries a commit trailer.**
+
+### Rules
+
+- **Tightening is silent; loosening is loud.**
+";
+        let sections = read_testing_sections(testing)
+            .unwrap()
+            .expect("sample has Quality register");
+        let err = sections
+            .legacy_gate_files()
+            .err()
+            .expect("missing gate-files bullet must fail closed");
+        assert!(
+            err.to_string().contains("missing required bullet"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn protected_files_manifest_fails_closed_on_empty_duplicate_or_bad_version() {
+        assert!(ProtectedFiles::parse("version = 1\npaths = []\n").is_err());
+        assert!(ProtectedFiles::parse("version = 2\npaths = [\"ci/lint.sh\"]\n").is_err());
+        assert!(
+            ProtectedFiles::parse("version = 1\npaths = [\"ci/lint.sh\", \"ci/lint.sh\"]\n")
+                .is_err()
+        );
+        assert!(ProtectedFiles::parse("version = 1\npaths = [\"/etc/passwd\"]\n").is_err());
+        let ok =
+            ProtectedFiles::parse("version = 1\npaths = [\"ci/lint.sh\", \"xtask/src/gate/\"]\n")
+                .unwrap();
+        assert!(ok.is_gate_file("ci/lint.sh"));
+        assert!(ok.is_gate_file("xtask/src/gate/dag.rs"));
+        assert!(!ok.is_gate_file("xtask/src/git.rs"));
+        assert_eq!(ok.paths(), &["ci/lint.sh", "xtask/src/gate/"]);
     }
 }

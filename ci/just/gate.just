@@ -332,4 +332,8 @@ _skips-report:
     if [[ -s target/skipped.txt ]]; then
       echo "Not run on this host:"
       sed 's/^/  - /' target/skipped.txt
+      if [[ "${GOODFETCH_GATE_FAIL_ON_SKIP:-0}" == 1 ]]; then
+        echo "error: merge gate refused with non-empty target/skipped.txt (BUG-11)" >&2
+        exit 1
+      fi
     fi

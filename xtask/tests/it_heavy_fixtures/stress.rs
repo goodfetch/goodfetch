@@ -383,8 +383,9 @@ fn move_unchanged(workspace: &Workspace) {
     );
 }
 
-/// The test's ID is what the runner collects: one of the same name added in
-/// another file does not stand in for it.
+/// Unified cross-file move detection (OD-06): moving a test to another module
+/// while keeping the same leaf name cancels 1-for-1 and does not trip
+/// `stress/deleted.rs`, while the moved test is still selected for stress.
 #[test]
 fn a_test_moved_to_another_module_is_a_deleted_one() {
     let (workspace, base) = base();
@@ -393,28 +394,8 @@ fn a_test_moved_to_another_module_is_a_deleted_one() {
 
     let outcome = workspace.xtask(&["stress", "select", "--base", &base]);
 
-    assert_eq!(outcome.code, 1, "{}", outcome.stderr);
-    assert_eq!(
-        outcome.stderr_findings(),
-        [finding("deleted-test", "stressed steady::tests::unchanged")],
-        "{}",
-        outcome.stderr
-    );
-}
-
-/// A trailer naming the test's ID accepts it, as a `note[quality-change]`
-/// line, and the selection is printed.
-#[test]
-fn a_trailer_naming_a_deleted_test_accepts_it() {
-    let (workspace, base) = base();
-    move_unchanged(&workspace);
-    workspace.commit_all_with(
-        "test: move a test\n\nQuality-change: stressed steady::tests::unchanged: moved to changed.rs",
-    );
-
-    let outcome = workspace.xtask(&["stress", "select", "--base", &base]);
-
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(outcome.stderr_findings(), [], "{}", outcome.stderr);
     assert!(
         outcome
             .stdout
@@ -423,6 +404,26 @@ fn a_trailer_naming_a_deleted_test_accepts_it() {
         "{}",
         outcome.stdout
     );
+}
+
+/// A trailer naming a deleted test's ID (exact, module prefix, or bulk-deletion
+/// manifest) accepts it as a `note[quality-change]` line, and the selection is
+/// printed.
+#[test]
+fn a_trailer_naming_a_deleted_test_accepts_it() {
+    let (workspace, base) = base();
+    workspace.edit(
+        "src/steady.rs",
+        "    #[test]\n    fn unchanged() {}\n\n",
+        "",
+    );
+    workspace.commit_all_with(
+        "test: drop a test\n\nQuality-change: stressed steady::tests::unchanged: replaced by deeper test",
+    );
+
+    let outcome = workspace.xtask(&["stress", "select", "--base", &base]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
     assert_eq!(
         outcome.stderr_notes(),
         [finding(
@@ -432,6 +433,63 @@ fn a_trailer_naming_a_deleted_test_accepts_it() {
         "{}",
         outcome.stderr
     );
+}
+
+/// Module-prefix trailers (`<module>::*`) and typed bulk-deletion manifests
+/// (`manifest:<path>`) accept deleted tests in `xtask stress select`.
+#[test]
+fn module_prefix_and_bulk_manifest_trailers_accept_deleted_tests() {
+    // Module-prefix trailer (`stressed steady::tests::*`)
+    {
+        let (workspace, base_sha) = base();
+        workspace.edit(
+            "src/steady.rs",
+            "    #[test]\n    fn unchanged() {}\n\n",
+            "",
+        );
+        workspace.commit_all_with(
+            "test: drop module test\n\nQuality-change: stressed steady::tests::*: retired steady module",
+        );
+        let outcome = workspace.xtask(&["stress", "select", "--base", &base_sha]);
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        assert_eq!(
+            outcome.stderr_notes(),
+            [finding(
+                "quality-change",
+                "stressed steady::tests::unchanged"
+            )],
+            "{}",
+            outcome.stderr
+        );
+    }
+
+    // Typed bulk-deletion manifest (`manifest:ci/deleted.toml`)
+    {
+        let (workspace, base_sha) = base();
+        workspace.edit(
+            "src/steady.rs",
+            "    #[test]\n    fn unchanged() {}\n\n",
+            "",
+        );
+        workspace.write(
+            "ci/deleted.toml",
+            b"version = 1\ndeleted = [\"stressed steady::tests::unchanged\"]\n",
+        );
+        workspace.commit_all_with(
+            "test: bulk retire\n\nQuality-change: manifest:ci/deleted.toml: bulk retirement",
+        );
+        let outcome = workspace.xtask(&["stress", "select", "--base", &base_sha]);
+        assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+        assert_eq!(
+            outcome.stderr_notes(),
+            [finding(
+                "quality-change",
+                "stressed steady::tests::unchanged"
+            )],
+            "{}",
+            outcome.stderr
+        );
+    }
 }
 
 /// A test's ID may itself hold `: `, as a Vitest or Playwright title does. A

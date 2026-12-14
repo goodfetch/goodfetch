@@ -162,6 +162,83 @@ fn refusal(reply: &Value) -> Option<&str> {
 }
 
 #[test]
+fn a_pending_operation_guard_preserves_arrival_order_and_encloses_its_refusal() {
+    let ran = Ran::default();
+    let preparing = Arc::clone(&ran);
+    let enclosing = Arc::clone(&ran);
+    let asked = Arc::clone(&ran);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&entered);
+    let wait = Arc::clone(&release);
+    let contribution = typed_as(&CANCELLABLE, &ran)
+        .enclosed(&Enclose::new(move |_, _, _, answer| {
+            enclosing.lock().unwrap().push("enclose");
+            answer
+        }))
+        .with_operation_guard(
+            &[CANCELLABLE.name],
+            Arc::new(move |_, _, typed, _| {
+                assert_eq!(typed.get::<Typed>().unwrap().count, 2);
+                asked.lock().unwrap().push("operation");
+                None
+            }),
+            move || {
+                let mut events = preparing.lock().unwrap();
+                if !events.is_empty() {
+                    return None;
+                }
+                events.push("prepare");
+                let wait = Arc::clone(&wait);
+                signal.notify_one();
+                Some(async move {
+                    wait.notified().await;
+                    Err(CallError::protocol(
+                        ProtocolFailure::InternalError,
+                        "unavailable",
+                    ))
+                })
+            },
+        );
+    let engine = engine_with(Product::Collie, Some(contribution));
+    let events = Arc::clone(&ran);
+    attached(&engine, |mut client: Client| async move {
+        opened(&mut client).await;
+        client
+            .send(&[1, 2].map(|id| {
+                json!({
+                    "jsonrpc": "2.0", "id": id, "method": CANCELLABLE.name, "params": {"count": id}
+                })
+            }))
+            .await;
+        tokio::time::timeout(super::OWED, entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(*events.lock().unwrap(), ["prepare"]);
+        release.notify_one();
+        // The answers' tasks can finish in either order.
+        let mut replies = [
+            owed(&mut client).await.unwrap(),
+            owed(&mut client).await.unwrap(),
+        ];
+        replies.sort_by_key(|reply| reply["id"].as_u64().unwrap());
+        assert_eq!(refusal(&replies[0]), Some("internal_error"));
+        assert_eq!(replies[1]["result"], 2);
+    });
+    assert_eq!(
+        *ran.lock().unwrap(),
+        [
+            "prepare",
+            "enclose",
+            "operation",
+            "guard",
+            "handler",
+            "enclose"
+        ]
+    );
+}
+
+#[test]
 fn a_call_whose_params_are_its_handlers_type_asks_its_guard_then_its_handler() {
     let (reply, ran) = called(r#"{"count":2,"_meta":{"traceparent":"00-0af7"}}"#);
 

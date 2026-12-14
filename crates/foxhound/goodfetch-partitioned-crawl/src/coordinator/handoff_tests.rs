@@ -781,9 +781,12 @@ async fn delayed_live_handoff_retry_post_activation_does_not_re_fence_or_duplica
     .await;
 }
 
-fn inline_store(env: &TestEnv) -> (Arc<TaskOwner>, UserStore) {
+pub(super) fn inline_store(env: &TestEnv) -> (Arc<TaskOwner>, UserStore) {
+    inline_store_at(env.folder().join(crate::store::STORE.file()))
+}
+
+pub(super) fn inline_store_at(path: PathBuf) -> (Arc<TaskOwner>, UserStore) {
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-    let path = env.folder().join(crate::store::STORE.file());
     let store = UserStore::open(path, &crate::store::STORE, None, Arc::clone(&owner));
     (owner, store)
 }
@@ -876,6 +879,36 @@ async fn a_cancelled_unregister_cannot_be_undone_by_an_older_save() {
 }
 
 #[tokio::test]
+async fn registration_requires_a_bound_store_before_claiming_the_crawl() {
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    let record = registered_crawl(&State::new(CrawlRuntime::default()), "unbound");
+    let handler = super::RegisterHandler(Arc::clone(&state));
+    let register = || {
+        handler.handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(&record).unwrap(),
+        )
+    };
+    assert_eq!(
+        register().await.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
+    );
+    assert!(state.get_known(&record.crawl_id).is_none());
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    state.bind_store(store.clone());
+    register().await.unwrap();
+    assert!(
+        crate::store::load_record(&store, &record.crawl_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    owner.stop().await;
+}
+
+#[tokio::test]
 async fn unreadable_crawl_state_is_retried_after_repair() {
     let env = TestEnv::new();
     let (owner, store) = inline_store(&env);
@@ -909,6 +942,115 @@ async fn unreadable_crawl_state_is_retried_after_repair() {
         serde_json::to_value(repaired.map).unwrap()
     );
     owner.stop().await;
+}
+
+async fn damaged_engine_store(env: &TestEnv) -> (Arc<TaskOwner>, UserStore) {
+    let (owner, store) = inline_store_at(env.home().join("0.1").join(crate::store::STORE.file()));
+    let record = registered_crawl(&State::new(CrawlRuntime::default()), "recover");
+    crate::store::save_record(&store, record).await.unwrap();
+    store
+        .write(|db| db.execute_batch("INSERT INTO partitioned_crawls VALUES ('damaged', '{', 1)"))
+        .await
+        .unwrap();
+    (owner, store)
+}
+
+async fn repair_engine_store(store: &UserStore) {
+    crate::store::delete_record(store, &RunId::parse("damaged").unwrap())
+        .await
+        .unwrap();
+}
+
+async fn first_rpc_after_repair(method: &str, params: Value) -> (Value, Vec<(String, Value)>) {
+    use goodfetch_protocol::run::RunUsage;
+
+    let env = TestEnv::new();
+    let (owner, store) = damaged_engine_store(&env).await;
+    let site = MemorySite::new(|_: &Url| Page::html("<html><body>ok</body></html>"));
+    let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    let peer = ScriptedPeer::new(
+        "lead",
+        |name, _| panic!("unexpected extension {name}"),
+        move |name, params| {
+            seen.lock().push((name.to_owned(), params.clone()));
+            Ok(serde_json::to_value(RunUsage {
+                proxy_bytes: 17,
+                ..RunUsage::default()
+            })
+            .unwrap())
+        },
+    );
+    let (engine, dependencies, _) = build_test_engine(&env, &runtime, Arc::new(peer), 4524);
+    let (network, dialer) = transport::in_memory();
+    let request = async {
+        let (mut writer, mut lines) = connect_and_hello(dialer).await;
+        let invalid = send_rpc(
+            &mut writer,
+            &mut lines,
+            "2",
+            "run.usage",
+            json!({"run_id": "recover", "_meta": {"unknown": true}}),
+        )
+        .await;
+        assert_eq!(
+            invalid["error"]["data"]["code"], "invalid_params",
+            "{invalid}"
+        );
+        let refused = send_rpc(
+            &mut writer,
+            &mut lines,
+            "3",
+            "run.usage",
+            json!({"run_id": "recover"}),
+        )
+        .await;
+        assert_eq!(
+            refused["error"]["data"]["code"], "internal_error",
+            "{refused}"
+        );
+        assert!(calls.lock().is_empty());
+        repair_engine_store(&store).await;
+        send_rpc(&mut writer, &mut lines, "4", method, params).await
+    };
+    let (served, response) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), dependencies),
+        request
+    );
+    served.unwrap();
+    owner.stop().await;
+    (response, calls.lock().clone())
+}
+
+#[tokio::test]
+async fn first_guarded_rpc_after_repair_routes_the_recovered_crawl_once() {
+    let (reply, calls) = first_rpc_after_repair("run.usage", json!({"run_id": "recover"})).await;
+    assert_eq!(reply["result"]["proxy_bytes"], 17, "{reply}");
+    assert_eq!(
+        calls,
+        [("run.usage".to_owned(), json!({"run_id": "recover-p0"}))]
+    );
+}
+
+#[tokio::test]
+async fn first_guarded_rpc_after_repair_falls_through_to_an_ordinary_crawl() {
+    let (reply, calls) = first_rpc_after_repair(
+        "crawl.start",
+        json!({
+            "run_id": "plain",
+            "seeds": [{"url": "https://stay.test/plain", "label": "page"}],
+            "extraction": {"formats": {"text": true}},
+            "settings": {
+                "crawl": {"scope": {"strategy": "all"}},
+                "network": {"resolve": goodfetch_memory_site::resolve(["stay.test"])},
+                "politeness": {"sharing": "run", "domain": {"concurrency": 1, "delay": 0}}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(reply["result"]["run_id"], "plain", "{reply}");
+    assert_eq!(calls, Vec::new());
 }
 
 #[tokio::test]
@@ -1774,11 +1916,25 @@ async fn restart_until_drain(
     peer: Arc<dyn GroupPeer>,
     seed: u64,
     drain: &tokio::sync::Notify,
+    repair: Option<&UserStore>,
 ) -> Result<(), tokio::time::error::Elapsed> {
-    let (engine, dependencies, _) = build_test_engine(env, &CrawlRuntime::default(), peer, seed);
+    let (engine, dependencies, extensions) =
+        build_test_engine(env, &CrawlRuntime::default(), peer, seed);
     let (network, dialer) = transport::in_memory();
     let wait = async {
         let _client = connect_and_hello(dialer).await;
+        if let Some(store) = repair {
+            repair_engine_store(store).await;
+            // A peer touching a different crawl is the first caller after repair.
+            extensions[crate::handoff::PEER_REMOVE_MEMBER_MAP]
+                .handle(
+                    "lead".to_owned(),
+                    LeadEpoch::new(1),
+                    json!({"crawl_id": "recover", "member": "absent", "from_removal_drain": true}),
+                )
+                .await
+                .unwrap();
+        }
         tokio::time::timeout(Duration::from_secs(3), drain.notified()).await
     };
     let (served, replay) = tokio::join!(
@@ -1864,12 +2020,14 @@ async fn withdrawing_an_unpublished_addition_leaves_the_original_run_open() {
 }
 
 #[rstest::rstest]
-#[case::publication(PEER_PUBLISH_MAP, &["publish-p0", "publish-p1", "publish-p0"])]
-#[case::drain(PEER_DRAIN_DOMAINS, &["publish-p0"])]
+#[case::publication(PEER_PUBLISH_MAP, &["publish-p0", "publish-p1", "publish-p0"], false)]
+#[case::drain(PEER_DRAIN_DOMAINS, &["publish-p0"], false)]
+#[case::peer_first_after_repair(PEER_PUBLISH_MAP, &["publish-p0", "publish-p1", "publish-p0"], true)]
 #[tokio::test]
 async fn restart_after_refused_addition_publishes_then_drains_the_original_source(
     #[case] refused: &'static str,
     #[case] expected: &'static [&'static str],
+    #[case] damaged: bool,
 ) {
     let drained = Arc::new(tokio::sync::Notify::new());
     let signal = Arc::clone(&drained);
@@ -1902,7 +2060,14 @@ async fn restart_after_refused_addition_publishes_then_drains_the_original_sourc
     owner.stop().await;
     assert!(events.lock().is_empty());
     *accepting.lock() = true;
-    let replay = restart_until_drain(&env, peer, 4520, &drained).await;
+    let replay = if damaged {
+        let (owner, store) = damaged_engine_store(&env).await;
+        let result = restart_until_drain(&env, peer, 4520, &drained, Some(&store)).await;
+        owner.stop().await;
+        result
+    } else {
+        restart_until_drain(&env, peer, 4520, &drained, None).await
+    };
     assert_eq!(*events.lock(), expected);
     replay.expect("the Lead must retry the interrupted transfer after publication");
 }
@@ -1959,7 +2124,7 @@ async fn successive_additions_resume_in_source_order_after_restart(#[case] refus
     owner.stop().await;
     assert_eq!(*moves.lock(), Vec::<(String, String)>::new());
     *ready.lock() = true;
-    let replay = restart_until_drain(&env, peer, 4523, &done).await;
+    let replay = restart_until_drain(&env, peer, 4523, &done, None).await;
     assert_eq!(
         *moves.lock(),
         [
@@ -3624,7 +3789,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
     #[case] use_remove_handler: bool,
 ) {
     let env = TestEnv::new();
-    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let (owner, store) = inline_store(&env);
     let version = ProductVersion::parse("0.1.0").unwrap();
     let clock = Clock::system();
     let crawl_id = RunId::parse(if use_remove_handler {
@@ -3700,6 +3865,7 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         run_index: run_index.clone(),
         clock,
     };
+    state.bind_store(store);
     state.remember_membership_context(&ctx).await.unwrap();
     state.cache_record(PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
@@ -3723,14 +3889,13 @@ async fn post_exhaustion_member_removal_respawns_added_handoff_reconciler(
         to_peer_address: "worker-b:9672".to_owned(),
         map_epoch: 2,
     };
-    state.cache_rebalance(
-        &crawl_id,
-        PendingRebalance {
-            deferred: BTreeSet::new(),
-            publication: None,
-            domains: vec![pending_item],
-        },
-    );
+    state.persist_record(&crawl_id).await.unwrap();
+    state
+        .commit_known_record(&crawl_id, move |_, pending| {
+            pending.domains.push(pending_item);
+        })
+        .await
+        .unwrap();
     super::handoff::ensure_added_handoff_reconciler(Arc::clone(&state), crawl_id.clone(), &ctx);
 
     // Advance paused virtual time long enough for all 40 attempts to exhaust.
@@ -5332,8 +5497,8 @@ async fn rebalance_added_member_aborts_and_unprepares_orphaned_slot(
             })
             .await
             .unwrap();
-        state.bind_store(store);
     }
+    state.bind_store(store);
     state.cache_record(PartitionedCrawlRecord {
         crawl_id: crawl_id.clone(),
         map: map_e1.clone(),

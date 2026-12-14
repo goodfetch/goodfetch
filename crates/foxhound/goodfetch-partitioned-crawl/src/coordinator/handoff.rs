@@ -3336,7 +3336,9 @@ pub(super) fn resume_publications(state: &Arc<State>) {
 impl GroupMembershipHook for PartitionMembershipHook {
     fn bind_peer(&self, peer: Option<std::sync::Weak<dyn GroupPeer>>) {
         self.0.host.lock().peer_weak = peer;
-        resume_publications(&self.0);
+        if self.0.hydrated.initialized() {
+            resume_publications(&self.0);
+        }
     }
 
     fn bind_stores(
@@ -3350,13 +3352,9 @@ impl GroupMembershipHook for PartitionMembershipHook {
         state.bind_store(store.clone());
         state.remember_engine(engine);
         Box::pin(async move {
-            let failure = state.hydrate().await.err();
-            if let Some(error) = &failure {
+            if let Err(error) = state.hydrate().await {
                 tracing::error!(%error, "could not restore Partition ownership");
-            } else {
-                resume_publications(&state);
             }
-            *state.startup_failure.lock() = failure;
         })
     }
 

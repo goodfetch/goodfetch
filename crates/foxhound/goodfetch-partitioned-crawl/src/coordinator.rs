@@ -60,8 +60,6 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_protocol::settings::session_source::SessionSource;
 use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE, TIMEOUT_RUN};
-#[cfg(test)]
-use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -745,6 +743,15 @@ impl RunLocks {
     }
 }
 
+enum RecordChange {
+    /// Only a published row owns this metadata. A stale reporter cannot
+    /// recreate a deleted crawl or overwrite another writer's fields.
+    Metadata,
+    /// The map may be known locally before the first registration or
+    /// a newer publication reaches the store.
+    Assignment,
+}
+
 /// Shared state of the Partitioned crawl contribution on one engine instance.
 ///
 /// Holds NO strong `EngineContext` or `Runs` handles so shutdown never forms an
@@ -754,9 +761,8 @@ struct State {
     /// Engine handles bound during startup or at the first call (`blocking`, `store`, `peer_weak`,
     /// `run_index`).
     host: Mutex<HostHandles>,
-    /// Guards run synchronously. Load ownership before serving the first call.
+    /// Only a complete ownership load permits guard dispatch.
     hydrated: tokio::sync::OnceCell<()>,
-    startup_failure: Mutex<Option<CallError>>,
     /// In-memory Partitioned crawl records, live map handles, preparations,
     /// run folders, domain keys, and activated domains.
     registry: Arc<RwLock<CrawlRegistry>>,
@@ -793,7 +799,6 @@ impl State {
             runtime,
             host: Mutex::new(HostHandles::default()),
             hydrated: tokio::sync::OnceCell::new(),
-            startup_failure: Mutex::new(None),
             registry: Arc::new(RwLock::new(CrawlRegistry::default())),
             handoff_locks: DomainHandoffLocks::default(),
             resolve_owner_locks: DomainHandoffLocks::default(),
@@ -1161,9 +1166,7 @@ impl State {
         {
             return Ok(Some(done.map_epoch));
         }
-        let Some(store) = self.host.lock().store.clone() else {
-            return Ok(None);
-        };
+        let store = self.bound_store()?;
         key.clone()
             .confirmed_epoch(&store, crawl_id.clone())
             .await
@@ -1175,10 +1178,7 @@ impl State {
         crawl_id: RunId,
         key: ActivatedHandoffKey,
     ) -> Result<bool, CallError> {
-        let store = self.host.lock().store.clone();
-        let Some(store) = store else {
-            return Ok(self.record_activated(key));
-        };
+        let store = self.bound_store()?;
         let state = Arc::clone(self);
         key.save(&store, crawl_id, move |key| state.record_activated(key))
             .await
@@ -1820,6 +1820,7 @@ impl State {
     async fn commit_record<R: Send + 'static>(
         self: &Arc<Self>,
         crawl_id: &RunId,
+        kind: RecordChange,
         change: impl FnOnce(
             Option<PartitionedCrawlRecord>,
             &mut PendingRebalance,
@@ -1842,40 +1843,35 @@ impl State {
             publisher.cache_rebalance(&record.crawl_id, pending);
             (result, publisher.cache_record(record), ack)
         };
-        let store = self.host.lock().store.clone();
-        let (result, record, ack) = if let Some(store) = store {
-            let state = Arc::clone(self);
-            let id = crawl_id.clone();
-            store::change_record(
-                &store,
-                id.clone(),
-                move |stored, pending, receipts| {
-                    let latest = match (state.get_known(&id), stored) {
-                        (Some(live), Some(disk)) if disk.map.map_epoch > live.map.map_epoch => {
-                            Some(disk.clone())
-                        }
-                        (Some(live), _) => Some(live),
-                        (None, disk) => disk.cloned(),
-                    };
-                    let (result, record) = change(latest, pending)?;
-                    let mut incoming = fence(&record, pending.publication.as_ref());
-                    if let Some(hold) = &mut incoming {
-                        receipts
-                            .retain_unconfirmed(&id, &hold.target, hold.epoch, &mut hold.domains)
-                            .map_err(|error| store_error(&error))?;
-                    }
-                    Ok::<_, CallError>(((result, incoming), record))
-                },
-                publish,
-            )
-            .await
-            .map_err(|error| store_error(&error))??
-        } else {
-            let mut pending = self.pending_added_handoffs(crawl_id);
-            let (outcome, record) = change(self.get_known(crawl_id), &mut pending)?;
-            let incoming = fence(&record, pending.publication.as_ref());
-            publish((outcome, incoming), record, pending)
-        };
+        let store = self.bound_store()?;
+        let state = Arc::clone(self);
+        let id = crawl_id.clone();
+        let (result, record, ack) = store::change_record(
+            &store,
+            id.clone(),
+            move |stored, pending, receipts| {
+                let latest = match kind {
+                    RecordChange::Metadata => stored.cloned(),
+                    RecordChange::Assignment => state
+                        .get_known(&id)
+                        .filter(|live| {
+                            stored.is_none_or(|disk| live.map.map_epoch > disk.map.map_epoch)
+                        })
+                        .or_else(|| stored.cloned()),
+                };
+                let (result, record) = change(latest, pending)?;
+                let mut incoming = fence(&record, pending.publication.as_ref());
+                if let Some(hold) = &mut incoming {
+                    receipts
+                        .retain_unconfirmed(&id, &hold.target, hold.epoch, &mut hold.domains)
+                        .map_err(|error| store_error(&error))?;
+                }
+                Ok::<_, CallError>(((result, incoming), record))
+            },
+            publish,
+        )
+        .await
+        .map_err(|error| store_error(&error))??;
         if let Some(ack) = ack {
             ack.await?;
         }
@@ -1890,6 +1886,7 @@ impl State {
         let id = crawl_id.clone();
         self.commit_record(
             crawl_id,
+            RecordChange::Metadata,
             move |current, pending| {
                 let mut record = current.ok_or_else(|| {
                     CallError::protocol(
@@ -1932,6 +1929,7 @@ impl State {
         let id = crawl_id.clone();
         self.commit_record(
             crawl_id,
+            RecordChange::Assignment,
             move |current, pending| {
                 let mut record = current.ok_or_else(|| {
                     CallError::protocol(
@@ -2006,7 +2004,7 @@ impl State {
     ) -> Result<u64, CallError> {
         let created_at = epoch_millis(self.clock().unwrap_or_else(Clock::system).wall());
         let id = crawl_id.clone();
-        let ((), updated) = self.commit_record(crawl_id, move |current, _| {
+        let ((), updated) = self.commit_record(crawl_id, RecordChange::Assignment, move |current, _| {
             let record = if let Some(mut existing) = current {
                 if map.map_epoch == existing.map.map_epoch && map != existing.map {
                     return Err(CallError::protocol(
@@ -2079,7 +2077,7 @@ impl State {
     }
 
     async fn remember_membership_context(
-        &self,
+        self: &Arc<Self>,
         ctx: &GroupMembershipContext,
     ) -> Result<(), CallError> {
         self.remember_host_handles(
@@ -2096,13 +2094,21 @@ impl State {
         self.host.lock().store = Some(store);
     }
 
-    async fn hydrate(&self) -> Result<(), CallError> {
+    fn bound_store(&self) -> Result<UserStore, CallError> {
+        self.host.lock().store.clone().ok_or_else(|| {
+            CallError::protocol(
+                ProtocolFailure::InternalError,
+                format!("{HOST_HANDLES_UNINITIALIZED}: Partitioned crawl store is not bound"),
+            )
+        })
+    }
+
+    async fn hydrate(self: &Arc<Self>) -> Result<(), CallError> {
         if self.hydrated.initialized() {
             return Ok(());
         }
-        let Some(store) = self.host.lock().store.clone() else {
-            return Ok(());
-        };
+        let store = self.bound_store()?;
+        let mut restored = false;
         self.hydrated
             .get_or_try_init(|| async {
                 let records = store::load_for_guard(&store, MAX_KNOWN_CRAWLS)
@@ -2112,30 +2118,29 @@ impl State {
                     self.cache_rebalance(&stored.record.crawl_id, stored.pending);
                     self.cache_record(stored.record);
                 }
+                restored = true;
                 Ok::<_, CallError>(())
             })
             .await?;
+        // A peer may be the first to recover. Wake after the cell publishes
+        // so a simultaneous peer binding cannot miss the restored work.
+        if restored {
+            handoff::resume_publications(self);
+        }
         Ok(())
     }
 
-    /// A failed startup must not let an ordinary Run handler take a call
-    /// that might belong to a Partition. Return the failure for this call
-    /// and retry loading on its task so later guards can dispatch normally.
-    fn guard_startup(
-        self: &Arc<Self>,
-        context: &CallContext,
-    ) -> Option<goodfetch_engine::GuardAnswer> {
+    /// Never fall through to an ordinary Run handler without ownership,
+    /// even if a guard was registered without its prerequisite.
+    fn guard_startup(&self, context: &CallContext) -> Option<goodfetch_engine::GuardAnswer> {
         self.remember_engine(context.engine());
         if self.hydrated.initialized() {
             return None;
         }
-        let failure = self.startup_failure.lock().clone()?;
-        let state = Arc::clone(self);
-        Some(Box::pin(async move {
-            state.hydrate().await?;
-            handoff::resume_publications(&state);
-            Err(failure)
-        }))
+        Some(Box::pin(std::future::ready(Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            "Partition ownership has not been restored",
+        )))))
     }
 
     fn get_known(&self, crawl_id: &RunId) -> Option<PartitionedCrawlRecord> {
@@ -2153,9 +2158,7 @@ impl State {
     }
 
     async fn persist_record(&self, crawl_id: &RunId) -> Result<(), CallError> {
-        let Some(store) = self.host.lock().store.clone() else {
-            return Ok(());
-        };
+        let store = self.bound_store()?;
         let registry = Arc::clone(&self.registry);
         let id = crawl_id.clone();
         store::save_current(&store, move || registry.read().known.get(&id).cloned())
@@ -2168,9 +2171,7 @@ impl State {
         crawl_id: &RunId,
         guard: Option<&FailedStartGuard>,
     ) -> Result<bool, CallError> {
-        let Some(store) = self.host.lock().store.clone() else {
-            return Ok(self.remove_crawl_metadata(crawl_id, guard));
-        };
+        let store = self.bound_store()?;
         if let Some(guard) = guard
             && !self
                 .get_known(crawl_id)
@@ -2852,10 +2853,7 @@ fn register_resume_context_observer(state: &Arc<State>) {
 pub fn contribution(runtime: CrawlRuntime) -> Contribution {
     let state = Arc::new(State::new(runtime));
     register_resume_context_observer(&state);
-    let crawl_start_guard = build_crawl_start_guard(Arc::clone(&state));
-    let run_ops_guard = build_run_ops_guard(Arc::clone(&state));
-
-    Contribution::new("goodfetch-partitioned-crawl")
+    let contribution = Contribution::new("goodfetch-partitioned-crawl")
         .with_user_store(&STORE)
         .with_run_state_tables(RUN_STATE_TABLES)
         .with_limit_scope_reader(Arc::new(read_partition_limit_scopes))
@@ -2925,9 +2923,29 @@ pub fn contribution(runtime: CrawlRuntime) -> Contribution {
             Arc::new(ForwardStatusHandler(Arc::clone(&state))),
         )
         .with_group_membership_hook(Arc::new(PartitionMembershipHook(Arc::clone(&state))))
-        .with_run_adopt_hook(Arc::new(PartitionAdoptHook))
-        .with_operation_guard(&[CRAWL_START.name], crawl_start_guard)
-        .with_operation_guard(PARTITIONED_RUN_OPS, run_ops_guard)
+        .with_run_adopt_hook(Arc::new(PartitionAdoptHook));
+    with_partition_guards(contribution, &state)
+}
+
+fn with_partition_guards(contribution: Contribution, state: &Arc<State>) -> Contribution {
+    let ownership = Arc::clone(state);
+    let prepare = move || {
+        (!ownership.hydrated.initialized()).then(|| {
+            let ownership = Arc::clone(&ownership);
+            async move { ownership.hydrate().await }
+        })
+    };
+    contribution
+        .with_operation_guard(
+            &[CRAWL_START.name],
+            build_crawl_start_guard(Arc::clone(state)),
+            prepare.clone(),
+        )
+        .with_operation_guard(
+            PARTITIONED_RUN_OPS,
+            build_run_ops_guard(Arc::clone(state)),
+            prepare,
+        )
 }
 
 fn build_crawl_start_guard(crawl_start_state: Arc<State>) -> Guard {
@@ -4838,14 +4856,19 @@ mod tests {
         use goodfetch_engine::PeerExtensionHandler as _;
         use goodfetch_protocol::group::LeadEpoch;
         use goodfetch_protocol::run::RunId;
+        use goodfetch_test_support::TestEnv;
 
         use super::State;
         use super::handoff::PublishMapHandler;
+        use super::handoff_tests::inline_store;
         use crate::handoff::PublishMapRequest;
         use crate::rendezvous::{PartitionMap, PartitionSlot};
         use crate::store::{ArchivedPartition, PartitionedCrawlRecord};
 
+        let env = TestEnv::new();
+        let (owner, store) = inline_store(&env);
         let state = Arc::new(State::new(CrawlRuntime::default()));
+        state.bind_store(store);
         let crawl_id = RunId::parse("epoch-guard-crawl").unwrap();
         let slot_lead = PartitionSlot {
             partition: 0,
@@ -4958,6 +4981,7 @@ mod tests {
         assert_eq!(after.map, map_e3);
         assert_eq!(after.departed.len(), 1);
         assert_eq!(*live_map.read(), Arc::new(map_e3));
+        owner.stop().await;
     }
 
     #[tokio::test]
@@ -5837,15 +5861,7 @@ mod tests {
         let test_contribution = Contribution::new("goodfetch-partitioned-crawl-test")
             .with_user_store(&super::STORE)
             .with_group_membership_hook(Arc::new(super::PartitionMembershipHook(Arc::clone(state))))
-            .with_run_state_tables(super::RUN_STATE_TABLES)
-            .with_operation_guard(
-                &[super::CRAWL_START.name],
-                super::build_crawl_start_guard(Arc::clone(state)),
-            )
-            .with_operation_guard(
-                super::PARTITIONED_RUN_OPS,
-                super::build_run_ops_guard(Arc::clone(state)),
-            );
+            .with_run_state_tables(super::RUN_STATE_TABLES);
 
         let composition = Composition::default()
             .with(goodfetch_engine::contribution())
@@ -5853,7 +5869,7 @@ mod tests {
             .with(goodfetch_session_pool::contribution())
             .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
             .with(goodfetch_crawl::contribution_with(runtime))
-            .with(test_contribution);
+            .with(super::with_partition_guards(test_contribution, state));
 
         let identity = Identity {
             product: Product::Foxhound,
@@ -6143,6 +6159,7 @@ mod tests {
         use goodfetch_protocol::group::MemberRoute;
         use goodfetch_sink::Sinks;
         use goodfetch_test_support::TestEnv;
+        use rusqlite::{Connection, OptionalExtension as _};
 
         use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
         use super::*;
@@ -6700,16 +6717,14 @@ mod tests {
     async fn pending_partition_starts_scopes_fail_closed_guard_to_fresh_local_starts_with_ttl() {
         use goodfetch_engine::PeerExtensionHandler as _;
         use goodfetch_engine::clock::Clock;
-        use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
         use goodfetch_engine::transport::{self, Network};
-        use goodfetch_engine::user_store::UserStore;
         use goodfetch_memory_site::{MemorySite, Page};
         use goodfetch_protocol::run::RunUsage;
         use goodfetch_sink::Sinks;
         use goodfetch_test_support::TestEnv;
 
         use super::handoff::ArchivePartitionHandler;
-        use super::handoff_tests::{ScriptedPeer, connect_and_hello, send_rpc};
+        use super::handoff_tests::{ScriptedPeer, connect_and_hello, inline_store_at, send_rpc};
         use super::*;
         use crate::handoff::ArchivePartitionRequest;
         use crate::store::ArchivedPartition;
@@ -6755,21 +6770,17 @@ mod tests {
             vec![hydrated_local.clone(), hydrated_remote.clone()],
             Vec::new(),
         );
-        {
-            let seed_owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-            let user_store =
-                UserStore::open(store_path.clone(), &STORE, None, Arc::clone(&seed_owner));
-            store::save_record(&user_store, hydrated_record.clone())
-                .await
-                .unwrap();
-            seed_owner.stop().await;
-        }
+        let (seed_owner, user_store) = inline_store_at(store_path);
+        store::save_record(&user_store, hydrated_record)
+            .await
+            .unwrap();
 
         let site = MemorySite::new(|_url: &goodfetch_frontier::Url| {
             Page::html("<html><body>ok</body></html>")
         });
         let runtime = CrawlRuntime::new(site.tiers(), Sinks::new());
         let state = Arc::new(State::new(runtime.clone()));
+        state.bind_store(user_store);
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
             "worker-a",
             |_, _| Ok(json!({ "ok": true })),
@@ -6833,6 +6844,7 @@ mod tests {
             .unwrap();
 
         // Advance past `PREPARED_TTL` (60s) while remaining inside `2 * PREPARED_TTL` (120s).
+        seed_owner.stop().await;
         tokio::time::advance(PREPARED_TTL + Duration::from_secs(1)).await;
 
         let state_driver = Arc::clone(&state);
@@ -7021,7 +7033,11 @@ mod tests {
                 vec![arch_local.clone()],
                 Vec::new(),
             );
-            state_driver.cache_record(arch_base);
+            let archived = state_driver.cache_record(arch_base);
+            state_driver
+                .persist_record(&archived.crawl_id)
+                .await
+                .unwrap();
             let archived_part = ArchivedPartition {
                 partition: 1,
                 member: "worker-b".to_owned(),

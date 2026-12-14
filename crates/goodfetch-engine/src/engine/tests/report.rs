@@ -233,8 +233,12 @@ async fn cancelled_stop(params: Value, context: CallContext) -> Result<Value, Ca
     let params = params.to_string();
     let work = goodfetch_counted_work::CountedWork::default();
     let answered = {
+        let prepared = stop.prepare().await;
         let arrived = crate::composition::params::Arrived::new(Some(&params), &work);
-        stop.call(arrived.params(), context)?.answer.now_or_never()
+        prepared
+            .call(arrived.params(), context)?
+            .answer
+            .now_or_never()
     };
     Ok(json!({ "answered": answered.is_some() }))
 }

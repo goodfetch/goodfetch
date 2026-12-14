@@ -206,33 +206,21 @@ pub struct SinkPluginFinishResult {
     pub superseded_run_epoch: Option<u64>,
 }
 
-/// What `sink_handler_failed` details (ADRs 0104 and 0127).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SinkHandlerFailedDetails {
-    /// The Sink's name, its key under `sinks`.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub sink: String,
-    /// The delivery ID of the failed batch, when known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub delivery_id: Option<String>,
-    /// The SDK handler's name when an SDK handler failed; absent for a process
-    /// Plugin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub handler: Option<String>,
-    /// The exception's type name when an SDK handler raised.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub exception_type: Option<String>,
-    /// The exception's message when an SDK handler raised.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub exception_message: Option<String>,
-    /// The frames of the program's code when an SDK handler raised.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub exception_stack: Option<String>,
+crate::plugin::handler_failed_details_struct! {
+    /// What `sink_handler_failed` details (ADRs 0104 and 0127).
+    pub struct SinkHandlerFailedDetails {
+        /// The Sink's name, its key under `sinks`.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub sink: String,
+        /// The delivery ID of the failed batch, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub delivery_id: Option<String>,
+    }
+    handler_doc = "The SDK handler's name when an SDK handler failed; absent for a process\nPlugin.",
+    exception_type_doc = "The exception's type name when an SDK handler raised.",
+    exception_message_doc = "The exception's message when an SDK handler raised.",
+    exception_stack_doc = "The frames of the program's code when an SDK handler raised.",
 }
 
 /// What `sink_unavailable` details (ADR 0104; spec #597).

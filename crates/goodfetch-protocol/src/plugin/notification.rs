@@ -59,37 +59,20 @@ pub struct NotificationSendResult {
     pub delivered: bool,
 }
 
-/// What `notification_handler_failed` details.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct NotificationHandlerFailedDetails {
-    /// The channel's name in `notifications.channels.<name>`.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub channel: String,
-    /// The event ID of the Notification that was being sent.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub event_id: String,
-    // ADR 0104 gives every `<kind>_handler_failed` details struct flat
-    // `handler` and exception fields alongside its kind-specific keys.
-    // jscpd:ignore-start
-    /// The SDK handler's name when an SDK handler failed; absent for a
-    /// process Plugin.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub handler: Option<String>,
-    /// The exception's type name when an SDK handler raised; `BoxError` or
-    /// `panic` from Rust (ADR 0109).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub exception_type: Option<String>,
-    /// The exception's message when an SDK handler raised.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub exception_message: Option<String>,
-    /// The stack trace frames in the program's code; empty from Rust.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub exception_stack: Option<String>,
-    // jscpd:ignore-end
+super::handler_failed_details_struct! {
+    /// What `notification_handler_failed` details.
+    pub struct NotificationHandlerFailedDetails {
+        /// The channel's name in `notifications.channels.<name>`.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub channel: String,
+        /// The event ID of the Notification that was being sent.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pub event_id: String,
+    }
+    handler_doc = "The SDK handler's name when an SDK handler failed; absent for a\nprocess Plugin.",
+    exception_type_doc = "The exception's type name when an SDK handler raised; `BoxError` or\n`panic` from Rust (ADR 0109).",
+    exception_message_doc = "The exception's message when an SDK handler raised.",
+    exception_stack_doc = "The stack trace frames in the program's code; empty from Rust.",
 }
 
 /// What `notification_channel_unavailable` details.

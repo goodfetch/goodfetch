@@ -1520,11 +1520,7 @@ async fn reach(
     addressing: &StoreAddressing,
     authentication: &Authentication<'_>,
 ) -> Result<(redis::Client, StoreConnection), StoreError> {
-    #[expect(
-        deprecated,
-        reason = "rustls 0.23.48 deprecated ring::default_provider for lacking post-quantum algorithms; workspace uses ring rather than aws-lc-rs"
-    )]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::tls::ring_provider().install_default();
     match addressing {
         StoreAddressing::Server { url } => {
             let client = redis::Client::open(authentication.at(url)?)?;

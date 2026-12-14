@@ -153,7 +153,7 @@ pub(super) fn with_cdp_session_handlers(contribution: Contribution, pages: &Page
             move |params: CdpSessionSendParams, context: CallContext| {
                 let pages = sending.clone();
                 in_call((CDP_SESSION_SEND.name, context.form()), async move {
-                    pages.cdp_session_send(params).await
+                    pages.cdp_session_send(params, &context).await
                 })
             },
         ))
@@ -251,6 +251,7 @@ impl Pages {
     async fn cdp_session_send(
         &self,
         params: CdpSessionSendParams,
+        context: &CallContext,
     ) -> Result<CdpSessionAnswer, CallError> {
         let open = self
             .cdp_sessions
@@ -259,12 +260,14 @@ impl Pages {
 
         let arguments = params.params.unwrap_or_else(|| json!({}));
         let access = open.page.driver.access_info();
+        let shared_host =
+            open.shared_host || !context.navigator(&open.page.run.identity).reads_files();
         let decision = classify_session_command(
             &params.method,
             &arguments,
             access.browser_context_id,
             access.borrowed,
-            open.shared_host,
+            shared_host,
         );
         if let CommandDecision::Refuse(reason) = decision {
             return Err(cdp_command_refused(params.method, reason));

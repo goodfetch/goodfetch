@@ -1811,6 +1811,38 @@ fn assert_model_cdp_session_refuses_file_history(
     file_entry_id
 }
 
+fn assert_model_cannot_use_programs_cdp_session_for_file(
+    program: &mut DaemonClient,
+    model: &mut DaemonClient,
+    page: &str,
+    file_url: &str,
+) {
+    let opened_by_program = program.call(6, "page.new_cdp_session", &json!({ "page_id": page }));
+    let cdp_sid = opened_by_program["result"]["cdp_session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cross_client_nav = model.call(
+        9,
+        "cdp_session.send",
+        &json!({
+            "cdp_session_id": cdp_sid,
+            "method": "Page.navigate",
+            "params": { "url": file_url },
+        }),
+    );
+    assert_eq!(
+        error(&cross_client_nav).0,
+        json!("cdp_command_refused"),
+        "MCP client must be refused file: Page.navigate on a program-opened CDP session: {cross_client_nav}"
+    );
+    let _ = program.call(
+        7,
+        "cdp_session.close",
+        &json!({ "cdp_session_id": cdp_sid }),
+    );
+}
+
 /// On a Daemon where a program visited `file:` then `http:`, a model client's
 /// raw CDP session (`page.new_cdp_session`) and lent endpoint (`page.lend`)
 /// refuse `Page.navigateToHistoryEntry` and `Page.reload` targeting the `file:`
@@ -1869,9 +1901,10 @@ fn cdp_session_and_lend_refuse_file_history_navigation_for_model_client() {
 
     let file_entry_id =
         assert_model_cdp_session_refuses_file_history(&mut program, &mut model, &page);
+    assert_model_cannot_use_programs_cdp_session_for_file(&mut program, &mut model, &page, &file);
     assert_model_lend_refuses_file_history(&mut model, &page, file_entry_id);
 
-    let _ = program.call(6, "run.finish", &json!({ "run_id": "cdp-history-files" }));
+    let _ = program.call(8, "run.finish", &json!({ "run_id": "cdp-history-files" }));
     drop((model, program));
 }
 

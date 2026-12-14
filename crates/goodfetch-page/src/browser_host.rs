@@ -2626,6 +2626,27 @@ impl RemoteSessions {
             .map(|(link, _)| link.run_id.clone())
     }
 
+    /// Refuses a remote `page.goto` whose URL fails shared-host navigation egress
+    /// before forwarding it over the Browser host link.
+    fn refuse_remote_goto(
+        operation_name: &str,
+        parsed: &Value,
+        context: &CallContext,
+        run_identity: &RunIdentity,
+    ) -> Option<CallError> {
+        if operation_name != PAGE_GOTO.name {
+            return None;
+        }
+        let url = parsed.get("url").and_then(Value::as_str)?;
+        let navigator = egress::Navigator {
+            accounts: true,
+            ..context.navigator(run_identity)
+        };
+        egress::navigation(url, navigator)
+            .err()
+            .map(|refused| refused.error())
+    }
+
     /// Returns a `Guard` that routes any page/Session operation targeting a
     /// Browser host Session over its `BrowserHostLink` as one JSON-RPC message.
     ///
@@ -2661,11 +2682,10 @@ impl RemoteSessions {
             state.translate_outbound(link.link_id, &mut parsed);
             drop(state);
 
-            if operation.name == PAGE_GOTO.name
-                && let Some(url) = parsed.get("url").and_then(Value::as_str)
-                && let Err(refused) = egress::navigation(url, context.navigator(&link.run_identity))
+            if let Some(error) =
+                Self::refuse_remote_goto(operation.name, &parsed, context, &link.run_identity)
             {
-                return Some(Box::pin(std::future::ready(Err(refused.error()))));
+                return Some(Box::pin(std::future::ready(Err(error))));
             }
 
             let is_streaming = operation.kind == OperationKind::Event;
@@ -5427,6 +5447,17 @@ mod tests {
             }),
             Tags::default(),
             "cloud_gateway",
+        );
+        // 4) Plain local SDK run targeting any remote Browser host (including LowerMinor hosts).
+        assert_guard_refuses_file_goto_without_wire_send(
+            json!({
+                "protocol_version": version,
+                "surface": "rust",
+                "needs": "collie",
+                "product_version": "1.4.0",
+            }),
+            Tags::default(),
+            "plain_local_sdk",
         );
     }
 }

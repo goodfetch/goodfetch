@@ -2874,7 +2874,7 @@ impl Sessions {
             let state_owner = owner.state_owner();
             let open = Arc::new(Session {
                 owner,
-                pages: HeldPages::default(),
+                pages: HeldPages::owned(state_owner.clone()),
                 spares: spare_store::SessionSpares::owned(state_owner.clone()),
                 hop_pages: hop::SessionHopPages::owned(state_owner),
                 evicting_spares: runs.evicting_spares.clone(),

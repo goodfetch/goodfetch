@@ -170,7 +170,7 @@ pub(super) async fn hop_engine_page(
     value: &PageValue,
     reuse: bool,
 ) -> Result<EnginePage, CallError> {
-    if let Some(failed) = &open.reopen_failed {
+    if let Some(failed) = open.reopen_failed.get() {
         return Err(failed.clone());
     }
     open.life.call().await?;

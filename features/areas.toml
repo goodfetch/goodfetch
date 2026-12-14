@@ -1699,6 +1699,11 @@ number = 5
 kind = "error"
 prefix = "session_not_savable"
 
+[[area]]
+number = 5
+kind = "error"
+prefix = "session_persistence_failed"
+
 # Consented remote debugging of the person's running browser (#742, ADR 0056).
 [[area]]
 number = 5

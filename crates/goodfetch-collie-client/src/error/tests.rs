@@ -316,3 +316,64 @@ fn an_answers_limit_names_the_setting_its_value_layer_and_origin() {
         })
     );
 }
+
+#[test]
+fn session_persistence_failed_decodes_as_non_retryable_unavailable_with_typed_details() {
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::session::{
+        SESSION_NOT_SAVABLE, SESSION_PERSISTENCE_FAILED, SessionPersistenceFailedDetails,
+        SessionPersistenceStage,
+    };
+
+    let expected = SessionPersistenceFailedDetails {
+        session_id: SessionId("run-1/session-1".to_owned()),
+        operation: "page.mouse.click".to_owned(),
+        stage: SessionPersistenceStage::Encryption,
+        input_dispatched: true,
+        recovery_confirmed: false,
+        saved_identity_retained: Some("acct-main".to_owned()),
+        fix: "Do not repeat `page.mouse.click`; verify the outcome at the site.".to_owned(),
+    };
+    let details = serde_json::to_value(&expected)
+        .unwrap()
+        .as_object()
+        .cloned()
+        .unwrap();
+    let error = Error::answered(ErrorObject {
+        code: SESSION_PERSISTENCE_FAILED.group.json_rpc_class(),
+        message: "Session state persistence failed after `page.mouse.click`.".to_owned(),
+        data: ErrorData {
+            code: SESSION_PERSISTENCE_FAILED.name.to_owned(),
+            retryable: SESSION_PERSISTENCE_FAILED.retryable,
+            details,
+        },
+    });
+
+    assert_eq!(error.code(), ErrorCode::SESSION_PERSISTENCE_FAILED);
+    assert_eq!(error.group(), ErrorGroup::Unavailable);
+    assert!(!error.retryable());
+    assert_eq!(
+        error.details::<SessionPersistenceFailedDetails>(),
+        Some(expected)
+    );
+
+    let refusal = Error::answered(ErrorObject {
+        code: SESSION_NOT_SAVABLE.group.json_rpc_class(),
+        message: "Borrowed browser cannot be saved directly.".to_owned(),
+        data: ErrorData {
+            code: SESSION_NOT_SAVABLE.name.to_owned(),
+            retryable: SESSION_NOT_SAVABLE.retryable,
+            details: serde_json::to_value(json!({
+                "source": "cdp_url",
+                "alternative": "state_file",
+            }))
+            .unwrap()
+            .as_object()
+            .cloned()
+            .unwrap(),
+        },
+    });
+    assert_eq!(refusal.code(), ErrorCode::SESSION_NOT_SAVABLE);
+    assert_eq!(refusal.group(), ErrorGroup::Program);
+    assert!(!refusal.retryable());
+}

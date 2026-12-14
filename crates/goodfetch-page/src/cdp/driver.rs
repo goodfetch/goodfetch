@@ -3155,6 +3155,23 @@ impl<B: Connect> SessionDriver<B> {
         self.open_context(&browser).await
     }
 
+    /// Re-applies shared browser-context settings (permissions) after a Lent
+    /// page's attach ends, even when the lent page target itself has closed
+    /// (ADRs 0083 and 0089; #4786).
+    pub(crate) async fn reapply_shared_after_attach(&self) -> Result<(), CallError> {
+        if self.emulation.is_borrowed() {
+            return Ok(());
+        }
+        let Some(context) = self.context.get() else {
+            return Ok(());
+        };
+        let browser = self.browser.connect().await?;
+        let call = browser.opening();
+        browser
+            .reset_and_grant_permissions(context, &self.emulation, &call)
+            .await
+    }
+
     /// The Session's browser context in `browser`, made on first use; a
     /// Borrowed browser's default one.
     async fn context_in(&self, browser: &Browser) -> Result<browser::BrowserContextID, CallError> {
@@ -3696,10 +3713,10 @@ impl PageDriver {
         self.browser.connection.subscribe(session.as_ref())
     }
 
-    /// Re-applies `emulation` (permissions, identity locale, device emulation,
-    /// network throttling) to this page after a Lent page's attach ends
-    /// (ADRs 0083 and 0089).
-    pub(crate) async fn reapply_after_attach(
+    /// Re-applies shared browser-context settings (permissions) for this
+    /// page's Session after a Lent page's attach ends (ADRs 0083 and 0089;
+    /// #4786).
+    pub(crate) async fn reapply_shared_after_attach(
         &self,
         emulation: &SessionEmulation,
     ) -> Result<(), CallError> {
@@ -3709,7 +3726,20 @@ impl PageDriver {
         let call = self.browser.opening();
         self.browser
             .reset_and_grant_permissions(&self.context, emulation, &call)
-            .await?;
+            .await
+    }
+
+    /// Re-applies Page-local settings (identity locale, device emulation,
+    /// network throttling) to this page target after a Lent page's attach ends
+    /// (ADRs 0083 and 0089; #4786).
+    pub(crate) async fn reapply_page_local_after_attach(
+        &self,
+        emulation: &SessionEmulation,
+    ) -> Result<(), CallError> {
+        if emulation.is_borrowed() {
+            return Ok(());
+        }
+        let call = self.browser.opening();
         self.browser
             .apply_identity_locale(&self.session, emulation, &call, true)
             .await?;

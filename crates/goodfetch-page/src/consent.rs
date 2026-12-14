@@ -56,6 +56,8 @@ pub(crate) mod gpc;
 mod messages;
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,7 +70,7 @@ use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallError, RunIndex};
 use goodfetch_protocol::audit::{Actor, CONSENT_WALL_ACCEPTED};
-use goodfetch_protocol::page::PageId;
+use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::settings::{CONSENT_DOMAINS, CONSENT_ON_WALL};
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -110,7 +112,7 @@ const MOVE_WAIT: Duration = Duration::from_millis(100);
 /// How long recording an accepted consent wall waits to snapshot the page's
 /// cookies and `localStorage` before skipping the diff so the runner's
 /// listener never stalls `Message::Settled` or falls behind on CDP events.
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The watch, in a frame's guard world, of whether the pointer reaches a
 /// click's target there.
@@ -124,6 +126,11 @@ pub(crate) struct Consent {
     guard_world_script: Arc<OnceCell<Arc<str>>>,
 }
 
+/// Callback that re-seals `page_sessions.source` after consent-scope metadata
+/// changes so verified or unconfirmed consent state survives restart (#4784, #4785).
+pub(crate) type OnSourceChanged =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 /// The identity and the powers of a Run its pages' Consent prompt runner
 /// takes (ADR 0145): its Run trace, whose Provenance records what the
 /// runner did with each prompt, and the Run index, where a wall's domain
@@ -133,7 +140,9 @@ pub(crate) struct RunPowers {
     pub(crate) trace: RunTrace,
     pub(crate) run_index: RunIndex,
     pub(crate) audit: AuditLog,
+    pub(crate) session_id: SessionId,
     pub(crate) accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+    pub(crate) on_source_changed: Option<OnSourceChanged>,
     pub(crate) navigation_provenance: NavigationProvenance,
 }
 
@@ -221,7 +230,9 @@ impl Consent {
             trace: run.trace,
             run_index: run.run_index,
             audit: run.audit,
+            session_id: run.session_id,
             accepted_consent: run.accepted_consent,
+            on_source_changed: run.on_source_changed,
             navigation_provenance: run.navigation_provenance,
             in_flight: Arc::new(crate::sync::Mutex::new(InFlightAnswers::default())),
             lift_active: Arc::new(watch::Sender::new(false)),
@@ -287,9 +298,14 @@ struct Shared {
     run_index: RunIndex,
     /// Audit log recording each accepted consent wall (ADR 0048; #2380).
     audit: AuditLog,
+    /// Owning Session ID, recorded on `CONSENT_WALL_ACCEPTED` Audit entries so
+    /// restart verification stays scoped per Session (#4785).
+    session_id: SessionId,
     /// Consent-set cookies and `localStorage` entries recorded per registrable
     /// domain in this Session (#2380).
     accepted_consent: Arc<Mutex<crate::consent_walls::ConsentAcceptedState>>,
+    /// Re-seals `page_sessions.source` whenever consent-scope state changes.
+    on_source_changed: Option<OnSourceChanged>,
     /// Canonical per-navigation C4 Provenance ledger (ADR 0140 Q4; spec #4751).
     navigation_provenance: NavigationProvenance,
     /// In-flight spawned `answer` tasks per `(session, frame_id)` so
@@ -961,6 +977,9 @@ async fn record_accepted_wall(
                 },
             );
         }
+        if let Some(persist) = &shared.on_source_changed {
+            persist().await;
+        }
         let origin = Origin {
             actor: Actor::Engine,
             surface: None,
@@ -976,6 +995,7 @@ async fn record_accepted_wall(
                 &CONSENT_WALL_ACCEPTED,
                 json!({
                     "domain": domain_name,
+                    "session_id": shared.session_id,
                     "key": CONSENT_DOMAINS.name,
                     "layer": approval.layer,
                     "url": url,
@@ -1125,10 +1145,21 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
 
 /// Captures a bounded post-acceptance snapshot and records any consent-set
 /// cookies or `localStorage` entries for `domain`, returning `true` when at
-/// least one consent item changed (a `VendorStateChange` witness). Skips the
-/// diff on timeout so `consent::listen` never stalls `Message::Settled`.
+/// least one consent item changed (a `VendorStateChange` witness). Marks
+/// `domain`'s consent scope unconfirmed when the pre-acceptance snapshot is
+/// missing or the post-acceptance snapshot fails or times out so unsafe saves
+/// are withheld without stalling `Message::Settled` (ADR 0048; #4785).
 async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
     let Some(before) = shared.pending_accept_snapshot.lock().await.take() else {
+        shared
+            .accepted_consent
+            .lock()
+            .await
+            .mark_scope_unconfirmed(domain);
+        tracing::debug!(
+            %domain,
+            "missing pre-acceptance consent snapshot; marking consent scope unconfirmed"
+        );
         return false;
     };
     match tokio::time::timeout(SNAPSHOT_TIMEOUT, snapshot_consent_state(&shared.driver)).await {
@@ -1138,11 +1169,27 @@ async fn record_accepted_consent_diff(shared: &Shared, domain: &str) -> bool {
             shared.accepted_consent.lock().await.record(domain, diff);
             changed
         }
-        Ok(None) => false,
-        Err(_) => {
+        Ok(None) => {
+            shared
+                .accepted_consent
+                .lock()
+                .await
+                .mark_scope_unconfirmed(domain);
             tracing::debug!(
                 %domain,
-                "timed out capturing post-acceptance consent state snapshot"
+                "post-acceptance consent snapshot returned no state; marking consent scope unconfirmed"
+            );
+            false
+        }
+        Err(_) => {
+            shared
+                .accepted_consent
+                .lock()
+                .await
+                .mark_scope_unconfirmed(domain);
+            tracing::debug!(
+                %domain,
+                "timed out capturing post-acceptance consent state snapshot; marking consent scope unconfirmed"
             );
             false
         }

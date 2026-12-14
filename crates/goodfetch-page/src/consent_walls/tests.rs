@@ -10,7 +10,7 @@ use goodfetch_protocol::settings::SettingsLayer;
 use rstest::rstest;
 use serde_json::json;
 
-use super::{Approval, Wall, Walls};
+use super::{Approval, ConsentAcceptedItems, ConsentAcceptedState, Wall, Walls};
 
 /// `consent.domains` covers a document by its registrable domain (ADR
 /// 0004), a subdomain included, and `*` covers every one; another domain,
@@ -480,4 +480,38 @@ fn stale_loader_updates_are_rejected_after_close() {
     );
     assert_eq!(walls.take_ask(), None);
     assert_eq!(walls.take(), None);
+}
+
+/// Marking a previously verified domain unconfirmed on a later wall timeout
+/// clears stale `verified_domains` so a restart cannot treat wall #2 as
+/// confirmed (#4785).
+#[test]
+fn mark_scope_unconfirmed_clears_stale_verified_domain_and_stays_unconfirmed() {
+    let mut state = ConsentAcceptedState::default();
+    let mut items = ConsentAcceptedItems::default();
+    items.cookies.insert((
+        "consent_wall_1".to_owned(),
+        "example.test".to_owned(),
+        "/".to_owned(),
+    ));
+    state.record("Example.Test", items);
+    assert!(state.is_verified("example.test"));
+    assert!(!state.has_unconfirmed_scope());
+
+    state.mark_scope_unconfirmed("example.test");
+    assert!(
+        !state.is_verified("example.test"),
+        "mark_scope_unconfirmed must clear stale verified_domains"
+    );
+    assert!(state.has_unconfirmed_scope());
+    assert!(state.unconfirmed_domains().contains("example.test"));
+    assert!(!state.verified_domains().contains("example.test"));
+
+    // A later wall succeeding on the same domain must not erase the earlier
+    // unconfirmed wall's status.
+    state.record("example.test", ConsentAcceptedItems::default());
+    assert!(!state.is_verified("example.test"));
+    assert!(state.has_unconfirmed_scope());
+    state.mark_verified("example.test");
+    assert!(!state.is_verified("example.test"));
 }

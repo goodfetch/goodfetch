@@ -134,7 +134,11 @@ fn reapply_after_attach_restores_every_emulation_command() {
         let (_, result, sent) = tokio::join!(
             driver.run(),
             async {
-                let res = page.reapply_after_attach(&emulation).await;
+                let res = async {
+                    page.reapply_shared_after_attach(&emulation).await?;
+                    page.reapply_page_local_after_attach(&emulation).await
+                }
+                .await;
                 drop((page, browser));
                 res
             },
@@ -214,5 +218,73 @@ fn empty_permissions_send_zero_commands_on_context_open() {
         );
 
         result.unwrap();
+    });
+}
+
+/// Covers: story:5-104
+#[test]
+fn reapply_shared_and_page_local_are_cleanly_separated() {
+    runtime().block_on(async {
+        let ((connection, driver), mut played) = replay::connected();
+        let page = PageDriver::played(connection);
+        let browser = page.browser.clone();
+        let emulation = SessionEmulation {
+            viewport: Some(Viewport {
+                width: 800,
+                height: 600,
+            }),
+            locale: Some("de-DE".to_owned()),
+            permissions: vec![BrowserPermission::Geolocation],
+            mode: SessionMode::Headless,
+            ..SessionEmulation::default()
+        };
+
+        let (_, (shared_res, local_res), (shared_cmds, local_cmds)) = tokio::join!(
+            driver.run(),
+            async {
+                let shared = page.reapply_shared_after_attach(&emulation).await;
+                let local = page.reapply_page_local_after_attach(&emulation).await;
+                drop((page, browser));
+                (shared, local)
+            },
+            async {
+                let mut shared_methods = Vec::new();
+                for _ in 0..2 {
+                    let cmd = played.command().await;
+                    assert!(
+                        cmd.get("sessionId").is_none(),
+                        "shared restoration command must target browser context, not page session: {cmd}"
+                    );
+                    shared_methods.push(cmd["method"].as_str().unwrap_or_default().to_owned());
+                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                let mut local_methods = Vec::new();
+                for _ in 0..9 {
+                    let cmd = played.command().await;
+                    assert_eq!(
+                        cmd.get("sessionId").and_then(Value::as_str),
+                        Some(SESSION),
+                        "page-local restoration command must target the lent page session: {cmd}"
+                    );
+                    local_methods.push(cmd["method"].as_str().unwrap_or_default().to_owned());
+                    played.send(&[replay::answer(&cmd, json!({}))]).await;
+                }
+                drop(played);
+                (shared_methods, local_methods)
+            }
+        );
+
+        shared_res.unwrap();
+        local_res.unwrap();
+        assert_eq!(
+            shared_cmds,
+            vec!["Browser.resetPermissions", "Browser.grantPermissions"]
+        );
+        assert!(
+            local_cmds
+                .iter()
+                .all(|m| m.starts_with("Emulation.") || m.starts_with("Network.")),
+            "page-local restoration must only send page-scoped emulation/network commands: {local_cmds:?}"
+        );
     });
 }

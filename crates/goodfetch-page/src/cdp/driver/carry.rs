@@ -606,8 +606,19 @@ impl<B: Connect> SessionDriver<B> {
     /// of each of `origins`, as its browser context holds them now; nothing
     /// when it has none.
     pub(crate) async fn capture(&self, origins: &Origins) -> Result<Carried, CallError> {
+        Ok(self.capture_if_seated(origins).await?.unwrap_or_default())
+    }
+
+    /// Captures the Session's live cookies and origin storage when its browser
+    /// context has been created, returning `Ok(None)` when no browser context
+    /// exists yet and `Ok(Some(carried))` (including an empty [`Carried`] after
+    /// deleting the last cookie) once seated (ADR 0092; #4784).
+    pub(crate) async fn capture_if_seated(
+        &self,
+        origins: &Origins,
+    ) -> Result<Option<Carried>, CallError> {
         let Some(context) = self.context.get() else {
-            return Ok(Carried::default());
+            return Ok(None);
         };
         let browser = self.browser.connect().await?;
         let call = browser.opening();
@@ -630,27 +641,7 @@ impl<B: Connect> SessionDriver<B> {
         let mut stored = Vec::new();
         let mut indexed_db = Vec::new();
         for origin in origins.list() {
-            let Some(mut values) = on_origin(
-                &browser,
-                context,
-                &origin,
-                &[(READ_ORIGIN_STORAGE, Value::Null)],
-            )
-            .await?
-            else {
-                continue;
-            };
-            let read = values.pop().unwrap_or(Value::Null);
-            if read.is_null() {
-                continue;
-            }
-            let captured: CapturedOriginStorage =
-                serde_json::from_value(read).map_err(|error| {
-                    CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!("a Session's storage of {origin} had an unexpected shape: {error}"),
-                    )
-                })?;
+            let captured = read_origin_storage_for(&browser, context, &origin).await?;
             if !captured.local_storage.is_empty() {
                 stored.push((origin.clone(), captured.local_storage));
             }
@@ -658,7 +649,25 @@ impl<B: Connect> SessionDriver<B> {
                 indexed_db.push((origin, Value::Array(captured.indexed_db)));
             }
         }
-        Ok(Carried::from_captured(cookies, stored, indexed_db))
+        Ok(Some(Carried::from_captured(cookies, stored, indexed_db)))
+    }
+
+    /// Reads the live `localStorage` entries for a single departed `origin` in
+    /// the Session's browser context without hitting the network (#4784, #4785).
+    /// Returns `Ok(None)` only when the browser context is not yet seated;
+    /// fails closed with `Err` if the synthetic empty document fails to commit
+    /// or returns an unreadable payload so stale departed-origin `localStorage`
+    /// is never masked.
+    pub(crate) async fn capture_origin_local_storage(
+        &self,
+        origin: &str,
+    ) -> Result<Option<Vec<(String, String)>>, CallError> {
+        let Some(context) = self.context.get() else {
+            return Ok(None);
+        };
+        let browser = self.browser.connect().await?;
+        let captured = read_origin_storage_for(&browser, context, origin).await?;
+        Ok(Some(captured.local_storage))
     }
 
     /// Puts `carried` into the Session's browser context, made first when
@@ -934,13 +943,14 @@ fn new_cookie_param(cookie: NewCookie) -> network::CookieParam {
 
 impl PageDriver {
     /// Captures the Session's cookies from its browser context and refreshes
-    /// this page's main-frame origin in `stored`, returning what the Session
-    /// would carry on a resume. Runs in the guard's isolated world, never
-    /// through `Runtime.enable` (ADR 0019), and opens no extra target.
-    pub(crate) async fn capture_page_state(
+    /// this page's main-frame origin in `stored`, returning the observed
+    /// [`Carried`] state together with the page's current web origin (if any).
+    /// Runs in the guard's isolated world, never through `Runtime.enable`
+    /// (ADR 0019), and opens no extra target.
+    pub(crate) async fn capture_page_state_with_origin(
         &self,
         stored: &mut BTreeMap<String, Vec<(String, String)>>,
-    ) -> Result<Carried, CallError> {
+    ) -> Result<(Carried, Option<String>), CallError> {
         let call = self.browser.opening();
         let cookies = self
             .browser
@@ -956,27 +966,37 @@ impl PageDriver {
             .into_iter()
             .map(cookie_param)
             .collect();
-        match self.read_origin_storage(&call).await {
-            Ok(Some((origin, items))) => {
-                if items.is_empty() {
-                    stored.remove(&origin);
-                } else {
-                    stored.insert(origin, items);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::debug!(%error, "could not read page localStorage for run state");
+        let mut current_origin = None;
+        if let Some((origin, items)) = self.read_origin_storage(&call).await? {
+            current_origin = Some(origin.clone());
+            if items.is_empty() {
+                stored.remove(&origin);
+            } else {
+                stored.insert(origin, items);
             }
         }
-        Ok(Carried::from_captured(
+        let carried = Carried::from_captured(
             cookies,
             stored
                 .iter()
                 .map(|(origin, items)| (origin.clone(), items.clone()))
                 .collect(),
             Vec::new(),
-        ))
+        );
+        Ok((carried, current_origin))
+    }
+
+    /// Captures the Session's cookies from its browser context and refreshes
+    /// this page's main-frame origin in `stored`, returning what the Session
+    /// would carry on a resume. Runs in the guard's isolated world, never
+    /// through `Runtime.enable` (ADR 0019), and opens no extra target.
+    pub(crate) async fn capture_page_state(
+        &self,
+        stored: &mut BTreeMap<String, Vec<(String, String)>>,
+    ) -> Result<Carried, CallError> {
+        self.capture_page_state_with_origin(stored)
+            .await
+            .map(|(carried, _)| carried)
     }
 
     /// Reads the current main frame's origin and `localStorage` entries in
@@ -1041,6 +1061,42 @@ impl PageDriver {
         let failure = last_gone.expect("invariant: loop exits only after recording ContextGone");
         Err(self.browser.failed(call, &failure).await)
     }
+}
+
+/// Reads `localStorage` and `IndexedDB` for `origin` on a temporary empty
+/// document in `context`, failing closed if the document fails to commit or
+/// returns an empty/malformed payload (#4784, #4785).
+async fn read_origin_storage_for(
+    browser: &Browser,
+    context: &browser::BrowserContextID,
+    origin: &str,
+) -> Result<CapturedOriginStorage, CallError> {
+    let Some(mut values) = on_origin(
+        browser,
+        context,
+        origin,
+        &[(READ_ORIGIN_STORAGE, Value::Null)],
+    )
+    .await?
+    else {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("a Session's origin {origin} could not commit to capture storage"),
+        ));
+    };
+    let read = values.pop().unwrap_or(Value::Null);
+    if read.is_null() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("a Session's storage of {origin} returned an empty payload"),
+        ));
+    }
+    serde_json::from_value(read).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("a Session's storage of {origin} had an unexpected shape: {error}"),
+        )
+    })
 }
 
 /// Calls each `(function, argument)` pair in order in the guard's world of a

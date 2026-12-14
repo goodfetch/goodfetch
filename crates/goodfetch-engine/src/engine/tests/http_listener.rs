@@ -1829,3 +1829,151 @@ fn get_events_withholds_held_scope_telemetry_from_sse_as_model_surface() {
         vec!["during-pause".to_owned(), "after-pause".to_owned()]
     );
 }
+
+fn session_persistence_http_contribution() -> Contribution {
+    use goodfetch_protocol::page::SessionId;
+    use goodfetch_protocol::page::session::{
+        SESSION_NOT_SAVABLE, SESSION_PERSISTENCE_FAILED, SessionNotSavableDetails,
+        SessionPersistenceFailedDetails, SessionPersistenceStage,
+    };
+
+    const OP_FAIL_PERSIST: Operation = Operation {
+        name: "test.fail_session_persistence",
+        description: "Test operation returning session_persistence_failed.",
+        class: OperationClass::Effect,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+    const OP_REFUSE_PRE_INPUT: Operation = Operation {
+        name: "test.refuse_pre_input_save",
+        description: "Test operation returning session_not_savable.",
+        class: OperationClass::Effect,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    Contribution::new("test-session-persistence-http")
+        .with_handler(Handler::new(
+            &OP_FAIL_PERSIST,
+            |_params: Value, _ctx: CallContext| async move {
+                let details = SessionPersistenceFailedDetails {
+                    session_id: SessionId("run-http/session-1".to_owned()),
+                    operation: "page.mouse.click".to_owned(),
+                    stage: SessionPersistenceStage::Storage,
+                    input_dispatched: true,
+                    recovery_confirmed: false,
+                    saved_identity_retained: Some("acct-http".to_owned()),
+                    fix: "Do not repeat `page.mouse.click`; verify at the site.".to_owned(),
+                };
+                Err::<Value, CallError>(CallError::new(
+                    &SESSION_PERSISTENCE_FAILED,
+                    "Session persistence failed after `page.mouse.click`.",
+                    &details,
+                ))
+            },
+        ))
+        .with_handler(Handler::new(
+            &OP_REFUSE_PRE_INPUT,
+            |_params: Value, _ctx: CallContext| async move {
+                Err::<Value, CallError>(CallError::new(
+                    &SESSION_NOT_SAVABLE,
+                    "Borrowed browser cannot be saved directly.",
+                    &SessionNotSavableDetails {
+                        source: "cdp_url".to_owned(),
+                        alternative: "state_file".to_owned(),
+                    },
+                ))
+            },
+        ))
+}
+
+/// `POST /v1/rpc` projects `session_persistence_failed` with the same typed
+/// non-retryable JSON-RPC classification (`-32006`, `retryable: false`,
+/// `input_dispatched: true`, `recovery_confirmed: false`) as attached/socket
+/// callers, keeping pre-input refusals distinct (#4785).
+#[test]
+fn http_rpc_projects_session_persistence_failed_as_non_retryable() {
+    use goodfetch_protocol::page::session::SESSION_PERSISTENCE_FAILED;
+
+    let env = TestEnv::new();
+    let (options, http_dialer) = with_http_listener();
+    let eng = engine_with(
+        Product::Collie,
+        Some(session_persistence_http_contribution()),
+    );
+    let (_, ((persist_status, persist_body), (refusal_status, refusal_body))) =
+        served(&eng, &env, options, |_socket_dialer| async move {
+            let (s1, _, b1) = send_http(
+                &http_dialer,
+                valid_rpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "test.fail_session_persistence",
+                    "params": {}
+                })),
+            )
+            .await;
+            let (s2, _, b2) = send_http(
+                &http_dialer,
+                valid_rpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "test.refuse_pre_input_save",
+                    "params": {}
+                })),
+            )
+            .await;
+            drop(http_dialer);
+            ((s1, b1), (s2, b2))
+        });
+
+    assert_eq!(persist_status, 200, "{persist_body}");
+    assert_eq!(
+        persist_body["error"]["code"],
+        json!(SESSION_PERSISTENCE_FAILED.group.json_rpc_class())
+    );
+    assert_eq!(
+        persist_body["error"]["data"]["code"],
+        json!("session_persistence_failed")
+    );
+    assert_eq!(persist_body["error"]["data"]["retryable"], json!(false));
+    assert_eq!(persist_body["error"]["data"]["stage"], json!("storage"));
+    assert_eq!(
+        persist_body["error"]["data"]["input_dispatched"],
+        json!(true)
+    );
+    assert_eq!(
+        persist_body["error"]["data"]["recovery_confirmed"],
+        json!(false)
+    );
+    assert_eq!(
+        persist_body["error"]["data"]["saved_identity_retained"],
+        json!("acct-http")
+    );
+
+    assert_eq!(refusal_status, 200, "{refusal_body}");
+    assert_eq!(refusal_body["error"]["code"], json!(-32001));
+    assert_eq!(
+        refusal_body["error"]["data"]["code"],
+        json!("session_not_savable")
+    );
+    assert_eq!(refusal_body["error"]["data"]["retryable"], json!(false));
+}

@@ -226,6 +226,7 @@ details! {
     crate::page::pause::HumanPauseDeclinedDetails => ErrorCode::HUMAN_PAUSE_DECLINED,
     crate::page::session::DomainNotAllowedDetails => ErrorCode::DOMAIN_NOT_ALLOWED,
     crate::page::session::SessionNotSavableDetails => ErrorCode::SESSION_NOT_SAVABLE,
+    crate::page::session::SessionPersistenceFailedDetails => ErrorCode::SESSION_PERSISTENCE_FAILED,
     crate::page::proxy::ProxyAuthFailedDetails => ErrorCode::PROXY_AUTH_FAILED,
     crate::page::proxy::ProxyProviderUnavailableDetails => ErrorCode::PROXY_PROVIDER_UNAVAILABLE,
     crate::page::proxy::ProxyRelayUnavailableDetails => ErrorCode::PROXY_RELAY_UNAVAILABLE,

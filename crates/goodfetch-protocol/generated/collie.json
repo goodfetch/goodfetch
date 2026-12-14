@@ -22434,6 +22434,83 @@
       ],
       "type": "object"
     },
+    "SessionPersistenceFailedDetails": {
+      "description": "What `session_persistence_failed` details (ADRs 0048, 0092 and 0142).",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "Suggested next step without repeating dispatched input.",
+          "type": "string"
+        },
+        "input_dispatched": {
+          "arrived_in": "0.1",
+          "description": "Whether input or a site-reaching action had already been dispatched\nbefore persistence failed (`true` precludes automatic retry).",
+          "type": "boolean"
+        },
+        "operation": {
+          "arrived_in": "0.1",
+          "description": "The operation whose post-action or explicit persistence failed.",
+          "type": "string"
+        },
+        "recovery_confirmed": {
+          "arrived_in": "0.1",
+          "description": "Whether recovery of the updated Session state is confirmed (`false`).",
+          "type": "boolean"
+        },
+        "saved_identity_retained": {
+          "arrived_in": "0.1",
+          "description": "The previous usable Saved identity retained intact when an explicit save\nfailed or was withheld, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session whose state could not be confirmed durable."
+        },
+        "stage": {
+          "$ref": "#/$defs/SessionPersistenceStage",
+          "arrived_in": "0.1",
+          "description": "The stage at which persistence failed or was withheld."
+        }
+      },
+      "required": [
+        "session_id",
+        "operation",
+        "stage",
+        "input_dispatched",
+        "recovery_confirmed",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "SessionPersistenceStage": {
+      "description": "The persistence stage at which capturing, checking consent scope, sealing,\nor writing Session state failed (ADRs 0048, 0092 and 0142).",
+      "oneOf": [
+        {
+          "const": "capture",
+          "description": "Capturing live cookies or storage from the browser failed or timed out.",
+          "type": "string"
+        },
+        {
+          "const": "consent_scope",
+          "description": "Consent-scope capture timed out or consent-scope evidence was lost across\nrestart, so saving would risk persisting unapproved consent state.",
+          "type": "string"
+        },
+        {
+          "const": "encryption",
+          "description": "Encoding, key retrieval, or sealing the state payload failed.",
+          "type": "string"
+        },
+        {
+          "const": "storage",
+          "description": "Writing sealed Session state or a Saved identity to storage failed.",
+          "type": "string"
+        }
+      ]
+    },
     "SessionReservedDetails": {
       "description": "What `session_reserved` details: the Session that already has an active\nlending attach.",
       "properties": {
@@ -28275,6 +28352,19 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "session_not_savable",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Session state could not be captured, verified against consent scope, sealed, or written after an action or explicit save (ADRs 0048, 0092 and 0142). Recovery is unconfirmed; when input was already dispatched, do not automatically repeat the action.",
+      "details": {
+        "$ref": "#/$defs/SessionPersistenceFailedDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "session_persistence_failed",
       "product": "collie",
       "retryable": false
     },
@@ -43221,6 +43311,13 @@
       "name": "session_imported",
       "product": "collie",
       "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "One or more Sessions failed post-action persistence or had an unsafe save withheld; recovery is unconfirmed and last durable state may differ from the latest observation.",
+      "name": "session_recovery_unconfirmed",
+      "product": "collie",
+      "type": "run_warning_code"
     },
     {
       "arrived_in": "0.1",

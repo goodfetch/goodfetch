@@ -3020,6 +3020,14 @@ export type SessionEventName = "page";
  */
 export type SessionExportFailure = "wrong_key" | "not_an_identity" | "not_a_bundle" | "excessive_work" | "too_large";
 /**
+ * The persistence stage at which capturing, checking consent scope, sealing,
+ * or writing Session state failed (ADRs 0048, 0092 and 0142).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionPersistenceStage".
+ */
+export type SessionPersistenceStage = "capture" | "consent_scope" | "encryption" | "storage";
+/**
  * Why a call failed with `setup_required`.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -16593,6 +16601,36 @@ export interface SessionParams {
    * The Session.
    */
   sessionId: SessionId;
+}
+/**
+ * What `session_persistence_failed` details (ADRs 0048, 0092 and 0142).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionPersistenceFailedDetails".
+ */
+export interface SessionPersistenceFailedDetails {
+  /**
+   * Whether input or a site-reaching action had already been dispatched
+   * before persistence failed (`true` precludes automatic retry).
+   */
+  inputDispatched: boolean;
+  /**
+   * Whether recovery of the updated Session state is confirmed (`false`).
+   */
+  recoveryConfirmed: boolean;
+  /**
+   * The previous usable Saved identity retained intact when an explicit save
+   * failed or was withheld, if any.
+   */
+  savedIdentityRetained?: string | null;
+  /**
+   * The Session whose state could not be confirmed durable.
+   */
+  sessionId: SessionId;
+  /**
+   * The stage at which persistence failed or was withheld.
+   */
+  stage: SessionPersistenceStage;
 }
 /**
  * What `session_reserved` details: the Session that already has an active

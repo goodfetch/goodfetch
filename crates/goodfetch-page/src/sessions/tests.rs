@@ -21,6 +21,10 @@
     clippy::disallowed_methods,
     reason = "tests run on the test Clock and Entropy (ADR 0059)"
 )]
+#![expect(
+    clippy::too_many_lines,
+    reason = "test helpers drive multi-step Session lifecycle and reopen scenarios end to end"
+)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -181,6 +185,60 @@ const RUN_STOP_FLUSHES_OPEN_PAGE_PROVENANCE: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const REOPEN_FAILED_ENFORCED: Operation = Operation {
+    name: "test.reopen_failed_enforced",
+    description: "Verifies reopen_failed refuses get/add/clear_cookies, reimport_source, and save_identity without launching open.seat.",
+    ..STOPPED_OPEN
+};
+
+const PROFILE_DIRECTORY_REOPEN: Operation = Operation {
+    name: "test.profile_directory_reopen",
+    description: "Verifies profile_directory Sessions round-trip their descriptor and locale on reopen and fail closed when missing, locked, legacy, or setting-locked.",
+    ..STOPPED_OPEN
+};
+
+const SOURCE_IDENTITY_AND_BORROWED_EGRESS_REOPEN: Operation = Operation {
+    name: "test.source_identity_and_borrowed_egress_reopen",
+    description: "Verifies SavedIdentity/InstalledBrowser locale/timezone/user_agent and Borrowed no_local_address_on survive reopen.",
+    ..STOPPED_OPEN
+};
+
+const BORROWED_BROWSER_REOPEN_CONFLICT: Operation = Operation {
+    name: "test.borrowed_browser_reopen_conflict",
+    description: "Verifies reopened Borrowed Sessions enforce borrowed_browsers ownership and acquire/release external_driver.",
+    ..STOPPED_OPEN
+};
+
+const REIMPORT_SOURCE_OFF_ORIGIN_SURVIVES_RESUME: Operation = Operation {
+    name: "test.reimport_source_off_origin_survives_resume",
+    description: "Verifies reimport_source preserves off-origin localStorage and extra storage across open-page and zero-page Sessions and run.resume.",
+    ..STOPPED_OPEN
+};
+
+const BORROWED_REOPEN_REJECT_EFFECT_JOURNAL: Operation = Operation {
+    name: "test.borrowed_reopen_reject_effect_journal",
+    description: "Verifies browser_borrowed rejection during reopen does not mark open Effects sent in SQLite.",
+    ..STOPPED_OPEN
+};
+
+const BORROWED_HTTP_DISCOVERY_REOPEN_OPS: Operation = Operation {
+    name: "test.borrowed_http_discovery_reopen_ops",
+    description: "Verifies reopened HTTP-discovery cdp_url enforces borrowed_browsers on cookie/page ops without leaking seat or marking Effects sent on conflict.",
+    ..STOPPED_OPEN
+};
+
+const BORROWED_HTTP_DISCOVERY_REOPEN_CONCURRENT_RACE: Operation = Operation {
+    name: "test.borrowed_http_discovery_reopen_concurrent_race",
+    description: "Verifies concurrent ops on a reopened HTTP-discovery cdp_url Session serialize claim/lockout without leaking borrowed_browsers, ExternalDriverGuard, or SQLite effects when Run 1 releases mid-flight.",
+    ..STOPPED_OPEN
+};
+
+const REIMPORT_SOURCE_ADDITIVE_MERGE: Operation = Operation {
+    name: "test.reimport_source_additive_merge",
+    description: "Verifies reimport_source merges off-origin localStorage additively by key instead of wiping pre-existing keys.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -250,6 +308,7 @@ fn fresh_source() -> ResolvedSource {
         login_audit: None,
         presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
         reimport_source: None,
+        source_layer: None,
     }
 }
 
@@ -688,6 +747,42 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &RUN_STOP_FLUSHES_OPEN_PAGE_PROVENANCE,
                     run_stop_flushes_open_page_provenance,
+                ))
+                .with_handler(Handler::new(
+                    &REOPEN_FAILED_ENFORCED,
+                    reopen_failed_enforced,
+                ))
+                .with_handler(Handler::new(
+                    &PROFILE_DIRECTORY_REOPEN,
+                    profile_directory_reopen,
+                ))
+                .with_handler(Handler::new(
+                    &SOURCE_IDENTITY_AND_BORROWED_EGRESS_REOPEN,
+                    source_identity_and_borrowed_egress_reopen,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_BROWSER_REOPEN_CONFLICT,
+                    borrowed_browser_reopen_conflict,
+                ))
+                .with_handler(Handler::new(
+                    &REIMPORT_SOURCE_OFF_ORIGIN_SURVIVES_RESUME,
+                    reimport_source_off_origin_survives_resume,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_REOPEN_REJECT_EFFECT_JOURNAL,
+                    borrowed_reopen_reject_effect_journal,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_HTTP_DISCOVERY_REOPEN_OPS,
+                    borrowed_http_discovery_reopen_ops,
+                ))
+                .with_handler(Handler::new(
+                    &BORROWED_HTTP_DISCOVERY_REOPEN_CONCURRENT_RACE,
+                    borrowed_http_discovery_reopen_concurrent_race,
+                ))
+                .with_handler(Handler::new(
+                    &REIMPORT_SOURCE_ADDITIVE_MERGE,
+                    reimport_source_additive_merge,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -1179,6 +1274,7 @@ fn exclusive_borrowed_source() -> ResolvedSource {
         login_audit: None,
         presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
         reimport_source: None,
+        source_layer: Some(SettingsLayer::Run),
     }
 }
 
@@ -1450,6 +1546,7 @@ async fn play_delayed_browsers(
                 Err(_) => return,
             }
         };
+        let _ = stream.set_nodelay(true);
         let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
             continue;
         };
@@ -2899,6 +2996,95 @@ fn cdp_url_is_exclusive_honours_layer_model_and_recipe_rules() {
     }
 }
 
+/// `SavedState` keeps `last_durable` independent from `latest_observation` so a
+/// captured state that has not yet been confirmed written to SQLite never masks
+/// a later durable write (#4784).
+#[test]
+fn saved_state_keeps_last_durable_distinct_from_latest_observation() {
+    let initial = crate::cdp::carried::Carried::default();
+    let mut state = super::SavedState::seeded(initial.clone());
+    assert_eq!(state.last_durable, initial);
+    assert_eq!(state.latest_observation, initial);
+
+    let observed = crate::cdp::carried::Carried::from_captured_storage(
+        crate::cdp::carried::Carried::default(),
+        vec![(
+            "https://origin-a.test".to_owned(),
+            vec![("k".to_owned(), "v1".to_owned())],
+        )],
+    );
+    state.latest_observation = observed.clone();
+    // Until SQLite confirms the write, `last_durable` stays at the prior state.
+    assert_eq!(state.last_durable, initial);
+    assert_ne!(state.last_durable, state.latest_observation);
+
+    state.last_durable = observed.clone();
+    assert_eq!(state.last_durable, observed);
+}
+
+/// `encode_session_source_blob` preserves `reimport_source_known`, explicit
+/// `null` (`own_source: Some(None)`), `reimport_source`, `source_domains`,
+/// `was_lent`, `is_profile_directory`, `holds_login`, and `accepted_consent`
+/// across serialization (#4784).
+#[test]
+fn recorded_source_blob_preserves_source_authority_and_consent_scope() {
+    let mut consent = crate::consent_walls::ConsentAcceptedState::default();
+    let mut items = crate::cdp::ConsentAcceptedItems::default();
+    items.cookies.insert((
+        "consent.example".to_owned(),
+        "/".to_owned(),
+        "cmp".to_owned(),
+    ));
+    items
+        .storage
+        .insert(("https://consent.example".to_owned(), "gdpr".to_owned()));
+    consent.record("consent.example", items);
+
+    let bounds = crate::approvals::SourceDomains::from_snapshot(
+        "cdp_url",
+        true,
+        vec!["allowed.example".to_owned()],
+    );
+    let own_source = Some(None);
+    let reimport = (
+        goodfetch_protocol::settings::session_source::SessionSource::CookieHeader {
+            header: "sid=acct-b".to_owned(),
+            domain: "allowed.example".to_owned(),
+        },
+        SettingsLayer::Run,
+    );
+    let encoded = super::encode_session_source_blob(
+        &super::RecordedSourceBase::default(),
+        own_source.as_ref(),
+        Some("machine-1"),
+        Some(&reimport),
+        Some(&bounds),
+        false,
+        true,
+        true,
+        &consent,
+        None,
+    );
+    let parsed: Value = serde_json::from_str(&encoded).expect("valid JSON");
+    assert_eq!(parsed["reimport_source_known"], json!(true));
+    assert_eq!(parsed["own_source"], json!(null));
+    assert_eq!(parsed["was_lent"], json!(true));
+    assert_eq!(parsed["holds_login"], json!(true));
+    assert_eq!(
+        parsed["source_domains"]["allowed"],
+        json!(["allowed.example"])
+    );
+    assert_eq!(
+        parsed["reimport_source"]["source"]["kind"],
+        json!("cookie_header")
+    );
+    assert!(
+        parsed["accepted_consent"]["consent.example"]["cookies"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 1)
+    );
+}
+
 async fn teardown_flushes_late_failed(
     params: Value,
     context: CallContext,
@@ -3149,6 +3335,1433 @@ fn run_stop_flushes_pending_provenance_for_open_pages() {
     assert_eq!(failed_entries[0]["witnessed_intervention"], json!(true));
 }
 
+#[test]
+fn audit_consent_domains_scopes_entries_per_session_with_legacy_fallback() {
+    let mut domains = super::AuditConsentDomains::default();
+    let s1 = goodfetch_protocol::page::SessionId("run-1.session-1".to_owned());
+    let s2 = goodfetch_protocol::page::SessionId("run-1.session-2".to_owned());
+    domains
+        .by_session
+        .entry(s1.clone())
+        .or_default()
+        .insert("shop.example".to_owned());
+    domains.run_wide_legacy.insert("legacy.example".to_owned());
+
+    let for_s1 = domains.for_session(&s1);
+    let for_s2 = domains.for_session(&s2);
+    assert!(for_s1.contains("shop.example"));
+    assert!(for_s1.contains("legacy.example"));
+    assert!(
+        !for_s2.contains("shop.example"),
+        "session-scoped consent acceptance must not poison sibling sessions"
+    );
+    assert!(for_s2.contains("legacy.example"));
+}
+
+async fn reopen_failed_enforced(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(run_settings)).await?;
+    let browser = browser_run(&run, &context);
+    let bad_settings = json!({
+        "session.page_check": {
+            "login_page": {
+                "kind": "regex",
+                "pattern": "(?<=lookbehind)"
+            }
+        }
+    })
+    .to_string();
+    // Insert two recorded open Sessions whose `Declared::of` fails on reopen:
+    // 1) Normal savable Session (position 1)
+    // 2) Borrowed Session (position 2, static `session_not_savable` must still win on save_identity)
+    let borrowed_source = super::encode_session_source_blob(
+        &super::RecordedSourceBase {
+            borrowed: Some(super::BorrowedTarget {
+                cdp_url: CdpUrl {
+                    url: "ws://127.0.0.1:1/devtools/browser/reopen-fail".to_owned(),
+                    headers: BTreeMap::new(),
+                    origin: CdpUrlOrigin {
+                        layer: SettingsLayer::Run,
+                        acting_for_model: false,
+                    },
+                    exclusive: true,
+                },
+                running_browser_key: None,
+                source_kind: "cdp_url",
+            }),
+            ..super::RecordedSourceBase::default()
+        },
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+        true,
+        &crate::consent_walls::ConsentAcceptedState::default(),
+        None,
+    );
+    let sealed_borrowed = browser
+        .keys
+        .seal(&super::SOURCE, "2", borrowed_source.as_bytes())
+        .await
+        .expect("seal borrowed source");
+    let bad_s1 = bad_settings.clone();
+    let bad_s2 = bad_settings;
+    browser
+        .state
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (1, 0, 0, ?1, 1, NULL, NULL)",
+                rusqlite::params![bad_s1],
+            )?;
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (2, 0, 0, ?1, 2, ?2, NULL)",
+                rusqlite::params![bad_s2, sealed_borrowed],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert failed-reopen rows");
+
+    let sessions = table();
+    sessions.reach(&browser, &context).await?;
+    let s1 = super::session_id(&run_id, 1);
+    let s2 = super::session_id(&run_id, 2);
+
+    let err_code = |res: Result<Value, CallError>| res.err().map(|e| e.code().to_owned());
+    let get_s1 = err_code(
+        sessions
+            .get_cookies(&s1, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let add_s1 = err_code(
+        sessions
+            .add_cookies(&s1, Vec::new(), &context)
+            .await
+            .map(|()| json!(true)),
+    );
+    let clear_s1 = err_code(
+        sessions
+            .clear_cookies(&s1, true, |_| true, &context)
+            .await
+            .map(|()| json!(true)),
+    );
+    let reimport_s1 = err_code(
+        sessions
+            .reimport_source(&s1, &context)
+            .await
+            .map(|b| json!(b)),
+    );
+    let save_s1 = err_code(
+        sessions
+            .save_identity(&s1, "should-not-save", &context)
+            .await
+            .map(|_| json!(true)),
+    );
+    let get_s2 = err_code(
+        sessions
+            .get_cookies(&s2, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let save_s2 = err_code(
+        sessions
+            .save_identity(&s2, "should-not-save-borrowed", &context)
+            .await
+            .map(|_| json!(true)),
+    );
+    let s1_seated = sessions
+        .index
+        .session(&s1)
+        .and_then(|open| open.seat.browser(1))
+        .is_some();
+
+    let_go(&run).await;
+    Ok(json!({
+        "get_s1": get_s1,
+        "add_s1": add_s1,
+        "clear_s1": clear_s1,
+        "reimport_s1": reimport_s1,
+        "save_s1": save_s1,
+        "get_s2": get_s2,
+        "save_s2": save_s2,
+        "s1_seated": s1_seated,
+    }))
+}
+
+#[test]
+fn reopen_failed_blocks_non_page_session_ops_without_launching_seat() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.reopen_failed_enforced",
+        json!({ "run_id": "reopen-failed-enforced" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["get_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["add_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["clear_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["reimport_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["save_s1"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["get_s2"], json!("pattern_unsupported"), "{reply}");
+    assert_eq!(r["save_s2"], json!("session_not_savable"), "{reply}");
+    assert_eq!(r["s1_seated"], json!(false), "{reply}");
+}
+
+async fn profile_directory_reopen(params: Value, context: CallContext) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::session::NewSessionParams;
+    use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let dir1 = std::path::PathBuf::from(params["dir1"].as_str().unwrap());
+    let dir2 = std::path::PathBuf::from(params["dir2"].as_str().unwrap());
+    let (run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(run_settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let fake = CertifiedFakeCdpWs::start(CertifiedFakeCdp::new())
+        .expect("CertifiedFakeCdp WebSocket starts");
+    let sessions1 = Sessions::new(
+        (Vec::new(), Launcher::cdp_endpoint(fake.url(), None)),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions1.reach(&browser, &context).await?;
+    let opened = sessions1
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: Some(Some(SessionSource::ProfileDirectory {
+                    path: dir1.display().to_string(),
+                    browser: BrowserName::Chromium,
+                    chromium_profile: Some("Default".to_owned()),
+                    domains: vec!["example.com".to_owned()],
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let s1 = opened.session_id;
+    drop(sessions1);
+    drop(fake);
+
+    // Helper to read decrypted `page_sessions.source` JSON for position 1.
+    let read_source_json = |pos: u32| {
+        let browser = Arc::clone(&browser);
+        async move {
+            let sealed: Option<goodfetch_engine::run_key::Sealed> = browser
+                .state
+                .read(move |conn| {
+                    conn.query_row(
+                        "SELECT source FROM page_sessions WHERE position = ?1",
+                        rusqlite::params![pos],
+                        |row| row.get(0),
+                    )
+                })
+                .await
+                .expect("read page_sessions.source");
+            let sealed = sealed.expect("sealed source present");
+            let bytes = browser
+                .keys
+                .open(&super::SOURCE, &pos.to_string(), &sealed)
+                .await
+                .expect("open sealed source");
+            serde_json::from_slice::<Value>(&bytes).expect("parse source JSON")
+        }
+    };
+    let source_after_open = read_source_json(1).await;
+
+    // Insert three additional recorded open rows:
+    // - pos 2: valid dir2 (will be locked with SingletonLock)
+    // - pos 3: legacy row (`is_profile_directory: true` without descriptor)
+    // - pos 4: dir1 with explicit Session `browser.locale` (must fail closed with `setting_locked`)
+    let sealed_dir2 = browser
+        .keys
+        .seal(
+            &super::SOURCE,
+            "2",
+            json!({
+                "reimport_source_known": true,
+                "is_profile_directory": true,
+                "profile_directory": {
+                    "path": dir2.display().to_string(),
+                    "browser": "chromium",
+                    "chromium_profile": "Default",
+                    "layer": "run"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect("seal pos 2");
+    let sealed_legacy = browser
+        .keys
+        .seal(
+            &super::SOURCE,
+            "3",
+            json!({
+                "reimport_source_known": true,
+                "is_profile_directory": true
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect("seal pos 3");
+    let sealed_locked_locale = browser
+        .keys
+        .seal(
+            &super::SOURCE,
+            "4",
+            json!({
+                "reimport_source_known": true,
+                "is_profile_directory": true,
+                "profile_directory": {
+                    "path": dir1.display().to_string(),
+                    "browser": "chromium",
+                    "chromium_profile": "Default",
+                    "layer": "run"
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .expect("seal pos 4");
+    let locale_settings = json!({ "browser.locale": "de-DE" }).to_string();
+    browser
+        .state
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (2, 0, 0, '{}', 2, ?1, NULL)",
+                rusqlite::params![sealed_dir2],
+            )?;
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (3, 0, 0, '{}', 3, ?1, NULL)",
+                rusqlite::params![sealed_legacy],
+            )?;
+            conn.execute(
+                "INSERT INTO page_sessions (position, is_default, closed, settings, identity_seed, source, state) \
+                 VALUES (4, 0, 0, ?1, 4, ?2, NULL)",
+                rusqlite::params![locale_settings, sealed_locked_locale],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("insert extra profile_directory rows");
+
+    let sessions2 = table();
+    sessions2.reach(&browser, &context).await?;
+    let s2 = super::session_id(&run_id, 2);
+    let s3 = super::session_id(&run_id, 3);
+    let s4 = super::session_id(&run_id, 4);
+
+    let open1 = sessions2.index.session(&s1).expect("s1 reopened");
+    let reopened_locale = open1.effective_locale.clone();
+    let reopened_is_profile = open1.is_profile_directory;
+    let reopened_s1_err = open1.reopen_failed.get().map(|e| e.code().to_owned());
+    super::update_recorded_source_open(&open1)
+        .await
+        .expect("re-seal reopened profile_directory source");
+    let source_after_reseal = read_source_json(1).await;
+
+    let err_code = |res: Result<Value, CallError>| res.err().map(|e| e.code().to_owned());
+    let locked_get = err_code(
+        sessions2
+            .get_cookies(&s2, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let legacy_get = err_code(
+        sessions2
+            .get_cookies(&s3, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let legacy_add = err_code(
+        sessions2
+            .add_cookies(&s3, Vec::new(), &context)
+            .await
+            .map(|()| json!(true)),
+    );
+    let legacy_seated = sessions2
+        .index
+        .session(&s3)
+        .and_then(|open| open.seat.browser(1))
+        .is_some();
+    let setting_locked_err = sessions2
+        .index
+        .session(&s4)
+        .and_then(|open| open.reopen_failed.get().map(|e| e.code().to_owned()));
+    drop(open1);
+    drop(sessions2);
+
+    // Now remove dir1 and verify reopening fails closed without launching a browser.
+    std::fs::remove_dir_all(&dir1).expect("remove dir1");
+    let sessions3 = table();
+    sessions3.reach(&browser, &context).await?;
+    let missing_get = err_code(
+        sessions3
+            .get_cookies(&s1, &context)
+            .await
+            .map(|c| json!(c.len())),
+    );
+    let missing_add = err_code(
+        sessions3
+            .add_cookies(&s1, Vec::new(), &context)
+            .await
+            .map(|()| json!(true)),
+    );
+    let missing_seated = sessions3
+        .index
+        .session(&s1)
+        .and_then(|open| open.seat.browser(1))
+        .is_some();
+
+    let_go(&run).await;
+    Ok(json!({
+        "source_after_open_has_profile": source_after_open.get("profile_directory").is_some(),
+        "source_after_reseal_has_profile": source_after_reseal.get("profile_directory").is_some(),
+        "reopened_locale": reopened_locale,
+        "reopened_is_profile": reopened_is_profile,
+        "reopened_s1_err": reopened_s1_err,
+        "locked_get": locked_get,
+        "legacy_get": legacy_get,
+        "legacy_add": legacy_add,
+        "legacy_seated": legacy_seated,
+        "setting_locked_err": setting_locked_err,
+        "missing_get": missing_get,
+        "missing_add": missing_add,
+        "missing_seated": missing_seated,
+    }))
+}
+
+#[test]
+fn profile_directory_reopen_round_trips_descriptor_and_fails_closed_when_unavailable() {
+    let env = TestEnv::new();
+    let dir1 = tempfile::tempdir().expect("dir1");
+    std::fs::create_dir_all(dir1.path().join("Default")).expect("Default dir");
+    std::fs::write(
+        dir1.path().join("Default").join("Preferences"),
+        r#"{"intl":{"accept_languages":"fr-FR,en-US"}}"#,
+    )
+    .expect("Preferences");
+    let dir2 = tempfile::tempdir().expect("dir2");
+    std::fs::write(dir2.path().join("SingletonLock"), b"locked").expect("SingletonLock");
+
+    let reply = call_live(
+        &env,
+        "test.profile_directory_reopen",
+        json!({
+            "run_id": "profile-dir-reopen",
+            "dir1": dir1.path().display().to_string(),
+            "dir2": dir2.path().display().to_string(),
+        }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["source_after_open_has_profile"], json!(true), "{reply}");
+    assert_eq!(r["source_after_reseal_has_profile"], json!(true), "{reply}");
+    assert_eq!(r["reopened_locale"], json!("fr-FR"), "{reply}");
+    assert_eq!(r["reopened_is_profile"], json!(true), "{reply}");
+    assert_eq!(r["reopened_s1_err"], Value::Null, "{reply}");
+    assert_eq!(
+        r["locked_get"],
+        json!("profile_directory_in_use"),
+        "{reply}"
+    );
+    assert_eq!(r["legacy_get"], json!("capability_unavailable"), "{reply}");
+    assert_eq!(r["legacy_add"], json!("capability_unavailable"), "{reply}");
+    assert_eq!(r["legacy_seated"], json!(false), "{reply}");
+    assert_eq!(r["setting_locked_err"], json!("setting_locked"), "{reply}");
+    assert_eq!(r["missing_get"], json!("invalid_params"), "{reply}");
+    assert_eq!(r["missing_add"], json!("invalid_params"), "{reply}");
+    assert_eq!(r["missing_seated"], json!(false), "{reply}");
+}
+
+async fn source_identity_and_borrowed_egress_reopen(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(run_settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let saved_resolved = ResolvedSource {
+        opened: super::OpenedSource::SavedIdentity(Box::new(
+            crate::saved_identity::LoadedForSession {
+                name: "tokyo-user".to_owned(),
+                access_mode: "standard".to_owned(),
+                browser_family: "chromium".to_owned(),
+                user_agent: Some("SavedCustomUA/2.0".to_owned()),
+                identity_seed: super::IdentitySeed(7),
+                locale: Some("ja-JP".to_owned()),
+                timezone_id: Some("Asia/Tokyo".to_owned()),
+                proxy_binding: None,
+                machine_binding: None,
+                carried: crate::cdp::carried::Carried::default(),
+            },
+        )),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: Some((
+            SessionSource::SavedIdentity {
+                name: "tokyo-user".to_owned(),
+            },
+            SettingsLayer::Run,
+        )),
+        source_layer: Some(SettingsLayer::Run),
+    };
+    let imported_resolved = ResolvedSource {
+        opened: super::OpenedSource::Imported(Box::new(super::ImportedSession {
+            carried: crate::cdp::carried::Carried::default(),
+            locale: Some("es-ES".to_owned()),
+            timezone_id: Some("Europe/Madrid".to_owned()),
+            machine_binding: "m1".to_owned(),
+            warnings: Vec::new(),
+        })),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: None,
+        source_layer: Some(SettingsLayer::Run),
+    };
+
+    let sessions1 = table();
+    sessions1
+        .record(
+            &browser,
+            super::SessionRow::opened(1, super::IdentitySeed(7)),
+            (&super::Values::default(), None),
+            &saved_resolved,
+            None,
+            &context,
+        )
+        .await?;
+    sessions1
+        .record(
+            &browser,
+            super::SessionRow::opened(2, super::IdentitySeed(8)),
+            (&super::Values::default(), None),
+            &imported_resolved,
+            Some("m1"),
+            &context,
+        )
+        .await?;
+    drop(sessions1);
+
+    let sessions2 = table();
+    sessions2.reach(&browser, &context).await?;
+    let s1 = super::session_id(&run_id, 1);
+    let s2 = super::session_id(&run_id, 2);
+    let open1 = sessions2.index.session(&s1).expect("s1 reopened");
+    let open2 = sessions2.index.session(&s2).expect("s2 reopened");
+    let s1_locale = open1.effective_locale.clone();
+    let s1_tz = open1.effective_timezone.clone();
+    let s1_ua = open1.effective_user_agent.clone();
+    let s2_locale = open2.effective_locale.clone();
+    let s2_tz = open2.effective_timezone.clone();
+    super::update_recorded_source_open(&open1)
+        .await
+        .expect("re-seal s1 source");
+    let sealed_s1: Option<goodfetch_engine::run_key::Sealed> = browser
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT source FROM page_sessions WHERE position = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("read s1 source");
+    let s1_bytes = browser
+        .keys
+        .open(&super::SOURCE, "1", &sealed_s1.expect("sealed s1"))
+        .await
+        .expect("open sealed s1");
+    let s1_json: Value = serde_json::from_slice(&s1_bytes).expect("parse s1 JSON");
+    drop(open1);
+    drop(open2);
+    drop(sessions2);
+    let_go(&run).await;
+
+    // Run 2: Borrowed Session reopened under `egress.local_addresses` must fail closed.
+    let borrowed_run_id =
+        RunId::parse(&format!("{}-borrowed-local-addr", run_id.as_str())).unwrap();
+    let (borrowed_run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "egress": { "local_addresses": ["127.0.0.1"] }
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let borrowed_run =
+        started_under(&borrowed_run_id, &context, Some(borrowed_run_settings)).await?;
+    let browser2 = browser_run(&borrowed_run, &context);
+    let sessions3 = table();
+    sessions3
+        .record(
+            &browser2,
+            super::SessionRow::opened(1, super::IdentitySeed(9)),
+            (&super::Values::default(), None),
+            &exclusive_borrowed_source(),
+            None,
+            &context,
+        )
+        .await?;
+    drop(sessions3);
+
+    let sessions4 = table();
+    sessions4.reach(&browser2, &context).await?;
+    let sb = super::session_id(&borrowed_run_id, 1);
+    let borrowed_reopen_err = sessions4
+        .index
+        .session(&sb)
+        .and_then(|open| open.reopen_failed.get().map(|e| e.code().to_owned()));
+    let borrowed_get_err = sessions4
+        .get_cookies(&sb, &context)
+        .await
+        .err()
+        .map(|e| e.code().to_owned());
+    drop(sessions4);
+    let_go(&borrowed_run).await;
+
+    Ok(json!({
+        "s1_locale": s1_locale,
+        "s1_tz": s1_tz,
+        "s1_ua": s1_ua,
+        "s1_json_locale": s1_json.get("source_locale").cloned().unwrap_or(Value::Null),
+        "s1_json_tz": s1_json.get("source_timezone_id").cloned().unwrap_or(Value::Null),
+        "s1_json_ua": s1_json.get("source_user_agent").cloned().unwrap_or(Value::Null),
+        "s2_locale": s2_locale,
+        "s2_tz": s2_tz,
+        "borrowed_reopen_err": borrowed_reopen_err,
+        "borrowed_get_err": borrowed_get_err,
+    }))
+}
+
+#[test]
+fn source_identity_metadata_and_borrowed_local_address_survive_reopen() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.source_identity_and_borrowed_egress_reopen",
+        json!({ "run_id": "source-id-borrowed-egress" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["s1_locale"], json!("ja-JP"), "{reply}");
+    assert_eq!(r["s1_tz"], json!("Asia/Tokyo"), "{reply}");
+    assert_eq!(r["s1_ua"], json!("SavedCustomUA/2.0"), "{reply}");
+    assert_eq!(r["s1_json_locale"], json!("ja-JP"), "{reply}");
+    assert_eq!(r["s1_json_tz"], json!("Asia/Tokyo"), "{reply}");
+    assert_eq!(r["s1_json_ua"], json!("SavedCustomUA/2.0"), "{reply}");
+    assert_eq!(r["s2_locale"], json!("es-ES"), "{reply}");
+    assert_eq!(r["s2_tz"], json!("Europe/Madrid"), "{reply}");
+    assert_eq!(
+        r["borrowed_reopen_err"],
+        json!("local_address_unavailable"),
+        "{reply}"
+    );
+    assert_eq!(
+        r["borrowed_get_err"],
+        json!("local_address_unavailable"),
+        "{reply}"
+    );
+}
+
+fn borrowed_resolved_for(url: &str, exclusive: bool) -> ResolvedSource {
+    ResolvedSource {
+        opened: super::OpenedSource::Borrowed(super::BorrowedTarget {
+            cdp_url: CdpUrl {
+                url: url.to_owned(),
+                headers: BTreeMap::new(),
+                origin: CdpUrlOrigin {
+                    layer: SettingsLayer::Run,
+                    acting_for_model: false,
+                },
+                exclusive,
+            },
+            running_browser_key: None,
+            source_kind: "cdp_url",
+        }),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: None,
+        source_layer: Some(SettingsLayer::Run),
+    }
+}
+
+async fn borrowed_browser_reopen_conflict(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let base_id = params["run_id"].as_str().unwrap();
+    let borrowed_resolved = borrowed_resolved_for;
+    let headless_false_settings = |extra: Value| {
+        let mut settings = json!({ "browser": { "headless": false } });
+        if let (Some(dst), Some(src)) = (settings.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(settings).unwrap(),
+            ..Opening::default()
+        }
+    };
+
+    let shared_url = "ws://127.0.0.1:1/devtools/browser/reopen-shared";
+    let shared_key = format!("cdp_url:{shared_url}");
+    let exclusive_url = "ws://127.0.0.1:1/devtools/browser/reopen-exclusive";
+    let failed_url = "ws://127.0.0.1:1/devtools/browser/reopen-failed-local";
+    let failed_key = format!("cdp_url:{failed_url}");
+
+    // Record sessions on 4 Runs, then reopen them into one shared `Sessions` table.
+    let run1_id = RunId::parse(&format!("{base_id}-r1")).unwrap();
+    let (s1_cfg, _) = context
+        .engine()
+        .settings()
+        .open(headless_false_settings(json!({})))
+        .await
+        .unwrap();
+    let run1 = started_under(&run1_id, &context, Some(s1_cfg)).await?;
+    let browser1 = browser_run(&run1, &context);
+
+    let run2_id = RunId::parse(&format!("{base_id}-r2")).unwrap();
+    let (s2_cfg, _) = context
+        .engine()
+        .settings()
+        .open(headless_false_settings(json!({})))
+        .await
+        .unwrap();
+    let run2 = started_under(&run2_id, &context, Some(s2_cfg)).await?;
+    let browser2 = browser_run(&run2, &context);
+
+    let run3_id = RunId::parse(&format!("{base_id}-r3")).unwrap();
+    let (s3_cfg, _) = context
+        .engine()
+        .settings()
+        .open(headless_false_settings(json!({})))
+        .await
+        .unwrap();
+    let run3 = started_under(&run3_id, &context, Some(s3_cfg)).await?;
+    let browser3 = browser_run(&run3, &context);
+
+    let run4_id = RunId::parse(&format!("{base_id}-r4")).unwrap();
+    let (s4_cfg, _) = context
+        .engine()
+        .settings()
+        .open(headless_false_settings(json!({
+            "egress": { "local_addresses": ["127.0.0.1"] }
+        })))
+        .await
+        .unwrap();
+    let run4 = started_under(&run4_id, &context, Some(s4_cfg)).await?;
+    let browser4 = browser_run(&run4, &context);
+
+    let recorder = table();
+    recorder
+        .record(
+            &browser1,
+            super::SessionRow::opened(1, super::IdentitySeed(11)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(shared_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser2,
+            super::SessionRow::opened(1, super::IdentitySeed(12)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(shared_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser3,
+            super::SessionRow::opened(1, super::IdentitySeed(13)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(exclusive_url, true),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser4,
+            super::SessionRow::opened(1, super::IdentitySeed(14)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(failed_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    drop(recorder);
+
+    let reopened = table();
+    reopened.reach(&browser1, &context).await?;
+    reopened.reach(&browser2, &context).await?;
+    reopened.reach(&browser3, &context).await?;
+    reopened.reach(&browser4, &context).await?;
+
+    let s1 = super::session_id(&run1_id, 1);
+    let s2 = super::session_id(&run2_id, 1);
+    let s3 = super::session_id(&run3_id, 1);
+    let s4 = super::session_id(&run4_id, 1);
+
+    let open1 = reopened.index.session(&s1).expect("s1 reopened");
+    let open2 = reopened.index.session(&s2).expect("s2 reopened");
+    let open3 = reopened.index.session(&s3).expect("s3 reopened");
+    let open4 = reopened.index.session(&s4).expect("s4 reopened");
+
+    let s1_reopen_err = open1.reopen_failed.get().map(|e| e.code().to_owned());
+    let s1_key = open1.borrowed_browser_key.lock().clone();
+    let s1_ext_driver = open1.external_driver.get().is_some();
+
+    let s2_reopen_err = open2.reopen_failed.get().map(|e| e.code().to_owned());
+    let s2_key = open2.borrowed_browser_key.lock().clone();
+    let s2_ext_driver = open2.external_driver.get().is_some();
+    let s2_get_err = reopened
+        .get_cookies(&s2, &context)
+        .await
+        .err()
+        .map(|e| e.code().to_owned());
+
+    let s3_reopen_err = open3.reopen_failed.get().map(|e| e.code().to_owned());
+    let s3_key = open3.borrowed_browser_key.lock().clone();
+    let s3_ext_driver = open3.external_driver.get().is_some();
+
+    let s4_reopen_err = open4.reopen_failed.get().map(|e| e.code().to_owned());
+    let s4_key = open4.borrowed_browser_key.lock().clone();
+    let s4_ext_driver = open4.external_driver.get().is_some();
+
+    let (shared_owner, shared_count, failed_claimed) = {
+        let state = reopened.state.lock().await;
+        let shared = state.borrowed_browsers.get(&shared_key);
+        let owner = shared.map(|(owner, _)| owner.as_str().to_owned());
+        let count = shared.map(|(_, count)| *count);
+        let failed = state.borrowed_browsers.contains_key(&failed_key);
+        (owner, count, failed)
+    };
+
+    drop(open1);
+    drop(open2);
+    drop(open3);
+    drop(open4);
+    drop(reopened);
+    let_go(&run1).await;
+    let_go(&run2).await;
+    let_go(&run3).await;
+    let_go(&run4).await;
+
+    Ok(json!({
+        "s1_reopen_err": s1_reopen_err,
+        "s1_key": s1_key,
+        "s1_ext_driver": s1_ext_driver,
+        "s2_reopen_err": s2_reopen_err,
+        "s2_key": s2_key,
+        "s2_ext_driver": s2_ext_driver,
+        "s2_get_err": s2_get_err,
+        "s3_reopen_err": s3_reopen_err,
+        "s3_key": s3_key,
+        "s3_ext_driver": s3_ext_driver,
+        "s4_reopen_err": s4_reopen_err,
+        "s4_key": s4_key,
+        "s4_ext_driver": s4_ext_driver,
+        "shared_owner": shared_owner,
+        "shared_count": shared_count,
+        "failed_claimed": failed_claimed,
+        "expected_shared_key": shared_key,
+        "expected_r1": run1_id.as_str(),
+    }))
+}
+
+#[test]
+fn borrowed_browser_reopen_enforces_conflict_and_external_driver() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.borrowed_browser_reopen_conflict",
+        json!({ "run_id": "borrowed-reopen-conflict" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["s1_reopen_err"], Value::Null, "{reply}");
+    assert_eq!(r["s1_key"], r["expected_shared_key"], "{reply}");
+    assert_eq!(r["s1_ext_driver"], json!(true), "{reply}");
+
+    assert_eq!(r["s2_reopen_err"], json!("browser_borrowed"), "{reply}");
+    assert_eq!(r["s2_key"], Value::Null, "{reply}");
+    assert_eq!(r["s2_ext_driver"], json!(false), "{reply}");
+    assert_eq!(r["s2_get_err"], json!("browser_borrowed"), "{reply}");
+
+    assert_eq!(r["s3_reopen_err"], Value::Null, "{reply}");
+    assert_eq!(
+        r["s3_key"],
+        json!("cdp_url:ws://127.0.0.1:1/devtools/browser/reopen-exclusive"),
+        "{reply}"
+    );
+    assert_eq!(r["s3_ext_driver"], json!(false), "{reply}");
+
+    assert_eq!(
+        r["s4_reopen_err"],
+        json!("local_address_unavailable"),
+        "{reply}"
+    );
+    assert_eq!(r["s4_key"], Value::Null, "{reply}");
+    assert_eq!(r["s4_ext_driver"], json!(false), "{reply}");
+
+    assert_eq!(r["shared_owner"], r["expected_r1"], "{reply}");
+    assert_eq!(r["shared_count"], json!(1), "{reply}");
+    assert_eq!(r["failed_claimed"], json!(false), "{reply}");
+}
+
+fn start_fake_storage_cdp(default_origin: &'static str) -> CertifiedFakeCdpWs {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    #[derive(Default)]
+    struct FakeStorage {
+        session_origin: BTreeMap<String, String>,
+        origin_storage: BTreeMap<String, Vec<(String, String)>>,
+        cookies: Vec<Value>,
+    }
+
+    let fake_state = Arc::new(crate::sync::Mutex::new(FakeStorage::default()));
+    let hook_state = Arc::clone(&fake_state);
+    CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(
+            move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                let Some(id) = cmd.id else {
+                    return CdpPipeAction::Forward;
+                };
+                match cmd.method.as_str() {
+                    "Page.navigate" => {
+                        let raw_url = cmd
+                            .params
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("about:blank");
+                        let origin = url::Url::parse(raw_url).ok().map_or_else(
+                            || "null".to_owned(),
+                            |parsed| parsed.origin().ascii_serialization(),
+                        );
+                        let host = url::Url::parse(raw_url)
+                            .ok()
+                            .and_then(|parsed| parsed.host_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        if let Some(sid) = cmd.session_id.as_deref() {
+                            hook_state
+                                .lock()
+                                .session_origin
+                                .insert(sid.to_owned(), origin.clone());
+                        }
+                        CdpPipeAction::Respond {
+                            messages: vec![
+                                json!({
+                                    "method": "Page.frameNavigated",
+                                    "sessionId": cmd.session_id,
+                                    "params": {
+                                        "frame": {
+                                            "id": "frame-nav",
+                                            "loaderId": "loader-nav",
+                                            "url": raw_url,
+                                            "domainAndRegistry": host,
+                                            "securityOrigin": origin,
+                                            "mimeType": "text/html",
+                                            "secureContextType": "Secure",
+                                            "crossOriginIsolatedContextType": "NotIsolated",
+                                            "gatedAPIFeatures": []
+                                        },
+                                        "type": "Navigation"
+                                    }
+                                }),
+                                json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": {
+                                        "frameId": "frame-nav",
+                                        "loaderId": "loader-nav"
+                                    }
+                                }),
+                            ],
+                            close_transport: false,
+                        }
+                    }
+                    "Storage.setCookies" => {
+                        if let Some(list) = cmd.params.get("cookies").and_then(Value::as_array) {
+                            let mut guard = hook_state.lock();
+                            for item in list {
+                                let name = item["name"].as_str().unwrap_or_default().to_owned();
+                                let domain =
+                                    item["domain"].as_str().unwrap_or("example.test").to_owned();
+                                let path = item["path"].as_str().unwrap_or("/").to_owned();
+                                guard.cookies.retain(|c| {
+                                    !(c["name"] == name
+                                        && c["domain"] == domain
+                                        && c["path"] == path)
+                                });
+                                guard.cookies.push(json!({
+                                    "name": name,
+                                    "value": item["value"].as_str().unwrap_or_default(),
+                                    "domain": domain,
+                                    "path": path,
+                                    "expires": -1.0,
+                                    "size": 1,
+                                    "httpOnly": false,
+                                    "secure": true,
+                                    "session": true,
+                                    "priority": "Medium",
+                                    "sourceScheme": "Secure",
+                                    "sourcePort": 443,
+                                }));
+                            }
+                        }
+                        CdpPipeAction::Respond {
+                            messages: vec![json!({ "id": id, "result": {} })],
+                            close_transport: false,
+                        }
+                    }
+                    "Storage.getCookies" => {
+                        let cookies = hook_state.lock().cookies.clone();
+                        CdpPipeAction::Respond {
+                            messages: vec![json!({ "id": id, "result": { "cookies": cookies } })],
+                            close_transport: false,
+                        }
+                    }
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd
+                            .params
+                            .get("functionDeclaration")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if decl.contains("localStorage.setItem") {
+                            let mut guard = hook_state.lock();
+                            if let Some(origin) = cmd
+                                .session_id
+                                .as_deref()
+                                .and_then(|sid| guard.session_origin.get(sid))
+                                .cloned()
+                            {
+                                let entry = guard.origin_storage.entry(origin).or_default();
+                                if let Some(items) = cmd
+                                    .params
+                                    .get("arguments")
+                                    .and_then(Value::as_array)
+                                    .and_then(|args| args.first())
+                                    .and_then(|arg| arg.get("value"))
+                                    .and_then(Value::as_array)
+                                {
+                                    for pair in items {
+                                        if let Some(arr) = pair.as_array()
+                                            && arr.len() == 2
+                                            && let (Some(k), Some(v)) =
+                                                (arr[0].as_str(), arr[1].as_str())
+                                        {
+                                            entry.retain(|(existing, _)| existing != k);
+                                            entry.push((k.to_owned(), v.to_owned()));
+                                        }
+                                    }
+                                }
+                            }
+                            return CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": { "result": { "type": "boolean", "value": true } }
+                                })],
+                                close_transport: false,
+                            };
+                        }
+                        if decl.contains("const encoded = Boolean(payload") {
+                            return CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": { "result": { "type": "boolean", "value": true } }
+                                })],
+                                close_transport: false,
+                            };
+                        }
+                        if decl.contains("localStorageItems") {
+                            let guard = hook_state.lock();
+                            let items = cmd
+                                .session_id
+                                .as_deref()
+                                .and_then(|sid| guard.session_origin.get(sid))
+                                .and_then(|origin| guard.origin_storage.get(origin))
+                                .cloned()
+                                .unwrap_or_default();
+                            return CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": {
+                                        "result": {
+                                            "type": "object",
+                                            "value": { "localStorage": items, "indexedDB": [] }
+                                        }
+                                    }
+                                })],
+                                close_transport: false,
+                            };
+                        }
+                        if decl.contains("localStorage") {
+                            let guard = hook_state.lock();
+                            let origin = cmd
+                                .session_id
+                                .as_deref()
+                                .and_then(|sid| guard.session_origin.get(sid))
+                                .cloned()
+                                .unwrap_or_else(|| default_origin.to_owned());
+                            let items = guard
+                                .origin_storage
+                                .get(&origin)
+                                .cloned()
+                                .unwrap_or_else(|| vec![("other_k".to_owned(), "stay".to_owned())]);
+                            return CdpPipeAction::Respond {
+                                messages: vec![json!({
+                                    "id": id,
+                                    "sessionId": cmd.session_id,
+                                    "result": {
+                                        "result": {
+                                            "type": "object",
+                                            "value": { "origin": origin, "items": items }
+                                        }
+                                    }
+                                })],
+                                close_transport: false,
+                            };
+                        }
+                        CdpPipeAction::Forward
+                    }
+                    _ => CdpPipeAction::Forward,
+                }
+            },
+        ),
+    )
+    .expect("CertifiedFakeCdpWs starts")
+}
+
+async fn reimport_source_off_origin_survives_resume(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::session::NewSessionParams;
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let state_file1 = params["state_file1"].as_str().unwrap().to_owned();
+    let state_file2 = params["state_file2"].as_str().unwrap().to_owned();
+
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let fake = start_fake_storage_cdp("https://other1.example");
+
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let sessions1 = Sessions::new(
+        (Vec::new(), launcher.clone()),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions1.reach(&browser, &context).await?;
+
+    // Session 1: opened from state_file1 with an open page on `https://other1.example`.
+    let opened1 = sessions1
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: Some(Some(SessionSource::StateFile {
+                    path: state_file1.clone(),
+                    format: None,
+                    key: None,
+                    domains: None,
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let _p1 = sessions1
+        .new_page(
+            &opened1.session_id,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+
+    // Session 2: opened from state_file2 with ZERO open pages (exercises Seat::restore_carried origins.seed).
+    let opened2 = sessions1
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: Some(Some(SessionSource::StateFile {
+                    path: state_file2.clone(),
+                    format: None,
+                    key: None,
+                    domains: None,
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+
+    // Update both state files on disk with updated + newly added off-origin storage.
+    std::fs::write(
+        &state_file1,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid",
+                "value": "v2",
+                "domain": "app1.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [
+                {
+                    "origin": "https://app1.example",
+                    "localStorage": [{ "name": "tok", "value": "v2" }],
+                    "indexedDB": [{ "name": "db_reimported", "version": 1, "stores": [] }]
+                },
+                {
+                    "origin": "https://billing1.example",
+                    "localStorage": [{ "name": "plan", "value": "pro" }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &state_file2,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid2",
+                "value": "v3",
+                "domain": "app2.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [
+                {
+                    "origin": "https://app2.example",
+                    "localStorage": [{ "name": "tok2", "value": "v3" }]
+                },
+                {
+                    "origin": "https://billing2.example",
+                    "localStorage": [{ "name": "tier", "value": "enterprise" }]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let r1 = sessions1
+        .reimport_source(&opened1.session_id, &context)
+        .await?;
+    let r2 = sessions1
+        .reimport_source(&opened2.session_id, &context)
+        .await?;
+    drop(sessions1);
+
+    // Simulate `run.resume`: reopen both Sessions into a fresh `Sessions` table.
+    let sessions2 = Sessions::new(
+        (Vec::new(), launcher),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions2.reach(&browser, &context).await?;
+    let reopened1 = sessions2
+        .index
+        .session(&opened1.session_id)
+        .expect("s1 reopened");
+    let reopened2 = sessions2
+        .index
+        .session(&opened2.session_id)
+        .expect("s2 reopened");
+    let s1_durable = reopened1.saved_state.lock().await.last_durable.clone();
+    let s2_durable = reopened2.saved_state.lock().await.last_durable.clone();
+
+    let s1_storage = s1_durable.storage_map();
+    let s1_json: Value = serde_json::from_slice(&s1_durable.to_bytes().unwrap()).unwrap();
+    let s1_idb_origins: Vec<String> = s1_json["indexed_db"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_array()?.first()?.as_str().map(str::to_owned))
+        .collect();
+    let s2_storage = s2_durable.storage_map();
+
+    drop(reopened1);
+    drop(reopened2);
+    drop(sessions2);
+    let_go(&run).await;
+    fake.shutdown();
+
+    Ok(json!({
+        "reimported1": r1,
+        "reimported2": r2,
+        "s1_app": s1_storage.get("https://app1.example"),
+        "s1_billing": s1_storage.get("https://billing1.example"),
+        "s1_other": s1_storage.get("https://other1.example"),
+        "s1_idb_origins": s1_idb_origins,
+        "s2_app": s2_storage.get("https://app2.example"),
+        "s2_billing": s2_storage.get("https://billing2.example"),
+    }))
+}
+
+#[test]
+fn reimport_source_preserves_off_origin_storage_across_resume() {
+    let env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_file1 = dir.path().join("state1.json");
+    let state_file2 = dir.path().join("state2.json");
+    std::fs::write(
+        &state_file1,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid",
+                "value": "v1",
+                "domain": "app1.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [{
+                "origin": "https://app1.example",
+                "localStorage": [{ "name": "tok", "value": "v1" }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &state_file2,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid2",
+                "value": "v1",
+                "domain": "app2.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [{
+                "origin": "https://app2.example",
+                "localStorage": [{ "name": "tok2", "value": "v1" }]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let reply = call_live(
+        &env,
+        "test.reimport_source_off_origin_survives_resume",
+        json!({
+            "run_id": "reimport-off-origin",
+            "state_file1": state_file1.display().to_string(),
+            "state_file2": state_file2.display().to_string(),
+        }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["reimported1"], json!(true), "{reply}");
+    assert_eq!(r["reimported2"], json!(true), "{reply}");
+    assert_eq!(r["s1_app"], json!([["tok", "v2"]]), "{reply}");
+    assert_eq!(r["s1_billing"], json!([["plan", "pro"]]), "{reply}");
+    assert_eq!(r["s1_other"], json!([["other_k", "stay"]]), "{reply}");
+    assert_eq!(
+        r["s1_idb_origins"],
+        json!(["https://app1.example"]),
+        "{reply}"
+    );
+    assert_eq!(r["s2_app"], json!([["tok2", "v3"]]), "{reply}");
+    assert_eq!(r["s2_billing"], json!([["tier", "enterprise"]]), "{reply}");
+}
+
 /// A Session with `egress.local_addresses` behind an `https://` proxy opens
 /// cleanly without raising `local_address_unavailable`, because the egress
 /// relay chains `https://` upstream proxies inside TLS (ADR 0044, #3753).
@@ -3193,4 +4806,894 @@ fn a_session_with_local_addresses_behind_an_https_proxy_opens() {
         "{opened}"
     );
     assert_eq!(finished["error"], Value::Null, "{finished}");
+}
+
+async fn read_effect_journal_rows(
+    run: &RunParts,
+) -> Result<Vec<(String, String, Option<String>)>, CallError> {
+    let rows = run
+        .state
+        .read(|connection| {
+            let mut stmt = connection
+                .prepare("SELECT key, state, first_command FROM effect_journal ORDER BY entry")?;
+            let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()
+        })
+        .await
+        .expect("read effect_journal");
+    Ok(rows)
+}
+
+async fn borrowed_reopen_reject_effect_journal(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    let run1_id = RunId::parse(params["run1_id"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2_id"].as_str().unwrap()).unwrap();
+    let run1 = context
+        .runs()
+        .live(run1_id.clone())
+        .await
+        .expect("run1 live");
+    let run2 = context
+        .runs()
+        .live(run2_id.clone())
+        .await
+        .expect("run2 live");
+    let browser1 = browser_run(&run1, &context);
+    let browser2 = browser_run(&run2, &context);
+
+    let shared_url = "ws://127.0.0.1:1/devtools/browser/reopen-effect-shared";
+    let borrowed_resolved = || borrowed_resolved_for(shared_url, false);
+
+    let recorder = table();
+    recorder
+        .record(
+            &browser1,
+            super::SessionRow::opened(1, super::IdentitySeed(21)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser2,
+            super::SessionRow::opened(1, super::IdentitySeed(22)),
+            (&super::Values::default(), None),
+            &borrowed_resolved(),
+            None,
+            &context,
+        )
+        .await?;
+    drop(recorder);
+
+    let reopened = table();
+    reopened.reach(&browser1, &context).await?;
+    reopened.reach(&browser2, &context).await?;
+
+    let s2 = super::session_id(&run2_id, 1);
+    let s2_reopen_err = reopened
+        .index
+        .session(&s2)
+        .and_then(|open| open.reopen_failed.get().map(|e| e.code().to_owned()));
+
+    let r1_effects = read_effect_journal_rows(&run1).await?;
+    let r2_effects = read_effect_journal_rows(&run2).await?;
+    drop(reopened);
+
+    Ok(json!({
+        "s2_reopen_err": s2_reopen_err,
+        "r1_effects": r1_effects,
+        "r2_effects": r2_effects,
+    }))
+}
+
+#[test]
+fn borrowed_browser_reopen_rejection_does_not_mark_open_effects_sent() {
+    let env = TestEnv::new();
+    let [start1, start2, eff1, eff2, checked, fin1, fin2] = calls(
+        &env,
+        [
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-reopen-eff-r1",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-reopen-eff-r2",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "effect.open",
+                json!({ "run_id": "borrowed-reopen-eff-r1", "key": "e1" }),
+            ),
+            (
+                "effect.open",
+                json!({ "run_id": "borrowed-reopen-eff-r2", "key": "e2" }),
+            ),
+            (
+                "test.borrowed_reopen_reject_effect_journal",
+                json!({
+                    "run1_id": "borrowed-reopen-eff-r1",
+                    "run2_id": "borrowed-reopen-eff-r2",
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "borrowed-reopen-eff-r1" })),
+            ("run.finish", json!({ "run_id": "borrowed-reopen-eff-r2" })),
+        ],
+    );
+    assert_eq!(start1["error"], Value::Null, "{start1}");
+    assert_eq!(start2["error"], Value::Null, "{start2}");
+    assert_eq!(eff1["result"]["answer"], json!("perform"), "{eff1}");
+    assert_eq!(eff2["result"]["answer"], json!("perform"), "{eff2}");
+    assert_eq!(checked["error"], Value::Null, "{checked}");
+    assert_eq!(fin1["error"], Value::Null, "{fin1}");
+    assert_eq!(fin2["error"], Value::Null, "{fin2}");
+
+    let r = &checked["result"];
+    assert_eq!(r["s2_reopen_err"], json!("browser_borrowed"), "{checked}");
+    assert_eq!(
+        r["r1_effects"],
+        json!([["e1", "sent", "borrowed_browser"]]),
+        "{checked}"
+    );
+    assert_eq!(r["r2_effects"], json!([["e2", "open", null]]), "{checked}");
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test serves loopback /json/version HTTP discovery for CertifiedFakeCdpWs (ADR 0060)"
+)]
+async fn serve_http_discovery(
+    listener: tokio::net::TcpListener,
+    ws_url: String,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    use tokio::io::AsyncReadExt as _;
+    loop {
+        let stream = tokio::select! {
+            () = stop.cancelled() => return,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(_) => return,
+            }
+        };
+        let ws_url = ws_url.clone();
+        tokio::spawn(async move {
+            let mut stream = stream;
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let body = json!({
+                "Browser": "Chrome/130.0.0.0",
+                "Protocol-Version": "1.3",
+                "webSocketDebuggerUrl": ws_url,
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test binds loopback /json/version HTTP discovery listener (ADR 0060)"
+)]
+async fn borrowed_http_discovery_reopen_ops(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::storage::NewCookie;
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    let run1_id = RunId::parse(params["run1_id"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2_id"].as_str().unwrap()).unwrap();
+    let run3_id = RunId::parse(params["run3_id"].as_str().unwrap()).unwrap();
+    let run1 = context
+        .runs()
+        .live(run1_id.clone())
+        .await
+        .expect("run1 live");
+    let run2 = context
+        .runs()
+        .live(run2_id.clone())
+        .await
+        .expect("run2 live");
+    let run3 = context
+        .runs()
+        .live(run3_id.clone())
+        .await
+        .expect("run3 live");
+    let browser1 = browser_run(&run1, &context);
+    let browser2 = browser_run(&run2, &context);
+    let browser3 = browser_run(&run3, &context);
+
+    let touched_methods = Arc::new(crate::sync::Mutex::new(Vec::<String>::new()));
+    let hook_methods = Arc::clone(&touched_methods);
+    let fake_conflict = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(
+            move |cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+                if matches!(
+                    cmd.method.as_str(),
+                    "Storage.getCookies"
+                        | "Storage.setCookies"
+                        | "Storage.clearCookies"
+                        | "Network.deleteCookies"
+                        | "Target.createTarget"
+                ) {
+                    hook_methods.lock().push(cmd.method.clone());
+                }
+                CdpPipeAction::Forward
+            },
+        ),
+    )
+    .expect("CertifiedFakeCdpWs conflict starts");
+
+    let fake_free = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(|cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+            if let Some(id) = cmd.id
+                && cmd.method == "Storage.getCookies"
+            {
+                return CdpPipeAction::Respond {
+                    messages: vec![json!({ "id": id, "result": { "cookies": [] } })],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    )
+    .expect("CertifiedFakeCdpWs free starts");
+
+    let stop = tokio_util::sync::CancellationToken::new();
+    let listener_conflict = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind conflict discovery listener");
+    let http_conflict_url = format!("http://{}", listener_conflict.local_addr().unwrap());
+    let discovery_conflict = tokio::spawn(serve_http_discovery(
+        listener_conflict,
+        fake_conflict.url().to_owned(),
+        stop.clone(),
+    ));
+
+    let listener_free = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind free discovery listener");
+    let http_free_url = format!("http://{}", listener_free.local_addr().unwrap());
+    let discovery_free = tokio::spawn(serve_http_discovery(
+        listener_free,
+        fake_free.url().to_owned(),
+        stop.clone(),
+    ));
+
+    let make_resolved = |url: &str| borrowed_resolved_for(url, false);
+
+    let recorder = table();
+    recorder
+        .record(
+            &browser1,
+            super::SessionRow::opened(1, super::IdentitySeed(31)),
+            (&super::Values::default(), None),
+            &make_resolved(fake_conflict.url()),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser2,
+            super::SessionRow::opened(1, super::IdentitySeed(32)),
+            (&super::Values::default(), None),
+            &make_resolved(&http_conflict_url),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser3,
+            super::SessionRow::opened(1, super::IdentitySeed(33)),
+            (&super::Values::default(), None),
+            &make_resolved(&http_free_url),
+            None,
+            &context,
+        )
+        .await?;
+    drop(recorder);
+
+    let reopened = table();
+    reopened.reach(&browser1, &context).await?;
+    reopened.reach(&browser2, &context).await?;
+    reopened.reach(&browser3, &context).await?;
+
+    let s2 = super::session_id(&run2_id, 1);
+    let s3 = super::session_id(&run3_id, 1);
+
+    let r2_effects_before = read_effect_journal_rows(&run2).await?;
+    let r3_effects_before = read_effect_journal_rows(&run3).await?;
+
+    let s2_get_err = reopened
+        .get_cookies(&s2, &context)
+        .await
+        .err()
+        .map(|e| e.code().to_owned());
+    let s2_add_err = reopened
+        .add_cookies(
+            &s2,
+            vec![NewCookie {
+                name: "x".to_owned(),
+                value: "1".to_owned(),
+                url: None,
+                domain: Some("example.test".to_owned()),
+                path: Some("/".to_owned()),
+                expires: None,
+                http_only: None,
+                secure: None,
+                same_site: None,
+            }],
+            &context,
+        )
+        .await
+        .err()
+        .map(|e| e.code().to_owned());
+    let s2_clear_err = reopened
+        .clear_cookies(&s2, true, |_| true, &context)
+        .await
+        .err()
+        .map(|e| e.code().to_owned());
+    let s2_page_err = reopened
+        .new_page(
+            &s2,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await
+        .err()
+        .map(|e| e.code().to_owned());
+    let s2_reopen_failed_after = reopened
+        .index
+        .session(&s2)
+        .and_then(|open| open.reopen_failed.get().map(|e| e.code().to_owned()));
+    let r2_effects_after = read_effect_journal_rows(&run2).await?;
+    let conflict_touched = touched_methods.lock().clone();
+
+    let s3_get_ok = reopened.get_cookies(&s3, &context).await.is_ok();
+    let r3_effects_after = read_effect_journal_rows(&run3).await?;
+
+    drop(reopened);
+    stop.cancel();
+    let _ = discovery_conflict.await;
+    let _ = discovery_free.await;
+    fake_conflict.shutdown();
+    fake_free.shutdown();
+
+    Ok(json!({
+        "r2_effects_before": r2_effects_before,
+        "r2_effects_after": r2_effects_after,
+        "s2_get_err": s2_get_err,
+        "s2_add_err": s2_add_err,
+        "s2_clear_err": s2_clear_err,
+        "s2_page_err": s2_page_err,
+        "s2_reopen_failed_after": s2_reopen_failed_after,
+        "conflict_touched": conflict_touched,
+        "r3_effects_before": r3_effects_before,
+        "s3_get_ok": s3_get_ok,
+        "r3_effects_after": r3_effects_after,
+    }))
+}
+
+#[test]
+fn borrowed_http_discovery_reopen_claims_on_cookie_ops_and_locks_out_on_conflict() {
+    let env = TestEnv::new();
+    let [
+        start1,
+        start2,
+        start3,
+        eff2,
+        eff3,
+        checked,
+        fin1,
+        fin2,
+        fin3,
+    ] = calls_on(
+        &env,
+        [
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-http-disc-r1",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-http-disc-r2",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-http-disc-r3",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "effect.open",
+                json!({ "run_id": "borrowed-http-disc-r2", "key": "e2" }),
+            ),
+            (
+                "effect.open",
+                json!({ "run_id": "borrowed-http-disc-r3", "key": "e3" }),
+            ),
+            (
+                "test.borrowed_http_discovery_reopen_ops",
+                json!({
+                    "run1_id": "borrowed-http-disc-r1",
+                    "run2_id": "borrowed-http-disc-r2",
+                    "run3_id": "borrowed-http-disc-r3",
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "borrowed-http-disc-r1" })),
+            ("run.finish", json!({ "run_id": "borrowed-http-disc-r2" })),
+            ("run.finish", json!({ "run_id": "borrowed-http-disc-r3" })),
+        ],
+        false,
+    );
+    assert_eq!(start1["error"], Value::Null, "{start1}");
+    assert_eq!(start2["error"], Value::Null, "{start2}");
+    assert_eq!(start3["error"], Value::Null, "{start3}");
+    assert_eq!(eff2["result"]["answer"], json!("perform"), "{eff2}");
+    assert_eq!(eff3["result"]["answer"], json!("perform"), "{eff3}");
+    assert_eq!(checked["error"], Value::Null, "{checked}");
+    assert_eq!(fin1["error"], Value::Null, "{fin1}");
+    assert_eq!(fin2["error"], Value::Null, "{fin2}");
+    assert_eq!(fin3["error"], Value::Null, "{fin3}");
+
+    let r = &checked["result"];
+    assert_eq!(
+        r["r2_effects_before"],
+        json!([["e2", "open", null]]),
+        "{checked}"
+    );
+    assert_eq!(r["s2_get_err"], json!("browser_borrowed"), "{checked}");
+    assert_eq!(r["s2_add_err"], json!("browser_borrowed"), "{checked}");
+    assert_eq!(r["s2_clear_err"], json!("browser_borrowed"), "{checked}");
+    assert_eq!(r["s2_page_err"], json!("browser_borrowed"), "{checked}");
+    assert_eq!(
+        r["s2_reopen_failed_after"],
+        json!("browser_borrowed"),
+        "{checked}"
+    );
+    assert_eq!(r["conflict_touched"], json!([]), "{checked}");
+    assert_eq!(
+        r["r2_effects_after"],
+        json!([["e2", "open", null]]),
+        "{checked}"
+    );
+
+    assert_eq!(
+        r["r3_effects_before"],
+        json!([["e3", "open", null]]),
+        "{checked}"
+    );
+    assert_eq!(r["s3_get_ok"], json!(true), "{checked}");
+    assert_eq!(
+        r["r3_effects_after"],
+        json!([["e3", "sent", "borrowed_browser"]]),
+        "{checked}"
+    );
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test binds loopback /json/version HTTP discovery listener (ADR 0060)"
+)]
+async fn borrowed_http_discovery_reopen_concurrent_race(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_test_support::{CdpPipeAction, RecordedCdpCommand};
+
+    let run1_id = RunId::parse(params["run1_id"].as_str().unwrap()).unwrap();
+    let run2_id = RunId::parse(params["run2_id"].as_str().unwrap()).unwrap();
+    let run3_id = RunId::parse(params["run3_id"].as_str().unwrap()).unwrap();
+    let run1 = context
+        .runs()
+        .live(run1_id.clone())
+        .await
+        .expect("run1 live");
+    let run2 = context
+        .runs()
+        .live(run2_id.clone())
+        .await
+        .expect("run2 live");
+    let run3 = context
+        .runs()
+        .live(run3_id.clone())
+        .await
+        .expect("run3 live");
+    let (browser1, browser2, browser3) = (
+        browser_run(&run1, &context),
+        browser_run(&run2, &context),
+        browser_run(&run3, &context),
+    );
+    let fake = CertifiedFakeCdpWs::start_with_hook(
+        CertifiedFakeCdp::new(),
+        Box::new(|cmd: &RecordedCdpCommand, _fake: &mut CertifiedFakeCdp| {
+            if let Some(id) = cmd.id
+                && cmd.method == "Storage.getCookies"
+            {
+                return CdpPipeAction::Respond {
+                    messages: vec![json!({ "id": id, "result": { "cookies": [] } })],
+                    close_transport: false,
+                };
+            }
+            CdpPipeAction::Forward
+        }),
+    )
+    .expect("CertifiedFakeCdpWs starts");
+    let stop = tokio_util::sync::CancellationToken::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind discovery listener");
+    let http_url = format!("http://{}", listener.local_addr().unwrap());
+    let discovery = tokio::spawn(serve_http_discovery(
+        listener,
+        fake.url().to_owned(),
+        stop.clone(),
+    ));
+    let recorder = table();
+    recorder
+        .record(
+            &browser1,
+            super::SessionRow::opened(1, super::IdentitySeed(41)),
+            (&super::Values::default(), None),
+            &borrowed_resolved_for(fake.url(), false),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser2,
+            super::SessionRow::opened(1, super::IdentitySeed(42)),
+            (&super::Values::default(), None),
+            &borrowed_resolved_for(&http_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    recorder
+        .record(
+            &browser3,
+            super::SessionRow::opened(1, super::IdentitySeed(43)),
+            (&super::Values::default(), None),
+            &borrowed_resolved_for(&http_url, false),
+            None,
+            &context,
+        )
+        .await?;
+    drop(recorder);
+    let reopened = table();
+    reopened.reach(&browser1, &context).await?;
+    reopened.reach(&browser2, &context).await?;
+    reopened.reach(&browser3, &context).await?;
+    let s1 = super::session_id(&run1_id, 1);
+    let s2 = super::session_id(&run2_id, 1);
+    let s3 = super::session_id(&run3_id, 1);
+    let s2_open = reopened.index.session(&s2).expect("s2 indexed");
+    // Open the seat before holding `state` so I/O is finished and the
+    // current_thread FIFO ordering across `t1`, `releaser`, and `t2` is exact.
+    s2_open.seat.open().await.expect("seat open");
+    let state_guard = reopened.state.lock().await;
+    let (r_t1, ctx_t1, s2_t1) = (reopened.clone(), context.clone(), s2.clone());
+    let t1 = tokio::spawn(async move { r_t1.get_cookies(&s2_t1, &ctx_t1).await });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let (r_rel, s1_rel, run1_rel) = (reopened.clone(), s1.clone(), run1_id.clone());
+    let releaser = tokio::spawn(async move {
+        let mut st = r_rel.state.lock().await;
+        if let Some(open1) = r_rel.index.session(&s1_rel)
+            && let Some(key) = open1.take_borrowed_browser_key()
+        {
+            st.release_borrowed_browser(&run1_rel, &key);
+        }
+    });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let (r_t2, ctx_t2, s2_t2) = (reopened.clone(), context.clone(), s2.clone());
+    let t2 = tokio::spawn(async move { r_t2.get_cookies(&s2_t2, &ctx_t2).await });
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    drop(state_guard);
+    let (res1, _, res2) = tokio::join!(t1, releaser, t2);
+    let t1_err = res1.unwrap().err().map(|e| e.code().to_owned());
+    let t2_err = res2.unwrap().err().map(|e| e.code().to_owned());
+    let s2_reopen_failed = s2_open.reopen_failed.get().map(|e| e.code().to_owned());
+    let s2_has_key = s2_open.borrowed_browser_key.lock().is_some();
+    let s2_has_ext_driver = s2_open.external_driver.initialized();
+    let r2_effects_after = read_effect_journal_rows(&run2).await?;
+    let s3_get_ok = reopened.get_cookies(&s3, &context).await.is_ok();
+    drop(reopened);
+    stop.cancel();
+    let _ = discovery.await;
+    fake.shutdown();
+    Ok(json!({
+        "t1_err": t1_err,
+        "t2_err": t2_err,
+        "s2_reopen_failed": s2_reopen_failed,
+        "s2_has_key": s2_has_key,
+        "s2_has_ext_driver": s2_has_ext_driver,
+        "r2_effects_after": r2_effects_after,
+        "s3_get_ok": s3_get_ok,
+    }))
+}
+
+#[test]
+fn borrowed_http_discovery_reopen_concurrent_ops_do_not_leak_claim_or_effects() {
+    let env = TestEnv::new();
+    let [start1, start2, start3, eff2, checked, fin1, fin2, fin3] = calls_on(
+        &env,
+        [
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-http-race-r1",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-http-race-r2",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "run.start",
+                json!({
+                    "run_id": "borrowed-http-race-r3",
+                    "settings": { "browser": { "headless": false } },
+                }),
+            ),
+            (
+                "effect.open",
+                json!({ "run_id": "borrowed-http-race-r2", "key": "e2" }),
+            ),
+            (
+                "test.borrowed_http_discovery_reopen_concurrent_race",
+                json!({
+                    "run1_id": "borrowed-http-race-r1",
+                    "run2_id": "borrowed-http-race-r2",
+                    "run3_id": "borrowed-http-race-r3",
+                }),
+            ),
+            ("run.finish", json!({ "run_id": "borrowed-http-race-r1" })),
+            ("run.finish", json!({ "run_id": "borrowed-http-race-r2" })),
+            ("run.finish", json!({ "run_id": "borrowed-http-race-r3" })),
+        ],
+        false,
+    );
+    assert_eq!(start1["error"], Value::Null, "{start1}");
+    assert_eq!(start2["error"], Value::Null, "{start2}");
+    assert_eq!(start3["error"], Value::Null, "{start3}");
+    assert_eq!(eff2["result"]["answer"], json!("perform"), "{eff2}");
+    assert_eq!(checked["error"], Value::Null, "{checked}");
+    assert_eq!(fin1["error"], Value::Null, "{fin1}");
+    assert_eq!(fin2["error"], Value::Null, "{fin2}");
+    assert_eq!(fin3["error"], Value::Null, "{fin3}");
+
+    let r = &checked["result"];
+    assert_eq!(r["t1_err"], json!("browser_borrowed"), "{checked}");
+    assert_eq!(r["t2_err"], json!("browser_borrowed"), "{checked}");
+    assert_eq!(
+        r["s2_reopen_failed"],
+        json!("browser_borrowed"),
+        "{checked}"
+    );
+    assert_eq!(r["s2_has_key"], json!(false), "{checked}");
+    assert_eq!(r["s2_has_ext_driver"], json!(false), "{checked}");
+    assert_eq!(
+        r["r2_effects_after"],
+        json!([["e2", "open", null]]),
+        "{checked}"
+    );
+    assert_eq!(r["s3_get_ok"], json!(true), "{checked}");
+}
+
+async fn reimport_source_additive_merge(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::page::session::NewSessionParams;
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let state_file = params["state_file"].as_str().unwrap().to_owned();
+
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let fake = start_fake_storage_cdp("https://other.example");
+
+    let launcher = Launcher::cdp_endpoint(fake.url(), None);
+    let sessions1 = Sessions::new(
+        (Vec::new(), launcher.clone()),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions1.reach(&browser, &context).await?;
+
+    let opened = sessions1
+        .new_session(
+            NewSessionParams {
+                run_id: run_id.clone(),
+                source: Some(Some(SessionSource::StateFile {
+                    path: state_file.clone(),
+                    format: None,
+                    key: None,
+                    domains: None,
+                })),
+                settings: Map::new(),
+            },
+            &context,
+        )
+        .await?;
+    let _page_on_b = sessions1
+        .new_page(
+            &opened.session_id,
+            &Map::new(),
+            &HeldPlace::default(),
+            super::PageOpening::own(None),
+            &context,
+        )
+        .await?;
+
+    // Re-import only updates `tok` and adds `role` on off-origin A, omitting
+    // pre-existing key `prefs` (which `WRITE_STORAGE` preserves via `setItem`).
+    std::fs::write(
+        &state_file,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid",
+                "value": "v2",
+                "domain": "app.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [{
+                "origin": "https://app.example",
+                "localStorage": [
+                    { "name": "tok", "value": "v2" },
+                    { "name": "role", "value": "admin" }
+                ]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let reimported = sessions1
+        .reimport_source(&opened.session_id, &context)
+        .await?;
+    drop(sessions1);
+
+    let sessions2 = Sessions::new(
+        (Vec::new(), launcher),
+        Interception::default(),
+        Dialogs::default(),
+        Approvals::default(),
+        Arc::new(ProgramPages),
+    );
+    sessions2.reach(&browser, &context).await?;
+    let reopened = sessions2
+        .index
+        .session(&opened.session_id)
+        .expect("reopened");
+    let durable_map = reopened.saved_state.lock().await.last_durable.storage_map();
+    let latest_map = reopened
+        .saved_state
+        .lock()
+        .await
+        .latest_observation
+        .storage_map();
+
+    drop(reopened);
+    drop(sessions2);
+    let_go(&run).await;
+    fake.shutdown();
+
+    Ok(json!({
+        "reimported": reimported,
+        "durable_app": durable_map.get("https://app.example"),
+        "latest_app": latest_map.get("https://app.example"),
+        "durable_other": durable_map.get("https://other.example"),
+    }))
+}
+
+#[test]
+fn reimport_source_merges_off_origin_storage_additively_by_key() {
+    let env = TestEnv::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_file = dir.path().join("state.json");
+    std::fs::write(
+        &state_file,
+        serde_json::to_vec(&json!({
+            "cookies": [{
+                "name": "sid",
+                "value": "v1",
+                "domain": "app.example",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": true,
+                "sameSite": "Lax"
+            }],
+            "origins": [{
+                "origin": "https://app.example",
+                "localStorage": [
+                    { "name": "tok", "value": "v1" },
+                    { "name": "prefs", "value": "dark" }
+                ]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let reply = call_live(
+        &env,
+        "test.reimport_source_additive_merge",
+        json!({
+            "run_id": "reimport-additive-merge",
+            "state_file": state_file.display().to_string(),
+        }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["reimported"], json!(true), "{reply}");
+    assert_eq!(
+        r["durable_app"],
+        json!([["tok", "v2"], ["prefs", "dark"], ["role", "admin"]]),
+        "{reply}"
+    );
+    assert_eq!(
+        r["latest_app"],
+        json!([["tok", "v2"], ["prefs", "dark"], ["role", "admin"]]),
+        "{reply}"
+    );
+    assert_eq!(r["durable_other"], json!([["other_k", "stay"]]), "{reply}");
 }

@@ -370,7 +370,6 @@ impl Pages {
         if judged.is_err() || block.is_some() {
             recovery::flush_deferred_provenance(&page.run, page_id, Some(&retry_loader)).await;
         }
-        judged?;
         if let Some(block) = block {
             let received = self
                 .events(page_id)?
@@ -378,6 +377,7 @@ impl Pages {
                 .unwrap_or_else(|| page.clock.wall());
             return Err(blocked(block, &response, received));
         }
+        judged?;
         Ok((
             Navigated {
                 response: Some(response),

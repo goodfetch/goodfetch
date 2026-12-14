@@ -328,6 +328,124 @@ pub const SESSION_NOT_SAVABLE: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
+/// The persistence stage at which capturing, checking consent scope, sealing,
+/// or writing Session state failed (ADRs 0048, 0092 and 0142).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionPersistenceStage {
+    /// Capturing live cookies or storage from the browser failed or timed out.
+    Capture,
+    /// Consent-scope capture timed out or consent-scope evidence was lost across
+    /// restart, so saving would risk persisting unapproved consent state.
+    ConsentScope,
+    /// Encoding, key retrieval, or sealing the state payload failed.
+    Encryption,
+    /// Writing sealed Session state or a Saved identity to storage failed.
+    Storage,
+}
+
+impl SessionPersistenceStage {
+    /// Its `snake_case` wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Capture => "capture",
+            Self::ConsentScope => "consent_scope",
+            Self::Encryption => "encryption",
+            Self::Storage => "storage",
+        }
+    }
+}
+
+/// What `session_persistence_failed` details (ADRs 0048, 0092 and 0142).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionPersistenceFailedDetails {
+    /// The Session whose state could not be confirmed durable.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: SessionId,
+    /// The operation whose post-action or explicit persistence failed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub operation: String,
+    /// The stage at which persistence failed or was withheld.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub stage: SessionPersistenceStage,
+    /// Whether input or a site-reaching action had already been dispatched
+    /// before persistence failed (`true` precludes automatic retry).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub input_dispatched: bool,
+    /// Whether recovery of the updated Session state is confirmed (`false`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recovery_confirmed: bool,
+    /// The previous usable Saved identity retained intact when an explicit save
+    /// failed or was withheld, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub saved_identity_retained: Option<String>,
+    /// Suggested next step without repeating dispatched input.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
+/// `session_persistence_failed`.
+pub const SESSION_PERSISTENCE_FAILED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "session_persistence_failed",
+    description: "Session state could not be captured, verified against consent scope, sealed, or written after an action or explicit save (ADRs 0048, 0092 and 0142). Recovery is unconfirmed; when input was already dispatched, do not automatically repeat the action.",
+    group: ErrorGroup::Unavailable,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Non-sensitive summary of a Session state snapshot (last durable state or
+/// latest browser observation) for Run/recovery reports and Provenance traces
+/// (ADR 0092). Never carries raw cookie or storage values.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionStateSummary {
+    /// Number of cookies in this snapshot.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub cookie_count: u64,
+    /// Number of origins with storage in this snapshot.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub origin_count: u64,
+    /// Registrable domains present in this snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub domains: Vec<String>,
+}
+
+/// Per-Session unconfirmed recovery entry emitted in a Run's recovery report,
+/// keeping the last durable state distinct from the latest browser observation
+/// (ADRs 0048, 0092 and 0142).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionRecoveryReport {
+    /// The Session whose recovery state is unconfirmed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: SessionId,
+    /// Whether recovery of the latest state is confirmed (`false` on
+    /// persistence failure or withheld save).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recovery_confirmed: bool,
+    /// The persistence stage where failure or withholding occurred.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub stage: SessionPersistenceStage,
+    /// The operation whose persistence failed or was withheld.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub operation: String,
+    /// Whether input or a site action had already been dispatched.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub input_dispatched: bool,
+    /// Last state confirmed written to durable run state.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub last_durable: SessionStateSummary,
+    /// Latest state observed from the live browser context.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub latest_observation: SessionStateSummary,
+    /// Previous usable Saved identity retained intact when an explicit save
+    /// failed or was withheld, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub saved_identity_retained: Option<String>,
+}
+
 /// `remote_debugging_disabled_by_policy`.
 pub const REMOTE_DEBUGGING_DISABLED_BY_POLICY: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "remote_debugging_disabled_by_policy",

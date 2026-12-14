@@ -1878,17 +1878,50 @@ impl Seat {
         answered.await.unwrap_or(false)
     }
 
-    /// Re-applies this Session's device emulation, permissions, and identity
-    /// overrides to `page` after a Lent page's attach ends (ADR 0089).
-    pub(crate) async fn reapply_after_attach(&self, page: &PageDriver) -> Result<(), CallError> {
-        page.reapply_after_attach(&self.shared.emulation).await
+    /// Re-applies this Session's shared browser-context settings (permissions)
+    /// after a Lent page's attach ends (ADR 0089; #4786). When `page` is
+    /// absent (for example after the lent target closed), restores directly
+    /// against the seated browser context.
+    pub(crate) async fn reapply_shared_after_attach(
+        &self,
+        page: Option<&PageDriver>,
+    ) -> Result<(), CallError> {
+        if let Some(page) = page {
+            return page
+                .reapply_shared_after_attach(&self.shared.emulation)
+                .await;
+        }
+        let (_number, driver, _opening) = self.shared.seated(None).await?;
+        driver.reapply_shared_after_attach().await
+    }
+
+    /// Re-applies this Session's Page-local emulation and identity overrides
+    /// to `page` after a Lent page's attach ends (ADR 0089; #4786).
+    pub(crate) async fn reapply_page_local_after_attach(
+        &self,
+        page: &PageDriver,
+    ) -> Result<(), CallError> {
+        page.reapply_page_local_after_attach(&self.shared.emulation)
+            .await
     }
 
     /// Captures the Session's current cookies and `localStorage` from its
-    /// browser context (ADR 0035; ticket #736).
-    pub(crate) async fn capture_carried(&self) -> Result<Carried, CallError> {
+    /// browser context when seated, returning `Ok(None)` if no browser context
+    /// exists yet and `Ok(Some(carried))` (including empty state after deleting
+    /// the last cookie) once seated (ADR 0035, ADR 0092; #736, #4784).
+    pub(crate) async fn capture_carried_if_seated(&self) -> Result<Option<Carried>, CallError> {
         let (_number, driver, _opening) = self.shared.seated(None).await?;
-        driver.capture(&self.shared.origins).await
+        driver.capture_if_seated(&self.shared.origins).await
+    }
+
+    /// Reads the live `localStorage` of a single departed `origin` in the
+    /// Session's browser context (#4784).
+    pub(crate) async fn capture_origin_local_storage(
+        &self,
+        origin: &str,
+    ) -> Result<Option<Vec<(String, String)>>, CallError> {
+        let (_number, driver, _opening) = self.shared.seated(None).await?;
+        driver.capture_origin_local_storage(origin).await
     }
 
     /// Reads the Session's cookies from its browser context (ADR 0092; #746).
@@ -1913,7 +1946,9 @@ impl Seat {
     /// (ADR 0006; ticket #747 Step 2 re-import).
     pub(crate) async fn restore_carried(&self, carried: &Carried) -> Result<(), CallError> {
         let (_number, driver, _opening) = self.shared.seated(None).await?;
-        driver.restore(carried).await
+        driver.restore(carried).await?;
+        self.shared.origins.seed(carried.origins());
+        Ok(())
     }
 
     /// Clears cookies from the Session's browser context (ADR 0092; #746).

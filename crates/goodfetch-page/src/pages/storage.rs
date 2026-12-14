@@ -216,7 +216,13 @@ async fn page_web_storage(
                 | WebStorageAction::Clear
         )
     {
-        pages.sessions.persist_page_state(&page).await;
+        pages
+            .sessions
+            .persist_page_state(
+                &page,
+                crate::sessions::PersistContext::after_input(PAGE_LOCAL_STORAGE.name),
+            )
+            .await?;
     }
     Ok(result)
 }

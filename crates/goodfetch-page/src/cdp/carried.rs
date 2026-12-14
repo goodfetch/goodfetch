@@ -107,6 +107,16 @@ impl Carried {
         }
     }
 
+    /// Replaces the `localStorage` map in `base` with `storage`, keeping its
+    /// cookies and extra storage intact (#4784).
+    pub(crate) fn from_captured_storage(
+        mut base: Self,
+        storage: Vec<(String, Vec<(String, String)>)>,
+    ) -> Self {
+        base.storage = storage;
+        base
+    }
+
     pub(super) fn cookies(&self) -> &[network::CookieParam] {
         &self.cookies
     }
@@ -240,6 +250,18 @@ impl Carried {
             origins.insert(origin.as_str());
         }
         (self.cookies.len() as u64, origins.len() as u64)
+    }
+
+    /// Non-sensitive summary of this snapshot (cookie count, origin count, and
+    /// normalized domains; never raw cookie or storage values) for recovery
+    /// reports and Provenance traces (ADR 0092; #4785).
+    pub(crate) fn summary(&self) -> goodfetch_protocol::page::session::SessionStateSummary {
+        let (cookie_count, origin_count) = self.counts();
+        goodfetch_protocol::page::session::SessionStateSummary {
+            cookie_count,
+            origin_count,
+            domains: self.domains().into_iter().collect(),
+        }
     }
 
     /// Distinct non-secret domains held by cookies and storage origins.

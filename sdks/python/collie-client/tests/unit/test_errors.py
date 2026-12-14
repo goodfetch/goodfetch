@@ -637,3 +637,54 @@ def test_each_error_code_has_its_class_under_its_group(code: dict[str, object]) 
         "group": group,
         "retryable": retryable,
     }
+
+
+def test_session_persistence_failed_projects_non_retryable_distinct_from_refusals() -> (
+    None
+):
+    """Post-input persistence failures stay non-retryable with typed details."""
+    error = error_of_reply(
+        {
+            "code": -32006,
+            "message": "Session state persistence failed after `page.mouse.click`.",
+            "data": {
+                "code": "session_persistence_failed",
+                "retryable": False,
+                "session_id": "run-1/session-1",
+                "operation": "page.mouse.click",
+                "stage": "storage",
+                "input_dispatched": True,
+                "recovery_confirmed": False,
+                "saved_identity_retained": "acct-main",
+                "fix": "Do not repeat `page.mouse.click`; verify at the site.",
+            },
+        },
+        ERROR_CLASSES,
+    )
+
+    assert error.name == "SessionPersistenceFailedError"
+    assert isinstance(error, ERROR_GROUP_CLASSES["unavailable"])
+    assert error.code == "session_persistence_failed"
+    assert error.group == "unavailable"
+    assert error.retryable is False
+    assert error.details["stage"] == "storage"
+    assert error.details["input_dispatched"] is True
+    assert error.details["recovery_confirmed"] is False
+    assert error.details["saved_identity_retained"] == "acct-main"
+
+    refusal = error_of_reply(
+        {
+            "code": -32001,
+            "message": "Borrowed browser cannot be saved directly.",
+            "data": {
+                "code": "session_not_savable",
+                "retryable": False,
+                "source": "cdp_url",
+                "alternative": "state_file",
+            },
+        },
+        ERROR_CLASSES,
+    )
+    assert refusal.name == "SessionNotSavableError"
+    assert isinstance(refusal, ProgramError)
+    assert refusal.retryable is False

@@ -4359,6 +4359,17 @@
       ]
     },
     {
+      "id": "error:session_persistence_failed",
+      "kind": "error",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:session_reserved",
       "kind": "error",
       "area": 5,

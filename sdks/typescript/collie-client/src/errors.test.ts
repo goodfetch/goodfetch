@@ -541,4 +541,55 @@ describe("the generated error classes", () => {
       isPlainError: isGoodfetchError(new Error("failed")),
     }).toEqual({ isGoodfetchError: true, isCollieError: false, isPlainError: false });
   });
+
+  test("projects session_persistence_failed as non-retryable with typed delivery evidence distinct from pre-input refusals", () => {
+    const error = errorOfReply(
+      {
+        code: -32006,
+        message: "Session state persistence failed after `page.mouse.click`.",
+        data: {
+          code: "session_persistence_failed",
+          retryable: false,
+          session_id: "run-1/session-1",
+          operation: "page.mouse.click",
+          stage: "storage",
+          input_dispatched: true,
+          recovery_confirmed: false,
+          saved_identity_retained: "acct-main",
+          fix: "Do not repeat `page.mouse.click`; verify the outcome at the site.",
+        },
+      },
+      collieErrorClasses,
+    );
+
+    expect(error.name).toBe("SessionPersistenceFailedError");
+    expect(error instanceof errorGroupClasses.unavailable).toBe(true);
+    expect(error.code).toBe("session_persistence_failed");
+    expect(error.group).toBe("unavailable");
+    expect(error.retryable).toBe(false);
+    expect(error.details).toMatchObject({
+      session_id: "run-1/session-1",
+      stage: "storage",
+      input_dispatched: true,
+      recovery_confirmed: false,
+      saved_identity_retained: "acct-main",
+    });
+
+    const notSavableError = errorOfReply(
+      {
+        code: -32001,
+        message: "Borrowed browser cannot be saved directly.",
+        data: {
+          code: "session_not_savable",
+          retryable: false,
+          source: "cdp_url",
+          alternative: "state_file",
+        },
+      },
+      collieErrorClasses,
+    );
+    expect(notSavableError.name).toBe("SessionNotSavableError");
+    expect(notSavableError instanceof ProgramError).toBe(true);
+    expect(notSavableError.retryable).toBe(false);
+  });
 });

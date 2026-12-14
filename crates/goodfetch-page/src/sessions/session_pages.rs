@@ -481,7 +481,10 @@ impl Sessions {
             open_popups: super::new_popup_counter(),
             _popup_of: popup_of,
             fingerprint_script: Arc::new(crate::sync::Mutex::new(fingerprint_script)),
-            lend_teardown: super::LendTeardownGate::new(),
+            lend_teardown: open.lend_teardown.clone(),
+            session_quarantine: Arc::clone(&open.lend_quarantine),
+            page_quarantine: Arc::new(crate::sync::Mutex::new(None)),
+            last_origin: Arc::new(crate::sync::Mutex::new(None)),
         });
         // Its Session holds it before the index names it: a Session that
         // ended meanwhile, or ends now, takes it with its own pages.
@@ -536,6 +539,87 @@ impl Sessions {
     /// the interception and its hiding, the documents' hiding sheets live
     /// hiding shares with the runner. Answers how many of its requests wait
     /// on a route handler now.
+    fn source_persist_hook(
+        &self,
+        open: &Arc<Session>,
+        operation: &'static str,
+    ) -> Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    > {
+        let weak_open = Arc::downgrade(open);
+        let recovery_ledger = self.recovery_ledger.clone();
+        Arc::new(move || {
+            let weak_open = std::sync::Weak::clone(&weak_open);
+            let recovery_ledger = recovery_ledger.clone();
+            Box::pin(async move {
+                if let Some(open) = weak_open.upgrade() {
+                    super::persist_recorded_source_background(&open, &recovery_ledger, operation)
+                        .await;
+                }
+            })
+        })
+    }
+
+    fn oopif_child_tracker(driver: &PageDriver) -> page_children::OnChild {
+        let oopif_worlds = driver.worlds().clone();
+        Arc::new(move |child| {
+            if child.kind == page_children::ChildKind::Frame {
+                oopif_worlds.register_oopif(
+                    child.session.0.clone(),
+                    child.parent.0.clone(),
+                    child.target.clone(),
+                );
+            }
+            Box::pin(async { true })
+        })
+    }
+
+    fn page_hooks(
+        &self,
+        taken_in: &TakenIn,
+        session: &SessionId,
+        starting: &RunIdentity,
+        (driver, open): (&PageDriver, &Arc<Session>),
+        refusals: Refusals,
+    ) -> PageHooks {
+        let run = &open.run;
+        // A page a program opened reads robots.txt for each document its
+        // main frame receives, beside its navigation, never before it (ADR
+        // 0086).
+        let on_document = robots_txt::Reader::of(
+            Arc::downgrade(open),
+            taken_in.served.subscribe(),
+            session,
+            &driver.value(),
+            (run, starting),
+        )
+        .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
+        // A page with a document reader verifies chunked or coded documents on
+        // the charset path with a single second GET (ADR 0118, D13, #1783).
+        let charset_refetch = driver.reader().is_some().then(|| {
+            Arc::new(charset_refetch::Refetcher::of(
+                Arc::downgrade(open),
+                session,
+                driver,
+                run,
+            )) as Arc<dyn CharsetRefetch>
+        });
+        let bodies = taken_in
+            .events
+            .as_ref()
+            .map(PageEvents::bodies)
+            .unwrap_or_default();
+        PageHooks {
+            refusals,
+            bodies,
+            on_document,
+            charset_refetch,
+            on_source_changed: Some(
+                self.source_persist_hook(open, goodfetch_protocol::settings::SESSION_SOURCE.name),
+            ),
+        }
+    }
+
     async fn hold(
         &self,
         (taken_in, session, (tasks, starting)): (
@@ -549,32 +633,7 @@ impl Sessions {
         let (run, settings) = (&open.run, &open.settings);
         let fingerprint_script =
             apply_opening_scripts(driver, open, session, &taken_in.page).await?;
-        // A page a program opened reads robots.txt for each document its
-        // main frame receives, beside its navigation, never before it (ADR
-        // 0086).
-        let reader = robots_txt::Reader::of(
-            Arc::downgrade(open),
-            taken_in.served.subscribe(),
-            session,
-            &driver.value(),
-            (run, starting),
-        )
-        .map(|reader| Arc::new(reader) as Arc<dyn OnDocument>);
-        // A page with a document reader verifies chunked or coded documents on
-        // the charset path with a single second GET (ADR 0118, D13, #1783).
-        let refetch = driver.reader().is_some().then(|| {
-            Arc::new(charset_refetch::Refetcher::of(
-                Arc::downgrade(open),
-                session,
-                driver,
-                run,
-            )) as Arc<dyn CharsetRefetch>
-        });
-        let bodies = taken_in
-            .events
-            .as_ref()
-            .map(PageEvents::bodies)
-            .unwrap_or_default();
+        let hooks = self.page_hooks(taken_in, session, starting, (driver, open), refusals);
         let held = self
             .interception
             .start(
@@ -583,12 +642,7 @@ impl Sessions {
                 driver,
                 (&interception_run(run), starting),
                 settings,
-                PageHooks {
-                    refusals,
-                    bodies,
-                    on_document: reader,
-                    charset_refetch: refetch,
-                },
+                hooks,
             )
             .await?;
         taken_in.interception = Some(held.page);
@@ -615,7 +669,12 @@ impl Sessions {
                     trace: run.trace.clone(),
                     run_index: open.run_index.clone(),
                     audit: run.engine.audit().clone(),
+                    session_id: session.clone(),
                     accepted_consent: Arc::clone(&open.accepted_consent),
+                    on_source_changed: Some(self.source_persist_hook(
+                        open,
+                        goodfetch_protocol::settings::CONSENT_DOMAINS.name,
+                    )),
                     navigation_provenance: run.navigation_provenance.clone(),
                 },
                 &sheets,
@@ -636,18 +695,12 @@ impl Sessions {
         // comes after the interception, which must hold its first request.
         let identity =
             fingerprint_method::children(open.fingerprint.as_ref(), &CdpPage::of(driver));
-        let oopif_worlds = driver.worlds().clone();
-        let track_oopifs: page_children::OnChild = Arc::new(move |child| {
-            if child.kind == page_children::ChildKind::Frame {
-                oopif_worlds.register_oopif(
-                    child.session.0.clone(),
-                    child.parent.0.clone(),
-                    child.target.clone(),
-                );
-            }
-            Box::pin(async { true })
-        });
-        let mut handlers = vec![held.children, identity, consent, track_oopifs];
+        let mut handlers = vec![
+            held.children,
+            identity,
+            consent,
+            Self::oopif_child_tracker(driver),
+        ];
         handlers.extend(in_frames);
         page_children::follow(&CdpPage::of(driver), (tasks, run.identity.span()), handlers).await?;
         Ok((held.routed, fingerprint_script))
@@ -758,8 +811,9 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<SessionPages, CallError> {
         // A crashed Session raises `page_crashed` again, and a closing one
-        // `closed` (S21, R).
+        // `closed` (S21, R). Wait for any in-flight lend restoration first.
         let open = self.session(session, context).await?;
+        open.lend_teardown.wait().await;
         open.life.call().await?;
         let mut pages = open.pages.ids();
         pages.sort_by_key(opening_number);
@@ -806,7 +860,7 @@ impl Sessions {
         page_id: &PageId,
         run_before_unload: bool,
     ) -> Result<(), CallError> {
-        let page = match self.page(page_id).await {
+        let page = match self.page_for_close(page_id).await {
             Ok(page) => page,
             Err(error) => {
                 return if self.opened(page_id).await {
@@ -929,7 +983,7 @@ impl Sessions {
     /// after its CDP session detached or its `run.borrow()` relay ended
     /// (ADRs 0056 and 0089).
     pub(crate) async fn mark_borrowed_page_closed(&self, page_id: &PageId) {
-        let Ok(page) = self.page(page_id).await else {
+        let Ok(page) = self.page_for_close(page_id).await else {
             return;
         };
         if let Ok(effect) = page.life.end(&Ending::Closed(ClosedValue::Page)) {
@@ -945,7 +999,7 @@ impl Sessions {
     /// target via `Target.closeTarget`, without waiting for `ending::QUIT_WINDOW`
     /// so subsequent calls raise `closed` promptly (ADR 0089, spec #594 P9).
     pub(crate) async fn mark_lent_page_closed(&self, page_id: &PageId) {
-        let Ok(page) = self.page(page_id).await else {
+        let Ok(page) = self.page_for_close(page_id).await else {
             return;
         };
         if let Ok(effect) = page.life.destroyed() {

@@ -51,3 +51,66 @@ The SDK starts its Attached engine in a process group of its own, so a terminal'
 - **Python:** `SIGINT` raises `KeyboardInterrupt`, which unwinds through `with` and `async with` into `close()`. `SIGTERM` ends the process at once unless the program handles it, for example with a `signal.signal` handler that raises an exception the scope unwinds through.
 - **TypeScript (Node):** both signals end the process at once. Listen with `process.once("SIGINT", …)` and `process.once("SIGTERM", …)`, and close the Run in the listener before the process exits.
 - **Rust:** both signals end the process at once. Wait for them with `tokio::signal::ctrl_c()` and `tokio::signal::unix::signal(SignalKind::terminate())`, and close the Run before `main` returns.
+
+## Session recovery and persistence failures
+
+When an action has already reached the site (for example a click, form fill, script, or navigation) and the engine fails to capture, verify consent scope for, encrypt, or store the resulting Session state, it raises `session_persistence_failed` (`unavailable`, `retryable: false`; ADRs 0048, 0092, 0142).
+
+- **Do not automatically repeat dispatched input:** when `details.input_dispatched` is `true`, the action may already have reached the site. Verify the outcome at the site before continuing, rather than retrying the call. Even if a later read succeeds, the Run preserves the original delivery evidence and non-retryable classification.
+- **Distinguish last durable state from latest observation:** the Run's report records `verdict: "needs_review"`, the `session_recovery_unconfirmed` warning, and per-Session entries in `session_recovery`. Both `session_recovery` and the Run's Timeline (`trace/provenance.jsonl`) keep `last_durable` (the last snapshot confirmed written to run state) separate from `latest_observation` (the latest live browser snapshot), reporting counts and domains only with zero raw credentials.
+- **Unsafe saves are withheld and prior Saved identities stay intact:** if consent-scope capture times out or consent-scope evidence is lost across restart (`stage: "consent_scope"`), or if an explicit `session.save_identity` fails at `capture`, `encryption`, or `storage`, the engine withholds overwriting the Saved identity, retains any previous usable Saved identity intact (`details.saved_identity_retained`), and reports unconfirmed recovery.
+- **Pre-input refusals stay distinct:** refusals raised before any site input — such as `session_not_savable` (`program`), `domain_not_allowed` (`refused`), or `secret_input_refused` (`refused`) — keep their own codes and never report `session_persistence_failed`.
+
+### Handling `session_persistence_failed`
+
+```ts no_run
+import type { Page } from "{{npm}}";
+declare const page: Page;
+// ---cut---
+import { SessionPersistenceFailedError } from "{{npm}}";
+
+try {
+  await page.locator("#submit").click();
+} catch (error) {
+  if (error instanceof SessionPersistenceFailedError) {
+    // Non-retryable: inspect `inputDispatched` before deciding next steps.
+    if (error.typedDetails?.inputDispatched) {
+      // Do not repeat the click; reconcile at the site and inspect run.finish().
+    }
+  }
+  throw error;
+}
+```
+
+```python no_run
+from goodfetch_collie_client.generated.errors import SessionPersistenceFailedError
+from goodfetch_collie_client.generated.handles import AsyncPage
+
+
+async def submit_form(page: AsyncPage) -> None:
+    try:
+        await page.locator("#submit").click()
+    except SessionPersistenceFailedError as err:
+        # Non-retryable: never repeat dispatched input automatically.
+        if err.typed_details is not None and err.typed_details.input_dispatched:
+            # Verify the site outcome and inspect RunReport.session_recovery.
+            raise
+        raise
+```
+
+```rust no_run
+# use {{import}}::Error;
+use {{import}}::ErrorCode;
+use goodfetch_protocol::page::session::SessionPersistenceFailedDetails;
+
+# fn handle(error: &Error) {
+if error.code() == ErrorCode::SESSION_PERSISTENCE_FAILED {
+    if let Some(details) = error.details::<SessionPersistenceFailedDetails>() {
+        if details.input_dispatched {
+            // Do not automatically repeat the action; verify at the site and
+            // inspect the Run report's `session_recovery` and Timeline.
+        }
+    }
+}
+# }
+```

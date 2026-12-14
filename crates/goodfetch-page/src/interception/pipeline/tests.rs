@@ -2230,3 +2230,126 @@ fn suppress_favicon_lets_user_route_fetch_win() {
         tokio::join!(engine, connection);
     });
 }
+
+/// Runtime person approval of an unlisted navigation domain updates
+/// `SourceDomains` and triggers `on_source_changed` so `page_sessions.source`
+/// is re-sealed and survives `run.pause` + `run.resume` (#4784).
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end interception approval scenario with played CDP driver"
+)]
+#[test]
+fn runtime_approved_source_domain_triggers_source_persistence() {
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start_with_settings(&env, Map::new()).await;
+        let (driver, mut played, mut connection) = played_page();
+        let page_id = PageId("page-source-domain".to_owned());
+        let cell = watch::Sender::new(page_id.clone());
+        let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
+        let cdp = CdpPage::of(&driver);
+
+        let bounds = Arc::new(
+            crate::approvals::SourceDomains::for_navigation(
+                &goodfetch_protocol::settings::session_source::SessionSource::CdpUrl {
+                    url: "ws://127.0.0.1:9222/devtools/browser".to_owned(),
+                    domains: Some(vec!["initial.example".to_owned()]),
+                    headers: None,
+                    exclusive: None,
+                },
+                true,
+            )
+            .expect("cdp_url with domains produces bounds"),
+        );
+        let approvals = crate::approvals::Approvals::default();
+        let persisted_snapshots = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let persisted_ref = Arc::clone(&persisted_snapshots);
+        let bounds_ref = Arc::clone(&bounds);
+        let on_source_changed: crate::interception::OnSourceChanged = Arc::new(move || {
+            let persisted_ref = Arc::clone(&persisted_ref);
+            let bounds_ref = Arc::clone(&bounds_ref);
+            Box::pin(async move {
+                lock(&persisted_ref).push(bounds_ref.allowed_list());
+            })
+        });
+
+        let ctx = page_context(&live, &driver, &events, cell.subscribe(), None)
+            .with_source_domains(
+                goodfetch_protocol::page::SessionId("session-1".to_owned()),
+                Some(Arc::clone(&bounds)),
+                Some((approvals.clone(), Arc::clone(&live.run), "model".to_owned())),
+                Some(on_source_changed),
+            );
+
+        let run_case = async {
+            let paused = send_paused(
+                &cdp,
+                &mut played,
+                paused_subresource_params(
+                    "req-unlisted-nav",
+                    "net-unlisted-nav",
+                    "https://approved.example/home",
+                    "Document",
+                ),
+            )
+            .await;
+
+            let intercept_done = tokio::sync::Notify::new();
+            let intercept_fut = async {
+                ctx.intercept(paused).await;
+                intercept_done.notify_one();
+            };
+            let approve_and_ack = async {
+                loop {
+                    if let Some(answered) = approvals.answer_for_page(
+                        &page_id,
+                        goodfetch_protocol::page::pause::PauseAnswer::Done,
+                        "reviewer".to_owned(),
+                        None,
+                    ) {
+                        assert!(answered.accepted, "approval must be accepted");
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = intercept_done.notified() => {
+                            panic!("ctx.intercept returned without requesting source-domain approval");
+                        }
+                        () = tokio::task::yield_now() => {}
+                    }
+                }
+                ack_command(&mut played, "Fetch.continueRequest").await;
+            };
+            tokio::join!(intercept_fut, approve_and_ack);
+        };
+
+        let timed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                () = run_case => {}
+                () = &mut engine => panic!("the engine ended before the test"),
+                () = &mut connection => panic!("the page's connection ended before the test"),
+            }
+        })
+        .await;
+        assert!(timed.is_ok(), "source-domain approval test timed out");
+
+        assert!(
+            bounds.check_url("https://approved.example/home").is_ok(),
+            "approved domain must be allowed in memory"
+        );
+        let snapshots = lock(&persisted_snapshots).clone();
+        assert_eq!(
+            snapshots.len(),
+            1,
+            "approving an unlisted domain must invoke on_source_changed once: {snapshots:?}"
+        );
+        assert!(
+            snapshots[0].contains(&"approved.example".to_owned()),
+            "on_source_changed must see the newly approved domain: {snapshots:?}"
+        );
+
+        drop((ctx, cdp, events, driver, played, live));
+        tokio::join!(engine, connection);
+    });
+}

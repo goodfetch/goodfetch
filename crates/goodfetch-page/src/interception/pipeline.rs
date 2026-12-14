@@ -185,6 +185,9 @@ pub(super) struct PageContext {
     /// Shared Human pause approval registry for model/Recipe unlisted-domain
     /// navigation prompts (ADR 0056; ticket #745).
     approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
+    /// Async hook invoked after runtime `source_domains` approval mutates
+    /// `bounds` so `page_sessions.source` is re-sealed (#4784).
+    on_source_changed: Option<super::OnSourceChanged>,
     /// Monotonic send instants of gated navigation requests in flight, keyed
     /// by interception ID, so [`Self::responded`] measures send-to-response
     /// latency for `NavigationGate::answered` (#1621). Bounded to 64 entries.
@@ -302,6 +305,7 @@ impl PageContext {
             lookups: None,
             source_domains: None,
             approvals: None,
+            on_source_changed: None,
             sent_at: Mutex::owned(BTreeMap::new(), owner.clone()),
             log: Arc::new(RequestLog::new(&run.lists.trace)),
             response_limits,
@@ -334,10 +338,12 @@ impl PageContext {
         session_id: SessionId,
         source_domains: Option<Arc<SourceDomains>>,
         approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
+        on_source_changed: Option<super::OnSourceChanged>,
     ) -> Self {
         Self {
             source_domains: source_domains.map(|bounds| (session_id, bounds)),
             approvals,
+            on_source_changed,
             ..self
         }
     }
@@ -1517,6 +1523,9 @@ impl PageContext {
             })
             .await?;
         bounds.allow_domain(&unlisted_domain);
+        if let Some(on_source_changed) = &self.on_source_changed {
+            on_source_changed().await;
+        }
         Ok(())
     }
 

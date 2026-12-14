@@ -366,6 +366,37 @@ async fn replacement_counts_only_batches_whose_plugin_confirmed_the_swap() {
     owner.stop().await;
 }
 
+/// Covers: story:6-285, story:6-286
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_plugin_excludes_batches_staged_by_an_earlier_copy() {
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let destination = Arc::new(Mutex::new(PluginDestinationState::default()));
+    let sink = start_plugin_sink(
+        &owner,
+        Clock::system(),
+        Arc::clone(&destination),
+        WriteMode::Replace,
+    );
+    let earlier = run_file(&[("products", items("before-", 2))]);
+    let current = run_file(&[("products", items("after-", 5))]);
+
+    let published = owner
+        .blocking(move || {
+            let mut first = driver(sink, 1, &["products"]);
+            assert_eq!(first.deliver(&earlier).unwrap(), Status::Complete);
+            let mut next = driver(first.into_sink(), 2, &["products"]);
+            assert_eq!(next.deliver(&current).unwrap(), Status::Complete);
+            assert_eq!(next.finish(), Status::Complete);
+            next.delivered_count()
+        })
+        .await;
+    owner.stop().await;
+    let store = destination.lock().unwrap();
+    assert_eq!(store.finished_epochs, vec![2]);
+    assert_eq!(store.rows.len(), 5);
+    assert_eq!(published, 5);
+}
+
 /// Mid-delivery kills (before or after the write landed) followed by restart
 /// or resume on the next run epoch deliver every Record once with zero loss or
 /// duplication.

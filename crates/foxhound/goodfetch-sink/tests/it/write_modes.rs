@@ -391,6 +391,35 @@ fn replace_counts_only_the_last_record_of_each_key_in_the_swap() {
     );
 }
 
+/// Covers: story:6-286
+#[test]
+fn reusing_a_destination_does_not_credit_a_previous_runs_swap() {
+    let (_folder, file) = destination();
+    let (first, second) = two_runs();
+    let open = |destination, run| {
+        Driver::new(
+            SINK,
+            destination,
+            copy_of(run, 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(None)
+    };
+    let mut previous = open(sink(&file).with_mode(WriteMode::Replace), "run-1");
+    assert_eq!(previous.deliver(&first).unwrap(), Status::Complete);
+    assert_eq!(previous.finish(), Status::Complete);
+    assert_eq!(previous.delivered_count(), 2);
+
+    let mut current = open(previous.into_sink(), "run-2");
+    let before = current.delivered_count();
+    assert_eq!(current.deliver(&second).unwrap(), Status::Complete);
+    let staged = current.delivered_count();
+    assert_eq!(current.finish(), Status::Complete);
+
+    assert_eq!(held(&file).len(), 1);
+    assert_eq!((before, staged, current.delivered_count()), (0, 0, 1));
+}
+
 /// Covers: story:6-286, story:6-292
 #[test]
 fn only_the_driver_that_commits_a_replacement_counts_the_staged_records() {

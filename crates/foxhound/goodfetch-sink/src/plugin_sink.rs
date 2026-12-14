@@ -142,7 +142,8 @@ pub struct PluginSink {
     name: String,
     resolved: RunKindPlugin,
     mode: WriteMode,
-    staged_records: u64,
+    /// The active copy's accepted batches, pending confirmation by finish.
+    staged_records: Option<(RunCopy, u64)>,
     swaps: SwappedRecords,
     key: Option<Vec<String>>,
     clock: Clock,
@@ -166,7 +167,7 @@ impl PluginSink {
             name: name.into(),
             resolved,
             mode,
-            staged_records: 0,
+            staged_records: None,
             swaps: SwappedRecords::default(),
             key,
             clock,
@@ -319,9 +320,11 @@ impl PluginSink {
             )));
         }
         if self.mode == WriteMode::Replace {
-            self.staged_records = self
-                .staged_records
-                .saturating_add(u64::try_from(batch.records.len()).unwrap_or(u64::MAX));
+            let count = u64::try_from(batch.records.len()).unwrap_or(u64::MAX);
+            match &mut self.staged_records {
+                Some((run, staged)) if *run == batch.run => *staged = staged.saturating_add(count),
+                _ => self.staged_records = Some((batch.run.clone(), count)),
+            }
         }
         Ok(Written::Delivered)
     }
@@ -359,9 +362,10 @@ impl PluginSink {
             return Err(PluginSinkError::Call(handler_failed(&self.name, None)));
         }
         // The Plugin confirms whole batches without reporting a row count.
-        // Only batches accepted by this instance can be credited here.
-        self.swaps
-            .committed(std::mem::take(&mut self.staged_records));
+        // A takeover can finish without ever staging a batch of its own.
+        if let Some((_, count)) = self.staged_records.take_if(|(copy, _)| copy == run) {
+            self.swaps.committed(count);
+        }
         Ok(Written::Delivered)
     }
 

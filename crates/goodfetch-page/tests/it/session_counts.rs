@@ -1000,13 +1000,14 @@ fn a_pool_page_walks_no_browsers_memory_when_opening() {
     );
 }
 
-/// A page's opening awaits each of its commands in turn (C7): its target's
-/// creation and attachment, then its own set-up (its focus, `Page.enable`,
-/// its lifecycle events, `Network.enable` and its new documents' script),
-/// then the Session's (the interception's `Fetch.enable`, `DOM.enable` and
-/// `CSS.enable` for live hiding, the Consent prompt runner's binding and its
-/// children's auto-attach). A Borrowed browser's page shows its own
-/// identity, and the Session's browser context was found as it opened.
+/// A page's opening counts each of its commands (C7): its target's creation
+/// and attachment, then its own pipelined set-up (its focus, `Page.enable`,
+/// its lifecycle events, `Network.enable`), then the Session's (the
+/// interception's `Fetch.enable`, pipelined `DOM.enable` and `CSS.enable` for
+/// live hiding, the combined guard-world marker + Consent prompt runner
+/// script, and its children's auto-attach). A Borrowed browser's page keeps
+/// its own identity and device metrics (11 opening commands), and the
+/// Session's browser context was found as it opened.
 #[test]
 fn a_borrowed_pages_opening_counts_each_command_it_awaits() {
     let Counted {
@@ -1019,16 +1020,19 @@ fn a_borrowed_pages_opening_counts_each_command_it_awaits() {
             work.read(Row::PageOpeningCommands),
             work.read(Row::RunnerRegistrations),
         ),
-        (1, 12, 1)
+        (1, 11, 1)
     );
 }
 
-/// A pool page of the headless browser takes its window's identity too
-/// (`Emulation.setUserAgentOverride`), one command more; with page reuse on,
-/// all five pages share one target (13 opening commands, 1 runner
-/// registration, 0 release commands over 4 releases); with reuse off, each
-/// opens its own target (5 * 13 opening commands, 5 runner registrations);
-/// with `spare_page: blank`, each release sends one
+/// A pool page of the headless browser takes its window's identity
+/// (`Emulation.setUserAgentOverride`) and exact viewport override
+/// (`Emulation.setDeviceMetricsOverride`), two commands more than Borrowed
+/// while staying at 13 opening commands because the guard-world marker and
+/// Consent prompt runner share one `Page.addScriptToEvaluateOnNewDocument`
+/// (#4054). With page reuse on, all five pages share one target (13 opening
+/// commands, 1 runner registration, 0 release commands over 4 releases); with
+/// reuse off, each opens its own target (5 * 13 opening commands, 5 runner
+/// registrations); with `spare_page: blank`, each release sends one
 /// `Page.navigate("about:blank")` (`C7.release_commands` = 4 over 4 releases).
 #[test]
 fn a_pool_pages_opening_counts_its_windows_identity_too() {

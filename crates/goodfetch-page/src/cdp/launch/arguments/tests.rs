@@ -42,6 +42,7 @@ fn launch(headless: bool, shared_memory: Option<u64>) -> Launch<'static> {
         headless,
         headless_shell: false,
         user_agent: None,
+        accept_language: None,
         resolve: Box::leak(Box::default()),
         shared_memory,
         proxy_script: None,
@@ -110,12 +111,12 @@ fn only_a_launch_with_the_sandbox_off_passes_no_sandbox() {
     );
 }
 
-/// Chromium's `GlobalPrivacyControlTest` feature is passed only for a
+/// Chromium's `GlobalPrivacyControlApi` feature is passed only for a
 /// dedicated GPC browser launch, never for a stock browser (ADR 0048,
 /// issue 758).
 /// Covers: story:5-103, setting:consent.gpc
 #[test]
-fn only_a_gpc_launch_enables_global_privacy_control_test_feature() {
+fn only_a_gpc_launch_enables_global_privacy_control_api_feature() {
     let stock = arguments(&launch(true, None));
     let with_gpc = arguments(&Launch {
         gpc: GlobalPrivacyControl::On,
@@ -124,8 +125,8 @@ fn only_a_gpc_launch_enables_global_privacy_control_test_feature() {
 
     assert_eq!(
         (
-            has(&stock, "--enable-features=GlobalPrivacyControlTest"),
-            has(&with_gpc, "--enable-features=GlobalPrivacyControlTest"),
+            has(&stock, "--enable-features=GlobalPrivacyControlApi"),
+            has(&with_gpc, "--enable-features=GlobalPrivacyControlApi"),
         ),
         (false, true)
     );
@@ -156,6 +157,38 @@ fn only_a_launch_with_a_user_agent_passes_user_agent_flag() {
             .command_line
             .iter()
             .any(|arg| arg.starts_with("--user-agent="))
+    );
+}
+
+#[test]
+fn only_a_launch_with_an_accept_language_passes_accept_lang_flag() {
+    let with_lang = arguments(&Launch {
+        accept_language: Some("en-US,en"),
+        ..launch(true, None)
+    });
+    let with_weighted_lang = arguments(&Launch {
+        accept_language: Some("en-US,en;q=0.9"),
+        ..launch(true, None)
+    });
+    let without_lang = arguments(&launch(true, None));
+    let blank_lang = arguments(&Launch {
+        accept_language: Some("   "),
+        ..launch(true, None)
+    });
+
+    assert!(has(&with_lang, "--accept-lang=en-US,en"));
+    assert!(has(&with_weighted_lang, "--accept-lang=en-US,en"));
+    assert!(
+        !without_lang
+            .command_line
+            .iter()
+            .any(|arg| arg.starts_with("--accept-lang="))
+    );
+    assert!(
+        !blank_lang
+            .command_line
+            .iter()
+            .any(|arg| arg.starts_with("--accept-lang="))
     );
 }
 

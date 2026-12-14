@@ -133,7 +133,7 @@ RUN apt-get update \
 # The Pre-merge suite's browser (TESTING.md, Browsers): Playwright's Chromium
 # and the system libraries it needs, at the pnpm catalog's Playwright version
 # (ci/tool-versions.sh checks they agree), in a folder every user reads.
-ARG PLAYWRIGHT_VERSION=1.64.1
+ARG PLAYWRIGHT_VERSION=1.65.2
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN npx --yes "playwright@${PLAYWRIGHT_VERSION}" install --with-deps chromium \
  && rm -rf /var/lib/apt/lists/* /root/.npm

@@ -206,7 +206,7 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
     PlaywrightSwitch {
         switch: SwitchKind::EnabledFeature("SkipListAccountsWithoutGaiaCookies"),
         disposition: Disposition::Refused,
-        reason: "Goodfetch already redirects Gaia startup traffic to https://gaia.invalid via CHROMIUM_BACKGROUND_TRAFFIC_OFF (ADR 0043) and keeps --enable-features reserved for Session-scoped features such as GlobalPrivacyControlTest.",
+        reason: "Goodfetch already redirects Gaia startup traffic to https://gaia.invalid via CHROMIUM_BACKGROUND_TRAFFIC_OFF (ADR 0043) and keeps --enable-features reserved for Session-scoped features such as GlobalPrivacyControlApi.",
     },
     // --- `chromiumSwitches` (Playwright 1.65.2 `chromiumSwitches.ts`) ---
     PlaywrightSwitch {
@@ -282,7 +282,7 @@ pub(crate) const PLAYWRIGHT_SWITCHES: &[PlaywrightSwitch] = &[
     PlaywrightSwitch {
         switch: SwitchKind::EnabledFeature("CDPScreenshotNewSurface"),
         disposition: Disposition::Refused,
-        reason: "Not required by Goodfetch's screenshot path on pinned Chrome 156; keeps --enable-features reserved for Session-scoped features such as GlobalPrivacyControlTest.",
+        reason: "Not required by Goodfetch's screenshot path on pinned Chrome 159; keeps --enable-features reserved for Session-scoped features such as GlobalPrivacyControlApi.",
     },
     PlaywrightSwitch {
         switch: SwitchKind::Flag("--allow-pre-commit-input"),
@@ -428,8 +428,9 @@ const NO_SANDBOX: &str = "--no-sandbox";
 /// Chromium's Global Privacy Control base feature, passed ONLY for a
 /// Session with its own browser whose GPC plan enables it (ADR 0048,
 /// issue 758): by itself the feature exposes `navigator.globalPrivacyControl`,
-/// which is absent from stock Chrome.
-const GPC_FEATURE: &str = "--enable-features=GlobalPrivacyControlTest";
+/// which is absent from stock Chrome. Chrome 159 renamed this feature from
+/// `GlobalPrivacyControlTest` to `GlobalPrivacyControlApi`.
+const GPC_FEATURE: &str = "--enable-features=GlobalPrivacyControlApi";
 
 /// The variables the browser starts with beside the engine's own. On
 /// Linux, a character type of UTF-8 whatever the host's locale: under one
@@ -446,7 +447,7 @@ const ENVIRONMENT: &[(&str, &str)] = &[("LC_ALL", "C.UTF-8")];
 #[cfg(not(target_os = "linux"))]
 const ENVIRONMENT: &[(&str, &str)] = &[];
 
-/// Whether this dedicated Chromium launch enables `GlobalPrivacyControlTest`
+/// Whether this dedicated Chromium launch enables `GlobalPrivacyControlApi`
 /// for `Browser.setGlobalPrivacyControl` (ADR 0048, issue 758).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GlobalPrivacyControl {
@@ -525,6 +526,11 @@ pub(crate) struct Launch<'a> {
     /// Process-level `--user-agent` passed so shared and service workers read
     /// a consistent `navigator.userAgent` with no `HeadlessChrome` (#4001).
     pub(crate) user_agent: Option<&'a str>,
+    /// Process-level `--accept-lang` passed for `chrome-headless-shell`, which
+    /// ignores `LANG` and otherwise omits `Accept-Language`. Must carry plain
+    /// comma-separated BCP-47 tags with no `;q=` weights (Chromium adds HTTP
+    /// weights itself and splits this switch into `navigator.languages`; #3297).
+    pub(crate) accept_language: Option<&'a str>,
     /// `network.resolve`: host names, each with its addresses.
     pub(crate) resolve: &'a HostMapping,
     /// The size of `/dev/shm` in bytes, where one was measured.
@@ -540,7 +546,7 @@ pub(crate) struct Launch<'a> {
     /// (ADR 0042).
     pub(crate) relay_authority: Option<&'a str>,
     /// Whether this dedicated browser enables Chromium's
-    /// `GlobalPrivacyControlTest` feature for `Browser.setGlobalPrivacyControl`
+    /// `GlobalPrivacyControlApi` feature for `Browser.setGlobalPrivacyControl`
     /// (ADR 0048, issue 758).
     pub(crate) gpc: GlobalPrivacyControl,
     /// Fresh engine folder or in-place user Profile directory.
@@ -627,6 +633,18 @@ fn append_base_switches(arguments: &mut Vec<String>, in_place_profile: bool, mod
     ));
 }
 
+/// Strips HTTP `Accept-Language` quality parameters (`;q=...`) so Chromium's
+/// `--accept-lang` switch receives only plain comma-separated BCP-47 tags.
+fn strip_accept_language_weights(raw: &str) -> String {
+    raw.split(',')
+        .filter_map(|part| {
+            let tag = part.split(';').next().unwrap_or_default().trim();
+            (!tag.is_empty()).then_some(tag)
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// The command line of the browser `launch` describes.
 pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
     let mut arguments = vec![
@@ -649,6 +667,13 @@ pub(crate) fn arguments(launch: &Launch<'_>) -> Arguments {
         .filter(|user_agent| !user_agent.trim().is_empty())
     {
         arguments.push(format!("--user-agent={user_agent}"));
+    }
+    if let Some(accept_language) = launch
+        .accept_language
+        .map(strip_accept_language_weights)
+        .filter(|accept_language| !accept_language.is_empty())
+    {
+        arguments.push(format!("--accept-lang={accept_language}"));
     }
     append_base_switches(&mut arguments, in_place_profile, launch.mode);
     arguments.push(
@@ -714,6 +739,7 @@ pub(crate) fn wpt_base_arguments() -> Vec<String> {
         headless: false,
         headless_shell: false,
         user_agent: None,
+        accept_language: None,
         resolve: &resolve,
         shared_memory: None,
         proxy_script: None,

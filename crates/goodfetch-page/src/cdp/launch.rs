@@ -148,11 +148,13 @@ pub(crate) struct Launched {
     pub(crate) exit: watch::Receiver<Option<BrowserExit>>,
     /// Its executable.
     pub(crate) executable: PathBuf,
-    /// Whether it runs the full build headless, so its pages need the
-    /// identity it shows with a window. The headless shell has no window
-    /// and no secure page of its own to read its client hints on, and
-    /// shows its own identity (#3224).
+    /// Whether it runs headless (`browser.headless`), so its pages need the
+    /// full build's window identity (#3224, #3297).
     pub(crate) headless: bool,
+    /// Whether it runs `chrome-headless-shell` (`browser.headless_shell`),
+    /// which rejects `chrome://version/` and defaults downloads to `deny`
+    /// with events disabled (#3297, #3298).
+    pub(crate) headless_shell: bool,
     /// Its process's ID, by which its memory is read.
     pub(crate) process: Option<u32>,
     /// Cancelled once its process exited and its data folder is gone, so
@@ -431,13 +433,14 @@ async fn probe_browser_major(executable: &Path, clock: &Clock) -> Option<u32> {
 
 /// Computes the process-level `--user-agent` argument for a Chromium launch so
 /// shared and service workers read one `navigator.userAgent` with no
-/// `HeadlessChrome` (#4001): a Session's custom identity user agent (refreshed
-/// to the launched browser's major version) when one is requested, else the
-/// host's reduced window user agent for `kind` on a headless full-build launch.
+/// `HeadlessChrome` (#4001, #3297): a Session's custom identity user agent
+/// (refreshed to the launched browser's major version) when one is requested,
+/// else the host's reduced window user agent for `kind` on any headless launch
+/// (full build or `chrome-headless-shell`).
 async fn launch_user_agent(
     (executable, kind, pinned_major): (&Path, &str, Option<u32>),
     clock: &Clock,
-    (headless, headless_shell): (bool, bool),
+    headless: bool,
     custom_user_agent: Option<&str>,
 ) -> Option<String> {
     if let Some(template) = custom_user_agent.filter(|text| !text.trim().is_empty()) {
@@ -450,7 +453,7 @@ async fn launch_user_agent(
             |major| goodfetch_identity_profile::refresh_chromium_user_agent(template, major),
         ));
     }
-    if headless && !headless_shell {
+    if headless {
         let major = match pinned_major {
             Some(major) => Some(major),
             None => probe_browser_major(executable, clock).await,
@@ -557,11 +560,7 @@ pub(crate) async fn launch(
     }
     let settings = run.identity.settings().map(RunSettings::resolved);
     let headless = window == Window::Headless;
-    let shell = get_or_default::<bool>(settings, &BROWSER_HEADLESS_SHELL).then(|| {
-        settings
-            .and_then(|settings| settings.effective(&BROWSER_HEADLESS_SHELL))
-            .map_or(SettingsLayer::Default, |effective| effective.layer)
-    });
+    let shell = headless_shell_layer(settings);
     if let Some(refusal) =
         gui_session::refusal(shell.is_some(), headless, gui_session::graphic_access)
     {
@@ -576,53 +575,39 @@ pub(crate) async fn launch(
     let user_agent = launch_user_agent(
         (&executable, kind, pinned_major),
         &on.clock(),
-        (headless, shell.is_some()),
+        headless,
         custom_user_agent,
     )
     .await;
+    let accept_language = shell.is_some().then(|| {
+        crate::document_request::DocumentRequest::accept_language_list_for_host(
+            run.engine.host_lang(),
+        )
+    });
     let (arguments, environment) = command_line(
         on,
         settings,
         &data_folder,
-        (headless, shell.is_some(), user_agent.as_deref(), mode),
+        (
+            headless,
+            shell.is_some(),
+            user_agent.as_deref(),
+            accept_language.as_deref(),
+            mode,
+        ),
         (sandbox, gpc_feature),
         relay_authority,
         profile,
     )
     .await;
-    let mut command = browser_command(&executable, &arguments, environment);
-    let log = command_log(run, &executable).await?;
-    let display = display_for(run, &on.clock(), !headless && shell.is_none()).await?;
-    if let Some(display) = &display {
-        command.env("DISPLAY", display.variable());
-    }
-    let owner = on.owner().state_owner();
-    let hook: goodfetch_cdp::OwnerHook = std::sync::Arc::new(move || owner.interrupted());
-    let started = start(
-        command,
-        run.identity.metrics().counted_work().clone(),
-        log,
-        hook,
-    )
-    .await;
-    let (connection, driver, mut child) = match started {
-        Ok(started) => started,
-        Err(error) => {
-            stop_display(display, &on.clock()).await;
-            return Err(
-                executables::blocked_by_smart_app_control(&executable, &error)
-                    .unwrap_or_else(|| launch_failed(&executable, None, &error.to_string())),
-            );
-        }
-    };
+    let command = browser_command(&executable, &arguments, environment);
+    let (connection, driver, mut child, display) =
+        start_browser(run, on, command, &executable, !headless && shell.is_none()).await?;
     let process = child.child.id();
     // Under AppArmor's restriction, the label the browser started under
     // says whether its sandbox can start: one the restriction holds is
     // closed before it fails on its own.
-    if matches!(probed, Some(Probed::Restricted))
-        && let Some(label) = process.and_then(sandbox_probe::label_of)
-        && sandbox_probe::label_holds_user_namespaces(&label)
-    {
+    if let Some(label) = apparmor_held_label(probed.as_ref(), process) {
         let _ = child.child.start_kill();
         let _ = child.child.wait().await;
         drop((connection, driver, child, held));
@@ -648,10 +633,63 @@ pub(crate) async fn launch(
         connection,
         exit,
         executable,
-        headless: headless && shell.is_none(),
+        headless,
+        headless_shell: shell.is_some(),
         process,
         released,
     })
+}
+
+/// Starts the browser process, stopping `display` on startup failure.
+async fn start_browser(
+    run: &BrowserRun,
+    on: &RunIdentity,
+    mut command: Command,
+    executable: &Path,
+    need_display: bool,
+) -> Result<(Connection, Driving, Process, Option<Display>), CallError> {
+    let log = command_log(run, executable).await?;
+    let display = display_for(run, &on.clock(), need_display).await?;
+    if let Some(display) = &display {
+        command.env("DISPLAY", display.variable());
+    }
+    let owner = on.owner().state_owner();
+    let hook: goodfetch_cdp::OwnerHook = std::sync::Arc::new(move || owner.interrupted());
+    let started = start(
+        command,
+        run.identity.metrics().counted_work().clone(),
+        log,
+        hook,
+    )
+    .await;
+    match started {
+        Ok((connection, driver, child)) => Ok((connection, driver, child, display)),
+        Err(error) => {
+            stop_display(display, &on.clock()).await;
+            Err(
+                executables::blocked_by_smart_app_control(executable, &error)
+                    .unwrap_or_else(|| launch_failed(executable, None, &error.to_string())),
+            )
+        }
+    }
+}
+
+/// The settings layer that enabled `browser.headless_shell`, or `None` when off.
+fn headless_shell_layer(settings: Option<&Resolved>) -> Option<SettingsLayer> {
+    get_or_default::<bool>(settings, &BROWSER_HEADLESS_SHELL).then(|| {
+        settings
+            .and_then(|settings| settings.effective(&BROWSER_HEADLESS_SHELL))
+            .map_or(SettingsLayer::Default, |effective| effective.layer)
+    })
+}
+
+/// Returns the AppArmor label when the startup probe saw user-namespace
+/// restriction and the launched browser inherited a restricting label.
+fn apparmor_held_label(probed: Option<&Probed>, process: Option<u32>) -> Option<String> {
+    matches!(probed, Some(Probed::Restricted))
+        .then(|| process.and_then(sandbox_probe::label_of))
+        .flatten()
+        .filter(|label| sandbox_probe::label_holds_user_namespaces(label))
 }
 
 /// Chromium's sandbox stays on unless switched off; where the startup
@@ -738,6 +776,7 @@ async fn launch_cdp_endpoint(
         exit,
         executable: executable.to_path_buf(),
         headless: window == Window::Headless,
+        headless_shell: false,
         process: endpoint.process(),
         released,
     })
@@ -830,7 +869,13 @@ async fn command_line(
     on: &RunIdentity,
     settings: Option<&Resolved>,
     data_folder: &Path,
-    (headless, headless_shell, user_agent, mode): (bool, bool, Option<&str>, LaunchMode),
+    (headless, headless_shell, user_agent, accept_language, mode): (
+        bool,
+        bool,
+        Option<&str>,
+        Option<&str>,
+        LaunchMode,
+    ),
     (sandbox, gpc_feature): (bool, bool),
     relay_authority: Option<&str>,
     profile: Option<&crate::profile_directory::ProfileDirectory>,
@@ -849,6 +894,7 @@ async fn command_line(
         headless,
         headless_shell,
         user_agent,
+        accept_language,
         resolve: &resolve,
         shared_memory: shared_memory(on).await,
         proxy_script: proxy_script.as_deref(),
@@ -1501,7 +1547,7 @@ mod tests {
             let headless = launch_user_agent(
                 (missing, "chrome_for_testing", Some(156)),
                 &clock,
-                (true, false),
+                true,
                 None,
             )
             .await;
@@ -1509,7 +1555,7 @@ mod tests {
             let headless_edge = launch_user_agent(
                 (missing, "edge", Some(156)),
                 &clock,
-                (true, false),
+                true,
                 None,
             )
             .await;
@@ -1524,7 +1570,17 @@ mod tests {
                 launch_user_agent(
                     (missing, "chrome_headless_shell", Some(156)),
                     &clock,
-                    (true, true),
+                    true,
+                    None,
+                )
+                .await,
+                Some(arguments::host_window_user_agent(156))
+            );
+            assert_eq!(
+                launch_user_agent(
+                    (missing, "chrome_for_testing", Some(156)),
+                    &clock,
+                    false,
                     None,
                 )
                 .await,
@@ -1534,17 +1590,7 @@ mod tests {
                 launch_user_agent(
                     (missing, "chrome_for_testing", Some(156)),
                     &clock,
-                    (false, false),
-                    None,
-                )
-                .await,
-                None
-            );
-            assert_eq!(
-                launch_user_agent(
-                    (missing, "chrome_for_testing", Some(156)),
-                    &clock,
-                    (false, false),
+                    false,
                     Some("   "),
                 )
                 .await,
@@ -1554,7 +1600,7 @@ mod tests {
                 launch_user_agent(
                     (missing, "chrome_for_testing", Some(156)),
                     &clock,
-                    (true, false),
+                    true,
                     Some(""),
                 )
                 .await,
@@ -1563,7 +1609,7 @@ mod tests {
             let custom = launch_user_agent(
                 (missing, "chrome_for_testing", Some(156)),
                 &clock,
-                (false, false),
+                false,
                 Some(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
                 ),

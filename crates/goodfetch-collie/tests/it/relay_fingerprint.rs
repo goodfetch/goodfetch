@@ -27,13 +27,13 @@ use crate::egress_relay::{Program, started};
 /// The Proving ground's own seed for these tests.
 const SEED: u64 = 639;
 
-/// The signature algorithms Chrome for Testing 156 offers that the relay's
+/// The signature algorithms Chrome for Testing 159 offers that the relay's
 /// pinned BoringSSL cannot send (ML-DSA, `0x0904`–`0x0906`): #1624 drops
 /// them from this comparison once it can.
 const SIGNATURES_NOT_SENDABLE: [u64; 3] = [0x0904, 0x0905, 0x0906];
 
 /// The extensions left out of the comparison: those a resumed handshake
-/// adds (`pre_shared_key`, `early_data`), and one Chrome for Testing 156
+/// adds (`pre_shared_key`, `early_data`), and one Chrome for Testing 159
 /// sends that the relay's pinned BoringSSL does not know (`0x12e0`), which
 /// #1624 drops from here once it can.
 const EXTENSIONS_LEFT_OUT: [u64; 3] = [41, 42, 0x12e0];

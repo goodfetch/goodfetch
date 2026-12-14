@@ -252,7 +252,7 @@
     },
     "Target.sendMessageToTarget": {
       "class": "refuse",
-      "note": "Legacy message tunneling is refused; use flattened sessions with top-level sessionId (ADR 0089)."
+      "note": "Nested message tunneling is refused; use flattened sessions with top-level sessionId (ADR 0089)."
     },
     "Network.clearBrowserCache": {
       "class": "refuse",

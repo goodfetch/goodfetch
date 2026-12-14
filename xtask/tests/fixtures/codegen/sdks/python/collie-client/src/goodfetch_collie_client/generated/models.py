@@ -37,7 +37,11 @@ class SampleEchoParams(BaseModel):
 
 
 class SampleEchoResult(BaseModel):
-    """What `sample.echo` answers."""
+    """
+    What `sample.echo` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -47,7 +51,11 @@ class SampleEchoResult(BaseModel):
 
 
 class SampleEchoed(BaseModel):
-    """What `sample.echoed` reports."""
+    """
+    What `sample.echoed` reports.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -57,7 +65,11 @@ class SampleEchoed(BaseModel):
 
 
 class SampleStorePutParams(BaseModel):
-    """What a sample store keeps."""
+    """
+    What a sample store keeps.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -69,7 +81,11 @@ class SampleStorePutParams(BaseModel):
 
 
 class SampleStorePutResult(BaseModel):
-    """What a sample store answers once it kept a value."""
+    """
+    What a sample store answers once it kept a value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",

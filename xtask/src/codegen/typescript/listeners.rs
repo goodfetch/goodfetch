@@ -13,7 +13,6 @@ use std::fmt::Write as _;
 use goodfetch_protocol::connection::Form;
 
 use super::super::handles::{Handle, Listened, Listener, Opens};
-use super::super::layer::Stability;
 use super::super::naming::{camel, pascal, snake};
 use super::doc;
 use super::markers::warnings;
@@ -80,10 +79,23 @@ fn opened_class(class: &str, listened: &Listened, opens: &Opens, registry: &str)
     let value = pascal(&opens.namespace);
     let constant = format!("{}_EVENTS", snake(&opens.namespace).to_uppercase());
     let mut text = format!(
-        "\n/** The events a `{value}` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each. */\nexport interface {value}Events {{\n"
+        "\n{}export interface {value}Events {{\n",
+        doc(
+            "",
+            &format!(
+                "The events a `{value}` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each."
+            ),
+            listened.stability,
+            listened.deprecated.as_ref(),
+        )
     );
     for own in &opens.events {
-        text.push_str(&doc("  ", &own.description, Stability::Stable, None));
+        text.push_str(&doc(
+            "  ",
+            &own.description,
+            own.stability,
+            own.deprecated.as_ref(),
+        ));
         let _ = writeln!(
             text,
             "  readonly {}: types.{};",
@@ -115,12 +127,12 @@ fn opened_class(class: &str, listened: &Listened, opens: &Opens, registry: &str)
             listened.spelled(Form::Typescript),
             listened.description
         ),
-        Stability::Stable,
-        None,
+        listened.stability,
+        listened.deprecated.as_ref(),
     ));
     let _ = writeln!(text, "export class {value} {{");
     for (name, description) in &opens.fields {
-        text.push_str(&doc("  ", description, Stability::Stable, None));
+        text.push_str(&doc("  ", description, listened.stability, None));
         let _ = writeln!(
             text,
             "  readonly {}: types.{}[{:?}];",
@@ -182,10 +194,23 @@ fn opens_value(class: &str, listener: &Listener<'_>, events: &str) -> String {
 /// event, the handle a payload opened or the payload itself.
 fn events_interface(class: &str, listener: &Listener<'_>) -> String {
     let mut text = format!(
-        "\n/** The events a `{class}` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each. */\nexport interface {class}Events {{\n"
+        "\n{}export interface {class}Events {{\n",
+        doc(
+            "",
+            &format!(
+                "The events a `{class}` listens to with `on`, under Playwright's names (ADR 0081), and what its listener gets of each."
+            ),
+            listener.operation.stability,
+            listener.operation.deprecated.as_ref(),
+        )
     );
     for listened in &listener.events {
-        text.push_str(&doc("  ", &listened.description, Stability::Stable, None));
+        text.push_str(&doc(
+            "  ",
+            &listened.description,
+            listened.stability,
+            listened.deprecated.as_ref(),
+        ));
         let _ = writeln!(
             text,
             "  readonly {}: {};",

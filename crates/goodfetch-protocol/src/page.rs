@@ -1287,7 +1287,7 @@ pub const PAGE_GO_FORWARD: Operation = Operation {
 /// `browser.headless` (ADRs 0083 and 0092; spec #577).
 pub const BROWSER_HEADLESS: Setting = Setting {
     name: "browser.headless",
-    description: "Whether the Session's Chromium runs with no window: `true` by default. Headless or not, the site sees one browser's identity, with no `HeadlessChrome` token in its user agent, except under `browser.headless_shell`.",
+    description: "Whether the Session's Chromium runs with no window: `true` by default. Headless or not, the site sees one browser's identity, with no `HeadlessChrome` token in its user agent.",
     kind: ValueKind::Boolean,
     default: headless,
     clearable: false,
@@ -1303,10 +1303,10 @@ fn headless() -> serde_json::Value {
     serde_json::Value::Bool(true)
 }
 
-/// `browser.headless_shell` (ADRs 0037's SDK-10, 0092 and 0115; #3224).
+/// `browser.headless_shell` (ADRs 0037's SDK-10, 0092 and 0115; #3224, #3297, #3298).
 pub const BROWSER_HEADLESS_SHELL: Setting = Setting {
     name: "browser.headless_shell",
-    description: "Whether the Session's Chromium is Chrome for Testing's `chrome-headless-shell` build, of the same pinned release, in place of the full browser: `false` by default. The shell runs only headless and differs from the full browser in fingerprint and features: a site sees its own identity, `HeadlessChrome` in its user agent and client hints, where the full build shows its window's. It starts where the full browser's headless mode cannot, such as on macOS with no GUI session (`browser_needs_gui_session`). It is downloaded on first use, as the full build is. Refused with `setting_not_applicable` beside `browser.headless: false`, and under the `stealth` Access mode, which launches its own build; a Borrowed browser launches nothing, so it takes no effect there.",
+    description: "Whether the Session's Chromium is Chrome for Testing's `chrome-headless-shell` build, of the same pinned release, in place of the full browser: `false` by default. The shell runs only headless and masks its user agent, client hints, and `Accept-Language` to match the full browser's HTTP identity (with no `HeadlessChrome` token), while still differing from the full browser in TLS fingerprint and features. It starts where the full browser's headless mode cannot, such as on macOS with no GUI session (`browser_needs_gui_session`). It is downloaded on first use, as the full build is. Refused with `setting_not_applicable` beside `browser.headless: false`, and under the `stealth` Access mode, which launches its own build; a Borrowed browser launches nothing, so it takes no effect there.",
     kind: ValueKind::Boolean,
     default: headless_shell,
     clearable: false,

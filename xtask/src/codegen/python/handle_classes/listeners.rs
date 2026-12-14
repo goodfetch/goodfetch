@@ -14,7 +14,7 @@ use anyhow::{Context as _, Result, bail};
 use goodfetch_protocol::connection::Form;
 
 use super::super::super::handles::{Handle, Listened, Listener, Opens};
-use super::super::super::layer::{Layer, Stability};
+use super::super::super::layer::Layer;
 use super::super::super::naming::{pascal, snake};
 use super::super::{deprecated_decorator, docstring, warnings};
 use super::{ASYNC, Imports, Mode, WARN_ENTRY, Wrapped, annotation, wrapped};
@@ -157,8 +157,8 @@ fn opened_class(
             listened.spelled(Form::Python),
             listened.description
         ),
-        Stability::Stable,
-        None,
+        listened.stability,
+        listened.deprecated.as_ref(),
     ));
     let _ = write!(
         text,
@@ -174,7 +174,12 @@ fn opened_class(
             );
         };
         let _ = writeln!(text, "\n    @property\n    def {name}(self) -> {returns}:");
-        text.push_str(&docstring("        ", description, Stability::Stable, None));
+        text.push_str(&docstring(
+            "        ",
+            description,
+            listened.stability,
+            None,
+        ));
         let _ = writeln!(text, "        return self._payload.{name}");
     }
     text.push('\n');
@@ -206,8 +211,8 @@ fn opened_class(
             "Registers `listener` for one of its own events (ADR 0081), which it gets one at a time, in order, each awaited before the next, until the `Subscription` returned closes or the call that opened it ends; one that throws is removed, and the next call on the `{parent}` raises `listener_failed`.\n\n{}",
             event_list(&opens.events)
         ),
-        Stability::Stable,
-        None,
+        listened.stability,
+        listened.deprecated.as_ref(),
     ));
     let _ = writeln!(
         text,

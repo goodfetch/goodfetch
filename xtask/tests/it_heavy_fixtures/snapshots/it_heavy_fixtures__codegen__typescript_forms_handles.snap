@@ -100,7 +100,11 @@ export class Session extends Handle {
   }
 }
 
-/** The `keyboard` of a `Page` (ADR 0099). */
+/**
+ * The `keyboard` of a `Page` (ADR 0099).
+ *
+ * @experimental
+ */
 export class PageKeyboard {
   readonly #host: HandleHost<types.PageId, CollieOperationTypes>;
 
@@ -137,7 +141,11 @@ export class Page extends Handle implements AsyncDisposable {
 
   readonly #host: HandleHost<types.PageId, CollieOperationTypes>;
   readonly #session: Session;
-  /** Its `keyboard`. */
+  /**
+   * Its `keyboard`.
+   *
+   * @experimental
+   */
   readonly keyboard: PageKeyboard;
 
   /** @internal The engine's answer, or the handle that builds it, makes one; a program never constructs one. */

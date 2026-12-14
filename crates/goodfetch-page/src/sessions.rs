@@ -6243,16 +6243,14 @@ fn egress(
 /// exceptions, or the Run sets `egress.local_addresses`, its connections
 /// then bound to the Session's addresses, none of which the switch ever
 /// removes (ADRs 0042 and 0044): none on a Borrowed browser, whose network
-/// the engine does not hold (ADR 0056), with the switch off and neither,
-/// or behind an `https://` proxy, which the relay does not chain through;
+/// the engine does not hold (ADR 0056), or with the switch off and neither;
 /// such a Session is held by interception alone. Its tasks are `tasks`',
 /// the Session's owner's.
 ///
 /// # Errors
 ///
 /// `local_address_unavailable` when the Session's local addresses give
-/// none now, or it has them behind an `https://` proxy; the relay's bind
-/// failing.
+/// none now; the relay's bind failing.
 async fn open_relay(
     (run, tasks): (&Arc<BrowserRun>, &TaskStarter),
     settings: &Values,
@@ -6279,20 +6277,7 @@ async fn open_relay(
     if local.is_none() && !on && tls.authority.is_none() {
         return Ok(None);
     }
-    let chain = match proxy {
-        None => None,
-        Some(proxy) => match proxy.chain() {
-            Some(chain) => Some(chain),
-            None if local.is_some() => {
-                return Err(local_address_refused(
-                    run,
-                    settings,
-                    LocalAddressFailure::ProxyNotRelayed,
-                ));
-            }
-            None => return Ok(None),
-        },
-    };
+    let chain = proxy.map(SessionProxy::chain);
     EgressRelay::open(relay_run(run, tasks), chain, tls, local)
         .await
         .map(|relay| Some(Arc::new(relay)))

@@ -44,7 +44,9 @@ use super::{
     OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
     interception_run, wait_deadline,
 };
-use crate::cdp::driver::{PageDriver, SessionEgress, counted_as_stealth_setup};
+use crate::cdp::driver::{
+    GUARD_MARKER, GUARD_WORLD, PageDriver, SessionEgress, counted_as_stealth_setup,
+};
 use crate::cdp::{CdpPage, TargetId};
 use crate::consent;
 use crate::consent_walls::Walls;
@@ -54,7 +56,9 @@ use crate::fingerprint_method::{self, FingerprintPlan};
 use crate::gesture_order::{GestureOrder, PointerAsks};
 use crate::hiding::{Hiding, PageHiding, Sheets};
 use crate::init_scripts::InitScripts;
-use crate::interception::{CharsetRefetch, OnDocument, PageHooks, PageInterception};
+use crate::interception::{
+    CharsetRefetch, ConsentHandling, OnDocument, PageHooks, PageInterception,
+};
 use crate::page_children::{self, OnChild};
 use crate::page_events::{self, PageEvents, Refusals};
 use crate::page_owner::{BrowserPagePart, PageOwner, PageParts, RequestPart};
@@ -618,6 +622,14 @@ impl Sessions {
                 &taken_in.walls,
             )
             .await?;
+        // When the Consent prompt runner is off it did not register the
+        // combined guard-world script, so install the guard marker alone
+        // (#4054).
+        if ConsentHandling::of(starting) == ConsentHandling::Off {
+            CdpPage::of(driver)
+                .add_world_script_opening(GUARD_MARKER.to_owned(), GUARD_WORLD)
+                .await?;
+        }
         // Each out-of-process frame and dedicated worker waits until the
         // interception holds it, it shows the page's identity, the runner
         // prepared it and the page's other parts took it in. Its identity

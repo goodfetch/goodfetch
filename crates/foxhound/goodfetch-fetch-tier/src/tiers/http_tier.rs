@@ -29,9 +29,9 @@ use goodfetch_page::page_value::{BrowserPages, PageValue, PooledSession, Release
 use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::foxhound::fetch::{FETCH_BACKEND, FetchTier, IDENTIFIED_CONTACT};
 use goodfetch_protocol::foxhound::report::BROWSER_VERSION_UNREAD;
-use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::page::emulation::BROWSER_LOCALE;
 use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_PROVIDER, PROXY_SERVER};
+use goodfetch_protocol::page::{BROWSER_HEADLESS_SHELL, SessionId};
 use goodfetch_protocol::run::RunWarning;
 use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_CLIENT_CERTIFICATES};
 use url::Url;
@@ -429,7 +429,22 @@ async fn transport_identity(
         .as_str()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    Ok(request.map(|doc| TransportIdentity::Browser(doc.with_locale(locale, host_lang))))
+    let headless_shell = settings
+        .value(&BROWSER_HEADLESS_SHELL)
+        .as_bool()
+        .unwrap_or(false);
+    // `chrome-headless-shell` emits its `--accept-lang` BCP-47 tag list
+    // verbatim on HTTP without adding `;q=` weights (so `navigator.languages`
+    // stays valid BCP-47 without header reordering; #3297); mirror that list
+    // when no explicit `browser.locale` override is active.
+    Ok(request.map(|doc| {
+        let doc = if locale.is_none() && headless_shell {
+            doc.with_accept_language(&DocumentRequest::accept_language_list_for_host(host_lang))
+        } else {
+            doc.with_locale(locale, host_lang)
+        };
+        TransportIdentity::Browser(doc)
+    }))
 }
 
 /// A transport wrapper that overrides the presented `accept-language` header

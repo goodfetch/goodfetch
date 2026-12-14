@@ -263,6 +263,17 @@ fn window_user_agent(headless: &str) -> String {
     headless.replace(HEADLESS_PRODUCT, WINDOW_PRODUCT)
 }
 
+/// The host platform token Chromium reports in `Sec-CH-UA-Platform`.
+const fn host_hint_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    }
+}
+
 /// The host architecture token Chromium reports in `Sec-CH-UA-Arch`.
 const fn host_hint_architecture() -> &'static str {
     if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
@@ -431,6 +442,44 @@ fn complete_high_entropy_hints(
     hints
 }
 
+/// Builds the full-Chromium window identity for `chrome-headless-shell`
+/// without opening `chrome://version/`, which the shell rejects
+/// (`net::ERR_INVALID_URL`, #3297).
+pub(super) fn for_headless_shell(user_agent: &str, product: &str) -> Identity {
+    let major = product
+        .split_once('/')
+        .and_then(|(_, version)| version.split('.').next())
+        .and_then(|major| major.parse::<usize>().ok());
+    let platform = host_hint_platform();
+    let brands = major.map(|major| {
+        crate::document_request::brand_versions(major)
+            .into_iter()
+            .map(|(brand, version)| emulation::UserAgentBrandVersion { brand, version })
+            .collect()
+    });
+    let hints = complete_high_entropy_hints(
+        emulation::UserAgentMetadata {
+            brands,
+            full_version_list: None,
+            full_version: None,
+            platform: platform.to_owned(),
+            platform_version: platform_version_for(platform, "").unwrap_or_default(),
+            architecture: host_hint_architecture().to_owned(),
+            model: String::new(),
+            mobile: false,
+            bitness: Some(host_hint_bitness().to_owned()),
+            wow64: Some(false),
+            form_factors: None,
+        },
+        product,
+        "",
+    );
+    Identity {
+        user_agent: window_user_agent(user_agent),
+        hints,
+    }
+}
+
 /// Reads the identity of `browser`, a headless build whose own user agent
 /// is `user_agent` and whose product string is `product`.
 ///
@@ -587,7 +636,7 @@ mod tests {
         Constraints, EngineFamily, ExitFacts, IdentitySeed, generate,
     };
 
-    use super::{complete_high_entropy_hints, emulation, metadata};
+    use super::{complete_high_entropy_hints, emulation, for_headless_shell, metadata};
 
     #[test]
     fn client_hints_map_to_cdp_user_agent_metadata() {
@@ -851,5 +900,62 @@ mod tests {
             ),
             scripted
         );
+    }
+
+    #[test]
+    fn for_headless_shell_masks_headless_chrome_and_populates_client_hints() {
+        let identity = for_headless_shell(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+            "HeadlessChrome/159.0.8154.6",
+        );
+
+        assert_eq!(
+            identity.user_agent(),
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+        );
+        assert!(!identity.user_agent().contains("HeadlessChrome"));
+
+        let hints = identity.hints();
+        // Major 159 (odd): Chromium first, made-up brand second (159 % 11 = 5 -> '/', 160 % 11 = 6 -> ')', 159 % 3 = 0 -> '8').
+        assert_eq!(
+            hints.brands,
+            Some(vec![
+                emulation::UserAgentBrandVersion {
+                    brand: "Chromium".to_owned(),
+                    version: "159".to_owned(),
+                },
+                emulation::UserAgentBrandVersion {
+                    brand: "Not/A)Brand".to_owned(),
+                    version: "8".to_owned(),
+                },
+            ])
+        );
+        assert_eq!(
+            hints.full_version_list,
+            Some(vec![
+                emulation::UserAgentBrandVersion {
+                    brand: "Chromium".to_owned(),
+                    version: "159.0.8154.6".to_owned(),
+                },
+                emulation::UserAgentBrandVersion {
+                    brand: "Not/A)Brand".to_owned(),
+                    version: "8.0.0.0".to_owned(),
+                },
+            ])
+        );
+        assert_eq!(hints.full_version.as_deref(), Some("159.0.8154.6"));
+        assert!(!hints.mobile);
+        assert_eq!(hints.wow64, Some(false));
+        assert_eq!(hints.form_factors, Some(vec!["Desktop".to_owned()]));
+        assert_ne!(hints.architecture, "");
+        assert!(hints.bitness.as_deref().is_some_and(|b| !b.is_empty()));
+        let expected_platform = if cfg!(target_os = "windows") {
+            "Windows"
+        } else if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            "Linux"
+        };
+        assert_eq!(hints.platform, expected_platform);
     }
 }

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::chrome::CanonicalChrome;
 use crate::identity::{HostIdentity, HostIdentityBuildParams};
 use crate::types::{
     CommandSpec, CoreAssignment, ExecutionClass, HostCapabilities, HostError, HostProbe,
@@ -152,4 +153,18 @@ pub trait HostBackend: Send + Sync {
     ///
     /// Returns [`HostError`] on launch, isolation, or accounting failure.
     fn run_workload(&self, spec: &CommandSpec) -> Result<WorkloadRun, HostError>;
+
+    /// Resolves the canonical Chromium/Chrome for Testing executable for
+    /// browser-backed workloads on this host.
+    ///
+    /// Production OS backends inherit this default implementation, which
+    /// delegates to [`crate::chrome::resolve_canonical_chrome`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic message if no canonical Chromium binary is
+    /// available, fails `--version`, or mismatches the expected version pin.
+    fn resolve_canonical_chrome(&self) -> Result<CanonicalChrome, String> {
+        crate::chrome::resolve_canonical_chrome(None, None)
+    }
 }

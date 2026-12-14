@@ -2318,6 +2318,10 @@ impl Wire {
     )]
     pub(crate) async fn accept(listener: &TcpListener) -> Option<Self> {
         let (stream, _) = listener.accept().await.ok()?;
+        // Disable Nagle's algorithm (matching Chromium's DevTools socket) so
+        // back-to-back pipelined CDP replies are never held behind Linux's
+        // delayed-ACK timer.
+        let _ = stream.set_nodelay(true);
         let socket = tokio_tungstenite::accept_async(stream).await.ok()?;
         Some(Self(Box::new(socket)))
     }

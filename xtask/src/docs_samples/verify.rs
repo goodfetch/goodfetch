@@ -163,7 +163,7 @@ fn expected_counts_by_runner(
         {
             continue;
         }
-        let counts_for_runner = if sample.runner == "rustdoc" {
+        let counts_for_runner = if matches!(sample.runner.as_str(), "rustdoc" | "pytest") {
             matches!(sample.check, Check::Run | Check::Static)
         } else {
             sample.check == Check::Run
@@ -235,7 +235,7 @@ fn check_runner_counts(
                         && sample.product == entry.product
                         && match entry.check {
                             Some(kind) => sample.check == kind,
-                            None if entry.runner == "rustdoc" => {
+                            None if matches!(entry.runner.as_str(), "rustdoc" | "pytest") => {
                                 matches!(sample.check, Check::Run | Check::Static)
                             }
                             None => sample.check == Check::Run,

@@ -442,6 +442,7 @@ fn check_passes_when_language_check_and_runner_counts_match_manifest() {
                 {"runner": "vitest", "product": "collie", "count": 2},
                 {"runner": "vitest", "product": "foxhound", "count": 1},
                 {"runner": "pytest", "product": "collie", "count": 2},
+                {"runner": "pytest", "product": "foxhound", "count": 1},
                 {"runner": "rustdoc", "product": "collie", "count": 1},
                 {"runner": "rustdoc", "product": "foxhound", "count": 1},
                 {"runner": "trycmd", "product": "collie", "count": 1},
@@ -513,6 +514,7 @@ fn check_fails_when_a_runner_count_differs_from_manifest() {
                 {"runner": "vitest", "product": "collie", "count": 99},
                 {"runner": "vitest", "product": "foxhound", "count": 1},
                 {"runner": "pytest", "product": "collie", "count": 2},
+                {"runner": "pytest", "product": "foxhound", "count": 1},
                 {"runner": "rustdoc", "product": "collie", "count": 1},
                 {"runner": "rustdoc", "product": "foxhound", "count": 1},
                 {"runner": "trycmd", "product": "collie", "count": 1},
@@ -550,6 +552,7 @@ fn check_fails_when_a_runner_with_samples_is_missing_from_runner_counts() {
                 {"runner": "vitest", "product": "collie", "count": 2},
                 {"runner": "vitest", "product": "foxhound", "count": 1},
                 {"runner": "pytest", "product": "collie", "count": 2},
+                {"runner": "pytest", "product": "foxhound", "count": 1},
                 {"runner": "rustdoc", "product": "collie", "count": 1},
                 {"runner": "rustdoc", "product": "foxhound", "count": 1},
                 {"runner": "trycmd", "product": "collie", "count": 1},
@@ -738,11 +741,24 @@ fn changed_selects_only_modified_runnable_samples_language_runner(
         filter_path.to_str().unwrap(),
     ]);
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
-    assert_eq!(output_val(&outcome.stdout, "count"), "1");
     assert_eq!(output_val(&outcome.stdout, "runners"), expected_runner);
     let files: Vec<String> =
         serde_json::from_str(&std::fs::read_to_string(&filter_path).unwrap()).unwrap();
-    assert_eq!(files, vec![expected_file.to_owned()]);
+    if expected_runner == "pytest" {
+        // Editing a shared-page Python sample triggers both Collie's runnable
+        // sample and Foxhound's static Python sample (BG-15).
+        assert_eq!(output_val(&outcome.stdout, "count"), "2");
+        assert_eq!(
+            files,
+            vec![
+                expected_file.to_owned(),
+                "python/foxhound/docs/guide/line_18.py".to_owned(),
+            ]
+        );
+    } else {
+        assert_eq!(output_val(&outcome.stdout, "count"), "1");
+        assert_eq!(files, vec![expected_file.to_owned()]);
+    }
     if expected_runner == "rustdoc" {
         let rustdoc_collie = output_val(&outcome.stdout, "rustdoc_collie");
         assert!(
@@ -1034,6 +1050,7 @@ fn check_fails_closed_on_zero_count_files_and_run_id_mismatches() {
                 {"runner": "vitest", "product": "collie", "count": 2, "run_id": "run-1"},
                 {"runner": "vitest", "product": "foxhound", "count": 1, "run_id": "run-2"},
                 {"runner": "pytest", "product": "collie", "count": 2, "run_id": "run-2"},
+                {"runner": "pytest", "product": "foxhound", "count": 1, "run_id": "run-2"},
                 {"runner": "rustdoc", "product": "collie", "count": 1, "run_id": "run-2"},
                 {"runner": "rustdoc", "product": "foxhound", "count": 1, "run_id": "run-2"},
                 {"runner": "trycmd", "product": "collie", "count": 1, "run_id": "run-2"},
@@ -1072,6 +1089,7 @@ fn check_fails_closed_on_zero_count_files_and_run_id_mismatches() {
                 {"runner": "vitest", "product": "collie", "count": 2, "run_id": "run-2"},
                 {"runner": "vitest", "product": "foxhound", "count": 1, "run_id": "run-2"},
                 {"runner": "pytest", "product": "collie", "count": 2, "run_id": "run-2"},
+                {"runner": "pytest", "product": "foxhound", "count": 1, "run_id": "run-2"},
                 {"runner": "rustdoc", "product": "collie", "count": 1, "run_id": "run-2"},
                 {"runner": "rustdoc", "product": "foxhound", "count": 1, "run_id": "run-2"},
                 {"runner": "trycmd", "product": "collie", "count": 1, "run_id": "run-2"},
@@ -1095,4 +1113,71 @@ fn check_fails_closed_on_zero_count_files_and_run_id_mismatches() {
         "{}\n{}",
         ok_outcome.stdout, ok_outcome.stderr
     );
+}
+
+/// Editing or adding a `python no_run` static sample selects `pytest` in
+/// `xtask docs-samples changed` and counts toward `pytest`'s expected sample
+/// count in `xtask docs-samples check` (BG-15).
+#[test]
+fn changed_and_check_include_python_no_run_static_samples() {
+    let (workspace, base) = init_git_docs_repo();
+    let original = workspace.read_text("docs/guide.mdx");
+    let updated = format!(
+        "{original}\n```python no_run\nasync def check_only() -> None:\n    return None\n```\n"
+    );
+    workspace.write("docs/guide.mdx", updated.as_bytes());
+    workspace.git(&["add", "-A"]);
+    workspace.git(&["commit", "--quiet", "-m", "Add python no_run sample"]);
+    let head = workspace.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let filter_path = workspace.path().join("target/changed-filter.json");
+    let changed = workspace.xtask(&[
+        "docs-samples",
+        "changed",
+        "--base",
+        &base,
+        "--head",
+        &head,
+        "--write-filter",
+        filter_path.to_str().unwrap(),
+    ]);
+    assert_eq!(changed.code, 0, "{}", changed.stderr);
+    assert_eq!(output_val(&changed.stdout, "runners"), "pytest");
+    assert_eq!(output_val(&changed.stdout, "pytest_collie"), "1");
+    assert_eq!(output_val(&changed.stdout, "pytest_foxhound"), "1");
+    let files: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&filter_path).unwrap()).unwrap();
+    assert_eq!(
+        files.len(),
+        2,
+        "expected collie + foxhound static sample files: {files:?}"
+    );
+
+    let extract = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(extract.code, 0, "{}", extract.stdout);
+    let runner_counts = workspace.path().join("target/runner-counts.json");
+    std::fs::write(
+        &runner_counts,
+        serde_json::to_string_pretty(&json!({
+            "counts": [
+                {"runner": "vitest", "product": "collie", "count": 2},
+                {"runner": "vitest", "product": "foxhound", "count": 1},
+                {"runner": "pytest", "product": "collie", "count": 3},
+                {"runner": "pytest", "product": "foxhound", "count": 2},
+                {"runner": "rustdoc", "product": "collie", "count": 1},
+                {"runner": "rustdoc", "product": "foxhound", "count": 1},
+                {"runner": "trycmd", "product": "collie", "count": 1},
+                {"runner": "rmcp", "product": "collie", "count": 1},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let checked = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--runner-counts",
+        runner_counts.to_str().unwrap(),
+    ]);
+    assert_eq!(checked.code, 0, "{}\n{}", checked.stdout, checked.stderr);
 }

@@ -20,7 +20,7 @@ use goodfetch_protocol::formats::RUN_INDEX;
 use rstest::rstest;
 use serde_json::Value;
 
-use super::Machine;
+use super::{DaemonTarget, Machine, StopWait, StoppedDaemon};
 
 /// Raises the lowest minor the Run index of the major of `version` in
 /// `home` records to `lowest_minor`, as a newer engine that a program links
@@ -629,5 +629,96 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
     assert!(
         files.running().unwrap().is_none(),
         "replacement Daemon should be stopped before Machine::stop returns"
+    );
+}
+
+/// How the wait for a Daemon asked to stop ends (`released`, `replaced` or
+/// its failure's Error code), and how long it lasted on the Machine's
+/// Clock, when that Daemon unpublishes itself and lets its serving lock go
+/// `stops_after` being asked. The lock and the runtime file are real; the
+/// Clock is paused, and the Daemon's stand-in is a task on its runtime, so
+/// time moves only from one of the wait's looks to the next and no case
+/// waits in real time.
+fn stop_wait_on_a_daemon_that_stops_after(stops_after: Duration) -> (String, Duration) {
+    let folder = tempfile::tempdir().unwrap();
+    let home = Home::new(folder.path().to_owned());
+    let identity = Identity {
+        product: Product::Collie,
+        product_version: ProductVersion::parse("2.6.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let settings =
+        SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
+    let environment = BTreeMap::new();
+    let runtime = goodfetch_test_support::runtime();
+    let _on_runtime = runtime.enter();
+    let clock = Clock::paused(std::time::UNIX_EPOCH);
+    let machine = Machine {
+        identity: &identity,
+        home: &home,
+        environment: &environment,
+        executable: Some(std::env::current_exe().unwrap()),
+        clock,
+        settings: &settings,
+    };
+    let files = DaemonFiles::of(&home, &identity.product_version);
+    let serving_lock = files.serving_lock().unwrap();
+    let asked = DaemonRuntimeFile {
+        endpoint: DaemonEndpoint::Unix(folder.path().join("daemon.sock")),
+        token: DaemonToken::new("asked-token"),
+        version: identity.product_version.clone(),
+        pid: std::process::id(),
+    };
+    files.publish(&asked).unwrap();
+    let stopped = StoppedDaemon {
+        target: DaemonTarget::Plain(asked.endpoint.clone()),
+        token: asked.token.clone(),
+        pid: Some(asked.pid),
+    };
+    let daemon_files = files.clone();
+    runtime.spawn(async move {
+        clock.sleep(stops_after).await;
+        daemon_files.unpublish(asked.pid).unwrap();
+        drop(serving_lock);
+    });
+    let asked_at = clock.now();
+
+    let waited = machine.wait_for_stopped_daemon(&runtime, &stopped);
+
+    let lasted = clock.now().duration_since(asked_at);
+    let ended = match waited {
+        Ok(StopWait::Released) => "released".to_owned(),
+        Ok(StopWait::Replaced) => "replaced".to_owned(),
+        Err(failure) => failure.into_error().data.code,
+    };
+    (ended, lasted)
+}
+
+/// A Daemon asked to stop that lets its serving lock go before the stop
+/// deadline ends the wait as released, once the lock is free and short of
+/// the deadline.
+#[test]
+fn stop_wait_ends_released_once_the_daemon_lets_its_serving_lock_go_before_the_stop_deadline() {
+    let (ended, lasted) = stop_wait_on_a_daemon_that_stops_after(Duration::from_secs(15));
+
+    assert_eq!(ended, "released");
+    assert!(
+        (Duration::from_secs(15)..Duration::from_secs(30)).contains(&lasted),
+        "the wait lasted {lasted:?}"
+    );
+}
+
+/// A Daemon asked to stop that still holds its serving lock when the stop
+/// deadline passes fails the wait at the deadline, as a Daemon that cannot
+/// be reached, instead of keeping its Client waiting. Its stand-in stops
+/// after twice the deadline, so a wait that has no deadline ends late, as
+/// released, and never hangs this test.
+#[test]
+fn stop_wait_fails_at_the_stop_deadline_while_the_daemon_holds_its_serving_lock() {
+    let (ended, lasted) = stop_wait_on_a_daemon_that_stops_after(Duration::from_secs(60));
+
+    assert_eq!(
+        (ended.as_str(), lasted),
+        ("daemon_unreachable", Duration::from_secs(30))
     );
 }

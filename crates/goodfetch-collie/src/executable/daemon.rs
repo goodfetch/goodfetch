@@ -130,9 +130,10 @@ pub(super) fn per_install(settings: Option<&Resolved>) -> bool {
 /// found went away, or handed over, before it gives up.
 const ATTEMPTS: usize = 3;
 
-/// How long a Client waits for a Daemon that went away to stop before it
-/// looks again: a stop checkpoints the Daemon's Runs, each within
-/// `timeout.close`'s 30 seconds.
+/// How long a Client waits for a Daemon to stop: one that went away,
+/// before it looks again, and one it asked to stop, before that stop fails.
+/// A stop checkpoints the Daemon's Runs, each within `timeout.close`'s 30
+/// seconds.
 const STOPPING: Duration = Duration::from_secs(30);
 
 /// How often a Client that waits for a stopping Daemon looks at its
@@ -792,8 +793,9 @@ impl Machine<'_> {
         }
     }
 
-    /// Asks the running Daemon to stop and waits until it has; `None` when
-    /// none runs.
+    /// Asks the running Daemon to stop and waits until it has, at most
+    /// [`STOPPING`] from each ask: one that still holds its serving lock then
+    /// fails the stop as `daemon_unreachable`. `None` when none runs.
     pub(super) fn stop(&self) -> Result<Option<DaemonStopping>, Failure> {
         let mut last_stopping: Option<DaemonStopping> = None;
         for _ in 0..ATTEMPTS {
@@ -845,16 +847,22 @@ impl Machine<'_> {
         )))
     }
 
-    /// Waits for `stopped` to release its serving lock without blocking
-    /// unconditionally on a fast-handover replacement's serving lock. Each
-    /// wait between two looks is the Machine's Clock's, on `runtime`, the
-    /// runtime that Clock runs on.
+    /// Waits, at most [`STOPPING`], for `stopped` to release its serving
+    /// lock without blocking unconditionally on a fast-handover
+    /// replacement's serving lock. Once that stop deadline passes with
+    /// `stopped` still holding the lock, it fails as `daemon_unreachable`,
+    /// so a Daemon that never stops keeps no Client waiting. The deadline
+    /// and each wait between two looks are the Machine's Clock's, on
+    /// `runtime`, the runtime that Clock runs on.
     fn wait_for_stopped_daemon(
         &self,
         runtime: &tokio::runtime::Runtime,
         stopped: &StoppedDaemon,
     ) -> Result<StopWait, Failure> {
         let files = self.files();
+        // The Clock reads the time of the runtime it waits on.
+        let _on_runtime = runtime.enter();
+        let deadline = self.clock.now() + STOPPING;
         loop {
             match files
                 .try_existing_serving_lock()
@@ -871,10 +879,33 @@ impl Machine<'_> {
                     {
                         return Ok(StopWait::Replaced);
                     }
-                    runtime.block_on(self.clock.sleep(STOP_POLL));
+                    let now = self.clock.now();
+                    if now >= deadline {
+                        return Err(self.not_stopped(stopped));
+                    }
+                    runtime.block_on(self.clock.sleep_until(deadline.min(now + STOP_POLL)));
                 }
             }
         }
+    }
+
+    /// The failure of a stop whose Daemon, `stopped`, still held its
+    /// serving lock [`STOPPING`] after it was asked to stop:
+    /// `daemon_unreachable`, naming its process when its runtime file gave
+    /// one.
+    fn not_stopped(&self, stopped: &StoppedDaemon) -> Failure {
+        let process = stopped
+            .pid
+            .map(|pid| format!(" (PID {pid})"))
+            .unwrap_or_default();
+        Failure::of(unreachable(
+            format!(
+                "The Daemon of major {}{process} still holds its serving lock {} seconds after it was asked to stop.",
+                self.major(),
+                STOPPING.as_secs()
+            ),
+            "Wait for the Daemon to stop, or end its process if it does not, then run the command again.",
+        ))
     }
 
     /// Waits for any in-flight start or handover holding an existing

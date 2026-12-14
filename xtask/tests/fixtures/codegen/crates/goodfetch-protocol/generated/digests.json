@@ -16,14 +16,14 @@
     }
   },
   "sdks/typescript/collie-client/src/generated/types.ts": {
-    "input": "f7cc8b00bcda220e36d05fd8af8533e1b15f63416579b799863ae31cd1f9a937",
+    "input": "499d15b9cbb9a54d573cd72b1b701f24afd78fd5b16f3d935df247bd5f687adc",
     "output": "dbbf05f497fbdeecb7b47deb73b90068695fc3fad972e82ce20290a2aa2a42b6",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }
   },
   "sdks/typescript/foxhound/src/generated/types.ts": {
-    "input": "118bae90eb320a30d0e4a301611183c4f3cecfe3b51c191612bd07dcd8869149",
+    "input": "9ece750d7532095d7c1ddb126e9b86a76d5187ec100ef07ff252e4f81c1ddb60",
     "output": "c092c58250197bb56cce8249f81990ba5bafa1795d8b9e5d0ffe97e2f4e54590",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
@@ -38,7 +38,7 @@
     }
   },
   "test-support/typescript/src/generated/result-document.ts": {
-    "input": "bb841026b5982a6a4b050586cd92a4fa79bf49f34079223038968541c98f3859",
+    "input": "5a7abf46e0daa30aca15f655daf9f2cc84021914f01da7ff639fbafbe9fe9da4",
     "output": "79593e4a8821cdebc50ce5a69c9f6ed8afafcc491989bd3e16b1cd6d321a61c1",
     "tools": {
       "json-schema-to-typescript": "16.0.0"

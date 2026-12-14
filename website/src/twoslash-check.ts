@@ -3,7 +3,16 @@
 // against that Product's packages on `STYLE.md`'s TypeScript 6 alias, strips
 // Twoslash cut markers from the rendered code, and attaches hover info.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  type Stats,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, sep } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -15,6 +24,9 @@ import { parseTwoslashHovers, type TwoslashHover } from "./twoslash-hovers.ts";
 export { parseTwoslashHovers, type TwoslashHover };
 export type ProductRendering = "collie" | "foxhound";
 export type TwoslashCompilerOptions = Ts6CompilerOptions;
+export type TwoslashCompilerOptionOverrides = {
+  [K in keyof TwoslashCompilerOptions]?: TwoslashCompilerOptions[K] | undefined;
+};
 
 export interface TwoslashCodeNode extends MarkdownNode {
   type: "code";
@@ -39,7 +51,7 @@ export interface TwoslashCheckOptions {
   /** Optional explicit context fingerprint override (defaults to hashing SDK TypeScript sources and toolchain versions). */
   contextFingerprint?: string | undefined;
   /** Optional TypeScript compiler option overrides merged into the effective Twoslash options. */
-  compilerOptions?: Partial<TwoslashCompilerOptions> | undefined;
+  compilerOptions?: TwoslashCompilerOptionOverrides | undefined;
 }
 
 export interface TwoslashProductTiming {
@@ -102,22 +114,69 @@ function readPackageVersion(specifier: string): string {
   return "unknown";
 }
 
-function collectTypeScriptSources(dir: string, out: string[]): void {
-  if (!existsSync(dir)) {
+const EXCLUDED_SOURCE_DIRS: ReadonlySet<string> = new Set(["node_modules", "dist"]);
+const EXCLUDED_TYPE_DIRS: ReadonlySet<string> = new Set(["node_modules"]);
+const TEST_FILE_PATTERN = /\.(?:test|spec)\./;
+
+function safeStat(path: string): Stats | undefined {
+  try {
+    return statSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function safeRealpath(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function isDirectoryFollowingSymlinks(path: string): boolean {
+  return safeStat(path)?.isDirectory() === true;
+}
+
+function isTypeScriptSourceFile(name: string): boolean {
+  if (TEST_FILE_PATTERN.test(name)) {
+    return false;
+  }
+  return name.endsWith(".ts") || name.endsWith(".mts") || name.endsWith(".cts");
+}
+
+function isTypeDeclarationFile(name: string): boolean {
+  return name.endsWith(".d.ts") || name.endsWith(".d.mts") || name.endsWith(".d.cts");
+}
+
+function collectFilesFollowingSymlinks(
+  dir: string,
+  out: string[],
+  excludedDirs: ReadonlySet<string>,
+  includeFile: (name: string) => boolean,
+  seenDirs: Set<string> = new Set(),
+): void {
+  const realDir = safeRealpath(dir);
+  if (realDir === undefined || seenDirs.has(realDir) || !isDirectoryFollowingSymlinks(realDir)) {
     return;
   }
+  seenDirs.add(realDir);
+
   const entries = readdirSync(dir, { withFileTypes: true }).toSorted((a, b) =>
     a.name.localeCompare(b.name),
   );
   for (const entry of entries) {
+    if (excludedDirs.has(entry.name)) {
+      continue;
+    }
     const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      collectTypeScriptSources(full, out);
-    } else if (
-      entry.isFile() &&
-      (entry.name.endsWith(".ts") || entry.name.endsWith(".d.ts")) &&
-      !entry.name.endsWith(".test.ts")
-    ) {
+    const stat = safeStat(full);
+    if (stat === undefined) {
+      continue;
+    }
+    if (stat.isDirectory()) {
+      collectFilesFollowingSymlinks(full, out, excludedDirs, includeFile, seenDirs);
+    } else if (stat.isFile() && includeFile(entry.name)) {
       out.push(full);
     }
   }
@@ -154,16 +213,31 @@ function resolveProductPackageDirs(repoRoot: string, product: ProductRendering):
       a.name.localeCompare(b.name),
     );
     for (const entry of entries) {
-      if (!entry.isDirectory()) {
+      const candidate = join(groupDir, entry.name);
+      if (!isDirectoryFollowingSymlinks(candidate)) {
         continue;
       }
-      const candidate = join(groupDir, entry.name);
       if (existsSync(join(candidate, "package.json"))) {
         dirs.push(candidate);
       }
     }
   }
   return dirs;
+}
+
+function discoverTypeRootPackages(typeRoots: readonly string[]): string[] {
+  const discovered = new Set<string>();
+  for (const root of typeRoots) {
+    if (!isDirectoryFollowingSymlinks(root)) {
+      continue;
+    }
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.name.startsWith(".") && isDirectoryFollowingSymlinks(join(root, entry.name))) {
+        discovered.add(entry.name);
+      }
+    }
+  }
+  return [...discovered].toSorted();
 }
 
 function hashExternalTypes(
@@ -173,58 +247,58 @@ function hashExternalTypes(
   const typeRoots = Array.isArray(compilerOptions.typeRoots) ? compilerOptions.typeRoots : [];
   let typeNames: string[];
   if (Array.isArray(compilerOptions.types)) {
-    typeNames = [...compilerOptions.types].toSorted();
-  } else {
-    const discovered = new Set<string>();
-    for (const root of typeRoots) {
-      if (!existsSync(root)) {
-        continue;
-      }
-      for (const entry of readdirSync(root, { withFileTypes: true })) {
-        if (entry.isDirectory() && !entry.name.startsWith(".")) {
-          discovered.add(entry.name);
-        }
+    const requested = new Set(compilerOptions.types);
+    if (requested.has("*")) {
+      requested.delete("*");
+      for (const discovered of discoverTypeRootPackages(typeRoots)) {
+        requested.add(discovered);
       }
     }
-    typeNames = [...discovered].toSorted();
+    typeNames = [...requested].toSorted();
+  } else {
+    typeNames = discoverTypeRootPackages(typeRoots);
   }
 
   for (const typeName of typeNames) {
     let resolvedDir: string | undefined;
     for (const root of typeRoots) {
       const candidate = join(root, typeName);
-      if (existsSync(join(candidate, "package.json"))) {
+      if (isDirectoryFollowingSymlinks(candidate)) {
         resolvedDir = candidate;
         break;
       }
     }
     if (resolvedDir !== undefined) {
       const pkgPath = join(resolvedDir, "package.json");
-      const rawPkg = readFileSync(pkgPath);
-      let version = "unknown";
-      let entryRel = "index.d.ts";
-      try {
-        const parsed: unknown = JSON.parse(rawPkg.toString("utf8"));
-        if (isRecord(parsed)) {
-          if (typeof parsed["version"] === "string") {
+      if (safeStat(pkgPath)?.isFile() === true) {
+        const rawPkg = readFileSync(pkgPath);
+        let version = "unknown";
+        try {
+          const parsed: unknown = JSON.parse(rawPkg.toString("utf8"));
+          if (isRecord(parsed) && typeof parsed["version"] === "string") {
             version = parsed["version"];
           }
-          if (typeof parsed["types"] === "string") {
-            entryRel = parsed["types"];
-          } else if (typeof parsed["typings"] === "string") {
-            entryRel = parsed["typings"];
-          }
+        } catch {
+          // Keep fallback version token; raw package.json bytes are still hashed below.
         }
-      } catch {
-        // Keep fallback version token; raw package.json bytes are still hashed below.
+        hash.update(`types:${typeName}:version:${version}\0`);
+        hash.update(rawPkg);
+        hash.update("\0");
+      } else {
+        hash.update(`types:${typeName}:no-package-json\0`);
       }
-      hash.update(`types:${typeName}:version:${version}\0`);
-      hash.update(rawPkg);
-      hash.update("\0");
-      const entryFile = join(resolvedDir, entryRel);
-      if (existsSync(entryFile)) {
-        hash.update(`types:${typeName}:entry:${entryRel}\0`);
-        hash.update(readFileSync(entryFile));
+
+      const declFiles: string[] = [];
+      collectFilesFollowingSymlinks(
+        resolvedDir,
+        declFiles,
+        EXCLUDED_TYPE_DIRS,
+        isTypeDeclarationFile,
+      );
+      for (const declFile of declFiles) {
+        const rel = relative(resolvedDir, declFile).split(sep).join("/");
+        hash.update(`types:${typeName}:file:${rel}\0`);
+        hash.update(readFileSync(declFile));
         hash.update("\0");
       }
     } else {
@@ -254,14 +328,8 @@ function computeProductContextHash(
   const files: string[] = [];
   for (const pkgDir of resolveProductPackageDirs(repoRoot, product)) {
     const srcDir = join(pkgDir, "src");
-    if (existsSync(srcDir)) {
-      collectTypeScriptSources(srcDir, files);
-    } else {
-      const rootIndex = join(pkgDir, "index.ts");
-      if (existsSync(rootIndex)) {
-        files.push(rootIndex);
-      }
-    }
+    const sourceRoot = isDirectoryFollowingSymlinks(srcDir) ? srcDir : pkgDir;
+    collectFilesFollowingSymlinks(sourceRoot, files, EXCLUDED_SOURCE_DIRS, isTypeScriptSourceFile);
   }
   for (const file of files) {
     hash.update(relative(repoRoot, file).split(sep).join("/"));
@@ -418,9 +486,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function buildCompilerOptions(
   repoRoot: string,
   product: ProductRendering,
-  overrides?: Partial<TwoslashCompilerOptions>,
+  overrides?: TwoslashCompilerOptionOverrides,
 ): TwoslashCompilerOptions {
-  const base: TwoslashCompilerOptions = {
+  const options: TwoslashCompilerOptions = {
     strict: true,
     exactOptionalPropertyTypes: true,
     noUncheckedIndexedAccess: true,
@@ -438,9 +506,16 @@ function buildCompilerOptions(
     paths: productPaths(repoRoot, product),
   };
   if (overrides === undefined) {
-    return base;
+    return options;
   }
-  return { ...base, ...overrides };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) {
+      delete options[key];
+    } else {
+      options[key] = value;
+    }
+  }
+  return options;
 }
 
 function buildTwoslasher(

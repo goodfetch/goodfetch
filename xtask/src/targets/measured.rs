@@ -15,6 +15,7 @@ use goodfetch_protocol::catalog::Product;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::rss::RssMetric;
 use crate::rss::crawl::CONCURRENCY;
 use crate::rss::peaks::{self, Peak, parse_name};
 use crate::rss::scenario::Scenario;
@@ -330,7 +331,7 @@ impl Measured {
     pub(crate) fn metrics(&self, scenario: Scenario, product: Product) -> Vec<&str> {
         peaks::primary(&self.peaks)
             .filter(|peak| peak.product == product && peak.scenario == scenario)
-            .filter_map(|peak| peak.metric.as_deref())
+            .filter_map(|peak| peak.metric.map(RssMetric::as_str))
             .collect()
     }
 
@@ -345,8 +346,7 @@ impl Measured {
             .filter(|peak| peak.product == product && peak.scenario == scenario)
             .filter_map(|peak| {
                 peak.fallback_metric
-                    .as_deref()
-                    .map(|metric| (metric, peak.fallback_reason.as_deref()))
+                    .map(|metric| (metric.as_str(), peak.fallback_reason.as_deref()))
             })
             .collect()
     }

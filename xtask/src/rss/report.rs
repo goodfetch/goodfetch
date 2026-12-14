@@ -17,6 +17,7 @@ use quick_xml::escape::escape;
 
 use crate::perf::{Figure, Figures, Recorded};
 
+use super::RssMetric;
 use super::ceilings::{self, Ceilings};
 use super::peaks::{Peak, primary};
 use super::platform::Platform;
@@ -33,7 +34,7 @@ pub(crate) struct Row {
     pub(crate) scenario: Scenario,
     pub(crate) peak: u64,
     pub(crate) ceiling: Option<u64>,
-    pub(crate) metric: Option<String>,
+    pub(crate) metric: Option<RssMetric>,
     pub(crate) working_set_bytes: Option<u64>,
     /// Kernel high-water mark of the run that supplied the primary peak.
     pub(crate) cgroup_peak_bytes: Option<u64>,
@@ -44,7 +45,7 @@ pub(crate) struct Row {
     pub(crate) first_delivered_result_bytes: Option<u64>,
     pub(crate) idle_bytes: Option<u64>,
     pub(crate) workload_peak_bytes: Option<u64>,
-    pub(crate) fallback_metric: Option<String>,
+    pub(crate) fallback_metric: Option<RssMetric>,
     pub(crate) fallback_reason: Option<String>,
     pub(crate) invalid_samples: Option<u64>,
     pub(crate) invalid_sample_reason: Option<String>,
@@ -93,7 +94,7 @@ pub(crate) fn rows(peaks: &[Peak], ceilings: Option<&Ceilings>) -> Vec<Row> {
             scenario: key.2,
             peak: peak.bytes,
             ceiling: ceilings.and_then(|ceilings| ceilings.get(key)),
-            metric: peak.metric.clone(),
+            metric: peak.metric,
             working_set_bytes: peak.working_set_bytes,
             cgroup_peak_bytes: peak.cgroup_peak_bytes,
             max_cgroup_peak_bytes,
@@ -102,7 +103,7 @@ pub(crate) fn rows(peaks: &[Peak], ceilings: Option<&Ceilings>) -> Vec<Row> {
             first_delivered_result_bytes: peak.first_delivered_result_bytes,
             idle_bytes: peak.idle_bytes,
             workload_peak_bytes: peak.workload_peak_bytes,
-            fallback_metric: peak.fallback_metric.clone(),
+            fallback_metric: peak.fallback_metric,
             fallback_reason: peak.fallback_reason.clone(),
             invalid_samples: peak.invalid_samples,
             invalid_sample_reason: peak.invalid_sample_reason.clone(),
@@ -159,8 +160,8 @@ pub(crate) fn summary(rows: &[Row], has_ceilings: bool, ceilings_file: &Path) ->
         text.push_str("\n### Probe metrics and disclosures\n\n");
         for row in rows.iter().filter(|row| row.has_disclosures()) {
             let mut parts = Vec::new();
-            if let Some(metric) = &row.metric {
-                parts.push(format!("metric=`{metric}`"));
+            if let Some(metric) = row.metric {
+                parts.push(format!("metric=`{}`", metric.as_str()));
             }
             if let Some(ws) = row.working_set_bytes {
                 parts.push(format!("working-set={}", mebibytes(ws)));
@@ -189,9 +190,10 @@ pub(crate) fn summary(rows: &[Row], has_ceilings: bool, ceilings_file: &Path) ->
             if let Some(bytes) = row.workload_peak_bytes {
                 parts.push(format!("workload-peak={}", mebibytes(bytes)));
             }
-            if let Some(fb) = &row.fallback_metric {
+            if let Some(fallback) = row.fallback_metric {
                 parts.push(format!(
-                    "fallback=`{fb}` ({})",
+                    "fallback=`{}` ({})",
+                    fallback.as_str(),
                     row.fallback_reason.as_deref().unwrap_or("disclosed")
                 ));
             } else if let Some(reason) = &row.fallback_reason {
@@ -268,11 +270,11 @@ fn write_junit_properties(xml: &mut String, row: &Row) {
         "        <property name=\"peak-bytes\" value=\"{}\"/>",
         row.peak
     );
-    if let Some(metric) = &row.metric {
+    if let Some(metric) = row.metric {
         let _ = writeln!(
             xml,
             "        <property name=\"metric\" value=\"{}\"/>",
-            escape(metric)
+            metric.as_str()
         );
     }
     for (name, value) in [
@@ -292,11 +294,11 @@ fn write_junit_properties(xml: &mut String, row: &Row) {
             let _ = writeln!(xml, "        <property name=\"{name}\" value=\"{bytes}\"/>");
         }
     }
-    if let Some(fallback) = &row.fallback_metric {
+    if let Some(fallback) = row.fallback_metric {
         let _ = writeln!(
             xml,
             "        <property name=\"fallback-metric\" value=\"{}\"/>",
-            escape(fallback)
+            fallback.as_str()
         );
     }
     if let Some(reason) = &row.fallback_reason {

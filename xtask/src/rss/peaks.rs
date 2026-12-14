@@ -36,7 +36,7 @@ pub(crate) struct Peak {
     pub(crate) executable_bytes: Option<u64>,
     /// The resident-memory metric that produced `bytes` (e.g. `sum_pss`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) metric: Option<String>,
+    pub(crate) metric: Option<RssMetric>,
     /// Peak working-set bytes (`cgroup v2` `memory.current - inactive_file` on Linux).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) working_set_bytes: Option<u64>,
@@ -63,7 +63,7 @@ pub(crate) struct Peak {
     pub(crate) workload_peak_bytes: Option<u64>,
     /// Fallback metric disclosed when a non-primary metric or collection path ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) fallback_metric: Option<String>,
+    pub(crate) fallback_metric: Option<RssMetric>,
     /// Reason why a fallback metric or collection path was used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fallback_reason: Option<String>,
@@ -82,7 +82,7 @@ impl Peak {
 
     fn is_linux_pss(&self) -> bool {
         matches!(self.platform, Platform::LinuxX64 | Platform::LinuxArm64)
-            && self.metric.as_deref() == Some(RssMetric::SumPss.as_str())
+            && self.metric == Some(RssMetric::SumPss)
     }
 }
 

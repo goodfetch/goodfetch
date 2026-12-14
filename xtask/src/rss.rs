@@ -21,8 +21,9 @@ pub(crate) mod scenario;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Args, Subcommand};
+use serde::{Deserialize, Serialize};
 
 use crate::check::{self, Finding};
 use crate::environment::Environment;
@@ -31,7 +32,8 @@ use crate::output;
 use scenario::Scenario;
 
 /// The metric shared by the process probe, its text protocol and the peaks file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum RssMetric {
     /// Simultaneous sum of `/proc/<pid>/smaps_rollup` `Pss` across live descendants.
     SumPss,
@@ -60,17 +62,7 @@ impl RssMetric {
     }
 
     pub(crate) fn parse(raw: &str) -> Result<Self> {
-        match raw.trim() {
-            "sum_pss" => Ok(Self::SumPss),
-            "cgroup_memory_peak" => Ok(Self::CgroupMemoryPeak),
-            "phys_footprint" => Ok(Self::PhysFootprint),
-            "private_working_set" => Ok(Self::PrivateWorkingSet),
-            "getrusage_max_rss" => Ok(Self::GetrusageMaxRss),
-            "get_process_memory_info_peak_working_set" => {
-                Ok(Self::GetProcessMemoryInfoPeakWorkingSet)
-            }
-            other => bail!("unknown RSS probe metric `{other}`"),
-        }
+        peaks::parse_name(raw.trim())
     }
 }
 

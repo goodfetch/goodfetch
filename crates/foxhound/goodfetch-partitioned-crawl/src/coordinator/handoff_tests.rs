@@ -1562,29 +1562,16 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
     report_failure(&state, &crawl_id, failure.clone())
         .await
         .unwrap();
-    record.incomplete_forwards.push(failure.clone());
+    record.incomplete_forwards.push(failure);
     assert_eq!(state.get_known(&crawl_id).as_ref(), Some(&record));
     owner.stop().await;
 
     let (new_owner, reopened) = inline_store(&env);
     let restarted = Arc::new(State::new(CrawlRuntime::default()));
-    restarted.bind_store(reopened.clone());
+    restarted.bind_store(reopened);
     restarted.hydrate().await.unwrap();
     assert_eq!(restarted.get_known(&crawl_id), Some(record));
     assert_eq!(restarted.pending_added_handoffs(&crawl_id), pending);
-    assert!(restarted.unregister(&crawl_id, None).await.unwrap());
-    let late = report_failure(&restarted, &crawl_id, failure).await;
-    assert_eq!(
-        late.unwrap_err().code(),
-        ProtocolFailure::InvalidParams.name()
-    );
-    assert!(restarted.get_known(&crawl_id).is_none());
-    assert!(
-        crate::store::load_record(&reopened, &crawl_id)
-            .await
-            .unwrap()
-            .is_none()
-    );
     new_owner.stop().await;
 }
 

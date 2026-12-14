@@ -3666,37 +3666,58 @@ mod tests {
     }
 
     #[rstest]
-    #[case::pairs(2, 2)]
-    #[case::isolated_failure(3, 1)]
-    #[case::isolated_pass(1, 3)]
-    #[case::unequal_runs(2, 3)]
-    #[case::long_runs(5, 5)]
+    #[case::pairs_offset_0(2, 2, 0)]
+    #[case::pairs_offset_1(2, 2, 1)]
+    #[case::pairs_offset_2(2, 2, 2)]
+    #[case::pairs_offset_3(2, 2, 3)]
+    #[case::isolated_failure_offset_0(3, 1, 0)]
+    #[case::isolated_failure_offset_1(3, 1, 1)]
+    #[case::isolated_failure_offset_2(3, 1, 2)]
+    #[case::isolated_failure_offset_3(3, 1, 3)]
+    #[case::isolated_pass_offset_0(1, 3, 0)]
+    #[case::isolated_pass_offset_1(1, 3, 1)]
+    #[case::isolated_pass_offset_2(1, 3, 2)]
+    #[case::isolated_pass_offset_3(1, 3, 3)]
+    #[case::unequal_runs_offset_0(2, 3, 0)]
+    #[case::unequal_runs_offset_1(2, 3, 1)]
+    #[case::unequal_runs_offset_2(2, 3, 2)]
+    #[case::unequal_runs_offset_3(2, 3, 3)]
+    #[case::unequal_runs_offset_4(2, 3, 4)]
+    #[case::long_runs_offset_0(5, 5, 0)]
+    #[case::long_runs_offset_1(5, 5, 1)]
+    #[case::long_runs_offset_2(5, 5, 2)]
+    #[case::long_runs_offset_3(5, 5, 3)]
+    #[case::long_runs_offset_4(5, 5, 4)]
+    #[case::long_runs_offset_5(5, 5, 5)]
+    #[case::long_runs_offset_6(5, 5, 6)]
+    #[case::long_runs_offset_7(5, 5, 7)]
+    #[case::long_runs_offset_8(5, 5, 8)]
+    #[case::long_runs_offset_9(5, 5, 9)]
     fn facf_rejects_periodic_outcomes_independent_of_the_checkout(
         #[case] passing: u32,
         #[case] failing: u32,
+        #[case] offset: u32,
+        #[values(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)] changes: usize,
     ) {
-        let period = passing + failing;
         let config = super::FacfConfig::default();
-        for changes in 1..=16 {
-            let commits = synthetic_commits(changes);
-            for offset in 0..period {
-                let mut calls = 0;
-                let decision = super::run_facf_bisect(&commits, config, |_, _, probe| {
-                    calls += 1;
-                    Ok(if (probe - 1 + offset) % period < passing {
-                        super::FacfObservation::Good
-                    } else {
-                        super::FacfObservation::Bad
-                    })
-                })
-                .expect("run_facf_bisect");
-                assert!(
-                    matches!(decision, super::FacfDecision::Inconclusive { probes, .. }
-                        if probes == calls && probes <= config.max_probes),
-                    "{changes} changes, offset {offset}, {calls} probes: {decision:?}"
-                );
-            }
-        }
+        let period = passing + failing;
+        let commits = synthetic_commits(changes);
+        let mut calls = 0;
+        let decision = super::run_facf_bisect(&commits, config, |_, _, probe| {
+            calls += 1;
+            Ok(if (probe - 1 + offset) % period < passing {
+                super::FacfObservation::Good
+            } else {
+                super::FacfObservation::Bad
+            })
+        })
+        .expect("run_facf_bisect");
+
+        assert!(
+            matches!(decision, super::FacfDecision::Inconclusive { probes, .. }
+                if probes == calls && probes <= config.max_probes),
+            "{changes} changes, offset {offset}, {calls} probes: {decision:?}"
+        );
     }
 
     fn alternating_outcome(probe: u32) -> super::FacfObservation {

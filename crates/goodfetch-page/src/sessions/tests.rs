@@ -4711,3 +4711,49 @@ fn reimport_source_preserves_off_origin_storage_across_resume() {
     assert_eq!(r["s2_app"], json!([["tok2", "v3"]]), "{reply}");
     assert_eq!(r["s2_billing"], json!([["tier", "enterprise"]]), "{reply}");
 }
+
+/// A Session with `egress.local_addresses` behind an `https://` proxy opens
+/// cleanly without raising `local_address_unavailable`, because the egress
+/// relay chains `https://` upstream proxies inside TLS (ADR 0044, #3753).
+/// Covers: story:4-48
+#[test]
+fn a_session_with_local_addresses_behind_an_https_proxy_opens() {
+    let env = TestEnv::new();
+    let version = ProductVersion::parse("1.4.0").unwrap();
+
+    let [started, opened, finished] = scripted_calls_with_settings(
+        &env,
+        &version,
+        &json!({ "browser": { "headless": false } }),
+        [
+            (
+                "run.start",
+                json!({
+                    "run_id": "https-proxy-local-address",
+                    "settings": {
+                        "egress": { "local_addresses": ["127.0.0.1"] },
+                        "proxy": { "server": "https://proxy.test:8443" },
+                        "network": { "resolve": { "proxy.test": ["192.31.196.1"] } },
+                    },
+                }),
+            ),
+            (
+                "run.new_session",
+                json!({ "run_id": "https-proxy-local-address" }),
+            ),
+            (
+                "run.finish",
+                json!({ "run_id": "https-proxy-local-address" }),
+            ),
+        ],
+    );
+
+    assert_eq!(started["error"], Value::Null, "{started}");
+    assert_eq!(opened["error"], Value::Null, "{opened}");
+    assert_eq!(
+        opened["result"]["session_id"],
+        json!("https-proxy-local-address.session-1"),
+        "{opened}"
+    );
+    assert_eq!(finished["error"], Value::Null, "{finished}");
+}

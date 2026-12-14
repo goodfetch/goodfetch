@@ -18272,11 +18272,6 @@
           "const": "not_launched_here",
           "description": "The Session's browser is not one this engine launches on this\nmachine: a Borrowed browser, a third-party CDP browser, or a Browser\nhost's, whose connections no address of this machine can be claimed\nfor (ADRs 0044 and 0056).",
           "type": "string"
-        },
-        {
-          "const": "proxy_not_relayed",
-          "description": "The Session's proxy is one the egress relay does not chain through\n(an `https://` proxy), so its browser would connect to it from an\naddress the OS chooses.",
-          "type": "string"
         }
       ]
     },

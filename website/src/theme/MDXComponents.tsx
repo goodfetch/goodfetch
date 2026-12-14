@@ -1,5 +1,5 @@
 // The components a page's Markdown renders with: the theme's own, with each
-// table in a group a keyboard can focus and scroll sideways (WCAG 2.1.1), and
+// table in a figure a keyboard can focus and scroll sideways (WCAG 2.1.1), and
 // each Twoslash-checked code block carrying accessible rendered hover type info
 // (ADR 0068).
 import MDXComponents from "@theme-original/MDXComponents";
@@ -12,9 +12,9 @@ type CodeProps = ComponentProps<"code"> & {
 
 function Table(props: ComponentProps<"table">): ReactNode {
   return (
-    <div className="table-scroll" role="group" aria-label="Table" tabIndex={0}>
+    <figure className="table-scroll" aria-label="Table" tabIndex={0}>
       <table {...props} />
-    </div>
+    </figure>
   );
 }
 

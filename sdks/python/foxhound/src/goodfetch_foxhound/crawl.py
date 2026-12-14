@@ -67,6 +67,7 @@ from goodfetch_collie_client.settings import settings_on_wire
 from goodfetch_collie_client.url_pattern import link_pattern_on_wire
 from pydantic import BaseModel
 
+from goodfetch_foxhound._crawl_core import block_ending_wire
 from goodfetch_foxhound.generated.errors import (
     AttemptEndedError,
     DatasetDuplicateError,
@@ -457,10 +458,7 @@ class AsyncAfterResponseContext(Generic[P]):
 
     def block(self, cause: BlockCause, message: str | None = None) -> NoReturn:
         """Ends the attempt `blocked` with `cause` and optional `message` (ADR 0104)."""
-        wire: dict[str, object] = {"kind": "block", "cause": cause}
-        if message is not None:
-            wire["message"] = message
-        self._ending.end(wire, "blocked")
+        self._ending.end(block_ending_wire(cause, message), "blocked")
 
     def retry(self, message: str) -> NoReturn:
         """Ends the attempt with `retry_requested` and `message` (ADR 0104)."""
@@ -507,10 +505,7 @@ class AfterResponseContext(Generic[P]):
 
     def block(self, cause: BlockCause, message: str | None = None) -> NoReturn:
         """Ends the attempt `blocked` with `cause` and optional `message` (ADR 0104)."""
-        wire: dict[str, object] = {"kind": "block", "cause": cause}
-        if message is not None:
-            wire["message"] = message
-        self._ending.end(wire, "blocked")
+        self._ending.end(block_ending_wire(cause, message), "blocked")
 
     def retry(self, message: str) -> NoReturn:
         """Ends the attempt with `retry_requested` and `message` (ADR 0104)."""
@@ -1334,9 +1329,15 @@ class AttemptRun:
         """The Records of `dataset` committed when it is called, read with `for`.
 
         Reads, in number order, what had committed in the attempt's Run,
-        from the first Record or past `after`, and ends once it has read
-        them, as `AsyncAttemptRun.records` says. A Record the Dataset's model
-        refuses ends the read with `RecordInvalidError` naming its `number`.
+        from the first Record or past `after`, the number a reader last
+        handled, and ends once it has read them: unlike the program's own
+        Run value's `records`, it never waits for a Record to come, since the
+        Run does not end while the attempt holds it, and the attempt's own
+        Records commit only once its handler returns (ADR 0103). Each
+        Record's `value` is the Dataset's own type; a Record its model
+        refuses ends the read with `RecordInvalidError` naming its `number`,
+        once the Records before it are read. A Dataset the crawl does not
+        declare fails with `dataset_unknown`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -1351,8 +1352,11 @@ class AttemptRun:
         """The rejected Records of `dataset` committed when it is called.
 
         Reads, with `for`, the entries of the Dataset's rejection table that
-        had committed, from the first or past `after`, and ends once it has
-        read them, as `AsyncAttemptRun.rejected_records` says.
+        had committed, from the first or past `after`, the number a reader
+        last handled, and ends once it has read them, without waiting for the
+        next commit (ADRs 0103, 0104). Each entry's `data` is the Record's
+        JSON as it was pushed, never parsed. A Dataset the crawl does not
+        declare fails with `dataset_unknown`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -2006,7 +2010,7 @@ class CrawlContext(Generic[P]):
         forefront: bool | None = None,
         key: str | None = None,
     ) -> Enqueued:
-        """Adds a request to the crawl, as `AsyncCrawlContext.enqueue` does.
+        """Adds a request to the crawl, handled under `label`, with its Payload.
 
         Adds one request to a crawl from inside a handler's attempt, a
         handler context's `enqueue`, and answers what the Frontier did with
@@ -2023,6 +2027,13 @@ class CrawlContext(Generic[P]):
         their place; it is still fetched at its own URL. The request sits one
         level deeper than the one whose attempt added it. An attempt whose
         lease no longer holds fails with `attempt_ended`.
+
+        The request goes under `label`, and its Payload comes after the
+        Label only when the Label has one (ADR 0082). `headers` are sent on
+        that request's fetch across every tier; forbidden headers (`Host`,
+        `Cookie`, `Authorization`, `Proxy-*` and `X-HTTP-Method-Override`
+        aliases) fail with `header_forbidden`, and headers do not enter
+        request deduplication.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -2085,7 +2096,7 @@ class CrawlContext(Generic[P]):
         limit: int | None = None,
         priority: int | None = None,
     ) -> EnqueuedLinks:
-        """Adds each link `locator` matches, as `AsyncCrawlContext.enqueue_links` does.
+        """Adds each link `locator` matches to the crawl, under `label`.
 
         Adds every link a locator matches on the page a handler's attempt was
         given, a handler context's `enqueueLinks`, each a `GET` of its `href`
@@ -2107,8 +2118,13 @@ class CrawlContext(Generic[P]):
         page no fetch tier serves fails with `closed`, and an attempt whose
         lease no longer holds with `attempt_ended`.
 
-        A Payload function reads each matched element first and answers its
-        link's Payload, or `None` to leave it out.
+        The links go under `label`, each with the Payload that follows it when
+        the Label has one (ADR 0093): one Payload for every link, or a Payload
+        function, which reads each matched element first (`crawl_request.links`)
+        and answers its link's Payload, or `None` to leave it out. `include`
+        lists URL patterns, globs as `crawl.scope.include`'s, of which a link
+        must match one, `exclude` those it must match none of, and `priority`
+        places them in the Frontier as `enqueue`'s does.
 
         Experimental: outside semver until it is promoted (ADR 0030).
 
@@ -2138,7 +2154,7 @@ class CrawlContext(Generic[P]):
         return self._operations.crawl_request_enqueue_links(params)
 
     def push(self, dataset: Dataset[R], records: R | list[R]) -> None:
-        """Pushes one Record, or a list of them, as `AsyncCrawlContext.push` does.
+        """Pushes one Record, or a list of them, to `dataset` (ADR 0103).
 
         Pushes one Record or several, in one message, into a Dataset the
         crawl declares from inside a handler's attempt, a handler context's

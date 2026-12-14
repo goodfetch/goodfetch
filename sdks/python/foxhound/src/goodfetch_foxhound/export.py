@@ -238,7 +238,7 @@ class Export:
         return self._async_export.personal_columns
 
     def save_as(self, path: str | os.PathLike[str]) -> ExportSaved:
-        """Saves this Export's file to `path`, as `AsyncExport.save_as` does.
+        """Saves this Export's file to `path`, whole or not at all (ADR 0116).
 
         Saves an Export's file, which the engine keeps in its Run's folder,
         whole or not at all. An Attached engine given the program's path

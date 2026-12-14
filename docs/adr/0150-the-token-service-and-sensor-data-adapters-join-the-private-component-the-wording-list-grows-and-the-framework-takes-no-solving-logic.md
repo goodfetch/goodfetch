@@ -1,6 +1,6 @@
 # The token-service and sensor-data adapters join the Private component, the wording list grows, and the framework takes no solving logic
 
-Status: Accepted
+Status: Amended
 
 ADR 0035 placed Goodfetch's own solving logic in the Private component. It kept the token-service and sensor-data adapters in the public framework, rated Medium, and asked for a review of the legal note before V1. That review answered the note's questions 1, 2, 4, 17 and 19 on 2026-11-30, from primary sources, in a private record. It found the following:
 

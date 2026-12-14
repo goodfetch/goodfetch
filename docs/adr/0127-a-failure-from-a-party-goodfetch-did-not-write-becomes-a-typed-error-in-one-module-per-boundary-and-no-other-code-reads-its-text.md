@@ -1,6 +1,6 @@
 # A failure from a party Goodfetch did not write becomes a typed error in one module per boundary, and no other code reads its text
 
-Status: Accepted
+Status: Amended
 
 Every module that talks to a party Goodfetch did not write (the browser over CDP, a site over a fetch tier, a proxy, a Model provider, a Sink's service) turns that party's failures into typed variants in one place, its **translation point**. The party's own text stays in a private field: it reaches logs and diagnostics but is never offered as a string to compare, so no other code can match on it. An unknown failure becomes a catch-all variant that keeps the text, maps to the generic code the area spec names, and is logged at `warn`. Each translation point has a test table with one named case per known message or code.
 

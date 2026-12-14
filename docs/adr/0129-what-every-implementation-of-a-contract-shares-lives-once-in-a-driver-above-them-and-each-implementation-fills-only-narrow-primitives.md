@@ -1,6 +1,6 @@
 # What every implementation of a contract shares lives once in a driver above them, and each implementation fills only narrow primitives
 
-Status: Accepted
+Status: Amended
 
 Where several built-in implementations of one contract sit side by side (the fetch tiers, the Sinks, the Model providers, a local browser and a Browser host), behaviour common to all of them lives once, in a concrete **driver** type above them: redirects, retries, cookies, the typed failures and what each leads to, validation and timeouts. Each implementation provides only a narrow trait of **primitives**, the steps that differ between implementations. Review holds the rule, and the conformance suites already decided keep the implementations' behaviour equal. Each area spec names its drivers and their primitives.
 

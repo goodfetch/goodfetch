@@ -794,3 +794,31 @@ fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
         )
     );
 }
+
+/// A restart whose Daemon is still stopping at the limit starts none in its
+/// place, and says so with what to do, since the Daemon it asked to stop
+/// still ends.
+#[test]
+fn a_restart_whose_daemon_is_slow_to_stop_says_that_it_started_none() {
+    let slow = SlowDaemon {
+        answers: Some(2),
+        unpublishes: false,
+        lets_go_after: Duration::from_secs(60),
+    };
+
+    let (restarted, _) = slow.during(|machine, waiting| machine.restart(waiting, false));
+
+    let error = restarted
+        .map(|(started, _)| started)
+        .map_err(super::Failure::into_error)
+        .expect_err("the restart succeeded though the old Daemon had not stopped");
+    assert_eq!(
+        (error.data.code.as_str(), error.data.details["fix"].as_str()),
+        (
+            "daemon_unreachable",
+            Some(
+                "No new Daemon was started. Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
+            ),
+        )
+    );
+}

@@ -193,6 +193,25 @@ impl Failure {
         }
     }
 
+    /// The same failure with the `fix` that `reword` makes of its own, for
+    /// a command that did more or less than the step that failed knows.
+    pub(super) fn with_fix(self, reword: impl FnOnce(&str) -> String) -> Self {
+        let reworded = |mut error: ErrorObject| {
+            let fix = error.data.details.get("fix").and_then(Value::as_str);
+            let fix = reword(fix.unwrap_or_default()).trim().to_owned();
+            error.data.details.insert("fix".to_owned(), fix.into());
+            error
+        };
+        match self {
+            Self::Refused { error, operation } => Self::Refused {
+                error: reworded(error),
+                operation,
+            },
+            Self::DaemonRefused(error) => Self::DaemonRefused(reworded(error)),
+            Self::Unavailable(problem) => Self::of(reworded(unreachable(problem, UNAVAILABLE_FIX))),
+        }
+    }
+
     /// Logs it and answers its exit code, as `daemon launched` does, whose
     /// output is the Daemon's log.
     pub(super) fn report(&self) -> ExitCode {
@@ -1050,6 +1069,25 @@ impl Machine<'_> {
         Ok((started, daemon))
     }
 
+    /// Stops the running Daemon, waiting on `waiting` as [`Self::stop`]
+    /// does, then starts the pick as [`Self::start`] does. A stop that
+    /// fails starts none, which the failure's `fix` says: the Daemon it
+    /// asked to stop may still end.
+    fn restart(
+        &self,
+        waiting: &tokio::runtime::Runtime,
+        keep_alive: bool,
+    ) -> Result<(bool, DaemonState), Failure> {
+        // Before the stop: settings the start cannot use leave the running
+        // Daemon serving, with its Runs, rather than ending it and starting
+        // none.
+        self.settings()?;
+        self.stop(waiting).map_err(|failure| {
+            failure.with_fix(|fix| format!("No new Daemon was started. {fix}"))
+        })?;
+        self.start(keep_alive)
+    }
+
     /// The major's Daemon as `--json` prints it: `daemon`, or none, and the
     /// installed service.
     pub(super) fn status_of(&self, daemon: Option<&DaemonState>) -> DaemonStatus {
@@ -1230,7 +1268,16 @@ pub(super) fn start(
     json: bool,
     human: &Human,
 ) -> ExitCode {
-    match machine.start(keep_alive) {
+    report_start(machine, machine.start(keep_alive), json, human)
+}
+
+fn report_start(
+    machine: &Machine<'_>,
+    started: Result<(bool, DaemonState), Failure>,
+    json: bool,
+    human: &Human,
+) -> ExitCode {
+    match started {
         Ok((started, daemon)) => {
             if json {
                 output::json(&machine.status_of(Some(&daemon)));
@@ -1281,15 +1328,8 @@ pub(super) fn restart(
     json: bool,
     human: &Human,
 ) -> ExitCode {
-    // Before the stop: settings the start cannot use leave the running Daemon
-    // serving, with its Runs, rather than ending it and starting none.
-    if let Err(failure) = machine.settings() {
-        return failure.print(json, human);
-    }
-    if let Err(failure) = machine.stop(&runtime()) {
-        return failure.print(json, human);
-    }
-    start(machine, keep_alive, json, human)
+    let restarted = machine.restart(&runtime(), keep_alive);
+    report_start(machine, restarted, json, human)
 }
 
 /// `daemon status`.

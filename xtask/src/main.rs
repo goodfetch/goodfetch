@@ -1030,7 +1030,13 @@ fn run_pre_push_static(environment: &Environment) -> ExitCode {
         ("received-requests", received_requests::check(root)),
         ("mask-writers", mask_writers::check(root)),
         ("interrupted-locks", interrupted_locks::check(root)),
-        ("wording", wording::check(root)),
+        (
+            "wording",
+            wording::check(root).map(|checked| {
+                check::note(&checked.notes);
+                checked.findings
+            }),
+        ),
         ("no-retry", no_retry::check(root)),
         (
             "test-tiers --rust-only",

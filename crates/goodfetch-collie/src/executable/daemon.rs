@@ -821,7 +821,10 @@ impl Machine<'_> {
             // handed off to start its replacement under `start_lock`. Poll
             // non-blockingly so a fast handover that already gave the serving
             // lock to a replacement Daemon never deadlocks on that replacement.
-            match self.wait_for_stopped_daemon(&stopped_daemon)? {
+            // The wait is on the Machine's Clock, on a runtime of its own as
+            // this command's other blocking steps have.
+            let waiting = runtime();
+            match self.wait_for_stopped_daemon(&waiting, &stopped_daemon)? {
                 StopWait::Released => {
                     // If the Daemon we connected to had already committed to a
                     // handover, `daemon.stop` either replied `live_runs: 0` without
@@ -843,8 +846,14 @@ impl Machine<'_> {
     }
 
     /// Waits for `stopped` to release its serving lock without blocking
-    /// unconditionally on a fast-handover replacement's serving lock.
-    fn wait_for_stopped_daemon(&self, stopped: &StoppedDaemon) -> Result<StopWait, Failure> {
+    /// unconditionally on a fast-handover replacement's serving lock. Each
+    /// wait between two looks is the Machine's Clock's, on `runtime`, the
+    /// runtime that Clock runs on.
+    fn wait_for_stopped_daemon(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        stopped: &StoppedDaemon,
+    ) -> Result<StopWait, Failure> {
         let files = self.files();
         loop {
             match files
@@ -862,7 +871,7 @@ impl Machine<'_> {
                     {
                         return Ok(StopWait::Replaced);
                     }
-                    std::thread::sleep(STOP_POLL);
+                    runtime.block_on(self.clock.sleep(STOP_POLL));
                 }
             }
         }

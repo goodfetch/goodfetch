@@ -32,10 +32,12 @@ const RELEASED: [&str; 14] = [
 ];
 
 /// The fixture committed, so `git diff` shows what the command changed, and
-/// tagged as `1.4.0`, which a patch's formats are compared with.
+/// tagged as `1.4-branch` and `v1.4.0`, which a candidate's, `1.4.0`'s and
+/// a patch's formats are compared with.
 fn committed() -> Workspace {
     let workspace = Workspace::from_fixture("release");
     workspace.commit_all();
+    workspace.git(&["tag", "1.4-branch"]);
     workspace.git(&["tag", "v1.4.0"]);
     workspace
 }

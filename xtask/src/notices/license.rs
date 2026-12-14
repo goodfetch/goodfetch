@@ -166,6 +166,13 @@ fn allows(license: &license_allowlist::License, entry: &Entry) -> Result<String,
         (Some(Only::Use(Use::CompiledFilterLists)), Usage::Unmodified | Usage::Modified) => {
             Err(Refusal::NotAllowed)
         }
+        (Some(Only::Use(Use::DownloadedMouseTrajectories)), usage) => {
+            if entry.ecosystem == Ecosystem::HumanInput && usage == Usage::DownloadOnly {
+                Ok(license.id.clone())
+            } else {
+                Err(Refusal::NotAllowed)
+            }
+        }
         (Some(Only::Package(package)), _) => {
             let ecosystem = match package.ecosystem {
                 PackageEcosystem::Npm => Ecosystem::Npm,

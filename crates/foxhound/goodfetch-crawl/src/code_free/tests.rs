@@ -684,7 +684,7 @@ fn run_declared_crawl(
 /// `CodeFree::reads_formats`, and `LabelHandling::demand` omit Record-only
 /// fields and Markdown formats while preserving `follow` link selectors (#4887).
 ///
-/// Covers: setting:dataset.records, setting:provenance.log
+/// Covers: setting:dataset.records
 #[test]
 fn code_free_omits_fields_and_formats_when_records_are_off_while_preserving_follow_links() {
     use goodfetch_counted_work::CountedWork;

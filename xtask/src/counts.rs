@@ -267,7 +267,7 @@ const LARGE: &str = "large_params";
 
 /// Every row with a counter. Adding one here, with its counter and its
 /// plant in the family's benchmark, is what gives a row its command.
-static ROWS: [Row; 188] = [
+static ROWS: [Row; 190] = [
     Row {
         name: "F1.parses",
         family: "B1",
@@ -656,6 +656,16 @@ static ROWS: [Row; 188] = [
         family: "B2",
         unit: "pages_opened",
         happens: true,
+        valgrind: None,
+    },
+    // CDP commands awaited per page target created to apply a `stealth`
+    // Session's Fingerprint method (`emulate_opening` or stealth init-script
+    // setup; ADR 0140, #4621): 0 when `stealth` is off or `none`.
+    Row {
+        name: "C7.stealth_setup_commands",
+        family: "B2",
+        unit: "pages_opened",
+        happens: false,
         valgrind: None,
     },
     // A Session's browser context, made as it opens in the pool; the
@@ -1363,6 +1373,13 @@ static ROWS: [Row; 188] = [
         valgrind: None,
     },
     Row {
+        name: "C3.commands.human_input",
+        family: "B2",
+        unit: "human_input_attempts",
+        happens: false,
+        valgrind: None,
+    },
+    Row {
         name: "C3.commands.scroll_collect",
         family: "B2",
         unit: "scroll_collect_attempts",
@@ -1430,7 +1447,7 @@ struct NotRunYet {
     capped: bool,
 }
 
-const NOT_RUN_YET: [NotRunYet; 4] = [
+const NOT_RUN_YET: [NotRunYet; 3] = [
     NotRunYet {
         name: "C2.live_view_commands",
         family: "B2",
@@ -1450,12 +1467,6 @@ const NOT_RUN_YET: [NotRunYet; 4] = [
         family: "B3",
         builder: "#1306",
         capped: true,
-    },
-    NotRunYet {
-        name: "C3.commands.human_input",
-        family: "B2",
-        builder: "#1018",
-        capped: false,
     },
 ];
 
@@ -1996,7 +2007,12 @@ fn run_selected_rows(
             arguments,
             environment,
         )?;
-        findings.extend(verdict(&of_group, &cells, register, VerdictMode::Normal)?);
+        let verdict_mode = if plant.is_some() {
+            VerdictMode::Prove
+        } else {
+            VerdictMode::Normal
+        };
+        findings.extend(verdict(&of_group, &cells, register, verdict_mode)?);
         if bucket == RowBucket::Example {
             findings.extend(
                 not_run_yet

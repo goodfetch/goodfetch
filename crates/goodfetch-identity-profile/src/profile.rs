@@ -104,6 +104,10 @@ pub struct ClientHints {
     pub bitness: String,
     pub model: String,
     pub ua_full_version: String,
+    /// `Sec-CH-UA-Form-Factors`, e.g. `["Desktop"]` or `["Mobile"]`.
+    pub form_factors: Vec<String>,
+    /// `Sec-CH-UA-WoW64`: whether a 32-bit browser runs on 64-bit Windows.
+    pub wow64: bool,
 }
 
 /// One brand of a client hints list and its version.
@@ -145,12 +149,48 @@ pub struct Screen {
     pub device_pixel_ratio: f64,
 }
 
-/// The WebGL graphics card the browser reports, unmasked.
+/// The graphics backend a browser's WebGPU adapter targets on its operating
+/// system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WebGpuBackend {
+    D3d12,
+    Metal,
+    Vulkan,
+}
+
+/// Coherent WebGPU `GPUAdapterInfo` metadata paired with a drawn WebGL
+/// [`VideoCard`] so WebGL and WebGPU never contradict each other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WebGpuAdapter {
+    /// Normalized lower-case vendor token (e.g. `"nvidia"`, `"amd"`, `"intel"`,
+    /// `"apple"`, `"arm"`, `"qualcomm"`, `"samsung"`, `"img-tec"`).
+    pub vendor: String,
+    /// Normalized lower-case GPU microarchitecture token (empty for software
+    /// fallback adapters).
+    pub architecture: String,
+    /// Hex PCI device ID (e.g. `"0x747e"`) when present in the WebGL renderer,
+    /// otherwise a lower-case device slug.
+    pub device: String,
+    /// Human-readable adapter description without ANGLE/Direct3D/OpenGL
+    /// wrapper tokens.
+    pub description: String,
+    /// The OS-native graphics API WebGPU targets (`D3d12` on Windows, `Metal`
+    /// on macOS, `Vulkan` on Linux and Android).
+    pub backend: WebGpuBackend,
+    /// Whether the adapter is a software fallback (`SwiftShader`, llvmpipe,
+    /// Microsoft Basic Render Driver).
+    pub is_fallback_adapter: bool,
+}
+
+/// The WebGL graphics card the browser reports, unmasked, paired with coherent
+/// WebGPU adapter metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct VideoCard {
     pub vendor: String,
     pub renderer: String,
+    pub webgpu: WebGpuAdapter,
 }
 
 /// The headers the browser sends a navigation over HTTP/2 that come from

@@ -23,11 +23,12 @@ use crate::page_value::{FormatsReadAhead, RemovedFields, ServedFormatsAhead};
 
 /// How the formats of a Run's served documents are read ahead, as
 /// `page.formats` reads them: the request, the main-content step, the
-/// share's measure and the cosmetic rules, each made once for the Run.
+/// share's measure (when `provenance.log` is on) and the cosmetic rules,
+/// each made once for the Run.
 pub(crate) struct ServedFormatsReader {
     request: FormatsRequest,
     extractor: Chosen,
-    measure: ShareMeasure,
+    measure: Option<ShareMeasure>,
     cosmetic: Option<Cosmetic>,
 }
 
@@ -43,9 +44,12 @@ pub(crate) struct ServedFormats {
 impl ServedFormatsReader {
     /// The reader of the formats `request` names of `run`'s served
     /// documents, read with `label`, their Label's `content.extractor`, and
-    /// `cosmetic`, the Run's cosmetic rules for them.
+    /// `cosmetic`, the Run's cosmetic rules for them. When `logs_provenance`
+    /// is false, share measurement and Provenance capture are skipped while
+    /// cosmetic removal and `removed_fields` tracking stay active.
     pub(crate) fn of(
         run: &RunIdentity,
+        logs_provenance: bool,
         request: FormatsRequest,
         label: Option<BuiltIn>,
         cosmetic: Option<Cosmetic>,
@@ -54,7 +58,7 @@ impl ServedFormatsReader {
         Self {
             request,
             extractor: extractor::served(resolved, label),
-            measure: ShareMeasure::of(resolved),
+            measure: logs_provenance.then(|| ShareMeasure::of(resolved)),
             cosmetic,
         }
     }
@@ -94,7 +98,9 @@ impl FormatsReadAhead for ServedFormats {
     }
 
     fn entry(&self, page_id: &PageId) -> Option<Value> {
-        self.read.as_ref().map(|read| read.entry(page_id, None))
+        self.read
+            .as_ref()
+            .and_then(|read| read.entry(page_id, None))
     }
 
     fn removed_fields(&self) -> RemovedFields {

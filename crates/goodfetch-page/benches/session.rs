@@ -1784,8 +1784,20 @@ fn call_function_on(
             if function.contains("this.check(") {
                 let state = match argument["action"].as_str() {
                     Some("pointer") => json!({ "state": "armed", "x": 10.0, "y": 10.0 }),
-                    Some("fill" | "text") => json!({ "state": "focused" }),
+                    Some("fill" | "text" | "press_sequentially") => json!({ "state": "focused" }),
                     Some("scroll") => json!({ "state": "scrolled" }),
+                    Some("scroll_into_view_if_needed")
+                        if argument["human_scroll"] == json!(true) =>
+                    {
+                        json!({
+                            "state": "scroll",
+                            "dx": 0.0,
+                            "dy": 240.0,
+                            "width": 1280.0,
+                            "height": 720.0,
+                        })
+                    }
+                    Some("scroll_into_view_if_needed") => json!({ "state": "done" }),
                     _ => json!({ "state": "ready" }),
                 };
                 return Ok((value(state), Vec::new()));
@@ -3174,6 +3186,15 @@ pub(crate) enum Armed {
     /// observes document responses via a registered response observer
     /// (ADR 0140, #2381).
     GatedObserver,
+    /// Exercises guarded human-like clicks, typing (`fill` and
+    /// `press_sequentially`), scrolling (`scroll_into_view_if_needed`), and
+    /// press-and-hold (`click` with `delay`) on a `stealth` Session with
+    /// `stealth.human_input` on (ADR 0140, #4619).
+    HumanInputOn,
+    /// Exercises guarded clicks, typing (`fill` and `press_sequentially`),
+    /// and delayed clicks on a `stealth` Session with `stealth.human_input`
+    /// off, verifying zero `C3.commands.human_input` work (ADR 0140, #4619).
+    HumanInputOff,
     /// Simulates a document holding an author closed shadow root and performs
     /// repeated `locator.aria_snapshot` reads to verify navigation-generation
     /// closed-shadow caching (`C2.closed_root_commands <= 3`, spec #4662, #4698).
@@ -3371,6 +3392,16 @@ async fn program(
     (during_reads, by_fields): (&mut BTreeMap<&'static str, u64>, &mut ByFields),
     watch: Option<oneshot::Sender<Watch>>,
 ) -> Programmed {
+    let human_input_on = settings
+        .get("browser")
+        .and_then(|browser| browser.get("access_mode"))
+        .and_then(Value::as_str)
+        == Some("stealth")
+        && settings
+            .get("stealth")
+            .and_then(|stealth| stealth.get("human_input"))
+            .and_then(Value::as_bool)
+            != Some(false);
     client.start_run(settings).await;
     let mut attempts = BTreeMap::new();
     let mut encodings = Vec::new();
@@ -3446,7 +3477,7 @@ async fn program(
             }
             on_page(
                 client,
-                (&opened["page_id"], url),
+                (&opened["page_id"], url, armed, human_input_on),
                 (heard, work),
                 (during_reads, by_fields, &mut attempts),
             )
@@ -3616,7 +3647,7 @@ async fn program(
         quiet(&heard.units, work).await;
         on_page(
             client,
-            (&opened["page_id"], url),
+            (&opened["page_id"], url, armed, human_input_on),
             (heard, work),
             (during_reads, by_fields, &mut attempts),
         )
@@ -3711,7 +3742,7 @@ async fn warmup_worlds(
 /// its runner's work no action's.
 async fn on_page(
     client: &mut Client,
-    (page_id, url): (&Value, &str),
+    (page_id, url, armed, human_input_on): (&Value, &str, Armed, bool),
     (heard, work): (&Heard, &CountedWork),
     (during_reads, by_fields, attempts): (
         &mut BTreeMap<&'static str, u64>,
@@ -3797,14 +3828,16 @@ async fn on_page(
     if url == CONSENT_PAGE {
         return;
     }
-    run_actions(client, &locator, attempts).await;
+    run_actions(client, &locator, armed, human_input_on, attempts).await;
 }
 
 /// Runs each guarded action of [`ACTIONS`] on `locator`, recording each
-/// attempt in `attempts`.
+/// attempt under its counted action kind.
 async fn run_actions(
     client: &mut Client,
     locator: &Value,
+    armed: Armed,
+    human_input_on: bool,
     attempts: &mut BTreeMap<&'static str, u64>,
 ) {
     for (kind, operation) in ACTIONS {
@@ -3819,6 +3852,12 @@ async fn run_actions(
                 "step_wait": 1,
             }),
             _ => json!({ "locator": locator }),
+        };
+        let attempt_kind = if human_input_on && matches!(kind, "click" | "fill" | "scroll_collect")
+        {
+            "human_input"
+        } else {
+            kind
         };
         // The fills go two at once, so the page's Gesture order takes the
         // second in turn after the first.
@@ -3840,7 +3879,49 @@ async fn run_actions(
                     "`locator.scroll_collect` returned unexpected rows: {message}"
                 );
             }
-            *attempts.entry(kind).or_insert(0) += 1;
+            *attempts.entry(attempt_kind).or_insert(0) += 1;
+        }
+    }
+    if armed == Armed::HumanInputOn {
+        for (operation, params) in [
+            (
+                "locator.press_sequentially",
+                json!({ "locator": locator, "text": "ok" }),
+            ),
+            (
+                "locator.scroll_into_view_if_needed",
+                json!({ "locator": locator }),
+            ),
+            ("locator.click", json!({ "locator": locator, "delay": 250 })),
+        ] {
+            let id = client.start(operation, &params).await;
+            let message = client.answer(id).await;
+            assert!(
+                message.get("result").is_some(),
+                "`{operation}` failed: {message}"
+            );
+            *attempts.entry("human_input").or_insert(0) += 1;
+        }
+    } else if armed == Armed::HumanInputOff {
+        for (attempt_kind, operation, params) in [
+            (
+                "press",
+                "locator.press_sequentially",
+                json!({ "locator": locator, "text": "a" }),
+            ),
+            (
+                "click",
+                "locator.click",
+                json!({ "locator": locator, "delay": 250 }),
+            ),
+        ] {
+            let id = client.start(operation, &params).await;
+            let message = client.answer(id).await;
+            assert!(
+                message.get("result").is_some(),
+                "`{operation}` failed: {message}"
+            );
+            *attempts.entry(attempt_kind).or_insert(0) += 1;
         }
     }
 }

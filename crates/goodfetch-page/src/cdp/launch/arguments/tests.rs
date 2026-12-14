@@ -11,9 +11,9 @@ use goodfetch_engine::pinned_download::{CHROMIUM_BACKGROUND_TRAFFIC_OFF, Chromiu
 #[cfg(target_os = "linux")]
 use super::shared_memory_of;
 use super::{
-    Arguments, Disposition, GlobalPrivacyControl, Launch, PLAYWRIGHT_SWITCHES, ProfileMode,
-    SwitchKind, Warning, arguments, host_window_user_agent, host_window_user_agent_for,
-    is_host_window_user_agent,
+    Arguments, Disposition, GlobalPrivacyControl, Launch, LaunchMode, PLAYWRIGHT_SWITCHES,
+    ProfileMode, SwitchKind, Warning, arguments, host_window_user_agent,
+    host_window_user_agent_for, is_host_window_user_agent,
 };
 
 const MEBIBYTE: u64 = 1024 * 1024;
@@ -24,6 +24,16 @@ const BACKGROUND_FLAGS: [&str; 3] = [
     "--disable-background-timer-throttling",
     "--disable-renderer-backgrounding",
     "--disable-backgrounding-occluded-windows",
+];
+
+/// The five page-observable automation switches kept on `standard` launches
+/// for Playwright conformance and omitted on `stealth` launches (#4621).
+const STANDARD_ONLY_FLAGS: [&str; 5] = [
+    "--disable-popup-blocking",
+    "--disable-ipc-flooding-protection",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
 ];
 
 fn launch(headless: bool, shared_memory: Option<u64>) -> Launch<'static> {
@@ -39,6 +49,14 @@ fn launch(headless: bool, shared_memory: Option<u64>) -> Launch<'static> {
         relay_authority: None,
         gpc: GlobalPrivacyControl::Off,
         profile_mode: ProfileMode::Fresh,
+        mode: LaunchMode::Standard,
+    }
+}
+
+fn stealth_launch(headless: bool) -> Launch<'static> {
+    Launch {
+        mode: LaunchMode::Stealth,
+        ..launch(headless, None)
     }
 }
 
@@ -520,12 +538,39 @@ fn every_linux_launch_gives_the_browser_a_utf8_character_type_whatever_the_hosts
     assert_eq!(built.environment, [("LC_ALL", "C.UTF-8")]);
 }
 
-/// Every switch of Playwright 1.64.1's `chromiumSwitches.ts` (`disabledFeatures`
-/// and `chromiumSwitches`), plus `--enable-automation` which Playwright adds
-/// outside that file, pinned here so the reconciliation table must answer every
-/// one with a disposition and a non-empty reason (issue 2330).
-const PLAYWRIGHT_1_64_1_SWITCHES: [SwitchKind; 53] = [
-    // `disabledFeatures` in Playwright 1.64.1 `chromiumSwitches.ts`
+#[test]
+fn standard_launches_pass_all_five_conformance_switches_and_stealth_launches_omit_them() {
+    let standard_headless = arguments(&launch(true, None));
+    let standard_headful = arguments(&launch(false, None));
+    let stealth_headless = arguments(&stealth_launch(true));
+    let stealth_headful = arguments(&stealth_launch(false));
+
+    assert_eq!(
+        STANDARD_ONLY_FLAGS.map(|flag| (
+            has(&standard_headless, flag),
+            has(&standard_headful, flag),
+            has(&stealth_headless, flag),
+            has(&stealth_headful, flag),
+        )),
+        [(true, true, false, false); 5]
+    );
+    // Engine invariants stay enabled in both `standard` and `stealth` modes
+    // (ADR 0121, ADR 0047).
+    for invariant in ["--disable-back-forward-cache", "--disable-extensions"] {
+        assert!(has(&standard_headless, invariant));
+        assert!(has(&standard_headful, invariant));
+        assert!(has(&stealth_headless, invariant));
+        assert!(has(&stealth_headful, invariant));
+    }
+}
+
+/// Every switch of Playwright 1.65.2's `chromiumSwitches.ts`
+/// (`disabledFeatures`, `enabledFeatures`, and `chromiumSwitches`), plus
+/// `--enable-automation` which Playwright historically added outside that
+/// file, pinned here so the reconciliation table must answer every one with a
+/// disposition and a non-empty reason (issue 2330, #4621).
+const PLAYWRIGHT_1_65_2_SWITCHES: [SwitchKind; 57] = [
+    // `disabledFeatures` in Playwright 1.65.2 `chromiumSwitches.ts`
     SwitchKind::DisabledFeature("AvoidUnnecessaryBeforeUnloadCheckSync"),
     SwitchKind::DisabledFeature("DestroyProfileOnBrowserClose"),
     SwitchKind::DisabledFeature("DialMediaRouteProvider"),
@@ -542,9 +587,14 @@ const PLAYWRIGHT_1_64_1_SWITCHES: [SwitchKind; 53] = [
     SwitchKind::DisabledFeature("OptimizationHints"),
     SwitchKind::DisabledFeature("NetworkTimeServiceQuerying"),
     SwitchKind::DisabledFeature("AimEnabled"),
+    SwitchKind::DisabledFeature("PreconnectToSearch"),
+    SwitchKind::DisabledFeature("HttpsFirstBalancedModeAutoEnable"),
+    SwitchKind::DisabledFeature("TcpPortRandomizationWin"),
     SwitchKind::DisabledFeature("msForceBrowserSignIn"),
     SwitchKind::DisabledFeature("msEdgeUpdateLaunchServicesPreferredVersion"),
-    // `chromiumSwitches` in Playwright 1.64.1 `chromiumSwitches.ts`
+    // `enabledFeatures` in Playwright 1.65.2 `chromiumSwitches.ts`
+    SwitchKind::EnabledFeature("SkipListAccountsWithoutGaiaCookies"),
+    // `chromiumSwitches` in Playwright 1.65.2 `chromiumSwitches.ts`
     SwitchKind::Flag("--disable-field-trial-config"),
     SwitchKind::Flag("--disable-background-networking"),
     SwitchKind::Flag("--disable-background-timer-throttling"),
@@ -579,16 +629,16 @@ const PLAYWRIGHT_1_64_1_SWITCHES: [SwitchKind; 53] = [
     SwitchKind::Flag("--edge-skip-compat-layer-relaunch"),
     SwitchKind::Flag("--disable-infobars"),
     SwitchKind::Flag("--disable-sync"),
-    // Passed by Playwright outside `chromiumSwitches.ts` unless ignored
+    // Historically passed by Playwright outside `chromiumSwitches.ts` unless ignored
     SwitchKind::Flag("--enable-automation"),
 ];
 
-/// Every switch in Playwright 1.64.1's `chromiumSwitches.ts` is answered once
+/// Every switch in Playwright 1.65.2's `chromiumSwitches.ts` is answered once
 /// in [`PLAYWRIGHT_SWITCHES`] with a written reason, and the table holds no
-/// duplicate or unanswered entries (issue 2330).
+/// duplicate or unanswered entries (issue 2330, #4621).
 #[test]
 fn every_playwright_chromium_switch_is_answered_in_the_reconciliation_table() {
-    let missing: Vec<SwitchKind> = PLAYWRIGHT_1_64_1_SWITCHES
+    let missing: Vec<SwitchKind> = PLAYWRIGHT_1_65_2_SWITCHES
         .into_iter()
         .filter(|expected| {
             !PLAYWRIGHT_SWITCHES
@@ -599,7 +649,7 @@ fn every_playwright_chromium_switch_is_answered_in_the_reconciliation_table() {
     let unexpected: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
         .iter()
         .map(|entry| entry.switch)
-        .filter(|entry| !PLAYWRIGHT_1_64_1_SWITCHES.contains(entry))
+        .filter(|entry| !PLAYWRIGHT_1_65_2_SWITCHES.contains(entry))
         .collect();
     let empty_reasons: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
         .iter()
@@ -623,12 +673,14 @@ fn every_playwright_chromium_switch_is_answered_in_the_reconciliation_table() {
 }
 
 /// Every switch marked [`Disposition::Taken`] in [`PLAYWRIGHT_SWITCHES`] is
-/// passed on every Chromium launch (headless and headful), with no duplicate
-/// flags or features and a single `--disable-features` argument; every
-/// [`Disposition::Refused`] switch stays off stock launches (issue 2330).
+/// passed on every Chromium launch (headless and headful, `standard` and
+/// `stealth`); [`Disposition::StandardOnly`] switches are passed on `standard`
+/// launches and omitted on `stealth` launches; every [`Disposition::Refused`]
+/// switch stays off stock launches, with no duplicate flags or features and a
+/// single `--disable-features` argument (issue 2330, #4621).
 #[test]
 fn every_taken_playwright_switch_is_passed_and_every_refused_switch_stays_off() {
-    let check = |built: &Arguments| {
+    let check = |built: &Arguments, mode: LaunchMode| {
         let disable_features: Vec<&str> = built
             .command_line
             .iter()
@@ -648,25 +700,30 @@ fn every_taken_playwright_switch_is_passed_and_every_refused_switch_stays_off() 
             .map(|list| list.split(',').collect())
             .unwrap_or_default();
 
-        let missing_taken: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
+        let is_present = |switch: SwitchKind| match switch {
+            SwitchKind::Flag(flag) => has(built, flag),
+            SwitchKind::DisabledFeature(feature) => disabled.contains(&feature),
+            SwitchKind::EnabledFeature(feature) => enabled.contains(&feature),
+        };
+        let missing_expected: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
             .iter()
-            .filter(|entry| entry.disposition == Disposition::Taken)
-            .map(|entry| entry.switch)
-            .filter(|switch| match *switch {
-                SwitchKind::Flag(flag) => !has(built, flag),
-                SwitchKind::DisabledFeature(feature) => !disabled.contains(&feature),
-                SwitchKind::EnabledFeature(feature) => !enabled.contains(&feature),
+            .filter(|entry| {
+                entry.disposition == Disposition::Taken
+                    || (mode == LaunchMode::Standard
+                        && entry.disposition == Disposition::StandardOnly)
             })
+            .map(|entry| entry.switch)
+            .filter(|switch| !is_present(*switch))
             .collect();
-        let leaked_refused: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
+        let leaked_omitted: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
             .iter()
-            .filter(|entry| entry.disposition == Disposition::Refused)
-            .map(|entry| entry.switch)
-            .filter(|switch| match *switch {
-                SwitchKind::Flag(flag) => has(built, flag),
-                SwitchKind::DisabledFeature(feature) => disabled.contains(&feature),
-                SwitchKind::EnabledFeature(feature) => enabled.contains(&feature),
+            .filter(|entry| {
+                entry.disposition == Disposition::Refused
+                    || (mode == LaunchMode::Stealth
+                        && entry.disposition == Disposition::StandardOnly)
             })
+            .map(|entry| entry.switch)
+            .filter(|switch| is_present(*switch))
             .collect();
         let mut unique_args = Vec::with_capacity(built.command_line.len());
         let mut dup_args = Vec::new();
@@ -688,8 +745,8 @@ fn every_taken_playwright_switch_is_passed_and_every_refused_switch_stays_off() 
         }
         (
             disable_features.len(),
-            missing_taken,
-            leaked_refused,
+            missing_expected,
+            leaked_omitted,
             dup_args,
             dup_disabled,
         )
@@ -697,10 +754,14 @@ fn every_taken_playwright_switch_is_passed_and_every_refused_switch_stays_off() 
 
     assert_eq!(
         (
-            check(&arguments(&launch(true, None))),
-            check(&arguments(&launch(false, None))),
+            check(&arguments(&launch(true, None)), LaunchMode::Standard),
+            check(&arguments(&launch(false, None)), LaunchMode::Standard),
+            check(&arguments(&stealth_launch(true)), LaunchMode::Stealth),
+            check(&arguments(&stealth_launch(false)), LaunchMode::Stealth),
         ),
         (
+            (1, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            (1, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             (1, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             (1, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
         )

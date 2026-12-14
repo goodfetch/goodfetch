@@ -179,6 +179,8 @@ fn containerfile_builds_five_tags_on_debian_13_slim_uid_10001_with_rules_and_exe
 #[test]
 fn prepare_versions_helm_chart_and_package_produces_attested_seccomp_and_both_charts() {
     let workspace = workspace_with_oci_and_helm();
+    workspace.commit_all();
+    workspace.git(&["tag", "1.4-branch"]);
 
     let prepared = workspace.xtask(&["release", "prepare", "--version", "1.4.0"]);
     assert_eq!(prepared.code, 0, "{}", prepared.stderr);

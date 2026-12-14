@@ -1183,6 +1183,7 @@ fn b2_rows() -> String {
         ("C2.live_view_commands", "B2", None, "not run yet (#1683)"),
         ("C7.pool_walks", "B2", Some("0"), "after #1583"),
         ("C7.opening_commands", "B2", None, "12"),
+        ("C7.stealth_setup_commands", "B2", None, "0"),
         ("C7.contexts_created", "B2", Some("1"), "1"),
         ("C7.page_tasks", "B2", None, "11"),
         ("C7.runner_registrations", "B2", Some("1"), "1"),
@@ -1241,6 +1242,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C2.owner_round_trips", 4),
         ("C7.pool_walks", 0),
         ("C7.opening_commands", 12),
+        ("C7.stealth_setup_commands", 0),
         ("C7.contexts_created", 0),
         ("C7.page_tasks", 11),
         ("C7.runner_registrations", 1),
@@ -1270,6 +1272,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
         ("C3.commands.click", 6),
         ("C3.commands.fill", 2),
         ("C3.commands.press", 4),
+        ("C3.commands.human_input", 0),
         ("C3.commands.scroll_collect", 1),
         ("C3.owner_round_trips", 4),
         ("C4.detection_reads", 12),
@@ -1288,7 +1291,7 @@ fn b2_benchmark(planted: &str, extra: u64) -> String {
     format!(
         "#!/bin/sh\nplant=$2\n\
          planted() {{ if [ \"$1\" = \"$plant\" ] && [ \"$1\" = {planted} ]; then echo {extra}; else echo 0; fi; }}\n\
-         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"pages_released\":1,\"hops\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"launches\":1,\"requests\":4,\"no_rule_requests\":4,\"default_requests\":4,\"pauses\":6,\"refusals\":2,\"observed_responses\":2,\"closed_root_reads\":1,\"hits\":1,\"stored_responses\":1,\"recorded_responses\":1,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"scroll_collect_attempts\":1,\"attempts\":4,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
+         echo '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"reads\":4,\"documents\":2,\"serializations\":2,\"field_reads\":4,\"pages_opened\":1,\"pages_released\":1,\"hops\":1,\"no_listener_pages\":1,\"sessions_opened\":1,\"launches\":1,\"requests\":4,\"no_rule_requests\":4,\"default_requests\":4,\"pauses\":6,\"refusals\":2,\"observed_responses\":2,\"closed_root_reads\":1,\"hits\":1,\"stored_responses\":1,\"recorded_responses\":1,\"checks\":1,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"human_input_attempts\":0,\"scroll_collect_attempts\":1,\"attempts\":4,\"navigations\":3,\"events\":10,\"frames\":2}},\"counts\":{{{counts}}}}}'\n"
     )
 }
 
@@ -1662,7 +1665,7 @@ fn c3_rows() -> String {
             "C3.commands",
             "B2",
             None,
-            "{ by_kind = { click = 6, fill = 2, press = 4, scroll_collect = 1 } }",
+            "{ by_kind = { click = 6, fill = 2, press = 4, human_input = 15, scroll_collect = 1 } }",
         ),
         ("C3.owner_round_trips", "B2", Some("1"), "1"),
     ])
@@ -1675,7 +1678,7 @@ fn c3_benchmark(workspace: &Workspace, click: u64) -> String {
         workspace,
         "B2.sh",
         &format!(
-            "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"checks\":3,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"scroll_collect_attempts\":1}},\"counts\":{{\"C3.script_sends\":3,\"C3.check_commands\":3,\"C3.commands.click\":{click},\"C3.commands.fill\":2,\"C3.commands.press\":4,\"C3.commands.scroll_collect\":1}}}}'\n"
+            "#!/bin/sh\necho '{{\"cell\":\"default\",\"units\":{{\"commands\":20,\"checks\":3,\"click_attempts\":1,\"fill_attempts\":1,\"press_attempts\":1,\"human_input_attempts\":0,\"scroll_collect_attempts\":1}},\"counts\":{{\"C3.script_sends\":3,\"C3.check_commands\":3,\"C3.commands.click\":{click},\"C3.commands.fill\":2,\"C3.commands.press\":4,\"C3.commands.human_input\":0,\"C3.commands.scroll_collect\":1}}}}'\n"
         ),
     );
     format!("B2={}", path.display())
@@ -2710,7 +2713,20 @@ fn telemetry_row_over_limit_is_non_blocking_while_enforced_fails(
         assert_eq!(outcome.findings(), vec![finding("over-limit", "F1.parses")]);
     }
 
-    // `--prove` still catches a planted exceedance even on `tier = "telemetry"`.
+    // `--plant` and `--prove` both catch an exceedance even on `tier = "telemetry"`.
+    let planted = workspace.xtask(&[
+        "counts",
+        "--fast",
+        "--row",
+        "F1.parses",
+        "--plant",
+        "F1.parses",
+        "--executable",
+        &executable,
+    ]);
+    assert_eq!(planted.code, 1, "{}\n{}", planted.stdout, planted.stderr);
+    assert_eq!(planted.findings(), vec![finding("over-limit", "F1.parses")]);
+
     let proved = workspace.xtask(&[
         "counts",
         "--fast",

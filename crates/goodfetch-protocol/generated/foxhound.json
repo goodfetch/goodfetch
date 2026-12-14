@@ -39898,6 +39898,7 @@
             "state_reads",
             "statements",
             "static_opens",
+            "stealth_setup_commands",
             "store_reads",
             "syncs",
             "transactions",

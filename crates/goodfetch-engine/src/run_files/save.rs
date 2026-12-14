@@ -225,9 +225,8 @@ impl Saving {
             .sync_all()
             .map_err(|error| classify(&error, "sync the file"))?;
         unhide(self.partial.path()).map_err(|error| classify(&error, "show the file"))?;
-        self.partial
-            .persist(&self.path)
-            .map_err(|error| classify(&error.error, "rename it over the path"))?;
+        crate::durable::persist(self.partial, &self.path)
+            .map_err(|error| classify(&error, "rename it over the path"))?;
         sync_folder(&self.folder).map_err(|error| classify(&error, "sync the folder"))?;
         Ok(())
     }

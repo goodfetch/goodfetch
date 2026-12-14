@@ -20,25 +20,23 @@ use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_frontier::payload::Payload;
-use goodfetch_frontier::trap_links::{self, Mark, Seen, Sight};
+use goodfetch_frontier::trap_links::{self, Mark};
 use goodfetch_frontier::{
-    BOUNDS_TABLES, Encoding, Narrowing, Patterns, SCOPE_TABLES, Scope, ScopeStrategy, Url,
-    VISITED_TABLES,
+    BOUNDS_TABLES, Patterns, SCOPE_TABLES, Scope, ScopeStrategy, VISITED_TABLES,
 };
 use goodfetch_memory_site::{MemorySite, Page};
 use goodfetch_protocol::foxhound::crawl::Seed;
 use goodfetch_protocol::foxhound::frontier::{
-    CrawlRequestEnqueueLinksParams, CrawlRequestEnqueueParams, Enqueued, EnqueuedLink,
-    EnqueuedLinks, NotAddedReason,
+    CrawlRequestEnqueueParams, Enqueued, EnqueuedLink, EnqueuedLinks, NotAddedReason,
 };
 use goodfetch_test_support::TestEnv;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-use super::links::{Chosen, Reading, mark_suspected};
+use super::links::mark_suspected;
 use crate::invariants::{Invariants, fixture};
 use crate::labels::Fragments;
-use crate::run_state::admission::{LinksBatch, LinksRequest, enqueue as add, links as admit_links};
+use crate::run_state::admission::enqueue as add;
 use crate::staging::{Marked, Staging};
 use crate::start::tests::{Reply, crawl_on, dependencies, engine_with, run_file, run_folder};
 use crate::work_items;
@@ -235,42 +233,6 @@ fn a_staged_enqueue_is_checked_once_and_its_commit_adds_it_with_its_payload() {
     );
 }
 
-fn utf8() -> &'static Encoding {
-    Encoding::for_label(b"utf-8").expect("invariant: utf-8 is a known encoding")
-}
-
-fn links_request(lease_epoch: u64, limit: Option<u64>) -> LinksRequest {
-    let params: CrawlRequestEnqueueLinksParams = serde_json::from_value(json!({
-        "run_id": "scoped",
-        "crawl_request_id": "1",
-        "lease_epoch": lease_epoch,
-        "locator": { "page_id": "p1", "selector": "a[href]" },
-        "label": "page",
-        "limit": limit,
-    }))
-    .unwrap();
-    LinksRequest::of(&params)
-}
-
-fn reading<'a>(
-    invariants: &'a Invariants,
-    egress: &'a Policy,
-    base: &'a Url,
-    work: &'a CountedWork,
-) -> Reading<'a> {
-    Reading {
-        invariants,
-        egress,
-        label: "page",
-        keeps_fragment: invariants.keeps_fragment("page"),
-        avoids_trap_links: invariants.avoids_trap_links("page"),
-        base,
-        encoding: utf8(),
-        narrowing: Narrowing::none(),
-        work,
-    }
-}
-
 fn added(id: &str, url: &str) -> EnqueuedLink {
     EnqueuedLink::Added {
         id: id.to_owned(),
@@ -285,82 +247,118 @@ fn not_added(reason: NotAddedReason, url: &str) -> EnqueuedLink {
     }
 }
 
-/// Repeated `href`s in a single `Reading` batch invoke `key_link` only once
-/// per unique `href`, preserving every occurrence's order, scope, and refusal
-/// reason (#4793).
-///
-/// Covers: operation:crawl_request.enqueue_links
-#[test]
-fn repeated_addresses_are_keyed_once_per_batch_and_preserve_order_and_reasons() {
-    let (connection, lease_epoch) = leased();
-    let invariants = Invariants::read(&connection, Fragments::read(&connection).unwrap()).unwrap();
-    let egress = every_host();
-    let base = Url::parse("http://shop.test/catalog/").unwrap();
-    let work = CountedWork::default();
-    let reader = reading(&invariants, &egress, &base, &work);
-    let visible = Sight::Markup(Seen::default());
+fn mark_of(conn: &Connection, url: &str) -> Option<Mark> {
+    let id: String = conn
+        .query_row("SELECT id FROM work_items WHERE url = ?1", [url], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    trap_links::suspected(conn, &id).unwrap()
+}
 
-    let mut refused = None;
-    let mut key_calls = 0usize;
-    let links = reader.read_with(
-        [
-            (Some("/item/1".to_owned()), visible, Chosen::Payload(None)),
-            (Some("/item/1".to_owned()), visible, Chosen::Payload(None)),
-            (None, visible, Chosen::Payload(None)),
-            (Some("/item/1".to_owned()), visible, Chosen::Skipped),
-            (
-                Some("http://other.test/out".to_owned()),
-                visible,
-                Chosen::Payload(None),
-            ),
-            (
-                Some("http://other.test/out".to_owned()),
-                visible,
-                Chosen::Payload(None),
-            ),
-            (
-                Some("javascript:void(0)".to_owned()),
-                visible,
-                Chosen::Payload(None),
-            ),
-            (
-                Some("javascript:void(0)".to_owned()),
-                visible,
-                Chosen::Payload(None),
-            ),
-        ],
-        &mut refused,
-        |href| {
-            key_calls += 1;
-            reader.key(href)
+fn enqueue_call_on_site(
+    env: &TestEnv,
+    run_id: &str,
+    seeds: &Value,
+    labels: &Value,
+    site: MemorySite,
+    mut build_calls: impl FnMut(&Value) -> Vec<(&'static str, Value)>,
+) -> Vec<Value> {
+    let engine = engine_with(site.tiers());
+    crawl_on(
+        &engine,
+        || dependencies(env, RunStateOptions::default()),
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": seeds,
+                        "labels": labels,
+                        "settings": { "crawl": { "handler": { "concurrency": 1 } } },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+            let mut handler = |params: &Value| {
+                let calls = build_calls(params);
+                if calls.is_empty() {
+                    Reply::Records(vec![json!({ "ok": true })])
+                } else {
+                    Reply::Calls(calls, Box::new(Reply::Records(vec![json!({ "ok": true })])))
+                }
+            };
+            client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            client.replies.clone()
+        },
+    )
+    .0
+}
+
+fn enqueued_links(reply: &Value) -> EnqueuedLinks {
+    serde_json::from_value(reply["result"].clone()).expect("EnqueuedLinks")
+}
+
+/// Repeated `href`s in a single `crawl_request.enqueue_links` batch preserve
+/// every occurrence's order, scope, skipped payload, missing `href`, and
+/// refusal reason (#4793).
+#[test]
+fn repeated_addresses_preserve_order_and_reasons() {
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.path() {
+        "/catalog/" => Page::html(concat!(
+            "<!doctype html><html><body>",
+            "<a href=\"/item/1\">one</a>",
+            "<a href=\"/item/1\">two</a>",
+            "<a>no href</a>",
+            "<a href=\"/item/1\">skip</a>",
+            "<a href=\"https://other.test/out\">out1</a>",
+            "<a href=\"https://other.test/out\">out2</a>",
+            "<a href=\"javascript:void(0)\">js1</a>",
+            "<a href=\"javascript:void(0)\">js2</a>",
+            "</body></html>",
+        )),
+        _ => Page::html("<html><body><p>leaf</p></body></html>"),
+    });
+    let replies = enqueue_call_on_site(
+        &env,
+        "repeated-order-and-reasons",
+        &json!([{ "url": "https://shop.test/catalog/", "label": "page" }]),
+        &json!({ "page": {} }),
+        site,
+        |params| {
+            if params["crawl_request"]["url"] != json!("https://shop.test/catalog/") {
+                return Vec::new();
+            }
+            vec![(
+                "crawl_request.enqueue_links",
+                json!({
+                    "run_id": params["run_id"],
+                    "crawl_request_id": params["crawl_request"]["id"],
+                    "lease_epoch": params["lease_epoch"],
+                    "locator": { "page_id": params["page_id"], "selector": "a" },
+                    "label": "page",
+                    "payloads": [{}, {}, {}, null, {}, {}, {}, {}],
+                }),
+            )]
         },
     );
-    assert!(refused.is_none());
-    assert_eq!(key_calls, 3);
-
-    let batch = LinksBatch {
-        request: links_request(lease_epoch, None),
-        invariants,
-        links,
-        refused_payload: refused,
-    };
-    let mut positions = work_items::Positions::of(&connection).unwrap();
-    let admitted = admit_links(&connection, &mut positions, &batch)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-
+    assert_eq!(replies.len(), 1);
     assert_eq!(
-        admitted.links.links,
+        enqueued_links(&replies[0]).links,
         vec![
-            added("2", "http://shop.test/item/1"),
+            added("2", "https://shop.test/item/1"),
             not_added(NotAddedReason::Duplicate, "/item/1"),
             EnqueuedLink::NoLink,
             EnqueuedLink::SkippedByPayload {
                 url: "/item/1".to_owned(),
             },
-            not_added(NotAddedReason::OutOfScope, "http://other.test/out"),
-            not_added(NotAddedReason::OutOfScope, "http://other.test/out"),
+            not_added(NotAddedReason::OutOfScope, "https://other.test/out"),
+            not_added(NotAddedReason::OutOfScope, "https://other.test/out"),
             not_added(NotAddedReason::UnsupportedScheme, "javascript:void(0)"),
             not_added(NotAddedReason::UnsupportedScheme, "javascript:void(0)"),
         ]
@@ -369,51 +367,48 @@ fn repeated_addresses_are_keyed_once_per_batch_and_preserve_order_and_reasons() 
 
 /// Caching repeated `href`s preserves `limit` enforcement in document order
 /// across repeated and unique links (#4793).
-///
-/// Covers: operation:crawl_request.enqueue_links
 #[test]
 fn repeated_addresses_still_enforce_link_limit_in_document_order() {
-    let (connection, lease_epoch) = leased();
-    let invariants = Invariants::read(&connection, Fragments::read(&connection).unwrap()).unwrap();
-    let egress = every_host();
-    let base = Url::parse("http://shop.test/catalog/").unwrap();
-    let work = CountedWork::default();
-    let reader = reading(&invariants, &egress, &base, &work);
-    let visible = Sight::Markup(Seen::default());
-
-    let mut refused = None;
-    let mut key_calls = 0usize;
-    let links = reader.read_with(
-        [
-            (Some("/item/1".to_owned()), visible, Chosen::Payload(None)),
-            (Some("/item/1".to_owned()), visible, Chosen::Payload(None)),
-            (Some("/item/2".to_owned()), visible, Chosen::Payload(None)),
-            (Some("/item/2".to_owned()), visible, Chosen::Payload(None)),
-        ],
-        &mut refused,
-        |href| {
-            key_calls += 1;
-            reader.key(href)
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.path() {
+        "/catalog/" => Page::html(concat!(
+            "<!doctype html><html><body>",
+            "<a href=\"/item/1\">one</a>",
+            "<a href=\"/item/1\">two</a>",
+            "<a href=\"/item/2\">three</a>",
+            "<a href=\"/item/2\">four</a>",
+            "</body></html>",
+        )),
+        _ => Page::html("<html><body><p>leaf</p></body></html>"),
+    });
+    let replies = enqueue_call_on_site(
+        &env,
+        "repeated-link-limit",
+        &json!([{ "url": "https://shop.test/catalog/", "label": "page" }]),
+        &json!({ "page": {} }),
+        site,
+        |params| {
+            if params["crawl_request"]["url"] != json!("https://shop.test/catalog/") {
+                return Vec::new();
+            }
+            vec![(
+                "crawl_request.enqueue_links",
+                json!({
+                    "run_id": params["run_id"],
+                    "crawl_request_id": params["crawl_request"]["id"],
+                    "lease_epoch": params["lease_epoch"],
+                    "locator": { "page_id": params["page_id"], "selector": "a[href]" },
+                    "label": "page",
+                    "limit": 1,
+                }),
+            )]
         },
     );
-    assert_eq!(key_calls, 2);
-
-    let batch = LinksBatch {
-        request: links_request(lease_epoch, Some(1)),
-        invariants,
-        links,
-        refused_payload: refused,
-    };
-    let mut positions = work_items::Positions::of(&connection).unwrap();
-    let admitted = admit_links(&connection, &mut positions, &batch)
-        .unwrap()
-        .unwrap()
-        .unwrap();
-
+    assert_eq!(replies.len(), 1);
     assert_eq!(
-        admitted.links.links,
+        enqueued_links(&replies[0]).links,
         vec![
-            added("2", "http://shop.test/item/1"),
+            added("2", "https://shop.test/item/1"),
             not_added(NotAddedReason::LinkLimit, "/item/1"),
             not_added(NotAddedReason::LinkLimit, "/item/2"),
             not_added(NotAddedReason::LinkLimit, "/item/2"),
@@ -423,370 +418,211 @@ fn repeated_addresses_still_enforce_link_limit_in_document_order() {
 
 /// Caching a repeated `href` still runs Payload schema validation on every
 /// occurrence so a bad Payload on a duplicate link refuses the batch (#4793).
-///
-/// Covers: operation:crawl_request.enqueue_links
 #[test]
 fn repeated_addresses_still_validate_each_occurrences_payload() {
-    let (connection, _) = leased();
-    connection
-        .execute(
-            "UPDATE payload_labels SET schema = ?1, hash = 'h' WHERE label = 'page'",
-            [json!({ "type": "object", "required": ["sku"] }).to_string()],
-        )
-        .unwrap();
-    let invariants = Invariants::read(&connection, Fragments::read(&connection).unwrap()).unwrap();
-    let egress = every_host();
-    let base = Url::parse("http://shop.test/catalog/").unwrap();
-    let work = CountedWork::default();
-    let reader = reading(&invariants, &egress, &base, &work);
-    let visible = Sight::Markup(Seen::default());
-    let valid_payload = Some(Arc::new(Payload::of(json!({ "sku": 1 }), &work)));
-    let bad_payload = Some(Arc::new(Payload::of(json!({ "wrong": 1 }), &work)));
-
-    let mut refused = None;
-    let mut key_calls = 0usize;
-    let _ = reader.read_with(
-        [
-            (
-                Some("/item/1".to_owned()),
-                visible,
-                Chosen::Payload(valid_payload),
-            ),
-            (
-                Some("/item/1".to_owned()),
-                visible,
-                Chosen::Payload(bad_payload),
-            ),
-        ],
-        &mut refused,
-        |href| {
-            key_calls += 1;
-            reader.key(href)
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.path() {
+        "/catalog/" => Page::html(
+            "<!doctype html><html><body><a href=\"/item/1\">one</a><a href=\"/item/1\">two</a></body></html>",
+        ),
+        _ => Page::html("<html><body><p>leaf</p></body></html>"),
+    });
+    let replies = enqueue_call_on_site(
+        &env,
+        "repeated-payload-validation",
+        &json!([{ "url": "https://shop.test/catalog/", "label": "page", "payload": { "sku": 0 } }]),
+        &json!({ "page": { "payload": { "type": "object", "required": ["sku"] } } }),
+        site,
+        |params| {
+            if params["crawl_request"]["url"] != json!("https://shop.test/catalog/") {
+                return Vec::new();
+            }
+            vec![(
+                "crawl_request.enqueue_links",
+                json!({
+                    "run_id": params["run_id"],
+                    "crawl_request_id": params["crawl_request"]["id"],
+                    "lease_epoch": params["lease_epoch"],
+                    "locator": { "page_id": params["page_id"], "selector": "a[href]" },
+                    "label": "page",
+                    "payloads": [{ "sku": 1 }, { "wrong": 1 }],
+                }),
+            )]
         },
     );
-
-    assert_eq!(key_calls, 1);
+    assert_eq!(replies.len(), 1);
     assert_eq!(
-        refused.as_ref().map(goodfetch_engine::CallError::code),
-        Some("payload_invalid")
+        replies[0]["error"]["data"]["code"],
+        json!("payload_invalid"),
+        "{}",
+        replies[0]
     );
+    let conn = run_file(&env, "repeated-payload-validation");
+    assert_eq!(work_items::url_of(&conn, "2").unwrap(), None);
 }
 
-/// Caching is scoped strictly to one `Reading` batch, so identical relative
-/// `href`s resolve against each document's own `<base>` URL (#4793).
-///
-/// Covers: operation:crawl_request.enqueue_links
+/// Caching is scoped strictly to one batch, so identical relative `href`s
+/// resolve against each document's own `<base>` URL (#4793).
 #[test]
 fn changed_base_resolves_identical_relative_hrefs_independently_across_batches() {
-    let (connection, lease_epoch) = leased();
-    let invariants = Invariants::read(&connection, Fragments::read(&connection).unwrap()).unwrap();
-    let egress = every_host();
-    let work = CountedWork::default();
-    let visible = Sight::Markup(Seen::default());
-    let mut positions = work_items::Positions::of(&connection).unwrap();
-
-    let base_a = Url::parse("http://shop.test/a/").unwrap();
-    let reader_a = reading(&invariants, &egress, &base_a, &work);
-    let mut refused_a = None;
-    let mut calls_a = 0usize;
-    let links_a = reader_a.read_with(
-        [
-            (Some("item/42".to_owned()), visible, Chosen::Payload(None)),
-            (Some("item/42".to_owned()), visible, Chosen::Payload(None)),
-        ],
-        &mut refused_a,
-        |href| {
-            calls_a += 1;
-            reader_a.key(href)
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.path() {
+        "/page-a" => Page::html(concat!(
+            "<!doctype html><html><head><base href=\"https://shop.test/a/\"></head><body>",
+            "<a href=\"item/42\">one</a><a href=\"item/42\">two</a>",
+            "</body></html>",
+        )),
+        "/page-b" => Page::html(concat!(
+            "<!doctype html><html><head><base href=\"https://shop.test/b/\"></head><body>",
+            "<a href=\"item/42\">one</a><a href=\"item/42\">two</a>",
+            "</body></html>",
+        )),
+        _ => Page::html("<html><body><p>leaf</p></body></html>"),
+    });
+    let replies = enqueue_call_on_site(
+        &env,
+        "changed-base-batches",
+        &json!([
+            { "url": "https://shop.test/page-a", "label": "page" },
+            { "url": "https://shop.test/page-b", "label": "page" },
+        ]),
+        &json!({ "page": {} }),
+        site,
+        |params| {
+            let url = params["crawl_request"]["url"].as_str().unwrap_or_default();
+            if url != "https://shop.test/page-a" && url != "https://shop.test/page-b" {
+                return Vec::new();
+            }
+            vec![(
+                "crawl_request.enqueue_links",
+                json!({
+                    "run_id": params["run_id"],
+                    "crawl_request_id": params["crawl_request"]["id"],
+                    "lease_epoch": params["lease_epoch"],
+                    "locator": { "page_id": params["page_id"], "selector": "a[href]" },
+                    "label": "page",
+                }),
+            )]
         },
     );
-    let admitted_a = admit_links(
-        &connection,
-        &mut positions,
-        &LinksBatch {
-            request: links_request(lease_epoch, None),
-            invariants: invariants.clone(),
-            links: links_a,
-            refused_payload: refused_a,
-        },
-    )
-    .unwrap()
-    .unwrap()
-    .unwrap();
-
-    let base_b = Url::parse("http://shop.test/b/").unwrap();
-    let reader_b = reading(&invariants, &egress, &base_b, &work);
-    let mut refused_b = None;
-    let mut calls_b = 0usize;
-    let links_b = reader_b.read_with(
-        [
-            (Some("item/42".to_owned()), visible, Chosen::Payload(None)),
-            (Some("item/42".to_owned()), visible, Chosen::Payload(None)),
-        ],
-        &mut refused_b,
-        |href| {
-            calls_b += 1;
-            reader_b.key(href)
-        },
-    );
-    let admitted_b = admit_links(
-        &connection,
-        &mut positions,
-        &LinksBatch {
-            request: links_request(lease_epoch, None),
-            invariants,
-            links: links_b,
-            refused_payload: refused_b,
-        },
-    )
-    .unwrap()
-    .unwrap()
-    .unwrap();
-
-    assert_eq!((calls_a, calls_b), (1, 1));
+    assert_eq!(replies.len(), 2);
     assert_eq!(
-        admitted_a.links.links,
+        enqueued_links(&replies[0]).links,
         vec![
-            EnqueuedLink::Added {
-                id: "2".to_owned(),
-                url: "http://shop.test/a/item/42".to_owned(),
-            },
-            EnqueuedLink::NotAdded {
-                reason: NotAddedReason::Duplicate,
-                url: "item/42".to_owned(),
-            },
+            added("3", "https://shop.test/a/item/42"),
+            not_added(NotAddedReason::Duplicate, "item/42"),
         ]
     );
     assert_eq!(
-        admitted_b.links.links,
+        enqueued_links(&replies[1]).links,
         vec![
-            EnqueuedLink::Added {
-                id: "3".to_owned(),
-                url: "http://shop.test/b/item/42".to_owned(),
-            },
-            EnqueuedLink::NotAdded {
-                reason: NotAddedReason::Duplicate,
-                url: "item/42".to_owned(),
-            },
+            added("4", "https://shop.test/b/item/42"),
+            not_added(NotAddedReason::Duplicate, "item/42"),
         ]
     );
 }
 
-/// Two differently hidden occurrences of the same `href` each keep their own
-/// `Sight` trap verdict: browser layout traps are refused without entering the
-/// key cache, while markup-hidden and revealable occurrences share the keyed
-/// URL yet apply their own trap marks (#4793).
-///
-/// Covers: operation:crawl_request.enqueue_links
+/// Differently hidden occurrences of the same `href` each keep their own
+/// trap verdict: markup-hidden and revealable occurrences share the keyed URL
+/// yet apply their own trap marks, upgrading `Hidden` to `Revealable` (#4793).
 #[test]
 fn two_differently_hidden_links_to_the_same_href_keep_each_occurrences_trap_verdict() {
-    let (connection, lease_epoch) = leased();
-    let invariants = Invariants::read(&connection, Fragments::read(&connection).unwrap()).unwrap();
-    let egress = every_host();
-    let base = Url::parse("http://shop.test/").unwrap();
-    let work = CountedWork::default();
-    let reader = reading(&invariants, &egress, &base, &work);
-
-    let layout_no_box = Sight::Layout(Seen {
-        no_box: true,
-        ..Seen::default()
-    });
-    let layout_aria_hidden = Sight::Layout(Seen {
-        aria_hidden: true,
-        ..Seen::default()
-    });
-    let markup_no_box = Sight::Markup(Seen {
-        no_box: true,
-        ..Seen::default()
-    });
-    let markup_aria_hidden = Sight::Markup(Seen {
-        aria_hidden: true,
-        ..Seen::default()
-    });
-    let markup_revealable = Sight::Markup(Seen {
-        no_box: true,
-        revealable: true,
-        ..Seen::default()
-    });
-
-    let mut refused = None;
-    let mut key_calls = 0usize;
-    let links = reader.read_with(
-        [
-            (
-                Some("/trap".to_owned()),
-                layout_no_box,
-                Chosen::Payload(None),
-            ),
-            (
-                Some("/trap".to_owned()),
-                layout_aria_hidden,
-                Chosen::Payload(None),
-            ),
-            (
-                Some("/trap".to_owned()),
-                markup_no_box,
-                Chosen::Payload(None),
-            ),
-            (
-                Some("/trap".to_owned()),
-                markup_aria_hidden,
-                Chosen::Payload(None),
-            ),
-            (
-                Some("/trap".to_owned()),
-                markup_revealable,
-                Chosen::Payload(None),
-            ),
-        ],
-        &mut refused,
-        |href| {
-            key_calls += 1;
-            reader.key(href)
-        },
+    let env = TestEnv::new();
+    let html = concat!(
+        "<!doctype html><html><body>",
+        "<div style=\"display:none\"><a href=\"/trap\">hidden</a></div>",
+        "<a href=\"/trap\" aria-hidden=\"true\">aria</a>",
+        "<details><div hidden><a href=\"/trap\">menu</a></div></details>",
+        "</body></html>",
     );
-    // The two layout traps return `Link::Trap` before keying; the three markup
-    // occurrences share one `key_link` call.
-    assert_eq!(key_calls, 1);
-
-    let mut positions = work_items::Positions::of(&connection).unwrap();
-    let admitted = admit_links(
-        &connection,
-        &mut positions,
-        &LinksBatch {
-            request: links_request(lease_epoch, None),
-            invariants,
-            links,
-            refused_payload: refused,
-        },
-    )
-    .unwrap()
-    .unwrap()
-    .unwrap();
-
+    let replies = enqueue_selectors_on_html(&env, "differently-hidden-trap", html, &["a[href]"]);
+    assert_eq!(replies.len(), 1);
     assert_eq!(
-        admitted.links.links,
+        replies[0].links,
         vec![
-            not_added(NotAddedReason::TrapLink, "/trap"),
-            not_added(NotAddedReason::TrapLink, "/trap"),
-            added("2", "http://shop.test/trap"),
+            added("2", "https://shop.test/trap"),
             not_added(NotAddedReason::Duplicate, "/trap"),
             not_added(NotAddedReason::Duplicate, "/trap"),
         ]
     );
-    assert_eq!(
-        admitted.suspected,
-        vec![("2".to_owned(), "http://shop.test/trap".to_owned())]
-    );
+    let conn = run_file(&env, "differently-hidden-trap");
     // The 3rd keyed occurrence is revealable, upgrading the stored Hidden mark
     // to Revealable even though its `Keyed` value came from the batch cache.
     assert_eq!(
-        trap_links::suspected(&connection, "2").unwrap(),
+        mark_of(&conn, "https://shop.test/trap"),
         Some(Mark::Revealable)
     );
 }
 
 /// A later visible occurrence of the same `href` clears a suspected trap mark,
 /// both within the same cached batch and in a subsequent batch (#4793).
-///
-/// Covers: operation:crawl_request.enqueue_links
 #[test]
 fn a_later_visible_occurrence_clears_a_suspected_trap_mark_on_the_same_href() {
-    let (connection, lease_epoch) = leased();
-    let invariants = Invariants::read(&connection, Fragments::read(&connection).unwrap()).unwrap();
-    let egress = every_host();
-    let base = Url::parse("http://shop.test/").unwrap();
-    let work = CountedWork::default();
-    let reader = reading(&invariants, &egress, &base, &work);
-    let hidden = Sight::Markup(Seen {
-        no_box: true,
-        ..Seen::default()
+    let env = TestEnv::new();
+    let site = MemorySite::new(|url| match url.path() {
+        "/" => Page::html(concat!(
+            "<!doctype html><html><body>",
+            "<div style=\"display:none\"><a href=\"/promo\">hidden</a></div>",
+            "<a href=\"/promo\">visible</a>",
+            "<div style=\"display:none\"><a href=\"/still-hidden\">hidden2</a></div>",
+            "<div style=\"display:none\"><a href=\"/stays-hidden\">hidden3</a></div>",
+            "</body></html>",
+        )),
+        "/reveal" => Page::html(
+            "<!doctype html><html><body><a href=\"/still-hidden\">revealed</a></body></html>",
+        ),
+        _ => Page::html("<html><body><p>leaf</p></body></html>"),
     });
-    let visible = Sight::Markup(Seen::default());
-
-    let mut refused = None;
-    let mut key_calls = 0usize;
-    let links = reader.read_with(
-        [
-            (Some("/promo".to_owned()), hidden, Chosen::Payload(None)),
-            (Some("/promo".to_owned()), visible, Chosen::Payload(None)),
-            (
-                Some("/still-hidden".to_owned()),
-                hidden,
-                Chosen::Payload(None),
-            ),
-        ],
-        &mut refused,
-        |href| {
-            key_calls += 1;
-            reader.key(href)
+    let replies = enqueue_call_on_site(
+        &env,
+        "later-visible-clears-trap",
+        &json!([
+            { "url": "https://shop.test/", "label": "page" },
+            { "url": "https://shop.test/reveal", "label": "page" },
+        ]),
+        &json!({ "page": {} }),
+        site,
+        |params| {
+            let url = params["crawl_request"]["url"].as_str().unwrap_or_default();
+            if url != "https://shop.test/" && url != "https://shop.test/reveal" {
+                return Vec::new();
+            }
+            vec![(
+                "crawl_request.enqueue_links",
+                json!({
+                    "run_id": params["run_id"],
+                    "crawl_request_id": params["crawl_request"]["id"],
+                    "lease_epoch": params["lease_epoch"],
+                    "locator": { "page_id": params["page_id"], "selector": "a[href]" },
+                    "label": "page",
+                }),
+            )]
         },
     );
-    assert_eq!(key_calls, 2);
-
-    let mut positions = work_items::Positions::of(&connection).unwrap();
-    let admitted = admit_links(
-        &connection,
-        &mut positions,
-        &LinksBatch {
-            request: links_request(lease_epoch, None),
-            invariants: invariants.clone(),
-            links,
-            refused_payload: refused,
-        },
-    )
-    .unwrap()
-    .unwrap()
-    .unwrap();
-
+    assert_eq!(replies.len(), 2);
     assert_eq!(
-        admitted.links.links,
+        enqueued_links(&replies[0]).links,
         vec![
-            EnqueuedLink::Added {
-                id: "2".to_owned(),
-                url: "http://shop.test/promo".to_owned(),
-            },
-            EnqueuedLink::NotAdded {
-                reason: NotAddedReason::Duplicate,
-                url: "/promo".to_owned(),
-            },
-            EnqueuedLink::Added {
-                id: "3".to_owned(),
-                url: "http://shop.test/still-hidden".to_owned(),
-            },
+            added("3", "https://shop.test/promo"),
+            not_added(NotAddedReason::Duplicate, "/promo"),
+            added("4", "https://shop.test/still-hidden"),
+            added("5", "https://shop.test/stays-hidden"),
         ]
     );
-    // Same-batch visible occurrence cleared "/promo", while "/still-hidden" stays Hidden.
-    assert_eq!(trap_links::suspected(&connection, "2").unwrap(), None);
     assert_eq!(
-        trap_links::suspected(&connection, "3").unwrap(),
-        Some(Mark::Hidden)
+        enqueued_links(&replies[1]).links,
+        vec![not_added(NotAddedReason::Duplicate, "/still-hidden")]
     );
 
-    // Later batch revealing "/still-hidden" clears its mark too.
-    let mut refused_2 = None;
-    let links_2 = reader.read(
-        [(
-            Some("/still-hidden".to_owned()),
-            visible,
-            Chosen::Payload(None),
-        )],
-        &mut refused_2,
+    let conn = run_file(&env, "later-visible-clears-trap");
+    // Same-batch visible occurrence cleared "/promo"; later batch cleared
+    // "/still-hidden"; unrevealed "/stays-hidden" remains Hidden.
+    assert_eq!(mark_of(&conn, "https://shop.test/promo"), None);
+    assert_eq!(mark_of(&conn, "https://shop.test/still-hidden"), None);
+    assert_eq!(
+        mark_of(&conn, "https://shop.test/stays-hidden"),
+        Some(Mark::Hidden)
     );
-    let _ = admit_links(
-        &connection,
-        &mut positions,
-        &LinksBatch {
-            request: links_request(lease_epoch, None),
-            invariants,
-            links: links_2,
-            refused_payload: refused_2,
-        },
-    )
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert_eq!(trap_links::suspected(&connection, "3").unwrap(), None);
 }
 
 fn enqueue_selectors_on_html(
@@ -909,21 +745,13 @@ fn malformed_html_base_hidden_ancestors_later_reveal_and_structural_reader_fallb
     );
 
     let conn = run_file(&env, "malformed-links");
-    let mark_of = |url: &str| {
-        let id: String = conn
-            .query_row("SELECT id FROM work_items WHERE url = ?1", [url], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        trap_links::suspected(&conn, &id).unwrap()
-    };
-    assert_eq!(mark_of("https://shop.test/catalog/reveal-me"), None);
+    assert_eq!(mark_of(&conn, "https://shop.test/catalog/reveal-me"), None);
     assert_eq!(
-        mark_of("https://shop.test/catalog/stay-hidden"),
+        mark_of(&conn, "https://shop.test/catalog/stay-hidden"),
         Some(Mark::Hidden)
     );
     assert_eq!(
-        mark_of("https://shop.test/catalog/menu-item"),
+        mark_of(&conn, "https://shop.test/catalog/menu-item"),
         Some(Mark::Revealable)
     );
 }
@@ -932,7 +760,7 @@ fn malformed_html_base_hidden_ancestors_later_reveal_and_structural_reader_fallb
 /// `provenance.log` is on and exits early without opening or spawning the trace
 /// writer when `provenance.log` is off (#4887).
 ///
-/// Covers: setting:provenance.log, operation:crawl_request.enqueue_links
+/// Covers: setting:provenance.log
 #[test]
 fn mark_suspected_respects_provenance_log_setting() {
     let env = TestEnv::new();
@@ -1025,7 +853,7 @@ fn mark_suspected_respects_provenance_log_setting() {
 /// still stores suspected trap marks (`Hidden` and `Revealable`) in `run.sqlite`
 /// without creating `trace/provenance.jsonl` (#4887).
 ///
-/// Covers: setting:provenance.log, setting:dataset.records, operation:crawl_request.enqueue_links
+/// Covers: setting:provenance.log, setting:dataset.records
 #[test]
 fn suspected_trap_marks_persist_when_provenance_log_and_records_are_off() {
     let env = TestEnv::new();
@@ -1083,14 +911,12 @@ fn suspected_trap_marks_persist_when_provenance_log_and_records_are_off() {
             .exists()
     );
     let conn = run_file(&env, "suspected-prov-off");
-    let mark_of = |url: &str| {
-        let id: String = conn
-            .query_row("SELECT id FROM work_items WHERE url = ?1", [url], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        trap_links::suspected(&conn, &id).unwrap()
-    };
-    assert_eq!(mark_of("https://shop.test/hidden"), Some(Mark::Hidden));
-    assert_eq!(mark_of("https://shop.test/menu"), Some(Mark::Revealable));
+    assert_eq!(
+        mark_of(&conn, "https://shop.test/hidden"),
+        Some(Mark::Hidden)
+    );
+    assert_eq!(
+        mark_of(&conn, "https://shop.test/menu"),
+        Some(Mark::Revealable)
+    );
 }

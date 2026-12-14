@@ -45,17 +45,47 @@ rules = ["incapsula_block"]
 name = "Sucuri"
 rules = ["sucuri_block"]
 
+[[vendor]]
+name = "DataDome"
+rules = ["datadome_captcha", "datadome_captcha_page"]
+
+[[vendor]]
+name = "AWS WAF Captcha"
+listed_as = ["aws-waf", "AWS WAF"]
+rules = ["aws_waf_challenge", "aws_waf_captcha"]
+
+[[vendor]]
+name = "Akamai Bot Manager"
+listed_as = ["akamai"]
+rules = ["akamai_checkpoint", "akamai_block"]
+
+[[vendor]]
+name = "Kasada"
+listed_as = ["Vercel BotID", "BotID"]
+rules = ["kasada_challenge", "kasada_challenge_page"]
+
+[[vendor]]
+name = "Anubis"
+rules = ["anubis_challenge"]
+
+[[vendor]]
+name = "DDoS-Guard"
+listed_as = ["ddosguard"]
+rules = ["ddos_guard_challenge"]
+
+[[vendor]]
+name = "Fastly"
+listed_as = ["Fastly Client Challenge", "Fastly Next-Gen WAF"]
+rules = ["fastly_challenge"]
+
+[[vendor]]
+name = "Queue-it"
+listed_as = ["queueit"]
+rules = ["queue_it_redirect", "queue_it_waiting_room"]
+
 # Vendors no rule covers yet that the two watchlists spell differently, so
 # the job opens one issue for each, keyed by `name`, not one per spelling.
 # An entry moves up to `[[vendor]]` with the rules written for it.
-
-[[uncovered]]
-name = "Akamai Bot Manager"
-listed_as = ["akamai"]
-
-[[uncovered]]
-name = "AWS WAF Captcha"
-listed_as = ["aws-waf"]
 
 [[uncovered]]
 name = "Yandex SmartCaptcha"

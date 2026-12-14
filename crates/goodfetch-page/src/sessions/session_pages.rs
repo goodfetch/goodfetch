@@ -44,7 +44,7 @@ use super::{
     OpenPage, OpenPageInner, Session, Sessions, State, action_timeout, events_run,
     interception_run, wait_deadline,
 };
-use crate::cdp::driver::{PageDriver, SessionEgress};
+use crate::cdp::driver::{PageDriver, SessionEgress, counted_as_stealth_setup};
 use crate::cdp::{CdpPage, TargetId};
 use crate::consent;
 use crate::consent_walls::Walls;
@@ -405,7 +405,30 @@ impl Sessions {
         let life = PageLife::new(page.clone(), driver.value().lease().cloned(), routed);
         let page_check = open.checking(driver.value().page_check())?;
         let human_input = match &open.human_input {
-            Some(plan) => Some(plan.for_page(run.entropy.fork().await)),
+            Some(plan) => {
+                let locale = open.effective_locale.as_deref().or_else(|| {
+                    open.fingerprint
+                        .as_ref()
+                        .and_then(FingerprintPlan::language)
+                });
+                let scroll = if open.fingerprint.as_ref().and_then(FingerprintPlan::os)
+                    == Some(goodfetch_identity_profile::Os::Macos)
+                {
+                    crate::human_input::ScrollStyle::TrackpadInertial
+                } else {
+                    crate::human_input::ScrollStyle::MouseWheel
+                };
+                let mobile_touch = open
+                    .fingerprint
+                    .as_ref()
+                    .is_some_and(FingerprintPlan::is_android_mobile);
+                let style = crate::human_input::InputStyle {
+                    keyboard: crate::human_input::KeyboardLayout::from_locale(locale),
+                    scroll,
+                    mobile_touch,
+                };
+                Some(plan.for_page(run.entropy.fork().await, style))
+            }
             None => None,
         };
         // Nothing awaits from here until `Ok(Adopted)` returns, so a
@@ -604,23 +627,8 @@ impl Sessions {
         (refusals, in_frames, pointer): (Refusals, Vec<OnChild>, PointerAsks),
     ) -> Result<(watch::Receiver<usize>, Option<String>), CallError> {
         let (run, settings) = (&open.run, &open.settings);
-        let page = &taken_in.page.clone();
-        // A `stealth` Session's page shows its Fingerprint method's values
-        // before anything else reaches it (ADR 0035).
-        let fingerprint_script = if let Some(fingerprint) = &open.fingerprint {
-            fingerprint
-                .mask(&CdpPage::of(driver), (run, session, page), &open.injections)
-                .await?
-        } else {
-            None
-        };
-        // A replaying Run's page gets its time-and-randomness init script
-        // once, before any document script runs (ADRs 0105 and 0140, issue 801).
-        if let Some(script) = open.interception.replay_script() {
-            CdpPage::of(driver)
-                .add_init_script_opening(script.to_owned())
-                .await?;
-        }
+        let fingerprint_script =
+            apply_opening_scripts(driver, open, session, &taken_in.page).await?;
         let hooks = self.page_hooks(taken_in, session, starting, (driver, open), refusals);
         let held = self
             .interception
@@ -1051,6 +1059,38 @@ pub(super) fn next_page_id(state: &mut State) -> PageId {
 /// The number a Page ID gives it in the order Page IDs are given.
 fn opening_number(page: &PageId) -> Option<u64> {
     page.0.strip_prefix("page-")?.parse().ok()
+}
+
+/// Applies the `stealth` Session's Fingerprint method mask (counted on
+/// `C7.stealth_setup_commands` apart from `C7.opening_commands`) and any
+/// replaying Run's time-and-randomness init script before document scripts run.
+async fn apply_opening_scripts(
+    driver: &PageDriver,
+    open: &Session,
+    session: &SessionId,
+    page: &PageId,
+) -> Result<Option<String>, CallError> {
+    // A `stealth` Session's page shows its Fingerprint method's values
+    // before anything else reaches it (ADR 0035), counted on
+    // `C7.stealth_setup_commands` apart from `C7.opening_commands` (#4621).
+    let fingerprint_script = if let Some(fingerprint) = &open.fingerprint {
+        counted_as_stealth_setup(fingerprint.mask(
+            &CdpPage::of(driver),
+            (&open.run, session, page),
+            &open.injections,
+        ))
+        .await?
+    } else {
+        None
+    };
+    // A replaying Run's page gets its time-and-randomness init script
+    // once, before any document script runs (ADRs 0105 and 0140, issue 801).
+    if let Some(script) = open.interception.replay_script() {
+        CdpPage::of(driver)
+            .add_init_script_opening(script.to_owned())
+            .await?;
+    }
+    Ok(fingerprint_script)
 }
 
 /// Whether `open` runs a headful browser window visible to a person (or a

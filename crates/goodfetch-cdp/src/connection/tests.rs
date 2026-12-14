@@ -1920,6 +1920,29 @@ fn a_frame_with_non_utf8_in_an_ignored_member_is_dropped() {
     });
 }
 
+/// A best-effort command (used by cancel-safe drop guards to release held
+/// input) is written synchronously onto the pipe without ever entering the
+/// driver's pending table, keeping `C1.pending_orphans` at zero even if the
+/// browser never answers it.
+#[test]
+fn send_best_effort_writes_command_without_leaving_pending_orphans() {
+    let work = CountedWork::default();
+    let (connection, driver, mut browser) = connected_on(&work);
+    runtime().block_on(async {
+        let (_, method) = tokio::join!(driver.run(), async {
+            assert!(connection.send_best_effort(None, &GetVersionParams {}));
+            let command = written(&mut browser).await;
+            drop((connection, browser));
+            command["method"].clone()
+        });
+        assert_eq!(method, "Browser.getVersion");
+    });
+
+    assert_eq!(work.read(Row::CdpEncodes), 1);
+    assert_eq!(work.read(Row::CdpSends), 1);
+    assert_eq!(work.read(Row::CdpPendingOrphans), 0);
+}
+
 mod cdp_pipe {
     goodfetch_test_support::fuzz_replay!(crate::connection::fuzz_pipe, "fuzz/cdp_pipe");
 }

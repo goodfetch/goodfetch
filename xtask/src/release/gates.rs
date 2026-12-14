@@ -91,42 +91,59 @@ pub(super) struct Issues<'a> {
 }
 
 /// The gates of `version` on top of every release's, built from `commit`:
-/// none for a candidate; for a promotion to `x.y.0`, a version commit over
-/// the last candidate, no unexplained Live-check failure and no open fuzz
-/// crash; for a patch, the formats as `x.y.0` released them.
+/// for a candidate, the formats as `x.y-branch` cut them; for a promotion to
+/// `x.y.0`, a version commit over the last candidate, no unexplained
+/// Live-check failure, no open fuzz crash and the formats as `x.y-branch`
+/// cut them; for a patch, the formats as `x.y.0` released them.
 pub(super) fn version(
     root: &Path,
     version: &ProductVersion,
     commit: &str,
     issues: &Issues<'_>,
 ) -> Result<Vec<Finding>> {
-    match version.stage {
-        Stage::Nightly(_) => bail!(
+    match (version.stage, version.patch) {
+        (Stage::Nightly(_), _) => bail!(
             "a nightly, {}, is published from main and passes no release gate",
             version.semver()
         ),
-        Stage::Candidate(_) => Ok(Vec::new()),
-        Stage::Stable if version.patch == 0 => {
+        (Stage::Stable, 0) => {
             let mut findings = stable_commit(root, version, commit)?;
             findings.extend(live_checks(issues)?);
             findings.extend(fuzz_crashes(issues)?);
+            findings.extend(formats(root, commit, version)?);
             Ok(findings)
         }
-        Stage::Stable => patch(root, commit, version),
+        (Stage::Candidate(_) | Stage::Stable, _) => formats(root, commit, version),
     }
 }
 
-/// For a patch `x.y.z`, `z` from 1, each format whose version or schema at
-/// `commit` differs from `x.y.0`'s (ADR 0066); none for any other version.
-pub(super) fn patch(root: &Path, commit: &str, version: &ProductVersion) -> Result<Vec<Finding>> {
-    if version.stage != Stage::Stable || version.patch == 0 {
-        return Ok(Vec::new());
-    }
-    let minor = ProductVersion {
-        patch: 0,
-        ..version.clone()
+/// For any release-branch version, each format whose version or schema at
+/// `commit` differs from its baseline tag's (ADR 0066): `x.y-branch` for a
+/// candidate or `x.y.0`, `v{x}.{y}.0` for a patch; none for a nightly.
+pub(super) fn formats(root: &Path, commit: &str, version: &ProductVersion) -> Result<Vec<Finding>> {
+    let (baseline, missing, rule) = match (version.stage, version.patch) {
+        (Stage::Nightly(_), _) => return Ok(Vec::new()),
+        (Stage::Candidate(_), _) | (Stage::Stable, 0) => {
+            let minor = version.minor();
+            let tag = minor.cut_point();
+            let missing = format!("minor {minor} was never cut: no tag {tag}");
+            (
+                tag,
+                missing,
+                "a release branch changes no format after its cut",
+            )
+        }
+        (Stage::Stable, _) => {
+            let minor = ProductVersion {
+                patch: 0,
+                ..version.clone()
+            };
+            let tag = minor.tag();
+            let missing = format!("the minor's release, {tag}, is not tagged");
+            (tag, missing, "a patch changes no format")
+        }
     };
-    formats(root, commit, &minor.tag())
+    formats_since(root, commit, &baseline, &missing, rule)
 }
 
 /// A stable `x.y.0` is the last candidate's commit plus one commit that only
@@ -341,13 +358,18 @@ struct Format {
 }
 
 /// Each format whose version or schema at `commit` differs from the
-/// `released` tag's, an added or removed format included: a patch changes
-/// none (ADR 0066).
-fn formats(root: &Path, commit: &str, released: &str) -> Result<Vec<Finding>> {
-    if !tagged(root, released)? {
-        bail!("the minor's release, {released}, is not tagged");
+/// `baseline` tag's, an added or removed format included (ADR 0066).
+fn formats_since(
+    root: &Path,
+    commit: &str,
+    baseline: &str,
+    missing: &str,
+    rule: &str,
+) -> Result<Vec<Finding>> {
+    if !tagged(root, baseline)? {
+        bail!("{missing}");
     }
-    let before = formats_at(root, released)?;
+    let before = formats_at(root, baseline)?;
     let after = formats_at(root, commit)?;
     let names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     Ok(names
@@ -365,7 +387,7 @@ fn formats(root: &Path, commit: &str, released: &str) -> Result<Vec<Finding>> {
             Some(Finding::new(
                 "format-changed",
                 name.clone(),
-                format!("{change} since {released}; a patch changes no format (ADR 0066)"),
+                format!("{change} since {baseline}; {rule} (ADR 0066)"),
             ))
         })
         .collect())

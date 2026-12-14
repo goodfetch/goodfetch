@@ -76,7 +76,7 @@ use crate::cdp::driver::{
     Behind, BorrowedBrowser, BorrowedSource, CookieOp, LocalBrowser, Lost, Origins, PageDriver,
     SessionDriver, SessionEgress, Visibility,
 };
-use crate::cdp::launch::{Launcher, Window};
+use crate::cdp::launch::{LaunchMode, Launcher, Window};
 use crate::egress_relay::application_settings::ApplicationSettings;
 use crate::egress_relay::authority::Authority;
 use crate::egress_relay::{Local, RelayTls};
@@ -259,6 +259,8 @@ struct Pooled {
     own: bool,
     /// How it shows its pages.
     window: Window,
+    /// Whether it launched with `standard` or `stealth` switches (#4621).
+    mode: LaunchMode,
     /// The seats in it, by their number.
     seated: BTreeMap<u64, Evacuator>,
     /// Requests served, open-page high-water mark, warm-up and footprint.
@@ -687,7 +689,7 @@ impl Pool {
         &self,
         seat_number: u64,
         placement: &BrowserPlacement,
-        window: Window,
+        (window, mode): (Window, LaunchMode),
         evacuator: Evacuator,
     ) -> (u64, Arc<LocalBrowser>, Opening) {
         let mut browsers = lock(&self.shared.browsers);
@@ -702,10 +704,11 @@ impl Pool {
                         retiring: pooled.stage != Stage::Serving || pooled.browser.is_lost(),
                         own: pooled.own,
                         window: pooled.window,
+                        mode: pooled.mode,
                     },
                 )
             }),
-            (placement.rule(), window),
+            (placement.rule(), window, mode),
             &self.shared.limits,
         );
         let number = found.unwrap_or_else(|| {
@@ -718,7 +721,7 @@ impl Pool {
                         (Arc::clone(&self.shared.run), self.shared.launcher.clone()),
                         self.shared.home.clone(),
                         self.shared.pins.clone(),
-                        (number, window),
+                        (number, window, mode),
                         self.shared.authority.clone(),
                         (
                             placement.gpc(),
@@ -728,6 +731,7 @@ impl Pool {
                     )),
                     own: placement.rule() == Placement::OwnProcess,
                     window,
+                    mode,
                     seated: BTreeMap::new(),
                     usage: Use::default(),
                     open: BTreeMap::new(),
@@ -1345,6 +1349,9 @@ struct SeatShared {
     placement: BrowserPlacement,
     /// How the browsers it is seated in show its pages.
     window: Window,
+    /// Whether the browsers it is seated in launch with `standard` or
+    /// `stealth` switches (#4621).
+    mode: LaunchMode,
     /// The Session's one proxy and its egress relay, which it keeps in
     /// every browser (SA-22).
     egress: SessionEgress,
@@ -1506,7 +1513,7 @@ impl Seat {
     /// and its pages' readers are tasks of `tasks`, its Session's owner.
     pub(crate) fn new(
         pool: &Pool,
-        placement: (BrowserPlacement, Window),
+        placement: (BrowserPlacement, Window, LaunchMode),
         egress: SessionEgress,
         emulation: SessionEmulation,
         tasks: TaskStarter,
@@ -1525,7 +1532,7 @@ impl Seat {
     /// (ADRs 0092, 0102).
     pub(crate) fn with_carried(
         pool: &Pool,
-        placement: (BrowserPlacement, Window),
+        placement: (BrowserPlacement, Window, LaunchMode),
         egress: SessionEgress,
         emulation: SessionEmulation,
         carried: Carried,
@@ -1544,7 +1551,11 @@ impl Seat {
         Self::of(
             pool,
             (
-                (BrowserPlacement::Shared, Window::Headless),
+                (
+                    BrowserPlacement::Shared,
+                    Window::Headless,
+                    LaunchMode::Standard,
+                ),
                 SessionEgress::default(),
                 SessionEmulation::borrowed(),
             ),
@@ -1576,7 +1587,11 @@ impl Seat {
         Self::of(
             pool,
             (
-                (BrowserPlacement::Shared, Window::Headless),
+                (
+                    BrowserPlacement::Shared,
+                    Window::Headless,
+                    LaunchMode::Standard,
+                ),
                 egress,
                 SessionEmulation::borrowed(),
             ),
@@ -1603,7 +1618,11 @@ impl Seat {
         Self::of(
             pool,
             (
-                (BrowserPlacement::Shared, Window::Headless),
+                (
+                    BrowserPlacement::Shared,
+                    Window::Headless,
+                    LaunchMode::Standard,
+                ),
                 egress,
                 SessionEmulation::borrowed(),
             ),
@@ -1629,7 +1648,11 @@ impl Seat {
         Self::of(
             pool,
             (
-                (BrowserPlacement::Shared, Window::Headless),
+                (
+                    BrowserPlacement::Shared,
+                    Window::Headless,
+                    LaunchMode::Standard,
+                ),
                 egress,
                 SessionEmulation::borrowed(),
             ),
@@ -1644,8 +1667,8 @@ impl Seat {
 
     fn of(
         pool: &Pool,
-        ((placement, window), egress, emulation): (
-            (BrowserPlacement, Window),
+        ((placement, window, mode), egress, emulation): (
+            (BrowserPlacement, Window, LaunchMode),
             SessionEgress,
             SessionEmulation,
         ),
@@ -1667,6 +1690,7 @@ impl Seat {
             number,
             placement,
             window,
+            mode,
             egress,
             emulation,
             borrowed: borrowed_browser.clone(),
@@ -2292,9 +2316,12 @@ impl SeatShared {
         let evacuator = Evacuator {
             tx: self.evacuate.downgrade(),
         };
-        let (number, browser, opening) =
-            self.pool
-                .place(self.number, &self.placement, self.window, evacuator);
+        let (number, browser, opening) = self.pool.place(
+            self.number,
+            &self.placement,
+            (self.window, self.mode),
+            evacuator,
+        );
         let driver = Arc::new(SessionDriver::new(
             Behind::Launched(browser),
             self.egress.clone(),

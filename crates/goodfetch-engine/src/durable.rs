@@ -22,8 +22,43 @@ pub fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(folder)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    persist(file, path)?;
     sync_folder(folder)?;
+    Ok(())
+}
+
+/// Replaces `target` with `file` by keeping the temporary path and renaming it
+/// with [`std::fs::rename`], removing the temporary file if the rename fails.
+///
+/// Keeping the temporary path clears its Windows temporary attribute at its
+/// own path, and [`std::fs::rename`] replaces with POSIX semantics on Windows
+/// (`FILE_RENAME_FLAG_POSIX_SEMANTICS`), so another process holding `target`
+/// open does not block the rename where `NamedTempFile::persist`'s plain
+/// `MoveFileExW` is refused with `Access is denied` (#3515).
+///
+/// Callers sync `file` before calling this and sync `target`'s parent folder
+/// afterwards where durability requires it.
+///
+/// # Errors
+///
+/// When the temporary path cannot be kept or renamed over `target`.
+pub fn persist(file: tempfile::NamedTempFile, target: &Path) -> io::Result<()> {
+    let kept = file.into_temp_path().keep().map_err(|error| error.error)?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "it blocks: its callers run it under their owner's blocking policy"
+    )]
+    let renamed = std::fs::rename(&kept, target);
+    if let Err(error) = renamed {
+        // The rename's error is the one to report; remove the kept temporary
+        // file so a failed replace never leaves an orphan beside `target`.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "cleanup of the kept temporary file after a failed rename, under the caller's blocking policy"
+        )]
+        let _ = std::fs::remove_file(&kept);
+        return Err(error);
+    }
     Ok(())
 }
 

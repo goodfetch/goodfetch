@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 from goodfetch_collie_client.effect import (
     Effect,
+    EffectDone,
+    EffectReconciled,
     EffectSourceUnknown,
     run_effect_async,
     run_effect_sync,
@@ -85,3 +87,120 @@ async def test_non_json_output_after_send_raises_uncertain_with_cause() -> None:
     with pytest.raises(EffectUncertainError) as exc_info:
         await run_effect_async(_call, "run-1", "k-nan-sent", _body)
     assert isinstance(exc_info.value.__cause__, EffectOutputInvalidError)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("answer", ["perform", "journal", "reconciled"])
+async def test_sync_and_async_effects_follow_the_same_journal_answer(
+    answer: str,
+) -> None:
+    """Only a fresh Effect executes the body and closes the journal entry."""
+    calls: list[str] = []
+    at = "2026-11-28T12:00:00Z"
+
+    def call(method: str, _params: object) -> object:
+        calls.append(method)
+        if method == "effect.close":
+            return {"judged": "done", "performed_at": at}
+        if answer == "journal":
+            return {"answer": answer, "output": "prior", "performed_at": at}
+        if answer == "reconciled":
+            return {"answer": answer, "reconciled_by": "owner", "reconciled_at": at}
+        return {"answer": answer, "entry": "eff-1", "idempotency_key": "idem"}
+
+    def body(effect: Effect) -> str:
+        calls.append("body")
+        return effect.idempotency_key
+
+    async def async_call(method: str, params: object) -> object:
+        return call(method, params)
+
+    async def async_body(effect: Effect) -> str:
+        return body(effect)
+
+    sync = run_effect_sync(call, "run-1", "k", body)
+    asynchronous = await run_effect_async(async_call, "run-1", "k", async_body)
+    assert sync == asynchronous
+    if answer == "perform":
+        assert calls == ["effect.open", "body", "effect.close"] * 2
+        assert isinstance(sync, EffectDone)
+        assert (sync.source, sync.output) == ("performed", "idem")
+    else:
+        assert calls == ["effect.open"] * 2
+        if answer == "journal":
+            assert isinstance(sync, EffectDone)
+            assert (sync.source, sync.output) == ("journal", "prior")
+        else:
+            assert isinstance(sync, EffectReconciled)
+            assert sync.reconciled_by == "owner"
+
+
+def test_unknown_close_answer_does_not_hide_the_failure_of_the_body() -> None:
+    """An unrecognized journal reply cannot establish that the Effect is uncertain."""
+    failure = ValueError("aborted")
+
+    def call(method: str, _params: object) -> object:
+        if method == "effect.open":
+            return {"answer": "perform", "entry": "eff-1", "idempotency_key": "idem"}
+        return {"judged": "future"}
+
+    def body(_effect: Effect) -> str:
+        raise failure
+
+    with pytest.raises(ValueError) as raised:
+        run_effect_sync(call, "run-1", "k", body)
+    assert raised.value is failure
+
+
+@pytest.mark.parametrize(
+    ("closed", "expected", "problem"),
+    [
+        pytest.param(
+            {"judged": "dropped", "sent": False},
+            EffectOutputInvalidError,
+            "the engine dropped the Effect entry",
+            id="dropped",
+        ),
+        pytest.param(
+            {"judged": "future"},
+            EffectOutputInvalidError,
+            "the engine dropped the Effect entry",
+            id="unknown",
+        ),
+        pytest.param(
+            {
+                "judged": "uncertain",
+                "cause": "effect_output_invalid",
+                "effect": {
+                    "entry": "eff-1",
+                    "key": "k",
+                    "request": None,
+                    "reason": "failed_after_send",
+                    "since": "2026-11-28T12:00:00Z",
+                },
+            },
+            EffectUncertainError,
+            "output exceeded `effect.output.max_size`",
+            id="uncertain",
+        ),
+    ],
+)
+def test_returned_output_the_journal_did_not_keep_raises_why(
+    closed: dict[str, object],
+    expected: type[EffectOutputInvalidError | EffectUncertainError],
+    problem: str,
+) -> None:
+    """A body that returned still fails when its output is not in the journal."""
+
+    def call(method: str, _params: object) -> object:
+        if method == "effect.open":
+            return {"answer": "perform", "entry": "eff-1", "idempotency_key": "idem"}
+        return closed
+
+    with pytest.raises(expected) as raised:
+        run_effect_sync(call, "run-1", "k", lambda _effect: "done")
+    invalid = (
+        raised.value.__cause__ if expected is EffectUncertainError else raised.value
+    )
+    assert isinstance(invalid, EffectOutputInvalidError)
+    assert problem in str(invalid)

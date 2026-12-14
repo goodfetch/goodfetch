@@ -466,7 +466,7 @@ export async function runHandledCrawlOnConnection(
 }
 
 /** Preserve usage on failed trials and drain only complete crawls with request counts. */
-export async function finishHandledTrial({
+async function finishHandledTrial({
   outcome,
   startedMs,
   handlerCalls,

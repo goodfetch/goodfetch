@@ -4,8 +4,8 @@ import test from "node:test";
 
 import {
   drainHandledSnapshot,
-  finishHandledTrial,
   HANDLED_FIELDS,
+  runHandledCrawlOnConnection,
   runWarmHandledLoop,
 } from "./handled.ts";
 
@@ -223,19 +223,31 @@ void test("a handled trial without request counts fails but still accounts for b
   };
   let reads = 0;
 
-  const trial = await finishHandledTrial({
-    outcome: { report },
-    startedMs: performance.now(),
-    handlerCalls: 1,
-    mode: "read",
-    async fetchPage() {
-      reads += 1;
-      assert.fail("a trial without request counts cannot drain its Dataset");
+  const trial = await runHandledCrawlOnConnection(
+    {
+      async startCrawl() {
+        return {
+          async finish() {
+            return report;
+          },
+        };
+      },
+      async call() {
+        reads += 1;
+        assert.fail("a trial without request counts cannot drain its Dataset");
+      },
     },
-  });
+    {
+      url: "http://article.localhost:18080/sites/1/1",
+      runId: report.runId,
+      settings: {},
+      datasetName: "pages",
+      mode: "read",
+    },
+  );
 
   assert.equal(trial.ok, false);
-  assert.notEqual(trial.error, null);
+  assert.equal(trial.error, "Foxhound handled crawl finished without request counts");
   assert.equal(trial.browser_launched, true);
   assert.equal(trial.pages_fetched, 0);
   assert.deepEqual(trial.items, []);

@@ -1510,6 +1510,8 @@ fn wait_for_report_attached(engine: &mut Attached, next_id: &mut i64, page: &str
         .is_some_and(|md| md.contains(REPORT))
 }
 
+// `crate::lending` is `#[cfg(unix)]` in `tests/it/main.rs`.
+#[cfg(unix)]
 fn check_lend_file_navigate(
     engine: &mut Attached,
     next_id: &mut i64,
@@ -1633,21 +1635,24 @@ fn check_cdp_and_lend_file_access(
         &json!({ "cdp_session_id": cdp_session_id }),
     );
 
-    next_id += 1;
-    let blank = engine.ask(
-        next_id,
-        "page.goto",
-        &json!({ "page_id": page, "url": "about:blank" }),
-    );
-    assert!(blank.get("error").is_none(), "{run_id}: {blank}");
-    check_lend_file_navigate(
-        &mut engine,
-        &mut next_id,
-        run_id,
-        &page,
-        &file,
-        expect_allowed,
-    );
+    #[cfg(unix)]
+    {
+        next_id += 1;
+        let blank = engine.ask(
+            next_id,
+            "page.goto",
+            &json!({ "page_id": page, "url": "about:blank" }),
+        );
+        assert!(blank.get("error").is_none(), "{run_id}: {blank}");
+        check_lend_file_navigate(
+            &mut engine,
+            &mut next_id,
+            run_id,
+            &page,
+            &file,
+            expect_allowed,
+        );
+    }
 
     next_id += 1;
     let _ = engine.ask(next_id, "run.finish", &json!({ "run_id": run_id }));
@@ -1685,6 +1690,8 @@ fn cloud_gateway_and_recipe_refuse_file_url_via_cdp_session_and_lend() {
     );
 }
 
+// `crate::lending` is `#[cfg(unix)]` in `tests/it/main.rs`.
+#[cfg(unix)]
 fn assert_model_lend_refuses_file_history(
     model: &mut DaemonClient,
     page: &str,
@@ -1902,7 +1909,10 @@ fn cdp_session_and_lend_refuse_file_history_navigation_for_model_client() {
     let file_entry_id =
         assert_model_cdp_session_refuses_file_history(&mut program, &mut model, &page);
     assert_model_cannot_use_programs_cdp_session_for_file(&mut program, &mut model, &page, &file);
+    #[cfg(unix)]
     assert_model_lend_refuses_file_history(&mut model, &page, file_entry_id);
+    #[cfg(not(unix))]
+    let _ = file_entry_id;
 
     let _ = program.call(8, "run.finish", &json!({ "run_id": "cdp-history-files" }));
     drop((model, program));

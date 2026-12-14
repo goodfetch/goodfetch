@@ -9,12 +9,14 @@
 
 /// What [`rewrite`] does to a generator's output, part of each output's
 /// recipe so a change here makes the committed files stale.
-pub(crate) const REWRITE: &str = "model-defaults: Field(default_factory=lambda: Model.model_validate({...})); experimental-root-models: class docstring";
+pub(crate) const REWRITE: &str = "model-defaults: Field(default_factory=lambda: Model.model_validate({...})); experimental-root-models: class docstring; experimental-type-aliases: attribute docstring";
 
 /// `models` with each model-typed field's dict default constructed through
-/// a factory, and every Experimental `RootModel` class carrying a class
-/// docstring with [`super::super::EXPERIMENTAL`] so Griffe reads the mark on
-/// the class itself; `None` when nothing changed.
+/// a factory, every Experimental `RootModel` class carrying a class docstring
+/// with [`super::super::EXPERIMENTAL`], and every `TypeAliasType` referenced
+/// only by Experimental classes carrying an attribute docstring with
+/// [`super::super::EXPERIMENTAL`] so Griffe reads the mark on each; `None`
+/// when nothing changed.
 pub(crate) fn rewrite(models: &str) -> Option<String> {
     let mut current = models.to_owned();
     let mut changed = false;
@@ -23,6 +25,10 @@ pub(crate) fn rewrite(models: &str) -> Option<String> {
         changed = true;
     }
     if let Some(rewritten) = mark_experimental_root_models(&current) {
+        current = rewritten;
+        changed = true;
+    }
+    if let Some(rewritten) = mark_experimental_type_aliases(&current) {
         current = rewritten;
         changed = true;
     }
@@ -106,7 +112,7 @@ fn mark_experimental_root_models(models: &str) -> Option<String> {
             first_body.is_some_and(|line| line.trim_start().starts_with("\"\"\""));
         let body_has_experimental = lines[body_start..body_end]
             .iter()
-            .any(|line| line.trim() == super::super::EXPERIMENTAL);
+            .any(|line| line.trim().trim_matches('"').trim() == super::super::EXPERIMENTAL);
         for line in &lines[header_start..=header_end] {
             out.push_str(line);
         }
@@ -121,6 +127,111 @@ fn mark_experimental_root_models(models: &str) -> Option<String> {
             out.push_str(line);
         }
         i = body_end;
+    }
+    changed.then_some(out)
+}
+
+/// Adds an attribute docstring carrying [`super::super::EXPERIMENTAL`] right
+/// after every top-level `Name = TypeAliasType(...)` that is referenced only
+/// by Experimental classes (such as `datamodel-code-generator`'s generated
+/// `*AdditionalProperty` helper aliases), so Griffe exempts them (ADR 0030,
+/// issue 3607).
+fn mark_experimental_type_aliases(models: &str) -> Option<String> {
+    let lines: Vec<&str> = models.split_inclusive('\n').collect();
+    let mut experimental_blocks = Vec::new();
+    let mut stable_blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if !lines[i].starts_with("class ") {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i + 1;
+        while end < lines.len() {
+            let line = lines[end];
+            if !line.trim().is_empty() && !line.starts_with(' ') && !line.starts_with('\t') {
+                break;
+            }
+            end += 1;
+        }
+        let block: String = lines[start..end].concat();
+        let is_exp = lines[start..end]
+            .iter()
+            .any(|line| line.trim().trim_matches('"').trim() == super::super::EXPERIMENTAL);
+        if is_exp {
+            experimental_blocks.push(block);
+        } else {
+            stable_blocks.push(block);
+        }
+        i = end;
+    }
+
+    let contains_ident = |text: &str, ident: &str| {
+        text.match_indices(ident).any(|(at, _)| {
+            let before_ok = text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            let after_ok = text[at + ident.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+            before_ok && after_ok
+        })
+    };
+
+    let mut out = String::with_capacity(models.len());
+    let mut changed = false;
+    let mut idx = 0;
+    while idx < lines.len() {
+        let Some((name, rest)) = lines[idx].split_once(" = TypeAliasType(") else {
+            out.push_str(lines[idx]);
+            idx += 1;
+            continue;
+        };
+        let is_top_ident = !name.is_empty()
+            && !name.starts_with(char::is_whitespace)
+            && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !is_top_ident {
+            out.push_str(lines[idx]);
+            idx += 1;
+            continue;
+        }
+        let stmt_start = idx;
+        let mut depth = 1_i32;
+        let mut stmt_end = idx;
+        let mut rest_slice = rest;
+        loop {
+            for ch in rest_slice.chars() {
+                match ch {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            if depth <= 0 || stmt_end + 1 >= lines.len() {
+                break;
+            }
+            stmt_end += 1;
+            rest_slice = lines[stmt_end];
+        }
+        for line in &lines[stmt_start..=stmt_end] {
+            out.push_str(line);
+        }
+        let next_line = lines.get(stmt_end + 1).copied().unwrap_or_default();
+        let already_documented = next_line.trim_start().starts_with("\"\"\"");
+        let used_in_exp = experimental_blocks
+            .iter()
+            .any(|block| contains_ident(block, name));
+        let used_in_stable = stable_blocks
+            .iter()
+            .any(|block| contains_ident(block, name));
+        if !already_documented && used_in_exp && !used_in_stable {
+            out.push_str(&format!("\"\"\"{}\"\"\"\n", super::super::EXPERIMENTAL));
+            changed = true;
+        }
+        idx = stmt_end + 1;
     }
     changed.then_some(out)
 }

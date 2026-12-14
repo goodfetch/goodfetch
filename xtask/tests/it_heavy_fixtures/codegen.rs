@@ -2141,3 +2141,118 @@ fn fake_plugin_kind_regenerates_option_handler_type_and_rust_call_in_all_three_s
         "Rust plugins.rs missing PLUGIN_KIND_SPECS row:\n{rs}"
     );
 }
+
+/// Real `xtask codegen` output marks types reached only by Experimental
+/// catalog entries (`SampleEchoResult`) so a breaking field rename passes
+/// `xtask sdk-api` without announcement in both TypeScript and Python, while
+/// the same breaking rename on a stable entry's type (`SampleCrawlResult`)
+/// fails in both languages (ADRs 0030 and 0099, issue 3607).
+/// Covers: story:1-57
+#[test]
+fn generated_experimental_types_pass_sdk_api_while_stable_types_fail() {
+    let workspace = Workspace::from_fixture("codegen");
+    workspace.link_installed_runners();
+    workspace.write(".gitignore", b"/node_modules\n/.venv\n/target\n");
+    workspace.write(
+        "sdks/typescript/collie-client/package.json",
+        br#"{
+  "name": "@goodfetch/collie-client",
+  "type": "module",
+  "exports": {
+    "./generated/types": "./src/generated/types.ts"
+  }
+}
+"#,
+    );
+    workspace.write(
+        "sdks/typescript/foxhound/package.json",
+        br#"{
+  "name": "@goodfetch/foxhound",
+  "type": "module",
+  "exports": {
+    "./generated/types": "./src/generated/types.ts"
+  }
+}
+"#,
+    );
+    let tsconfig = br#"{
+  "compilerOptions": {
+    "target": "es2024",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "declaration": true,
+    "isolatedDeclarations": true,
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "types": []
+  },
+  "include": ["src/generated/types.ts"]
+}
+"#;
+    workspace.write("sdks/typescript/collie-client/tsconfig.json", tsconfig);
+    workspace.write("sdks/typescript/foxhound/tsconfig.json", tsconfig);
+    workspace.write(
+        "sdks/python/collie-client/src/goodfetch_collie_client/__init__.py",
+        b"\"\"\"Collie client.\"\"\"\n",
+    );
+    workspace.write(
+        "sdks/python/foxhound/src/goodfetch_foxhound/__init__.py",
+        b"\"\"\"Foxhound.\"\"\"\n",
+    );
+    workspace.write("tsconfig.base.json", b"{}\n");
+    codegen(&workspace);
+    let previous = workspace.commit_all();
+    workspace.write(
+        "compat/api.toml",
+        format!("previous = \"{previous}\"\n").as_bytes(),
+    );
+
+    // 1. Breaking field rename on an Experimental entry's generated type
+    //    (`SampleEchoResult`): must pass `xtask sdk-api` without announcement.
+    workspace.edit(
+        SAMPLE,
+        "    /// The text, repeated.\n    pub text: String,\n",
+        "    /// The text, repeated.\n    pub echoed: String,\n",
+    );
+    codegen(&workspace);
+    let exp_outcome = workspace.xtask(&["sdk-api"]);
+    assert_eq!(
+        exp_outcome.findings(),
+        vec![],
+        "Experimental generated type break must pass sdk-api:\n{}\n{}",
+        exp_outcome.stdout,
+        exp_outcome.stderr
+    );
+    assert_eq!(exp_outcome.code, 0);
+
+    // 2. Same breaking field rename on a Stable entry's generated type
+    //    (`SampleCrawlResult`): must fail `xtask sdk-api` in TS and Python.
+    workspace.edit(
+        FOXHOUND,
+        "pub struct SampleCrawlResult {\n    /// How many pages were visited.\n    pub visited: u32,\n",
+        "pub struct SampleCrawlResult {\n    /// How many pages were visited.\n    pub crawled: u32,\n",
+    );
+    codegen(&workspace);
+    let stable_outcome = workspace.xtask(&["sdk-api"]);
+    assert_eq!(
+        stable_outcome.code, 1,
+        "Stable generated type break must fail sdk-api:\n{}\n{}",
+        stable_outcome.stdout, stable_outcome.stderr
+    );
+    let findings = stable_outcome.findings();
+    assert!(
+        findings.contains(&finding(
+            "unannounced-break",
+            "typescript @goodfetch/foxhound/generated/types SampleCrawlResult"
+        )),
+        "{findings:?}"
+    );
+    assert!(
+        findings.contains(&finding(
+            "unannounced-break",
+            "python goodfetch_foxhound.generated.models SampleCrawlResult"
+        )),
+        "{findings:?}"
+    );
+}

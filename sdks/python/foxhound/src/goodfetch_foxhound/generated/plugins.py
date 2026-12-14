@@ -75,14 +75,30 @@ class FoxhoundAsyncSdkHandlerOptions(AsyncSdkHandlerOptions, total=False):
     """Generated `connect()` keyword options for Foxhound's async SDK handlers (ADR 0104)."""
 
     fetch_backends: Mapping[str, AsyncFetchHandler] | None
+    """Carries the HTTP tiers' requests of a crawl, each hop checked under the page class and the Run's domain policy before the backend receives it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     sample_page_filters: Mapping[str, AsyncSamplePageFilterHandler] | None
+    """Chooses the pages the sample crawl visits.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class FoxhoundSdkHandlerOptions(SdkHandlerOptions, total=False):
     """Generated `connect()` keyword options for Foxhound's sync SDK handlers (ADR 0104)."""
 
     fetch_backends: Mapping[str, FetchHandler] | None
+    """Carries the HTTP tiers' requests of a crawl, each hop checked under the page class and the Run's domain policy before the backend receives it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     sample_page_filters: Mapping[str, SamplePageFilterHandler] | None
+    """Chooses the pages the sample crawl visits.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 FOXHOUND_SDK_HANDLER_SPECS: Final[tuple[SdkHandlerSpec, ...]] = (

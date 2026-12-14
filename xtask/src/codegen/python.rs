@@ -345,13 +345,14 @@ fn mark_experimental_schema(schema: &mut Value, is_class: bool) {
     let Some(object) = schema.as_object_mut() else {
         return;
     };
-    if object.contains_key("$ref") || object.contains_key("customTypePath") {
+    let has_inline_def = object.contains_key("properties")
+        || object.contains_key("enum")
+        || object.contains_key("oneOf")
+        || object.contains_key("anyOf");
+    if !has_inline_def && (object.contains_key("$ref") || object.contains_key("customTypePath")) {
         return;
     }
-    let emits_class = is_class
-        || object.contains_key("properties")
-        || object.contains_key("enum")
-        || object.contains_key("oneOf");
+    let emits_class = is_class || has_inline_def;
     if emits_class {
         let description = object
             .get("description")
@@ -370,7 +371,12 @@ fn mark_experimental_schema(schema: &mut Value, is_class: bool) {
     for combiner in ["oneOf", "anyOf", "allOf"] {
         if let Some(branches) = object.get_mut(combiner).and_then(Value::as_array_mut) {
             for branch in branches {
-                mark_experimental_schema(branch, false);
+                let branch_is_class = combiner != "allOf"
+                    && branch.as_object().is_some_and(|branch_obj| {
+                        !branch_obj.contains_key("const")
+                            && branch_obj.get("type").and_then(Value::as_str) != Some("null")
+                    });
+                mark_experimental_schema(branch, branch_is_class);
             }
         }
     }

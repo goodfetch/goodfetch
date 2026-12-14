@@ -33,6 +33,8 @@ export interface SampleEchoParams {
 /**
  * What `sample.echo` answers.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SampleEchoResult".
  */
@@ -45,6 +47,8 @@ export interface SampleEchoResult {
 /**
  * What `sample.echoed` reports.
  *
+ * @experimental
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SampleEchoed".
  */
@@ -56,6 +60,8 @@ export interface SampleEchoed {
 }
 /**
  * What a sample store keeps.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SampleStorePutParams".
@@ -72,6 +78,8 @@ export interface SampleStorePutParams {
 }
 /**
  * What a sample store answers once it kept a value.
+ *
+ * @experimental
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SampleStorePutResult".

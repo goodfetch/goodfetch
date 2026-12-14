@@ -5,37 +5,37 @@
     "tools": {}
   },
   "sdks/python/collie-client/src/goodfetch_collie_client/generated/models.py": {
-    "input": "eefce895d4168a662cce39a3cc47c7dfabd6a65c7d1456c9a23e1fb471151322",
-    "output": "9a647d3ea58f23e2e437ade9fafc08d86705cb3cdfe347a14bebf91140c0851e",
+    "input": "2c59e388ca8f9d618586464437547b06e2f63d27d6880f6ab70d74dcbe399132",
+    "output": "a6185de3542133455b69191f2aa2853359f7d5e49025672bad93bb3a13bdac7c",
     "tools": {
       "datamodel-code-generator": "0.86.0",
       "ruff": "0.17.1"
     }
   },
   "sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py": {
-    "input": "332b10d8ed9718ebb50a04ffac6101f27065d7a98813ab06fedc709bed4cae53",
-    "output": "c9c90047d681b915b893bcff1b6e8f62136279116bba87b8f5fdf19bb203a038",
+    "input": "30892c546f3fec0186dd352ab32b97dfd98d7cbd18b767a108aeb264a301cc77",
+    "output": "d8367cf1f23d7e8d7776226cf3a0df464beb2a3579bf6c01b3dea03b6a3e7aeb",
     "tools": {
       "datamodel-code-generator": "0.86.0",
       "ruff": "0.17.1"
     }
   },
   "sdks/typescript/collie-client/src/generated/types.ts": {
-    "input": "06ebd802884dc4d8043e7d388105be1e81cb68504a037bb6849c6c9b15647ced",
-    "output": "83e91ee3a07ec705b6e10321afb90be992cef44cc7f8247b4207d386bebc36cc",
+    "input": "61e3e0a2f181fc44cd4529caacadc3995e2757b936cd295d40b10bd9dfd8763c",
+    "output": "5163274847ae4f9a8852bc53927586f2f33f4000795e4b1178d00d61a6f158b3",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }
   },
   "sdks/typescript/foxhound/src/generated/types.ts": {
-    "input": "b857b71eda11e6210ef9d0d503a0ee278f237e25c6dcd2ecbe42013992ad78a2",
-    "output": "5cdc715831d964d40f663f5f9f33467711c218bcb8ad9e39b536c8ad05045a2b",
+    "input": "71c651131b4eb56cd8412cfb216332de0a9f5c6d19f7a53cb0d9f3f5eac99e6e",
+    "output": "cbfea0db849328d04637644749b89e44cab83833fd000c6702dc3a16f6a1db41",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }
   },
   "test-support/python/src/goodfetch_test_support/generated/result_document.py": {
-    "input": "9e702244f97d7d8817ddf8753e22ef54a7acada8efcd60ae2e16c01b77937a92",
+    "input": "e18c4cb942374bd8f08617c09b9c3a5b64f2925588dfb93f80a6035cddf234e6",
     "output": "86b9e957bb23922dbbd70a80fad1de5728ae1b04b754de647a493887d38c10a3",
     "tools": {
       "datamodel-code-generator": "0.86.0",

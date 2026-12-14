@@ -85,6 +85,8 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `blocked`: The site refused it, with a Block cause.
 - `unchanged`: A Continuous crawl revisit found the page unchanged (304 or matching Page signature) and skipped its handler (ADR 0139).
 - `gone`: A Continuous crawl URL answered 404 or 410 on `revisit.gone_after` revisits in a row and will not be revisited (ADR 0139).
+
+Experimental: outside semver until it is promoted (ADR 0030).
 """
 
 SkipReason: TypeAlias = Literal["out_of_scope", "domain_policy", "duplicate", "robots_txt", "crawl_delay", "use_signals", "hook", "handler", "model_allowance", "content_type"] | str
@@ -102,4 +104,6 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `handler`: Its handler skipped it.
 - `model_allowance`: The Run's Model allowance was reached.
 - `content_type`: Its response's content type is not one its Label takes.
+
+Experimental: outside semver until it is promoted (ADR 0030).
 """

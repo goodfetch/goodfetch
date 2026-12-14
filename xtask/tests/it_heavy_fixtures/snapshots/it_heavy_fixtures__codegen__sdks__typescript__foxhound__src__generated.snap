@@ -34,6 +34,9 @@ import type { SampleCrawlParams, SampleCrawlResult } from "./types.ts";
 
 /** The params and result of each of Foxhound's operations. */
 export interface FoxhoundOperationTypes {
+  /**
+   * Visits sample pages, each repeating a text.
+   */
   "sample.crawl": { params: SampleCrawlParams; result: SampleCrawlResult };
 }
 

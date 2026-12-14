@@ -457,7 +457,7 @@ pub mod plugins {
     //    must fail as unannounced breaks.
     workspace.edit(
         CLIENT,
-        "    pub fn verbose(self, _verbose: bool) -> Self {\n        self\n    }\n",
+        "    /// Whether to include verbose diagnostics.\n    pub fn verbose(self, _verbose: bool) -> Self {\n        self\n    }\n",
         "",
     );
     workspace.edit(

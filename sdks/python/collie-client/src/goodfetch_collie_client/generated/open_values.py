@@ -100,6 +100,8 @@ A value this package does not know, which a newer engine may send, is kept as re
 
 - `end_of_list`: `idle_steps` steps in a row brought no new key.
 - `max_rows`: It kept `max_rows` rows.
+
+Experimental: outside semver until it is promoted (ADR 0030).
 """
 
 ModelUnavailableReason: TypeAlias = Literal["unreachable", "server_error", "rate_limited"] | str
@@ -178,6 +180,8 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `search`: A Search provider.
 - `code`: A Code source, which reads a one-time code for a login.
 - `notification`: A Notification channel.
+
+Experimental: outside semver until it is promoted (ADR 0030).
 """
 
 ReportedHookStage: TypeAlias = Literal["before_request", "after_response", "before_navigation", "after_navigation", "page_ready", "before_record_commit", "request_ended"] | str
@@ -214,6 +218,8 @@ ScheduleState: TypeAlias = Literal["on"] | str
 A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
 
 - `on`: It fires at its occurrences.
+
+Experimental: outside semver until it is promoted (ADR 0030).
 """
 
 TriggerInvalidReason: TypeAlias = Literal["unknown_field", "out_of_range", "bad_step", "bad_macro", "field_count", "other"] | str

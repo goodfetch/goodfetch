@@ -45,6 +45,8 @@ class AbortReason(StrEnum):
     """
     The network error an aborted request reports to its page, under
     Playwright's names.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     aborted = "aborted"
@@ -81,6 +83,8 @@ class Acted(BaseModel):
     """
     What a locator action answers once its input landed on its target:
     nothing, since no operation returns a handle on an element (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -89,7 +93,11 @@ class Acted(BaseModel):
 
 
 class Actor1(BaseModel):
-    """A person, by the name their account or OS user goes by."""
+    """
+    A person, by the name their account or OS user goes by.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -100,7 +108,11 @@ class Actor1(BaseModel):
 
 
 class Actor2(BaseModel):
-    """A named token (area 12), by its name."""
+    """
+    A named token (area 12), by its name.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -111,7 +123,11 @@ class Actor2(BaseModel):
 
 
 class Actor4(BaseModel):
-    """The engine itself."""
+    """
+    The engine itself.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -120,7 +136,11 @@ class Actor4(BaseModel):
 
 
 class AllowanceSource(StrEnum):
-    """What set the Memory allowance: the tightest of them (ADR 0040)."""
+    """
+    What set the Memory allowance: the tightest of them (ADR 0040).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     cgroup = "cgroup"
     """The process's own cgroup's memory limit, v1 or v2."""
@@ -133,7 +153,11 @@ class AllowanceSource(StrEnum):
 
 
 class ApprovalAnswered(BaseModel):
-    """What `needs_you.answer_approval` answers."""
+    """
+    What `needs_you.answer_approval` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -149,6 +173,8 @@ class Approvals(BaseModel):
     The permissions the Operator policy approved for one Plugin,
     `plugins.<name>.approved`: each domain, Secret reference and digest on
     its own.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -177,7 +203,11 @@ class Approvals(BaseModel):
 
 
 class AriaRole(StrEnum):
-    """WAI-ARIA 1.2 role accepted by `getByRole` (ADR 0085, Playwright 1.64.1)."""
+    """
+    WAI-ARIA 1.2 role accepted by `getByRole` (ADR 0085, Playwright 1.64.1).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     alert = "alert"
     """ARIA `alert` role."""
@@ -349,6 +379,8 @@ class AriaSnapshot(BaseModel):
     """
     What `page.aria_snapshot` and `locator.aria_snapshot` answer: the rendered
     accessibility tree text (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -359,7 +391,11 @@ class AriaSnapshot(BaseModel):
 
 
 class AriaSnapshotMode(StrEnum):
-    """The mode of an accessibility snapshot (ADR 0091)."""
+    """
+    The mode of an accessibility snapshot (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     default = "default"
     """
@@ -407,8 +443,14 @@ class ArtifactKind(StrEnum):
 
 
 class Asked(RootModel[Literal[True]]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Literal[True]
-    """The format, with its default options."""
+    """
+    The format, with its default options.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class AttestationFailureReason(StrEnum):
@@ -436,7 +478,11 @@ class AttestationFailureReason(StrEnum):
 
 
 class AuditExportParams(BaseModel):
-    """What `audit.export` takes: nothing."""
+    """
+    What `audit.export` takes: nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -444,7 +490,11 @@ class AuditExportParams(BaseModel):
 
 
 class AuditVerified(BaseModel):
-    """What `audit.verify` answers."""
+    """
+    What `audit.verify` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -465,7 +515,11 @@ class AuditVerified(BaseModel):
 
 
 class AuditVerifyParams(BaseModel):
-    """What `audit.verify` takes: nothing."""
+    """
+    What `audit.verify` takes: nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -551,6 +605,8 @@ class BorrowEnded(BaseModel):
     """
     What `run.borrow` answers once the borrow ends (by `$/cancel`, browser
     retirement, or Run end).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -608,7 +664,11 @@ class BrowserLaunchFailedDetails(BaseModel):
 
 
 class BrowserLaunchParams(BaseModel):
-    """What `browser.launch` sends a Browser backend Plugin or SDK handler."""
+    """
+    What `browser.launch` sends a Browser backend Plugin or SDK handler.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -620,7 +680,11 @@ class BrowserLaunchParams(BaseModel):
 
 
 class BrowserLaunchResult(BaseModel):
-    """What a Browser backend Plugin or SDK handler answers to `browser.launch`."""
+    """
+    What a Browser backend Plugin or SDK handler answers to `browser.launch`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -630,7 +694,11 @@ class BrowserLaunchResult(BaseModel):
 
 
 class BrowserName(StrEnum):
-    """A browser family, as ADR 0056 names them."""
+    """
+    A browser family, as ADR 0056 names them.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     chrome = "chrome"
     """Google Chrome."""
@@ -655,7 +723,11 @@ class BrowserNeedsGuiSessionDetails(BaseModel):
 
 
 class CacheBodyProblem(StrEnum):
-    """What `cache.verify` found wrong with a body file."""
+    """
+    What `cache.verify` found wrong with a body file.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     missing = "missing"
     """The file is not there."""
@@ -667,7 +739,11 @@ class CacheBodyProblem(StrEnum):
 
 
 class CacheCleared(BaseModel):
-    """What `cache.clear` answers: what left."""
+    """
+    What `cache.clear` answers: what left.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -681,7 +757,11 @@ class CacheCleared(BaseModel):
 
 
 class CachePartitionStats(BaseModel):
-    """One partition's entries, as `cache.stats` counts them."""
+    """
+    One partition's entries, as `cache.stats` counts them.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -702,7 +782,11 @@ class CachePartitionStats(BaseModel):
 
 
 class CacheStats(BaseModel):
-    """What `cache.stats` answers: what the caller's Response cache holds."""
+    """
+    What `cache.stats` answers: what the caller's Response cache holds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -723,7 +807,11 @@ class CacheStats(BaseModel):
 
 
 class CacheStatsParams(BaseModel):
-    """What `cache.stats` takes: nothing."""
+    """
+    What `cache.stats` takes: nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -731,7 +819,11 @@ class CacheStatsParams(BaseModel):
 
 
 class CacheVerifyParams(BaseModel):
-    """What `cache.verify` takes: nothing."""
+    """
+    What `cache.verify` takes: nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -757,7 +849,11 @@ class CallCancelledDetails(BaseModel):
 
 
 class CatalogTarget1(BaseModel):
-    """An Extraction of one page by a schema."""
+    """
+    An Extraction of one page by a schema.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -772,7 +868,11 @@ class CatalogTarget1(BaseModel):
 
 
 class CatalogTarget2(BaseModel):
-    """An Agent task from a page (ADR 0091)."""
+    """
+    An Agent task from a page (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -791,7 +891,11 @@ class CatalogTarget2(BaseModel):
 
 
 class CatalogTarget3(BaseModel):
-    """A Plan replayed with no model call (ADR 0091)."""
+    """
+    A Plan replayed with no model call (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -805,10 +909,14 @@ class CatalogTarget3(BaseModel):
 
 
 class CatalogTarget(RootModel[CatalogTarget1 | CatalogTarget2 | CatalogTarget3]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: CatalogTarget1 | CatalogTarget2 | CatalogTarget3
     """
     What a code-free catalog run does (ADR 0036): its verbs come from the
     catalog, so nothing in the program serves it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -831,6 +939,8 @@ class CdpEndpointClosed(BaseModel):
     """
     What `cdp_endpoint.close` answers once the lending endpoint is closed and
     the Session's state is re-applied.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -839,14 +949,22 @@ class CdpEndpointClosed(BaseModel):
 
 
 class CdpEndpointId(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: str
-    """A lending endpoint opened on a page via `page.lend`."""
+    """
+    A lending endpoint opened on a page via `page.lend`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class CdpEndpointOpened(BaseModel):
     """
     What `page.lend` answers: the lending endpoint's handle ID, WebSocket URL,
     and authentication headers carrying its per-attach token (ADR 0089).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -864,7 +982,11 @@ class CdpEndpointOpened(BaseModel):
 
 
 class CdpSessionAnswer(BaseModel):
-    """What `cdp_session.send` answers: the browser's raw JSON result."""
+    """
+    What `cdp_session.send` answers: the browser's raw JSON result.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -874,7 +996,11 @@ class CdpSessionAnswer(BaseModel):
 
 
 class CdpSessionClosed(BaseModel):
-    """What `cdp_session.close` answers once the CDP session is closed."""
+    """
+    What `cdp_session.close` answers once the CDP session is closed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -882,12 +1008,22 @@ class CdpSessionClosed(BaseModel):
 
 
 class CdpSessionId(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: str
-    """A raw CDP session opened on a page via `page.new_cdp_session`."""
+    """
+    A raw CDP session opened on a page via `page.new_cdp_session`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class CdpSessionOnEnded(BaseModel):
-    """What `cdp_session.on` answers when the CDP session or its page ends."""
+    """
+    What `cdp_session.on` answers when the CDP session or its page ends.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -898,6 +1034,8 @@ class CdpSessionOnParams(BaseModel):
     """
     What `cdp_session.on` takes: the CDP session and the CDP event method name
     to listen to (such as `Network.requestWillBeSent`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -910,7 +1048,11 @@ class CdpSessionOnParams(BaseModel):
 
 
 class CdpSessionOpened(BaseModel):
-    """What `page.new_cdp_session` answers: the opened CDP session's ID."""
+    """
+    What `page.new_cdp_session` answers: the opened CDP session's ID.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -923,6 +1065,8 @@ class CdpSessionSendParams(BaseModel):
     """
     What `cdp_session.send` takes: the CDP session, the raw CDP method name,
     and its optional JSON parameters.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1033,6 +1177,8 @@ class CertsAcceptParams(BaseModel):
     """
     What `certs.accept` takes: the host, and the changed key the person
     accepts, as `certs.list` shows it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1045,7 +1191,11 @@ class CertsAcceptParams(BaseModel):
 
 
 class CertsForgetParams(BaseModel):
-    """What `certs.forget` takes: the host."""
+    """
+    What `certs.forget` takes: the host.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1055,7 +1205,11 @@ class CertsForgetParams(BaseModel):
 
 
 class CertsForgotten(BaseModel):
-    """What `certs.forget` answers."""
+    """
+    What `certs.forget` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1067,7 +1221,11 @@ class CertsForgotten(BaseModel):
 
 
 class CertsListParams(BaseModel):
-    """What `certs.list` takes: nothing."""
+    """
+    What `certs.list` takes: nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1075,7 +1233,11 @@ class CertsListParams(BaseModel):
 
 
 class ChallengeSolveParams(BaseModel):
-    """What `challenge.solve` sends a Challenge solver Plugin or SDK handler."""
+    """
+    What `challenge.solve` sends a Challenge solver Plugin or SDK handler.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1089,7 +1251,11 @@ class ChallengeSolveParams(BaseModel):
 
 
 class ChallengeSolveResult(BaseModel):
-    """What a Challenge solver Plugin or SDK handler answers to `challenge.solve`."""
+    """
+    What a Challenge solver Plugin or SDK handler answers to `challenge.solve`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1202,7 +1368,11 @@ class ChallengeUnsolvedDetails(BaseModel):
 
 
 class CheckpointSaved(BaseModel):
-    """What `checkpoint.save_as` answers once the file is whole."""
+    """
+    What `checkpoint.save_as` answers once the file is whole.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1222,7 +1392,11 @@ class CheckpointSaved(BaseModel):
 
 
 class CheckpointStreamed(BaseModel):
-    """What `checkpoint.stream` answers once it sent every byte."""
+    """
+    What `checkpoint.stream` answers once it sent every byte.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1255,6 +1429,8 @@ class CleanUpRulesSwitch(BaseModel):
     """
     One switch to a newer Clean-up rules version adopted at a Safe point
     under `clean_up.follow_latest` (ADR 0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1272,7 +1448,11 @@ class CleanUpRulesSwitch(BaseModel):
 
 
 class CodeReadParams(BaseModel):
-    """What `code.read` sends a Code source Plugin or SDK handler."""
+    """
+    What `code.read` sends a Code source Plugin or SDK handler.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1291,6 +1471,8 @@ class CodeReadResult(BaseModel):
     """
     What a Code source Plugin or SDK handler answers to `code.read`.
     Its `Debug` redacts `code`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1314,6 +1496,8 @@ class Completeness(StrEnum):
     """
     Whether a Run's results cover everything in its scope (ADRs 0005 and
     0029).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     complete = "complete"
@@ -1328,6 +1512,8 @@ class ConsoleLocation(BaseModel):
     """
     Where a console message was written: its script's URL and position, as
     the browser counts them from 0.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1342,7 +1528,11 @@ class ConsoleLocation(BaseModel):
 
 
 class CookieSameSite(StrEnum):
-    """A cookie's `SameSite` attribute (`strict`, `lax`, or `none`)."""
+    """
+    A cookie's `SameSite` attribute (`strict`, `lax`, or `none`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     strict = "strict"
     """Sent only on requests of its own site."""
@@ -1356,6 +1546,8 @@ class Count(BaseModel):
     """
     A count of matches, bounded on either side or both: an exact count is
     both bounds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1368,7 +1560,11 @@ class Count(BaseModel):
 
 
 class Counted(BaseModel):
-    """What `locator.wait_for_count` answers: how many elements matched."""
+    """
+    What `locator.wait_for_count` answers: how many elements matched.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1378,7 +1574,11 @@ class Counted(BaseModel):
 
 
 class CpuReading(BaseModel):
-    """The engine's CPU and Tokio workers, as the governor read them."""
+    """
+    The engine's CPU and Tokio workers, as the governor read them.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1416,6 +1616,8 @@ class CronTrigger(BaseModel):
     A cron expression: five fields (minute, hour, day of month, month, day
     of week) plus optional seconds first, `L`, `W`, `#` and the
     `@daily`-style macros (ADR 0036).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1511,7 +1713,11 @@ class DaemonUnreachableDetails(BaseModel):
 
 
 class DecisionDecideParams(BaseModel):
-    """What `decision.decide` sends a Decision provider Plugin or SDK handler."""
+    """
+    What `decision.decide` sends a Decision provider Plugin or SDK handler.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1525,7 +1731,11 @@ class DecisionDecideParams(BaseModel):
 
 
 class DecisionDecideResult(BaseModel):
-    """What a Decision provider Plugin or SDK handler answers to `decision.decide`."""
+    """
+    What a Decision provider Plugin or SDK handler answers to `decision.decide`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1547,13 +1757,25 @@ class DecisionProviderUnavailableDetails(BaseModel):
 
 
 class Declared1(RootModel[int]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Annotated[int, Field(ge=0)]
-    """This many."""
+    """
+    This many.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class Declared(RootModel[Declared1 | Literal["unknown"]]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Declared1 | Literal["unknown"]
-    """The rows a list declares: a count, or `unknown` for `-1`."""
+    """
+    The rows a list declares: a count, or `unknown` for `-1`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class DetachUnsupportedDetails(BaseModel):
@@ -1571,7 +1793,11 @@ class DetachUnsupportedDetails(BaseModel):
 
 
 class DialogAnswered(BaseModel):
-    """What an answer to a dialog answers once the page closed the dialog."""
+    """
+    What an answer to a dialog answers once the page closed the dialog.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1582,6 +1808,8 @@ class DialogHandled(BaseModel):
     """
     What the handler replies to `dialog.handle` once it ended; a failure
     reply says it failed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1595,7 +1823,11 @@ class DialogId(RootModel[str]):
 
 
 class DialogType(StrEnum):
-    """A dialog's kind, as Playwright's `dialog.type()` names it."""
+    """
+    A dialog's kind, as Playwright's `dialog.type()` names it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     alert = "alert"
     """`alert()`."""
@@ -1611,7 +1843,11 @@ class DialogType(StrEnum):
 
 
 class DialogsEnded(BaseModel):
-    """What `page.on_dialog` answers when its page closes."""
+    """
+    What `page.on_dialog` answers when its page closes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1622,6 +1858,8 @@ class DomainCookieExpiry(BaseModel):
     """
     Earliest persistent cookie expiry recorded for one domain of a Saved identity
     (ADR 0056, ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1652,7 +1890,11 @@ class DomainNotAllowedDetails(BaseModel):
 
 
 class Download(BaseModel):
-    """A download the engine checks against its digest."""
+    """
+    A download the engine checks against its digest.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1664,15 +1906,23 @@ class Download(BaseModel):
 
 
 class DownloadId(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: str
     """
     A Download of a Run, named by the engine when it keeps its file:
     `<run_id>.download-<position>`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class DownloadSaveAsParams(BaseModel):
-    """What `download.save_as` takes."""
+    """
+    What `download.save_as` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1688,7 +1938,11 @@ class DownloadSaveAsParams(BaseModel):
 
 
 class DownloadSaved(BaseModel):
-    """What `download.save_as` answers once the file is whole."""
+    """
+    What `download.save_as` answers once the file is whole.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1728,6 +1982,8 @@ class EffectAttempt(BaseModel):
     """
     The crawl attempt an Effect is declared through: a handler's `ctx.run`,
     which is bound to its attempt (ADR 0093).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1743,6 +1999,8 @@ class EffectClosed1(BaseModel):
     """
     The body returned a value the Effect journal keeps: it never runs
     again under its key, and the SDK answers `performed`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1759,6 +2017,8 @@ class EffectClosed2(BaseModel):
     The body did not return, and nothing was sent or the Effect is
     repeatable: the entry is dropped, the SDK propagates the body's
     error, and the next declaration runs the body.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1773,6 +2033,8 @@ class EffectOpened1(BaseModel):
     """
     The Effect journal holds no answer: run the body, then
     `effect.close` the entry.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1793,6 +2055,8 @@ class EffectOpened2(BaseModel):
     """
     An earlier attempt or start performed the Effect: the body does not
     run, and the output it returned then is the answer.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1810,6 +2074,8 @@ class EffectOpened3(BaseModel):
     """
     A person answered "it happened" (ADR 0029): the body does not run,
     and no output is known.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1824,12 +2090,22 @@ class EffectOpened3(BaseModel):
 
 
 class EffectOpened(RootModel[EffectOpened1 | EffectOpened2 | EffectOpened3]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: EffectOpened1 | EffectOpened2 | EffectOpened3
-    """What `effect.open` answers."""
+    """
+    What `effect.open` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class EffectOutcome1(BaseModel):
-    """It returned a value, or nothing."""
+    """
+    It returned a value, or nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1846,6 +2122,8 @@ class EffectOutcome2(BaseModel):
     """
     It raised an error, which the SDK propagates, or wraps in
     `effect_uncertain` when the Effect is left uncertain.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1858,6 +2136,8 @@ class EffectOutcome3(BaseModel):
     """
     It was cut short: a cancellation or its attempt's end, whose error
     the SDK propagates unchanged (ADRs 0080 and 0093).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1867,8 +2147,14 @@ class EffectOutcome3(BaseModel):
 
 
 class EffectOutcome(RootModel[EffectOutcome1 | EffectOutcome2 | EffectOutcome3]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: EffectOutcome1 | EffectOutcome2 | EffectOutcome3
-    """How an Effect's body ended."""
+    """
+    How an Effect's body ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class EgressRule(StrEnum):
@@ -1886,7 +2172,11 @@ class EgressRule(StrEnum):
 
 
 class ElementState(StrEnum):
-    """A state of the element a locator matches (Playwright's `waitFor`)."""
+    """
+    A state of the element a locator matches (Playwright's `waitFor`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     attached = "attached"
     """One element matches."""
@@ -1902,7 +2192,11 @@ class ElementState(StrEnum):
 
 
 class Email(BaseModel):
-    """An e-mail address the page shows."""
+    """
+    An e-mail address the page shows.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1937,7 +2231,11 @@ class EncodingSource(StrEnum):
 
 
 class EndingError(BaseModel):
-    """An Error code a Run's ending raises, with its message and details."""
+    """
+    An Error code a Run's ending raises, with its message and details.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1986,7 +2284,11 @@ class EngineInstance(RootModel[str]):
 
 
 class EngineStep(StrEnum):
-    """The engine's step that raised a Human pause."""
+    """
+    The engine's step that raised a Human pause.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     login_recovery = "login_recovery"
     """A login recovery (ADR 0006)."""
@@ -2040,6 +2342,8 @@ class ErrorData(BaseModel):
     """
     What a failure's `data` holds: its Error code, whether the same call may
     succeed when made again, and the code's own details.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2055,6 +2359,8 @@ class Evaluated(BaseModel):
     """
     What `page.evaluate` answers: the function's result, awaited when it is
     a promise.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2068,6 +2374,8 @@ class EveryTrigger(BaseModel):
     """
     A fixed interval: an occurrence every `every` milliseconds from the
     anchor.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2078,6 +2386,8 @@ class EveryTrigger(BaseModel):
     """
     The instant the intervals count from; the Schedule's creation when
     absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     every: Annotated[int, Field(ge=0)]
     """The interval, in milliseconds, at least 1."""
@@ -2097,6 +2407,8 @@ class Exposure(BaseModel):
     """
     A Recipe's exposed setting (ADR 0028): its users may set it, within its
     bounds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2114,6 +2426,8 @@ class ExtractContentParams(BaseModel):
     """
     What `extract.content` reads a page's main content from: the document
     the page holds, after the Clean-up rules, and the URL it came from.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2135,6 +2449,8 @@ class ExtractContentResult(BaseModel):
     """
     A page's main content, as an Extractor read it. Everything in it is
     page content (ADR 0014): it reaches a model only marked as such.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2191,7 +2507,11 @@ class ExtractorUnavailableDetails(BaseModel):
 
 
 class FieldLocator1(BaseModel):
-    """A CSS selector."""
+    """
+    A CSS selector.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2208,6 +2528,8 @@ class FieldLocator2(BaseModel):
     in document order, when that node is an element, and a list every
     element it finds. Under a row's element it is evaluated with that
     element as its context node.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2219,11 +2541,15 @@ class FieldLocator2(BaseModel):
 
 
 class FieldLocator(RootModel[FieldLocator1 | FieldLocator2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: FieldLocator1 | FieldLocator2
     """
     What finds a field's element, named by `kind`: a CSS selector or an
     `XPath` expression, each read alike on every tier, a page a fetch tier
     serves from its document reading it as a browser reads it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -2232,6 +2558,8 @@ class FieldMatch(BaseModel):
     The `match` before a field's transform (ADR 0123): a capture group of a
     regular expression, in the `regex` crate's syntax (ADR 0081), over the
     text read; that group's text is what the transform reads.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2244,7 +2572,11 @@ class FieldMatch(BaseModel):
 
 
 class FieldTransform1(BaseModel):
-    """The text read: a string."""
+    """
+    The text read: a string.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2256,6 +2588,8 @@ class FieldTransform2(BaseModel):
     """
     An integer or decimal: a JSON number, never through a float, so a
     decimal a JSON number cannot hold exactly is not a value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2267,7 +2601,11 @@ class FieldTransform2(BaseModel):
 
 
 class FieldTransform3(BaseModel):
-    """A date: `YYYY-MM-DD`."""
+    """
+    A date: `YYYY-MM-DD`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2281,6 +2619,8 @@ class FieldTransform4(BaseModel):
     """
     A date and time: RFC 3339 with its offset, the one the text states,
     else `time_zone`'s at that time; one stating neither is not a value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2296,6 +2636,8 @@ class FieldTransform4(BaseModel):
 class FieldTransform(
     RootModel[FieldTransform1 | FieldTransform2 | FieldTransform3 | FieldTransform4]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: FieldTransform1 | FieldTransform2 | FieldTransform3 | FieldTransform4
     """
     A field's Value transform (ADR 0123), named by `kind`, each
@@ -2307,6 +2649,8 @@ class FieldTransform(
     forms: a number in its digits, separators and grouping, a date or a
     date and time in one of its short, medium or long forms with a
     four-digit year; any other text is not a value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -2357,7 +2701,11 @@ class FormatVersionUnsupportedDetails(BaseModel):
 
 
 class GovernorLevel(StrEnum):
-    """How loaded the engine is, as its governor judges it."""
+    """
+    How loaded the engine is, as its governor judges it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     normal = "normal"
     """Every reading has headroom: concurrency may rise."""
@@ -2371,6 +2719,8 @@ class GroupInitParams(BaseModel):
     """
     What `group.init` takes: the Lead Daemon's Group member name and where
     its peer listener listens.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2389,7 +2739,11 @@ class GroupInitParams(BaseModel):
 
 
 class GroupJoinParams(BaseModel):
-    """What `group.join` takes."""
+    """
+    What `group.join` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2416,7 +2770,11 @@ class GroupJoinParams(BaseModel):
 
 
 class GroupLeadParams(BaseModel):
-    """What `group.lead` takes."""
+    """
+    What `group.lead` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2429,7 +2787,11 @@ class GroupLeadParams(BaseModel):
 
 
 class GroupLeadReachabilityChanged(BaseModel):
-    """Payload of `group.lead_reachability_changed` (ADR 0055)."""
+    """
+    Payload of `group.lead_reachability_changed` (ADR 0055).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2443,7 +2805,11 @@ class GroupLeadReachabilityChanged(BaseModel):
 
 
 class GroupLeaveParams(BaseModel):
-    """What `group.leave` takes: nothing."""
+    """
+    What `group.leave` takes: nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2451,7 +2817,11 @@ class GroupLeaveParams(BaseModel):
 
 
 class GroupLeft(BaseModel):
-    """What `group.leave` answers."""
+    """
+    What `group.leave` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2477,7 +2847,11 @@ class GroupLeft(BaseModel):
 
 
 class GroupMemberRevoked(BaseModel):
-    """What `group.revoke` answers."""
+    """
+    What `group.revoke` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2489,7 +2863,11 @@ class GroupMemberRevoked(BaseModel):
 
 
 class GroupRevokeParams(BaseModel):
-    """What `group.revoke` takes."""
+    """
+    What `group.revoke` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2499,7 +2877,11 @@ class GroupRevokeParams(BaseModel):
 
 
 class GroupTokenParams(BaseModel):
-    """What `group.token` takes: nothing."""
+    """
+    What `group.token` takes: nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2588,7 +2970,11 @@ class HookFailedDetails(BaseModel):
 
 
 class HtmlKind(StrEnum):
-    """Which of the page's HTML an `html` format holds."""
+    """
+    Which of the page's HTML an `html` format holds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     raw = "raw"
     """
@@ -2602,7 +2988,11 @@ class HtmlKind(StrEnum):
 
 
 class HtmlOptions(BaseModel):
-    """The options of the `html` format."""
+    """
+    The options of the `html` format.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2634,7 +3024,11 @@ class HumanPauseDeclinedDetails(BaseModel):
 
 
 class IdentityDeleteParams(BaseModel):
-    """What `identity.delete` takes: the Saved identity's name."""
+    """
+    What `identity.delete` takes: the Saved identity's name.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2644,7 +3038,11 @@ class IdentityDeleteParams(BaseModel):
 
 
 class IdentityDeleted(BaseModel):
-    """What `identity.delete` answers."""
+    """
+    What `identity.delete` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2659,6 +3057,8 @@ class IdentityExportParams(BaseModel):
     """
     What `identity.export` takes: the Saved identity's name and exactly one
     `age` recipient (`public_key` or `passphrase`, a Secret reference, ADR 0015).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2676,7 +3076,11 @@ class IdentityExportParams(BaseModel):
 
 
 class IdentityExportStorageStateParams(BaseModel):
-    """What `identity.export_storage_state` takes (person-only, ADR 0056)."""
+    """
+    What `identity.export_storage_state` takes (person-only, ADR 0056).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2689,6 +3093,8 @@ class IdentityExported(BaseModel):
     """
     What `identity.export` answers: the ASCII-armored `age`-encrypted
     `session-export` bundle and its SHA-256 digest (ADR 0015).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2707,7 +3113,11 @@ class IdentityExported(BaseModel):
 
 
 class IdentityListParams(BaseModel):
-    """What `identity.list` takes: nothing."""
+    """
+    What `identity.list` takes: nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2715,7 +3125,11 @@ class IdentityListParams(BaseModel):
 
 
 class IdentitySaved(BaseModel):
-    """What `session.save_identity` answers once the Saved identity is written."""
+    """
+    What `session.save_identity` answers once the Saved identity is written.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2725,7 +3139,11 @@ class IdentitySaved(BaseModel):
 
 
 class IdentityStorageStateExported(BaseModel):
-    """What `identity.export_storage_state` answers (person-only, ADR 0056)."""
+    """
+    What `identity.export_storage_state` answers (person-only, ADR 0056).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2741,7 +3159,11 @@ class IdentityStorageStateExported(BaseModel):
 
 
 class Image(BaseModel):
-    """An image of the page: an `<img src>`, in document order."""
+    """
+    An image of the page: an `<img src>`, in document order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2774,7 +3196,11 @@ class IndexRefusalReason(StrEnum):
 
 
 class InitScriptEnded(BaseModel):
-    """What an init script's subscription answers when its page closes."""
+    """
+    What an init script's subscription answers when its page closes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2782,7 +3208,11 @@ class InitScriptEnded(BaseModel):
 
 
 class InputFile(BaseModel):
-    """One in-memory file passed to `locator.set_input_files` (ADR 0085)."""
+    """
+    One in-memory file passed to `locator.set_input_files` (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2799,7 +3229,11 @@ class InputFile(BaseModel):
 
 
 class InstalledPluginApprovals(BaseModel):
-    """The Operator policy approval state recorded for an installed Plugin."""
+    """
+    The Operator policy approval state recorded for an installed Plugin.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2839,7 +3273,11 @@ class IpFamily(StrEnum):
 
 
 class JoinTokenMinted(BaseModel):
-    """What `group.token` answers: the join token, the one place it shows."""
+    """
+    What `group.token` answers: the join token, the one place it shows.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2860,6 +3298,8 @@ class JsonSecret(BaseModel):
     """
     A string of a JSON body that holds a Secret placeholder's value
     (ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2891,6 +3331,8 @@ class KeyValueStoreAttempt(BaseModel):
     The crawl attempt a Key-value store call is made through: a handler's
     `ctx.run`, which is bound to its attempt (ADR 0093). Only a crawl's Run
     has attempts.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2903,12 +3345,22 @@ class KeyValueStoreAttempt(BaseModel):
 
 
 class KeyValueStoreContent(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Annotated[str, Field(json_schema_extra={"contentEncoding": "base64"})]
-    """Bytes the Key-value store keeps, in Base64 (RFC 4648, with padding)."""
+    """
+    Bytes the Key-value store keeps, in Base64 (RFC 4648, with padding).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class KeyValueStoreDeleted(BaseModel):
-    """What `key_value_store.delete` answers once the key is gone."""
+    """
+    What `key_value_store.delete` answers once the key is gone.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2918,7 +3370,11 @@ class KeyValueStoreDeleted(BaseModel):
 
 
 class KeyValueStoreKeysEnded(BaseModel):
-    """What `key_value_store.keys` answers once it sent its last key."""
+    """
+    What `key_value_store.keys` answers once it sent its last key.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2928,7 +3384,11 @@ class KeyValueStoreKeysEnded(BaseModel):
 
 
 class KeyValueStoreSet(BaseModel):
-    """What `key_value_store.set` answers once the value is committed."""
+    """
+    What `key_value_store.set` answers once the value is committed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2939,6 +3399,8 @@ class KeyValueStoreValue(BaseModel):
     """
     What `key_value_store.get` answers: the key's committed value, or null
     when the key is absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2949,7 +3411,11 @@ class KeyValueStoreValue(BaseModel):
 
 
 class KindConcurrency(BaseModel):
-    """One kind's concurrency."""
+    """
+    One kind's concurrency.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2965,7 +3431,11 @@ class KindConcurrency(BaseModel):
 
 
 class KindUsage(BaseModel):
-    """What a Run used of one Usage kind."""
+    """
+    What a Run used of one Usage kind.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3017,7 +3487,11 @@ class LeadEpochStaleDetails(BaseModel):
 
 
 class Lifecycle(StrEnum):
-    """Where a Run is (ADR 0029)."""
+    """
+    Where a Run is (ADR 0029).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     running = "running"
     """It runs."""
@@ -3095,7 +3569,11 @@ class LimitSetting(StrEnum):
 
 
 class LimitStanding(StrEnum):
-    """What the engine that read a Limit makes of it."""
+    """
+    What the engine that read a Limit makes of it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     held = "held"
     """It holds its runs to it."""
@@ -3109,7 +3587,11 @@ class LimitStanding(StrEnum):
 
 
 class Link(BaseModel):
-    """A link of the page: an `<a href>` or `<area href>`, in document order."""
+    """
+    A link of the page: an `<a href>` or `<area href>`, in document order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3154,7 +3636,11 @@ class LiveViewViewerLimitDetails(BaseModel):
 
 
 class LoadState(StrEnum):
-    """A state the page's document reaches (Playwright's `LoadState`)."""
+    """
+    A state the page's document reaches (Playwright's `LoadState`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     domcontentloaded = "domcontentloaded"
     """The document fired `DOMContentLoaded`."""
@@ -3218,6 +3704,8 @@ class LocatorBool(BaseModel):
     """
     What a boolean locator question (`locator.is_visible`, `locator.is_hidden`)
     answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3228,7 +3716,11 @@ class LocatorBool(BaseModel):
 
 
 class LocatorRegex(BaseModel):
-    """A regular expression used in a locator text filter (ADR 0085)."""
+    """
+    A regular expression used in a locator text filter (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3240,7 +3732,11 @@ class LocatorRegex(BaseModel):
 
 
 class LocatorStep4(BaseModel):
-    """Picks the first matched element (index 0), or none if empty."""
+    """
+    Picks the first matched element (index 0), or none if empty.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3249,7 +3745,11 @@ class LocatorStep4(BaseModel):
 
 
 class LocatorStep5(BaseModel):
-    """Picks the last matched element, or none if empty."""
+    """
+    Picks the last matched element, or none if empty.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3261,6 +3761,8 @@ class LocatorStep6(BaseModel):
     """
     Picks the element at zero-based `index` (negative indices count from
     the end, as in Playwright), or none if out of range.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3272,11 +3774,15 @@ class LocatorStep6(BaseModel):
 
 
 class LocatorText(RootModel[str | LocatorRegex]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: str | LocatorRegex
     """
     Text filter value in `filter({ has_text, has_not_text })` (ADR 0085):
     either a string (matched as a case-insensitive substring after whitespace
     normalization) or a regular expression.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -3301,7 +3807,11 @@ class LogLevel(StrEnum):
 
 
 class LogLevelSet(BaseModel):
-    """What `connection.set_log_level` answers: nothing more."""
+    """
+    What `connection.set_log_level` answers: nothing more.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3309,7 +3819,11 @@ class LogLevelSet(BaseModel):
 
 
 class MainContent(StrEnum):
-    """Whether the extractor found the document's main content."""
+    """
+    Whether the extractor found the document's main content.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     found = "found"
     """It found it."""
@@ -3324,6 +3838,8 @@ class ManifestBrowser(BaseModel):
     """
     A browser a Plugin adds (ADR 0033), which the engine downloads, checks
     and launches itself.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3336,7 +3852,11 @@ class ManifestBrowser(BaseModel):
 
 
 class MarkdownContent(StrEnum):
-    """How much of the page a Markdown format holds."""
+    """
+    How much of the page a Markdown format holds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     main = "main"
     """The main content the extractor finds, the default."""
@@ -3351,7 +3871,11 @@ class MarkdownContent(StrEnum):
 
 
 class MarkdownOptions(BaseModel):
-    """The options of the `markdown` format."""
+    """
+    The options of the `markdown` format.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3361,7 +3885,11 @@ class MarkdownOptions(BaseModel):
 
 
 class MediaKind(StrEnum):
-    """Whether a media source plays video or audio."""
+    """
+    Whether a media source plays video or audio.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     video = "video"
     """A `<video>`'s, its own `src` or one of its `<source>`s."""
@@ -3370,7 +3898,11 @@ class MediaKind(StrEnum):
 
 
 class MemoryReading(BaseModel):
-    """The engine's memory, as the governor read it."""
+    """
+    The engine's memory, as the governor read it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3402,6 +3934,8 @@ class MetaTag(BaseModel):
     One `<meta>` tag of a vocabulary, Open Graph's or Twitter's, in
     document order: a property a page writes more than once, such as
     `og:image`, is listed once per tag.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3438,7 +3972,11 @@ class MissingBrowser3(BaseModel):
 
 
 class ModelCompleteParams(BaseModel):
-    """What `model.complete` sends a Model provider Plugin or SDK handler."""
+    """
+    What `model.complete` sends a Model provider Plugin or SDK handler.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3452,7 +3990,11 @@ class ModelCompleteParams(BaseModel):
 
 
 class ModelCompleteResult(BaseModel):
-    """What a Model provider Plugin or SDK handler answers to `model.complete`."""
+    """
+    What a Model provider Plugin or SDK handler answers to `model.complete`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3484,7 +4026,11 @@ class ModelUnavailableDetails(BaseModel):
 
 
 class MouseButton(StrEnum):
-    """A mouse button."""
+    """
+    A mouse button.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     left = "left"
     """The left button, the default."""
@@ -3528,7 +4074,11 @@ class NavigationInterruptedDetails(BaseModel):
 
 
 class NeedsYouAllowConsentDomainParams(BaseModel):
-    """What `needs_you.allow_consent_domain` takes."""
+    """
+    What `needs_you.allow_consent_domain` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3544,6 +4094,8 @@ class NeedsYouAnswerApprovalParams(BaseModel):
     """
     What `needs_you.answer_approval` takes: the approval item's ID, whether the
     person approves, and an optional note when declining (ADR 0056; #745).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3558,7 +4110,11 @@ class NeedsYouAnswerApprovalParams(BaseModel):
 
 
 class NeedsYouDenyWallDomainParams(BaseModel):
-    """What `needs_you.deny_wall_domain` takes."""
+    """
+    What `needs_you.deny_wall_domain` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3570,7 +4126,11 @@ class NeedsYouDenyWallDomainParams(BaseModel):
 
 
 class NeedsYouDismissParams(BaseModel):
-    """What `needs_you.dismiss` takes."""
+    """
+    What `needs_you.dismiss` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3580,7 +4140,11 @@ class NeedsYouDismissParams(BaseModel):
 
 
 class NeedsYouDismissed(BaseModel):
-    """What `needs_you.dismiss` answers."""
+    """
+    What `needs_you.dismiss` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3593,7 +4157,11 @@ class NeedsYouDismissed(BaseModel):
 
 
 class NeedsYouListParams(BaseModel):
-    """What `needs_you.list` takes."""
+    """
+    What `needs_you.list` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3605,7 +4173,11 @@ class NeedsYouListParams(BaseModel):
 
 
 class NeedsYouRemoval(StrEnum):
-    """Why an item left the list."""
+    """
+    Why an item left the list.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     resolved = "resolved"
     """
@@ -3617,7 +4189,11 @@ class NeedsYouRemoval(StrEnum):
 
 
 class NeedsYouRemoveRefetchDomainParams(BaseModel):
-    """What `needs_you.remove_refetch_domain` takes."""
+    """
+    What `needs_you.remove_refetch_domain` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -3635,6 +4211,8 @@ class NetworkLevel(StrEnum):
     """
     What a process Plugin may reach on the network (ADR 0033), derived from
     its kinds rather than chosen: see [`NetworkLevel::allowed_for`].
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     none = "none"
@@ -3654,6 +4232,8 @@ class NewCookie(BaseModel):
 
     Provide either `url`, or both `domain` and `path`, matching Playwright's
     `addCookies`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3669,6 +4249,8 @@ class NewCookie(BaseModel):
     """
     When it expires, in RFC 3339 UTC; omitted or `null` for a session
     cookie.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     http_only: bool | None = None
     """Whether scripts cannot read it; defaults to `false`."""
@@ -3680,7 +4262,11 @@ class NewCookie(BaseModel):
     with `url`.
     """
     same_site: CookieSameSite | None = None
-    """Its `SameSite` attribute; defaults to the browser's default (`lax`)."""
+    """
+    Its `SameSite` attribute; defaults to the browser's default (`lax`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     secure: bool | None = None
     """
     Whether it is sent over HTTPS only; defaults to `true` for `https:`
@@ -3715,7 +4301,11 @@ class NotAllowedReason(StrEnum):
 
 
 class NothingDone1(BaseModel):
-    """The start found the Run ended."""
+    """
+    The start found the Run ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3727,7 +4317,11 @@ class NothingDone1(BaseModel):
 
 
 class NothingDone3(BaseModel):
-    """A resume or a retry found nothing left."""
+    """
+    A resume or a retry found nothing left.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3777,6 +4371,8 @@ class NotificationSendParams(BaseModel):
     handler: the event's idempotency key, event name, English text and
     optional link. Fields a newer engine adds are ignored by the receiver
     (ADRs 0077 and 0082).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3803,6 +4399,8 @@ class NotificationSendResult(BaseModel):
     What a Notification channel Plugin or SDK handler answers to
     `notification.send`: whether the Notification was delivered, and no other
     field.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3871,6 +4469,8 @@ class Origin(StrEnum):
     """
     Where a Plugin comes from, which sets whether it loads by default (ADRs
     0033 and 0035).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     first_party = "first_party"
@@ -3885,7 +4485,11 @@ class Origin(StrEnum):
 
 
 class Outcome(StrEnum):
-    """A capability's outcome (ADR 0033)."""
+    """
+    A capability's outcome (ADR 0033).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     proved = "proved"
     """Every declared case ran and passed."""
@@ -3918,6 +4522,8 @@ class PageAttempt(BaseModel):
     The crawl attempt a page is opened for: a handler's
     `page.session().new_page()` or `run.new_page` naming its attempt
     (ADR 0087; ADR 0093). Only a crawl's Run has attempts.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3930,7 +4536,11 @@ class PageAttempt(BaseModel):
 
 
 class PageBodyRead(BaseModel):
-    """What `page.body` answers once it sent the last chunk."""
+    """
+    What `page.body` answers once it sent the last chunk.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3956,7 +4566,11 @@ class PageCheckFailedDetails(BaseModel):
 
 
 class PageClosed(BaseModel):
-    """What `page.close` answers."""
+    """
+    What `page.close` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3967,6 +4581,8 @@ class PageContent(BaseModel):
     """
     What `page.content` answers: the page's current HTML document, decoded as
     UTF-8 text (ADR 0085, ADR 0119).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3993,6 +4609,8 @@ class PageEventName(StrEnum):
     """
     A page's event a program listens to, by its words (ADR 0099): each
     SDK joins them as Playwright spells the event, such as `pageerror`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     console = "console"
@@ -4066,7 +4684,11 @@ class PageId(RootModel[str]):
 
 
 class PageLendParams(BaseModel):
-    """What `page.lend` takes: the page to lend."""
+    """
+    What `page.lend` takes: the page to lend.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4101,7 +4723,11 @@ class PageNavigatedDuringCallDetails(BaseModel):
 
 
 class PageNewCdpSessionParams(BaseModel):
-    """What `page.new_cdp_session` takes: the page to attach to."""
+    """
+    What `page.new_cdp_session` takes: the page to attach to.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4114,6 +4740,8 @@ class PageOnDialogParams(BaseModel):
     """
     What `page.on_dialog` takes: the page whose dialogs its handler
     answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4124,7 +4752,11 @@ class PageOnDialogParams(BaseModel):
 
 
 class PageOnEnded(BaseModel):
-    """What `page.on` answers when its page goes, closed or with its Run."""
+    """
+    What `page.on` answers when its page goes, closed or with its Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4132,7 +4764,11 @@ class PageOnEnded(BaseModel):
 
 
 class PageOnParams(BaseModel):
-    """What `page.on` takes: the page and the event listened to."""
+    """
+    What `page.on` takes: the page and the event listened to.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4147,6 +4783,8 @@ class PageParams(BaseModel):
     """
     What `page.reload`, `page.go_back` and `page.go_forward` take: the page
     and when the navigation times out.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4164,7 +4802,11 @@ class PageParams(BaseModel):
 
 
 class PagePauseAnswered(BaseModel):
-    """What `page.pause_answer` answers."""
+    """
+    What `page.pause_answer` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4182,6 +4824,8 @@ class PageRequestParams(BaseModel):
     """
     What `page.request` takes: the page whose Session sends the request, and
     the request.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4224,7 +4868,11 @@ class PageRequestParams(BaseModel):
 
 
 class PageStorageResult1(BaseModel):
-    """All key-value pairs of the page's current origin (for `items`)."""
+    """
+    All key-value pairs of the page's current origin (for `items`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4235,7 +4883,11 @@ class PageStorageResult1(BaseModel):
 
 
 class PageStorageResult2(BaseModel):
-    """The value of one key, or `null` when absent (for `get_item`)."""
+    """
+    The value of one key, or `null` when absent (for `get_item`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4246,7 +4898,11 @@ class PageStorageResult2(BaseModel):
 
 
 class PageStorageResult3(BaseModel):
-    """Confirmation that `set_item`, `remove_item`, or `clear` completed."""
+    """
+    Confirmation that `set_item`, `remove_item`, or `clear` completed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4257,8 +4913,14 @@ class PageStorageResult3(BaseModel):
 class PageStorageResult(
     RootModel[PageStorageResult1 | PageStorageResult2 | PageStorageResult3]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: PageStorageResult1 | PageStorageResult2 | PageStorageResult3
-    """What `page.local_storage` and `page.session_storage` answer."""
+    """
+    What `page.local_storage` and `page.session_storage` answer.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class PageValueDirection(StrEnum):
@@ -4310,6 +4972,8 @@ class PageWebSocket(BaseModel):
     """
     What `page.web_socket` reports: a WebSocket the page opened, whose
     frames and close follow as `web_socket.*` events.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4448,7 +5112,11 @@ class PatternUnsupportedDetails(BaseModel):
 
 
 class PauseAnswer(StrEnum):
-    """A person's answer to a waiting Human pause (ADR 0092)."""
+    """
+    A person's answer to a waiting Human pause (ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     done = "done"
     """
@@ -4468,7 +5136,11 @@ class PauseAnswer(StrEnum):
 
 
 class PauseOrigin1(BaseModel):
-    """The program, with `page.pause()`."""
+    """
+    The program, with `page.pause()`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4477,7 +5149,11 @@ class PauseOrigin1(BaseModel):
 
 
 class PauseOrigin2(BaseModel):
-    """The engine, at a step of its own."""
+    """
+    The engine, at a step of its own.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4488,12 +5164,22 @@ class PauseOrigin2(BaseModel):
 
 
 class PauseOrigin(RootModel[PauseOrigin1 | PauseOrigin2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: PauseOrigin1 | PauseOrigin2
-    """Who raised a Human pause."""
+    """
+    Who raised a Human pause.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class PauseResolvedBy(StrEnum):
-    """What ended a Human pause that succeeded (ADR 0092)."""
+    """
+    What ended a Human pause that succeeded (ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     condition = "condition"
     """Its `until` condition held."""
@@ -4502,7 +5188,11 @@ class PauseResolvedBy(StrEnum):
 
 
 class PauseUntil1(BaseModel):
-    """A locator on the page becomes visible."""
+    """
+    A locator on the page becomes visible.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4702,7 +5392,11 @@ class PersonRequiredDetails(BaseModel):
 
 
 class Phone(BaseModel):
-    """A telephone number the page shows."""
+    """
+    A telephone number the page shows.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4737,7 +5431,11 @@ class Pinner2(BaseModel):
 
 
 class PlanStatus(StrEnum):
-    """What became of a Run's new Plan versions (ADR 0091)."""
+    """
+    What became of a Run's new Plan versions (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     unchanged = "unchanged"
     """Nothing changed."""
@@ -4750,7 +5448,11 @@ class PlanStatus(StrEnum):
 
 
 class PluginApproval1(BaseModel):
-    """Written into the Operator policy, and recorded in the Audit log."""
+    """
+    Written into the Operator policy, and recorded in the Audit log.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4765,6 +5467,8 @@ class PluginApproval2(BaseModel):
     Not written: the Operator policy is managed elsewhere, by a device
     manager or a configuration tool, so the person adds this entry
     there.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4776,12 +5480,22 @@ class PluginApproval2(BaseModel):
 
 
 class PluginApproval(RootModel[PluginApproval1 | PluginApproval2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: PluginApproval1 | PluginApproval2
-    """Where a person's approval of a Plugin went."""
+    """
+    Where a person's approval of a Plugin went.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class PluginApprovalsRemoval1(BaseModel):
-    """Removed from the Operator policy and recorded in the Audit log."""
+    """
+    Removed from the Operator policy and recorded in the Audit log.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4792,7 +5506,11 @@ class PluginApprovalsRemoval1(BaseModel):
 
 
 class PluginApprovalsRemoval2(BaseModel):
-    """No Operator policy approvals were present for the Plugin."""
+    """
+    No Operator policy approvals were present for the Plugin.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4801,7 +5519,11 @@ class PluginApprovalsRemoval2(BaseModel):
 
 
 class PluginApprovalsRemoval3(BaseModel):
-    """The Operator policy is managed elsewhere, so its entry was left alone."""
+    """
+    The Operator policy is managed elsewhere, so its entry was left alone.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4816,8 +5538,14 @@ class PluginApprovalsRemoval(
         PluginApprovalsRemoval1 | PluginApprovalsRemoval2 | PluginApprovalsRemoval3
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: PluginApprovalsRemoval1 | PluginApprovalsRemoval2 | PluginApprovalsRemoval3
-    """What happened to the Plugin's approvals in the Operator policy on removal."""
+    """
+    What happened to the Plugin's approvals in the Operator policy on removal.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class PluginChangedDetails(BaseModel):
@@ -4838,7 +5566,11 @@ class PluginChangedDetails(BaseModel):
 
 
 class PluginConfinement(StrEnum):
-    """How a Plugin that ran in a Run was confined (ADRs 0016 and 0033)."""
+    """
+    How a Plugin that ran in a Run was confined (ADRs 0016 and 0033).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     full = "full"
     """Full OS confinement for the Plugin's declared network level."""
@@ -4876,7 +5608,11 @@ class PluginDigestMismatchDetails(BaseModel):
 
 
 class PluginForm(StrEnum):
-    """The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104)."""
+    """
+    The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     process = "process"
     """A confined process Plugin speaking the plugin protocol over stdio."""
@@ -4917,6 +5653,8 @@ class PluginIndexImported(BaseModel):
     What `plugin.index_import` answers once the signed Plugin index is
     verified offline, persisted and recorded in the Audit log (ADR 0033,
     issue 919).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5006,6 +5744,8 @@ class PluginRemoved(BaseModel):
     """
     What `plugin.remove` answers once the Plugin is removed (ADR 0033,
     issue 928).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5049,7 +5789,11 @@ class PluginRevokedDetails(BaseModel):
 
 
 class PluginRun(BaseModel):
-    """A Plugin or SDK handler that ran in a Run (ADRs 0016, 0033 and 0104)."""
+    """
+    A Plugin or SDK handler that ran in a Run (ADRs 0016, 0033 and 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -5092,18 +5836,28 @@ class PluginRun(BaseModel):
     Where a process Plugin came from (`first_party`, `third_party` or
     `private`); absent for the user's own code (`sdk_handler`,
     `rust_trait`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class PluginSearchParams(BaseModel):
-    """What `plugin.search` takes (ADR 0033, issue 919)."""
+    """
+    What `plugin.search` takes (ADR 0033, issue 919).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
         arbitrary_types_allowed=True,
     )
     kind: PluginKindName | None = None
-    """Optional filter restricting results to Plugins implementing this kind."""
+    """
+    Optional filter restricting results to Plugins implementing this kind.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     query: str | None = None
     """
     Optional case-insensitive text query matching a Plugin's name, kinds
@@ -5135,6 +5889,8 @@ class PluginSetupComponent(StrEnum):
     """
     Which platform confinement helper `plugin.setup` verifies and installs
     (ADRs 0033 and 0039; issues 884 and 879).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     sandbox_helper = "sandbox_helper"
@@ -5150,7 +5906,11 @@ class PluginSetupComponent(StrEnum):
 
 
 class PluginSetupParams(BaseModel):
-    """What `plugin.setup` takes (ADRs 0033 and 0039; issues 884 and 879)."""
+    """
+    What `plugin.setup` takes (ADRs 0033 and 0039; issues 884 and 879).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -5161,6 +5921,8 @@ class PluginSetupParams(BaseModel):
     """
     Which confinement helper to verify and install; defaults to
     `filter_broker` on Windows and `sandbox_helper` on Linux.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     helper: str
     """
@@ -5184,6 +5946,8 @@ class PluginStreamUsage(BaseModel):
     """
     Opaque stream traffic a Run's Plugins exchanged with one destination
     (`host:port`) over `net.connect` or `proxy_tcp` (ADR 0033, issue 833).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5201,6 +5965,8 @@ class PluginUsage(BaseModel):
     """
     What a Run's calls into one implementation of a Plugin kind used: its
     `plugin_calls` and `plugin_time` (ADR 0033).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5227,7 +5993,11 @@ class PolicyConflictDetails(BaseModel):
 
 
 class PolicyReadParams(BaseModel):
-    """What `config.policy_read` takes: nothing."""
+    """
+    What `config.policy_read` takes: nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -5238,6 +6008,8 @@ class PolicyTable(StrEnum):
     """
     A table of the Operator policy: what it sets, what it sets and locks, and
     its caps.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     settings = "settings"
@@ -5257,6 +6029,8 @@ class Presence(StrEnum):
     """
     Whether the state a Run index row points at is there (ADRs 0031 and
     0036).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     present = "present"
@@ -5271,7 +6045,11 @@ class Presence(StrEnum):
 
 
 class PressureSource(StrEnum):
-    """The reading that holds the engine above `normal`."""
+    """
+    The reading that holds the engine above `normal`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     memory = "memory"
     """The engine and its children's memory, against the Memory allowance."""
@@ -5287,6 +6065,8 @@ class PreviewOccurrence(BaseModel):
     """
     One previewed Occurrence of a trigger: its UTC instant and its local
     civil date-time with offset in the preview's IANA time zone.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5342,8 +6122,14 @@ class ProductVersion(RootModel[str]):
 
 
 class ProgressMessage(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Annotated[str, Field(max_length=512)]
-    """A program's own status line about its Run (RT-15)."""
+    """
+    A program's own status line about its Run (RT-15).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class ProjectSettings(BaseModel):
@@ -5388,6 +6174,8 @@ class ProxyAcquireParams(BaseModel):
     """
     What `proxy.acquire` sends a Proxy provider Plugin or SDK handler
     (ADRs 0021, 0104 and 0129; issue 1354): `{ session_id, domain, replacing }`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5407,6 +6195,8 @@ class ProxyAcquireResult(BaseModel):
     """
     What a Proxy provider Plugin or SDK handler answers to `proxy.acquire`:
     `{ server, username?, password? }`. Its `Debug` redacts `password`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5439,6 +6229,8 @@ class ProxyKind(StrEnum):
     """
     A proxy kind, the pool a Session's proxy is drawn from (ADR 0021), in
     the order of the proxy tiers, cheapest first.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     datacenter = "datacenter"
@@ -5452,7 +6244,11 @@ class ProxyKind(StrEnum):
 
 
 class ProxyKindBytes(BaseModel):
-    """The bytes a Run sent and received through proxies of one proxy kind."""
+    """
+    The bytes a Run sent and received through proxies of one proxy kind.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -5520,6 +6316,8 @@ class PublicSigningKey(BaseModel):
     """
     A key directory's entry of one key: its public JSON Web Key, named by
     its thumbprint.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5539,6 +6337,8 @@ class Reached(BaseModel):
     """
     What `page.wait_for_url`, `page.wait_for_load_state` and
     `locator.wait_for` answer once the state they waited for came.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5547,7 +6347,11 @@ class Reached(BaseModel):
 
 
 class RecipeEntry1(BaseModel):
-    """A program: its main source file, run on the manifest's runtime."""
+    """
+    A program: its main source file, run on the manifest's runtime.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -5556,7 +6360,11 @@ class RecipeEntry1(BaseModel):
 
 
 class RecipeEntry2(BaseModel):
-    """A step list (issue 1685), replayed with no program."""
+    """
+    A step list (issue 1685), replayed with no program.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -5568,6 +6376,8 @@ class RecipeEntry3(BaseModel):
     """
     A `CrawlDeclaration` (issue 1514), a crawl as data, which only
     Foxhound runs.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5577,11 +6387,15 @@ class RecipeEntry3(BaseModel):
 
 
 class RecipeEntry(RootModel[RecipeEntry1 | RecipeEntry2 | RecipeEntry3]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: RecipeEntry1 | RecipeEntry2 | RecipeEntry3
     """
     What a Recipe runs: exactly one of a program, a step list or a
     `CrawlDeclaration`, each a file of the package named by its path from
     the package's root, with `/` between its parts.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -5601,7 +6415,11 @@ class RecipeInvalidDetails(BaseModel):
 
 
 class RecipeTarget(BaseModel):
-    """A Recipe a Schedule starts."""
+    """
+    A Recipe a Schedule starts.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -5632,7 +6450,11 @@ class RecordingInvalidDetails(BaseModel):
 
 
 class RecordingMode(StrEnum):
-    """What a Run does with the Response recording its start names (ADR 0105)."""
+    """
+    What a Run does with the Response recording its start names (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     replay = "replay"
     """
@@ -5647,7 +6469,11 @@ class RecordingMode(StrEnum):
 
 
 class RecordingReport(BaseModel):
-    """What a Run did with the Response recording its start named (ADR 0105)."""
+    """
+    What a Run did with the Response recording its start named (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -5660,9 +6486,17 @@ class RecordingReport(BaseModel):
     mode: str
     """Its mode, such as `record` or `replay`."""
     recorded_from: PointInTime | None = None
-    """When the oldest of them was fetched."""
+    """
+    When the oldest of them was fetched.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recorded_to: PointInTime | None = None
-    """When the newest of them was fetched."""
+    """
+    When the newest of them was fetched.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     responses_used: Annotated[int, Field(ge=0)]
     """How many recorded responses it used."""
     written_by: str | None = None
@@ -5670,7 +6504,11 @@ class RecordingReport(BaseModel):
 
 
 class RecordingSaved(BaseModel):
-    """What `recording.save_as` answers once the file is whole (ADRs 0105 and 0116)."""
+    """
+    What `recording.save_as` answers once the file is whole (ADRs 0105 and 0116).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -5786,6 +6624,8 @@ class RedoneReport(BaseModel):
     """
     How much work a resumed Run redid after its prior run epoch stopped on a
     failed write or crash (ADRs 0122 and 0142).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5830,7 +6670,11 @@ class Reported(BaseModel):
 
 
 class RequestFailure(BaseModel):
-    """Why a request failed, as Playwright's `request.failure()` gives it."""
+    """
+    Why a request failed, as Playwright's `request.failure()` gives it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -5839,6 +6683,8 @@ class RequestFailure(BaseModel):
     """
     The Error code the engine failed it with, with its details, when the
     engine did, such as `egress_refused`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     error_text: str
     """
@@ -5883,6 +6729,8 @@ class ResponseBodyParams(BaseModel):
     """
     What `response.body` takes: the page, the request whose response's
     body it reads, and how long it waits for that request to end.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5946,6 +6794,8 @@ class ResponseRedirect(BaseModel):
     """
     One redirect hop that led to a [`PageResponse`]: an HTTP 3xx redirect or a
     `Refresh` header / `<meta http-equiv="refresh">` stub (ADR 0118).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5992,7 +6842,11 @@ class RobotsTxtMark(StrEnum):
 
 
 class RouteAnswered(BaseModel):
-    """What an answer to a route answers once the engine acted on it."""
+    """
+    What an answer to a route answers once the engine acted on it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -6000,7 +6854,11 @@ class RouteAnswered(BaseModel):
 
 
 class RouteEnded(BaseModel):
-    """What a route's subscription answers when its page or Session closes."""
+    """
+    What a route's subscription answers when its page or Session closes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -6011,6 +6869,8 @@ class RouteFetched(BaseModel):
     """
     What `route.fetch` answers: the response the request got, its body
     kept, for the handler to pass to `route.fulfill`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6030,6 +6890,8 @@ class RouteHandled(BaseModel):
     """
     What the handler replies to `route.handle` once it ended; a failure
     reply says it failed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6051,6 +6913,8 @@ class RouteOverridesParams(BaseModel):
     request, and what to send instead of what it carries. Each override
     replaces its part whole; a header value may hold a Secret placeholder
     (ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6080,6 +6944,8 @@ class RouteRequest(BaseModel):
     A request as a route sees it: as the page sent it, with the overrides of
     the routes that fell back before. The engine's own additions, such as
     the Session's cookies, come after every route, so none is here.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6169,6 +7035,8 @@ class RunKind(StrEnum):
     """
     What kind of Run it is: a Collie Run its program drives, or a crawl
     (ADR 0102), which its start's inputs name.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     collie = "collie"
@@ -6182,6 +7050,8 @@ class RunLimit(BaseModel):
     A Limit a program gives a Run at its start (`run.start`'s `limits`):
     the Run's own, with no period, set by its Client. A start that names
     the Run again lowers it and never raises it (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6202,7 +7072,11 @@ class RunLimit(BaseModel):
 
 
 class RunMigrateParams(BaseModel):
-    """What `run.migrate` takes."""
+    """
+    What `run.migrate` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6218,7 +7092,11 @@ class RunMigrateParams(BaseModel):
 
 
 class RunMigrating(BaseModel):
-    """What `run.migrating` carries."""
+    """
+    What `run.migrating` carries.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -6252,6 +7130,8 @@ class RunOwner1(BaseModel):
     """
     A Daemon, at the endpoint of its runtime file, which also holds its
     token.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6261,7 +7141,11 @@ class RunOwner1(BaseModel):
 
 
 class RunOwner2(BaseModel):
-    """An Attached engine, at its private endpoint."""
+    """
+    An Attached engine, at its private endpoint.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6270,7 +7154,11 @@ class RunOwner2(BaseModel):
 
 
 class RunOwner3(BaseModel):
-    """A Group member of a Daemon group, named by its Group member name (ADR 0055)."""
+    """
+    A Group member of a Daemon group, named by its Group member name (ADR 0055).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6279,14 +7167,22 @@ class RunOwner3(BaseModel):
 
 
 class RunOwner(RootModel[RunOwner1 | RunOwner2 | RunOwner3]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: RunOwner1 | RunOwner2 | RunOwner3
-    """Where the engine that owns a live Run is reached (ADR 0031)."""
+    """
+    Where the engine that owns a live Run is reached (ADR 0031).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class RunParams(BaseModel):
     """
     What `run.usage`, `run.started_as`, `run.pause` and `run.migrate` take:
     the Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6297,7 +7193,11 @@ class RunParams(BaseModel):
 
 
 class RunProgressParams(BaseModel):
-    """What `run.progress` takes."""
+    """
+    What `run.progress` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6313,7 +7213,11 @@ class RunProgressParams(BaseModel):
 
 
 class RunResumeParams(BaseModel):
-    """What `run.resume` takes."""
+    """
+    What `run.resume` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6328,7 +7232,11 @@ class RunResumeParams(BaseModel):
     group_member: str | None = None
     """Optional Group member pin in a Daemon group (ADR 0055)."""
     project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     rollback: bool | None = None
     """
     Whether a `checkpoint` behind the Run's run file on this machine, or
@@ -6347,7 +7255,11 @@ class RunResumeParams(BaseModel):
 
 
 class RunSetProgressMessageParams(BaseModel):
-    """What `run.set_progress_message` takes."""
+    """
+    What `run.set_progress_message` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6359,7 +7271,11 @@ class RunSetProgressMessageParams(BaseModel):
 
 
 class RunSortKey(StrEnum):
-    """What `run.list` sorts its rows by."""
+    """
+    What `run.list` sorts its rows by.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     started_at = "started_at"
     """When the Run started."""
@@ -6433,6 +7349,8 @@ class RunStopParams(BaseModel):
     """
     What `run.stop` takes: the Run, and how long the call waits for its
     safe point.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6450,7 +7368,11 @@ class RunStopParams(BaseModel):
 
 
 class RunTarget(BaseModel):
-    """A code-free catalog run a Schedule starts."""
+    """
+    A code-free catalog run a Schedule starts.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6478,7 +7400,11 @@ class RunTargetUnbuiltDetails(BaseModel):
 
 
 class RunTrace(BaseModel):
-    """A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116)."""
+    """
+    A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -6497,19 +7423,27 @@ class RunTraceResult(BaseModel):
     """
     What `run.trace` answers: the Run's trace copy, or none when the Run keeps
     no trace.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="allow",
     )
     trace: RunTrace | None = None
-    """The Run's trace copy, or null when the Run keeps no trace."""
+    """
+    The Run's trace copy, or null when the Run keeps no trace.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class RunTrigger(StrEnum):
     """
     What fired a Schedule's occurrence (ADR 0036), as its run's reserved
     `goodfetch.trigger` tag names it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     time = "time"
@@ -6526,6 +7460,8 @@ class RunWarning(BaseModel):
     """
     What a Run warns of (ADR 0102): a code of the warning table, or of a
     newer engine's, kept as it is, with its message and what it concerns.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6542,7 +7478,11 @@ class RunWarning(BaseModel):
 
 
 class RunWriter(StrEnum):
-    """Whether an engine works a Run (ADR 0102)."""
+    """
+    Whether an engine works a Run (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     live = "live"
     """An engine holds its writer lock."""
@@ -6554,7 +7494,11 @@ class RunWriter(StrEnum):
 
 
 class RuntimeLanguage(StrEnum):
-    """A language a Recipe's program may be written in."""
+    """
+    A language a Recipe's program may be written in.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     node = "node"
     """Node.js, for a TypeScript or JavaScript program."""
@@ -6565,7 +7509,11 @@ class RuntimeLanguage(StrEnum):
 
 
 class SampleEchoParams(BaseModel):
-    """What `sample.echo` repeats."""
+    """
+    What `sample.echo` repeats.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6575,7 +7523,11 @@ class SampleEchoParams(BaseModel):
 
 
 class SampleEchoResult(BaseModel):
-    """What `sample.echo` answers."""
+    """
+    What `sample.echo` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -6595,7 +7547,11 @@ class SampleEchoed(BaseModel):
 
 
 class SampleStorePutParams(BaseModel):
-    """What a sample store keeps."""
+    """
+    What a sample store keeps.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -6607,7 +7563,11 @@ class SampleStorePutParams(BaseModel):
 
 
 class SampleStorePutResult(BaseModel):
-    """What a sample store answers once it kept a value."""
+    """
+    What a sample store answers once it kept a value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6649,7 +7609,11 @@ class SandboxEnvironment(StrEnum):
 
 
 class SavedIdentityInfo(BaseModel):
-    """Non-secret metadata about one Saved identity in the per-major store."""
+    """
+    Non-secret metadata about one Saved identity in the per-major store.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -6668,7 +7632,11 @@ class SavedIdentityInfo(BaseModel):
     domains: list[str]
     """The distinct cookie and storage domains held (never secret values)."""
     expires_at: PointInTime | None = None
-    """When the Saved identity will expire if unused; `null` when expiry is disabled."""
+    """
+    When the Saved identity will expire if unused; `null` when expiry is disabled.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     last_used_at: PointInTime
     """When the Saved identity was last saved or reused."""
     locale: str | None = None
@@ -6748,7 +7716,11 @@ class ScheduleCapExceededDetails(BaseModel):
 
 
 class ScheduleDeleted(BaseModel):
-    """What `schedule.delete` answers."""
+    """
+    What `schedule.delete` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -6766,7 +7738,11 @@ class ScheduleId(RootModel[str]):
 
 
 class ScheduleListParams(BaseModel):
-    """What `schedule.list` takes."""
+    """
+    What `schedule.list` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6789,7 +7765,11 @@ class ScheduleNotFoundDetails(BaseModel):
 
 
 class ScheduleParams(BaseModel):
-    """What `schedule.info` and `schedule.delete` take: the Schedule."""
+    """
+    What `schedule.info` and `schedule.delete` take: the Schedule.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6809,6 +7789,8 @@ class SchedulePeriodLimits(BaseModel):
     (`schedule.limits_max`, ADRs 0036, 0041 and 0080): caps on total Usage
     across the Schedule's runs per `day`, `week` or `month` in the
     Schedule's time zone.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6823,18 +7805,28 @@ class SchedulePeriodLimits(BaseModel):
 
 
 class ScheduleTarget(RootModel[RecipeTarget | RunTarget]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: RecipeTarget | RunTarget
     """
     What a Schedule starts: a Recipe with its inputs, or a code-free
     catalog run by its own start parameters, each with the run's settings
     and timeout (ADRs 0036 and 0080). The scheduler sets the run's ID,
     labels and Limits.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class ScheduleTrigger(RootModel[CronTrigger | EveryTrigger]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: CronTrigger | EveryTrigger
-    """When a Schedule's occurrences fall (ADR 0036)."""
+    """
+    When a Schedule's occurrences fall (ADR 0036).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class ScheduleTriggerInvalidDetails(BaseModel):
@@ -6856,6 +7848,8 @@ class ScheduleWarning(BaseModel):
     """
     Something about a created Schedule its program should know, which did
     not stop its creation.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6894,6 +7888,8 @@ class ScrollCollected(BaseModel):
     What `locator.scroll_collect` answers (#807): the rows, how the
     collection ended and what the list declares, so a short read is never
     silent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -6904,6 +7900,8 @@ class ScrollCollected(BaseModel):
     """
     The rows the list declares through `aria-rowcount` or its items'
     `aria-setsize`; `null` when it declares none.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     ended: ListEnded
     """How it ended."""
@@ -6912,7 +7910,11 @@ class ScrollCollected(BaseModel):
 
 
 class SearchHit(BaseModel):
-    """One search hit returned by a Search provider."""
+    """
+    One search hit returned by a Search provider.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -6936,7 +7938,11 @@ class SearchProviderUnavailableDetails(BaseModel):
 
 
 class SearchQueryParams(BaseModel):
-    """What `search.query` sends a Search provider Plugin or SDK handler."""
+    """
+    What `search.query` sends a Search provider Plugin or SDK handler.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -6950,7 +7956,11 @@ class SearchQueryParams(BaseModel):
 
 
 class SearchQueryResult(BaseModel):
-    """What a Search provider Plugin or SDK handler answers to `search.query`."""
+    """
+    What a Search provider Plugin or SDK handler answers to `search.query`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7083,6 +8093,8 @@ class SecretResolveParams(BaseModel):
     """
     What `secret.resolve` asks a Secret provider Plugin for: the Secret
     reference to resolve, under the scheme its manifest declares.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7102,6 +8114,8 @@ class SecretResolveResult(BaseModel):
     What a Secret provider Plugin answers to `secret.resolve`: the secret's
     value, and no other field. Its `Debug` hides the value so a decoded answer
     never reaches a log or panic message.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7115,7 +8129,11 @@ class SecretResolveResult(BaseModel):
 
 
 class SecretResolved(BaseModel):
-    """What `resolveSecret` answers: the value. Its `Debug` leaves it out."""
+    """
+    What `resolveSecret` answers: the value. Its `Debug` leaves it out.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -7156,7 +8174,11 @@ class SecretUnboundDetails(BaseModel):
 
 
 class SecretsResolveParams(BaseModel):
-    """What `secrets.resolve` gives the program's `resolveSecret`."""
+    """
+    What `secrets.resolve` gives the program's `resolveSecret`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -7170,7 +8192,11 @@ class SecretsResolveParams(BaseModel):
 
 
 class SeedsKept(BaseModel):
-    """How many seeds one reason kept from a handler."""
+    """
+    How many seeds one reason kept from a handler.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -7189,6 +8215,8 @@ class SelectOption(BaseModel):
     One `<option>` matcher passed to `locator.select_option` (ADR 0085):
     matches by `value`, visible `label`, or zero-based `index`. Pass at least
     one field; passing none fails with `invalid_params`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7206,6 +8234,8 @@ class SelectedOptions(BaseModel):
     """
     What `locator.select_option` answers: the `value` strings of every
     `<option>` selected after the call.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7240,7 +8270,11 @@ class SessionBoundToMachineDetails(BaseModel):
 
 
 class SessionClosed(BaseModel):
-    """What `session.close` answers once the Session is closed."""
+    """
+    What `session.close` answers once the Session is closed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -7248,7 +8282,11 @@ class SessionClosed(BaseModel):
 
 
 class SessionCookiesChanged(BaseModel):
-    """What `session.add_cookies` and `session.clear_cookies` answer once applied."""
+    """
+    What `session.add_cookies` and `session.clear_cookies` answer once applied.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -7256,7 +8294,11 @@ class SessionCookiesChanged(BaseModel):
 
 
 class SessionEventName(StrEnum):
-    """A Session's event a program listens to."""
+    """
+    A Session's event a program listens to.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     page = "page"
     """`session.page`."""
@@ -7310,7 +8352,11 @@ class SessionId(RootModel[str]):
 
 
 class SessionLoginEnded(BaseModel):
-    """What `session.on_login` answers when its Session closes."""
+    """
+    What `session.on_login` answers when its Session closes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -7321,6 +8367,8 @@ class SessionLoginHandleParams(BaseModel):
     """
     What `session.login` sends to the Client's registered `login` handler when
     a page of its Session meets a login page (ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7346,6 +8394,8 @@ class SessionLoginHandled(BaseModel):
     What the Client replies to `session.login` once its `login` function ends;
     an error reply chains the exception onto `logged_out` if later steps do
     not recover, or records it in the Run trace and Provenance if they do.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7369,6 +8419,8 @@ class SessionOnEnded(BaseModel):
     """
     What `session.on` answers when its Session goes, closed or with its
     Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7380,6 +8432,8 @@ class SessionOnLoginParams(BaseModel):
     """
     What `session.on_login` takes: the Session whose lost logins the program's
     `login` function recovers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7390,7 +8444,11 @@ class SessionOnLoginParams(BaseModel):
 
 
 class SessionOnParams(BaseModel):
-    """What `session.on` takes: the Session and the event listened to."""
+    """
+    What `session.on` takes: the Session and the event listened to.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7402,7 +8460,11 @@ class SessionOnParams(BaseModel):
 
 
 class SessionOpened(BaseModel):
-    """What `run.new_session` answers: the Session it opened."""
+    """
+    What `run.new_session` answers: the Session it opened.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -7415,6 +8477,8 @@ class SessionPages(BaseModel):
     """
     What `session.pages` answers: the Session's open pages, in the order
     they opened.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7425,7 +8489,11 @@ class SessionPages(BaseModel):
 
 
 class SessionParams(BaseModel):
-    """What `session.close` takes: the Session."""
+    """
+    What `session.close` takes: the Session.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7448,7 +8516,11 @@ class SessionReservedDetails(BaseModel):
 
 
 class SessionSource1(BaseModel):
-    """A Saved identity, by its name."""
+    """
+    A Saved identity, by its name.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7459,7 +8531,11 @@ class SessionSource1(BaseModel):
 
 
 class SessionSource3(BaseModel):
-    """A `Cookie` header's cookies, for one domain."""
+    """
+    A `Cookie` header's cookies, for one domain.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7472,7 +8548,11 @@ class SessionSource3(BaseModel):
 
 
 class SessionSource4(BaseModel):
-    """A Profile directory, used in place."""
+    """
+    A Profile directory, used in place.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7489,7 +8569,11 @@ class SessionSource4(BaseModel):
 
 
 class SessionSource5(BaseModel):
-    """The data of a browser the person installed, read once."""
+    """
+    The data of a browser the person installed, read once.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7514,7 +8598,11 @@ class SessionSource5(BaseModel):
 
 
 class SessionSource6(BaseModel):
-    """A browser the person runs, reached through its consented connection."""
+    """
+    A browser the person runs, reached through its consented connection.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7532,7 +8620,11 @@ class SessionSource6(BaseModel):
 
 
 class SessionSource7(BaseModel):
-    """A browser at a CDP address (ADR 0115)."""
+    """
+    A browser at a CDP address (ADR 0115).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7549,7 +8641,11 @@ class SessionSource7(BaseModel):
 
 
 class SetLogLevelParams(BaseModel):
-    """What `connection.set_log_level` takes."""
+    """
+    What `connection.set_log_level` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7559,7 +8655,11 @@ class SetLogLevelParams(BaseModel):
 
 
 class SettingDiff(BaseModel):
-    """One key's values before and after a write."""
+    """
+    One key's values before and after a write.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -7574,6 +8674,8 @@ class SettingDiff(BaseModel):
     """
     The Operator policy's table, for a change to it; none for user
     configuration.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -7646,6 +8748,8 @@ class SignatureBundle(BaseModel):
     """
     The signature bundle carried alongside a signed set (Plugin index or
     Clean-up rules set, ADRs 0033 and 0047).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7688,7 +8792,11 @@ class SignerIdentity(BaseModel):
 
 
 class SigningKeyCreateParams(BaseModel):
-    """What `signing_key.create` takes: where the key is kept."""
+    """
+    What `signing_key.create` takes: where the key is kept.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7710,6 +8818,8 @@ class SigningKeyCreated(BaseModel):
     """
     What `signing_key.create` answers: the key's reference and its public
     half, never its private key.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7732,6 +8842,8 @@ class SigningKeyDirectory(BaseModel):
     """
     What `signing_key.directory` answers: the directory's body and the
     header fields its response carries, served as they are.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7772,6 +8884,8 @@ class SigningKeyDirectoryParams(BaseModel):
     """
     What `signing_key.directory` takes: the keys it publishes and the
     origin that serves it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7828,7 +8942,11 @@ class SitePreferencesRefusedDetails(BaseModel):
 
 
 class SocialNetwork(StrEnum):
-    """A social network whose profiles the page links to."""
+    """
+    A social network whose profiles the page links to.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     x = "x"
     """X, formerly Twitter."""
@@ -7849,7 +8967,11 @@ class SocialNetwork(StrEnum):
 
 
 class SocialProfile(BaseModel):
-    """A social profile the page links to."""
+    """
+    A social profile the page links to.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7863,7 +8985,11 @@ class SocialProfile(BaseModel):
 
 
 class SortOrder(StrEnum):
-    """Which way `run.list` sorts."""
+    """
+    Which way `run.list` sorts.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     ascending = "ascending"
     """Smallest first."""
@@ -7872,7 +8998,11 @@ class SortOrder(StrEnum):
 
 
 class Spend(BaseModel):
-    """A unit of a Plugin's spend outside the engine (ADR 0033)."""
+    """
+    A unit of a Plugin's spend outside the engine (ADR 0033).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -7912,6 +9042,8 @@ class StartedAs(StrEnum):
     """
     What a start did with its Run: began it, resumed it, or found it ended
     (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     new = "new"
@@ -7930,7 +9062,11 @@ class StartedAs(StrEnum):
 
 
 class StateFileFormat(StrEnum):
-    """The format of a `state_file`, detected when left out."""
+    """
+    The format of a `state_file`, detected when left out.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     storage_state = "storage_state"
     """Playwright's `storageState`."""
@@ -7946,6 +9082,8 @@ class StatedPermission(BaseModel):
     """
     A permission with what it lets the Plugin do and what the engine cannot
     check, in plain words, as an approval states them.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7963,6 +9101,8 @@ class StopReason2(BaseModel):
     """
     It was paused: checkpointed and stopped, to be resumed by its Run ID
     (RT-11).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7975,6 +9115,8 @@ class StopReason3(BaseModel):
     """
     It was migrated: checkpointed and stopped, to be resumed from its
     Checkpoint on another machine (ADR 0002).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -7987,6 +9129,8 @@ class StopReason4(BaseModel):
     """
     Its `timeout.run` passed, and it stopped at its next safe point,
     resumable with a fresh clock (ADR 0080); no Error code of its own.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8000,6 +9144,8 @@ class StopReason5(BaseModel):
     Its foreground Daemon drained on `SIGTERM`: checkpointed and
     stopped, to be resumed by its Run ID on the Daemon's next start
     (ADR 0049).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8014,6 +9160,8 @@ class StopReason8(BaseModel):
     (or local Group member), which could not be reached, and stopped at its
     next safe point, resumable once reachable (ADR 0055): the stop of the
     Error code `lead_unreachable`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8023,7 +9171,11 @@ class StopReason8(BaseModel):
 
 
 class StopReason9(BaseModel):
-    """Its engine was lost while it ran, and another engine stopped it."""
+    """
+    Its engine was lost while it ran, and another engine stopped it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -8036,6 +9188,8 @@ class StopReason10(BaseModel):
     Its Attached engine stopped on a panic in a part every Run shares,
     and stopped it first, resumable by its Run ID (ADR 0148); a Daemon
     drains instead.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8048,6 +9202,8 @@ class StopReason11(BaseModel):
     """
     The resource governor ran out of a resource for it, and it stopped
     at its next safe point, resumable (ADRs 0040 and 0122).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8061,7 +9217,11 @@ class StopReason11(BaseModel):
 
 
 class StopReason12(UnknownMember):
-    """A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079)."""
+    """
+    A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -8075,6 +9235,8 @@ class StoppedBy(StrEnum):
     """
     Who stopped a Run as an abort, the `by` of its `abort` stop reason; a
     call the stop cancels names it as its `by` (ADR 0113).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     person = "person"
@@ -8091,7 +9253,11 @@ class StoppedBy(StrEnum):
 
 
 class StorageLevel(StrEnum):
-    """A filesystem's storage level (ADR 0122), from the best to the worst."""
+    """
+    A filesystem's storage level (ADR 0122), from the best to the worst.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     normal = "normal"
     """It has room: nothing is shed."""
@@ -8112,6 +9278,8 @@ class StreamRedirect(BaseModel):
     """
     Where a Client reconnects to receive a Run's event stream directly from its
     owning Group member (ADR 0055).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8124,21 +9292,33 @@ class StreamRedirect(BaseModel):
 
 
 class StructuredTriggerDescription1(BaseModel):
-    """A fixed-interval trigger: every `every` milliseconds from `anchor`."""
+    """
+    A fixed-interval trigger: every `every` milliseconds from `anchor`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
         arbitrary_types_allowed=True,
     )
     anchor: PointInTime | None = None
-    """The anchor instant, when the trigger names one."""
+    """
+    The anchor instant, when the trigger names one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     every: Annotated[int, Field(ge=0)]
     """The interval, in milliseconds."""
     kind: Literal["every"]
 
 
 class StructuredTriggerDescription2(BaseModel):
-    """A cron expression, split into its normalized fields and DST class."""
+    """
+    A cron expression, split into its normalized fields and DST class.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -8170,10 +9350,14 @@ class StructuredTriggerDescription2(BaseModel):
 class StructuredTriggerDescription(
     RootModel[StructuredTriggerDescription1 | StructuredTriggerDescription2]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: StructuredTriggerDescription1 | StructuredTriggerDescription2
     """
     The structured form of a trigger's plain-words description, which a
     Client translates into its own locale (ADR 0073).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -8182,6 +9366,8 @@ class SubscriptionEnded(BaseModel):
     What `events.subscribe` answers when its subscription ends without the
     Client cancelling it: the engine stopped, or the subscription redirected to
     the Run's owning Group member (ADR 0055).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8191,6 +9377,8 @@ class SubscriptionEnded(BaseModel):
     """
     Set when the Run is owned by another Group member advertising a
     reachable `daemon.advertise_url` (ADR 0055).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -8241,6 +9429,8 @@ class Table(BaseModel):
     A table of the page, in document order, a table inside another listed
     on its own: each row its cells' text, white space collapsed, a row's
     header kept as its first cell.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8258,15 +9448,29 @@ class Table(BaseModel):
 
 
 class Tag(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Annotated[str, Field(max_length=64)]
-    """An opaque text a Run is tagged with (ADR 0036)."""
+    """
+    An opaque text a Run is tagged with (ADR 0036).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class Tags(RootModel[list[Tag]]):
-    """A Run's tags, in the order given."""
+    """
+    A Run's tags, in the order given.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     root: Annotated[list[Tag], Field(max_length=16)]
-    """A Run's tags, in the order given."""
+    """
+    A Run's tags, in the order given.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class TargetMatch(BaseModel):
@@ -8392,6 +9596,8 @@ class TimeRange(BaseModel):
     """
     A span of time: from its first point, included, until its last,
     excluded; an end left out leaves that side open.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8399,9 +9605,17 @@ class TimeRange(BaseModel):
         arbitrary_types_allowed=True,
     )
     from_: Annotated[PointInTime | None, Field(alias="from")] = None
-    """Its first point, included."""
+    """
+    Its first point, included.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     until: PointInTime | None = None
-    """The point it ends before, excluded."""
+    """
+    The point it ends before, excluded.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class TooManyCallsDetails(BaseModel):
@@ -8430,7 +9644,11 @@ class TooManyRedirectsDetails(BaseModel):
 
 
 class TouchscreenTapParams(BaseModel):
-    """What `page.touchscreen.tap` takes: the page and the point."""
+    """
+    What `page.touchscreen.tap` takes: the page and the point.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -8444,7 +9662,11 @@ class TouchscreenTapParams(BaseModel):
 
 
 class TraceSaveAsParams(BaseModel):
-    """What `trace.save_as` takes."""
+    """
+    What `trace.save_as` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -8462,7 +9684,11 @@ class TraceSaveAsParams(BaseModel):
 
 
 class TraceSaved(BaseModel):
-    """What `trace.save_as` answers once the file is whole."""
+    """
+    What `trace.save_as` answers once the file is whole.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -8480,7 +9706,11 @@ class TraceSaved(BaseModel):
 
 
 class TraceStreamParams(BaseModel):
-    """What `trace.stream` takes."""
+    """
+    What `trace.stream` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -8492,7 +9722,11 @@ class TraceStreamParams(BaseModel):
 
 
 class TraceStreamed(BaseModel):
-    """What `trace.stream` answers once it sent every byte."""
+    """
+    What `trace.stream` answers once it sent every byte.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -8508,6 +9742,8 @@ class TriggerDescription(BaseModel):
     The plain-words description of a trigger (ADR 0073): a structured form
     a Client can render in its own locale, and the engine's English
     rendering.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8618,7 +9854,11 @@ class UrlMatcher(RootModel[UrlMatcher1 | UrlMatcher2]):
 
 
 class UsageAmount(BaseModel):
-    """An amount of a Usage kind counted in a currency, or as a count."""
+    """
+    An amount of a Usage kind counted in a currency, or as a count.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -8630,7 +9870,11 @@ class UsageAmount(BaseModel):
 
 
 class UsageListParams(BaseModel):
-    """What `usage.list` takes."""
+    """
+    What `usage.list` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -8638,7 +9882,11 @@ class UsageListParams(BaseModel):
 
 
 class UserChange(BaseModel):
-    """One user-level value `config.user_write` writes."""
+    """
+    One user-level value `config.user_write` writes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -8650,7 +9898,11 @@ class UserChange(BaseModel):
 
 
 class UserConfigurationWritten(BaseModel):
-    """What `config.user_write` answers."""
+    """
+    What `config.user_write` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -8660,7 +9912,11 @@ class UserConfigurationWritten(BaseModel):
 
 
 class UserWriteParams(BaseModel):
-    """What `config.user_write` takes."""
+    """
+    What `config.user_write` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -8678,6 +9934,8 @@ class ValueField(BaseModel):
     `href` or `src` resolved against the document's base URL; optionally a
     capture group of a regular expression over that text; then its Value
     transform. A field the page does not give is null, with why.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8696,7 +9954,11 @@ class ValueField(BaseModel):
     locator: FieldLocator
     """What finds its element."""
     match: FieldMatch | None = None
-    """The `match` that picks the text its transform reads."""
+    """
+    The `match` that picks the text its transform reads.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     transform: Annotated[FieldTransform | None, Field(validate_default=True)] = Field(
         default_factory=lambda: FieldTransform.model_validate({"kind": "text"})
     )
@@ -8757,6 +10019,8 @@ class WaitForExchangeParams(BaseModel):
     What `page.wait_for_request` and `page.wait_for_response` take: the
     page, and the URLs of the requests they wait for; any request when none
     is given.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8771,11 +10035,19 @@ class WaitForExchangeParams(BaseModel):
     applies (ADR 0080).
     """
     url: UrlMatcher | None = None
-    """The URLs it waits for."""
+    """
+    The URLs it waits for.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class WaitForLoadStateParams(BaseModel):
-    """What `page.wait_for_load_state` takes: the page and the state."""
+    """
+    What `page.wait_for_load_state` takes: the page and the state.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -8783,7 +10055,11 @@ class WaitForLoadStateParams(BaseModel):
     page_id: PageId
     """The page."""
     state: LoadState | None = None
-    """The state; `load` when absent."""
+    """
+    The state; `load` when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     timeout: Annotated[int | None, Field(ge=0)] = None
     """
     How long the wait may take, in milliseconds, at least 1: absent for
@@ -8796,6 +10072,8 @@ class WaitForRequestFinishedParams(BaseModel):
     """
     What `page.wait_for_request_finished` takes: the page, and the URLs of
     the requests it waits for; any request when none is given.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8810,13 +10088,19 @@ class WaitForRequestFinishedParams(BaseModel):
     applies (ADR 0080).
     """
     url: UrlMatcher | None = None
-    """The URLs it waits for."""
+    """
+    The URLs it waits for.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class WaitForUrlParams(BaseModel):
     """
     What `page.wait_for_url` takes: the page, the URL it waits for, and the
     state a new document must reach.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8836,6 +10120,8 @@ class WaitForUrlParams(BaseModel):
     """
     The state a new document at that URL must reach; `load` when
     absent. A change within the document waits for none.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -8843,6 +10129,8 @@ class WaitUntil(StrEnum):
     """
     When a navigation answers, by the state its document reached
     (Playwright's `waitUntil`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     commit = "commit"
@@ -8868,7 +10156,11 @@ class WaitedFor(RootModel[str]):
 
 
 class WallDomainDenied(BaseModel):
-    """What `needs_you.deny_wall_domain` answers."""
+    """
+    What `needs_you.deny_wall_domain` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -8915,6 +10207,8 @@ class WeakenedSetting(BaseModel):
     A setting that weakened a safeguard for a Run (ADR 0028): its key, its
     value, the layer that set it and, for the run layer, where the value came
     from.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8925,11 +10219,17 @@ class WeakenedSetting(BaseModel):
     layer: SettingsLayer
     """The layer that set it."""
     origin: RunOrigin | None = None
-    """For the run layer, where the value came from."""
+    """
+    For the run layer, where the value came from.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     preset: SettingPreset | None = None
     """
     When a level's preset gave the value, at `layer`, that level, such
     as `run_state.durability: off` (ADR 0142).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     value: Any
     """Its value."""
@@ -8939,6 +10239,8 @@ class WebError(BaseModel):
     """
     What `page.page_error` reports, `WebError`: an exception the page did
     not catch (ADR 0085), never a `PageError`, ADR 0079's group.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8958,7 +10260,11 @@ class WebError(BaseModel):
 
 
 class WebSocketClosed(BaseModel):
-    """What `web_socket.close` reports: a page's WebSocket closed."""
+    """
+    What `web_socket.close` reports: a page's WebSocket closed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -8973,6 +10279,8 @@ class WebSocketFrame(BaseModel):
     """
     What `web_socket.frame_sent` and `web_socket.frame_received` report: one
     message frame of a page's WebSocket.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -8989,7 +10297,11 @@ class WebSocketFrame(BaseModel):
 
 
 class WebStorageAction1(BaseModel):
-    """Reads all key-value pairs of the page's current origin."""
+    """
+    Reads all key-value pairs of the page's current origin.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -8998,7 +10310,11 @@ class WebStorageAction1(BaseModel):
 
 
 class WebStorageAction2(BaseModel):
-    """Reads one key of the page's current origin."""
+    """
+    Reads one key of the page's current origin.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9009,7 +10325,11 @@ class WebStorageAction2(BaseModel):
 
 
 class WebStorageAction3(BaseModel):
-    """Sets one key-value pair on the page's current origin."""
+    """
+    Sets one key-value pair on the page's current origin.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9022,7 +10342,11 @@ class WebStorageAction3(BaseModel):
 
 
 class WebStorageAction4(BaseModel):
-    """Removes one key from the page's current origin."""
+    """
+    Removes one key from the page's current origin.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9033,7 +10357,11 @@ class WebStorageAction4(BaseModel):
 
 
 class WebStorageAction5(BaseModel):
-    """Clears all keys of the page's current origin."""
+    """
+    Clears all keys of the page's current origin.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9050,6 +10378,8 @@ class WebStorageAction(
         | WebStorageAction5
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         WebStorageAction1
         | WebStorageAction2
@@ -9060,6 +10390,8 @@ class WebStorageAction(
     """
     One `WebStorage` action on `page.local_storage` or `page.session_storage`
     (ADR 0092): `items`, `get_item`, `set_item`, `remove_item`, or `clear`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -9086,6 +10418,8 @@ class WidenedPermission(BaseModel):
     """
     A permission or capability that widened between the installed manifest and
     the target release (ADR 0033, issue 924).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -9102,6 +10436,8 @@ class WidenedPermission(BaseModel):
     """
     Plain-word statement of the widened permission when it maps to a
     [`Permission`].
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     to: str
     """The new wider value."""
@@ -9111,6 +10447,8 @@ class WorkKind(StrEnum):
     """
     A kind of work the governor admits, each with its own floor and ceiling
     (ADR 0040).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     http = "http"
@@ -9122,7 +10460,11 @@ class WorkKind(StrEnum):
 
 
 class World(StrEnum):
-    """Where a page function runs (ADR 0085)."""
+    """
+    Where a page function runs (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     main = "main"
     """
@@ -9146,7 +10488,11 @@ class WriteSide(StrEnum):
 
 
 class Actor3(BaseModel):
-    """A Client, by the surface its `hello` named."""
+    """
+    A Client, by the surface its `hello` named.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9157,12 +10503,22 @@ class Actor3(BaseModel):
 
 
 class Actor(RootModel[Actor1 | Actor2 | Actor3 | Actor4]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Actor1 | Actor2 | Actor3 | Actor4
-    """Who an entry's event was done by."""
+    """
+    Who an entry's event was done by.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class AddCookiesParams(BaseModel):
-    """What `session.add_cookies` takes: the Session and the cookies to add."""
+    """
+    What `session.add_cookies` takes: the Session and the cookies to add.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9181,6 +10537,8 @@ class AddInitScriptParams(BaseModel):
     """
     What `page.add_init_script` takes: the page, and the script's source and
     argument.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -9224,7 +10582,11 @@ class ArtifactId(BaseModel):
 
 
 class BodyHandle(BaseModel):
-    """A page body as a handle: its ID, the file that holds it and its size."""
+    """
+    A page body as a handle: its ID, the file that holds it and its size.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9253,6 +10615,8 @@ class CacheClearParams(BaseModel):
     """
     What `cache.clear` takes: which of the caller's entries leave, each
     given filter narrowing it; every one of them when none is given.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -9281,11 +10645,19 @@ class CacheClearParams(BaseModel):
     identity's name.
     """
     run_id: RunId | None = None
-    """Only the entries this Run fetched."""
+    """
+    Only the entries this Run fetched.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class CacheDamage(BaseModel):
-    """An entry whose body file `cache.verify` found damaged."""
+    """
+    An entry whose body file `cache.verify` found damaged.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9299,13 +10671,21 @@ class CacheDamage(BaseModel):
     problem: CacheBodyProblem
     """What is wrong with its body file."""
     run_id: RunId | None = None
-    """The Run that fetched it; none outside a Run."""
+    """
+    The Run that fetched it; none outside a Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     url: str
     """The request's URL, without its fragment."""
 
 
 class CacheVerified(BaseModel):
-    """What `cache.verify` answers: what it read, and what it found damaged."""
+    """
+    What `cache.verify` answers: what it read, and what it found damaged.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9346,7 +10726,11 @@ class CapabilityUnavailableDetails(BaseModel):
 
 
 class CdpEndpointCloseParams(BaseModel):
-    """What `cdp_endpoint.close` takes: the lending endpoint to close."""
+    """
+    What `cdp_endpoint.close` takes: the lending endpoint to close.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9356,7 +10740,11 @@ class CdpEndpointCloseParams(BaseModel):
 
 
 class CdpSessionCloseParams(BaseModel):
-    """What `cdp_session.close` takes: the CDP session to close."""
+    """
+    What `cdp_session.close` takes: the CDP session to close.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9366,7 +10754,11 @@ class CdpSessionCloseParams(BaseModel):
 
 
 class CdpSessionEvent(BaseModel):
-    """What `cdp_session.event` carries: one raw CDP event from the page's target."""
+    """
+    What `cdp_session.event` carries: one raw CDP event from the page's target.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9467,6 +10859,8 @@ class CertificatePin(BaseModel):
     One pin of the known-certificates store, as `certs.list` answers it and
     as the store's rows hold it: a host whose certificate was accepted on
     first use, and the key it must keep presenting.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -9482,11 +10876,17 @@ class CertificatePin(BaseModel):
     host: str
     """The host, as the URL parser leaves it."""
     pinned_at: PointInTime | None = None
-    """When it was pinned; none when the row cannot be read."""
+    """
+    When it was pinned; none when the row cannot be read.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     run_id: RunId | None = None
     """
     The Run whose connection pinned it; none outside a Run or when the
     row cannot be read.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     spki_sha256: str | None = None
     """
@@ -9497,7 +10897,11 @@ class CertificatePin(BaseModel):
 
 
 class CertsListed(BaseModel):
-    """What `certs.list` answers."""
+    """
+    What `certs.list` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9512,6 +10916,8 @@ class Checkpoint(BaseModel):
     consistent, self-contained copy of a Run's state, complete at its
     location before it is reported, from which the Run resumes on this
     machine or another one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -9553,7 +10959,11 @@ class CheckpointBehindDetails(BaseModel):
 
 
 class CheckpointSaveAsParams(BaseModel):
-    """What `checkpoint.save_as` takes."""
+    """
+    What `checkpoint.save_as` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9571,7 +10981,11 @@ class CheckpointSaveAsParams(BaseModel):
 
 
 class CheckpointStreamParams(BaseModel):
-    """What `checkpoint.stream` takes."""
+    """
+    What `checkpoint.stream` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9601,6 +11015,8 @@ class CleanUpRulesReport(BaseModel):
     What a Run's report records of the Clean-up rules it held to (ADRs 0047
     and 0139): the digest and publication date of the current version, and
     each switch adopted at a Safe point under `clean_up.follow_latest`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -9625,6 +11041,8 @@ class ClearCookiesParams(BaseModel):
     """
     What `session.clear_cookies` takes: the Session and optional exact-match
     filters (`name`, `domain`, `path`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -9644,7 +11062,11 @@ class ClearCookiesParams(BaseModel):
 
 
 class Concurrency(BaseModel):
-    """Every kind's concurrency."""
+    """
+    Every kind's concurrency.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9724,6 +11146,8 @@ class ConformanceResult(BaseModel):
     """
     One conformance suite outcome recorded for a Plugin in the index or by a
     local `plugin test` run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -9758,7 +11182,11 @@ class ConnectionOverloadedDetails(BaseModel):
 
 
 class ConsentDomainAllowed(BaseModel):
-    """What `needs_you.allow_consent_domain` answers."""
+    """
+    What `needs_you.allow_consent_domain` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9780,7 +11208,11 @@ class ConsentDomainAllowed(BaseModel):
 
 
 class ConsoleMessage(BaseModel):
-    """What `page.console` reports: a message the page wrote to its console."""
+    """
+    What `page.console` reports: a message the page wrote to its console.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9802,7 +11234,11 @@ class ConsoleMessage(BaseModel):
 
 
 class Contacts(BaseModel):
-    """The contacts the page shows, each value once, where it first appears."""
+    """
+    The contacts the page shows, each value once, where it first appears.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9822,6 +11258,8 @@ class Cookie(BaseModel):
     """
     One cookie of a Session, carrying Playwright's fields with an RFC 3339
     UTC expiry (`null` for a session cookie; ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -9831,7 +11269,11 @@ class Cookie(BaseModel):
     domain: str
     """The domain it is sent to, with a leading `.` for its subdomains too."""
     expires: PointInTime | None = None
-    """When it expires, in RFC 3339 UTC; `null` for a session cookie."""
+    """
+    When it expires, in RFC 3339 UTC; `null` for a session cookie.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     http_only: bool
     """Whether scripts cannot read it."""
     name: str
@@ -9936,7 +11378,11 @@ class DaemonState(BaseModel):
 
 
 class Dialog(BaseModel):
-    """A dialog as its handler sees it."""
+    """
+    A dialog as its handler sees it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -9950,7 +11396,11 @@ class Dialog(BaseModel):
 
 
 class DialogAcceptParams(BaseModel):
-    """What `dialog.accept` takes: the dialog, and a prompt's text."""
+    """
+    What `dialog.accept` takes: the dialog, and a prompt's text.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9972,7 +11422,11 @@ class DialogAlreadyHandledDetails(BaseModel):
 
 
 class DialogDismissParams(BaseModel):
-    """What `dialog.dismiss` takes: the dialog."""
+    """
+    What `dialog.dismiss` takes: the dialog.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -9985,6 +11439,8 @@ class DialogHandleParams(BaseModel):
     """
     What `dialog.handle` gives the handler: the dialog, named by the ID its
     answer passes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10036,6 +11492,8 @@ class EffectCloseParams(BaseModel):
     """
     What `effect.close` takes: the entry `effect.open` answered and how its
     body ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10057,6 +11515,8 @@ class EffectClosed3(BaseModel):
     its key raises `effect_uncertain`. The SDK raises `effect_uncertain`
     with the body's error as its cause, or propagates a cut-short
     body's error unchanged.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10073,10 +11533,14 @@ class EffectClosed3(BaseModel):
 
 
 class EffectClosed(RootModel[EffectClosed1 | EffectClosed2 | EffectClosed3]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: EffectClosed1 | EffectClosed2 | EffectClosed3
     """
     What `effect.close` answers: how the engine judged the body by what it
     sent for it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -10084,6 +11548,8 @@ class EffectOpenParams(BaseModel):
     """
     What `effect.open` takes: the Run, the Effect key and whether its body
     is safe to run again.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10094,6 +11560,8 @@ class EffectOpenParams(BaseModel):
     The crawl attempt whose handler's `ctx.run` declares the Effect
     (ADR 0093), whose crawl request is the key's namespace. Absent, the
     key's namespace is the Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     key: str
     """
@@ -10217,6 +11685,8 @@ class EvaluateParams(BaseModel):
     """
     What `page.evaluate` takes: the page, the function's source, its
     argument and its world.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10232,7 +11702,11 @@ class EvaluateParams(BaseModel):
     page_id: PageId
     """The page."""
     world: World | None = None
-    """Where it runs; the main world when absent."""
+    """
+    Where it runs; the main world when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class EventEnvelope(BaseModel):
@@ -10258,6 +11732,8 @@ class ExportedAuditEntry(BaseModel):
     """
     One entry of an exported Audit log, one line of its JSONL: the entry
     and the hash that chains it to the line before it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10295,15 +11771,23 @@ class ExportedAuditEntry(BaseModel):
     """
     The settings layer its event came from, such as an Operator policy
     that switched a control off; none where no layer applies.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     run_id: RunId | None = None
-    """The Run it happened in; none outside a Run."""
+    """
+    The Run it happened in; none outside a Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     sequence: Annotated[int, Field(ge=0)]
     """Its place in the chain, from 1."""
     surface: Surface | None = None
     """
     The surface the actor acted through, such as `kennel` for a person
     in the Kennel; none for the engine's own events.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     time: PointInTime
     """When it was recorded."""
@@ -10363,6 +11847,8 @@ class GotoParams(BaseModel):
     """
     What `page.goto` takes: the page, the URL it goes to, and when it
     answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10380,11 +11866,19 @@ class GotoParams(BaseModel):
     url: str
     """The URL."""
     wait_until: WaitUntil | None = None
-    """When the navigation answers; `load` when absent."""
+    """
+    When the navigation answers; `load` when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class GroupFormed(BaseModel):
-    """What `group.init` answers."""
+    """
+    What `group.init` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -10401,7 +11895,11 @@ class GroupFormed(BaseModel):
 
 
 class GroupJoined(BaseModel):
-    """What `group.join` answers."""
+    """
+    What `group.join` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -10419,7 +11917,11 @@ class GroupJoined(BaseModel):
 
 
 class GroupLeadStatus(BaseModel):
-    """What `group.lead` answers."""
+    """
+    What `group.lead` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -10505,12 +12007,22 @@ class HelloParams(BaseModel):
 
 
 class HtmlFormat(RootModel[Asked | HtmlOptions]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Asked | HtmlOptions
-    """The `html` format of a request: `true`, or its options."""
+    """
+    The `html` format of a request: `true`, or its options.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class HumanPause(BaseModel):
-    """A Human pause waiting for a person (ADR 0092)."""
+    """
+    A Human pause waiting for a person (ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -10521,6 +12033,8 @@ class HumanPause(BaseModel):
     When it ends unanswered: the first of `timeout.human_pause` and, in
     a scheduled run, its pause timeout; none when it waits without
     limit.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     page: str
     """The page that waits."""
@@ -10540,6 +12054,8 @@ class HumanPauseResult(BaseModel):
     """
     What `page.pause` answers once its condition holds or a person answers
     "Done" or "Hand back" (ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10557,6 +12073,8 @@ class IdentityList(BaseModel):
     """
     What `identity.list` answers: every non-expired Saved identity in this
     Product major's store, ordered by name.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10567,7 +12085,11 @@ class IdentityList(BaseModel):
 
 
 class IndexEntry(BaseModel):
-    """One Plugin listed in the Plugin index (ADR 0033)."""
+    """
+    One Plugin listed in the Plugin index (ADR 0033).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -10604,6 +12126,8 @@ class InstalledPluginInfo(BaseModel):
     """
     One installed Plugin in the shared Plugin store (ADRs 0033 and 0098;
     issue 928).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10614,6 +12138,8 @@ class InstalledPluginInfo(BaseModel):
     """
     The Operator policy approval state for this Plugin, when any policy
     fields are set.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     available_in_product: bool
     """
@@ -10652,7 +12178,11 @@ class InstalledPluginInfo(BaseModel):
 
 
 class KeyValueStoreBytes(BaseModel):
-    """Bytes the store holds for a key, with their content type."""
+    """
+    Bytes the store holds for a key, with their content type.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -10667,13 +12197,19 @@ class KeyValueStoreBytesValue(BaseModel):
     """
     What `key_value_store.get_bytes` answers: the key's committed bytes, or
     null when the key is absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="allow",
     )
     bytes: KeyValueStoreBytes | None = None
-    """The bytes and their content type, or null for an absent key."""
+    """
+    The bytes and their content type, or null for an absent key.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class KeyValueStoreKey(BaseModel):
@@ -10692,6 +12228,8 @@ class KeyValueStoreKeyParams(BaseModel):
     """
     What `key_value_store.get` and `key_value_store.delete` take: the Run
     and the key.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10703,6 +12241,8 @@ class KeyValueStoreKeyParams(BaseModel):
     key: a read sees what the attempt staged, and a delete is staged
     with the attempt (ADR 0093). Absent, the call reads or commits at
     once.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     key: str
     """The key."""
@@ -10714,6 +12254,8 @@ class KeyValueStoreKeysParams(BaseModel):
     """
     What `key_value_store.keys` takes: the Run, and the prefix every key it
     sends starts with.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10729,6 +12271,8 @@ class KeyValueStoreSetBytesParams(BaseModel):
     """
     What `key_value_store.set_bytes` takes: the Run, the key, and the bytes
     with their content type.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10740,6 +12284,8 @@ class KeyValueStoreSetBytesParams(BaseModel):
     write is staged with the attempt and commits with it, a kept file
     written only then, or is discarded with it (ADR 0093). Absent, the
     bytes are committed at once.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     content: KeyValueStoreContent
     """The bytes, in Base64."""
@@ -10752,7 +12298,11 @@ class KeyValueStoreSetBytesParams(BaseModel):
 
 
 class KeyValueStoreSetParams(BaseModel):
-    """What `key_value_store.set` takes: the Run, the key and its value."""
+    """
+    What `key_value_store.set` takes: the Run, the key and its value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -10762,6 +12312,8 @@ class KeyValueStoreSetParams(BaseModel):
     The crawl attempt whose handler's `ctx.run` sets the key: the write
     is staged with the attempt and commits with it, or is discarded
     with it (ADR 0093). Absent, the value is committed at once.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     key: str
     """The key."""
@@ -10775,7 +12327,11 @@ class KeyValueStoreSetParams(BaseModel):
 
 
 class KeyboardInsertTextParams(BaseModel):
-    """What `page.keyboard.insert_text` takes: the page and the text."""
+    """
+    What `page.keyboard.insert_text` takes: the page and the text.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -10790,6 +12346,8 @@ class KeyboardKeyParams(BaseModel):
     """
     What `page.keyboard.down` and `page.keyboard.up` take: the page, and one
     key.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10808,6 +12366,8 @@ class KeyboardPressParams(BaseModel):
     """
     What `page.keyboard.press` takes: the page, a key or a combination, and
     how long each key stays down.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10831,6 +12391,8 @@ class KeyboardTypeParams(BaseModel):
     """
     What `page.keyboard.type` takes: the page, the text, and how long each
     key stays down.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10851,6 +12413,8 @@ class LastRead(BaseModel):
     """
     The last event a Client read: its position, and the engine instance
     that gave it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10877,6 +12441,8 @@ class ListField(BaseModel):
     """
     A list: the value field read from every element its locator finds, in
     document order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10890,6 +12456,8 @@ class LocatorBy1(BaseModel):
     """
     `getByRole(role, options?)`: matches elements by explicit or implicit
     ARIA role and optional accessible name / state attributes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10916,7 +12484,11 @@ class LocatorBy1(BaseModel):
     level: Annotated[int | None, Field(ge=0)] = None
     """Filters headings by level (`h1`–`h6` or `aria-level`)."""
     name: LocatorText | None = None
-    """Optional accessible name matcher."""
+    """
+    Optional accessible name matcher.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     pressed: bool | None = None
     """Filters by `aria-pressed`."""
     role: AriaRole
@@ -10929,6 +12501,8 @@ class LocatorBy2(BaseModel):
     """
     `getByText(text, { exact? })`: matches the deepest elements whose
     normalized text matches `text`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10945,6 +12519,8 @@ class LocatorBy3(BaseModel):
     """
     `getByLabel(text, { exact? })`: matches form controls associated with a
     `<label>`, `aria-labelledby`, or `aria-label` matching `text`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10961,6 +12537,8 @@ class LocatorBy4(BaseModel):
     """
     `getByPlaceholder(text, { exact? })`: matches elements whose
     `placeholder` attribute matches `text`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10980,6 +12558,8 @@ class LocatorBy5(BaseModel):
     """
     `getByAltText(text, { exact? })`: matches elements whose `alt`
     attribute matches `text`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -10996,6 +12576,8 @@ class LocatorBy6(BaseModel):
     """
     `getByTitle(text, { exact? })`: matches elements whose `title`
     attribute matches `text`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11013,6 +12595,8 @@ class LocatorBy7(BaseModel):
     `getByTestId(testId)`: matches elements whose configured
     `locator.test_id_attribute` (`data-testid` by default) equals `test_id`
     (case-sensitively) or matches the regular expression.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11034,6 +12618,8 @@ class LocatorBy(
         | LocatorBy7
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         LocatorBy1
         | LocatorBy2
@@ -11050,6 +12636,8 @@ class LocatorBy(
     normalized case-insensitive substrings by default unless `exact` is `true`
     (except `test_id`, which matches the configured `locator.test_id_attribute`
     value exactly unless given a regex).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -11102,14 +12690,22 @@ class LoggedOutDetails(BaseModel):
 
 
 class MarkdownFormat(RootModel[Asked | MarkdownOptions]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Asked | MarkdownOptions
-    """The `markdown` format of a request: `true`, or its options."""
+    """
+    The `markdown` format of a request: `true`, or its options.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class Media(BaseModel):
     """
     A media source of the page: a `<video src>`, an `<audio src>` or a
     `<source src>` of either, in document order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11132,7 +12728,11 @@ class Media(BaseModel):
 
 
 class ModelCounts(BaseModel):
-    """What model calls used, and its price (ADR 0101)."""
+    """
+    What model calls used, and its price (ADR 0101).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -11158,6 +12758,8 @@ class ModelCounts(BaseModel):
     Their price at the price table's list prices, in its currency: an
     estimate, never a bill (ADR 0012). `null` when it needs a price or
     a rate the table lacks, never a partial sum.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     reasoning_tokens: Annotated[int, Field(ge=0)]
     """
@@ -11175,6 +12777,8 @@ class ModelUsage(BaseModel):
     """
     The Usage of a Run's model calls (ADR 0101): their counts and price,
     and the same per Model reference.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11203,6 +12807,8 @@ class ModelUsage(BaseModel):
     Their price at the price table's list prices, in its currency: an
     estimate, never a bill (ADR 0012). `null` when it needs a price or
     a rate the table lacks, never a partial sum.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     reasoning_tokens: Annotated[int, Field(ge=0)]
     """
@@ -11220,13 +12826,19 @@ class MouseButtonParams(BaseModel):
     """
     What `page.mouse.down` and `page.mouse.up` take: the page, the button,
     and which of a run of clicks it is.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     button: MouseButton | None = None
-    """The button; none for the left one."""
+    """
+    The button; none for the left one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     click_count: Annotated[int | None, Field(ge=1)] = None
     """
     Which of a run of clicks it is, from 1, as `UIEvent.detail`; none
@@ -11240,13 +12852,19 @@ class MouseClickParams(BaseModel):
     """
     What `page.mouse.click` takes: the page, the point, the button, how many
     clicks, and how long the button stays down.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     button: MouseButton | None = None
-    """The button; none for the left one."""
+    """
+    The button; none for the left one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     click_count: Annotated[int | None, Field(ge=1, le=10)] = None
     """How many clicks, one after the other; none for 1. At most 10."""
     delay: Annotated[int | None, Field(ge=0)] = None
@@ -11266,13 +12884,19 @@ class MouseDblclickParams(BaseModel):
     """
     What `page.mouse.dblclick` takes: the page, the point, the button, and
     how long the button stays down.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     button: MouseButton | None = None
-    """The button; none for the left one."""
+    """
+    The button; none for the left one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     delay: Annotated[int | None, Field(ge=0)] = None
     """
     The milliseconds the button stays down at each click, and between
@@ -11290,6 +12914,8 @@ class MouseMoveParams(BaseModel):
     """
     What `page.mouse.move` takes: the page, the point, and how many moves
     the mouse makes to it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11309,7 +12935,11 @@ class MouseMoveParams(BaseModel):
 
 
 class MouseWheelParams(BaseModel):
-    """What `page.mouse.wheel` takes: the page, and how far the wheel scrolls."""
+    """
+    What `page.mouse.wheel` takes: the page, and how far the wheel scrolls.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -11358,7 +12988,11 @@ class NameNotResolvedDetails(BaseModel):
 
 
 class NeedsYouChange2(BaseModel):
-    """An item left the list."""
+    """
+    An item left the list.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -11371,7 +13005,11 @@ class NeedsYouChange2(BaseModel):
 
 
 class NeedsYouItem(BaseModel):
-    """One thing waiting for a person."""
+    """
+    One thing waiting for a person.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -11406,7 +13044,11 @@ class NeedsYouItem(BaseModel):
     summary.
     """
     run: RunId | None = None
-    """The Run it is about, if any."""
+    """
+    The Run it is about, if any.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     schedule: str | None = None
     """The Schedule it is about, if any."""
     since: PointInTime
@@ -11422,6 +13064,8 @@ class NeedsYouList(BaseModel):
     """
     What `needs_you.list` answers: one page of the items, the longest
     waiting first.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11440,6 +13084,8 @@ class NewPageParams(BaseModel):
     """
     What `run.new_page` takes: the Run whose default Session opens the page,
     and the page's own settings.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11450,6 +13096,8 @@ class NewPageParams(BaseModel):
     The crawl attempt whose handler opens the page: the page takes that
     attempt's navigation gate and Lease check. Absent, the page is the
     program's own, with neither (ADR 0087).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     run_id: RunId
     """The Run."""
@@ -11467,6 +13115,8 @@ class NewSessionPageParams(BaseModel):
     """
     What `session.new_page` takes: the Session, and the page's own
     settings.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11477,6 +13127,8 @@ class NewSessionPageParams(BaseModel):
     The crawl attempt whose handler opens the page: the page takes that
     attempt's navigation gate and Lease check. Absent, the page is the
     program's own, with neither (ADR 0087).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     session_id: SessionId
     """The Session."""
@@ -11554,6 +13206,8 @@ class NothingDone2(BaseModel):
     """
     No seed reached a handler: each was refused when added or ended
     before its handler ran, counted by why.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11569,8 +13223,14 @@ class NothingDone2(BaseModel):
 
 
 class NothingDone(RootModel[NothingDone1 | NothingDone2 | NothingDone3]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: NothingDone1 | NothingDone2 | NothingDone3
-    """Why a call that ends a Run did nothing (ADR 0102's G1)."""
+    """
+    Why a call that ends a Run did nothing (ADR 0102's G1).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class NotificationData(RootModel[FullNotification | ThinNotification]):
@@ -11611,6 +13271,8 @@ class PageAriaSnapshotParams(BaseModel):
     """
     What `page.aria_snapshot` takes: the page and optional snapshot options
     (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11624,13 +13286,21 @@ class PageAriaSnapshotParams(BaseModel):
     depth: Annotated[int | None, Field(ge=0)] = None
     """Maximum depth of the snapshot tree; unlimited when absent."""
     mode: AriaSnapshotMode | None = None
-    """The snapshot mode; `default` when absent."""
+    """
+    The snapshot mode; `default` when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     page_id: PageId
     """The page."""
 
 
 class PageBodyParams(BaseModel):
-    """What `page.body` takes: the body to read."""
+    """
+    What `page.body` takes: the body to read.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -11645,6 +13315,8 @@ class PageCloseParams(BaseModel):
     """
     What `page.close` takes: the page, and whether its `beforeunload`
     handlers run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11660,7 +13332,11 @@ class PageCloseParams(BaseModel):
 
 
 class PageContentParams(BaseModel):
-    """What `page.content` takes: the page whose HTML content it reads."""
+    """
+    What `page.content` takes: the page whose HTML content it reads.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -11673,6 +13349,8 @@ class PageDownload(BaseModel):
     """
     What `page.download` reports: a navigation of a page that the browser
     turned into a download.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11691,6 +13369,8 @@ class PageFired(BaseModel):
     What `page.load`, `page.dom_content_loaded`, `page.crash` and
     `page.close` report: the page whose main frame's document fired the
     event, or that crashed or closed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11704,6 +13384,8 @@ class PageOpened(BaseModel):
     """
     What `run.new_page` and `session.new_page` answer: the page, and the
     Session it belongs to, which `page.session()` returns.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11719,6 +13401,8 @@ class PagePauseAnswerParams(BaseModel):
     """
     What `page.pause_answer` takes: the paused page, the person's answer, and
     an optional note for `decline`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11736,6 +13420,8 @@ class PagePopup(BaseModel):
     """
     What `page.popup` reports: the page that opened a popup, and the
     popup, a page of the same Session.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11752,13 +13438,19 @@ class PageRequest(BaseModel):
     A request of a page, ADR 0085's `Request`: one per hop of a redirect
     chain, each hop under its own `request_id`, as Playwright's
     `redirectedFrom()` and `redirectedTo()` tell them apart.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="allow",
     )
     failure: RequestFailure | None = None
-    """Why it failed, for `page.request_failed`; none otherwise."""
+    """
+    Why it failed, for `page.request_failed`; none otherwise.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     headers: dict[str, str]
     """
     Its headers as the browser sent them, their names in lowercase, as
@@ -11801,7 +13493,11 @@ class PageRequest(BaseModel):
 
 
 class PageResponse(BaseModel):
-    """The response to a request of a page, such as a navigation's document."""
+    """
+    The response to a request of a page, such as a navigation's document.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -11842,6 +13538,8 @@ class PageRouteParams(BaseModel):
     """
     What `page.route` takes: the page, and the URLs whose requests its
     handler answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11857,6 +13555,8 @@ class PageStorageParams(BaseModel):
     """
     What `page.local_storage` and `page.session_storage` take: the page and
     the `WebStorage` action to perform on its current origin.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11888,7 +13588,11 @@ class PageValueInvalidDetails(BaseModel):
 
 
 class PauseUntil2(BaseModel):
-    """The page's URL matches `url`."""
+    """
+    The page's URL matches `url`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -11899,10 +13603,14 @@ class PauseUntil2(BaseModel):
 
 
 class PauseUntil(RootModel[PauseUntil1 | PauseUntil2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: PauseUntil1 | PauseUntil2
     """
     The condition that ends a Human pause by itself (ADR 0092): a locator
     becoming visible on the page, or the page's URL matching a `UrlMatcher`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -11925,6 +13633,8 @@ class PermissionDiff(BaseModel):
     """
     The diff of permissions between an installed Plugin manifest and a target
     release manifest (ADR 0033, issue 924).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -11977,7 +13687,11 @@ class Pinner(RootModel[Pinner1 | Pinner2]):
 
 
 class PlanReport(BaseModel):
-    """What a Run did with its Plan file (ADR 0091)."""
+    """
+    What a Run did with its Plan file (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -11993,7 +13707,11 @@ class PlanReport(BaseModel):
 
 
 class PluginAddParams(BaseModel):
-    """What `plugin.add` takes."""
+    """
+    What `plugin.add` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12011,6 +13729,8 @@ class PluginAddParams(BaseModel):
     The project configuration the Client found, layer 3 (ADR 0083): the
     lockfile goes beside it, else in the Goodfetch home's configuration
     folder.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     reference: str
     """
@@ -12025,14 +13745,22 @@ class PluginAddParams(BaseModel):
 
 
 class PluginAdded(BaseModel):
-    """What `plugin.add` answers once the Plugin is installed and pinned."""
+    """
+    What `plugin.add` answers once the Plugin is installed and pinned.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
         arbitrary_types_allowed=True,
     )
     approval: PluginApproval | None = None
-    """Where the person's approval went, when they gave one."""
+    """
+    Where the person's approval went, when they gave one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     browsers: list[ManifestBrowser] | None = None
     """
     The browsers its manifest adds, each with its downloads per
@@ -12069,6 +13797,8 @@ class PluginAdded(BaseModel):
     """
     The verified signer identity recorded from the artifact's provenance
     attestation, when verified.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     spend: dict[str, Spend] | None = None
     """
@@ -12115,7 +13845,11 @@ class PluginLimitExceededDetails(BaseModel):
 
 
 class PluginListParams(BaseModel):
-    """What `plugin.list` takes (ADR 0098, issue 928)."""
+    """
+    What `plugin.list` takes (ADR 0098, issue 928).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12124,11 +13858,17 @@ class PluginListParams(BaseModel):
     """
     The project configuration the Client found, layer 3 (ADR 0083): used
     to read the project's lockfile and settings when present.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class PluginListResult(BaseModel):
-    """What `plugin.list` answers (ADR 0098, issue 928)."""
+    """
+    What `plugin.list` answers (ADR 0098, issue 928).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12142,7 +13882,11 @@ class PluginListResult(BaseModel):
 
 
 class PluginRemoveParams(BaseModel):
-    """What `plugin.remove` takes (ADR 0033, issue 928)."""
+    """
+    What `plugin.remove` takes (ADR 0033, issue 928).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12154,11 +13898,17 @@ class PluginRemoveParams(BaseModel):
     The project configuration the Client found, layer 3 (ADR 0083): the
     lockfile beside it is updated, else the one in the Goodfetch home's
     configuration folder.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class PluginSearchResult(BaseModel):
-    """What `plugin.search` answers (ADR 0033, issue 919)."""
+    """
+    What `plugin.search` answers (ADR 0033, issue 919).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12186,6 +13936,8 @@ class PluginSetupResult(BaseModel):
     """
     What `plugin.setup` answers once the helper or Windows filter broker is
     verified and installed (ADRs 0033 and 0039; issues 884 and 879).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12241,6 +13993,8 @@ class PluginUnitUsage(BaseModel):
     """
     What a Run used of one spend unit a Plugin reported, and its price when
     priced (ADR 0033).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12254,7 +14008,11 @@ class PluginUnitUsage(BaseModel):
     plugin: str
     """The Plugin's name."""
     price: UsageAmount | None = None
-    """The price of those units, when priced, in millionths of its currency."""
+    """
+    The price of those units, when priced, in millionths of its currency.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     quantity: Annotated[int, Field(ge=0)]
     """The raw quantity reported, recorded in full."""
     unit: str
@@ -12262,7 +14020,11 @@ class PluginUnitUsage(BaseModel):
 
 
 class PluginUpdateParams(BaseModel):
-    """What `plugin.update` takes (ADR 0033, issue 924)."""
+    """
+    What `plugin.update` takes (ADR 0033, issue 924).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12288,6 +14050,8 @@ class PluginUpdateParams(BaseModel):
     """
     The project configuration the Client found, layer 3 (ADR 0083): the
     lockfile beside it is updated, else the Goodfetch home's lockfile.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     reference: str
     """
@@ -12298,7 +14062,11 @@ class PluginUpdateParams(BaseModel):
 
 
 class PluginUpdated(BaseModel):
-    """What `plugin.update` answers (ADR 0033, issue 924)."""
+    """
+    What `plugin.update` answers (ADR 0033, issue 924).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12309,7 +14077,11 @@ class PluginUpdated(BaseModel):
     (`false` on a `preview` call).
     """
     approval: PluginApproval | None = None
-    """Where the person's updated approval went, when written or managed."""
+    """
+    Where the person's updated approval went, when written or managed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     diff: PermissionDiff
     """
     The added, widened and removed permissions between the installed
@@ -12328,7 +14100,11 @@ class PluginUpdated(BaseModel):
     previous_version: str
     """The previously installed version."""
     signer: SignerIdentity | None = None
-    """The verified signer identity of the target release, when attested."""
+    """
+    The verified signer identity of the target release, when attested.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     signer_changed: bool
     """
     Whether the target release's signer differs from the previously
@@ -12339,7 +14115,11 @@ class PluginUpdated(BaseModel):
 
 
 class PolicyChange(BaseModel):
-    """One change `config.policy_write` makes."""
+    """
+    One change `config.policy_write` makes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12356,6 +14136,8 @@ class PolicyEntry(BaseModel):
     """
     One entry of the Operator policy: a key of one of its tables, and its
     value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12370,7 +14152,11 @@ class PolicyEntry(BaseModel):
 
 
 class PolicyWriteParams(BaseModel):
-    """What `config.policy_write` takes."""
+    """
+    What `config.policy_write` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12385,7 +14171,11 @@ class PolicyWriteParams(BaseModel):
 
 
 class PolicyWritten(BaseModel):
-    """What `config.policy_write` answers."""
+    """
+    What `config.policy_write` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12405,6 +14195,8 @@ class PolitenessStoreDegraded(BaseModel):
     each affected Run's event stream when the Politeness store becomes
     unreachable, when degraded admission stops at `politeness.degraded_max`,
     and when the store reconnects.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12451,6 +14243,8 @@ class Recording(BaseModel):
     """
     A Response recording a start names (ADR 0105): an input of the Run,
     never a setting.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12466,7 +14260,11 @@ class Recording(BaseModel):
 
 
 class RecordingSaveAsParams(BaseModel):
-    """What `recording.save_as` takes (ADRs 0105 and 0116)."""
+    """
+    What `recording.save_as` takes (ADRs 0105 and 0116).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12487,7 +14285,11 @@ class RecordingSaveAsParams(BaseModel):
 
 
 class RefetchDomainRemoved(BaseModel):
-    """What `needs_you.remove_refetch_domain` answers."""
+    """
+    What `needs_you.remove_refetch_domain` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12500,6 +14302,8 @@ class RefetchDomainRemoved(BaseModel):
     """
     The layer that listed it, and now does not; none when no layer was
     changed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     removed: bool
     """
@@ -12587,6 +14391,8 @@ class Revocation(BaseModel):
     """
     One entry of the Plugin index's revocation list (ADR 0033): revokes a
     specific artifact digest, a signer identity, or both.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12599,17 +14405,29 @@ class Revocation(BaseModel):
     revoked_at: str
     """When the revocation was issued, in RFC 3339."""
     signer: SignerIdentity | None = None
-    """A revoked signer identity: revokes every Plugin attested by it."""
+    """
+    A revoked signer identity: revokes every Plugin attested by it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class RouteAbortParams(BaseModel):
-    """What `route.abort` takes: the request, and the error its page sees."""
+    """
+    What `route.abort` takes: the request, and the error its page sees.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     error_code: AbortReason | None = None
-    """The network error; `failed` when absent."""
+    """
+    The network error; `failed` when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     route_id: RouteId
     """The request."""
 
@@ -12628,6 +14446,8 @@ class RouteFulfillParams(BaseModel):
     """
     What `route.fulfill` takes: the request, and the response the program
     answers it with; nothing reaches the network.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12649,6 +14469,8 @@ class RouteHandleParams(BaseModel):
     """
     What `route.handle` gives the handler: the request, named by the ID its
     answer passes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12664,6 +14486,8 @@ class RouteHandleParams(BaseModel):
     The page that sent the request; none for a request a site's service
     worker sent itself, which belongs to no page and reaches only
     Session routes (ADR 0121).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     request: RouteRequest
     """The request."""
@@ -12676,6 +14500,8 @@ class RowsField(BaseModel):
     Rows: for each element the base locator finds, in document order, one
     object of the named value fields, each read from the first element its
     locator finds under that element.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12688,7 +14514,11 @@ class RowsField(BaseModel):
 
 
 class RunAbortParams(BaseModel):
-    """What `run.abort` takes: the Run, and whether the abort was forwarded."""
+    """
+    What `run.abort` takes: the Run, and whether the abort was forwarded.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12704,7 +14534,11 @@ class RunAbortParams(BaseModel):
 
 
 class RunAborting(BaseModel):
-    """What `run.aborting` carries."""
+    """
+    What `run.aborting` carries.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12719,6 +14553,8 @@ class RunAxes(BaseModel):
     """
     A Run's three axes as they are now (ADR 0029): what
     `run.axes_changed` reports, and what a resync gives of each Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12726,19 +14562,29 @@ class RunAxes(BaseModel):
         arbitrary_types_allowed=True,
     )
     completeness: Completeness | None = None
-    """Whether its results cover its scope, once it ended."""
+    """
+    Whether its results cover its scope, once it ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     lifecycle: Lifecycle
     """Where it is."""
     run_id: RunId
     """The Run's ID."""
     verdict: Verdict | None = None
-    """Whether its own checks prove what it committed, once it ended."""
+    """
+    Whether its own checks prove what it committed, once it ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class RunBorrowParams(BaseModel):
     """
     What `run.borrow` takes: the Run to borrow into, the browser family, and
     optionally a specific page target and browser context ID.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12767,7 +14613,11 @@ class RunBorrowParams(BaseModel):
 
 
 class RunCheckpointParams(BaseModel):
-    """What `run.checkpoint` takes."""
+    """
+    What `run.checkpoint` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12786,7 +14636,11 @@ class RunCheckpointParams(BaseModel):
 
 
 class RunCheckpointing(BaseModel):
-    """What `run.checkpointing` carries."""
+    """
+    What `run.checkpointing` carries.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12808,7 +14662,11 @@ class RunConflictDetails(BaseModel):
 
 
 class RunDiscarded(BaseModel):
-    """What `run.discard` answers: the Run it discarded (ADRs 0001 and 0036)."""
+    """
+    What `run.discard` answers: the Run it discarded (ADRs 0001 and 0036).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12821,6 +14679,8 @@ class RunFinishParams(BaseModel):
     """
     What `run.finish` takes: the Run, and how long the call waits for its
     end.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12841,6 +14701,8 @@ class RunListParams(BaseModel):
     """
     What `run.list` takes: which rows of the Run index it answers, each
     field given narrowing them, and in which order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12848,17 +14710,37 @@ class RunListParams(BaseModel):
         arbitrary_types_allowed=True,
     )
     completeness: Completeness | None = None
-    """Their Completeness: only Runs that ended have one."""
+    """
+    Their Completeness: only Runs that ended have one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     ended: TimeRange | None = None
-    """When they ended: only Runs that ended match."""
+    """
+    When they ended: only Runs that ended match.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     lifecycle: Lifecycle | None = None
-    """Their Lifecycle."""
+    """
+    Their Lifecycle.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     occurrence: str | None = None
     """The occurrence that started the Runs, by its ID."""
     order: SortOrder | None = None
-    """Which way, descending by default."""
+    """
+    Which way, descending by default.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     product: Product | None = None
-    """The Product the Runs need (ADR 0098)."""
+    """
+    The Product the Runs need (ADR 0098).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recipe: str | None = None
     """
     The Recipe the Runs ran, by its name, as their reserved
@@ -12870,9 +14752,15 @@ class RunListParams(BaseModel):
     """
     What the rows are sorted by, when they started by default; rows
     that compare equal follow in Run ID order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     started: TimeRange | None = None
-    """When they started."""
+    """
+    When they started.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     tags: list[Tag] | None = None
     """Tags each row carries, every one of them."""
     text: str | None = None
@@ -12881,9 +14769,17 @@ class RunListParams(BaseModel):
     their Recipe's among them.
     """
     trigger: RunTrigger | None = None
-    """What fired the occurrence that started the Runs."""
+    """
+    What fired the occurrence that started the Runs.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     verdict: Verdict | None = None
-    """Their Verdict: only Runs that ended have one."""
+    """
+    Their Verdict: only Runs that ended have one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     watch_runs: bool | None = None
     """
     Whether Watch runs are listed too; they are left out by default
@@ -12892,7 +14788,11 @@ class RunListParams(BaseModel):
 
 
 class RunStarted(BaseModel):
-    """What a start answers once its Run is started, never at its end."""
+    """
+    What a start answers once its Run is started, never at its end.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12914,6 +14814,8 @@ class RunStartedAs(BaseModel):
     """
     What `run.started_as` answers: how the start that opened the Run's
     handle reached it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12927,6 +14829,8 @@ class RunStorage(BaseModel):
     """
     The worst storage level among the filesystems a Run writes to, with
     that filesystem's folder and free space (ADR 0122).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12941,7 +14845,11 @@ class RunStorage(BaseModel):
 
 
 class Runtime(BaseModel):
-    """The runtime a program entry runs on."""
+    """
+    The runtime a program entry runs on.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -12959,6 +14867,8 @@ class SaveIdentityParams(BaseModel):
     """
     What `session.save_identity` takes: the Session and the name under which
     to save its cookies and storage (ADR 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -12971,7 +14881,11 @@ class SaveIdentityParams(BaseModel):
 
 
 class ScheduleCreated(BaseModel):
-    """What `schedule.create` answers."""
+    """
+    What `schedule.create` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -12983,17 +14897,27 @@ class ScheduleCreated(BaseModel):
 
 
 class ScheduleDefinition(BaseModel):
-    """What a Schedule is, as a program writes it."""
+    """
+    What a Schedule is, as a program writes it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     id: ScheduleId | None = None
-    """Its ID; one is made when absent: `s` and a lowercase ULID."""
+    """
+    Its ID; one is made when absent: `s` and a lowercase ULID.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     limits: SchedulePeriodLimits | None = None
     """
     The Schedule's period Limits (`day`, `week`, `month`), counted in
     its time zone and bounded by Operator policy's `schedule.limits_max`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     settings: dict[str, Any] | None = None
     """
@@ -13022,7 +14946,11 @@ class ScheduleExistsDetails(BaseModel):
 
 
 class ScheduleGetParams(BaseModel):
-    """What `schedule.get` takes."""
+    """
+    What `schedule.get` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -13037,7 +14965,11 @@ class ScheduleGetParams(BaseModel):
 
 
 class ScheduleInfo(BaseModel):
-    """A Schedule as its store holds it."""
+    """
+    A Schedule as its store holds it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -13048,7 +14980,11 @@ class ScheduleInfo(BaseModel):
     creator: str
     """The person who created it, for whom its occurrences fire."""
     limits: SchedulePeriodLimits | None = None
-    """The Schedule's period Limits, when the definition set any."""
+    """
+    The Schedule's period Limits, when the definition set any.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     schedule_id: ScheduleId
     """Its ID."""
     settings: dict[str, Any] | None = None
@@ -13066,7 +15002,11 @@ class ScheduleInfo(BaseModel):
 
 
 class ScheduleList(BaseModel):
-    """What `schedule.list` answers."""
+    """
+    What `schedule.list` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -13076,7 +15016,11 @@ class ScheduleList(BaseModel):
 
 
 class SchedulePreview(BaseModel):
-    """What `schedule.preview` answers."""
+    """
+    What `schedule.preview` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -13095,6 +15039,8 @@ class SchedulePreviewParams(BaseModel):
     (the Daemon host's when absent), an optional instant after which
     occurrences are listed (now when absent) and how many to list (5 when
     absent, at most 100).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13105,6 +15051,8 @@ class SchedulePreviewParams(BaseModel):
     """
     The instant strictly after which occurrences are listed; now when
     absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     count: Annotated[int | None, Field(ge=0)] = None
     """How many occurrences to list; 5 when absent, at most 100."""
@@ -13142,6 +15090,8 @@ class SessionCookiesParams(BaseModel):
     """
     What `session.cookies` takes: the Session and an optional list of URLs to
     filter cookies by.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13158,7 +15108,11 @@ class SessionCookiesParams(BaseModel):
 
 
 class SessionCookiesResult(BaseModel):
-    """What `session.cookies` answers: the matching cookies."""
+    """
+    What `session.cookies` answers: the matching cookies.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -13174,6 +15128,8 @@ class SessionRouteParams(BaseModel):
     """
     What `session.route` takes: the Session, and the URLs whose requests its
     handler answers, on every page of the Session.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13189,6 +15145,8 @@ class SessionSource2(BaseModel):
     """
     A file of cookies and storage, read on the program's machine and
     sent over the connection.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13197,7 +15155,11 @@ class SessionSource2(BaseModel):
     domains: list[str] | None = None
     """The registrable domains its navigation is bound to."""
     format: StateFileFormat | None = None
-    """Its format, detected when left out."""
+    """
+    Its format, detected when left out.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     key: str | None = None
     """
     The Secret reference that opens a session export bundle: its
@@ -13219,6 +15181,8 @@ class SessionSource(
         | SessionSource7
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         SessionSource1
         | SessionSource2
@@ -13228,7 +15192,11 @@ class SessionSource(
         | SessionSource6
         | SessionSource7
     )
-    """Where a Session's login comes from (ADR 0056): exactly one kind."""
+    """
+    Where a Session's login comes from (ADR 0056): exactly one kind.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class SettingInvalidDetails(BaseModel):
@@ -13372,6 +15340,8 @@ class StopReason1(BaseModel):
     """
     Its program, a person or a Client aborted it, a Connection's close
     included (ADR 0078).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13392,6 +15362,8 @@ class StopReason6(BaseModel):
     It could not take another Slice of a Limit, and stopped at its next
     safe point, resumable once the period starts again or a person
     raises the Limit (ADR 0041).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13417,6 +15389,8 @@ class StopReason7(BaseModel):
     came to cover it when it charged, and it stopped at its next safe
     point, resumable by an engine that can (ADR 0041): the stop of the
     Error code `limit_not_understood`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13425,7 +15399,11 @@ class StopReason7(BaseModel):
     currency: str | None = None
     """The currency it caps a price in, for a price Limit."""
     period: Period | None = None
-    """Its period; none for a Limit that never starts again."""
+    """
+    Its period; none for a Limit that never starts again.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     scope: LimitScope
     """The Limit's scope."""
     usage_kind: str
@@ -13449,6 +15427,8 @@ class StopReason(
         | StopReason12
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         StopReason1
         | StopReason2
@@ -13463,7 +15443,11 @@ class StopReason(
         | StopReason11
         | StopReason12
     )
-    """Why a Run stopped (ADRs 0029, 0080 and 0102)."""
+    """
+    Why a Run stopped (ADRs 0029, 0080 and 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class SyndicationSeed(BaseModel):
@@ -13494,6 +15478,8 @@ class SystemInfo(BaseModel):
     """
     What the governor read and decided at one sample: the payload of
     `engine.system_info`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13513,7 +15499,11 @@ class SystemInfo(BaseModel):
     memory: MemoryReading
     """Its memory."""
     pressure_source: PressureSource | None = None
-    """The reading that holds it above `normal`; none at `normal`."""
+    """
+    The reading that holds it above `normal`; none at `normal`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class TransformProvenance(BaseModel):
@@ -13570,6 +15560,8 @@ class UsageRaiseParams(BaseModel):
     What `usage.raise` takes: a Limit a person sets, which replaces every
     Limit of its scope, Usage kind, currency and period that is not a
     managed Operator policy's, keeping the Usage counted against them.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13583,7 +15575,11 @@ class UsageRaiseParams(BaseModel):
     currency: str | None = None
     """The currency it caps the price in, an ISO 4217 code."""
     period: Period | None = None
-    """The period it counts over; none for a Limit that never starts again."""
+    """
+    The period it counts over; none for a Limit that never starts again.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     scope: str
     """The scope's kind."""
     scope_id: str | None = None
@@ -13599,6 +15595,8 @@ class UsageSetParams(BaseModel):
     """
     What `usage.set` takes: a Limit of the caller's own, which holds beside
     the others, so the tightest one holds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13612,7 +15610,11 @@ class UsageSetParams(BaseModel):
     currency: str | None = None
     """The currency it caps the price in, an ISO 4217 code."""
     period: Period | None = None
-    """The period it counts over; none for a Limit that never starts again."""
+    """
+    The period it counts over; none for a Limit that never starts again.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     scope: str
     """The scope's kind."""
     scope_id: str | None = None
@@ -13647,6 +15649,8 @@ class WaitForFunctionParams(BaseModel):
     """
     What `page.wait_for_function` takes: the page, the function's source,
     its argument, its world, and how often it is checked.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13673,7 +15677,11 @@ class WaitForFunctionParams(BaseModel):
     applies (ADR 0080).
     """
     world: World | None = None
-    """Where it runs; the main world when absent."""
+    """
+    Where it runs; the main world when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class WaitingForAdmission(BaseModel):
@@ -13681,6 +15689,8 @@ class WaitingForAdmission(BaseModel):
     Payload of `governor.waiting_for_admission` (ADR 0040, FQ107): emitted when
     a page-opening call waits on the Resource governor's admission under load so
     Clients can distinguish governor throttling from a hang.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13689,9 +15699,17 @@ class WaitingForAdmission(BaseModel):
     in_use: Annotated[int, Field(ge=0)]
     """Admissions of `work_kind` currently in use across the engine."""
     level: GovernorLevel | None = None
-    """The Resource governor's current pressure level, once sampled."""
+    """
+    The Resource governor's current pressure level, once sampled.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     pressure_source: PressureSource | None = None
-    """What holds the governor above `normal`, if any."""
+    """
+    What holds the governor above `normal`, if any.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     target: Annotated[int, Field(ge=0)]
     """Current admission target for `work_kind`."""
     work_kind: WorkKind
@@ -13713,6 +15731,8 @@ class AppliedLimit(BaseModel):
     A Limit that applies to a Run (ADRs 0041 and 0101): its scope's kind and
     ID, what it caps, its period, what it allows, what is left of it and who
     set it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -13726,9 +15746,17 @@ class AppliedLimit(BaseModel):
     left: Annotated[int, Field(ge=0)]
     """What is left of it in the current period."""
     period: Period | None = None
-    """Its period; none for a Limit that never starts again."""
+    """
+    Its period; none for a Limit that never starts again.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     resets_at: PointInTime | None = None
-    """When its period starts again; none for a Limit without one."""
+    """
+    When its period starts again; none for a Limit without one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     scope: LimitScope
     """What it is on; a scope kind this reader does not know is kept."""
     set_by: LimitSetter
@@ -13826,7 +15854,11 @@ class ArtifactUnavailableOfflineDetails(BaseModel):
 
 
 class AuditExported(BaseModel):
-    """What `audit.export` answers."""
+    """
+    What `audit.export` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -13839,7 +15871,11 @@ class AuditExported(BaseModel):
 
 
 class CatalogRunStartParams(BaseModel):
-    """What `catalog_run.start` takes."""
+    """
+    What `catalog_run.start` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -13855,9 +15891,17 @@ class CatalogRunStartParams(BaseModel):
     limits: list[RunLimit] | None = None
     """The Run's own Limits, as `run.start`'s."""
     project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recording: Recording | None = None
-    """The Response recording the Run replays or records (ADR 0105)."""
+    """
+    The Response recording the Run replays or records (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recording_bytes: str | None = None
     """
     The Response recording's bytes in Base64, when the SDK read the file on
@@ -13920,7 +15964,11 @@ class EventBatch(BaseModel):
 
 
 class EventsSubscribeParams(BaseModel):
-    """What `events.subscribe` takes."""
+    """
+    What `events.subscribe` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -13931,12 +15979,16 @@ class EventsSubscribeParams(BaseModel):
     subscription resumes after it, or starts with `events.resync` when
     the engine no longer holds it or another engine instance gave it, as
     after a Daemon restart. Absent, it starts with the next event.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     run_id: RunId | None = None
     """
     The Run whose events are subscribed to in a Daemon group (ADR 0055):
     when another Group member owns it, the stream redirects to its
     `daemon.advertise_url` when set or forwards over the peer link.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     system_info: bool | None = None
     """
@@ -14028,6 +16080,8 @@ class FormatsRequest(BaseModel):
     The formats a `page.formats` call asks for, each `true` or its options:
     one value, which a Record can carry and a Dataset's schema can be
     generated from (ADR 0103). A format left out is left out of the result.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14037,27 +16091,59 @@ class FormatsRequest(BaseModel):
     """
     The e-mail addresses, telephone numbers and social profiles the
     page shows.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     html: HtmlFormat | None = None
-    """The page's HTML: its main content by default."""
+    """
+    The page's HTML: its main content by default.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     images: Asked | None = None
-    """The page's images, each with its URL resolved and its `alt`."""
+    """
+    The page's images, each with its URL resolved and its `alt`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     links: Asked | None = None
-    """The page's links, each with its URL resolved."""
+    """
+    The page's links, each with its URL resolved.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     markdown: MarkdownFormat | None = None
-    """The page's content as Markdown, with GFM's tables."""
+    """
+    The page's content as Markdown, with GFM's tables.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     media: Asked | None = None
-    """The page's video and audio sources, each with its URL resolved."""
+    """
+    The page's video and audio sources, each with its URL resolved.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     metadata: Asked | None = None
     """
     The page's metadata: its title, description, canonical URL,
     language, Open Graph and Twitter tags, JSON-LD blocks and microdata
     items.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     tables: Asked | None = None
-    """The page's tables, as rows of cells."""
+    """
+    The page's tables, as rows of cells.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     text: Asked | None = None
-    """The text of the page's main content, a paragraph per block."""
+    """
+    The text of the page's main content, a paragraph per block.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class HelloResult(BaseModel):
@@ -14109,6 +16195,8 @@ class IdentityImportParams(BaseModel):
     """
     What `identity.import` takes: the Saved identity's name, its Session source,
     and optional identity/proxy overrides allowed at import time (ADR 0056).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14130,7 +16218,11 @@ class IdentityImportParams(BaseModel):
     proxy_country: str | None = None
     """Optional ISO 3166-1 alpha-2 country code of the proxy binding."""
     proxy_kind: ProxyKind | None = None
-    """Optional proxy kind of the proxy binding."""
+    """
+    Optional proxy kind of the proxy binding.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     proxy_server: str | None = None
     """
     Optional proxy server (`scheme://host:port`, without credentials) bound
@@ -14197,7 +16289,11 @@ class LimitNotUnderstoodDetails(BaseModel):
 
 
 class LimitUsage(BaseModel):
-    """One Limit with the Usage counted against it in its current period."""
+    """
+    One Limit with the Usage counted against it in its current period.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -14220,9 +16316,17 @@ class LimitUsage(BaseModel):
     a row no managed policy wrote.
     """
     period_started_at: PointInTime | None = None
-    """When the current period started; none for a Limit without one."""
+    """
+    When the current period started; none for a Limit without one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     resets_at: PointInTime | None = None
-    """When the next period starts; none for a Limit without one."""
+    """
+    When the next period starts; none for a Limit without one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     standing: LimitStanding
     """What the engine that read it makes of it."""
 
@@ -14252,6 +16356,8 @@ class ModelAllowance(BaseModel):
     One kind of a Run's Model allowance (ADR 0107): the most model Usage
     of that kind the Run may spend, past which its model calls are refused
     while it goes on.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14266,7 +16372,11 @@ class ModelAllowance(BaseModel):
     know is kept as it is.
     """
     reached_at: PointInTime | None = None
-    """When a model call was first refused under it; none until then."""
+    """
+    When a model call was first refused under it; none until then.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     remains: Annotated[int, Field(ge=0)]
     """What remains of it, spent and reserved taken off."""
     source: SettingLimit
@@ -14282,17 +16392,27 @@ class Navigated(BaseModel):
     `about:blank`, to a file the browser downloads instead of showing, which
     `page.download` reports, or back or forward from the last entry of the
     page's history. A 404 or a 500 is a response, a value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="allow",
     )
     response: PageResponse | None = None
-    """The document's response."""
+    """
+    The document's response.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class NeedsYouChange1(BaseModel):
-    """An item appeared, or changed: it as it is now."""
+    """
+    An item appeared, or changed: it as it is now.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -14303,14 +16423,22 @@ class NeedsYouChange1(BaseModel):
 
 
 class NeedsYouChange(RootModel[NeedsYouChange1 | NeedsYouChange2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: NeedsYouChange1 | NeedsYouChange2
-    """What `needs_you.changed` carries: one change of the list."""
+    """
+    What `needs_you.changed` carries: one change of the list.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class NewSessionParams(BaseModel):
     """
     What `run.new_session` takes: the Run whose Session it opens, the
     Session's own source and its own settings.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14338,6 +16466,8 @@ class NewSessionParams(BaseModel):
     `session.source` for this Session alone: left out, the Run's or the
     connection's applies; `null`, the Session opens fresh (ADRs 0083
     and 0092).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -14346,6 +16476,8 @@ class NotUnderstoodLimit(BaseModel):
     A Limit flagged *must understand* that a Run's engine cannot evaluate,
     as the Run stopped for it names it (ADR 0041): its scope, Usage kind,
     currency and period as the ledger holds them.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14354,7 +16486,11 @@ class NotUnderstoodLimit(BaseModel):
     currency: str | None = None
     """The currency it caps a price in, for a price Limit."""
     period: Period | None = None
-    """Its period; none for a Limit that never starts again."""
+    """
+    Its period; none for a Limit that never starts again.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     scope: LimitScope
     """The Limit's scope."""
     usage_kind: str
@@ -14362,7 +16498,11 @@ class NotUnderstoodLimit(BaseModel):
 
 
 class OperatorPolicyRead(BaseModel):
-    """The Operator policy as `config.policy_read` reads it."""
+    """
+    The Operator policy as `config.policy_read` reads it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -14388,6 +16528,8 @@ class PageExchange(BaseModel):
     """
     What `page.response` reports, and `page.wait_for_request_finished`
     answers: a request and the response it got.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14400,14 +16542,22 @@ class PageExchange(BaseModel):
 
 
 class PageField(RootModel[ValueField | ListField | RowsField]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: ValueField | ListField | RowsField
-    """One named field (ADR 0147): a value field, a list or rows."""
+    """
+    One named field (ADR 0147): a value field, a list or rows.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class PagePauseParams(BaseModel):
     """
     What `page.pause` takes: the page, why it waits, the optional `until`
     condition, and its optional `timeout`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14426,6 +16576,8 @@ class PagePauseParams(BaseModel):
     """
     The condition that ends the pause by itself; a person's "Done" or
     "Hand back" is accepted only while it holds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -14433,6 +16585,8 @@ class PageRead(BaseModel):
     """
     What `page.read` answers: each field's value by its name, and each
     value the page did not give, with why.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14454,7 +16608,11 @@ class PageRead(BaseModel):
 
 
 class PageReadParams(BaseModel):
-    """What `page.read` takes: the page and its named fields."""
+    """
+    What `page.read` takes: the page and its named fields.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -14471,6 +16629,8 @@ class PluginIndex(BaseModel):
     and 0066): no `major.minor` format version, carrying only its monotonic
     freshness `version`, signing and expiry timestamps, listed Plugins and
     revocation list.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14495,7 +16655,11 @@ class PluginIndex(BaseModel):
 
 
 class RecipeManifest(BaseModel):
-    """A Recipe's manifest (issue 1663; ADRs 0028, 0030 and 0096)."""
+    """
+    A Recipe's manifest (issue 1663; ADRs 0028, 0030 and 0096).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -14512,6 +16676,8 @@ class RecipeManifest(BaseModel):
     """
     The runtime a program entry runs on, which a step list or a
     `CrawlDeclaration` names none of.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     settings: dict[str, Any] | None = None
     """The settings it declares, each locked for its users unless exposed."""
@@ -14520,7 +16686,11 @@ class RecipeManifest(BaseModel):
 
 
 class RecipeStartParams(BaseModel):
-    """What `recipe.start` takes."""
+    """
+    What `recipe.start` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -14536,14 +16706,22 @@ class RecipeStartParams(BaseModel):
     limits: list[RunLimit] | None = None
     """The Run's own Limits, as `run.start`'s."""
     project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recipe: str
     """
     The Recipe: an installed Recipe's name, or the path to its
     manifest.
     """
     recording: Recording | None = None
-    """The Response recording the Run replays or records (ADR 0105)."""
+    """
+    The Response recording the Run replays or records (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recording_bytes: str | None = None
     """
     The Response recording's bytes in Base64, when the SDK read the file on
@@ -14632,6 +16810,8 @@ class Resync(BaseModel):
     """
     What `events.resync` gives: the current state, from which the stream
     continues.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14650,6 +16830,8 @@ class RunIndexRow(BaseModel):
     """
     One row of the Run index (ADR 0031): a Run, where its state is, its three
     axes and, while it is live, the engine that owns it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14657,9 +16839,17 @@ class RunIndexRow(BaseModel):
         arbitrary_types_allowed=True,
     )
     completeness: Completeness | None = None
-    """Its Completeness, once it ended."""
+    """
+    Its Completeness, once it ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     ended_at: PointInTime | None = None
-    """When it ended."""
+    """
+    When it ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     kind: RunKind
     """What kind of Run it is."""
     lifecycle: Lifecycle
@@ -14677,6 +16867,8 @@ class RunIndexRow(BaseModel):
     Daemon's endpoint, or an Attached engine's private endpoint. An
     engine that cannot take the Run's writer lock forwards live actions
     there.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     presence: Presence
     """Whether its state is at its location."""
@@ -14695,15 +16887,25 @@ class RunIndexRow(BaseModel):
     """
     Why it stopped, once it stopped: "Needs you" lists a Run stopped by
     storage from it (ADR 0122).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     tags: Tags
     """Its tags (ADR 0036)."""
     verdict: Verdict | None = None
-    """Its Verdict, once it ended."""
+    """
+    Its Verdict, once it ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class RunList(BaseModel):
-    """What `run.list` answers: the rows of its filter, in its order."""
+    """
+    What `run.list` answers: the rows of its filter, in its order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -14719,6 +16921,8 @@ class RunProgress(BaseModel):
     """
     A Run's progress as it is now (ADR 0102): what `run.progress` answers
     and the `run.progress` event carries.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14728,7 +16932,11 @@ class RunProgress(BaseModel):
     at: PointInTime
     """When the engine read it."""
     checkpoint_at: PointInTime | None = None
-    """When its last Checkpoint was written, once one was."""
+    """
+    When its last Checkpoint was written, once one was.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     epoch: Annotated[int, Field(ge=0)]
     """Its run epoch (ADR 0003), which a resume or a migration advances."""
     last: bool
@@ -14740,7 +16948,11 @@ class RunProgress(BaseModel):
     lifecycle: Lifecycle
     """Where the Run is."""
     message: ProgressMessage | None = None
-    """The program's own status line, once it set one."""
+    """
+    The program's own status line, once it set one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     pauses: list[HumanPause]
     """Each Human pause waiting (ADR 0092)."""
     position: Annotated[int, Field(ge=0)]
@@ -14751,23 +16963,35 @@ class RunProgress(BaseModel):
     run_id: RunId
     """The Run's ID."""
     stop_reason: StopReason | None = None
-    """Why it stopped, once it did."""
+    """
+    Why it stopped, once it did.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     storage: RunStorage | None = None
     """
     The worst storage level among the filesystems the Run writes to,
     once one is above `normal` (ADR 0122).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     warning: RunWarning | None = None
     """
     Current non-fatal warning on the Run, such as `lead_unreachable` when a
     Daemon group's Lead Daemon cannot be reached (ADR 0055).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     writer: RunWriter
     """Whether an engine works it."""
 
 
 class RunStartParams(BaseModel):
-    """What `run.start` takes."""
+    """
+    What `run.start` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -14797,13 +17021,23 @@ class RunStartParams(BaseModel):
     `run_conflict`.
     """
     project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recipe: RecipeManifest | None = None
-    """The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096)."""
+    """
+    The Recipe's manifest, when this Run runs a Recipe (ADRs 0028 and 0096).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recording: Recording | None = None
     """
     The Response recording the Run replays or records (ADR 0105): an
     input of the Run, as `plan` is.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     recording_bytes: str | None = None
     """
@@ -14835,7 +17069,11 @@ class RunStartParams(BaseModel):
 
 
 class RunStopping(BaseModel):
-    """What `run.stopping` carries."""
+    """
+    What `run.stopping` carries.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -14851,6 +17089,8 @@ class RunUsage(BaseModel):
     What a Run used, as the Usage ledger charged it, and the Limits that
     apply to it (ADRs 0041 and 0101): what `run.usage` answers and the
     report carries.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -14919,7 +17159,11 @@ class RunUsage(BaseModel):
 
 
 class ScheduleCreateParams(BaseModel):
-    """What `schedule.create` takes."""
+    """
+    What `schedule.create` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -14993,6 +17237,8 @@ class SignedBundle(BaseModel):
     """
     A signed, versioned, expiring set together with its [`SignatureBundle`]
     (ADRs 0033 and 0047).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15005,7 +17251,11 @@ class SignedBundle(BaseModel):
 
 
 class UsageListResult(BaseModel):
-    """What `usage.list` answers, and what `usage --json` prints."""
+    """
+    What `usage.list` answers, and what `usage --json` prints.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -15046,7 +17296,11 @@ class DatasetRecord(BaseModel):
 
 
 class FormatsParams(BaseModel):
-    """What `page.formats` takes: the page, and the formats it asks for."""
+    """
+    What `page.formats` takes: the page, and the formats it asks for.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -15058,7 +17312,11 @@ class FormatsParams(BaseModel):
 
 
 class PluginIndexImportParams(BaseModel):
-    """What `plugin.index_import` takes (ADR 0033, issue 919)."""
+    """
+    What `plugin.index_import` takes (ADR 0033, issue 919).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -15086,6 +17344,8 @@ class RunReport(BaseModel):
     """
     What a Run states about itself when it ends (ADR 0102). A part no area
     supplied is absent, never zero.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15098,12 +17358,18 @@ class RunReport(BaseModel):
     absent otherwise.
     """
     checkpoint: Checkpoint | None = None
-    """The last Checkpoint written of it in this engine, when one was."""
+    """
+    The last Checkpoint written of it in this engine, when one was.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     clean_up_rules: CleanUpRulesReport | None = None
     """
     The Clean-up rules version and publication date the Run held to, and
     any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
     0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     completeness: Completeness
     """Whether its results cover its scope."""
@@ -15116,13 +17382,23 @@ class RunReport(BaseModel):
     The error the call that ends it raises: the one that failed a
     `failed` Run, or a write at its end that failed, such as its Plan
     file's (ADR 0116).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     lifecycle: Lifecycle
     """Where it ended."""
     nothing_done: NothingDone | None = None
-    """Why the call that answered it did nothing, when it did nothing."""
+    """
+    Why the call that answered it did nothing, when it did nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     plan: PlanReport | None = None
-    """What it did with its Plan file (ADR 0091)."""
+    """
+    What it did with its Plan file (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     plugins: list[PluginRun] | None = None
     """Each Plugin that ran (ADRs 0016 and 0033)."""
     policy_version: str | None = None
@@ -15131,12 +17407,18 @@ class RunReport(BaseModel):
     (ADR 0031).
     """
     recording: RecordingReport | None = None
-    """What it did with the Response recording its start named (ADR 0105)."""
+    """
+    What it did with the Response recording its start named (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     redone: RedoneReport | None = None
     """
     How much work a resumed Run redid after its prior epoch stopped with
     uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
     and 0142). Absent when nothing was redone.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     run_id: RunId
     """The Run's ID."""
@@ -15148,7 +17430,11 @@ class RunReport(BaseModel):
     started_at: PointInTime
     """When it started."""
     stop_reason: StopReason | None = None
-    """Why it stopped, when it did."""
+    """
+    Why it stopped, when it did.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     uncertain_effects: list[UncertainEffect] | None = None
     """
     Each Effect it left uncertain, until a person reconciles it (ADR
@@ -15173,13 +17459,19 @@ class ClickParams(BaseModel):
     """
     What `locator.click` takes: the locator whose element it clicks, optional
     mouse button, click count, delay, and `force`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     button: MouseButton | None = None
-    """The mouse button; none for the left button."""
+    """
+    The mouse button; none for the left button.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     click_count: Annotated[int | None, Field(ge=1, le=10)] = None
     """How many clicks, one after another; none for 1. At most 10."""
     delay: Annotated[int | None, Field(ge=0)] = None
@@ -15201,13 +17493,19 @@ class DblclickParams(BaseModel):
     """
     What `locator.dblclick` takes: the locator, optional mouse button, optional
     press/release delay, and `force`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     button: MouseButton | None = None
-    """The mouse button; none for the left button."""
+    """
+    The mouse button; none for the left button.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     delay: Annotated[int | None, Field(ge=0)] = None
     """
     The milliseconds the button stays down at each click and between the
@@ -15227,6 +17525,8 @@ class DragToParams(BaseModel):
     """
     What `locator.drag_to` takes: the source locator, the drop target locator
     on the same page, and optional `force`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15248,6 +17548,8 @@ class FillParams(BaseModel):
     """
     What `locator.fill` takes: the locator whose field it fills, the
     text or Secret placeholder name, and optional `force`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15278,6 +17580,8 @@ class ForceLocatorParams(BaseModel):
     """
     What a locator action taking only `locator` and optional `force` takes
     (`tap`, `hover`, `check`, `uncheck`, `clear`, `select_text`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15306,6 +17610,8 @@ class Locator(BaseModel):
     Chromium CSS and `getBy*` also reach closed author shadow roots (never
     user-agent roots, never through XPath), so a locator unique on Firefox or
     WebKit can raise `target_not_unique` there.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15315,6 +17621,8 @@ class Locator(BaseModel):
     """
     Optional Playwright semantic constructor (`getBy*`, ADR 0085) used as
     the root of this locator instead of `selector`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     page_id: PageId
     """The page it looks on."""
@@ -15334,6 +17642,8 @@ class LocatorActionParams(BaseModel):
     """
     What `locator.focus`, `locator.blur` and
     `locator.scroll_into_view_if_needed` take: the locator alone.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15347,6 +17657,8 @@ class LocatorAriaSnapshotParams(BaseModel):
     """
     What `locator.aria_snapshot` takes: the locator and optional snapshot
     options (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15362,13 +17674,19 @@ class LocatorAriaSnapshotParams(BaseModel):
     locator: Locator
     """The locator whose matched element roots the snapshot subtree."""
     mode: AriaSnapshotMode | None = None
-    """The snapshot mode; `default` when absent."""
+    """
+    The snapshot mode; `default` when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class LocatorEvaluateAllParams(BaseModel):
     """
     What `locator.evaluate_all` takes: the locator, the function's source,
     its argument and its world.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15384,20 +17702,30 @@ class LocatorEvaluateAllParams(BaseModel):
     locator: Locator
     """The locator, whose every match the function takes first."""
     world: World | None = None
-    """Where it runs; the main world when absent."""
+    """
+    Where it runs; the main world when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class LocatorQuery(BaseModel):
     """
     A page-independent locator chain used inside composed steps (`filter.has`,
     `filter.has_not`, `and`, `or`, and nested `locator` steps; ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     by: LocatorBy | None = None
-    """Optional Playwright semantic constructor (`getBy*`, ADR 0085)."""
+    """
+    Optional Playwright semantic constructor (`getBy*`, ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     selector: str | None = None
     """A CSS selector or XPath expression; empty when `by` is set."""
     steps: list[LocatorStep] | None = None
@@ -15405,7 +17733,11 @@ class LocatorQuery(BaseModel):
 
 
 class LocatorQueryParams(BaseModel):
-    """What a non-waiting locator question takes: the locator to check once."""
+    """
+    What a non-waiting locator question takes: the locator to check once.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -15419,6 +17751,8 @@ class LocatorScrollCollectParams(BaseModel):
     What `locator.scroll_collect` takes (#807): the locator, the page
     function reading each match, its argument and world, and when the
     collection ends.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15459,23 +17793,47 @@ class LocatorScrollCollectParams(BaseModel):
     timeout still applies (ADR 0080).
     """
     world: World | None = None
-    """Where it runs; the isolated world when absent."""
+    """
+    Where it runs; the isolated world when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class LocatorStep1(BaseModel):
-    """Narrows matched elements by text, descendant locator, or visibility."""
+    """
+    Narrows matched elements by text, descendant locator, or visibility.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     has: LocatorQuery | None = None
-    """Keeps elements that contain at least one match of this sub-locator."""
+    """
+    Keeps elements that contain at least one match of this sub-locator.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     has_not: LocatorQuery | None = None
-    """Excludes elements that contain any match of this sub-locator."""
+    """
+    Excludes elements that contain any match of this sub-locator.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     has_not_text: LocatorText | None = None
-    """Excludes elements whose normalized text matches."""
+    """
+    Excludes elements whose normalized text matches.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     has_text: LocatorText | None = None
-    """Keeps elements whose normalized text matches."""
+    """
+    Keeps elements whose normalized text matches.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     kind: Literal["filter"]
     visible: bool | None = None
     """
@@ -15485,7 +17843,11 @@ class LocatorStep1(BaseModel):
 
 
 class LocatorStep2(BaseModel):
-    """Keeps only elements matched by both the current chain and `locator`."""
+    """
+    Keeps only elements matched by both the current chain and `locator`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -15499,6 +17861,8 @@ class LocatorStep3(BaseModel):
     """
     Matches elements from either the current chain or `locator`, in
     document order without duplicates.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15510,7 +17874,11 @@ class LocatorStep3(BaseModel):
 
 
 class LocatorStep7(BaseModel):
-    """Evaluates a nested locator scoped under each currently matched element."""
+    """
+    Evaluates a nested locator scoped under each currently matched element.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -15524,6 +17892,8 @@ class LocatorWaitForFunctionParams(BaseModel):
     """
     What `locator.wait_for_function` takes: the locator, the function's
     source, its argument, its world, and how often it is checked.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15553,11 +17923,19 @@ class LocatorWaitForFunctionParams(BaseModel):
     applies (ADR 0080).
     """
     world: World | None = None
-    """Where it runs; the main world when absent."""
+    """
+    Where it runs; the main world when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class LocatorWaitForParams(BaseModel):
-    """What `locator.wait_for` takes: the locator and the state of its element."""
+    """
+    What `locator.wait_for` takes: the locator and the state of its element.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -15565,7 +17943,11 @@ class LocatorWaitForParams(BaseModel):
     locator: Locator
     """The locator."""
     state: ElementState | None = None
-    """The state; `visible` when absent."""
+    """
+    The state; `visible` when absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     timeout: Annotated[int | None, Field(ge=0)] = None
     """
     How long the wait may take, in milliseconds, at least 1: absent for
@@ -15575,7 +17957,11 @@ class LocatorWaitForParams(BaseModel):
 
 
 class Metadata(BaseModel):
-    """The page's metadata, each value as the document writes it."""
+    """
+    The page's metadata, each value as the document writes it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -15619,6 +18005,8 @@ class MicrodataItem(BaseModel):
     """
     A microdata item (the HTML Standard's microdata), as its JSON
     conversion writes it, with every field given.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15641,6 +18029,8 @@ class PageFormats(BaseModel):
     none it did not, with the document's URL, its base URL and, when a
     format it asked for is read from the main content, whether the document
     has main content. Text is as the document holds it, never repaired.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15682,6 +18072,8 @@ class PressParams(BaseModel):
     """
     What `locator.press` takes: the locator whose element gets the key,
     the key, optional press/release delay, and optional `force`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15709,6 +18101,8 @@ class PressSequentiallyParams(BaseModel):
     What `locator.press_sequentially` takes: the locator, the text or Secret
     placeholder name to type character by character, optional per-key delay,
     and optional `force`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15741,6 +18135,8 @@ class SelectOptionParams(BaseModel):
     """
     What `locator.select_option` takes: the locator, the options to select,
     and optional `force`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15765,6 +18161,8 @@ class SetCheckedParams(BaseModel):
     """
     What `locator.set_checked` takes: the locator, the desired checked state,
     and optional `force`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15786,6 +18184,8 @@ class SetInputFilesParams(BaseModel):
     """
     What `locator.set_input_files` takes: the locator, the files to attach
     (empty to clear), and optional `force`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15811,6 +18211,8 @@ class WaitForCountParams(BaseModel):
     """
     What `locator.wait_for_count` takes: the locator and the count its
     matches must reach.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -15839,6 +18241,8 @@ class LocatorStep(
         | LocatorStep7
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         LocatorStep1
         | LocatorStep2
@@ -15848,12 +18252,22 @@ class LocatorStep(
         | LocatorStep6
         | LocatorStep7
     )
-    """One composition step in a locator chain (ADR 0085)."""
+    """
+    One composition step in a locator chain (ADR 0085).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class MicrodataValue(RootModel[str | MicrodataItem]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: str | MicrodataItem
-    """The value of a microdata property: text, or an item of its own."""
+    """
+    The value of a microdata property: text, or an item of its own.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 ClickParams.model_rebuild()

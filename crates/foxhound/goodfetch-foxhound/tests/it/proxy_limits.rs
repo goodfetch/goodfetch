@@ -8,10 +8,6 @@
 //! `blocked`, lowers the ceiling learned for that proxy and credential, and
 //! backs off no domain. (A `407` failing with `proxy_auth_failed` is
 //! `pool_proxies`' case.)
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -202,11 +198,11 @@ fn finished(engine: &mut Attached, params: &Value) {
 /// admits at once go through the `limited` proxy one after the other, so
 /// both succeed and the proxy taught no ceiling.
 ///
-/// Covers: story:3-82, setting:proxy.server, setting:proxy.username
+/// Covers: `story:3-82`, `setting:proxy.server`, `setting:proxy.username`
 #[rstest]
-/// Covers: setting:politeness.proxy.concurrency
+/// Covers: `setting:politeness.proxy.concurrency`
 #[case::one_at_a_time(json!({ "concurrency": 1 }))]
-/// Covers: setting:politeness.proxy.rate
+/// Covers: `setting:politeness.proxy.rate`
 #[case::one_a_second(json!({ "rate": 1 }))]
 fn limits_on_a_proxy_hold_the_hops_through_one_endpoint_and_credential(#[case] limits: Value) {
     let (key, met) = crawled(Proxy::Limited, "held", two_pages, &limits);
@@ -228,7 +224,7 @@ fn limits_on_a_proxy_hold_the_hops_through_one_endpoint_and_credential(#[case] l
 /// learned for the proxy endpoint and credential to one, and back off no
 /// domain.
 ///
-/// Covers: story:3-82, setting:proxy.server, error:proxy_unavailable
+/// Covers: `story:3-82`, `setting:proxy.server`, `error:proxy_unavailable`
 #[rstest]
 #[case::its_own_429(Proxy::Limited, two_pages, &[("failed", "proxy_unavailable"), ("succeeded", "")])]
 #[case::its_own_502(Proxy::Open, refused, &[("failed", "proxy_unavailable")])]

@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::client_conformance::FOXHOUND;
 use crate::crawl_commands::{crawl_start, settings_file, short_idle, start_home_daemon};
 
-/// Covers: story:11-198, story:11-1131, command:run.records
+/// Covers: `story:11-198`, `story:11-1131`, `command:run.records`
 #[test]
 fn attached() {
     let env = TestEnv::new();

@@ -212,7 +212,7 @@ proptest! {
     /// cuts every WARC file back to its SQLite-committed length and leaves zero
     /// torn records (ADRs 0060, 0105, 0122; spec #582, #1037).
     ///
-    /// Covers: story:6-302, setting:warc.enabled, setting:warc.compression, setting:warc.max_file_size
+    /// Covers: `story:6-302`, `setting:warc.enabled`, `setting:warc.compression`, `setting:warc.max_file_size`
     #[test]
     fn crash_vfs_resume_cuts_warc_to_committed_length_with_no_torn_records(
         seed in any::<u64>(),

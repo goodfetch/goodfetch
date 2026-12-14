@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -57,7 +52,7 @@ fn defaults() -> Limits {
     Limits::of(None)
 }
 
-/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth, setting:governor.browser.recycle_at_once
+/// Covers: `setting:governor.browser.warm_up_pages`, `setting:governor.browser.memory_growth`, `setting:governor.browser.recycle_at_once`
 #[test]
 fn default_settings_give_no_pages_limit_and_match_adr_0143() {
     let limits = Limits::of(None);
@@ -83,7 +78,7 @@ fn default_settings_give_no_pages_limit_and_match_adr_0143() {
 
 /// Zero is refused at the setting boundary for settings whose value must be at least 1.
 ///
-/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.recycle_at_once, setting:governor.browser.recycle_pages
+/// Covers: `setting:governor.browser.warm_up_pages`, `setting:governor.browser.recycle_at_once`, `setting:governor.browser.recycle_pages`
 #[test]
 fn zero_is_refused_for_count_from_one_recycle_settings() {
     for setting in [
@@ -105,7 +100,7 @@ fn zero_is_refused_for_count_from_one_recycle_settings() {
     }
 }
 
-/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth
+/// Covers: `setting:governor.browser.warm_up_pages`, `setting:governor.browser.memory_growth`
 #[test]
 fn a_browser_filling_to_its_share_is_not_recycled() {
     let limits = defaults();
@@ -131,7 +126,7 @@ fn a_browser_filling_to_its_share_is_not_recycled() {
     assert_eq!(browser.warm_up_state, WarmUp::Settled);
 }
 
-/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth
+/// Covers: `setting:governor.browser.warm_up_pages`, `setting:governor.browser.memory_growth`
 #[test]
 fn a_new_high_of_open_pages_extends_the_warm_up() {
     let limits = defaults();
@@ -176,7 +171,7 @@ fn a_new_high_of_open_pages_extends_the_warm_up() {
     assert_eq!(recycle(&browser, false, 0, &limits), None);
 }
 
-/// Covers: setting:governor.browser.memory_growth
+/// Covers: `setting:governor.browser.memory_growth`
 #[test]
 fn growth_past_memory_growth_recycles_with_memory_growth() {
     let limits = defaults();
@@ -224,7 +219,7 @@ fn memory_cap_recycles_during_the_warm_up() {
     );
 }
 
-/// Covers: setting:governor.browser.memory_growth
+/// Covers: `setting:governor.browser.memory_growth`
 #[test]
 fn unset_memory_growth_never_recycles_for_growth() {
     let limits = Limits {
@@ -243,7 +238,7 @@ fn unset_memory_growth_never_recycles_for_growth() {
     assert_eq!(recycle(&browser, false, 0, &limits), None);
 }
 
-/// Covers: setting:governor.browser.recycle_pages, setting:governor.browser.recycle_at_once
+/// Covers: `setting:governor.browser.recycle_pages`, `setting:governor.browser.recycle_at_once`
 #[test]
 fn recycle_pages_recycles_at_exactly_its_count_with_no_read() {
     let limits = Limits {
@@ -279,7 +274,7 @@ fn recycle_pages_recycles_at_exactly_its_count_with_no_read() {
     );
 }
 
-/// Covers: setting:governor.browser.warm_up_pages
+/// Covers: `setting:governor.browser.warm_up_pages`
 #[test]
 fn with_page_reuse_the_warm_up_ends_after_warm_up_pages_requests() {
     let limits = defaults();
@@ -318,7 +313,7 @@ fn with_page_reuse_the_warm_up_ends_after_warm_up_pages_requests() {
     );
 }
 
-/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth
+/// Covers: `setting:governor.browser.warm_up_pages`, `setting:governor.browser.memory_growth`
 #[test]
 fn a_browser_finishing_warm_up_between_governor_samples_is_not_recycled_against_pre_load_memory() {
     let limits = defaults();
@@ -358,7 +353,7 @@ fn a_browser_finishing_warm_up_between_governor_samples_is_not_recycled_against_
     );
 }
 
-/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth
+/// Covers: `setting:governor.browser.warm_up_pages`, `setting:governor.browser.memory_growth`
 #[test]
 fn an_early_sample_at_high_water_does_not_freeze_warm_up_before_post_warm_up_sample() {
     let limits = defaults();
@@ -393,7 +388,7 @@ fn an_early_sample_at_high_water_does_not_freeze_warm_up_before_post_warm_up_sam
     );
 }
 
-/// Covers: setting:governor.browser.warm_up_pages, setting:governor.browser.memory_growth
+/// Covers: `setting:governor.browser.warm_up_pages`, `setting:governor.browser.memory_growth`
 #[test]
 fn stale_and_in_flight_samples_do_not_seal_warm_up_early() {
     let limits = defaults();
@@ -455,7 +450,7 @@ fn stale_and_in_flight_samples_do_not_seal_warm_up_early() {
     );
 }
 
-/// Covers: setting:governor.browser.recycle_at_once
+/// Covers: `setting:governor.browser.recycle_at_once`
 #[test]
 fn a_second_browser_past_growth_waits_while_one_drains_but_not_for_memory_cap() {
     let limits = Limits {

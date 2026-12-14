@@ -75,7 +75,6 @@ describe("connect()'s environment map", { tags: ["hermetic"] }, () => {
     async ({ testEnv, processes, clientCase }) => {
       const givenHome = join(testEnv.folder, "given");
       const given = { ...scriptedEngineEnv(testEnv, "collie", SCRIPT, givenHome), [MARK]: "given" };
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env: given });
       await collie.close();
 
@@ -104,7 +103,6 @@ describe("connect()'s environment map", { tags: ["hermetic"] }, () => {
         Object.entries(refusals).map(async ([name, variable]) => {
           const home = join(testEnv.folder, name);
           const env = { ...scriptedEngineEnv(testEnv, "collie", SCRIPT, home), ...variable };
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           const error = await failure(Collie.connect({ env }));
           return { name, error, started: scriptedEngineEnvironment(home) };
         }),

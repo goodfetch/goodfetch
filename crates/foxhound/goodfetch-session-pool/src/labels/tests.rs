@@ -1,10 +1,6 @@
 //! Which pool each Label draws from (spec #579's `session_pools`, in
 //! process): each case declares Labels as `crawl.start` does and reads the
 //! pool of each and the source its Sessions open from.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 
@@ -25,7 +21,7 @@ fn declared(settings: &Value) -> BTreeMap<String, LabelDeclaration> {
     )])
 }
 
-/// Covers: story:5-136
+/// Covers: `story:5-136`
 #[rstest]
 #[case::session_source(json!({ "session": { "source": null } }), true)]
 #[case::session_pool_sources(json!({ "session": { "pool": { "sources": [{ "kind": "saved_identity", "name": "alice" }] } } }), true)]
@@ -54,7 +50,7 @@ fn a_label_that_sets_what_a_login_rests_on_gets_a_pool_of_its_own(
     assert_eq!(pool, (expected, PoolKey::Run));
 }
 
-/// Covers: story:5-136
+/// Covers: `story:5-136`
 #[rstest]
 #[case::fresh(json!(null), json!({ "own": true, "source": null }))]
 #[case::a_cdp_url(
@@ -76,7 +72,7 @@ fn a_labels_pool_opens_its_sessions_from_its_own_session_source(
     assert_eq!((own, runs.is_none()), (Some(expected), true));
 }
 
-/// Covers: story:5-136
+/// Covers: `story:5-136`
 #[test]
 fn a_labels_session_source_that_is_no_source_is_invalid() {
     let refused = LabelPools::of(&declared(
@@ -94,7 +90,7 @@ fn a_labels_session_source_that_is_no_source_is_invalid() {
 /// `setting_invalid` at layer `run`, naming the Label in the message and the
 /// registrable domain in `fix`.
 ///
-/// Covers: story:5-136, setting:session.source, error:setting_invalid
+/// Covers: `story:5-136`, `setting:session.source`, `error:setting_invalid`
 #[test]
 fn a_labels_session_source_below_its_registrable_domain_is_refused() {
     let error = LabelPools::of(&declared(&json!({
@@ -135,7 +131,7 @@ fn a_labels_session_source_below_its_registrable_domain_is_refused() {
 /// A Label's `session.source` whose `domains` are registrable domains, IP
 /// addresses, or hosts the Public Suffix List gives none opens its pool.
 ///
-/// Covers: story:5-136, setting:session.source
+/// Covers: `story:5-136`, `setting:session.source`
 #[rstest]
 #[case::registrable_domain("example.com")]
 #[case::ip_address("127.0.0.1")]
@@ -166,7 +162,7 @@ fn a_labels_session_source_with_allowed_domains_opens_its_pool(#[case] domain: &
 /// hold none, and the Run's pool is the Run's settings' to say (#2418).
 /// The Label's `settings` set it, so its origin is `settings` (ADR 0083).
 ///
-/// Covers: setting:session.source
+/// Covers: `setting:session.source`
 #[rstest]
 #[case::a_saved_identity(
     json!({ "session": { "source": { "kind": "saved_identity", "name": "shop" } } }),
@@ -194,7 +190,7 @@ fn a_labels_pool_holds_a_login_from_its_source_or_its_login_step(
     assert_eq!((own, held.1), (expected, None));
 }
 
-/// Covers: story:6-252, story:6-253, setting:session.pool.sources
+/// Covers: `story:6-252`, `story:6-253`, `setting:session.pool.sources`
 #[test]
 fn session_pool_sources_rotates_in_turn_on_both_run_and_label_pools() {
     use goodfetch_protocol::settings::session_source::SessionSource;
@@ -248,7 +244,7 @@ fn session_pool_sources_rotates_in_turn_on_both_run_and_label_pools() {
     );
 }
 
-/// Covers: story:6-252, setting:session.pool.sources, error:setting_invalid
+/// Covers: `story:6-252`, `setting:session.pool.sources`, `error:setting_invalid`
 #[test]
 fn a_labels_session_pool_sources_below_its_registrable_domain_is_refused() {
     let error = LabelPools::of(&declared(&json!({
@@ -277,7 +273,7 @@ fn a_labels_session_pool_sources_below_its_registrable_domain_is_refused() {
     );
 }
 
-/// Covers: story:6-252, story:6-254, setting:session.pool.sources, error:setting_invalid
+/// Covers: `story:6-252`, `story:6-254`, `setting:session.pool.sources`, `error:setting_invalid`
 #[test]
 fn a_labels_multi_entry_session_pool_sources_refuses_exempt_sources_and_allows_single_entry() {
     for list in [
@@ -328,7 +324,7 @@ fn a_labels_multi_entry_session_pool_sources_refuses_exempt_sources_and_allows_s
     );
 }
 
-/// Covers: story:6-254
+/// Covers: `story:6-254`
 #[test]
 fn exempt_pools_marks_profile_directory_and_borrowed_browser_pools_only() {
     use std::collections::BTreeSet;

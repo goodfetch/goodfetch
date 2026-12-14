@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::collections::BTreeMap;
 
 use goodfetch_protocol::catalog::Product;
@@ -81,7 +76,7 @@ proptest! {
     /// for a model nor an Exposed Daemon's Client gave it; every other
     /// source, the Plugin's own defaults included, is checked as a page's.
     ///
-    /// Covers: story:7-57
+    /// Covers: `story:7-57`
     #[test]
     fn only_a_configuration_layer_makes_a_plugins_endpoint(
         layer in proptest::option::of(proptest::sample::select(SettingsLayer::ALL.to_vec())),
@@ -107,7 +102,7 @@ proptest! {
     /// those of a URL its configured settings hold; its path and query do
     /// not matter.
     ///
-    /// Covers: story:7-57, story:7-58
+    /// Covers: `story:7-57`, `story:7-58`
     #[test]
     fn a_destination_is_an_endpoint_only_at_a_configured_origin(
         scheme in proptest::sample::select(vec!["http", "https"]),
@@ -131,7 +126,7 @@ proptest! {
 /// them; text that is no such URL names none, and settings a run gave name
 /// none at all.
 ///
-/// Covers: story:7-57, story:7-58
+/// Covers: `story:7-57`, `story:7-58`
 #[rstest]
 #[case::at_the_top("https://api.example.com:8443/other", true)]
 #[case::at_depth("http://127.0.0.1:8080/", true)]
@@ -163,7 +158,7 @@ fn the_endpoints_are_the_origins_of_the_urls_a_configuration_layer_set(
 /// refusal names no setting, since the run's private ranges never reach a
 /// Plugin.
 ///
-/// Covers: story:7-57, story:7-58
+/// Covers: `story:7-57`, `story:7-58`
 #[rstest]
 #[case::connect("CONNECT", "https://example.com/", &[], "plugin_call_back_refused")]
 #[case::an_effect("POST", "https://example.com/", &[], "plugin_call_back_refused")]
@@ -224,7 +219,7 @@ proptest! {
     /// however few run; one naming an awaited call is admitted exactly
     /// while fewer than [`CALL_BACKS`] run.
     ///
-    /// Covers: story:7-53
+    /// Covers: `story:7-53`
     #[test]
     fn a_call_back_is_admitted_only_inside_a_call_and_under_the_most_at_once(
         awaited in proptest::collection::btree_set(0..8_i64, 0..4),
@@ -242,7 +237,7 @@ proptest! {
     }
 }
 
-/// Covers: story:7-53
+/// Covers: `story:7-53`
 #[rstest]
 #[case::inside_its_call(&[1, 2], 0, 2, true)]
 #[case::the_last_one_allowed(&[1], CALL_BACKS - 1, 1, true)]
@@ -264,7 +259,7 @@ fn a_call_back_is_admitted_inside_the_call_it_names(
     assert_eq!(decision.is_ok(), admitted, "{decision:?}");
 }
 
-/// Covers: story:7-111
+/// Covers: `story:7-111`
 #[test]
 fn direct_destination_extraction_finds_urls_and_broker_hosts_and_skips_secret_fields() {
     let values = serde_json::from_value(json!({
@@ -318,7 +313,7 @@ fn direct_destination_extraction_finds_urls_and_broker_hosts_and_skips_secret_fi
     );
 }
 
-/// Covers: story:7-111, error:egress_refused
+/// Covers: `story:7-111`, `error:egress_refused`
 #[rstest]
 #[case::cloud_metadata_http("http://169.254.169.254/latest/meta-data")]
 #[case::cloud_metadata_postgres("postgres://user:pass@169.254.169.254:5432/db")]

@@ -162,7 +162,7 @@ fn finish(engine: &mut Attached, run_id: &str) -> Value {
 /// waiting meanwhile, is woken through its wake endpoint once that ends.
 /// Each crawl's progress says when its request waits for the site.
 ///
-/// Covers: story:3-80, story:3-81, setting:politeness.domain.concurrency, operation:crawl.start, format:politeness-file
+/// Covers: `story:3-80`, `story:3-81`, `setting:politeness.domain.concurrency`, `operation:crawl.start`, `format:politeness-file`
 #[test]
 fn two_engines_crawling_one_site_never_have_more_in_flight_on_it_than_its_cap() {
     let env = TestEnv::new();
@@ -229,7 +229,7 @@ fn two_engines_crawling_one_site_never_have_more_in_flight_on_it_than_its_cap() 
 /// fetch no robots.txt, whose request would start the hour before the
 /// first page's.
 ///
-/// Covers: story:3-80, setting:politeness.domain.delay, setting:politeness.delegation, format:politeness-file
+/// Covers: `story:3-80`, `setting:politeness.domain.delay`, `setting:politeness.delegation`, `format:politeness-file`
 #[test]
 fn two_engines_crawling_one_site_keep_its_delay_together() {
     let env = TestEnv::new();
@@ -273,7 +273,7 @@ fn two_engines_crawling_one_site_keep_its_delay_together() {
 /// first's three others are in flight, which the cap of four would let it
 /// pass; it is sent once they ended.
 ///
-/// Covers: story:3-80, setting:politeness.domain.concurrency, setting:politeness.backoff.initial, setting:politeness.delegation, format:politeness-file
+/// Covers: `story:3-80`, `setting:politeness.domain.concurrency`, `setting:politeness.backoff.initial`, `setting:politeness.delegation`, `format:politeness-file`
 #[test]
 fn two_engines_crawling_one_site_keep_its_429_halving_together() {
     let env = TestEnv::new();
@@ -335,7 +335,7 @@ fn two_engines_crawling_one_site_keep_its_429_halving_together() {
 /// sends its request while another engine's crawl of the site holds the
 /// site's one slot, and its result lists the setting.
 ///
-/// Covers: story:3-85, setting:politeness.sharing
+/// Covers: `story:3-85`, `setting:politeness.sharing`
 #[test]
 fn a_crawl_that_shares_no_politeness_goes_beside_another_and_is_marked_in_its_result() {
     let env = TestEnv::new();
@@ -384,7 +384,7 @@ fn a_crawl_that_shares_no_politeness_goes_beside_another_and_is_marked_in_its_re
 /// An engine killed with a request in flight never gives its Permit back:
 /// another engine reclaims it, since the dead Run's writer lock is free.
 ///
-/// Covers: story:3-80, setting:politeness.domain.concurrency
+/// Covers: `story:3-80`, `setting:politeness.domain.concurrency`
 #[test]
 fn the_permit_of_an_engine_killed_mid_request_is_reclaimed() {
     let env = TestEnv::new();

@@ -1,10 +1,6 @@
 //! Browser-tier adaptive-delay pacing integration test on Foxhound's executable
 //! against the Proving ground (`[profile.browser]`, split from `pacing.rs` so
 //! this multi-step browser-tier crawl stays out of T2 `hermetic`).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_support::ProvingGround;
 use serde_json::json;
@@ -17,7 +13,7 @@ use crate::robots_txt::arrivals;
 /// `politeness.domain.delay` and `politeness.backoff.max`, judged on the
 /// Proving ground's article arrivals (#1621).
 ///
-/// Covers: story:6-247, setting:politeness.domain.adaptive_delay, setting:politeness.backoff.max, setting:fetch.tier
+/// Covers: `story:6-247`, `setting:politeness.domain.adaptive_delay`, `setting:politeness.backoff.max`, `setting:fetch.tier`
 #[test]
 fn a_browser_tier_crawl_lengthens_its_gaps_under_the_adaptive_delay() {
     let env = home();

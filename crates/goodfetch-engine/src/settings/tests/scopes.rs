@@ -32,7 +32,7 @@ fn refused(value: Value, scope: SettingScope) -> Option<(&'static str, String, S
     }
 }
 
-/// Covers: story:11-70, setting:timeout.run, error:setting_not_applicable
+/// Covers: `story:11-70`, `setting:timeout.run`, `error:setting_not_applicable`
 #[test]
 fn a_runs_own_timeout_run_is_refused_and_named_on_the_connection() {
     let at_run = refused(json!({ "timeout": { "run": 60_000 } }), SettingScope::Run);
@@ -53,7 +53,7 @@ fn a_runs_own_timeout_run_is_refused_and_named_on_the_connection() {
 /// `settings` is refused, its fix naming `connect()`, where alone it takes
 /// effect.
 ///
-/// Covers: story:11-70, setting:connection.max_pending_calls, setting:connection.max_queued_write_bytes, setting:connection.max_listener_queue, error:setting_not_applicable
+/// Covers: `story:11-70`, `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `setting:connection.max_listener_queue`, `error:setting_not_applicable`
 #[rstest]
 fn a_clients_own_bound_is_refused_beneath_the_connection(
     #[values("max_pending_calls", "max_queued_write_bytes", "max_listener_queue")] bound: &str,
@@ -70,7 +70,7 @@ fn a_clients_own_bound_is_refused_beneath_the_connection(
 
 /// The Connection's own `settings` take a Client's own bound.
 ///
-/// Covers: setting:connection.max_pending_calls, setting:connection.max_queued_write_bytes, setting:connection.max_listener_queue
+/// Covers: `setting:connection.max_pending_calls`, `setting:connection.max_queued_write_bytes`, `setting:connection.max_listener_queue`
 #[rstest]
 fn a_clients_own_bound_is_taken_by_the_connection(
     #[values("max_pending_calls", "max_queued_write_bytes", "max_listener_queue")] bound: &str,
@@ -87,7 +87,7 @@ fn a_clients_own_bound_is_taken_by_the_connection(
 /// A key no program's code sets passes the scope check, for the resolver
 /// to refuse naming the layer and the file that set it.
 ///
-/// Covers: story:11-70
+/// Covers: `story:11-70`
 #[rstest]
 #[case::connection(SettingScope::Connection)]
 #[case::run(SettingScope::Run)]
@@ -98,7 +98,7 @@ fn a_key_only_configuration_sets_is_left_to_the_resolver(#[case] scope: SettingS
     );
 }
 
-/// Covers: story:11-70
+/// Covers: `story:11-70`
 #[rstest]
 #[case::connection(SettingScope::Connection)]
 #[case::run(SettingScope::Run)]
@@ -116,7 +116,7 @@ fn a_key_the_scope_takes_passes(#[case] scope: SettingScope) {
 /// its `null` clears and its value sets, and a value that is a table is
 /// replaced whole, never merged field by field.
 ///
-/// Covers: story:11-72
+/// Covers: `story:11-72`
 #[test]
 fn a_run_takes_its_connections_values_beneath_its_own() {
     let connection = map(json!({
@@ -144,7 +144,7 @@ fn a_run_takes_its_connections_values_beneath_its_own() {
 /// A crawl's Sinks are its Run's, set on the Run or its connection: a
 /// Label, which only carries a site's identity (ADR 0093), refuses them.
 ///
-/// Covers: setting:sinks, error:setting_not_applicable
+/// Covers: `setting:sinks`, `error:setting_not_applicable`
 #[test]
 fn a_label_refuses_the_sinks_a_run_and_its_connection_take() {
     let sinks = || {
@@ -171,7 +171,7 @@ fn a_label_refuses_the_sinks_a_run_and_its_connection_take() {
     );
 }
 
-/// Covers: story:11-72
+/// Covers: `story:11-72`
 #[test]
 fn a_run_on_a_connection_without_settings_keeps_its_own_as_given() {
     let run = map(json!({ "timeout": { "navigation": 1_000 } }));

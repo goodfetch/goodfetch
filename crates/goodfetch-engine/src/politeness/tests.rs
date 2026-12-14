@@ -204,7 +204,7 @@ fn run<T>(test: impl AsyncFnOnce(&TaskOwner) -> T) -> T {
 /// answers that switch busy at once, where a Run starting beside another
 /// on a new home failed `database is locked`.
 ///
-/// Covers: story:3-80
+/// Covers: `story:3-80`
 #[test]
 fn an_engine_opening_the_new_file_beside_another_engines_write_takes_its_permit() {
     let env = TestEnv::new();
@@ -232,7 +232,7 @@ fn an_engine_opening_the_new_file_beside_another_engines_write_takes_its_permit(
     assert_eq!(taken, Ok(true));
 }
 
-/// Covers: story:3-80, story:3-81
+/// Covers: `story:3-80`, `story:3-81`
 #[test]
 fn a_run_admits_only_while_the_combined_count_under_its_key_is_below_its_own_cap() {
     let env = TestEnv::new();
@@ -274,7 +274,7 @@ fn a_run_admits_only_while_the_combined_count_under_its_key_is_below_its_own_cap
 /// failures say so, which stop the Runs taking its Permits, it holds no
 /// Permit for it, and `PRAGMA integrity_check` passes (ADR 0122).
 ///
-/// Covers: row:RT-03
+/// Covers: `row:RT-03`
 #[test]
 fn a_take_that_meets_a_full_disk_is_rolled_back_and_reported_as_a_storage_failure() {
     let env = TestEnv::new();
@@ -375,7 +375,7 @@ fn a_politeness_file_opened_under_inline_blocking_takes_no_thread_of_the_runtime
     );
 }
 
-/// Covers: story:3-80
+/// Covers: `story:3-80`
 #[test]
 fn a_permit_given_back_wakes_the_waiter_whose_turn_it_is_through_its_wake_endpoint() {
     let env = TestEnv::new();
@@ -417,7 +417,7 @@ fn a_permit_given_back_wakes_the_waiter_whose_turn_it_is_through_its_wake_endpoi
     );
 }
 
-/// Covers: story:5-90, setting:politeness.sharing
+/// Covers: `story:5-90`, `setting:politeness.sharing`
 #[test]
 fn a_permit_given_back_to_a_runs_own_politeness_wakes_its_waiter_within_the_engine() {
     let env = TestEnv::new();
@@ -450,7 +450,7 @@ fn a_permit_given_back_to_a_runs_own_politeness_wakes_its_waiter_within_the_engi
 /// a sent request, and any take on the file, reserve nothing, their sends
 /// asking the store.
 ///
-/// Covers: story:5-90, setting:politeness.sharing
+/// Covers: `story:5-90`, `setting:politeness.sharing`
 #[test]
 fn only_a_take_in_turn_on_a_runs_own_politeness_reserves_its_send() {
     let env = TestEnv::new();
@@ -487,7 +487,7 @@ fn only_a_take_in_turn_on_a_runs_own_politeness_reserves_its_send() {
 /// holder, not the later waiter, in the file and in memory alike, as a
 /// grant followed by a refused take did (ADR 0053's turns, #1899).
 ///
-/// Covers: story:3-81
+/// Covers: `story:3-81`
 #[test]
 fn a_grant_that_keeps_its_turn_is_woken_ahead_of_a_later_waiter() {
     let env = TestEnv::new();
@@ -530,7 +530,7 @@ fn a_grant_that_keeps_its_turn_is_woken_ahead_of_a_later_waiter() {
     );
 }
 
-/// Covers: story:3-81
+/// Covers: `story:3-81`
 #[test]
 fn a_woken_waiter_its_own_cap_still_refuses_passes_the_wake_to_the_next() {
     let env = TestEnv::new();
@@ -588,7 +588,7 @@ fn a_woken_waiter_its_own_cap_still_refuses_passes_the_wake_to_the_next() {
 /// The run that gave a Permit back cannot take it again ahead of the
 /// waiter it woke: the waiter's turn comes first.
 ///
-/// Covers: story:3-80
+/// Covers: `story:3-80`
 #[test]
 fn the_room_a_permit_given_back_frees_is_kept_for_the_waiter_it_woke() {
     let env = TestEnv::new();
@@ -629,7 +629,7 @@ fn the_room_a_permit_given_back_frees_is_kept_for_the_waiter_it_woke() {
     assert_eq!((again, waiter), (Taken::Wait(None), true));
 }
 
-/// Covers: story:3-80
+/// Covers: `story:3-80`
 #[test]
 fn the_waiters_of_an_engine_that_ended_lose_their_turn_to_the_next() {
     let env = TestEnv::new();
@@ -668,7 +668,7 @@ fn the_waiters_of_an_engine_that_ended_lose_their_turn_to_the_next() {
     assert_eq!(woken, "next@shop.test");
 }
 
-/// Covers: story:3-80
+/// Covers: `story:3-80`
 #[test]
 fn the_permits_of_a_run_that_is_gone_are_reclaimed() {
     let env = TestEnv::new();
@@ -703,7 +703,7 @@ fn the_permits_of_a_run_that_is_gone_are_reclaimed() {
     assert_eq!((behind_live, behind_gone), (Taken::Wait(None), true));
 }
 
-/// Covers: story:3-95
+/// Covers: `story:3-95`
 #[test]
 fn the_file_records_its_format_and_refuses_another_major() {
     let env = TestEnv::new();
@@ -752,7 +752,7 @@ fn the_file_records_its_format_and_refuses_another_major() {
 /// fails with `Storage`, and the file's storage failures say so, as a full
 /// disk's (ADR 0122).
 ///
-/// Covers: row:RT-03
+/// Covers: `row:RT-03`
 #[test]
 fn a_take_whose_read_meets_a_damaged_disk_is_reported_as_a_storage_failure() {
     let env = TestEnv::new();
@@ -786,7 +786,7 @@ fn a_take_whose_read_meets_a_damaged_disk_is_reported_as_a_storage_failure() {
 /// one-way note frees the key's cap of one for the take after it, with no
 /// task between them (#2171).
 ///
-/// Covers: story:5-90, setting:politeness.sharing
+/// Covers: `story:5-90`, `setting:politeness.sharing`
 #[test]
 fn a_runs_own_politeness_runs_its_handles_notes_before_its_holders_next_take() {
     let env = TestEnv::new();
@@ -810,7 +810,7 @@ fn a_runs_own_politeness_runs_its_handles_notes_before_its_holders_next_take() {
 /// as it serves them; once it is gone, a handle's take fails closed rather
 /// than waiting for an answer (#2171).
 ///
-/// Covers: story:5-90, setting:politeness.sharing
+/// Covers: `story:5-90`, `setting:politeness.sharing`
 #[test]
 fn a_runs_own_politeness_answers_its_handles_while_served_and_fails_closed_once_gone() {
     let env = TestEnv::new();
@@ -842,7 +842,7 @@ fn a_runs_own_politeness_answers_its_handles_while_served_and_fails_closed_once_
 /// one-way note, a second copy's take and a read its caller counts apart
 /// count none, and nothing counts there on the file.
 ///
-/// Covers: story:5-90, setting:politeness.sharing
+/// Covers: `story:5-90`, `setting:politeness.sharing`
 #[test]
 fn only_an_answered_message_to_a_runs_own_politeness_counts_a_read_round_trip() {
     let env = TestEnv::new();
@@ -1144,7 +1144,7 @@ fn kept_start(env: &TestEnv, key: &str) -> Option<i64> {
 /// transaction per Permit; its state reaches the file as its Run stops and
 /// gives the Delegation back (ADR 0142).
 ///
-/// Covers: setting:politeness.delegation
+/// Covers: `setting:politeness.delegation`
 #[test]
 fn a_delegating_run_takes_its_permits_with_no_transaction_per_permit() {
     let env = TestEnv::new();
@@ -1171,7 +1171,7 @@ fn a_delegating_run_takes_its_permits_with_no_transaction_per_permit() {
 /// false` takes and gives back each Permit in a transaction of the file,
 /// and takes no Delegation.
 ///
-/// Covers: setting:politeness.delegation
+/// Covers: `setting:politeness.delegation`
 #[test]
 fn a_run_at_delegation_false_takes_each_permit_in_a_transaction_of_the_file() {
     let env = TestEnv::new();
@@ -1202,7 +1202,7 @@ fn a_run_at_delegation_false_takes_each_permit_in_a_transaction_of_the_file() {
 /// flight holds the other at the cap, and its give back wakes the other
 /// within the engine, with no transaction.
 ///
-/// Covers: setting:politeness.delegation
+/// Covers: `setting:politeness.delegation`
 #[test]
 fn two_runs_of_one_engine_keep_a_delegated_keys_cap_together() {
     let env = TestEnv::new();
@@ -1249,7 +1249,7 @@ fn two_runs_of_one_engine_keep_a_delegated_keys_cap_together() {
 /// Two Runs of one engine share its Delegation's delay too: the second
 /// Run's take waits out the delay counted from the first Run's start.
 ///
-/// Covers: setting:politeness.delegation
+/// Covers: `setting:politeness.delegation`
 #[test]
 fn two_runs_of_one_engine_keep_a_delegated_keys_delay_together() {
     let env = TestEnv::new();
@@ -1288,7 +1288,7 @@ fn two_runs_of_one_engine_keep_a_delegated_keys_delay_together() {
 /// in turn; one whose holder is gone reclaims it, and the key's delay
 /// counts from the reclaim, as the gone Run may have sent a request then.
 ///
-/// Covers: setting:politeness.delegation
+/// Covers: `setting:politeness.delegation`
 #[test]
 fn a_gone_holders_delegation_is_reclaimed_with_the_keys_delay_from_the_reclaim() {
     let env = TestEnv::new();
@@ -1331,7 +1331,7 @@ fn a_gone_holders_delegation_is_reclaimed_with_the_keys_delay_from_the_reclaim()
 /// wakes the waiter, whose retake still finds the cap held; the holder's
 /// give back, now in the file, wakes it again and its take is granted.
 ///
-/// Covers: setting:politeness.delegation
+/// Covers: `setting:politeness.delegation`
 #[test]
 fn another_engines_take_recalls_the_delegation_with_its_permits_in_flight() {
     let env = TestEnv::new();
@@ -1391,7 +1391,7 @@ fn another_engines_take_recalls_the_delegation_with_its_permits_in_flight() {
 /// keeps its turn ahead of the engine that recalled it: the holder's give
 /// back wakes it, and its take is granted while the recaller still waits.
 ///
-/// Covers: setting:politeness.delegation
+/// Covers: `setting:politeness.delegation`
 #[test]
 fn a_recalled_delegations_waiters_keep_their_turn_ahead_of_the_recaller() {
     let env = TestEnv::new();
@@ -1462,7 +1462,7 @@ fn a_recalled_delegations_waiters_keep_their_turn_ahead_of_the_recaller() {
 /// reclaims the Delegation of the Run that ended, the key's delay
 /// counted from the reclaim, rather than waiting for its own deadline.
 ///
-/// Covers: setting:politeness.delegation
+/// Covers: `setting:politeness.delegation`
 #[test]
 fn a_recall_to_a_holder_that_is_gone_falls_back_to_the_dead_holder_reclaim() {
     let env = TestEnv::new();
@@ -1513,7 +1513,7 @@ fn a_recall_to_a_holder_that_is_gone_falls_back_to_the_dead_holder_reclaim() {
 /// The takes of many keys that reach the engine together take their
 /// Delegations together: one transaction for the group.
 ///
-/// Covers: setting:politeness.delegation
+/// Covers: `setting:politeness.delegation`
 #[test]
 fn takes_of_many_keys_take_their_delegations_in_shared_transactions() {
     let env = TestEnv::new();

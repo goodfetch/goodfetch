@@ -57,7 +57,6 @@ async function playCookiesAndStorage(
   const collie = await open(logger);
   const run = await collie.start();
   const session = await run.newSession({ source: null });
-  // oxlint-disable-next-line no-restricted-properties -- testing Session.addCookies itself (ADR 0092; issue 1317).
   await session.addCookies([
     {
       name: "session_tok",
@@ -103,7 +102,6 @@ async function playCookiesAndStorage(
     },
   });
   const domainRefused = await failure(
-    // oxlint-disable-next-line no-restricted-properties -- testing Session.addCookies domain refusal itself (ADR 0092; issue 1317).
     bound.addCookies([
       {
         name: "foreign",
@@ -174,11 +172,7 @@ describe("Cookies and page storage (SDK-only)", { tags: ["hermetic"] }, () => {
         "collie",
         "run/cookies-and-page-storage-sdk-only.json",
       );
-      await playCookiesAndStorage(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
-        (logger) => Collie.connect({ env, logger }),
-        clientCase,
-      );
+      await playCookiesAndStorage((logger) => Collie.connect({ env, logger }), clientCase);
     },
   );
 
@@ -193,7 +187,6 @@ describe("Cookies and page storage (SDK-only)", { tags: ["hermetic"] }, () => {
         "socket",
       );
       await playCookiesAndStorage(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         (logger) => Collie.connect({ engine: "daemon", env: testEnv.env, logger }),
         clientCase,
       );
@@ -243,14 +236,12 @@ describe("Cookies and page storage on Proving ground", { tags: ["browser"] }, ()
       writeFileSync(join(profileDir, "Last Version"), "135.0.0.0");
 
       try {
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         await using collie = await Collie.connect({ env });
         const run = await collie.start();
         const session = await run.newSession({ source: null });
         const page = await session.newPage();
         await page.goto(storageUrl);
 
-        // oxlint-disable-next-line no-restricted-properties -- testing Session.addCookies itself on Proving ground (ADR 0092; issue 1317).
         await session.addCookies([
           {
             name: "ts_session_tok",
@@ -318,7 +309,6 @@ describe("Cookies and page storage on Proving ground", { tags: ["browser"] }, ()
           },
         });
         const refused = await failure(
-          // oxlint-disable-next-line no-restricted-properties -- testing Session.addCookies domain refusal on Proving ground (ADR 0092; issue 1317).
           bound.addCookies([{ name: "bad", value: "1", domain: "other.test", path: "/" }]),
         );
         expect(refused).toBeInstanceOf(DomainNotAllowedError);

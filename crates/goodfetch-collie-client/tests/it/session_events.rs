@@ -12,10 +12,6 @@
 //! `listener_events_lost` once it handed those it held, while the others go
 //! on. Rust has no handler callbacks, so `listener_failed` has no Rust
 //! form.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_collie_client::transport::{AttachedEngine, Endpoint, Network};
 use goodfetch_collie_client::{
@@ -88,7 +84,7 @@ fn expected() -> Read {
     )
 }
 
-/// Covers: story:11-61, story:11-62, story:11-63
+/// Covers: `story:11-61`, `story:11-62`, `story:11-63`
 #[test]
 fn a_sessions_streams_share_one_subscription_and_each_hands_its_own_sessions_pages() {
     let env = TestEnv::new();
@@ -142,7 +138,7 @@ fn a_sessions_streams_share_one_subscription_and_each_hands_its_own_sessions_pag
 
 /// The same script through `blocking`: each Session's `events` iterates
 /// its own pages, each a working blocking page.
-/// Covers: story:11-61, story:11-62, story:11-63
+/// Covers: `story:11-61`, `story:11-62`, `story:11-63`
 #[test]
 fn a_sessions_events_iterate_its_own_pages_through_blocking() {
     let env = TestEnv::new();
@@ -203,7 +199,7 @@ fn a_sessions_events_iterate_its_own_pages_through_blocking() {
 /// publishes only once 16 credits came back, reaches its own stream while
 /// the first is still unread. Read at last, the first hands the two pages it
 /// held, then ends with `listener_events_lost` naming the fourteen it lost.
-/// Covers: story:11-63, error:listener_events_lost, setting:connection.max_listener_queue
+/// Covers: `story:11-63`, `error:listener_events_lost`, `setting:connection.max_listener_queue`
 #[test]
 fn an_unread_session_stream_loses_only_its_own_events_past_its_listener_queue() {
     let env = TestEnv::new();
@@ -268,7 +264,7 @@ fn an_unread_session_stream_loses_only_its_own_events_past_its_listener_queue() 
 /// Client granted the credits of the first Session's sixteen pages, and the
 /// second Session's stream, which lost nothing, ends with that failure. The
 /// first hands the two pages it held, then names the fourteen it lost.
-/// Covers: error:listener_events_lost
+/// Covers: `error:listener_events_lost`
 #[test]
 fn a_stream_that_lost_events_names_them_when_its_subscription_ends() {
     let env = TestEnv::new();
@@ -336,7 +332,7 @@ fn a_stream_that_lost_events_names_them_when_its_subscription_ends() {
     );
 }
 
-/// Covers: setting:connection.max_listener_queue
+/// Covers: `setting:connection.max_listener_queue`
 #[test]
 fn max_listener_queue_zero_is_refused_with_setting_invalid() {
     use goodfetch_protocol::settings::SettingInvalidDetails;

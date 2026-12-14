@@ -163,7 +163,7 @@ where
 /// answer. The next call on the Connection is answered as ever, and the
 /// ops endpoint counts one panic that ended a call.
 ///
-/// Covers: error:engine_panicked
+/// Covers: `error:engine_panicked`
 #[test]
 fn a_call_whose_handler_panics_is_answered_engine_panicked_and_its_connection_goes_on() {
     let ((answered, next), reports, series) = panicked(|mut client: Client| async move {

@@ -10,10 +10,6 @@
     clippy::disallowed_types,
     reason = "a test gate's record, written and read in one step each, never across an `.await`"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -210,7 +206,7 @@ fn failed(stop: Result<Fetched, Stop>) -> goodfetch_engine::CallError {
     }
 }
 
-/// Covers: story:5-124, setting:fetch.redirect.max, error:too_many_redirects
+/// Covers: `story:5-124`, `setting:fetch.redirect.max`, `error:too_many_redirects`
 #[rstest]
 #[case::one(1)]
 #[case::five(5)]
@@ -245,7 +241,7 @@ fn a_redirect_loop_costs_the_site_exactly_its_count_and_one_more_requests(#[case
     assert_eq!(*gate.released.lock().unwrap(), max as usize);
 }
 
-/// Covers: story:5-124, setting:fetch.redirect.max
+/// Covers: `story:5-124`, `setting:fetch.redirect.max`
 #[test]
 fn a_chain_of_nineteen_redirects_reaches_its_document_each_hop_through_the_gate() {
     let env = TestEnv::new();
@@ -279,7 +275,7 @@ fn a_chain_of_nineteen_redirects_reaches_its_document_each_hop_through_the_gate(
 /// it held back (ADR 0086), and only the request's own send takes a token
 /// of a rated run's sends.
 ///
-/// Covers: story:5-124
+/// Covers: `story:5-124`
 #[test]
 fn each_hop_is_told_to_the_gate_as_it_is_sent() {
     let env = TestEnv::new();
@@ -310,7 +306,7 @@ fn each_hop_is_told_to_the_gate_as_it_is_sent() {
 /// `pacing` host held its answer as long as its `Server-Timing` names, and
 /// the latency is no shorter.
 ///
-/// Covers: story:6-247
+/// Covers: `story:6-247`
 #[test]
 fn each_hops_latency_is_told_to_the_gate_once_its_answer_arrived() {
     let env = TestEnv::new();
@@ -336,7 +332,7 @@ fn each_hops_latency_is_told_to_the_gate_once_its_answer_arrived() {
     );
 }
 
-/// Covers: story:5-124
+/// Covers: `story:5-124`
 #[rstest]
 #[case::a_301_turns_a_post_into_a_get("/redirect/301", "POST", "GET", false)]
 #[case::a_302_turns_a_post_into_a_get("/redirect/302", "POST", "GET", false)]
@@ -376,7 +372,7 @@ fn the_site_gets_each_redirects_method_and_body_as_fetch_sends_them(
     );
 }
 
-/// Covers: story:5-124
+/// Covers: `story:5-124`
 #[rstest]
 #[case::to_another_origin("/redirect/cross-origin", HTTP1_HOST, false)]
 #[case::on_its_own_origin("/redirect/302", HOST, true)]
@@ -400,7 +396,7 @@ fn authorization_is_absent_once_the_chain_reaches_another_origin(
     assert_eq!(header(&target[0], "authorization").is_some(), kept);
 }
 
-/// Covers: story:5-124, error:response_not_ok
+/// Covers: `story:5-124`, `error:response_not_ok`
 #[rstest]
 #[case::a_300("/redirect/300")]
 #[case::a_redirect_with_no_location("/redirect/no-location")]
@@ -436,7 +432,7 @@ fn any_other_3xx_fails_at_once_with_response_not_ok(#[case] path: &str) {
     assert!(gate.admitted.lock().unwrap().is_empty());
 }
 
-/// Covers: story:5-124, setting:crawl.handle_statuses
+/// Covers: `story:5-124`, `setting:crawl.handle_statuses`
 #[test]
 fn a_redirect_status_the_crawl_handles_is_its_document_unfollowed() {
     let env = TestEnv::new();
@@ -459,7 +455,7 @@ fn a_redirect_status_the_crawl_handles_is_its_document_unfollowed() {
     assert_eq!(requests_for(&proving_ground, HOST, "/target").len(), 0);
 }
 
-/// Covers: story:5-124, setting:politeness.retry_after.max
+/// Covers: `story:5-124`, `setting:politeness.retry_after.max`
 #[test]
 fn a_redirects_retry_after_delays_its_next_hop() {
     let env = TestEnv::new();
@@ -490,7 +486,7 @@ fn a_redirects_retry_after_delays_its_next_hop() {
     assert!(gap >= 1_500_000, "the next hop came {gap} µs after the 302");
 }
 
-/// Covers: story:5-124, setting:politeness.retry_after.max, error:response_unavailable
+/// Covers: `story:5-124`, `setting:politeness.retry_after.max`, `error:response_unavailable`
 #[test]
 fn a_redirects_retry_after_past_the_crawls_bound_fails_with_its_status() {
     let env = TestEnv::new();
@@ -518,7 +514,7 @@ fn a_redirects_retry_after_past_the_crawls_bound_fails_with_its_status() {
     assert!(gate.waits.lock().unwrap().is_empty());
 }
 
-/// Covers: story:5-125, setting:fetch.refresh.max_delay
+/// Covers: `story:5-125`, `setting:fetch.refresh.max_delay`
 #[rstest]
 #[case::a_refresh_header("/refresh/header", Some(100), true)]
 #[case::an_instant_meta("/refresh/meta/0", Some(100), true)]
@@ -570,7 +566,7 @@ fn a_refresh_stub_within_the_crawls_delay_is_one_more_hop_through_the_gate(
 /// carried a request; a hop on the request's own host, through its
 /// mapped name, reaches its target (the positive control).
 ///
-/// Covers: story:4-103
+/// Covers: `story:4-103`
 #[rstest]
 fn a_hop_to_a_private_address_ends_skipped_with_domain_policy_and_never_connects(
     #[values(Stack::Reqwest, Stack::Wreq)] stack: Stack,
@@ -623,7 +619,7 @@ fn a_hop_to_a_private_address_ends_skipped_with_domain_policy_and_never_connects
     );
 }
 
-/// Covers: story:5-124
+/// Covers: `story:5-124`
 #[test]
 fn a_hop_the_gate_skips_is_never_sent() {
     let env = TestEnv::new();
@@ -662,7 +658,7 @@ fn a_hop_the_gate_skips_is_never_sent() {
 /// chain ends failed with the gate's error, its permit given back, and the
 /// site never sees the request.
 ///
-/// Covers: story:5-124
+/// Covers: `story:5-124`
 #[test]
 fn a_hop_whose_send_the_gate_cannot_record_is_never_sent() {
     let env = TestEnv::new();
@@ -696,7 +692,7 @@ fn a_hop_whose_send_the_gate_cannot_record_is_never_sent() {
 /// arrived, never answered as its own (ADR 0120); a chain with no redirect
 /// records nothing.
 ///
-/// Covers: story:6-220
+/// Covers: `story:6-220`
 #[test]
 fn a_chain_ending_on_a_key_another_request_reached_first_ends_skipped_duplicate() {
     let env = TestEnv::new();
@@ -745,7 +741,7 @@ fn a_chain_ending_on_a_key_another_request_reached_first_ends_skipped_duplicate(
 /// ends `skipped` with `domain_policy`, the policy's refusal, as a later
 /// hop's does; another failure of the first hop stays a failure.
 ///
-/// Covers: story:4-98
+/// Covers: `story:4-98`
 #[test]
 fn a_first_hop_refused_at_its_connection_ends_skipped_with_domain_policy() {
     let refused = Refused {

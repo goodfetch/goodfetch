@@ -7,10 +7,6 @@
 //! them, as a program does. The Run report lists every rule with its
 //! evidence and the URLs it merged, and its Completeness says what a trap
 //! or an offset left unvouched for.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 
@@ -173,7 +169,7 @@ pub(crate) fn ground() -> (TestEnv, ProvingGround) {
 /// a host of the same registrable domain with one pair, nothing is
 /// learned and item 9 is fetched under both URLs.
 ///
-/// Covers: story:6-216, story:6-310, operation:crawl_request.enqueue, setting:fetch.tier
+/// Covers: `story:6-216`, `story:6-310`, `operation:crawl_request.enqueue`, `setting:fetch.tier`
 #[test]
 fn a_parameter_with_no_effect_merges_its_urls_only_on_its_host() {
     let (env, proving_ground) = ground();
@@ -243,7 +239,7 @@ fn a_parameter_with_no_effect_merges_its_urls_only_on_its_host() {
 /// rule with its pair and what it had merged, and the Run, which got
 /// every URL back, is `complete`.
 ///
-/// Covers: story:6-218, story:6-310, operation:crawl_request.enqueue
+/// Covers: `story:6-218`, `story:6-310`, `operation:crawl_request.enqueue`
 #[test]
 fn a_stopped_rule_gives_back_what_it_merged() {
     let (env, proving_ground) = ground();
@@ -296,7 +292,7 @@ fn a_stopped_rule_gives_back_what_it_merged() {
 /// lists no rule and says why in its warnings and `weakened`, and the
 /// Audit log records the setting once (ADR 0138).
 ///
-/// Covers: story:6-216, setting:frontier.learning
+/// Covers: `story:6-216`, `setting:frontier.learning`
 #[test]
 fn with_learning_off_no_rule_is_learned_and_the_report_says_so() {
     let (env, proving_ground) = ground();
@@ -360,7 +356,7 @@ fn with_learning_off_no_rule_is_learned_and_the_report_says_so() {
 /// leave the Run `unverified`, and two pages of it, one short of an
 /// offset, do not.
 ///
-/// Covers: story:6-216, story:6-310, operation:crawl_request.enqueue
+/// Covers: `story:6-216`, `story:6-310`, `operation:crawl_request.enqueue`
 #[test]
 fn an_offset_listing_gives_way_to_its_cursor() {
     let (env, proving_ground) = ground();
@@ -456,7 +452,7 @@ fn an_offset_listing_gives_way_to_its_cursor() {
 /// lists no rule beside its `learning_off` warning, and nothing of the
 /// learned rules leaves the Run short of `complete`.
 ///
-/// Covers: story:6-216, setting:frontier.learning
+/// Covers: `story:6-216`, `setting:frontier.learning`
 #[test]
 fn with_learning_off_an_offset_listing_is_paged_to_its_end() {
     let (env, proving_ground) = ground();
@@ -508,7 +504,7 @@ fn with_learning_off_an_offset_listing_is_paged_to_its_end() {
 /// on `www.` and on the bare host are both kept. The report lists each
 /// `equivalent_form` rule with its evidence and the URLs it merged.
 ///
-/// Covers: story:6-217, story:6-219, story:6-222, story:6-310, operation:crawl_request.enqueue, setting:fetch.tier
+/// Covers: `story:6-217`, `story:6-219`, `story:6-222`, `story:6-310`, `operation:crawl_request.enqueue`, `setting:fetch.tier`
 #[test]
 fn equivalent_forms_merge_only_on_evidence() {
     let (env, proving_ground) = ground();
@@ -597,7 +593,7 @@ fn equivalent_forms_merge_only_on_evidence() {
 /// answered `"added"` during the handler and then merged before fetch at
 /// batch end.
 ///
-/// Covers: story:6-217, operation:crawl_request.enqueue, setting:fetch.tier
+/// Covers: `story:6-217`, `operation:crawl_request.enqueue`, `setting:fetch.tier`
 #[test]
 fn a_redirect_between_two_forms_teaches_the_form() {
     let (env, proving_ground) = ground();
@@ -645,7 +641,7 @@ fn a_redirect_between_two_forms_teaches_the_form() {
 /// redirects to it, learns the trailing slash's form from that hop, and
 /// hands no handler the redirected request.
 ///
-/// Covers: story:6-217, setting:fetch.tier
+/// Covers: `story:6-217`, `setting:fetch.tier`
 #[test]
 fn a_redirect_to_an_admitted_form_still_teaches_the_form() {
     let (env, proving_ground) = ground();

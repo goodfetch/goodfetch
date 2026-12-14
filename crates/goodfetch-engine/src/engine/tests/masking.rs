@@ -9,10 +9,6 @@
 //! logs that text, hands it over as a warning, writes it into the Run
 //! trace and returns it. With `security.redaction` off, the value stays in
 //! the Run trace alone.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::ffi::OsString;
 
@@ -220,7 +216,7 @@ fn relative(env: &TestEnv, output: &str) -> String {
         .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
-/// Covers: story:4-56, setting:run_state.key_reference
+/// Covers: `story:4-56`, `setting:run_state.key_reference`
 #[test]
 fn a_resolved_credential_is_masked_as_its_key_in_every_message_run_state_and_the_run_trace() {
     let env = TestEnv::new();
@@ -256,7 +252,7 @@ fn a_resolved_credential_is_masked_as_its_key_in_every_message_run_state_and_the
     );
 }
 
-/// Covers: story:4-76, setting:security.redaction
+/// Covers: `story:4-76`, `setting:security.redaction`
 #[test]
 fn with_redaction_off_a_resolved_credential_stays_only_in_the_run_trace() {
     let env = TestEnv::new();
@@ -299,7 +295,7 @@ fn with_redaction_off_a_resolved_credential_stays_only_in_the_run_trace() {
 /// its WAL, which its writer leaves beside it once the Run ended (#2117),
 /// and so is the Run index's row, whose connections leave their WAL as it
 /// is when they close (#2110).
-/// Covers: story:4-91
+/// Covers: `story:4-91`
 #[test]
 fn with_the_reflected_value_resolved_by_no_run_the_search_finds_it_in_every_output() {
     let env = TestEnv::new();
@@ -334,7 +330,7 @@ fn with_the_reflected_value_resolved_by_no_run_the_search_finds_it_in_every_outp
 /// masked in everything the engine keeps: run state, the Run index and the
 /// Run trace. The search reads the messages as page reads, so it finds no
 /// leak there, and every kept file as an output.
-/// Covers: story:4-91, setting:run_state.key_reference
+/// Covers: `story:4-91`, `setting:run_state.key_reference`
 #[test]
 fn a_short_resolved_value_stays_in_a_read_and_is_masked_in_what_the_engine_keeps() {
     let env = TestEnv::new();
@@ -409,7 +405,7 @@ async fn start_tagged(params: Value, context: CallContext) -> Result<Value, Call
 /// another Run resolved, its key-encryption key, is in no file once a Run
 /// tagged and seeded with it started, and the same start again still
 /// finds that Run, live, rather than a conflict.
-/// Covers: story:4-56, setting:run_state.key_reference
+/// Covers: `story:4-56`, `setting:run_state.key_reference`
 #[test]
 fn a_runs_tags_and_inputs_are_masked_in_what_the_engine_keeps() {
     let env = TestEnv::new();

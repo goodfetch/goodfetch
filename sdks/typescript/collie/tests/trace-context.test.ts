@@ -95,7 +95,6 @@ describe("the program's Trace context on the Scripted engine", { tags: ["hermeti
       const env = scriptedEngineEnv(testEnv, "collie", "connect/trace-context.json");
       const { logger, warned } = recordingLogger();
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await playTheCase(() => Collie.connect({ env, logger }));
 
       await clientCase.check(
@@ -117,7 +116,6 @@ describe("the program's Trace context on the Scripted engine", { tags: ["hermeti
         "socket",
       );
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await playTheCase(() => Collie.connect({ env }));
       const exit = await daemon.exit;
 

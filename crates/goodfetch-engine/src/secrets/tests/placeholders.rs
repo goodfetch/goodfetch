@@ -30,7 +30,7 @@ fn binding_in_the_run(bound: &Value) -> Resolved {
 /// name, and the bound references' values resolved for github.com; a
 /// placeholder no scope binds then raises `secret_unbound`, which names it
 /// and the three bound and holds no value, nor does any file the Run wrote.
-/// Covers: story:4-51, error:secret_unbound, setting:secrets.placeholders
+/// Covers: `story:4-51`, `error:secret_unbound`, `setting:secrets.placeholders`
 #[test]
 fn a_placeholder_no_scope_binds_is_unbound_naming_the_bound_never_a_value() {
     let env = TestEnv::new();

@@ -126,7 +126,6 @@ describe(
           });
           crawl1.handle(second1, () => undefined);
 
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           const fh1 = await Foxhound.connect({ env, logger, settings: baseSettings });
           try {
             const run1 = await fh1.startCrawl(crawl1, {
@@ -160,7 +159,6 @@ describe(
           });
 
           const retry = { max: 0 };
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           const fh2 = await Foxhound.connect({
             env,
             logger,
@@ -252,7 +250,6 @@ describe(
             await releaseCrashSecond;
           });
 
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           const fhCrash1 = await Foxhound.connect({ env, settings: baseSettings });
           try {
             const run = await fhCrash1.startCrawl(crashCrawl1, {
@@ -286,7 +283,6 @@ describe(
             await ctx.push(crashItems2, { id: "two", title: "Second" });
           });
 
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           const fhCrash2 = await Foxhound.connect({ env, settings: baseSettings });
           try {
             const resumed = await fhCrash2.startCrawl(crashCrawl2, {
@@ -309,7 +305,6 @@ describe(
 
           // With retry.max = 0, restoring the same crashed state fails immediately with handler_lost.
           await restoreRunFile(checkpointPath, runSqlite);
-          // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
           const fhCrashZero = await Foxhound.connect({
             env,
             settings: {
@@ -391,7 +386,6 @@ describe(
         };
 
         const runId = "ts-validation-run";
-        // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
         const fh = await Foxhound.connect({ env });
         try {
           const live = await fh.startCrawl(crawl, {
@@ -530,7 +524,6 @@ describe(
         // 9. Missing run state while Run index lists it -> run_state_unavailable (never starts afresh).
         const planRunSqlite = await findRunSqlite(home, "ts-plan-conflict");
         await rm(dirname(planRunSqlite), { recursive: true, force: true });
-        // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
         const fhCorrupt = await Foxhound.connect({ env });
         try {
           const unavailable = await failure(
@@ -543,7 +536,6 @@ describe(
         }
 
         // 10. Used-up Limit -> limit_reached with typed details.
-        // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
         const fhCapped = await Foxhound.connect({
           env,
           limits: { requests: 0 },

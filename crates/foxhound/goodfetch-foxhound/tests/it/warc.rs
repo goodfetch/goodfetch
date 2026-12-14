@@ -9,10 +9,6 @@
     clippy::disallowed_types,
     reason = "integration test serving an in-process loopback HTTP stand-in socket"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -288,8 +284,8 @@ fn canonical_pages(records: &[Value]) -> BTreeMap<String, String> {
 /// Response recording replays offline (with no live server) to the exact same
 /// Records.
 ///
-/// Covers: story:6-303, setting:warc.enabled, setting:warc.compression,
-/// setting:warc.folder, operation:crawl.start, operation:run.records
+/// Covers: `story:6-303`, `setting:warc.enabled`, `setting:warc.compression`,
+/// `setting:warc.folder`, `operation:crawl.start`, `operation:run.records`
 #[rstest]
 #[case::gzip("gzip", ".warc.gz")]
 #[case::plain("none", ".warc")]
@@ -403,7 +399,7 @@ fn http_crawl_writes_warc_1_1_that_replays_to_the_same_records(
 /// redirect hops (excluding `robots.txt`), whereas `warc.content: all`
 /// includes `robots.txt` as well.
 ///
-/// Covers: setting:warc.content, setting:warc.enabled, operation:crawl.start
+/// Covers: `setting:warc.content`, `setting:warc.enabled`, `operation:crawl.start`
 #[test]
 fn warc_content_documents_holds_only_documents_and_redirect_hops() {
     let env = TestEnv::new();
@@ -510,8 +506,8 @@ fn warc_content_documents_holds_only_documents_and_redirect_hops() {
 /// WARC 1.1 files that a Response recording replays offline to the same
 /// Records.
 ///
-/// Covers: setting:warc.max_file_size, setting:warc.enabled,
-/// operation:crawl.start, operation:run.records
+/// Covers: `setting:warc.max_file_size`, `setting:warc.enabled`,
+/// `operation:crawl.start`, `operation:run.records`
 #[test]
 fn warc_rollover_at_max_file_size_gives_a_replayable_sequence() {
     let env = TestEnv::new();
@@ -679,7 +675,7 @@ fn append_torn_tail(path: &Path) {
 /// same WARC file with both pages' valid records. Changing `warc.compression`
 /// on resume is refused because it is fixed for the Run.
 ///
-/// Covers: story:6-303, setting:warc.folder, setting:warc.enabled, setting:warc.compression
+/// Covers: `story:6-303`, `setting:warc.folder`, `setting:warc.enabled`, `setting:warc.compression`
 #[test]
 fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
     let env = TestEnv::new();
@@ -848,7 +844,7 @@ fn drive_until_critical_stop(
 /// committed), the Run stops resumably; once space is freed, resuming continues
 /// the exact same WARC file and finishes with valid records from both halves.
 ///
-/// Covers: story:6-303, setting:warc.enabled, setting:storage.critical_free
+/// Covers: `story:6-303`, `setting:warc.enabled`, `setting:storage.critical_free`
 #[cfg(target_os = "linux")]
 #[test]
 fn warc_filesystem_at_critical_stops_run_resumably_and_resume_continues() {
@@ -1002,7 +998,7 @@ fn assert_secret_warc_masked_and_clean(path: &Path, canaries: &Canaries) {
 /// `/secret` request and response ARE recorded with masked/redacted values
 /// (ADR 0067, #379).
 ///
-/// Covers: story:6-303, setting:warc.enabled
+/// Covers: `story:6-303`, `setting:warc.enabled`
 #[test]
 fn secret_canaries_are_absent_from_warc_files() {
     let env = TestEnv::new();
@@ -1168,7 +1164,7 @@ fn assert_storage_level(metrics: &StorageMetrics, holds: &str, expected: &str) {
 /// is freed, `holds="warc"` returns to `normal` (0) and resuming finishes the
 /// crawl with valid WARC output.
 ///
-/// Covers: story:13-214, setting:warc.folder, setting:warc.enabled, setting:storage.critical_free, setting:ops.address
+/// Covers: `story:13-214`, `setting:warc.folder`, `setting:warc.enabled`, `setting:storage.critical_free`, `setting:ops.address`
 #[cfg(target_os = "linux")]
 #[test]
 fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state() {
@@ -1341,8 +1337,8 @@ fn pictured_redirect_site() -> LocalHttpSite {
 /// same Records with zero requests reaching the Proving ground (ADRs 0105,
 /// 0122; spec #582, #1037).
 ///
-/// Covers: story:6-302, setting:warc.enabled, setting:warc.content,
-/// setting:fetch.tier, operation:crawl.start, operation:run.records
+/// Covers: `story:6-302`, `setting:warc.enabled`, `setting:warc.content`,
+/// `setting:fetch.tier`, `operation:crawl.start`, `operation:run.records`
 #[test]
 fn browser_crawl_writes_warc_1_1_with_subresources_and_replays_with_zero_proving_ground_requests() {
     let env = TestEnv::new();
@@ -1443,7 +1439,7 @@ fn browser_crawl_writes_warc_1_1_with_subresources_and_replays_with_zero_proving
 /// `warc.content: documents` archives only the document and its redirect hop
 /// without images, fonts or `robots.txt` (ADRs 0105, 0122; spec #582, #1037).
 ///
-/// Covers: story:6-302, setting:warc.content, setting:warc.enabled, setting:fetch.tier
+/// Covers: `story:6-302`, `setting:warc.content`, `setting:warc.enabled`, `setting:fetch.tier`
 #[test]
 fn browser_warc_content_all_includes_images_and_fonts_while_documents_excludes_them() {
     let site = pictured_redirect_site();
@@ -1510,7 +1506,7 @@ fn browser_warc_content_all_includes_images_and_fonts_while_documents_excludes_t
 /// WARC 1.1 so offline replay succeeds with identical Records (ADRs 0105,
 /// 0122; spec #582, #1037).
 ///
-/// Covers: story:6-302, setting:warc.enabled, setting:fetch.tier
+/// Covers: `story:6-302`, `setting:warc.enabled`, `setting:fetch.tier`
 #[test]
 fn browser_fetch_gzip_crawl_writes_warc_1_1_and_replays_offline() {
     use flate2::Compression;
@@ -1672,7 +1668,7 @@ fn scroll_api_handler(inside: &mut crate::frontier::Inside<'_>, handle: &Value) 
 /// sample and the replayed API calls, and replays from its WARC with zero
 /// requests reaching the Proving ground (ADRs 0105, 0122; spec #582, #1037).
 ///
-/// Covers: story:6-302, setting:warc.enabled, setting:fetch.tier
+/// Covers: `story:6-302`, `setting:warc.enabled`, `setting:fetch.tier`
 #[test]
 fn discovered_api_crawl_writes_warc_1_1_and_replays_with_zero_proving_ground_requests() {
     let env = TestEnv::new();
@@ -1838,8 +1834,8 @@ fn run_browser_page_request_crawl(
 /// so offline replay answers `page.request` without `response_not_recorded`
 /// (ADRs 0105, 0122; spec #582, #1037).
 ///
-/// Covers: story:6-302, setting:warc.enabled, setting:warc.content,
-/// setting:fetch.tier, operation:page.request
+/// Covers: `story:6-302`, `setting:warc.enabled`, `setting:warc.content`,
+/// `setting:fetch.tier`, `operation:page.request`
 #[test]
 fn browser_page_request_is_archived_under_warc_content_all_and_replays_offline() {
     let mut routes = BTreeMap::new();

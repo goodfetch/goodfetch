@@ -12,10 +12,6 @@
 //!   `302 -> tollbit.publisher.test` redirect answer their responses without
 //!   raising `blocked`.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "integration tests bind a local loopback HTTP server on a test thread (ADR 0060)"
@@ -218,7 +214,7 @@ fn assert_payment_required_redirect(reply: &Value, expected_url: &str, context: 
 /// `page.wait_for_url`, while preserving the Session's cookies and keeping the
 /// page open on its Session (#712).
 ///
-/// Covers: story:5-93, error:blocked
+/// Covers: `story:5-93`, `error:blocked`
 #[test]
 fn paywall_redirect_raises_payment_required_on_goto_and_click_and_keeps_cookies() {
     let env = TestEnv::new();
@@ -367,7 +363,7 @@ fn paywall_redirect_raises_payment_required_on_goto_and_click_and_keeps_cookies(
 /// tollbit.publisher.test` paywall redirect answer their responses without
 /// raising `blocked` (#712).
 ///
-/// Covers: setting:browser.block_classification
+/// Covers: `setting:browser.block_classification`
 #[test]
 fn browser_block_classification_off_skips_402_and_paywall_redirect() {
     let env = TestEnv::new();

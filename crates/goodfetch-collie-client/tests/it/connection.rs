@@ -2,7 +2,7 @@
 //! `hello`, makes a call and closes, on the test helper's paused
 //! current-thread runtime or on a runtime it owns, which dropping its last
 //! handle shuts down in the background even on an async worker.
-//! Covers: story:11-60
+//! Covers: `story:11-60`
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -241,7 +241,7 @@ fn info() -> serde_json::Value {
 /// duration its milliseconds rounded up (ADR 0080): the wire side of the
 /// `call-timeout-three-states` case.
 ///
-/// Covers: story:11-40, story:11-42
+/// Covers: `story:11-40`, `story:11-42`
 #[test]
 fn a_call_sends_its_timeout_left_out_null_or_in_milliseconds_rounded_up() {
     use tokio::io::AsyncWriteExt as _;
@@ -372,7 +372,7 @@ fn a_call_past_its_timeout_fails_and_a_late_reply_to_it_changes_nothing() {
 /// (ADR 0080); the peer's late reply to it and the next call then go as
 /// usual: the program's own cancellation is never an error.
 ///
-/// Covers: story:11-48
+/// Covers: `story:11-48`
 #[test]
 fn a_dropped_cancellable_call_is_cancelled_by_its_id() {
     let read = after_an_ended_call(PAGE_GOTO.name, Cut::Dropped);
@@ -385,7 +385,7 @@ fn a_dropped_cancellable_call_is_cancelled_by_its_id() {
 /// the engine's work ends too (ADR 0080); the peer's late reply to it and
 /// the next call then go as usual.
 ///
-/// Covers: story:11-47
+/// Covers: `story:11-47`
 #[test]
 fn a_cancellable_call_past_its_clients_timer_is_cancelled_by_its_id() {
     let read = after_an_ended_call(PAGE_GOTO.name, Cut::TimedOut);
@@ -557,7 +557,7 @@ fn deadline_details(opened: Result<(), Error>) -> serde_json::Value {
 /// `timeout.connect` at the run layer, given as an argument, and closes
 /// the Connection; left out, `timeout.connect`'s 30 s default ends it; with
 /// no timeout, an answer a minute late still opens it.
-/// Covers: setting:timeout.connect
+/// Covers: `setting:timeout.connect`
 #[test]
 fn an_unanswered_hello_fails_the_opening_past_its_timeout_in_its_three_states() {
     use goodfetch_collie_client::ConnectTimeout;
@@ -588,7 +588,7 @@ fn an_unanswered_hello_fails_the_opening_past_its_timeout_in_its_three_states() 
 
 /// A connection's own `timeout` of zero is refused before anything is
 /// sent, with `setting_invalid` naming the form with no timeout.
-/// Covers: setting:timeout.connect
+/// Covers: `setting:timeout.connect`
 #[test]
 fn a_zero_connect_timeout_is_refused_before_hello() {
     let refused = goodfetch_collie_client::ConnectTimeout::After(Duration::ZERO).check();

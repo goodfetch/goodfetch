@@ -1,9 +1,5 @@
 //! Foxhound's testing kit (`TestEngine` and `run_handler`, issue #1501, ADR 0105).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::too_many_lines,
     reason = "integration tests cover related acceptance cases in one shared TestEngine"
 )]
@@ -75,7 +71,7 @@ fn test_options(env: &TestEnv) -> TestEngineOptions {
     TestEngineOptions::new().env(opts_env)
 }
 
-/// Covers: story:11-1111, operation:crawl.run_handler
+/// Covers: `story:11-1111`, `operation:crawl.run_handler`
 #[test]
 fn run_handler_unit_tests_tracer_crawl_on_inline_and_file_documents_and_keeps_staged_outputs() {
     let env = TestEnv::new();
@@ -293,7 +289,7 @@ fn run_handler_unit_tests_tracer_crawl_on_inline_and_file_documents_and_keeps_st
     });
 }
 
-/// Covers: story:11-1112
+/// Covers: `story:11-1112`
 #[test]
 fn run_handler_produces_every_ended_kind_unknown_round_trip_and_throws_setup_errors() {
     let env = TestEnv::new();
@@ -579,7 +575,7 @@ fn run_handler_produces_every_ended_kind_unknown_round_trip_and_throws_setup_err
     });
 }
 
-/// Covers: story:11-1113
+/// Covers: `story:11-1113`
 #[test]
 fn test_engine_closes_connection_and_removes_temporary_home_on_close_and_drop() {
     let env = TestEnv::new();
@@ -608,7 +604,7 @@ fn test_engine_closes_connection_and_removes_temporary_home_on_close_and_drop() 
     });
 }
 
-/// Covers: story:11-1115, story:11-1116, operation:crawl.start
+/// Covers: `story:11-1115`, `story:11-1116`, `operation:crawl.start`
 #[test]
 fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay() {
     let env = TestEnv::new();
@@ -750,7 +746,7 @@ fn test_engine_replays_recorded_catalog_crawl_offline_without_politeness_delay()
     assert_eq!(after_blocking, live_requests);
 }
 
-/// Covers: story:11-1115, story:11-1116, operation:crawl.start
+/// Covers: `story:11-1115`, `story:11-1116`, `operation:crawl.start`
 #[test]
 fn test_engine_empty_default_replay_missing_url_nearest_and_old_recording_report() {
     let env = TestEnv::new();
@@ -949,7 +945,7 @@ fn test_engine_empty_default_replay_missing_url_nearest_and_old_recording_report
 /// concurrent identical `(label, url)` routing, explicit `egress.allowed_domains`
 /// during replay, non-UTF-8 `facts.escalated` under `auto`, cancel/drop cleanup,
 /// browser sequential replay (`Replay::peek`), and browser 403 challenge `Blocked`.
-/// Covers: story:11-1111, story:11-1112, operation:crawl.run_handler
+/// Covers: `story:11-1111`, `story:11-1112`, `operation:crawl.run_handler`
 #[test]
 fn run_handler_regression_checks_concurrency_egress_encoding_cancel_and_browser_replay() {
     use std::sync::Arc;
@@ -1222,7 +1218,7 @@ fn run_handler_regression_checks_concurrency_egress_encoding_cancel_and_browser_
 /// Raw JSON-RPC regression tests for `open_handler_replay` validation,
 /// `AttemptResult.effects` (seeded vs performed, unused omitted, early-end retention),
 /// and `send_noted` error page cleanup.
-/// Covers: operation:crawl.run_handler, operation:effect.open, operation:effect.close
+/// Covers: `operation:crawl.run_handler`, `operation:effect.open`, `operation:effect.close`
 #[test]
 fn run_handler_raw_rpc_effects_and_open_handler_replay_validation() {
     let env = TestEnv::new();
@@ -1488,7 +1484,7 @@ fn run_handler_raw_rpc_effects_and_open_handler_replay_validation() {
     assert_eq!(res["ended"]["kind"], "returned", "{res}");
 }
 
-/// Covers: story:11-1114, operation:crawl.run_hook, error:hook_unknown
+/// Covers: `story:11-1114`, `operation:crawl.run_hook`, `error:hook_unknown`
 #[test]
 fn run_hook_covers_all_six_stages_endings_failures_and_hook_unknown() {
     let env = TestEnv::new();
@@ -1991,7 +1987,7 @@ fn run_hook_covers_all_six_stages_endings_failures_and_hook_unknown() {
     });
 }
 
-/// Covers: story:11-1114, operation:crawl.run_hook
+/// Covers: `story:11-1114`, `operation:crawl.run_hook`
 #[test]
 fn run_hook_drains_asks_honors_label_timeout_strips_secret_headers_and_post_recording() {
     let env = TestEnv::new();
@@ -2207,7 +2203,7 @@ fn run_hook_drains_asks_honors_label_timeout_strips_secret_headers_and_post_reco
     });
 }
 
-/// Covers: story:11-1114, operation:crawl.run_hook
+/// Covers: `story:11-1114`, `operation:crawl.run_hook`
 #[test]
 fn run_hook_before_navigation_browser_runs_before_page_goto() {
     let env = TestEnv::new();

@@ -3,10 +3,6 @@
 //! deduplication, and forbidden-header enforcement (spec #611's #3660; ADRs
 //! 0033, 0093 and 0104).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "integration tests collect handler observations on the real runtime, not under loom"
 )]
@@ -68,7 +64,7 @@ fn observed_header(site: &ProvingGround, target: &str, name: &str) -> Option<Str
         })
 }
 
-/// Covers: story:11-1019, operation:crawl_request.enqueue
+/// Covers: `story:11-1019`, `operation:crawl_request.enqueue`
 #[rstest]
 #[case::http(fetch::Tier::Http)]
 #[case::browser_fetch(fetch::Tier::BrowserFetch)]
@@ -182,7 +178,7 @@ fn seed_and_enqueue_headers_reach_proving_ground_on_every_tier_and_deduplicate(
     });
 }
 
-/// Covers: story:11-1019, operation:crawl_request.enqueue
+/// Covers: `story:11-1019`, `operation:crawl_request.enqueue`
 #[test]
 fn request_headers_survive_checkpoint_and_resume() {
     let env = TestEnv::new();
@@ -293,7 +289,7 @@ fn request_headers_survive_checkpoint_and_resume() {
     });
 }
 
-/// Covers: story:11-1019, operation:crawl_request.enqueue, error:header_forbidden
+/// Covers: `story:11-1019`, `operation:crawl_request.enqueue`, `error:header_forbidden`
 #[test]
 fn forbidden_headers_fail_with_header_forbidden_and_add_nothing() {
     let env = TestEnv::new();
@@ -387,7 +383,7 @@ fn forbidden_headers_fail_with_header_forbidden_and_add_nothing() {
     });
 }
 
-/// Covers: story:11-1019, operation:crawl_request.enqueue
+/// Covers: `story:11-1019`, `operation:crawl_request.enqueue`
 #[test]
 fn blocking_seed_and_enqueue_headers_reach_proving_ground() {
     let env = TestEnv::new();

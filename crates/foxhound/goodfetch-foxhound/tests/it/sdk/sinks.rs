@@ -4,10 +4,6 @@
 //! `crawl.min_sink_guarantee`, start-time refusals, and inherited Sinks shown
 //! `inactive` in `explain_settings()` and the Run report.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "integration tests bind a local HTTP receiver and inspect a SQLite Sink file"
 )]
@@ -347,7 +343,7 @@ fn delivery_sinks_settings() -> Settings {
 /// `crawl.on_sink_failure` and `crawl.min_sink_guarantee`, and reports each
 /// Sink's status, Guarantee class and dead-letter count in the Run report.
 ///
-/// Covers: story:11-1065, setting:sinks, setting:datasets, setting:crawl.on_sink_failure, setting:crawl.min_sink_guarantee
+/// Covers: `story:11-1065`, `setting:sinks`, `setting:datasets`, `setting:crawl.on_sink_failure`, `setting:crawl.min_sink_guarantee`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -486,7 +482,7 @@ fn a_crawl_delivers_to_files_and_webhook_sinks_and_reports_status_class_and_dead
 /// without a key, key on a non-required field, literal `destination`, Sink on
 /// a Label, and Sink on a Collie Run (Foxhound engine vs Collie engine).
 ///
-/// Covers: story:11-1065, story:11-1066, error:setting_invalid, error:setting_not_applicable, error:not_in_product
+/// Covers: `story:11-1065`, `story:11-1066`, `error:setting_invalid`, `error:setting_not_applicable`, `error:not_in_product`
 #[test]
 fn start_refuses_undeclared_dataset_missing_key_unrequired_key_literal_destination_label_and_collie_run()
  {
@@ -631,7 +627,7 @@ async fn assert_label_and_collie_sink_refusals(env: &TestEnv, foxhound: &Foxhoun
 /// Collie Run on a Foxhound engine) is never refused; it shows `inactive` in
 /// `explain_settings()` and in the crawl Run's report.
 ///
-/// Covers: story:11-1066, operation:config.explain
+/// Covers: `story:11-1066`, `operation:config.explain`
 #[test]
 fn inherited_sink_with_no_matching_dataset_is_inactive_in_explain_settings_and_report() {
     let env = TestEnv::new();
@@ -734,7 +730,7 @@ fn inherited_sink_with_no_matching_dataset_is_inactive_in_explain_settings_and_r
 /// `explain_settings().inactive`, and reports `SinkStatus::Inactive` at end
 /// (ADR 0103).
 ///
-/// Covers: story:11-1065, setting:sinks
+/// Covers: `story:11-1065`, `setting:sinks`
 #[test]
 #[expect(
     clippy::too_many_lines,

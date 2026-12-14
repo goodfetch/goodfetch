@@ -3,10 +3,6 @@
 //! key alone; each failure to open is `session_export_open_failed`'s, naming
 //! the reference and never the value; a document of a version this engine
 //! does not read is `format_version_unsupported`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use age::x25519;
 use goodfetch_protocol::catalog::ProtocolVersion;
@@ -127,7 +123,7 @@ fn answered(error: &OpenError) -> (&'static str, Value) {
     )
 }
 
-/// Covers: story:4-68, format:session-export
+/// Covers: `story:4-68`, `format:session-export`
 #[rstest]
 #[case::to_a_public_key(&Sealing::PublicKey)]
 #[case::to_a_passphrase(&Sealing::Passphrase)]
@@ -155,7 +151,7 @@ fn a_bundle_shows_no_cookie_and_opens_under_its_key(#[case] sealing: &Sealing) {
 }
 
 /// A wrong passphrase names the reference it came from, never itself.
-/// Covers: story:4-68, error:session_export_open_failed
+/// Covers: `story:4-68`, `error:session_export_open_failed`
 #[test]
 fn a_wrong_passphrase_names_its_reference_and_never_its_value() {
     let env = TestEnv::new();
@@ -194,7 +190,7 @@ fn a_wrong_passphrase_names_its_reference_and_never_its_value() {
 }
 
 /// What a key that opens nothing is told.
-/// Covers: error:session_export_open_failed
+/// Covers: `error:session_export_open_failed`
 #[rstest]
 #[case::another_identity(&Sealing::PublicKey, "wrong_key")]
 #[case::a_passphrase_for_a_public_key(&Sealing::Passphrase, "not_an_identity")]
@@ -212,7 +208,7 @@ fn a_bundle_to_a_public_key_opens_under_its_identity_alone(
 
 /// A bundle cut short, bytes that are no age file, and an age file that
 /// holds no Session are no bundle.
-/// Covers: error:session_export_open_failed
+/// Covers: `error:session_export_open_failed`
 #[rstest]
 #[case::cut_short(cut_short(seal(&session("abc"), &passphrase("p"))))]
 #[case::no_age_file(b"{\"cookies\": []}".to_vec())]
@@ -233,7 +229,7 @@ fn bytes_of_no_bundle_are_not_a_bundle(#[case] bundle: Vec<u8>) {
 
 /// A passphrase bundle that asks more scrypt work than the import allows
 /// is refused before the work, and one past the size limit after it.
-/// Covers: error:session_export_open_failed
+/// Covers: `error:session_export_open_failed`
 #[rstest]
 #[case::more_work(
     seal(
@@ -261,7 +257,7 @@ fn a_bundle_past_the_import_limits_is_refused(#[case] bundle: Vec<u8>, #[case] f
 /// Each generated refusal case of the format, fabricated inside a bundle
 /// with a field this engine does not know: `format_version_unsupported`,
 /// with the rule's verdict (ADR 0066).
-/// Covers: story:4-68, format:session-export, error:format_version_unsupported
+/// Covers: `story:4-68`, `format:session-export`, `error:format_version_unsupported`
 #[rstest]
 fn each_generated_refusal_of_a_bundle_gets_its_verdict(
     #[files("../goodfetch-protocol/generated/refusals/session-export/*.json")]
@@ -307,7 +303,7 @@ fn each_generated_refusal_of_a_bundle_gets_its_verdict(
 
 /// The corpus's document, sealed in a bundle, opens to the Session it holds
 /// (ADR 0066).
-/// Covers: format:session-export
+/// Covers: `format:session-export`
 #[test]
 fn the_corpus_document_opens_whole() {
     const HEAD: &str = include_str!("../../../../compat/session-export/head/session.json");

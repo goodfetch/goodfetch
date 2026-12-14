@@ -3,10 +3,6 @@
 //! until its setup code (from `daemon.setup_token` or printed once to stdout
 //! logs) is submitted via `daemon.setup`, never prints the code a second time
 //! or anywhere in the Audit log, and stays set up across restarts.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::home::Home;
 use goodfetch_test_support::{Canaries, Canary, DaemonEndpoint, Output, SecretKind, TestEnv};
@@ -24,7 +20,7 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 /// or Audit log entry (Secret canary), records `exposed_daemon_set_up`, and
 /// remains set up on restart without printing a new code.
 ///
-/// Covers: story:4-27, error:setup_required, operation:daemon.setup
+/// Covers: `story:4-27`, `error:setup_required`, `operation:daemon.setup`
 #[test]
 fn fresh_exposed_daemon_prints_setup_code_once_and_persists_setup_across_restarts() {
     let env = TestEnv::new();
@@ -126,7 +122,7 @@ fn fresh_exposed_daemon_prints_setup_code_once_and_persists_setup_across_restart
 /// Daemon uses that code, never logs it at all (Secret canary over ALL logs
 /// and the Audit log), and completes setup with it.
 ///
-/// Covers: story:4-27, setting:daemon.setup_token, error:setup_required, operation:daemon.setup
+/// Covers: `story:4-27`, `setting:daemon.setup_token`, `error:setup_required`, `operation:daemon.setup`
 #[test]
 fn exposed_daemon_uses_daemon_setup_token_reference_without_logging_it() {
     let env = TestEnv::new();
@@ -385,7 +381,7 @@ fn assert_program_token_runs_over_wss(
     });
 }
 
-/// Covers: story:4-28, setting:daemon.program_tokens, error:setup_required
+/// Covers: `story:4-28`, `setting:daemon.program_tokens`, `error:setup_required`
 #[test]
 fn program_tokens_declared_in_configuration_authenticate_reload_and_never_leak() {
     use std::net::SocketAddr;

@@ -67,7 +67,6 @@ describe(
       async ({ script, call, expected }, { testEnv }) => {
         const env = scriptedEngineEnv(testEnv, "collie", script);
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         const collie = await Collie.connect({ env, logger });
         const run = await collie.start();
         const page = await run.newPage();

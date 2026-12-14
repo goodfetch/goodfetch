@@ -170,7 +170,7 @@ impl Samples {
 /// does, is seen at the next one; and the next sample comes only once
 /// `governor.sample_interval` passed on the Clock.
 ///
-/// Covers: story:3-56, setting:governor.sample_interval
+/// Covers: `story:3-56`, `setting:governor.sample_interval`
 #[test]
 fn the_allowance_is_the_own_cgroups_limit_read_again_at_every_sample() {
     let env = TestEnv::new();
@@ -208,7 +208,7 @@ fn the_allowance_is_the_own_cgroups_limit_read_again_at_every_sample() {
 /// the engine's own write of it, which refreshes the snapshot, is seen by
 /// the next sample (ADR 0140).
 ///
-/// Covers: story:3-56, setting:governor.memory_allowance
+/// Covers: `story:3-56`, `setting:governor.memory_allowance`
 #[test]
 fn a_tighter_memory_allowance_setting_takes_over_at_the_next_sample_after_the_engines_write() {
     let env = TestEnv::new();
@@ -242,7 +242,7 @@ fn a_tighter_memory_allowance_setting_takes_over_at_the_next_sample_after_the_en
 /// Linux, so a browser's shared pages count once; past `governor.pressure`
 /// of the allowance, every kind's target halves at each sample.
 ///
-/// Covers: story:3-53, story:3-58, setting:governor.pressure
+/// Covers: `story:3-53`, `story:3-58`, `setting:governor.pressure`
 #[test]
 fn the_engine_and_its_children_past_the_pressure_share_halve_every_target() {
     let env = TestEnv::new();
@@ -289,7 +289,7 @@ fn the_engine_and_its_children_past_the_pressure_share_halve_every_target() {
 /// the first sample under pressure, a Run takes no admission of a kind
 /// past its floor, though each target only halved.
 ///
-/// Covers: story:3-59, setting:governor.pressure
+/// Covers: `story:3-59`, `setting:governor.pressure`
 #[test]
 fn at_pressure_nothing_new_is_admitted_past_each_floor() {
     let env = TestEnv::new();
@@ -315,7 +315,7 @@ fn at_pressure_nothing_new_is_admitted_past_each_floor() {
 /// that has open pages, one at a time, measured again in between, never a
 /// held one; a browser it shed is not shed again.
 ///
-/// Covers: story:3-59, story:3-60, setting:governor.critical
+/// Covers: `story:3-59`, `story:3-60`, `setting:governor.critical`
 #[test]
 fn at_critical_idle_browsers_close_then_the_largest_is_recycled_skipping_held_ones() {
     let env = TestEnv::new();
@@ -367,7 +367,7 @@ fn at_critical_idle_browsers_close_then_the_largest_is_recycled_skipping_held_on
 /// `goodfetch.browser.memory` records; a browser that drops is no longer
 /// counted at the next sample.
 ///
-/// Covers: story:3-103
+/// Covers: `story:3-103`
 #[test]
 fn each_sample_sums_what_the_browsers_it_counts_use() {
     let env = TestEnv::new();
@@ -403,7 +403,7 @@ fn pick(runs: Vec<(&'static str, &RunShare)>) -> Option<&'static str> {
 /// person's control in the Live view is stopped last, and only once that
 /// person hands back.
 ///
-/// Covers: story:3-59, story:3-60
+/// Covers: `story:3-59`, `story:3-60`
 #[test]
 fn the_last_resort_picks_the_largest_run_and_a_persons_run_only_once_handed_back() {
     let env = TestEnv::new();
@@ -458,7 +458,7 @@ fn the_last_resort_picks_the_largest_run_and_a_persons_run_only_once_handed_back
 /// claim half the machine. `governor.host_memory` is on by default; the
 /// tests' configuration turns it off, so this one turns it on again.
 ///
-/// Covers: story:3-57, setting:governor.host_memory
+/// Covers: `story:3-57`, `setting:governor.host_memory`
 #[test]
 fn the_hosts_own_memory_pressure_counts_as_the_engines() {
     let env = TestEnv::new();
@@ -490,7 +490,7 @@ fn the_hosts_own_memory_pressure_counts_as_the_engines() {
 /// `MemAvailable` or by PSI, holds the engine at no level, its own memory
 /// having headroom.
 ///
-/// Covers: story:3-57, setting:governor.host_memory
+/// Covers: `story:3-57`, `setting:governor.host_memory`
 #[rstest]
 #[case::available_under_the_critical_share(GIB / 4, psi(0.0))]
 #[case::every_task_stalled_on_memory(6 * GIB, "some avg10=50.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=50.00 avg60=0.00 avg300=0.00 total=0\n".to_owned())]
@@ -518,7 +518,7 @@ fn with_the_host_memory_off_the_hosts_pressure_is_not_the_engines(
 /// `governor.last_resort_after` is the governor's last resort; a floor
 /// equal to the ceiling fixes each kind's concurrency there.
 ///
-/// Covers: story:3-53, setting:governor.last_resort_after, setting:governor.critical, setting:governor.http.floor, setting:governor.http.ceiling, setting:governor.browser_page.floor, setting:governor.browser_page.ceiling, setting:governor.model_call.floor, setting:governor.model_call.ceiling
+/// Covers: `story:3-53`, `setting:governor.last_resort_after`, `setting:governor.critical`, `setting:governor.http.floor`, `setting:governor.http.ceiling`, `setting:governor.browser_page.floor`, `setting:governor.browser_page.ceiling`, `setting:governor.model_call.floor`, `setting:governor.model_call.ceiling`
 #[test]
 fn memory_critical_at_a_fixed_floor_reaches_the_last_resort_after_its_time() {
     let env = TestEnv::new();
@@ -566,7 +566,7 @@ fn memory_critical_at_a_fixed_floor_reaches_the_last_resort_after_its_time() {
 /// what one gives back goes round-robin to the others, never back to the
 /// first Run to grow; `governor.run_share` caps what one Run may hold.
 ///
-/// Covers: story:3-54, story:3-55, setting:governor.run_share
+/// Covers: `story:3-54`, `story:3-55`, `setting:governor.run_share`
 #[test]
 fn runs_share_each_kinds_admissions_in_turn_within_their_share() {
     let env = TestEnv::new();
@@ -620,7 +620,7 @@ fn runs_share_each_kinds_admissions_in_turn_within_their_share() {
 /// Run that started before the first sample once took three of a fixed
 /// cap of two, and a crawl test waiting for that cap never saw it (#1792).
 ///
-/// Covers: story:3-55, setting:governor.http.ceiling
+/// Covers: `story:3-55`, `setting:governor.http.ceiling`
 #[test]
 fn before_its_first_sample_the_governor_admits_nothing_past_the_configured_ceiling() {
     let env = TestEnv::new();
@@ -648,7 +648,7 @@ fn before_its_first_sample_the_governor_admits_nothing_past_the_configured_ceili
 /// reports from its own governor, not by the engine's own: here the engine
 /// is under pressure and the host has room, then the other way round.
 ///
-/// Covers: story:3-65
+/// Covers: `story:3-65`
 #[test]
 fn a_browser_hosts_pages_are_admitted_by_its_reported_pressure() {
     let env = TestEnv::new();
@@ -699,7 +699,7 @@ fn a_browser_hosts_pages_are_admitted_by_its_reported_pressure() {
 /// `memory.browsers`, and stops being read once its handle drops (ADRs 0033,
 /// 0040 and 0140, issue 867).
 ///
-/// Covers: story:7-22
+/// Covers: `story:7-22`
 #[test]
 fn a_registered_plugin_process_is_measured_once_per_sample_and_unregistered_on_drop() {
     const PLUGIN_PID: u32 = 4343;

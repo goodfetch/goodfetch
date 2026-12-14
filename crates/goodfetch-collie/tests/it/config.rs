@@ -9,10 +9,6 @@
     clippy::disallowed_methods,
     reason = "the tests write the Goodfetch home's and the project's settings files themselves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::fs;
 
@@ -32,7 +28,7 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 /// naming no operation, and nothing an engine's start logs or writes reaches
 /// the person looking for that fault.
 ///
-/// Covers: story:11-217, command:config.explain, error:setting_unknown
+/// Covers: `story:11-217`, `command:config.explain`, `error:setting_unknown`
 #[test]
 fn config_explain_on_unreadable_settings_starts_no_engine() {
     let env = TestEnv::new();
@@ -122,7 +118,7 @@ fn validate(output: &Value) {
     assert_eq!(errors, Vec::<String>::new());
 }
 
-/// Covers: story:3-89, story:3-142, story:11-41, story:11-212, command:config.explain, story:3-86
+/// Covers: `story:3-89`, `story:3-142`, `story:11-41`, `story:11-212`, `command:config.explain`, `story:3-86`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -158,7 +154,7 @@ fn config_explain_json_shows_each_value_with_the_layer_that_set_and_locked_it(#[
 
 /// A `--project` that names no file sets nothing: the answer lists it as
 /// not found.
-/// Covers: story:3-89, command:config.explain
+/// Covers: `story:3-89`, `command:config.explain`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -194,7 +190,7 @@ fn config_explain_lists_a_named_project_file_that_is_missing_as_not_found(#[case
 
 /// `governor.huge_pages`, read once as the engine starts, shows off by
 /// default (issue 2199).
-/// Covers: command:config.explain
+/// Covers: `command:config.explain`
 #[test]
 fn config_explain_shows_huge_pages_off_by_default() {
     let env = TestEnv::new();
@@ -219,7 +215,7 @@ fn config_explain_shows_huge_pages_off_by_default() {
     );
 }
 
-/// Covers: story:3-89, command:config.explain
+/// Covers: `story:3-89`, `command:config.explain`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -239,7 +235,7 @@ fn config_explain_shows_one_line_per_key_with_its_origin(#[case] mode: Mode) {
 /// ADR 0118's two Happy Eyeballs delays are settings of both Products,
 /// RFC 8305's values built in, which a layer may change.
 ///
-/// Covers: story:3-148, command:config.explain, setting:resolver.resolution_delay, setting:resolver.attempt_delay
+/// Covers: `story:3-148`, `command:config.explain`, `setting:resolver.resolution_delay`, `setting:resolver.attempt_delay`
 #[test]
 fn config_explain_shows_the_happy_eyeballs_delays() {
     let env = TestEnv::new();
@@ -285,7 +281,7 @@ fn config_explain_shows_the_happy_eyeballs_delays() {
 /// names the layer that chose another: the project configuration's, then
 /// a flag's over it (#788).
 ///
-/// Covers: story:6-11, command:config.explain, setting:content.extractor
+/// Covers: `story:6-11`, `command:config.explain`, `setting:content.extractor`
 #[test]
 fn config_explain_names_the_layer_that_chose_the_extractor() {
     let extractor = |env: &TestEnv, arguments: &[&str]| {
@@ -333,7 +329,7 @@ fn config_explain_names_the_layer_that_chose_the_extractor() {
 /// `setting_invalid` naming `content.extractor`, while a valid Extractor
 /// Plugin name is accepted by `config explain` (spec #596, #788, #823).
 ///
-/// Covers: story:6-11, setting:content.extractor, error:setting_invalid
+/// Covers: `story:6-11`, `setting:content.extractor`, `error:setting_invalid`
 #[test]
 fn an_unknown_extractor_is_an_invalid_setting_value() {
     let env = TestEnv::new();
@@ -377,7 +373,7 @@ fn an_unknown_extractor_is_an_invalid_setting_value() {
 /// names the layer that set it, the Operator policy's lock included; a
 /// value it does not take is refused, naming it (spec #2164).
 ///
-/// Covers: command:config.explain, setting:extraction.readability, error:setting_invalid
+/// Covers: `command:config.explain`, `setting:extraction.readability`, `error:setting_invalid`
 #[test]
 fn config_explain_shows_the_readability_attempts_and_the_layer_that_set_or_locked_them() {
     let readability = |env: &TestEnv, arguments: &[&str]| {
@@ -463,7 +459,7 @@ fn config_explain_shows_the_readability_attempts_and_the_layer_that_set_or_locke
 /// names the layer that set it: the default, then user configuration's
 /// `false` (spec #577).
 ///
-/// Covers: story:5-56, command:config.explain, setting:browser.headless
+/// Covers: `story:5-56`, `command:config.explain`, `setting:browser.headless`
 #[test]
 fn config_explain_shows_browser_headless_true_by_default_and_the_layer_that_set_it() {
     let headless = |env: &TestEnv| {
@@ -513,11 +509,11 @@ fn config_explain_shows_browser_headless_true_by_default_and_the_layer_that_set_
 /// no Daemon starts on them, as `browser install` and `browser clean` fail
 /// (`browser.rs`).
 ///
-/// Covers: error:setting_invalid, exit:program
+/// Covers: `error:setting_invalid`, `exit:program`
 #[rstest]
-/// Covers: command:runs.reindex
+/// Covers: `command:runs.reindex`
 #[case::runs_reindex(&["runs", "reindex", "--json"])]
-/// Covers: command:daemon.start
+/// Covers: `command:daemon.start`
 #[case::daemon_start(&["daemon", "start", "--json"])]
 fn a_command_that_needs_the_machines_settings_fails_with_their_error_code_when_they_cannot_be_read(
     #[case] arguments: &[&str],
@@ -537,7 +533,7 @@ fn a_command_that_needs_the_machines_settings_fails_with_their_error_code_when_t
     );
 }
 
-/// Covers: story:3-142, error:not_in_product
+/// Covers: `story:3-142`, `error:not_in_product`
 #[test]
 fn a_foxhound_key_given_as_a_flag_is_not_in_product() {
     let env = TestEnv::new();
@@ -555,7 +551,7 @@ fn a_foxhound_key_given_as_a_flag_is_not_in_product() {
     );
 }
 
-/// Covers: story:3-133, error:setting_unknown
+/// Covers: `story:3-133`, `error:setting_unknown`
 #[test]
 fn an_unknown_goodfetch_variable_stops_the_executable_before_its_command() {
     let env = TestEnv::new();
@@ -578,7 +574,7 @@ fn an_unknown_goodfetch_variable_stops_the_executable_before_its_command() {
 
 /// The message of a Foxhound key's refusal, once (TESTING.md, CLI).
 ///
-/// Covers: error:not_in_product
+/// Covers: `error:not_in_product`
 #[test]
 fn a_foxhound_keys_refusal_names_foxhound_and_its_install() {
     let env = TestEnv::new();
@@ -606,7 +602,7 @@ fn a_foxhound_keys_refusal_names_foxhound_and_its_install() {
 /// layer, in human and `--json` output; under `stealth` it yields to
 /// nothing (spec #599).
 ///
-/// Covers: story:8-5, story:8-6, command:config.explain, setting:stealth.human_input, setting:browser.access_mode
+/// Covers: `story:8-5`, `story:8-6`, `command:config.explain`, `setting:stealth.human_input`, `setting:browser.access_mode`
 #[rstest]
 #[case::standard_by_default(
     &[],
@@ -652,7 +648,7 @@ fn config_explain_names_the_access_mode_a_stealth_item_yields_to(
     );
 }
 
-/// Covers: story:3-74
+/// Covers: `story:3-74`
 #[test]
 fn an_unknown_must_understand_limit_refuses_runs_with_limit_not_understood() {
     use goodfetch_engine::ledger::Ledger;
@@ -691,7 +687,7 @@ fn an_unknown_must_understand_limit_refuses_runs_with_limit_not_understood() {
     );
 }
 
-/// Covers: story:3-77
+/// Covers: `story:3-77`
 #[test]
 fn a_managed_operator_policy_install_limit_is_written_on_start() {
     let env = TestEnv::new();
@@ -717,7 +713,7 @@ fn a_managed_operator_policy_install_limit_is_written_on_start() {
     );
 }
 
-/// Covers: story:12-95, story:12-96, story:12-98
+/// Covers: `story:12-95`, `story:12-96`, `story:12-98`
 #[test]
 fn kennel_config_writes_enforce_locks_digests_audit_and_run_policy_version() {
     use goodfetch_protocol::connection::Surface;

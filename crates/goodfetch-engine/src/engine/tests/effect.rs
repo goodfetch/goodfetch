@@ -362,7 +362,7 @@ fn code(reply: &Value) -> &Value {
     &reply["error"]["data"]["code"]
 }
 
-/// Covers: operation:effect.open, operation:effect.close
+/// Covers: `operation:effect.open`, `operation:effect.close`
 #[test]
 fn a_performed_effect_answers_its_kept_output_on_a_restart() {
     let env = TestEnv::new();
@@ -411,7 +411,7 @@ fn a_performed_effect_answers_its_kept_output_on_a_restart() {
 
 /// The idempotency key is the same for a key on every declaration, and
 /// differs between keys.
-/// Covers: operation:effect.open
+/// Covers: `operation:effect.open`
 #[test]
 fn the_idempotency_key_is_the_same_on_every_declaration_of_a_key() {
     let env = TestEnv::new();
@@ -436,7 +436,7 @@ fn the_idempotency_key_is_the_same_on_every_declaration_of_a_key() {
     );
 }
 
-/// Covers: error:effect_key_invalid
+/// Covers: `error:effect_key_invalid`
 #[rstest]
 #[case::empty("")]
 #[case::longer_than_255_code_points(&"é".repeat(256))]
@@ -457,7 +457,7 @@ fn a_key_out_of_shape_is_refused_naming_it(#[case] key: &str) {
 }
 
 /// A key of exactly 255 code points, each two bytes in UTF-8, is declared.
-/// Covers: operation:effect.open
+/// Covers: `operation:effect.open`
 #[test]
 fn a_key_of_255_code_points_is_declared() {
     let opened = started(
@@ -470,7 +470,7 @@ fn a_key_of_255_code_points_is_declared() {
     assert_eq!(opened["result"]["answer"], json!("perform"), "{opened}");
 }
 
-/// Covers: error:effect_key_reused
+/// Covers: `error:effect_key_reused`
 #[rstest]
 #[case::while_its_body_runs(false)]
 #[case::after_its_body_was_done(true)]
@@ -500,7 +500,7 @@ fn a_key_its_owner_declares_again_is_refused(#[case] closed_first: bool) {
 /// A body that ended without a value the journal keeps is dropped when
 /// nothing was sent for it, or when it is repeatable, and runs again at its
 /// key's next declaration.
-/// Covers: operation:effect.close
+/// Covers: `operation:effect.close`
 #[rstest]
 #[case::threw_with_nothing_sent(false, false, "threw", false)]
 #[case::cut_short_with_nothing_sent(false, false, "cut_short", false)]
@@ -543,7 +543,7 @@ fn a_dropped_body_runs_again(
 /// A body that failed after a send leaves its Effect uncertain: every
 /// later declaration raises `effect_uncertain` with its key and reason,
 /// and the Run report lists it and needs review.
-/// Covers: error:effect_uncertain, operation:effect.close
+/// Covers: `error:effect_uncertain`, `operation:effect.close`
 #[rstest]
 #[case::threw("threw", "failed_after_send")]
 #[case::cut_short("cut_short", "interrupted")]
@@ -605,14 +605,14 @@ fn a_body_that_failed_after_a_send_leaves_its_effect_uncertain(
 
 /// A value larger than `effect.output.max_size` is `effect_output_invalid`
 /// when nothing was sent, and leaves the Effect uncertain after a send.
-/// Covers: setting:effect.output.max_size
+/// Covers: `setting:effect.output.max_size`
 #[rstest]
-/// Covers: error:effect_output_invalid
+/// Covers: `error:effect_output_invalid`
 #[case::nothing_sent(
     false,
     json!([null, null, "effect_output_invalid", ["export", 25, 16], "perform", null])
 )]
-/// Covers: error:effect_uncertain
+/// Covers: `error:effect_uncertain`
 #[case::after_a_send(
     true,
     json!(["uncertain", "effect_output_invalid", null, [null, null, null], null, "effect_uncertain"])
@@ -654,7 +654,7 @@ fn a_value_too_large_for_the_journal_is_not_kept(#[case] sent: bool, #[case] exp
 #[rstest]
 #[case::happened("happened", json!("reconciled"), json!(null), json!("verified"))]
 #[case::did_not_happen("did_not_happen", json!("perform"), json!(null), json!("verified"))]
-/// Covers: error:effect_uncertain
+/// Covers: `error:effect_uncertain`
 #[case::leave_uncertain("leave_uncertain", json!(null), json!(1), json!("needs_review"))]
 fn a_persons_answer_reconciles_an_uncertain_effect(
     #[case] answer: &str,
@@ -752,10 +752,10 @@ fn an_answer_about_an_effect_that_is_not_uncertain_does_nothing() {
 /// mark the body runs again, between the mark and the close the Effect is
 /// uncertain, and after the close the journal answers. The mark is synced
 /// before the command goes out, and the close is synced before it answers.
-/// Covers: operation:effect.open
+/// Covers: `operation:effect.open`
 #[rstest]
 #[case::before_the_mark(0, json!("perform"), json!(null))]
-/// Covers: error:effect_uncertain
+/// Covers: `error:effect_uncertain`
 #[case::between_the_mark_and_the_close(1, json!(null), json!("effect_uncertain"))]
 #[case::after_the_close(2, json!("journal"), json!(null))]
 fn a_power_cut_leaves_each_effect_as_its_last_synced_step(
@@ -794,7 +794,7 @@ fn a_power_cut_leaves_each_effect_as_its_last_synced_step(
 /// A sent mark the Run's state cannot write answers `run_state_unavailable`
 /// in place of what the caller does after the mark, which stands for the
 /// command the mark guards.
-/// Covers: error:run_state_unavailable
+/// Covers: `error:run_state_unavailable`
 #[test]
 fn a_mark_the_run_state_cannot_write_answers_run_state_unavailable_in_its_commands_place() {
     let env = TestEnv::new();
@@ -827,7 +827,7 @@ fn a_mark_the_run_state_cannot_write_answers_run_state_unavailable_in_its_comman
 /// Effect's body runs, waits at its safe point for the body's
 /// `effect.close`, which is judged, then stops `incomplete` for the
 /// timeout with nothing uncertain.
-/// Covers: story:3-52, setting:timeout.run
+/// Covers: `story:3-52`, `setting:timeout.run`
 #[test]
 fn a_run_past_its_run_timeout_waits_for_its_running_effect_to_close() {
     let (closed, report) = started_timed(
@@ -873,7 +873,7 @@ fn a_run_past_its_run_timeout_waits_for_its_running_effect_to_close() {
 /// A body still running once its Run's `timeout.close` passed at the safe
 /// point is cut short: the Run stops then, its Effect uncertain, listed in
 /// its report and never run again.
-/// Covers: story:3-52, setting:timeout.close, error:effect_uncertain
+/// Covers: `story:3-52`, `setting:timeout.close`, `error:effect_uncertain`
 #[test]
 fn a_body_still_running_after_timeout_close_at_the_safe_point_is_left_uncertain() {
     let env = TestEnv::new();
@@ -922,7 +922,7 @@ fn a_body_still_running_after_timeout_close_at_the_safe_point_is_left_uncertain(
 
 /// A drained Daemon's Run waits for its running body's `effect.close`
 /// before it stops for the drain (ADR 0049).
-/// Covers: story:3-52, story:3-99
+/// Covers: `story:3-52`, `story:3-99`
 #[test]
 fn a_drain_waits_for_a_running_effect_to_close() {
     let env = TestEnv::new();
@@ -973,7 +973,7 @@ fn a_drain_waits_for_a_running_effect_to_close() {
 /// for a running body only within the grace, leaving room for the Run's
 /// end: the body is cut short, the Run stops for the drain with its
 /// Effect uncertain, and the Daemon ends by its drain grace.
-/// Covers: story:3-52, story:3-99, error:effect_uncertain
+/// Covers: `story:3-52`, `story:3-99`, `error:effect_uncertain`
 #[test]
 fn a_drain_waits_for_a_running_effect_only_within_its_grace() {
     let env = TestEnv::new();
@@ -1097,7 +1097,7 @@ impl AttemptStaging for FixedStaging {
 /// request's `id`, `url` and `label` in `effect.close`, in
 /// `effect_uncertain`'s details, in `run.finish`'s report and in
 /// `run.report` after the engine restarts (issue 3168).
-/// Covers: error:effect_uncertain, operation:effect.open, operation:effect.close
+/// Covers: `error:effect_uncertain`, `operation:effect.open`, `operation:effect.close`
 #[test]
 fn a_crawl_attempts_uncertain_effect_keeps_its_request_reference_across_restarts() {
     let env = TestEnv::new();
@@ -1193,7 +1193,7 @@ fn a_crawl_attempts_uncertain_effect_keeps_its_request_reference_across_restarts
 /// A Run with an Effect body that outlives its safe point stops cleanly under
 /// `run.stop` without returning `deadline_exceeded` when both phases stay
 /// within `timeout.close` (#3537).
-/// Covers: story:3-52, operation:run.stop, setting:timeout.close
+/// Covers: `story:3-52`, `operation:run.stop`, `setting:timeout.close`
 #[test]
 fn run_stop_waits_for_an_effect_body_that_outlives_the_safe_point() {
     let env = TestEnv::new();
@@ -1274,7 +1274,7 @@ fn run_stop_waits_for_an_effect_body_that_outlives_the_safe_point() {
 /// short after `timeout.close` and `run.stop` answers the Run report (with the
 /// Effect marked uncertain) rather than falsely answering `deadline_exceeded`
 /// (#3537).
-/// Covers: story:3-52, operation:run.stop, setting:timeout.close, error:effect_uncertain
+/// Covers: `story:3-52`, `operation:run.stop`, `setting:timeout.close`, `error:effect_uncertain`
 #[test]
 fn run_stop_cuts_short_an_unclosed_effect_without_deadline_exceeded() {
     let env = TestEnv::new();
@@ -1322,7 +1322,7 @@ fn run_stop_cuts_short_an_unclosed_effect_without_deadline_exceeded() {
 /// An explicit shorter `timeout` on `run.stop` still bounds the whole stop
 /// (safe point plus Effect settlement) and returns `deadline_exceeded` while
 /// the Run continues stopping (#3537).
-/// Covers: story:3-52, operation:run.stop, setting:timeout.close, error:deadline_exceeded
+/// Covers: `story:3-52`, `operation:run.stop`, `setting:timeout.close`, `error:deadline_exceeded`
 #[test]
 fn run_stop_with_explicit_short_timeout_fails_with_deadline_exceeded_while_effect_settles() {
     let env = TestEnv::new();
@@ -1719,7 +1719,7 @@ fn find_effect_dispatch_sync_offset(settings: &str) -> u64 {
 /// and `periodic` (effective sync `interval`), while only `off` omits
 /// synchronization and ordinary writes keep their chosen sync policy (#4885).
 ///
-/// Covers: story:3-34, setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `story:3-34`, `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[rstest]
 #[case::fast("run_state.durability = \"fast\"\n", true, true)]
 #[case::periodic(
@@ -1820,7 +1820,7 @@ fn an_effects_sent_mark_commits_before_dispatch_and_syncs_except_at_off(
 /// result (`effect_uncertain`), while keeping ordinary writes on their chosen
 /// policy (#4885).
 ///
-/// Covers: story:3-34, error:run_state_unavailable, operation:effect.open
+/// Covers: `story:3-34`, `error:run_state_unavailable`, `operation:effect.open`
 #[rstest]
 #[case::transition_at_fast("run_state.durability = \"fast\"\n", "transition", false)]
 #[case::commit_at_fast("run_state.durability = \"fast\"\n", "commit", false)]
@@ -1954,7 +1954,7 @@ fn failing_transition_commit_or_sync_withholds_command_and_reopens_as_local_fail
 /// automatic repeat with `effect_uncertain`, and reconciles cleanly without
 /// dispatching a second command (#4885).
 ///
-/// Covers: story:3-34, error:effect_uncertain, operation:effect.open
+/// Covers: `story:3-34`, `error:effect_uncertain`, `operation:effect.open`
 #[rstest]
 #[case::fast("run_state.durability = \"fast\"\n")]
 #[case::periodic("run_state.durability = \"periodic\"\nrun_state.commit_interval = 3600000\n")]

@@ -7,10 +7,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::staging::{AttemptWrites as _, StagedKey, StagedWrite};
@@ -149,7 +145,7 @@ fn answer(answered: Answered<Enqueued>) -> Enqueued {
 /// them; the commit admits each at the ID its staging answered, though
 /// another request was added meanwhile, and a discarded attempt adds none.
 ///
-/// Covers: story:6-236
+/// Covers: `story:6-236`
 #[test]
 fn a_staged_enqueue_is_answered_as_it_commits_and_keeps_its_id_through_the_commit() {
     let connection = leased();
@@ -208,7 +204,7 @@ fn a_staged_enqueue_is_answered_as_it_commits_and_keeps_its_id_through_the_commi
 /// naming the fix, and stage nothing; once the body ended, they stage
 /// again (ADR 0106). An attempt that ended refuses with `attempt_ended`.
 ///
-/// Covers: story:6-237, error:effect_staging_refused, error:attempt_ended
+/// Covers: `story:6-237`, `error:effect_staging_refused`, `error:attempt_ended`
 #[test]
 fn an_enqueue_or_a_write_inside_an_effects_body_fails_with_effect_staging_refused() {
     let connection = leased();
@@ -286,7 +282,7 @@ fn an_enqueue_or_a_write_inside_an_effects_body_fails_with_effect_staging_refuse
 /// `effect_staging_refused` instead of staging into the active Effect
 /// (ADR 0106).
 ///
-/// Covers: story:6-237, error:effect_staging_refused
+/// Covers: `story:6-237`, `error:effect_staging_refused`
 #[test]
 fn an_admission_racing_with_begin_effect_is_refused_with_effect_staging_refused() {
     let connection = leased();
@@ -394,7 +390,7 @@ fn visited_elsewhere(connection: &Connection, count: u32) {
 /// without any statement that scans the visited set: its write holds the
 /// Run's one writer for one admission, whatever the crawl's size.
 ///
-/// Covers: story:5-116, story:6-236
+/// Covers: `story:5-116`, `story:6-236`
 #[test]
 fn a_staged_enqueue_names_its_identity_without_scanning_the_visited_set() {
     let connection = leased();
@@ -429,7 +425,7 @@ fn a_staged_enqueue_names_its_identity_without_scanning_the_visited_set() {
 /// attempt's earlier ones again to answer, and joins what it did to what
 /// they did where it lies, never copying theirs.
 ///
-/// Covers: story:6-236
+/// Covers: `story:6-236`
 #[test]
 fn separate_enqueues_of_one_attempt_run_one_admission_each() {
     let connection = leased();
@@ -486,7 +482,7 @@ fn separate_enqueues_of_one_attempt_run_one_admission_each() {
 /// why it was not added and the request it is a duplicate of, which its
 /// outcome then carries (ADR 0093).
 ///
-/// Covers: story:6-236
+/// Covers: `story:6-236`
 #[test]
 fn a_commit_names_each_staged_request_another_commit_added_first() {
     let connection = leased();
@@ -554,7 +550,7 @@ fn a_commit_names_each_staged_request_another_commit_added_first() {
 /// more fails with `staging_full`, naming the setting, and stages nothing,
 /// so the commit adds only those before it.
 ///
-/// Covers: story:6-236, error:staging_full, setting:crawl.max_staged_enqueues
+/// Covers: `story:6-236`, `error:staging_full`, `setting:crawl.max_staged_enqueues`
 #[test]
 fn an_admission_past_the_attempts_bound_fails_with_staging_full() {
     let connection = leased();
@@ -655,7 +651,7 @@ fn refusals_of(connection: &Connection) -> Vec<(String, i64)> {
 /// link; their commit then adds each as answered, and counts each refusal
 /// of a bound as admitting it on the run file counts it.
 ///
-/// Covers: story:6-236
+/// Covers: `story:6-236`
 #[test]
 fn staged_admissions_are_answered_as_admitting_them_in_turn_answers() {
     let staged_run = bounded();
@@ -731,7 +727,7 @@ fn named(enqueued: &Enqueued) -> String {
 /// weighs (ADR 0103); a discard answers them with the Records, and the
 /// attempt staged anew holds none.
 ///
-/// Covers: story:5-116
+/// Covers: `story:5-116`
 #[test]
 fn what_an_attempt_staged_names_the_frontier_identity_of_each_request_it_added() {
     let connection = leased();

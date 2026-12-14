@@ -174,7 +174,6 @@ describe("a test engine", () => {
         ],
       },
       async ({ env, testEnv, daemon, clientCase }) => {
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, engine: "daemon" });
         const onTheDaemon = (await (await collie.start()).finish()).lifecycle;
         const reachedDaemon = collie.engine();

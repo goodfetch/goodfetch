@@ -2,10 +2,6 @@
 //! `RecordHookOn` scoping, stage dispatch across async `Crawl` and
 //! `blocking::Crawl`, and caught panics inside `serve` (`story:11-1102`).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "integration tests record Hook observations across async tasks"
 )]
@@ -89,7 +85,7 @@ fn fast_http_settings() -> Settings {
         .set(politeness::domain::DELAY, Some(Duration::ZERO))
 }
 
-/// Covers: story:11-1041, story:11-1042, story:11-1045
+/// Covers: `story:11-1041`, `story:11-1042`, `story:11-1045`
 #[test]
 fn immediate_hook_declaration_checks_need_no_io() {
     let mut crawl = Crawl::new();
@@ -166,7 +162,7 @@ fn immediate_hook_declaration_checks_need_no_io() {
     let _ = titles;
 }
 
-/// Covers: story:11-1045
+/// Covers: `story:11-1045`
 #[test]
 fn navigation_hook_on_forced_http_fails_start_with_hook_ineffective() {
     let env = TestEnv::new();
@@ -321,7 +317,7 @@ fn build_scoped_hook_crawl(
     (crawl, book, author)
 }
 
-/// Covers: story:11-1041, story:11-1042
+/// Covers: `story:11-1041`, `story:11-1042`
 #[test]
 fn scoped_hooks_run_in_declaration_order_with_typed_payloads_and_records() {
     let env = TestEnv::new();
@@ -388,7 +384,7 @@ fn scoped_hooks_run_in_declaration_order_with_typed_payloads_and_records() {
 /// A Hook's panic inside `serve` is caught as `hook_failed` with its stage,
 /// Hook name and Label, and `serve` goes on to complete the rest of the crawl.
 ///
-/// Covers: story:11-1102
+/// Covers: `story:11-1102`
 #[test]
 fn hook_panic_inside_serve_is_caught_as_hook_failed_and_serve_continues() {
     let env = TestEnv::new();
@@ -561,7 +557,7 @@ fn install_settings_hook_plugin(home: &Path, plugin_name: &str, hook_name: &str)
 /// Settings-named Hooks run before code Hooks at the same stage on a Proving
 /// Ground crawl, and code Hooks then run in declaration order.
 ///
-/// Covers: story:11-1042
+/// Covers: `story:11-1042`
 #[test]
 fn settings_named_hook_runs_before_code_hooks_on_proving_ground() {
     let env = TestEnv::new();
@@ -648,7 +644,7 @@ fn settings_named_hook_runs_before_code_hooks_on_proving_ground() {
 /// (`Host`, `Cookie`, `Authorization`, `Proxy-*`) as `header_forbidden` inside
 /// `hook_failed`, and skips via `ctx.skip(message)`.
 ///
-/// Covers: story:11-1043, story:11-1044
+/// Covers: `story:11-1043`, `story:11-1044`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end Proving Ground test covering before_request URL rewrite, headers, secrets, forbidden headers, and skip"
@@ -862,7 +858,7 @@ fn before_request_changes_headers_secret_url_scope_forbidden_and_skip() {
 /// ends an attempt `blocked` with `block(cause, message?)`, or retries with
 /// `retry(message)`.
 ///
-/// Covers: story:11-1043, story:11-1044
+/// Covers: `story:11-1043`, `story:11-1044`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end Proving Ground test covering after_response body replacement, block, and retry"
@@ -1016,7 +1012,7 @@ fn after_response_replaces_body_blocks_and_retries() {
 /// storing them, writes `reject(reason)` into `rejected_records` with Hook
 /// metadata, and discards everything staged when a Record-stage Hook raises.
 ///
-/// Covers: story:11-1043, story:11-1044, story:11-1061
+/// Covers: `story:11-1043`, `story:11-1044`, `story:11-1061`
 #[expect(
     clippy::too_many_lines,
     reason = "end-to-end Proving Ground test covering before_record_commit edits, schema re-check, drop, reject, and raise rollback"
@@ -1386,7 +1382,7 @@ fn build_hook_failure_retry_crawl() -> (Crawl<'static>, [Label<()>; 4]) {
 /// `crawl.retry.max`; and `ErrorCode::HOOK_FAILED` / `HookFailedDetails`
 /// (from `goodfetch-collie-client`) are caught from either connection.
 ///
-/// Covers: story:11-1046, error:hook_failed, setting:crawl.retry.handler_failed, setting:crawl.retry.max
+/// Covers: `story:11-1046`, `error:hook_failed`, `setting:crawl.retry.handler_failed`, `setting:crawl.retry.max`
 #[test]
 fn hook_failure_details_retry_rules_and_collie_client_error() {
     assert_hook_failed_from_both_connections();
@@ -1491,7 +1487,7 @@ fn hook_failure_details_retry_rules_and_collie_client_error() {
 /// A Hook past a Label-lowered `timeout.hook` fails `deadline_exceeded` naming
 /// `timeout.hook` and the stage, then succeeds on retry.
 ///
-/// Covers: story:11-1047, setting:timeout.hook, error:deadline_exceeded
+/// Covers: `story:11-1047`, `setting:timeout.hook`, `error:deadline_exceeded`
 #[test]
 fn hook_past_label_timeout_hook_fails_deadline_exceeded_naming_setting() {
     let env = TestEnv::new();
@@ -1574,7 +1570,7 @@ fn hook_past_label_timeout_hook_fails_deadline_exceeded_naming_setting() {
 /// handler; `outcomes` and `failed_requests`/`failedRequests` read endings
 /// from committed state instead (ADRs 0102, 0104).
 ///
-/// Covers: story:11-1048
+/// Covers: `story:11-1048`
 #[test]
 fn no_sdk_manifest_registers_request_ended_or_failed_request_handler() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1621,7 +1617,7 @@ fn no_sdk_manifest_registers_request_ended_or_failed_request_handler() {
 /// `beforeRequest` (`before_request`) Hook against the real `goodfetch-foxhound`
 /// Daemon.
 ///
-/// Covers: story:11-1048
+/// Covers: `story:11-1048`
 #[cfg(unix)]
 #[test]
 fn protocol_counts_for_request_through_before_request_hook() {

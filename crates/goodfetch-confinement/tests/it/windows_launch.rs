@@ -92,7 +92,7 @@ impl Plugin {
     }
 }
 
-/// Covers: story:7-105, error:plugin_limit_exceeded
+/// Covers: `story:7-105`, `error:plugin_limit_exceeded`
 #[test]
 fn a_windows_job_object_cpu_limit_ends_with_cpu_time_limit_exceeded() {
     let plugin = Plugin::limited(&json!({ "cpu_time": 1 }));
@@ -104,7 +104,7 @@ fn a_windows_job_object_cpu_limit_ends_with_cpu_time_limit_exceeded() {
     );
 }
 
-/// Covers: story:7-105, error:plugin_limit_exceeded
+/// Covers: `story:7-105`, `error:plugin_limit_exceeded`
 #[test]
 fn a_windows_job_object_memory_limit_ends_with_memory_limit_exceeded() {
     let plugin = Plugin::limited(&json!({ "memory": 32 * 1024 * 1024 }));
@@ -118,7 +118,7 @@ fn a_windows_job_object_memory_limit_ends_with_memory_limit_exceeded() {
     );
 }
 
-/// Covers: story:7-105, error:plugin_limit_exceeded
+/// Covers: `story:7-105`, `error:plugin_limit_exceeded`
 #[test]
 fn a_windows_job_object_process_limit_ends_with_processes_limit_exceeded() {
     let plugin = Plugin::limited(&json!({ "processes": 1 }));
@@ -130,7 +130,7 @@ fn a_windows_job_object_process_limit_ends_with_processes_limit_exceeded() {
     );
 }
 
-/// Covers: story:7-105, error:plugin_limit_exceeded
+/// Covers: `story:7-105`, `error:plugin_limit_exceeded`
 #[test]
 fn a_windows_job_object_open_files_limit_ends_with_open_files_limit_exceeded() {
     let plugin = Plugin::limited(&json!({ "open_files": 48 }));

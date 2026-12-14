@@ -12,10 +12,6 @@
 //! Exports and Records read under `TZ=Pacific/Chatham` and
 //! `LANG=tr_TR.UTF-8` are byte-identical to those read under the host's.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "a test reads the files the engine wrote, outside any async worker"
 )]
@@ -235,7 +231,7 @@ pub(crate) fn names_in(folder: &Path) -> Vec<String> {
 /// count, its last number, its size and its SHA-256, which the file
 /// `export.save_as` writes and the bytes `export.stream` sends match.
 ///
-/// Covers: story:6-277, operation:run.export, operation:export.save_as, operation:export.stream, format:export
+/// Covers: `story:6-277`, `operation:run.export`, `operation:export.save_as`, `operation:export.stream`, `format:export`
 #[test]
 fn json_and_jsonl_exports_are_utf_8_with_no_bom_and_hold_each_value_as_committed() {
     let env = TestEnv::new();
@@ -344,7 +340,7 @@ fn lines_of(bytes: &[u8]) -> Vec<Value> {
 /// third request held by its handler, holds those two; the third,
 /// committed after it, is in the Export made once the Run finished.
 ///
-/// Covers: story:6-277, operation:run.export
+/// Covers: `story:6-277`, `operation:run.export`
 #[test]
 fn an_export_holds_the_records_committed_when_the_call_is_made_in_number_order() {
     let env = TestEnv::new();
@@ -396,7 +392,7 @@ fn an_export_holds_the_records_committed_when_the_call_is_made_in_number_order()
 /// `export.save_as` and `export.stream` answer too, so a destination that
 /// compares and sets can refuse a fenced copy's Export (ADR 0003).
 ///
-/// Covers: story:3-43, operation:run.export, operation:export.save_as, operation:export.stream
+/// Covers: `story:3-43`, `operation:run.export`, `operation:export.save_as`, `operation:export.stream`
 #[test]
 fn an_export_carries_the_run_epoch_of_the_state_it_was_written_from() {
     let env = TestEnv::new();
@@ -449,7 +445,7 @@ fn an_export_carries_the_run_epoch_of_the_state_it_was_written_from() {
 /// lines its log writer's thread had not written yet (ADR 0122, #1779). The
 /// record holds each call the Client read answered, in its order.
 ///
-/// Covers: operation:run.export
+/// Covers: `operation:run.export`
 #[test]
 fn an_export_answered_before_the_engine_is_killed_stays_in_the_tests_exercise_record() {
     let env = TestEnv::new();
@@ -486,7 +482,7 @@ fn an_export_answered_before_the_engine_is_killed_stays_in_the_tests_exercise_re
 /// `dataset_unknown`, and a save of an Export ID no engine answered with
 /// `invalid_params`.
 ///
-/// Covers: operation:run.export, operation:export.save_as, error:dataset_unknown
+/// Covers: `operation:run.export`, `operation:export.save_as`, `error:dataset_unknown`
 #[test]
 fn an_export_of_a_dataset_the_crawl_does_not_declare_fails_with_dataset_unknown() {
     let env = TestEnv::new();
@@ -545,7 +541,7 @@ fn crawled_on(env: &TestEnv, site: &Site) -> (Vec<u8>, Vec<u8>, Vec<Value>) {
 /// `LANG=tr_TR.UTF-8` gives the same Export bytes and the same Records,
 /// each committed time in UTC, as the same crawl under the host's own.
 ///
-/// Covers: story:6-277, operation:run.export, operation:run.records
+/// Covers: `story:6-277`, `operation:run.export`, `operation:run.records`
 #[test]
 fn exports_and_records_under_another_time_zone_and_locale_are_byte_identical() {
     let host = TestEnv::new();
@@ -797,7 +793,7 @@ pub(crate) fn table_of(columns: &[&str], records: &[Value]) -> Vec<Vec<String>> 
 /// fields `title` then `price` by `crawl_request.push` carry its columns in
 /// that order, not sorted by name (issue 2394).
 ///
-/// Covers: story:6-278, operation:run.export, operation:crawl_request.push, format:export
+/// Covers: `story:6-278`, `operation:run.export`, `operation:crawl_request.push`, `format:export`
 #[test]
 fn table_exports_carry_a_records_columns_in_the_order_it_was_pushed() {
     let env = TestEnv::new();
@@ -864,7 +860,7 @@ pub(crate) fn third_book() -> Value {
 /// `test_export_xlsx.py` of Foxhound's Python package opens with openpyxl,
 /// a spreadsheet library no Rust build here can take (issue 1679).
 ///
-/// Covers: story:6-278, story:6-277, operation:run.export, operation:export.save_as, format:export
+/// Covers: `story:6-278`, `story:6-277`, `operation:run.export`, `operation:export.save_as`, `format:export`
 #[test]
 fn csv_xlsx_html_and_markdown_exports_carry_every_field_seen_in_first_seen_order() {
     let env = TestEnv::new();
@@ -936,7 +932,7 @@ fn csv_xlsx_html_and_markdown_exports_carry_every_field_seen_in_first_seen_order
 /// sheet; a delimiter of two characters and a sheet name holding `/` fail
 /// with `setting_invalid` naming the key.
 ///
-/// Covers: story:6-278, story:6-277, operation:run.export, setting:export.csv.bom, setting:export.csv.delimiter, setting:export.csv.nested, setting:export.xlsx.sheet, error:setting_invalid
+/// Covers: `story:6-278`, `story:6-277`, `operation:run.export`, `setting:export.csv.bom`, `setting:export.csv.delimiter`, `setting:export.csv.nested`, `setting:export.xlsx.sheet`, `error:setting_invalid`
 #[test]
 fn the_export_settings_shape_csv_and_name_the_xlsx_sheet() {
     let env = TestEnv::new();
@@ -1022,7 +1018,7 @@ fn the_export_settings_shape_csv_and_name_the_xlsx_sheet() {
 /// folder without an Exports folder; the same Dataset exports as CSV. Each
 /// capacity's figures are `goodfetch-dataset`'s tests.
 ///
-/// Covers: operation:run.export, error:sheet_capacity_exceeded
+/// Covers: `operation:run.export`, `error:sheet_capacity_exceeded`
 #[test]
 fn an_xlsx_export_past_what_a_sheet_holds_fails_and_leaves_no_file() {
     let env = TestEnv::new();
@@ -1064,7 +1060,7 @@ fn an_xlsx_export_past_what_a_sheet_holds_fails_and_leaves_no_file() {
 /// control characters, overlong names and decomposed Unicode, leaving no file
 /// written; an ordinary name inside the folder succeeds (positive control).
 ///
-/// Covers: story:4-114, operation:export.save_as, error:path_not_writable
+/// Covers: `story:4-114`, `operation:export.save_as`, `error:path_not_writable`
 #[test]
 fn export_save_as_refuses_hostile_names_from_the_path_table_with_path_not_writable() {
     use goodfetch_engine::hostile_input::{PathShape, check_path};

@@ -333,7 +333,7 @@ fn run_plugin_spend_with_overrides(
     (outcomes, report, received)
 }
 
-/// Covers: story:7-42, error:limit_reached
+/// Covers: `story:7-42`, `error:limit_reached`
 #[test]
 fn a_priced_call_reserves_declared_maximum_settles_at_reported_and_refuses_when_limit_crossed() {
     // Declared max_per_call = 5 at 0.002 USD -> 10_000 millionths worst case per call.
@@ -396,7 +396,7 @@ fn a_priced_call_reserves_declared_maximum_settles_at_reported_and_refuses_when_
     assert_eq!(report["stop_reason"]["kind"], json!("limit"));
 }
 
-/// Covers: story:7-42, error:plugin_price_unknown
+/// Covers: `story:7-42`, `error:plugin_price_unknown`
 #[test]
 fn an_unpriced_unit_under_a_currency_limit_fails_with_plugin_price_unknown_and_runs_without_one() {
     let manifest = manifest_with_spend(
@@ -445,7 +445,7 @@ fn an_unpriced_unit_under_a_currency_limit_fails_with_plugin_price_unknown_and_r
     assert_eq!(report_free["lifecycle"], json!("finished"));
 }
 
-/// Covers: story:7-42, error:limit_reached
+/// Covers: `story:7-42`, `error:limit_reached`
 #[test]
 fn an_over_maximum_report_is_recorded_in_full_flagged_and_stops_the_run_when_crossing_the_limit() {
     // max_per_call = 2 at 0.002 USD -> worst reservation = 4_000 (fits within 10_000 Limit).
@@ -532,7 +532,7 @@ fn an_over_maximum_report_is_recorded_in_full_flagged_and_stops_the_run_when_cro
 /// `setting_not_applicable`, while Operator policy accepts it and preserves it
 /// across nearer layers setting `plugins.<name>.settings`.
 ///
-/// Covers: story:7-19, error:setting_not_applicable
+/// Covers: `story:7-19`, `error:setting_not_applicable`
 #[test]
 fn plugins_spend_override_is_operator_policy_only() {
     let spend_only_map = serde_json::from_value(json!({
@@ -610,7 +610,7 @@ fn plugins_spend_override_is_operator_policy_only() {
 /// the manifest's declared price (or supplies one for an unpriced unit) in
 /// #940's reservation.
 ///
-/// Covers: story:7-19, story:7-42
+/// Covers: `story:7-19`, `story:7-42`
 #[test]
 fn an_operator_price_override_replaces_the_declared_price_in_reservation() {
     let overrides = BTreeMap::from([(
@@ -727,7 +727,7 @@ fn record_stream_contribution() -> Contribution {
 /// `usage.other`) and writes a destination record to `trace/plugin-streams.jsonl`
 /// through `RunTrace`'s writer (ADR 0033, issue 833).
 ///
-/// Covers: story:7-55, story:7-61
+/// Covers: `story:7-55`, `story:7-61`
 #[test]
 fn run_stream_accountant_records_bytes_and_time_in_usage_and_destination_in_run_trace() {
     use goodfetch_protocol::home::RUN_TRACE_PLUGIN_STREAMS;
@@ -1024,7 +1024,7 @@ fn assert_run_report_plugin_usage(report: &Value) {
 /// `plugin_stream_bytes` and `plugin_units`, and marks Plugin-produced figures
 /// both on the figure (`from_plugin: true`) and in `warnings` (`plugin_figures`).
 ///
-/// Covers: story:7-25
+/// Covers: `story:7-25`
 #[test]
 fn run_report_lists_plugins_confinement_usage_and_marks_plugin_produced_figures() {
     let env = TestEnv::new();

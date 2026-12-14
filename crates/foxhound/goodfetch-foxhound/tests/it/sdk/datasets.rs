@@ -6,10 +6,6 @@
 //! refuses. Caught, the attempt keeps the others; escaped, the request
 //! fails without a retry. TypeScript's `datasets.test.ts` and Python's
 //! `test_datasets_attached.py` of Foxhound's packages are its twins.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 
@@ -152,7 +148,7 @@ fn drained<T>(channel: &mut UnboundedReceiver<T>) -> Vec<T> {
 /// its schema, and a note holds NaN: the program refuses both. The engine
 /// refuses the note without its key.
 ///
-/// Covers: story:11-1058, story:11-1059, error:record_invalid
+/// Covers: `story:11-1058`, `story:11-1059`, `error:record_invalid`
 #[test]
 fn a_record_is_refused_before_it_is_sent_and_fails_its_request_when_it_escapes() {
     let env = TestEnv::new();
@@ -293,7 +289,7 @@ fn kettle_shelf() -> (Crawl<'static>, Label<()>, Dataset<Value>) {
 /// it. The engine refuses the Record without its key into the rejection
 /// table, which reads with its reason, issue, request and URL.
 ///
-/// Covers: story:11-1060, story:11-1061, story:11-1070, error:record_invalid
+/// Covers: `story:11-1060`, `story:11-1061`, `story:11-1070`, `error:record_invalid`
 #[test]
 fn reads_records_as_a_readers_type_past_after_and_the_rejection_table() {
     let env = TestEnv::new();

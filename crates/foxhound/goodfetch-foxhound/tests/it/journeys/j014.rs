@@ -27,7 +27,7 @@ fn paused_for() -> Value {
     json!({ "kind": "pause" })
 }
 
-/// Covers: story:3-35, row:RT-11
+/// Covers: `story:3-35`, `row:RT-11`
 #[test]
 #[expect(
     clippy::too_many_lines,

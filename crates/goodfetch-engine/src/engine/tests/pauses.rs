@@ -58,7 +58,7 @@ fn pauses() -> Contribution {
     ))
 }
 
-/// Covers: story:3-163, operation:run.progress
+/// Covers: `story:3-163`, `operation:run.progress`
 #[rstest]
 #[case::by_the_program(PauseOrigin::Program, json!({ "by": "program" }))]
 #[case::by_the_engine(

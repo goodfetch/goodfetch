@@ -8,10 +8,6 @@
 //! kill on its own (ADR 0064: a longer limit is no fix). Together the parts
 //! take every capability of the suite's case list once, so each Feature is
 //! still proved by its cases, and each part keeps its own document.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_conformance::{
     EngineMode, EngineTarget, ProtocolSuite, ProvingGround, run_protocol_suite,
@@ -213,25 +209,25 @@ fn prove_in(env: &TestEnv, (_, capabilities): Part, name: &str) {
     );
 }
 
-/// Covers: story:5-61, story:5-60, story:5-62, operation:run.new_session, operation:session.new_page, operation:session.close, error:closed, error:setting_not_applicable, error:capability_unavailable, error:run_ended, story:5-79, setting:session.page_check, error:logged_out, error:page_check_failed, operation:run.new_page, operation:page.goto, error:setting_invalid, story:5-88, story:5-89, error:proxy_unavailable, error:proxy_auth_failed, setting:proxy.server, setting:proxy.password, error:setting_locked, story:5-91, story:5-92, story:5-93, story:8-63, story:8-58, story:8-59, error:blocked, error:challenge_unsolved, operation:locator.click, operation:page.wait_for_url, operation:page.evaluate, operation:page.request, operation:session.pages, setting:session.source, operation:run.start, story:8-64, story:4-59, error:secret_unavailable, setting:timeout.secret
+/// Covers: `story:5-61`, `story:5-60`, `story:5-62`, `operation:run.new_session`, `operation:session.new_page`, `operation:session.close`, `error:closed`, `error:setting_not_applicable`, `error:capability_unavailable`, `error:run_ended`, `story:5-79`, `setting:session.page_check`, `error:logged_out`, `error:page_check_failed`, `operation:run.new_page`, `operation:page.goto`, `error:setting_invalid`, `story:5-88`, `story:5-89`, `error:proxy_unavailable`, `error:proxy_auth_failed`, `setting:proxy.server`, `setting:proxy.password`, `error:setting_locked`, `story:5-91`, `story:5-92`, `story:5-93`, `story:8-63`, `story:8-58`, `story:8-59`, `error:blocked`, `error:challenge_unsolved`, `operation:locator.click`, `operation:page.wait_for_url`, `operation:page.evaluate`, `operation:page.request`, `operation:session.pages`, `setting:session.source`, `operation:run.start`, `story:8-64`, `story:4-59`, `error:secret_unavailable`, `setting:timeout.secret`
 #[test]
 fn the_page_suite_proves_sessions_against_collies_attached_engine() {
     prove(SESSIONS);
 }
 
-/// Covers: story:5-90, setting:politeness.proxy.concurrency, setting:politeness.proxy.rate, setting:politeness.sharing, setting:proxy.server, setting:proxy.username, error:proxy_unavailable, operation:run.new_page, operation:page.goto, story:8-64, error:blocked
+/// Covers: `story:5-90`, `setting:politeness.proxy.concurrency`, `setting:politeness.proxy.rate`, `setting:politeness.sharing`, `setting:proxy.server`, `setting:proxy.username`, `error:proxy_unavailable`, `operation:run.new_page`, `operation:page.goto`, `story:8-64`, `error:blocked`
 #[test]
 fn the_page_suite_proves_proxy_limits_against_collies_attached_engine() {
     prove(PROXY_LIMITS);
 }
 
-/// Covers: story:5-61, story:5-23, story:5-24, story:5-26, operation:run.new_page, operation:page.goto, operation:page.reload, operation:page.go_back, operation:page.go_forward, operation:page.wait_for_url, operation:page.wait_for_response, error:navigation_failed, error:navigation_interrupted, story:5-29, story:5-30, story:5-31, error:too_many_redirects, error:response_truncated, event:page.download, story:3-52, setting:timeout.navigation, error:deadline_exceeded
+/// Covers: `story:5-61`, `story:5-23`, `story:5-24`, `story:5-26`, `operation:run.new_page`, `operation:page.goto`, `operation:page.reload`, `operation:page.go_back`, `operation:page.go_forward`, `operation:page.wait_for_url`, `operation:page.wait_for_response`, `error:navigation_failed`, `error:navigation_interrupted`, `story:5-29`, `story:5-30`, `story:5-31`, `error:too_many_redirects`, `error:response_truncated`, `event:page.download`, `story:3-52`, `setting:timeout.navigation`, `error:deadline_exceeded`
 #[test]
 fn the_page_suite_proves_navigation_against_collies_attached_engine() {
     prove(NAVIGATION);
 }
 
-/// Covers: story:6-1, story:6-8, story:6-12, story:6-9, story:6-10, story:6-14, story:6-2, story:6-3, story:6-4, story:6-5, story:6-6, story:6-7, operation:page.formats, operation:page.wait_for_function, operation:page.evaluate, operation:locator.wait_for, setting:filter_lists.ads
+/// Covers: `story:6-1`, `story:6-8`, `story:6-12`, `story:6-9`, `story:6-10`, `story:6-14`, `story:6-2`, `story:6-3`, `story:6-4`, `story:6-5`, `story:6-6`, `story:6-7`, `operation:page.formats`, `operation:page.wait_for_function`, `operation:page.evaluate`, `operation:locator.wait_for`, `setting:filter_lists.ads`
 #[test]
 fn the_page_suite_proves_formats_against_collies_attached_engine() {
     prove(FORMATS);
@@ -245,7 +241,7 @@ fn the_page_suite_proves_formats_against_collies_attached_engine() {
 /// holds a space and a non-ASCII letter. The Release suite runs it with the
 /// Pre-merge suite's tests.
 ///
-/// Covers: story:6-1, story:6-2, story:6-3, story:6-4, story:6-5, story:6-6, story:6-7, operation:page.formats
+/// Covers: `story:6-1`, `story:6-2`, `story:6-3`, `story:6-4`, `story:6-5`, `story:6-6`, `story:6-7`, `operation:page.formats`
 #[test]
 fn the_page_suite_proves_formats_under_another_time_zone_and_locale() {
     let elsewhere = TestEnv::new()
@@ -262,19 +258,19 @@ fn the_page_suite_proves_formats_under_another_time_zone_and_locale() {
     prove_in(&elsewhere, FORMATS, "formats-chatham-tr");
 }
 
-/// Covers: story:6-11, story:6-1, story:6-2, story:6-3, setting:content.extractor, operation:page.formats, operation:run.new_page, operation:run.new_session, operation:session.new_page, error:setting_invalid, error:setting_not_applicable
+/// Covers: `story:6-11`, `story:6-1`, `story:6-2`, `story:6-3`, `setting:content.extractor`, `operation:page.formats`, `operation:run.new_page`, `operation:run.new_session`, `operation:session.new_page`, `error:setting_invalid`, `error:setting_not_applicable`
 #[test]
 fn the_page_suite_proves_the_extractor_against_collies_attached_engine() {
     prove(FORMATS_EXTRACTOR);
 }
 
-/// Covers: story:5-56, story:5-11, operation:run.new_page, operation:page.goto
+/// Covers: `story:5-56`, `story:5-11`, `operation:run.new_page`, `operation:page.goto`
 #[test]
 fn the_page_suite_proves_launch_against_collies_attached_engine() {
     prove(LAUNCH);
 }
 
-/// Covers: story:8-1, story:8-13, story:8-101, setting:browser.access_mode, setting:stealth.fingerprint_method, setting:stealth.allow_runtime, operation:run.new_page, operation:page.goto, operation:page.lend, operation:cdp_endpoint.close
+/// Covers: `story:8-1`, `story:8-13`, `story:8-101`, `setting:browser.access_mode`, `setting:stealth.fingerprint_method`, `setting:stealth.allow_runtime`, `operation:run.new_page`, `operation:page.goto`, `operation:page.lend`, `operation:cdp_endpoint.close`
 #[test]
 fn the_page_suite_proves_launch_stealth_against_collies_attached_engine() {
     if skipped_without_gui_session(
@@ -285,103 +281,103 @@ fn the_page_suite_proves_launch_stealth_against_collies_attached_engine() {
     prove(LAUNCH_STEALTH);
 }
 
-/// Covers: story:5-2, story:5-3, story:5-7, story:5-9, story:5-10, story:5-18, operation:locator.click, operation:locator.fill, operation:locator.press, operation:page.read, operation:page.keyboard.down, operation:page.keyboard.up, operation:page.keyboard.press, operation:page.keyboard.type, operation:page.keyboard.insert_text, operation:page.mouse.move, operation:page.mouse.down, operation:page.mouse.up, operation:page.mouse.click, operation:page.mouse.dblclick, operation:page.mouse.wheel, operation:page.touchscreen.tap
+/// Covers: `story:5-2`, `story:5-3`, `story:5-7`, `story:5-9`, `story:5-10`, `story:5-18`, `operation:locator.click`, `operation:locator.fill`, `operation:locator.press`, `operation:page.read`, `operation:page.keyboard.down`, `operation:page.keyboard.up`, `operation:page.keyboard.press`, `operation:page.keyboard.type`, `operation:page.keyboard.insert_text`, `operation:page.mouse.move`, `operation:page.mouse.down`, `operation:page.mouse.up`, `operation:page.mouse.click`, `operation:page.mouse.dblclick`, `operation:page.mouse.wheel`, `operation:page.touchscreen.tap`
 #[test]
 fn the_page_suite_proves_locators_against_collies_attached_engine() {
     prove(LOCATORS);
 }
 
-/// Covers: operation:page.goto, story:5-40, story:5-41, story:5-42, setting:cache.mode, operation:page.route, operation:session.route, operation:route.continue, operation:route.fallback, operation:route.fulfill, operation:route.abort, operation:route.fetch, operation:page.evaluate, error:page_handler_failed, error:route_already_handled, error:egress_refused, error:header_value_invalid, error:closed
+/// Covers: `operation:page.goto`, `story:5-40`, `story:5-41`, `story:5-42`, `setting:cache.mode`, `operation:page.route`, `operation:session.route`, `operation:route.continue`, `operation:route.fallback`, `operation:route.fulfill`, `operation:route.abort`, `operation:route.fetch`, `operation:page.evaluate`, `error:page_handler_failed`, `error:route_already_handled`, `error:egress_refused`, `error:header_value_invalid`, `error:closed`
 #[test]
 fn the_page_suite_proves_routes_against_collies_attached_engine() {
     prove(ROUTES);
 }
 
-/// Covers: error:navigation_failed, story:5-42, operation:page.route, operation:route.continue, story:5-94, story:5-95, story:5-96, setting:filter_lists.ads, setting:filter_lists.trackers, setting:filter_lists.annoyances, setting:filter_lists.first_party_scripts, setting:browser.block_resources, error:setting_invalid, operation:page.goto
+/// Covers: `error:navigation_failed`, `story:5-42`, `operation:page.route`, `operation:route.continue`, `story:5-94`, `story:5-95`, `story:5-96`, `setting:filter_lists.ads`, `setting:filter_lists.trackers`, `setting:filter_lists.annoyances`, `setting:filter_lists.first_party_scripts`, `setting:browser.block_resources`, `error:setting_invalid`, `operation:page.goto`
 #[test]
 fn the_page_suite_proves_clean_up_blocking_against_collies_attached_engine() {
     prove(CLEAN_UP_BLOCKING);
 }
 
-/// Covers: error:navigation_failed, operation:page.route, story:5-99, setting:session.page_check, operation:run.new_session, operation:session.new_page, operation:page.goto, error:page_check_failed, operation:page.evaluate
+/// Covers: `error:navigation_failed`, `operation:page.route`, `story:5-99`, `setting:session.page_check`, `operation:run.new_session`, `operation:session.new_page`, `operation:page.goto`, `error:page_check_failed`, `operation:page.evaluate`
 #[test]
 fn the_page_suite_proves_clean_up_blocking_off_against_collies_attached_engine() {
     prove(CLEAN_UP_BLOCKING_OFF);
 }
 
-/// Covers: operation:locator.click, operation:page.formats, story:5-98, setting:live_view.hiding, operation:page.goto
+/// Covers: `operation:locator.click`, `operation:page.formats`, `story:5-98`, `setting:live_view.hiding`, `operation:page.goto`
 #[test]
 fn the_page_suite_proves_clean_up_hiding_against_collies_attached_engine() {
     prove(CLEAN_UP_HIDING);
 }
 
-/// Covers: story:5-100, setting:consent.handling, story:5-101, error:blocked, operation:page.evaluate, setting:consent.domains, setting:consent.on_wall, error:setting_locked, error:capability_unavailable, story:12-26, operation:needs_you.list, story:5-103, setting:consent.gpc
+/// Covers: `story:5-100`, `setting:consent.handling`, `story:5-101`, `error:blocked`, `operation:page.evaluate`, `setting:consent.domains`, `setting:consent.on_wall`, `error:setting_locked`, `error:capability_unavailable`, `story:12-26`, `operation:needs_you.list`, `story:5-103`, `setting:consent.gpc`
 #[test]
 fn the_page_suite_proves_consent_against_collies_attached_engine() {
     prove(CONSENT);
 }
 
-/// Covers: error:response_truncated, error:egress_refused, story:5-46, story:5-48, operation:page.on, operation:response.body, operation:page.wait_for_request_finished, error:body_unavailable, event:page.console, event:page.page_error, event:page.request, event:page.request_finished, event:page.request_failed, event:page.response, event:page.web_socket, event:web_socket.frame_sent, event:web_socket.frame_received, event:web_socket.close, event:page.load, event:page.dom_content_loaded
+/// Covers: `error:response_truncated`, `error:egress_refused`, `story:5-46`, `story:5-48`, `operation:page.on`, `operation:response.body`, `operation:page.wait_for_request_finished`, `error:body_unavailable`, `event:page.console`, `event:page.page_error`, `event:page.request`, `event:page.request_finished`, `event:page.request_failed`, `event:page.response`, `event:page.web_socket`, `event:web_socket.frame_sent`, `event:web_socket.frame_received`, `event:web_socket.close`, `event:page.load`, `event:page.dom_content_loaded`
 #[test]
 fn the_page_suite_proves_events_against_collies_attached_engine() {
     prove(EVENTS);
 }
 
-/// Covers: operation:run.new_session, operation:page.route, operation:session.route, event:page.request, event:page.response, story:5-25, story:5-49, story:5-50, setting:browser.service_workers, operation:page.wait_for_response, operation:page.wait_for_load_state, operation:page.wait_for_url, operation:locator.click, setting:session.page_check, error:logged_out, story:5-56, setting:browser.headless, operation:page.goto
+/// Covers: `operation:run.new_session`, `operation:page.route`, `operation:session.route`, `event:page.request`, `event:page.response`, `story:5-25`, `story:5-49`, `story:5-50`, `setting:browser.service_workers`, `operation:page.wait_for_response`, `operation:page.wait_for_load_state`, `operation:page.wait_for_url`, `operation:locator.click`, `setting:session.page_check`, `error:logged_out`, `story:5-56`, `setting:browser.headless`, `operation:page.goto`
 #[test]
 fn the_page_suite_proves_page_states_against_collies_attached_engine() {
     prove(PAGE_STATES);
 }
 
-/// Covers: operation:run.new_session, operation:session.new_page, error:navigation_failed, error:too_many_redirects, error:response_truncated, error:egress_refused, error:setting_invalid, operation:response.body, story:5-44, story:5-45, story:5-47, operation:page.request, error:header_value_invalid, error:response_limit_exceeded
+/// Covers: `operation:run.new_session`, `operation:session.new_page`, `error:navigation_failed`, `error:too_many_redirects`, `error:response_truncated`, `error:egress_refused`, `error:setting_invalid`, `operation:response.body`, `story:5-44`, `story:5-45`, `story:5-47`, `operation:page.request`, `error:header_value_invalid`, `error:response_limit_exceeded`
 #[test]
 fn the_page_suite_proves_page_request_against_collies_attached_engine() {
     prove(PAGE_REQUEST);
 }
 
-/// Covers: operation:page.goto, operation:locator.click, error:page_handler_failed, story:5-52, story:5-53, operation:page.on_dialog, operation:dialog.accept, operation:dialog.dismiss, error:dialog_already_handled
+/// Covers: `operation:page.goto`, `operation:locator.click`, `error:page_handler_failed`, `story:5-52`, `story:5-53`, `operation:page.on_dialog`, `operation:dialog.accept`, `operation:dialog.dismiss`, `error:dialog_already_handled`
 #[test]
 fn the_page_suite_proves_dialogs_against_collies_attached_engine() {
     prove(DIALOGS);
 }
 
-/// Covers: error:closed, operation:page.on, story:5-55, event:page.popup, operation:session.on, event:session.page, operation:session.pages, operation:page.close, event:page.close
+/// Covers: `error:closed`, `operation:page.on`, `story:5-55`, `event:page.popup`, `operation:session.on`, `event:session.page`, `operation:session.pages`, `operation:page.close`, `event:page.close`
 #[test]
 fn the_page_suite_proves_popups_against_collies_attached_engine() {
     prove(POPUPS);
 }
 
-/// Covers: operation:page.reload, story:5-34, story:5-35, operation:page.evaluate, operation:page.add_init_script, error:page_value_invalid, error:page_function_failed, operation:locator.evaluate_all, story:6-23, story:6-24, story:6-25, story:6-26, story:6-27, operation:locator.scroll_collect, error:deadline_exceeded, setting:timeout.action
+/// Covers: `operation:page.reload`, `story:5-34`, `story:5-35`, `operation:page.evaluate`, `operation:page.add_init_script`, `error:page_value_invalid`, `error:page_function_failed`, `operation:locator.evaluate_all`, `story:6-23`, `story:6-24`, `story:6-25`, `story:6-26`, `story:6-27`, `operation:locator.scroll_collect`, `error:deadline_exceeded`, `setting:timeout.action`
 #[test]
 fn the_page_suite_proves_page_functions_against_collies_attached_engine() {
     prove(PAGE_FUNCTIONS);
 }
 
-/// Covers: operation:page.read
+/// Covers: `operation:page.read`
 #[test]
 fn the_page_suite_proves_page_read_against_collies_attached_engine() {
     prove(READ);
 }
 
-/// Covers: story:5-19, story:5-20, story:5-21, story:5-22, operation:page.wait_for_url, operation:page.wait_for_request, operation:page.wait_for_response, operation:page.wait_for_load_state, operation:page.wait_for_function, operation:locator.wait_for_function, operation:locator.wait_for, operation:locator.wait_for_count, operation:page.evaluate, operation:locator.click, error:deadline_exceeded, setting:timeout.wait, story:5-43, error:pattern_unsupported, operation:page.route
+/// Covers: `story:5-19`, `story:5-20`, `story:5-21`, `story:5-22`, `operation:page.wait_for_url`, `operation:page.wait_for_request`, `operation:page.wait_for_response`, `operation:page.wait_for_load_state`, `operation:page.wait_for_function`, `operation:locator.wait_for_function`, `operation:locator.wait_for`, `operation:locator.wait_for_count`, `operation:page.evaluate`, `operation:locator.click`, `error:deadline_exceeded`, `setting:timeout.wait`, `story:5-43`, `error:pattern_unsupported`, `operation:page.route`
 #[test]
 fn the_page_suite_proves_waits_against_collies_attached_engine() {
     prove(WAITS);
 }
 
-/// Covers: story:6-62, story:6-63, story:6-64, operation:run.new_page, operation:page.goto, operation:locator.click, operation:page.evaluate, operation:page.wait_for_url, operation:page.request, operation:run.new_session, operation:session.new_page, operation:session.close
+/// Covers: `story:6-62`, `story:6-63`, `story:6-64`, `operation:run.new_page`, `operation:page.goto`, `operation:locator.click`, `operation:page.evaluate`, `operation:page.wait_for_url`, `operation:page.request`, `operation:run.new_session`, `operation:session.new_page`, `operation:session.close`
 #[test]
 fn the_page_suite_proves_robots_txt_against_collies_attached_engine() {
     prove(ROBOTS_TXT);
 }
 
-/// Covers: story:6-39, story:6-40, story:6-41, story:6-45, story:6-46, story:6-51, story:8-65, setting:cache.mode, setting:browser.service_workers, setting:proxy.provider, setting:proxy.country, setting:browser.locale, setting:browser.is_mobile, setting:session.page_check, setting:session.source, setting:tls.accept_invalid_certs, operation:run.start, operation:run.finish, operation:page.goto, operation:page.evaluate, operation:run.new_session, operation:session.new_page, operation:session.close, operation:cache.stats, operation:effect.open, operation:effect.close, operation:identity.import, operation:identity.delete
+/// Covers: `story:6-39`, `story:6-40`, `story:6-41`, `story:6-45`, `story:6-46`, `story:6-51`, `story:8-65`, `setting:cache.mode`, `setting:browser.service_workers`, `setting:proxy.provider`, `setting:proxy.country`, `setting:browser.locale`, `setting:browser.is_mobile`, `setting:session.page_check`, `setting:session.source`, `setting:tls.accept_invalid_certs`, `operation:run.start`, `operation:run.finish`, `operation:page.goto`, `operation:page.evaluate`, `operation:run.new_session`, `operation:session.new_page`, `operation:session.close`, `operation:cache.stats`, `operation:effect.open`, `operation:effect.close`, `operation:identity.import`, `operation:identity.delete`
 #[test]
 fn the_page_suite_proves_the_response_cache_against_collies_attached_engine() {
     prove(RESPONSE_CACHE);
 }
 
-/// Covers: story:6-52, story:6-53, story:6-54, story:6-55, story:6-56, story:6-57, story:6-58, story:6-59, story:6-60, story:6-61, error:response_not_recorded, error:recording_invalid, error:response_truncated, setting:site_preferences.read_robots_txt_for_navigation, setting:network.resolve, setting:cache.mode, setting:provenance.log, operation:run.start, operation:page.goto, operation:page.request, operation:page.evaluate, operation:effect.open, operation:effect.close, operation:run.finish
+/// Covers: `story:6-52`, `story:6-53`, `story:6-54`, `story:6-55`, `story:6-56`, `story:6-57`, `story:6-58`, `story:6-59`, `story:6-60`, `story:6-61`, `error:response_not_recorded`, `error:recording_invalid`, `error:response_truncated`, `setting:site_preferences.read_robots_txt_for_navigation`, `setting:network.resolve`, `setting:cache.mode`, `setting:provenance.log`, `operation:run.start`, `operation:page.goto`, `operation:page.request`, `operation:page.evaluate`, `operation:effect.open`, `operation:effect.close`, `operation:run.finish`
 #[test]
 fn the_page_suite_proves_response_recordings_against_collies_attached_engine() {
     prove(RESPONSE_RECORDING);
@@ -393,7 +389,7 @@ fn the_page_suite_proves_response_recordings_against_collies_attached_engine() {
 /// cases pass identically as under the host's environment. The Release suite
 /// runs this test with the Pre-merge suite's tests.
 ///
-/// Covers: story:6-58, story:6-59, operation:run.start, operation:page.goto, operation:page.evaluate, operation:run.finish
+/// Covers: `story:6-58`, `story:6-59`, `operation:run.start`, `operation:page.goto`, `operation:page.evaluate`, `operation:run.finish`
 #[test]
 fn the_page_suite_proves_response_recordings_under_another_time_zone_and_locale() {
     let elsewhere = TestEnv::new()

@@ -7,10 +7,6 @@
     clippy::disallowed_methods,
     reason = "the tests write the settings files the engine reads themselves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::browser_cache::BROWSER_EXECUTABLE_PATH;
 use goodfetch_protocol::catalog::Product;
@@ -80,9 +76,9 @@ browser = "chrome"
 domains = ["example.test"]
 "#;
 
-/// Covers: story:3-93, setting:egress.local_addresses, setting:daemon.tls.cert_file,
-/// setting:daemon.tls.key_file, setting:tls.trusted_cas, setting:tls.client_certificates,
-/// setting:browser.executable_path, setting:session.source
+/// Covers: `story:3-93`, `setting:egress.local_addresses`, `setting:daemon.tls.cert_file`,
+/// `setting:daemon.tls.key_file`, `setting:tls.trusted_cas`, `setting:tls.client_certificates`,
+/// `setting:browser.executable_path`, `setting:session.source`
 #[test]
 fn group_member_scope_applies_machine_specific_settings_only_on_its_member() {
     let (_env, files) = setup_files(Some(MULTI_MEMBER_POLICY), Some(MULTI_MEMBER_USER));

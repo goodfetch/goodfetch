@@ -72,7 +72,7 @@ async fn answer_to(client: &mut Client, id: i64) -> Value {
 /// A report read of a live Run waits for its end, and the Run goes on
 /// meanwhile: the read never ends it.
 ///
-/// Covers: story:3-165, operation:run.report
+/// Covers: `story:3-165`, `operation:run.report`
 #[test]
 fn a_live_runs_report_arrives_at_its_end_and_the_read_never_ends_it() {
     let (noted, report) = attached(&engine(Product::Collie), |mut client| async move {
@@ -117,7 +117,7 @@ fn a_live_runs_report_arrives_at_its_end_and_the_read_never_ends_it() {
 /// The ending call alone answers its settings (ADR 0102's note); the
 /// engine that ended it adds only the last Checkpoint it wrote of it.
 ///
-/// Covers: story:3-165, operation:run.report
+/// Covers: `story:3-165`, `operation:run.report`
 #[test]
 fn an_ended_runs_later_report_is_the_one_its_run_file_keeps_in_the_engine_that_ended_it_too() {
     let env = TestEnv::new();
@@ -149,7 +149,7 @@ fn an_ended_runs_later_report_is_the_one_its_run_file_keeps_in_the_engine_that_e
 /// its last value, its report raises `run_interrupted`, and a resume with
 /// its Run ID takes it up at the next run epoch.
 ///
-/// Covers: story:3-164, story:3-165, operation:run.progress, operation:run.report, error:run_interrupted
+/// Covers: `story:3-164`, `story:3-165`, `operation:run.progress`, `operation:run.report`, `error:run_interrupted`
 #[test]
 fn a_run_whose_engine_died_says_writer_none_until_a_resume_with_its_id_takes_it_up() {
     let env = TestEnv::new();
@@ -217,7 +217,7 @@ fn a_run_whose_engine_died_says_writer_none_until_a_resume_with_its_id_takes_it_
 /// its committed state: the read takes no lock, so the writer keeps its
 /// own throughout.
 ///
-/// Covers: story:3-165, operation:run.progress
+/// Covers: `story:3-165`, `operation:run.progress`
 #[test]
 fn a_read_of_a_run_another_engine_writes_never_takes_its_writer_lock() {
     let env = TestEnv::new();
@@ -251,7 +251,7 @@ fn a_read_of_a_run_another_engine_writes_never_takes_its_writer_lock() {
 /// holds the Run, reading its run file again, and raises
 /// `run_interrupted` once the writer is gone without an end.
 ///
-/// Covers: story:3-165, operation:run.report, error:run_interrupted
+/// Covers: `story:3-165`, `operation:run.report`, `error:run_interrupted`
 #[test]
 fn a_report_read_of_a_run_another_engine_writes_waits_for_the_writer() {
     let env = TestEnv::new();

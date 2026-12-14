@@ -61,7 +61,6 @@ describe(
           throw new Error(`missing resolve entry for ${host}`);
         }
 
-        // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK's own factory.
         await using foxhound = await Foxhound.connect({ env });
         const tools = foxhoundTools(foxhound, { profile: "crawl" });
 

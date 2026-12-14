@@ -13,10 +13,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::sync::Arc;
 
@@ -91,7 +87,7 @@ fn verified_both_ways(env: &TestEnv) -> (Value, Value) {
     (serde_json::from_str(&printed.stdout).unwrap(), answered)
 }
 
-/// Covers: story:4-69, story:4-70, command:audit.verify, operation:audit.verify
+/// Covers: `story:4-69`, `story:4-70`, `command:audit.verify`, `operation:audit.verify`
 #[test]
 fn audit_verify_finds_a_log_written_through_record_intact() {
     let env = TestEnv::new();
@@ -113,15 +109,15 @@ fn audit_verify_finds_a_log_written_through_record_intact() {
 /// the Daemon of the major, which they start, under `--daemon`; either
 /// prints the same (ticket #1183).
 ///
-/// Covers: story:4-70, story:4-71, story:11-199
+/// Covers: `story:4-70`, `story:4-71`, `story:11-199`
 #[rstest]
-/// Covers: command:audit.verify
+/// Covers: `command:audit.verify`
 #[case::verify_attached("verify", On::Attached, json!([{ "intact": true, "entries": 2 }]))]
-/// Covers: command:audit.verify
+/// Covers: `command:audit.verify`
 #[case::verify_daemon("verify", On::Daemon, json!([{ "intact": true, "entries": 2 }]))]
-/// Covers: command:audit.export
+/// Covers: `command:audit.export`
 #[case::export_attached("export", On::Attached, json!([1, 2]))]
-/// Covers: command:audit.export
+/// Covers: `command:audit.export`
 #[case::export_daemon("export", On::Daemon, json!([1, 2]))]
 fn audit_verify_and_export_run_on_the_engine_their_flags_choose(
     #[case] command: &str,
@@ -160,7 +156,7 @@ fn audit_verify_and_export_run_on_the_engine_their_flags_choose(
     );
 }
 
-/// Covers: story:4-70, command:audit.verify, operation:audit.verify
+/// Covers: `story:4-70`, `command:audit.verify`, `operation:audit.verify`
 #[test]
 fn audit_verify_names_the_first_entry_an_edit_broke() {
     let env = TestEnv::new();
@@ -184,7 +180,7 @@ fn audit_verify_names_the_first_entry_an_edit_broke() {
     );
 }
 
-/// Covers: format:audit-log, error:format_version_unsupported
+/// Covers: `format:audit-log`, `error:format_version_unsupported`
 #[test]
 fn audit_verify_refuses_a_log_of_a_newer_major() {
     let env = TestEnv::new();
@@ -257,7 +253,7 @@ fn verified_file(env: &TestEnv, jsonl: &str) -> Value {
     serde_json::from_str(&printed.stdout).unwrap()
 }
 
-/// Covers: story:4-71, command:audit.export, operation:audit.export
+/// Covers: `story:4-71`, `command:audit.export`, `operation:audit.export`
 #[test]
 fn audit_export_writes_each_entry_with_its_hash_as_one_json_line_in_sequence() {
     let env = TestEnv::new();
@@ -287,7 +283,7 @@ fn audit_export_writes_each_entry_with_its_hash_as_one_json_line_in_sequence() {
     );
 }
 
-/// Covers: story:4-71, operation:audit.export
+/// Covers: `story:4-71`, `operation:audit.export`
 #[test]
 fn audit_export_answers_over_the_protocol_the_entries_the_cli_writes() {
     let env = TestEnv::new();
@@ -311,7 +307,7 @@ fn audit_export_answers_over_the_protocol_the_entries_the_cli_writes() {
 /// mismatch, and `0` for an intact one, so a gate that reads only the exit
 /// code catches an edit (ADR 0069).
 ///
-/// Covers: story:4-70, story:4-71, command:audit.verify, exit:audit_log_not_intact
+/// Covers: `story:4-70`, `story:4-71`, `command:audit.verify`, `exit:audit_log_not_intact`
 #[test]
 fn audit_verify_exits_22_for_a_log_or_export_that_does_not_verify() {
     let env = TestEnv::new();
@@ -363,7 +359,7 @@ fn audit_verify_exits_22_for_a_log_or_export_that_does_not_verify() {
 /// The positive control and the tampered copy: the export as written
 /// verifies intact off the machine, and the same export with one entry
 /// edited is reported at it.
-/// Covers: story:4-71, command:audit.export, command:audit.verify
+/// Covers: `story:4-71`, `command:audit.export`, `command:audit.verify`
 #[test]
 fn an_exported_log_verifies_intact_and_an_edit_to_it_shows() {
     let env = TestEnv::new();
@@ -388,7 +384,7 @@ fn an_exported_log_verifies_intact_and_an_edit_to_it_shows() {
 /// layer that set it: `audit.retention` from the user configuration, and
 /// the defaults of `audit.otlp`, off, and `audit.refusals_per_minute`, 10
 /// (#2324).
-/// Covers: story:4-72, command:config.explain, setting:audit.retention, setting:audit.otlp
+/// Covers: `story:4-72`, `command:config.explain`, `setting:audit.retention`, `setting:audit.otlp`
 #[test]
 fn config_explain_audit_shows_its_retention_and_otlp_keys_with_their_layer() {
     let env = TestEnv::new();
@@ -447,7 +443,7 @@ pub(crate) fn key_by_reference(more: &str) -> String {
 /// `audit verify` reports the log intact from it; the export starts with
 /// the anchor, then the pruning record and the Run's entry, in the order
 /// the start's pass and the Run's append reached the log.
-/// Covers: story:4-72, setting:audit.retention, command:audit.verify, command:audit.export, operation:audit.verify, operation:audit.export
+/// Covers: `story:4-72`, `setting:audit.retention`, `command:audit.verify`, `command:audit.export`, `operation:audit.verify`, `operation:audit.export`
 #[test]
 fn under_audit_retention_an_engine_prunes_the_old_entries_and_the_log_verifies_from_its_anchor() {
     let env = TestEnv::new();
@@ -484,7 +480,7 @@ fn under_audit_retention_an_engine_prunes_the_old_entries_and_the_log_verifies_f
 }
 
 /// With `audit.retention` unset, the default, the same old entries stay.
-/// Covers: story:4-72, setting:audit.retention, command:audit.export, operation:audit.export
+/// Covers: `story:4-72`, `setting:audit.retention`, `command:audit.export`, `operation:audit.export`
 #[test]
 fn with_audit_retention_unset_an_engine_prunes_nothing() {
     let env = TestEnv::new();
@@ -556,7 +552,7 @@ fn events_of(requests: impl Iterator<Item = ExportLogsServiceRequest>) -> Vec<Va
 /// With `otlp.logs_endpoint` naming a collector, each new entry the engine
 /// appends reaches it as an OpenTelemetry event, the exported line as its
 /// body, only while `audit.otlp` is on; the entry is in the log either way.
-/// Covers: story:4-71, setting:audit.otlp, setting:otlp.logs_endpoint, command:audit.export, operation:audit.export
+/// Covers: `story:4-71`, `setting:audit.otlp`, `setting:otlp.logs_endpoint`, `command:audit.export`, `operation:audit.export`
 #[rstest]
 #[case::with_audit_otlp_on(true)]
 #[case::with_audit_otlp_off(false)]

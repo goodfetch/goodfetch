@@ -1,10 +1,6 @@
 //! `resolve` as a table over Access modes, Session sources and browser
 //! families: each case gives a Session's own settings, its Run's and its
 //! user configuration's, and the plan or the refusal it opens with.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::request_signing::SignatureProfile;
 use goodfetch_engine::settings::{Layers, Resolved, Values, resolve as resolve_settings};
@@ -125,11 +121,11 @@ const RUN: SettingsLayer = SettingsLayer::Run;
 const USER: SettingsLayer = SettingsLayer::UserConfiguration;
 const NOTHING: Value = Value::Null;
 
-/// Covers: story:8-2, story:8-3, story:8-4, story:8-5, story:8-6, story:8-9, story:8-10, story:8-102
-/// Covers: setting:browser.access_mode, setting:stealth.fingerprint_method, setting:stealth.generated_identity, setting:browser.headless_shell
-/// Covers: setting:stealth.identity.os, setting:stealth.identity.device, setting:stealth.identity.brand
-/// Covers: setting:stealth.human_input, setting:stealth.chromium_build, setting:stealth.allow_runtime
-/// Covers: setting:identified.signing_key, setting:identified.signature_agent, setting:identified.signature_profile
+/// Covers: `story:8-2`, `story:8-3`, `story:8-4`, `story:8-5`, `story:8-6`, `story:8-9`, `story:8-10`, `story:8-102`
+/// Covers: `setting:browser.access_mode`, `setting:stealth.fingerprint_method`, `setting:stealth.generated_identity`, `setting:browser.headless_shell`
+/// Covers: `setting:stealth.identity.os`, `setting:stealth.identity.device`, `setting:stealth.identity.brand`
+/// Covers: `setting:stealth.human_input`, `setting:stealth.chromium_build`, `setting:stealth.allow_runtime`
+/// Covers: `setting:identified.signing_key`, `setting:identified.signature_agent`, `setting:identified.signature_profile`
 #[rstest]
 // Modes, on a fresh Session of the Chromium family.
 #[case::nothing_set_is_standard(json!({}), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Ok(standard(SettingsLayer::Default)))]
@@ -284,7 +280,7 @@ fn a_session_runs_on_its_sources_browser_family(
 /// input, what it is drawn from and the headful browser `stealth` defaults
 /// to open.
 ///
-/// Covers: setting:stealth.fingerprint_method, setting:stealth.generated_identity, setting:stealth.human_input, setting:stealth.identity.os, setting:stealth.chromium_build
+/// Covers: `setting:stealth.fingerprint_method`, `setting:stealth.generated_identity`, `setting:stealth.human_input`, `setting:stealth.identity.os`, `setting:stealth.chromium_build`
 #[rstest]
 #[case::standard(json!({}), json!({}), json!({}), Ok(()))]
 #[case::identified(json!({}), json!({}), json!({ "browser": { "access_mode": "identified" }, "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example" } }), Ok(()))]
@@ -317,7 +313,7 @@ fn only_what_this_engine_builds_opens(
 /// setting that names a value outside the population, or that empties it,
 /// in the layer that set it.
 ///
-/// Covers: story:8-38, setting:stealth.identity.os, setting:stealth.identity.device, setting:stealth.identity.brand
+/// Covers: `story:8-38`, `setting:stealth.identity.os`, `setting:stealth.identity.device`, `setting:stealth.identity.brand`
 #[rstest]
 #[case::an_os_outside_the_population(json!({ "os": ["ios"] }), json!({}), BrowserFamily::Chromium, "stealth.identity.os", RUN)]
 #[case::a_configured_brand_firefox_has_not(json!({}), json!({ "stealth": { "identity": { "brand": ["edge"] } } }), BrowserFamily::Firefox, "stealth.identity.brand", USER)]
@@ -359,7 +355,7 @@ fn an_identity_outside_the_population_is_refused(
 /// `stealth.identity.os` that leaves it out and a device the machine is
 /// not.
 ///
-/// Covers: story:8-36, setting:stealth.generated_identity, setting:stealth.identity.os, setting:stealth.identity.device
+/// Covers: `story:8-36`, `setting:stealth.generated_identity`, `setting:stealth.identity.os`, `setting:stealth.identity.device`
 #[rstest]
 #[case::the_os_set(json!({ "fingerprint_method": "basic", "identity": { "os": ["android", HOST_OS] } }), Ok(Some(HOST_OS)))]
 #[case::the_fallback(json!({}), Ok(Some(HOST_OS)))]
@@ -407,7 +403,7 @@ fn a_stealth_session_draws_its_identity_from_its_narrowing(
 /// at Run start, while a Borrowed browser entry (`cdp_url`) stays `standard`
 /// and returns `Ok(None)`.
 ///
-/// Covers: story:6-252, story:6-254
+/// Covers: `story:6-252`, `story:6-254`
 #[test]
 fn run_signing_plan_for_sources_refuses_identity_sources_and_clears_borrowed_browsers() {
     use goodfetch_protocol::settings::session_source::SessionSource;

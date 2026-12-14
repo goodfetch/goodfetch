@@ -114,7 +114,7 @@ fn answer(inside: &mut Inside<'_>, params: &Value, blocked: &[&str]) -> Value {
 /// site from another address. Growth is `eager`, so each page, drawn while
 /// no other is in flight, opens a Session of its own.
 ///
-/// Covers: story:4-108, row:SA-25, story:4-44, story:4-47
+/// Covers: `story:4-108`, `row:SA-25`, `story:4-44`, `story:4-47`
 #[test]
 fn a_crawl_reaches_the_site_from_its_sessions_local_addresses() {
     let env = TestEnv::new();
@@ -164,7 +164,7 @@ fn a_crawl_reaches_the_site_from_its_sessions_local_addresses() {
 /// with every block blocked, the replacement rotates within one, and the
 /// Run report warns of it, naming the Session.
 ///
-/// Covers: story:4-109
+/// Covers: `story:4-109`
 #[test]
 fn a_replacement_after_a_block_reaches_the_site_from_an_unblocked_block() {
     let env = TestEnv::new();
@@ -240,7 +240,7 @@ fn a_replacement_after_a_block_reaches_the_site_from_an_unblocked_block() {
 /// so it leaves from another exit than the Session the block retired
 /// (#682).
 ///
-/// Covers: story:4-109, setting:proxy.provider
+/// Covers: `story:4-109`, `setting:proxy.provider`
 #[test]
 fn a_run_that_sets_a_proxy_reaches_the_site_only_through_it_a_replacement_from_another_exit() {
     let env = TestEnv::new();
@@ -349,7 +349,7 @@ fn a_run_that_sets_a_proxy_reaches_the_site_only_through_it_a_replacement_from_a
 /// address the pool gave it, outside the blocked `/30`, not to the one its
 /// browser context's own count would draw (ADR 0044; #682).
 ///
-/// Covers: story:4-109
+/// Covers: `story:4-109`
 #[test]
 fn a_replacement_on_the_browser_tier_reaches_the_site_from_the_pools_unblocked_address() {
     let env = TestEnv::new();
@@ -400,7 +400,7 @@ fn a_replacement_on_the_browser_tier_reaches_the_site_from_the_pools_unblocked_a
 /// sources, the HTTP tier drops each closed Session's local-source transport
 /// and never holds more transports than open Sessions (#2369).
 ///
-/// Covers: story:4-108, story:4-109
+/// Covers: `story:4-108`, `story:4-109`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -487,12 +487,8 @@ fn a_crawl_whose_blocks_retire_sessions_drops_closed_local_transports_and_bounds
 /// A crawl on the `light_browser` tier with `egress.local_addresses` set sends
 /// every upstream connection of the bridge from that address (issue 1657).
 ///
-/// Covers: story:5-108, story:5-120, setting:egress.local_addresses, setting:fetch.tier
+/// Covers: `story:5-108`, `story:5-120`, `setting:egress.local_addresses`, `setting:fetch.tier`
 #[test]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 #[expect(
     clippy::disallowed_methods,
     reason = "sync test setup removes Chrome from the test's cache so forced light_browser runs directly"

@@ -21,10 +21,6 @@
     reason = "integration test stand-in servers open loopback TCP listeners and real Chrome runs on wall clock (ADR 0060)"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::unwrap_used,
     reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
 )]
@@ -299,7 +295,7 @@ where
     (base, task)
 }
 
-/// Spawns a local IMAP4rev1 stand-in server serving `messages` as `(uid, from,
+/// Spawns a local `IMAP4rev1` stand-in server serving `messages` as `(uid, from,
 /// rfc2822_date, body)`.
 async fn spawn_imap_server(
     expected_user: &'static str,
@@ -490,7 +486,7 @@ async fn run_one_time_code_scenario(
 /// `endpoint`, `twilio`) reads a matching code inside its window from a local
 /// stand-in server of its shape and uses each message once.
 ///
-/// Covers: story:5-85, setting:code_sources, setting:session.recovery.human_pause, error:secret_unavailable
+/// Covers: `story:5-85`, `setting:code_sources`, `setting:session.recovery.human_pause`, `error:secret_unavailable`
 #[test]
 fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
     real_runtime().block_on(async {
@@ -849,7 +845,7 @@ fn all_six_code_source_kinds_read_once_from_local_stand_ins() {
 /// true` (default) a Human pause is raised that a person can answer with
 /// `page.pause_answer`.
 ///
-/// Covers: story:5-85, setting:code_sources, setting:session.recovery.human_pause, error:secret_unavailable, operation:page.pause_answer
+/// Covers: `story:5-85`, `setting:code_sources`, `setting:session.recovery.human_pause`, `error:secret_unavailable`, `operation:page.pause_answer`
 #[test]
 fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
     real_runtime().block_on(async {
@@ -1047,10 +1043,10 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
     });
 }
 
-/// HTTPS code_source endpoints verify server certificates against Trust
+/// HTTPS `code_source` endpoints verify server certificates against Trust
 /// (Mozilla roots + `tls.trusted_cas`): untrusted certs fail and trusted CAs succeed.
 ///
-/// Covers: story:5-85, setting:code_sources, setting:tls.trusted_cas
+/// Covers: `story:5-85`, `setting:code_sources`, `setting:tls.trusted_cas`
 #[test]
 fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
     real_runtime().block_on(async {
@@ -1211,7 +1207,7 @@ fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
 /// `webhook { path }` without `listen`, HTTP header CRLF rejection, and IMAP
 /// CRLF injection rejection.
 ///
-/// Covers: story:5-85, setting:code_sources
+/// Covers: `story:5-85`, `setting:code_sources`
 #[test]
 fn code_sources_reject_non_loopback_webhook_unmounted_webhook_and_crlf_injection() {
     real_runtime().block_on(async {
@@ -1327,7 +1323,7 @@ fn code_sources_reject_non_loopback_webhook_unmounted_webhook_and_crlf_injection
 
 /// A Client acting for a model cannot set `code_sources`: receives `setting_locked`.
 ///
-/// Covers: story:5-85, setting:code_sources, error:setting_locked
+/// Covers: `story:5-85`, `setting:code_sources`, `error:setting_locked`
 #[test]
 fn model_client_cannot_set_code_sources() {
     real_runtime().block_on(async {

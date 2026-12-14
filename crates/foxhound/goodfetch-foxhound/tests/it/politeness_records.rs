@@ -11,10 +11,6 @@
 //! Provenance; one from an allowed URL carries no mark, nor does any while
 //! the mark is off, and with robots.txt respected the disallowed URL is
 //! never fetched.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
@@ -136,7 +132,7 @@ fn weakened_politeness(report: &Value) -> Vec<Value> {
 /// its own by the run, writes one `politeness_weakened` entry with the key,
 /// value, default and layer, and is listed in `weakened`.
 ///
-/// Covers: story:4-117, setting:politeness.domain.concurrency, setting:politeness.domain.delay, setting:politeness.backoff.enabled, setting:politeness.backoff.initial, setting:politeness.backoff.max, setting:site_preferences.respect_robots_txt, setting:site_preferences.robots_txt_user_agent, setting:politeness.sharing
+/// Covers: `story:4-117`, `setting:politeness.domain.concurrency`, `setting:politeness.domain.delay`, `setting:politeness.backoff.enabled`, `setting:politeness.backoff.initial`, `setting:politeness.backoff.max`, `setting:site_preferences.respect_robots_txt`, `setting:site_preferences.robots_txt_user_agent`, `setting:politeness.sharing`
 #[rstest]
 #[case::concurrency_above_one(json!({ "politeness": { "domain": { "concurrency": 2 } } }), "politeness.domain.concurrency", json!(2), json!(1))]
 #[case::delay_below_a_second(json!({ "politeness": { "domain": { "delay": 500 } } }), "politeness.domain.delay", json!(500), json!(1_000))]
@@ -182,7 +178,7 @@ fn a_value_pressing_a_site_harder_is_recorded_once_with_its_default_and_layer(
 /// The built-in default, or a value gentler than it, records nothing and
 /// weakens nothing (positive control).
 ///
-/// Covers: story:4-117, setting:politeness.domain.concurrency, setting:politeness.domain.delay, setting:politeness.backoff.initial, setting:site_preferences.respect_robots_txt
+/// Covers: `story:4-117`, `setting:politeness.domain.concurrency`, `setting:politeness.domain.delay`, `setting:politeness.backoff.initial`, `setting:site_preferences.respect_robots_txt`
 #[test]
 fn the_built_in_default_or_a_gentler_value_records_nothing() {
     let env = TestEnv::new();
@@ -216,7 +212,7 @@ fn the_built_in_default_or_a_gentler_value_records_nothing() {
 
 /// A value from user configuration is recorded with that layer.
 ///
-/// Covers: story:4-117, setting:politeness.domain.concurrency
+/// Covers: `story:4-117`, `setting:politeness.domain.concurrency`
 #[test]
 fn a_value_from_user_configuration_is_recorded_with_its_layer() {
     let env = TestEnv::new();
@@ -307,7 +303,7 @@ fn pages_received(proving_ground: &ProvingGround) -> Vec<String> {
 /// its default, neither Record carries one; with robots.txt respected, the
 /// disallowed URL is never fetched and gives no Record.
 ///
-/// Covers: story:4-118, setting:site_preferences.respect_robots_txt, setting:site_preferences.mark_robots_txt_ignored, operation:run.records
+/// Covers: `story:4-118`, `setting:site_preferences.respect_robots_txt`, `setting:site_preferences.mark_robots_txt_ignored`, `operation:run.records`
 #[test]
 fn a_record_fetched_against_robots_txt_is_marked_ignored_in_its_provenance() {
     let env = TestEnv::new();
@@ -394,7 +390,7 @@ fn a_record_fetched_against_robots_txt_is_marked_ignored_in_its_provenance() {
 /// obeying it, the Record of a disallowed URL carries `robots_txt: "ignored"`
 /// in its Provenance, and the Record of an allowed URL carries no mark.
 ///
-/// Covers: story:4-118, setting:fetch.tier, setting:site_preferences.respect_robots_txt, setting:site_preferences.mark_robots_txt_ignored
+/// Covers: `story:4-118`, `setting:fetch.tier`, `setting:site_preferences.respect_robots_txt`, `setting:site_preferences.mark_robots_txt_ignored`
 #[test]
 fn a_browser_tier_record_fetched_against_robots_txt_is_marked_ignored_in_its_provenance() {
     let env = TestEnv::new();
@@ -474,7 +470,7 @@ fn a_browser_tier_record_fetched_against_robots_txt_is_marked_ignored_in_its_pro
 /// lists `politeness.domain.concurrency` in `weakened` and writes
 /// `politeness_weakened`.
 ///
-/// Covers: story:4-117, error:setting_locked, setting:politeness.domain.concurrency, setting:politeness.domain.delay
+/// Covers: `story:4-117`, `error:setting_locked`, `setting:politeness.domain.concurrency`, `setting:politeness.domain.delay`
 #[test]
 fn an_mcp_client_cannot_press_harder_while_gentle_values_and_programs_null_work() {
     let env = TestEnv::new();

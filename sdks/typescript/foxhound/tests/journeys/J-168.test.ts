@@ -280,7 +280,6 @@ test(
       );
 
       const serviceLogger = capturingLogger("info");
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK entry point (ADR 0078).
       const foxhound = await Foxhound.connect({ env: run.env, logger: serviceLogger.logger });
 
       let slowHandlerSettledResolve!: () => void;

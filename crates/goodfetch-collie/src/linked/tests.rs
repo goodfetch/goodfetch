@@ -4,10 +4,6 @@
 //! 0095). A zero `max_listener_queue` is refused before the engine starts
 //! (ADR 0081). A linked connection's close returns once its engine has stopped
 //! (ADR 0078).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::sync::{Arc, OnceLock};
 
@@ -26,7 +22,7 @@ use crate::EngineChoice;
 /// The engine fails `hello` before any other call, with its Product and
 /// version, the Product needed, and a fix that names the install command
 /// of the crates.io channel the crate came from.
-/// Covers: story:11-1005, error:not_in_product
+/// Covers: `story:11-1005`, `error:not_in_product`
 #[test]
 fn a_connection_that_needs_foxhound_fails_on_a_collie_engine_with_not_in_product() {
     let env = TestEnv::new();
@@ -65,7 +61,7 @@ fn a_connection_that_needs_foxhound_fails_on_a_collie_engine_with_not_in_product
 
 /// A zero `max_listener_queue`, which would lose every event, fails the
 /// connection with `setting_invalid` naming it, before the engine starts.
-/// Covers: error:setting_invalid
+/// Covers: `error:setting_invalid`
 #[test]
 fn a_zero_max_listener_queue_fails_the_connection_with_setting_invalid() {
     let env = TestEnv::new();
@@ -92,7 +88,7 @@ fn a_zero_max_listener_queue_fails_the_connection_with_setting_invalid() {
 /// A linked connection's close returns only once its engine has stopped:
 /// the engine, which the task serving its Connection owns, is dropped by
 /// then.
-/// Covers: story:11-19
+/// Covers: `story:11-19`
 #[test]
 fn a_linked_close_returns_once_its_engine_has_stopped() {
     let env = TestEnv::new();

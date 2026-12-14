@@ -88,9 +88,7 @@ describe("Foxhound.openCrawlRun and CrawlRunView", { tags: ["hermetic"] }, () =>
         resolveFirstCommitted();
       });
 
-      // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
       const writer = await Foxhound.connect({ env });
-      // oxlint-disable-next-line no-restricted-properties -- second program opening a view on the same home.
       const reader = await Foxhound.connect({ env });
 
       const run = await writer.startCrawl(writerCrawl, {
@@ -173,7 +171,6 @@ describe("Foxhound.openCrawlRun and CrawlRunView", { tags: ["hermetic"] }, () =>
         });
         resumeCrawl.handle(resumePage, async () => undefined);
 
-        // oxlint-disable-next-line no-restricted-properties -- resuming program.
         const resumer = await Foxhound.connect({ env });
         const resumed = await resumer.startCrawl(resumeCrawl, {
           runId,

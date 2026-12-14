@@ -4,14 +4,10 @@
 //! HTTPS stand-in that serves the tests' copy of the release executable
 //! (`ci/lightpanda-fetch.sh`), so no test reaches GitHub.
 //!
-//! Covers: story:5-120
+//! Covers: `story:5-120`
 #![expect(
     clippy::disallowed_types,
     reason = "the stand-in, outside the engine, counts its requests under a test-thread lock (ADR 0062)"
-)]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
 use std::collections::BTreeMap;
@@ -208,7 +204,7 @@ fn lightpanda_is_downloaded_into_the_browser_cache_on_first_use() {
 /// A download whose bytes are not the pinned build's is refused with
 /// `artifact_download_failed`, and nothing is left to run.
 ///
-/// Covers: error:artifact_download_failed
+/// Covers: `error:artifact_download_failed`
 #[test]
 fn a_lightpanda_download_without_its_pinned_digest_is_refused() {
     let env = TestEnv::new();

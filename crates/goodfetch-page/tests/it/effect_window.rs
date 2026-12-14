@@ -33,7 +33,7 @@ async fn declared(program: &mut Program) {
 
 /// Reads and waits leave the body `open`: the click after them turns it
 /// `sent`, naming the click.
-/// Covers: operation:effect.open, operation:locator.click
+/// Covers: `operation:effect.open`, `operation:locator.click`
 #[test]
 fn a_body_turns_sent_at_the_first_command_that_may_change_the_page() {
     let gate = RecordingGate::new();
@@ -74,7 +74,7 @@ fn a_body_turns_sent_at_the_first_command_that_may_change_the_page() {
 
 /// Each command that may change the page marks the body sent with its own
 /// name before it goes out.
-/// Covers: operation:effect.open
+/// Covers: `operation:effect.open`
 #[rstest]
 #[case::click("locator.click", json!({ "locator": { "selector": "#go" } }))]
 #[case::fill("locator.fill", json!({ "locator": { "selector": "#field" }, "value": "x" }))]

@@ -51,7 +51,7 @@ fn started(start: Value) -> (Value, bool) {
 /// declares none, or when its key names a field its Dataset's schema does
 /// not require (ADR 0103).
 ///
-/// Covers: story:6-286, error:setting_invalid
+/// Covers: `story:6-286`, `error:setting_invalid`
 #[rstest]
 #[case::no_key(json!({ "name": "products" }), json!(null))]
 #[case::a_field_not_required(
@@ -103,7 +103,7 @@ fn a_keyed_sink_without_a_key_its_datasets_require_is_setting_invalid(
 /// A crawl's start carrying a Schedule's reserved tag is refused with
 /// `invalid_params` naming the tag, before its Run begins.
 ///
-/// Covers: story:3-173, operation:crawl.start
+/// Covers: `story:3-173`, `operation:crawl.start`
 #[test]
 fn a_crawl_start_with_a_schedules_reserved_tag_is_invalid_params() {
     let (refused, begun) = started(json!({ "tags": ["goodfetch.schedule:nightly"] }));
@@ -122,7 +122,7 @@ fn a_crawl_start_with_a_schedules_reserved_tag_is_invalid_params() {
 /// refused only because this Attached engine ends with its Connection,
 /// its `fix` naming `engine: daemon`.
 ///
-/// Covers: story:3-174, error:detach_unsupported
+/// Covers: `story:3-174`, `error:detach_unsupported`
 #[rstest]
 #[case::handler(json!({ "detached": true }), "extraction", "`extraction`")]
 #[case::hooks(
@@ -174,7 +174,7 @@ fn a_detached_crawl_start_the_run_cannot_outlive_is_detach_unsupported_naming_wh
 /// `detach_unsupported` naming that choosing key before the Run begins
 /// (ADRs 0102 and 0104).
 ///
-/// Covers: story:3-174, error:detach_unsupported
+/// Covers: `story:3-174`, `error:detach_unsupported`
 #[test]
 fn a_detached_declaration_whose_settings_choose_an_sdk_handler_names_the_choosing_key() {
     let env = TestEnv::new();
@@ -242,7 +242,7 @@ fn a_detached_declaration_whose_settings_choose_an_sdk_handler_names_the_choosin
 /// multiple registered `fetch_backend`s) is refused with `detach_unsupported`
 /// naming that choosing key before the Run begins (ADRs 0102 and 0104).
 ///
-/// Covers: story:3-174, error:detach_unsupported
+/// Covers: `story:3-174`, `error:detach_unsupported`
 #[rstest]
 #[case::project_sink(
     "refused-project-sink",
@@ -338,7 +338,7 @@ fn a_detached_crawl_with_resolved_config_sdk_handler_names_the_choosing_key(
 /// is refused with `detach_unsupported` naming that key before the Run begins
 /// (ADRs 0102 and 0104).
 ///
-/// Covers: story:3-174, error:detach_unsupported
+/// Covers: `story:3-174`, `error:detach_unsupported`
 #[test]
 fn a_detached_crawl_with_label_level_code_source_names_the_choosing_key() {
     let env = TestEnv::new();

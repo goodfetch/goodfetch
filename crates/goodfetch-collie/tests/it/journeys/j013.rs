@@ -107,7 +107,7 @@ async fn extract_product(
     (engine, read.values.record())
 }
 
-/// Covers: row:RT-19, story:3-1, story:3-2
+/// Covers: `row:RT-19`, `story:3-1`, `story:3-2`
 #[test]
 fn sdk_rust() {
     let mut run = JourneyRun::start(

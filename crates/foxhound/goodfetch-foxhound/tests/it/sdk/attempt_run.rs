@@ -8,10 +8,6 @@
 //! `attempt-run.test.ts` and Python's `test_attempt_run_attached.py` are
 //! its twins.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "the handlers note what they saw on the test's own side, which loom does not model (ADR 0060)"
 )]
@@ -49,7 +45,7 @@ fn retrying(env: &TestEnv, site: &ProvingGround) -> ConnectOptions {
 /// its Records, an enqueue of a decoy and a Key-value write. Its second
 /// attempt commits each output once, the first's discarded.
 ///
-/// Covers: story:11-1058, story:11-1064
+/// Covers: `story:11-1058`, `story:11-1064`
 #[test]
 fn a_retried_handlers_outputs_commit_once_and_its_failed_attempts_are_discarded() {
     let env = TestEnv::new();
@@ -204,9 +200,9 @@ async fn write_both(
 /// at once and stays though its attempt fails; the attempt's own writes
 /// are staged with it.
 ///
-/// Covers: story:11-1064, operation:key_value_store.get,
-/// operation:key_value_store.set, operation:key_value_store.get_bytes,
-/// operation:key_value_store.set_bytes, operation:key_value_store.delete
+/// Covers: `story:11-1064`, `operation:key_value_store.get`,
+/// `operation:key_value_store.set`, `operation:key_value_store.get_bytes`,
+/// `operation:key_value_store.set_bytes`, `operation:key_value_store.delete`
 #[test]
 fn a_write_through_the_attempts_run_is_staged_where_a_captured_runs_commits_at_once() {
     let env = TestEnv::new();
@@ -266,7 +262,7 @@ fn a_write_through_the_attempts_run_is_staged_where_a_captured_runs_commits_at_o
 
 /// A blocking handler's `ctx.run()` stages its writes the same way.
 ///
-/// Covers: story:11-1064
+/// Covers: `story:11-1064`
 #[test]
 fn a_blocking_handlers_run_stages_its_writes_with_its_attempt() {
     let env = TestEnv::new();
@@ -360,7 +356,7 @@ fn one_at_a_time(env: &TestEnv, site: &ProvingGround) -> ConnectOptions {
 /// ends though the Run is live, which the handler's own request keeps from
 /// ending (ADR 0103).
 ///
-/// Covers: story:11-1060, story:11-1061
+/// Covers: `story:11-1060`, `story:11-1061`
 #[test]
 fn a_handlers_run_reads_what_had_committed_and_ends_while_the_run_is_live() {
     let env = TestEnv::new();
@@ -425,7 +421,7 @@ fn a_handlers_run_reads_what_had_committed_and_ends_while_the_run_is_live() {
 /// A blocking handler's `ctx.run()` reads what had committed the same way,
 /// each read an iterator that ends.
 ///
-/// Covers: story:11-1060, story:11-1061
+/// Covers: `story:11-1060`, `story:11-1061`
 #[test]
 fn a_blocking_handlers_run_reads_what_had_committed_and_ends() {
     let env = TestEnv::new();

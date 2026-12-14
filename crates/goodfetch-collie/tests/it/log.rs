@@ -15,10 +15,6 @@
     clippy::disallowed_types,
     reason = "the OTLP collector stand-in listens outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
@@ -64,7 +60,7 @@ fn log_lines(home: &Path) -> Vec<Value> {
 /// writes the JSON lines ADR 0072's exercise audit reads into the test's
 /// Goodfetch home.
 ///
-/// Covers: row:RT-17, setting:log.output, setting:log.level
+/// Covers: `row:RT-17`, `setting:log.output`, `setting:log.level`
 #[test]
 fn with_log_output_file_the_engine_writes_its_dispatch_records_as_json_lines_into_the_home() {
     let env = TestEnv::new();
@@ -98,7 +94,7 @@ fn with_log_output_file_the_engine_writes_its_dispatch_records_as_json_lines_int
 /// With `log.output: none`, the default of an Attached engine, it writes no
 /// log file.
 ///
-/// Covers: row:RT-17, setting:log.output
+/// Covers: `row:RT-17`, `setting:log.output`
 #[test]
 fn with_log_output_none_the_engine_writes_no_log_file() {
     let env = TestEnv::new();
@@ -116,7 +112,7 @@ fn with_log_output_none_the_engine_writes_no_log_file() {
 /// protocol, fails its start with `setting_not_applicable`, before any
 /// message.
 ///
-/// Covers: row:RT-17, setting:log.output, error:setting_not_applicable
+/// Covers: `row:RT-17`, `setting:log.output`, `error:setting_not_applicable`
 #[test]
 fn log_output_stdout_on_an_attached_engine_fails_with_setting_not_applicable() {
     let env = TestEnv::new();
@@ -145,7 +141,7 @@ fn json_lines(stderr: &str) -> (Vec<Value>, usize) {
     (values, text)
 }
 
-/// Covers: story:3-105, setting:log.format
+/// Covers: `story:3-105`, `setting:log.format`
 #[rstest]
 #[case::json(Some("json"), true)]
 #[case::text(Some("text"), false)]
@@ -212,7 +208,7 @@ fn until_reply(engine: &mut Attached, id: i64) -> Vec<Value> {
     read
 }
 
-/// Covers: story:3-105, operation:connection.set_log_level
+/// Covers: `story:3-105`, `operation:connection.set_log_level`
 #[test]
 fn a_client_whose_hello_names_a_log_level_receives_the_engines_log_events_as_log_notifications() {
     let env = TestEnv::new();
@@ -358,7 +354,7 @@ pub(crate) fn collector_of<M: prost::Message + Default + 'static>(
 /// `egress.no_private_endpoints` refuses it before any connection, so the
 /// collector's record shows none and it receives no span, while the run
 /// itself goes on.
-/// Covers: story:4-16, setting:egress.no_private_endpoints, setting:otlp.traces_endpoint
+/// Covers: `story:4-16`, `setting:egress.no_private_endpoints`, `setting:otlp.traces_endpoint`
 #[rstest]
 #[case::by_default(false, 1)]
 #[case::under_no_private_endpoints(true, 0)]
@@ -404,7 +400,7 @@ fn a_collector_on_loopback_is_refused_only_under_an_operator_policy_of_no_privat
     );
 }
 
-/// Covers: story:3-105, setting:otlp.traces_endpoint
+/// Covers: `story:3-105`, `setting:otlp.traces_endpoint`
 #[test]
 fn with_otlp_traces_endpoint_set_the_collector_receives_each_runs_span_with_its_run_id() {
     let env = TestEnv::new();
@@ -448,7 +444,7 @@ fn with_otlp_traces_endpoint_set_the_collector_receives_each_runs_span_with_its_
 /// example `traceparent`.
 const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 
-/// Covers: story:3-146, setting:otlp.traces_endpoint
+/// Covers: `story:3-146`, `setting:otlp.traces_endpoint`
 #[test]
 fn with_otlp_traces_endpoint_set_a_requests_server_span_continues_the_trace_its_meta_names() {
     let env = TestEnv::new();
@@ -504,7 +500,7 @@ fn percent_encoded(value: &str) -> String {
 /// call's ID, reach no log line, raw or in any of Goodfetch's encodings
 /// (ADR 0067), and the page's span records the URL's origin alone.
 ///
-/// Covers: story:3-105
+/// Covers: `story:3-105`
 #[test]
 fn no_secret_canary_a_client_sends_reaches_the_engines_logs() {
     let env = TestEnv::new();
@@ -562,7 +558,7 @@ fn no_secret_canary_a_client_sends_reaches_the_engines_logs() {
 /// the Trace context in `_meta`, and the Browser host's spans join the
 /// engine's trace only while its own OTLP export is on.
 ///
-/// Covers: story:5-108, setting:browser.host, setting:otlp.traces_endpoint
+/// Covers: `story:5-108`, `setting:browser.host`, `setting:otlp.traces_endpoint`
 #[rstest]
 #[case::host_otlp_on(true)]
 #[case::host_otlp_off(false)]

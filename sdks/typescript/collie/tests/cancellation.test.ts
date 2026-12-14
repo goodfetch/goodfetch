@@ -41,7 +41,6 @@ describe("A call the program cancels on the Scripted engine", { tags: ["hermetic
     async ({ testEnv, clientCase }) => {
       const env = scriptedEngineEnv(testEnv, "collie", "run/cancellation-reaches-the-engine.json");
       const { logger, warned } = recordingLogger();
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({ env, logger });
       const run = await collie.start();
       const page = await run.newPage();

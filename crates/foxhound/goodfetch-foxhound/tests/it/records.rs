@@ -10,10 +10,6 @@
 //! through that number.
 //! Each crawl's handler answers with one Record of `pages` per request,
 //! so no call of its own interleaves with the reader's notifications.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -199,7 +195,7 @@ fn page(site: &Site, number: u64, n: u64) -> Value {
 /// sent each later Record as it commits, before the Run ends, and answers
 /// once the Run ended and every Record is read.
 ///
-/// Covers: story:6-271, story:6-268, operation:run.records
+/// Covers: `story:6-271`, `story:6-268`, `operation:run.records`
 #[test]
 fn a_reader_reads_from_the_first_record_and_follows_the_live_run_to_its_end() {
     let env = TestEnv::new();
@@ -245,7 +241,7 @@ fn a_reader_reads_from_the_first_record_and_follows_the_live_run_to_its_end() {
 /// every Record once; a reader on another engine, once the Run ended,
 /// resumes after a number and reads to the last Record.
 ///
-/// Covers: story:6-271, operation:run.records
+/// Covers: `story:6-271`, `operation:run.records`
 #[test]
 fn a_reader_that_reconnects_after_a_number_reads_each_record_once() {
     let env = TestEnv::new();
@@ -305,7 +301,7 @@ fn a_reader_that_reconnects_after_a_number_reads_each_record_once() {
 /// what is committed at once, and through a number not committed yet once
 /// that Record commits.
 ///
-/// Covers: story:6-271, operation:run.records
+/// Covers: `story:6-271`, `operation:run.records`
 #[test]
 fn a_reader_given_through_answers_once_it_read_through_that_number_while_the_run_is_live() {
     let env = TestEnv::new();
@@ -360,7 +356,7 @@ fn a_reader_given_through_answers_once_it_read_through_that_number_while_the_run
 /// every request, commits every Record and ends while the reader has read
 /// none; once it grants credits it reads them all and answers.
 ///
-/// Covers: story:6-271, operation:run.records
+/// Covers: `story:6-271`, `operation:run.records`
 #[test]
 fn a_reader_that_grants_no_credit_never_holds_the_crawl_back() {
     const PAGES: u64 = 20;
@@ -399,7 +395,7 @@ fn a_reader_that_grants_no_credit_never_holds_the_crawl_back() {
 /// A reader of a Dataset the crawl does not declare fails with
 /// `dataset_unknown`, naming the Datasets it declares.
 ///
-/// Covers: story:6-271, operation:run.records, error:dataset_unknown
+/// Covers: `story:6-271`, `operation:run.records`, `error:dataset_unknown`
 #[test]
 fn a_reader_of_a_dataset_the_crawl_does_not_declare_fails_with_dataset_unknown() {
     let env = TestEnv::new();
@@ -434,7 +430,7 @@ fn a_reader_of_a_dataset_the_crawl_does_not_declare_fails_with_dataset_unknown()
 /// each Record as it commits, and it answers only once the Run ended and
 /// every Record is read (ADRs 0102 and 0103).
 ///
-/// Covers: story:6-271, operation:run.records
+/// Covers: `story:6-271`, `operation:run.records`
 #[test]
 fn a_reader_on_another_engine_follows_the_live_run_its_writer_works() {
     let env = TestEnv::new();

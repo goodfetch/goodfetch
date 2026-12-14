@@ -10,10 +10,6 @@
 //! same redirect without a placeholder reaches it. A header value holding
 //! a CR, an LF or a NUL is refused with `header_value_invalid` before
 //! anything is sent, beside the legitimate value's.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 
@@ -197,7 +193,7 @@ fn sightings(canaries: &Canaries, proving_ground: &ProvingGround) -> Vec<String>
 /// it, and it is in no reply or event, nor the engine's stderr, nor a file
 /// of the test's folder, the browser's profile included, raw or encoded.
 ///
-/// Covers: story:4-53, operation:page.request, setting:secrets.placeholders
+/// Covers: `story:4-53`, `operation:page.request`, `setting:secrets.placeholders`
 #[test]
 fn a_placeholder_in_a_header_or_a_json_string_reaches_its_bound_domain_alone() {
     let env = TestEnv::new();
@@ -286,7 +282,7 @@ fn a_placeholder_in_a_header_or_a_json_string_reaches_its_bound_domain_alone() {
 /// host such as `canaries.test.elsewhere.test`, whose requests it keeps no
 /// record of, would still show a leak.
 ///
-/// Covers: story:4-53, error:secret_domain_not_allowed, operation:page.request
+/// Covers: `story:4-53`, `error:secret_domain_not_allowed`, `operation:page.request`
 #[test]
 fn a_redirect_outside_the_binding_fails_with_secret_domain_not_allowed_and_carries_nothing() {
     let env = TestEnv::new();
@@ -354,7 +350,7 @@ fn a_redirect_outside_the_binding_fails_with_secret_domain_not_allowed_and_carri
 /// request is sent; the legitimate value, the positive control, reaches
 /// the endpoint, which takes it.
 ///
-/// Covers: story:4-53, error:header_value_invalid, operation:page.request
+/// Covers: `story:4-53`, `error:header_value_invalid`, `operation:page.request`
 #[test]
 fn a_cr_an_lf_or_a_nul_in_a_header_value_is_refused_before_it_is_sent() {
     let env = TestEnv::new();

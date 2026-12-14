@@ -10,10 +10,6 @@
     clippy::disallowed_methods,
     reason = "a test writes the Daemon's certificate files, and replaces them while it serves"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{SocketAddr, TcpStream};
@@ -301,7 +297,7 @@ fn hello_over_websocket(
 /// both files are replaced while it serves, as a renewal replaces them, the
 /// next Connection is served the new certificate, with no restart.
 ///
-/// Covers: story:4-25, setting:daemon.tls.cert_file, setting:daemon.tls.key_file, command:daemon.run
+/// Covers: `story:4-25`, `setting:daemon.tls.cert_file`, `setting:daemon.tls.key_file`, `command:daemon.run`
 #[test]
 fn an_exposed_daemon_serves_over_tls_and_a_renewed_certificate_with_no_restart() {
     let env = TestEnv::new();

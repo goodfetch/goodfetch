@@ -441,7 +441,7 @@ fn sent_over_smtp_with(
 /// upgraded with `STARTTLS` before the login: from the channel's address
 /// to each of its own, as a plain-text part and an HTML part, its link
 /// without the user and password it carried.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::implicit_tls(Security::Tls, SmtpSecurity::Tls)]
 #[case::starttls(Security::StartTls, SmtpSecurity::Starttls)]
@@ -505,7 +505,7 @@ fn an_email_is_sent_with_both_parts_and_no_credential_in_its_link(
 /// The SMTP translation table: each reply the driver knows, at the step
 /// that gave it, maps to its failure, retried or not; a reply it does not
 /// know, or none it can read, is `unrecognized` and retried.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::greeting_unavailable(Security::StartTls, Step::Greeting, "421 4.3.2 Service not available", ("server_error", true))]
 #[case::greeting_refused(Security::StartTls, Step::Greeting, "554 5.7.1 No SMTP service here", ("rejected", false))]
@@ -559,7 +559,7 @@ fn each_smtp_reply_maps_to_its_failure(
 /// The login's password reaches the server only in the `AUTH` command:
 /// no other command and no message carries it, in any form the canary
 /// search knows.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn the_smtp_password_goes_only_into_the_login() {
     let mut canaries = Canaries::new(1388);
@@ -610,7 +610,7 @@ fn the_smtp_password_goes_only_into_the_login() {
 /// is `unreachable` and retried; one on a private address under
 /// `egress.no_private_endpoints` is refused before any connection,
 /// `rejected` and not retried.
-/// Covers: setting:notifications.channels, setting:egress.no_private_endpoints
+/// Covers: `setting:notifications.channels`, `setting:egress.no_private_endpoints`
 #[rstest]
 #[case::closed_port("closed", ("unreachable", true, None), 0)]
 #[case::untrusted_certificate("untrusted", ("unreachable", true, None), 1)]
@@ -667,7 +667,7 @@ fn an_unreached_server_maps_to_its_failure(
 
 /// A server that takes the connection and never greets is a `timeout`,
 /// retried, once the channel's wait has passed on the paused clock.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn a_server_that_never_greets_times_out() {
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -787,7 +787,7 @@ fn ses_at(base: &str, credentials: Credentials, settings: &Resolved, clock: Cloc
 /// An email through SES is one `SendEmail` call signed for `ses` in the
 /// channel's region, its raw message holding both parts and its link
 /// without credentials.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_email_through_ses_is_a_signed_raw_message() {
     let (server, posted) = stand_in(200, &[], r#"{"MessageId":"0102-abc"}"#);
@@ -855,7 +855,7 @@ fn raw_message(posted: &[Posted]) -> Vec<u8> {
 
 /// The secret access key signs each SES request but never travels: no
 /// header and no body carries it, in any form the canary search knows.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn the_ses_secret_key_is_never_sent() {
     let mut canaries = Canaries::new(1388);
@@ -906,7 +906,7 @@ fn the_ses_secret_key_is_never_sent() {
 
 /// A title with CR, LF and NUL becomes one `Subject` header: no line of
 /// it starts a header of its own, and no NUL reaches the message.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn a_hostile_title_stays_one_subject() {
     let (server, posted) = stand_in(200, &[], r#"{"MessageId":"0102-abc"}"#);
@@ -940,7 +940,7 @@ fn a_hostile_title_stays_one_subject() {
 }
 
 /// An SES endpoint nobody listens on is `unreachable` and retried.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_unreached_ses_maps_to_its_failure() {
     let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -967,7 +967,7 @@ fn an_unreached_ses_maps_to_its_failure() {
 /// embedded credentials, query/fragment, overlong URI, or an endpoint refused
 /// by `egress.no_private_endpoints` fails at construction before any ledger
 /// claim or AWS signing (ADR 0017).
-/// Covers: setting:notifications.channels, setting:egress.no_private_endpoints
+/// Covers: `setting:notifications.channels`, `setting:egress.no_private_endpoints`
 #[rstest]
 #[case::empty_region("", "http://127.0.0.1:9/", json!({}), ApiUnusable::Region)]
 #[case::file_endpoint("eu-west-1", "file:///tmp/x", json!({}), ApiUnusable::Url)]
@@ -997,7 +997,7 @@ fn an_unusable_ses_channel_fails_at_construction(
 
 /// An SES endpoint exceeding `MAX_AWS_ENDPOINT_LEN` / `http::uri::MAX_LEN` is
 /// refused at construction so `aws_signing` can never panic.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_overlong_ses_endpoint_fails_at_construction() {
     let clock = Clock::system();
@@ -1017,7 +1017,7 @@ fn an_overlong_ses_endpoint_fails_at_construction() {
 /// type SES names in its header or body, or by its status, maps to its
 /// failure, retried or not, with the wait a `Retry-After` asks for; an
 /// answer it does not know is `unrecognized` and retried.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[rstest]
 #[case::too_many_requests(429, &[("x-amzn-ErrorType", "TooManyRequestsException:http://internal.amazon.com/coral/com.amazonaws.sesv2/"), ("retry-after", "60")], "{}", ("rate_limited", true, Some(Duration::from_mins(1))))]
 #[case::quota_exceeded(400, &[("x-amzn-ErrorType", "LimitExceededException")], "{}", ("rate_limited", true, None))]
@@ -1061,7 +1061,7 @@ fn each_ses_answer_maps_to_its_failure(
 
 /// An access key no HTTP header may carry is never sent: `unauthorized`,
 /// not retried.
-/// Covers: setting:notifications.channels
+/// Covers: `setting:notifications.channels`
 #[test]
 fn an_unsignable_access_key_is_unauthorized() {
     let (server, posted) = stand_in(200, &[], "{}");

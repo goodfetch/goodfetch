@@ -13,10 +13,6 @@
     clippy::disallowed_methods,
     reason = "the engines run on the test Clock and Entropy (ADR 0059)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -255,7 +251,7 @@ fn work_items(home: &Path) -> Vec<(String, String, Option<String>)> {
 /// read by the new extraction and checked against the schema generated
 /// from it, so it succeeds holding what the new extraction reads.
 ///
-/// Covers: story:6-304, story:3-166, operation:crawl.start
+/// Covers: `story:6-304`, `story:3-166`, `operation:crawl.start`
 #[rstest]
 #[case::a_field_added(
     json!({ "formats": {}, "fields": { "title": { "locator": { "kind": "css", "selector": "h1" } } } }),
@@ -361,9 +357,9 @@ pub(super) fn answered(reply: &Value) -> &str {
 /// interrupted, `resumed`; once it finished, `ended`; and once its run file
 /// cannot be read, `run_state_unavailable`.
 ///
-/// Covers: story:3-177, error:run_conflict, error:run_in_use,
-/// error:setting_not_applicable, error:run_state_unavailable,
-/// operation:crawl.start
+/// Covers: `story:3-177`, `error:run_conflict`, `error:run_in_use`,
+/// `error:setting_not_applicable`, `error:run_state_unavailable`,
+/// `operation:crawl.start`
 #[test]
 fn each_start_under_a_run_id_answers_as_the_start_table_says_across_restarts() {
     let env = TestEnv::new();
@@ -466,7 +462,7 @@ fn epoch_settings(reply: &Value) -> [(&Value, &str); 3] {
 /// trace (`trace/settings.jsonl`) with its key, layer and run epoch and
 /// never its value; an unchanged resume adds no line (ADR 0102).
 ///
-/// Covers: story:3-175, operation:crawl.start, operation:run.resume
+/// Covers: `story:3-175`, `operation:crawl.start`, `operation:run.resume`
 #[test]
 fn a_changed_setting_on_resume_applies_and_is_recorded_in_the_run_trace_with_its_layer() {
     let env = TestEnv::new();
@@ -644,7 +640,7 @@ fn test_daemon_options(token: &str) -> DaemonOptions {
 /// interrupted Run on a Foxhound Daemon outlives the SDK Connection that
 /// resumed it, until another Client finishes it (ADRs 0078 and 0102).
 ///
-/// Covers: story:3-174, operation:crawl.start, operation:run.pause, operation:run.finish
+/// Covers: `story:3-174`, `operation:crawl.start`, `operation:run.pause`, `operation:run.finish`
 #[test]
 fn a_detached_code_free_crawl_resumed_on_the_daemon_outlives_its_connection() {
     const TOKEN: &str = "detached-resume-token";

@@ -65,7 +65,7 @@ const GROWING: [&str; 3] = [
 /// A table carries every field seen, in first-seen order, a missing field
 /// and `null` as an empty cell, an object and an array as JSON text.
 ///
-/// Covers: story:6-278
+/// Covers: `story:6-278`
 #[rstest]
 #[case::csv(
     ExportFormat::Csv,
@@ -135,7 +135,7 @@ fn a_table_takes_a_records_fields_in_the_order_committed(
 /// flatten` shape a CSV Export: a BOM first, `;` between fields, and an
 /// object's fields in dotted columns at any depth.
 ///
-/// Covers: setting:export.csv.bom, setting:export.csv.delimiter, setting:export.csv.nested
+/// Covers: `setting:export.csv.bom`, `setting:export.csv.delimiter`, `setting:export.csv.nested`
 #[test]
 fn csv_options_put_a_bom_another_delimiter_and_dotted_columns() {
     let options = ExportOptions {
@@ -266,7 +266,7 @@ const HEAD_JSONL: &str = include_str!("../../../../../compat/export/head/books.j
 /// both formats: the profile holds each value as JSON writes it, in order,
 /// with no BOM.
 ///
-/// Covers: format:export
+/// Covers: `format:export`
 #[test]
 fn the_export_profiles_head_set_reads_back_and_writes_the_same_bytes() {
     let values: Vec<String> = HEAD_JSONL
@@ -294,7 +294,7 @@ fn the_export_profiles_head_set_reads_back_and_writes_the_same_bytes() {
 /// object's as elements inside it, an array's values as `item`s, `null` as
 /// `xsi:nil`, and a name XML cannot take as `field` with a `name`.
 ///
-/// Covers: story:6-276
+/// Covers: `story:6-276`
 #[test]
 fn xml_writes_each_record_as_an_element_of_its_fields() {
     assert_eq!(
@@ -317,7 +317,7 @@ fn xml_writes_each_record_as_an_element_of_its_fields() {
 /// `export.xml.root` and `export.xml.record` name the XML elements, and a
 /// name XML cannot take is refused.
 ///
-/// Covers: setting:export.xml.root, setting:export.xml.record
+/// Covers: `setting:export.xml.root`, `setting:export.xml.record`
 #[test]
 fn the_xml_elements_take_the_names_set_and_only_xml_names() {
     let options = ExportOptions {
@@ -350,7 +350,7 @@ fn the_xml_elements_take_the_names_set_and_only_xml_names() {
 /// `export.json.indent` writes the array as a pretty printer does, each
 /// level indented by that many spaces; above 8 it is refused.
 ///
-/// Covers: setting:export.json.indent
+/// Covers: `setting:export.json.indent`
 #[test]
 fn json_indent_writes_the_array_pretty_printed() {
     let values = [r#"{"a":1,"b":[1,2]}"#, r#"{"c":"Ünï"}"#];
@@ -394,7 +394,7 @@ const FEED: [(&str, Option<&str>); 2] = [
 /// RSS writes one item per Record from the fields `export.feed.*` name, a
 /// Wall marker as a category.
 ///
-/// Covers: story:6-276, story:6-274
+/// Covers: `story:6-276`, `story:6-274`
 #[test]
 fn rss_writes_one_item_per_record_from_the_feed_fields() {
     assert_eq!(
@@ -417,7 +417,7 @@ fn rss_writes_one_item_per_record_from_the_feed_fields() {
 /// Atom writes one entry per Record, `updated` from its date or when it
 /// was committed, and the feed's `updated` its latest entry's.
 ///
-/// Covers: story:6-276, story:6-274
+/// Covers: `story:6-276`, `story:6-274`
 #[test]
 fn atom_writes_one_entry_per_record_and_the_latest_update() {
     assert_eq!(
@@ -439,7 +439,7 @@ fn atom_writes_one_entry_per_record_and_the_latest_update() {
 
 /// `export.feed.*` name other fields; an empty name is refused.
 ///
-/// Covers: setting:export.feed.title, setting:export.feed.link, setting:export.feed.published, setting:export.feed.summary
+/// Covers: `setting:export.feed.title`, `setting:export.feed.link`, `setting:export.feed.published`, `setting:export.feed.summary`
 #[test]
 fn the_feed_fields_are_those_the_settings_name() {
     let options = ExportOptions {
@@ -475,7 +475,7 @@ fn the_feed_fields_are_those_the_settings_name() {
 /// JSON beside its own fields, in a table as a column of its own; one
 /// that met no Wall is written as committed.
 ///
-/// Covers: story:6-274
+/// Covers: `story:6-274`
 #[rstest]
 #[case::json(
     ExportFormat::Json,
@@ -518,7 +518,7 @@ fn a_record_read_past_a_wall_carries_its_marker(
 /// gzip and zstd compress the whole file, written in parts, so that their
 /// readers give back its bytes; the same bytes give the same file.
 ///
-/// Covers: story:6-276
+/// Covers: `story:6-276`
 #[rstest]
 #[case::gzip(ExportCompression::Gzip)]
 #[case::zstd(ExportCompression::Zstd)]

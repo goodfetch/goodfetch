@@ -81,7 +81,7 @@ fn unavailable(env: &TestEnv, text: &str) -> (SecretFailure, String) {
     }
 }
 
-/// Covers: story:4-50
+/// Covers: `story:4-50`
 #[rstest::rstest]
 #[case::binary(false)]
 #[case::armored(true)]
@@ -116,7 +116,7 @@ fn a_value_in_an_encrypted_local_file_resolves_through_secretfile_and_is_in_no_f
     );
 }
 
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[test]
 fn a_name_with_no_encrypted_local_file_is_missing() {
     let env = TestEnv::new();
@@ -128,7 +128,7 @@ fn a_name_with_no_encrypted_local_file_is_missing() {
     );
 }
 
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[test]
 fn a_home_with_no_identity_file_is_not_configured_with_the_command_that_makes_one() {
     let env = TestEnv::new();
@@ -142,7 +142,7 @@ fn a_home_with_no_identity_file_is_not_configured_with_the_command_that_makes_on
     );
 }
 
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[cfg(unix)]
 #[rstest::rstest]
 #[case::readable_by_its_group(0o640)]
@@ -175,7 +175,7 @@ fn an_identity_file_other_users_may_read_is_refused_with_the_chmod_that_closes_i
     );
 }
 
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[test]
 fn a_file_encrypted_to_another_identity_names_the_recipient_to_encrypt_it_to() {
     let env = TestEnv::new();
@@ -200,7 +200,7 @@ fn a_file_encrypted_to_another_identity_names_the_recipient_to_encrypt_it_to() {
     );
 }
 
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[cfg(windows)]
 #[test]
 fn an_identity_file_everyone_may_read_is_refused_with_the_icacls_that_closes_it() {
@@ -248,7 +248,7 @@ fn make(env: &TestEnv) -> Result<(), SecretError> {
 /// only its owner's, and the file of its own key: 32 random bytes in
 /// Base64, which resolve through `secretfile:`; made again, the first key
 /// stays, since a new one would open no Run's data key.
-/// Covers: story:4-64, setting:run_state.key_reference
+/// Covers: `story:4-64`, `setting:run_state.key_reference`
 #[test]
 fn the_engines_own_key_is_made_once_in_the_encrypted_local_file_with_an_owner_only_identity() {
     let env = TestEnv::new();
@@ -276,7 +276,7 @@ fn the_engines_own_key_is_made_once_in_the_encrypted_local_file_with_an_owner_on
 /// A Run whose engine key was not configured at its first resolution, in a
 /// home with no encrypted local file yet, resolves it once the engine made
 /// it, as a Run's first seal does: the reuse within a Run keeps no failure.
-/// Covers: story:4-64, setting:run_state.key_reference
+/// Covers: `story:4-64`, `setting:run_state.key_reference`
 #[test]
 fn a_key_missing_at_a_runs_first_resolution_resolves_in_that_run_once_made() {
     let env = TestEnv::new();
@@ -320,7 +320,7 @@ fn resolved_key(env: &TestEnv) -> String {
 /// An identity others may read refuses the making of the engine's key as
 /// it refuses a read, with the `chmod` that closes it, and no key file is
 /// written.
-/// Covers: story:4-64, error:secret_unavailable
+/// Covers: `story:4-64`, `error:secret_unavailable`
 #[cfg(unix)]
 #[test]
 fn the_engines_own_key_is_not_made_beside_an_identity_others_may_read() {
@@ -348,7 +348,7 @@ fn the_engines_own_key_is_not_made_beside_an_identity_others_may_read() {
 
 /// The engine makes only its own key: any other reference is refused, and
 /// nothing is written.
-/// Covers: story:4-64, error:secret_unavailable
+/// Covers: `story:4-64`, `error:secret_unavailable`
 #[test]
 fn the_engine_makes_no_key_where_another_reference_points() {
     let env = TestEnv::new();

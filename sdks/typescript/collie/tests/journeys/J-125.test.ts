@@ -282,7 +282,6 @@ test(
 
       await run.step(STEP_PROGRAM, async () => {
         const url = `wss://localhost:${String(port)}`;
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({
           engine: { url, token: PROGRAM_TOKEN },
           env: {},
@@ -301,7 +300,6 @@ test(
         const url = `wss://localhost:${String(port)}`;
         let sdkRefused = false;
         try {
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           const bad = await Collie.connect({ engine: { url, token: "" }, env: {} });
           await bad.close();
         } catch {

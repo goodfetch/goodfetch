@@ -9,10 +9,6 @@
 //! `##.ad-slot` hides, left out of the judgement (ADR 0047), and each link
 //! hidden in a menu, a tab or a disclosure a person opens, marked as a
 //! suspected trap a person reveals.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 
@@ -64,7 +60,7 @@ fn answers(answered: &Value) -> Vec<(String, String)> {
 /// disclosure's links, which a person reveals, are added, fetched and
 /// marked `trap_link_suspected` as `revealable` (owner decision O26).
 ///
-/// Covers: story:8-226, story:8-229, operation:crawl_request.enqueue_links
+/// Covers: `story:8-226`, `story:8-229`, `operation:crawl_request.enqueue_links`
 #[test]
 fn the_browser_tier_never_follows_a_link_a_person_cannot_see() {
     let env = TestEnv::new();
@@ -230,7 +226,7 @@ fn honeypots_fetched(observations: &Value) -> usize {
 /// off, in a hover menu) and every link a person sees go unmarked.
 /// robots.txt, obeyed, keeps the honeypots from being fetched.
 ///
-/// Covers: story:8-228, operation:crawl_request.enqueue_links
+/// Covers: `story:8-228`, `operation:crawl_request.enqueue_links`
 #[test]
 fn the_http_tier_adds_the_links_it_cannot_judge_and_marks_the_suspected_ones() {
     let env = TestEnv::new();
@@ -300,7 +296,7 @@ fn the_http_tier_adds_the_links_it_cannot_judge_and_marks_the_suspected_ones() {
 /// once, never retried, rotated or escalated, and none of its links is
 /// enqueued; the links a person sees are followed in the browser.
 ///
-/// Covers: story:8-227, block-cause:decoy
+/// Covers: `story:8-227`, `block-cause:decoy`
 #[test]
 fn a_page_reached_through_a_trap_ends_decoy_in_the_browser_and_is_never_fetched() {
     let env = TestEnv::new();
@@ -362,7 +358,7 @@ fn a_page_reached_through_a_trap_ends_decoy_in_the_browser_and_is_never_fetched(
 /// once, no handler given it, so its hidden link to more of the same is
 /// never followed.
 ///
-/// Covers: story:8-227, block-cause:decoy, setting:session.page_check
+/// Covers: `story:8-227`, `block-cause:decoy`, `setting:session.page_check`
 #[test]
 fn a_noindex_page_failing_its_page_check_ends_decoy() {
     let env = TestEnv::new();
@@ -425,7 +421,7 @@ fn fetched_once(observations: &Value) -> Vec<String> {
 /// fetched, and only its mark is written in Provenance, the others'
 /// cleared in the same call before it committed.
 ///
-/// Covers: story:8-227, story:8-228, block-cause:decoy
+/// Covers: `story:8-227`, `story:8-228`, `block-cause:decoy`
 #[test]
 fn a_page_also_reached_through_a_visible_link_is_fetched_in_the_browser() {
     let env = TestEnv::new();
@@ -484,7 +480,7 @@ fn a_page_also_reached_through_a_visible_link_is_fetched_in_the_browser() {
 /// the item Label's first sample; three matching samples move the Label to
 /// `http`, and every request succeeds.
 ///
-/// Covers: story:8-227, story:5-114
+/// Covers: `story:8-227`, `story:5-114`
 #[test]
 fn a_marked_request_in_a_sampling_label_is_weighed_and_never_a_decoy() {
     let env = TestEnv::new();
@@ -554,7 +550,7 @@ fn a_marked_request_in_a_sampling_label_is_weighed_and_never_a_decoy() {
 /// the browser's, which adds none of them (ADR 0103). The entries are
 /// written as an attempt commits, for the marks it committed.
 ///
-/// Covers: story:8-228
+/// Covers: `story:8-228`
 #[test]
 fn a_discarded_run_writes_no_suspected_trap_link_entry() {
     let env = TestEnv::new();
@@ -636,7 +632,7 @@ fn warning_codes(report: &Value) -> BTreeSet<String> {
 /// and the Run report lists `crawl.trap_links.avoid` in `weakened` with
 /// the warning `trap_links_off`.
 ///
-/// Covers: story:8-230, setting:crawl.trap_links.avoid
+/// Covers: `story:8-230`, `setting:crawl.trap_links.avoid`
 #[test]
 fn crawl_trap_links_avoid_off_fetches_traps_records_audit_and_reports_weakened() {
     let env = TestEnv::new();
@@ -697,7 +693,7 @@ fn crawl_trap_links_avoid_off_fetches_traps_records_audit_and_reports_weakened()
 /// switch-off, and the Run report lists `crawl.trap_links.avoid` in
 /// `weakened` with the warning `trap_links_off`.
 ///
-/// Covers: story:8-230, setting:crawl.trap_links.avoid
+/// Covers: `story:8-230`, `setting:crawl.trap_links.avoid`
 #[test]
 fn crawl_trap_links_avoid_off_on_a_label_fetches_traps_and_records_weakening() {
     let env = TestEnv::new();
@@ -756,7 +752,7 @@ fn crawl_trap_links_avoid_off_on_a_label_fetches_traps_and_records_weakening() {
 /// `/hp/*` honeypot links are added by `enqueueLinks` but still not fetched
 /// because `robots.txt` disallows them, while allowed item pages are fetched.
 ///
-/// Covers: story:8-230, story:8-231, setting:crawl.trap_links.avoid
+/// Covers: `story:8-230`, `story:8-231`, `setting:crawl.trap_links.avoid`
 #[test]
 fn robots_txt_still_blocks_trap_links_when_avoidance_is_off() {
     let env = TestEnv::new();

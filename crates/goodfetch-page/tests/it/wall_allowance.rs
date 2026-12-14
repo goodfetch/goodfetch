@@ -17,10 +17,6 @@
     reason = "test code, where STYLE.md allows unwrap"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::too_many_lines,
     reason = "integration test drives wall allowance + uncached refetch end to end on real Chrome"
 )]
@@ -142,7 +138,7 @@ fn cdp_commands(home: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Covers: story:5-102, setting:wall.domains, setting:wall.refetch_domains, operation:needs_you.list
+/// Covers: `story:5-102`, `setting:wall.domains`, `setting:wall.refetch_domains`, `operation:needs_you.list`
 #[test]
 fn wall_allowance_reads_past_refetches_uncached_and_records_refetch_stop_in_needs_you() {
     let env = TestEnv::new();

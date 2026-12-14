@@ -5,10 +5,6 @@
     clippy::disallowed_methods,
     reason = "a test's own runtime polls the chain's step, whose blocking work runs inline (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -74,7 +70,7 @@ async fn next(fetched: &Fetched, following: &Following) -> Option<String> {
 /// browser keeps it ("Refused to refresh … to a javascript: URL"), not a
 /// hop the gate then refuses; one to an HTTP(S) URL is a hop.
 ///
-/// Covers: story:5-125
+/// Covers: `story:5-125`
 #[rstest]
 #[case::a_javascript_url("0;url=javascript:void(0)", None)]
 #[case::a_data_url("0;url=data:text/html,<p>moved</p>", None)]
@@ -94,7 +90,7 @@ async fn a_refresh_to_a_url_the_browser_would_not_load_is_the_document(
 /// A chain that follows no refresh stubs, a handler's own navigation's,
 /// answers the stub, its header or its `<meta>`, as the document.
 ///
-/// Covers: story:5-125
+/// Covers: `story:5-125`
 #[tokio::test]
 async fn a_chain_following_no_refresh_answers_the_stub() {
     let mut header = stub("");
@@ -120,7 +116,7 @@ async fn a_chain_following_no_refresh_answers_the_stub() {
 /// `Stop::NotModified` immediately with zero HTML parses, while a non-revisit
 /// 304 still fails with `response_not_ok` (ADR 0118, ADR 0139).
 ///
-/// Covers: setting:revisit.change_check
+/// Covers: `setting:revisit.change_check`
 #[tokio::test]
 async fn conditional_revisit_304_ends_not_modified_with_zero_parses() {
     let mut fetched = Fetched {

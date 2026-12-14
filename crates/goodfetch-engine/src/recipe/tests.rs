@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use std::fs;
 use std::path::Path;
 
@@ -45,7 +40,7 @@ fn refused_field(root: &Path) -> (String, String) {
 /// `.goodfetchignore` leaves out and what a package always does: version
 /// control, secrets files, dependency folders and build output.
 ///
-/// Covers: format:recipe-manifest
+/// Covers: `format:recipe-manifest`
 #[test]
 fn a_package_holds_its_source_and_lockfiles_and_leaves_out_ignored_files() {
     let root = folder(&[
@@ -105,7 +100,7 @@ fn an_ignore_file_cannot_bring_back_a_secrets_file() {
     );
 }
 
-/// Covers: error:recipe_invalid
+/// Covers: `error:recipe_invalid`
 #[rstest]
 #[case::no_manifest(&[("src/main.ts", "")], "goodfetch-recipe.toml")]
 #[case::entry_missing(&[("goodfetch-recipe.toml", PROGRAM)], "entry.program")]
@@ -132,7 +127,7 @@ fn a_package_that_is_not_valid_is_refused_naming_its_field(
 
 /// A symbolic link could lead out of the package, so a package holds none.
 ///
-/// Covers: error:recipe_invalid
+/// Covers: `error:recipe_invalid`
 #[cfg(unix)]
 #[test]
 fn a_symbolic_link_in_the_package_is_refused_naming_its_path() {
@@ -148,7 +143,7 @@ fn a_symbolic_link_in_the_package_is_refused_naming_its_path() {
 /// A manifest of a newer version is refused for its version under ADR
 /// 0030's default rule, before any field this engine does not know.
 ///
-/// Covers: format:recipe-manifest, error:format_version_unsupported
+/// Covers: `format:recipe-manifest`, `error:format_version_unsupported`
 #[rstest]
 #[case::newer_minor("0.2")]
 #[case::newer_major("1.0")]
@@ -210,7 +205,7 @@ fn digest_on_disk(files: &[(&str, &str)]) -> String {
 /// Every published vector gives its digest, or is refused naming its path,
 /// from the files alone, on every operating system.
 ///
-/// Covers: error:recipe_invalid
+/// Covers: `error:recipe_invalid`
 #[test]
 fn each_test_vector_gives_its_digest_or_is_refused_naming_its_path() {
     let vectors = vectors();
@@ -308,7 +303,7 @@ fn a_change_to_the_package_changes_its_digest_and_an_ignored_file_does_not(
 /// path: a backslash in a name, and two names differing only in case,
 /// which a case-sensitive file system alone can hold.
 ///
-/// Covers: error:recipe_invalid
+/// Covers: `error:recipe_invalid`
 #[cfg(target_os = "linux")]
 #[rstest]
 #[case::a_backslash(&[("src\\main.ts", "")], "src\\main.ts")]

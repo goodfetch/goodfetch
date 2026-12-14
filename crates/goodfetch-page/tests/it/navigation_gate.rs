@@ -4,10 +4,6 @@
 //! real Chrome for Testing and the Proving ground. Story 112 and 113 are
 //! made tested by Foxhound's cases (A05-66), which drive these interfaces;
 //! these tests declare the error they raise.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::Duration;
 
@@ -90,7 +86,7 @@ async fn admitted_by(
 /// The gate is asked once for each main-frame navigation, whatever starts
 /// it, and once for each redirect or refresh hop and each `page.request`,
 /// on every page of its Session, one opened later included.
-/// Covers: operation:page.goto, operation:page.reload, operation:page.go_back, operation:locator.click, operation:page.request, operation:run.new_page
+/// Covers: `operation:page.goto`, `operation:page.reload`, `operation:page.go_back`, `operation:locator.click`, `operation:page.request`, `operation:run.new_page`
 #[test]
 fn the_gate_admits_each_main_frame_navigation_and_each_hop_once() {
     let gate = RecordingGate::new();
@@ -202,7 +198,7 @@ fn sent_since(gate: &RecordingGate, from: usize) -> Vec<String> {
 /// sends them on, and the Session's first request, which its egress relay
 /// answers `407`, again once the browser took the relay's credentials,
 /// since it leaves only then.
-/// Covers: operation:page.goto, operation:page.request
+/// Covers: `operation:page.goto`, `operation:page.request`
 #[test]
 fn the_gate_hears_each_request_it_admitted_as_it_leaves_the_browser() {
     let gate = RecordingGate::new();
@@ -257,7 +253,7 @@ fn ending_with(lines: Vec<Value>, pointer: &str, suffix: &str) -> Value {
 /// call that asked: a navigation never leaves the browser, a refused
 /// `page.request` answers no response, and a document refused once its
 /// response arrived leaves the page on a blank document.
-/// Covers: error:site_preferences_refused, operation:page.goto, operation:page.request, operation:page.formats
+/// Covers: `error:site_preferences_refused`, `operation:page.goto`, `operation:page.request`, `operation:page.formats`
 #[test]
 fn a_refusal_raises_site_preferences_refused_from_the_call_that_asked() {
     let gate = RecordingGate::new();
@@ -317,7 +313,7 @@ fn a_refusal_raises_site_preferences_refused_from_the_call_that_asked() {
 /// A navigation no call waits on, such as a click's, is aborted as a
 /// `page.request_failed` naming the refusal, which the Run trace records,
 /// and the page keeps its document.
-/// Covers: error:site_preferences_refused, operation:locator.click, event:page.request_failed
+/// Covers: `error:site_preferences_refused`, `operation:locator.click`, `event:page.request_failed`
 #[test]
 fn a_refused_navigation_no_call_waits_on_is_aborted_and_the_page_keeps_its_document() {
     let gate = RecordingGate::new();
@@ -371,7 +367,7 @@ fn a_refused_navigation_no_call_waits_on_is_aborted_and_the_page_keeps_its_docum
 /// it: a `page.wait_for_url` and a `page.wait_for_response` armed for the
 /// URL a click navigates to raise `site_preferences_refused` at once,
 /// never `deadline_exceeded` at `timeout.wait`.
-/// Covers: error:site_preferences_refused, operation:page.wait_for_url, operation:page.wait_for_response
+/// Covers: `error:site_preferences_refused`, `operation:page.wait_for_url`, `operation:page.wait_for_response`
 #[test]
 fn a_refused_navigation_raises_from_the_waiters_armed_for_it() {
     let gate = RecordingGate::new();
@@ -431,11 +427,11 @@ fn a_refused_navigation_raises_from_the_waiters_armed_for_it() {
 /// nothing reaches the site; that moves the page to `Closing` (spec #594's
 /// P31), so its next call raises `closed`.
 #[rstest::rstest]
-/// Covers: operation:page.goto
+/// Covers: `operation:page.goto`
 #[case::a_navigation("page.goto", "/after-goto")]
-/// Covers: operation:page.request
+/// Covers: `operation:page.request`
 #[case::a_page_request("page.request", "/after-request")]
-/// Covers: operation:locator.click
+/// Covers: `operation:locator.click`
 #[case::a_click("locator.click", "/b")]
 fn a_page_whose_lease_ended_sends_nothing_more(#[case] method: &str, #[case] path: &str) {
     let gate = RecordingGate::new();
@@ -497,7 +493,7 @@ fn a_page_whose_lease_ended_sends_nothing_more(#[case] method: &str, #[case] pat
 /// `timeout.navigation` arrive, the lease is held through each wait, and
 /// each permit is released once its navigation loaded or its response
 /// arrived.
-/// Covers: operation:page.goto, operation:page.request
+/// Covers: `operation:page.goto`, `operation:page.request`
 #[test]
 fn a_permit_wait_counts_against_no_timeout_and_holds_the_lease() {
     let gate = RecordingGate::new();
@@ -561,7 +557,7 @@ fn a_permit_wait_counts_against_no_timeout_and_holds_the_lease() {
 /// Running the Challenge ladder on a crawl handler page acquires and releases
 /// `Lease::permit_wait` via `begin_excluded_wait`, preventing `timeout.handler`
 /// from expiring while the ladder runs (ADR 0035, spec #599, #1058 AC 3).
-/// Covers: story:8-77
+/// Covers: `story:8-77`
 #[test]
 fn challenge_ladder_holds_permit_wait_to_exclude_handler_timeout() {
     use std::sync::Arc;
@@ -623,7 +619,7 @@ fn challenge_ladder_holds_permit_wait_to_exclude_handler_timeout() {
 /// service worker answered included and marked so: one from its Cache
 /// Storage, and one it fetched itself. One that matches nothing is never
 /// passed to it.
-/// Covers: operation:page.goto
+/// Covers: `operation:page.goto`
 #[test]
 fn the_response_observer_receives_each_kept_response_with_its_body_a_service_workers_included() {
     let gate = RecordingGate::new();
@@ -701,7 +697,7 @@ fn the_response_observer_receives_each_kept_response_with_its_body_a_service_wor
 /// past the Run's `network.max_body_size` its body is never read and the
 /// observer receives it as unavailable, while one under the limit arrives
 /// cut at the byte cap as ever.
-/// Covers: setting:network.max_body_size
+/// Covers: `setting:network.max_body_size`
 #[test]
 fn an_observed_response_past_network_max_body_size_is_passed_as_unavailable() {
     let gate = RecordingGate::new();
@@ -752,7 +748,7 @@ fn an_observed_response_past_network_max_body_size_is_passed_as_unavailable() {
 /// worker's: its `navigate`-mode request (`pass`) and its `cors` refetch of
 /// the pending navigation's URL (`refetch`) alike; the page's own
 /// interception never sees the navigation the worker answers.
-/// Covers: operation:page.reload
+/// Covers: `operation:page.reload`
 #[rstest::rstest]
 #[case::its_navigate_mode_request("pass")]
 #[case::its_refetch_of_a_pending_navigation("refetch")]
@@ -784,7 +780,7 @@ fn a_service_workers_request_carrying_a_navigation_is_admitted_once(#[case] navi
 /// gate's permit counts against no `timeout.navigation` of the page, and
 /// the gate's refusal raises `site_preferences_refused` from the page's
 /// `page.reload`, never a retryable `navigation_failed`.
-/// Covers: operation:page.reload, error:site_preferences_refused
+/// Covers: `operation:page.reload`, `error:site_preferences_refused`
 #[test]
 fn a_service_workers_navigation_waits_and_is_refused_as_its_pages() {
     let gate = RecordingGate::new();
@@ -822,7 +818,7 @@ fn a_service_workers_navigation_waits_and_is_refused_as_its_pages() {
 /// The gate judges the document a service worker's request carrying a
 /// page's navigation brought back, as it judges a page's own: its refusal
 /// raises from the page's `page.reload`.
-/// Covers: operation:page.reload, error:site_preferences_refused
+/// Covers: `operation:page.reload`, `error:site_preferences_refused`
 #[test]
 fn a_document_a_service_worker_brought_is_judged_when_it_arrives() {
     let gate = RecordingGate::new();
@@ -851,7 +847,7 @@ fn a_document_a_service_worker_brought_is_judged_when_it_arrives() {
 /// The gate judges a main-frame document a route fetched before the route
 /// gets it: `route.fetch` and the navigation raise its refusal, and the
 /// page is left on a blank document.
-/// Covers: operation:page.goto, operation:route.fetch, error:site_preferences_refused
+/// Covers: `operation:page.goto`, `operation:route.fetch`, `error:site_preferences_refused`
 #[test]
 fn a_document_a_route_fetched_is_judged_before_the_route_gets_it() {
     let gate = RecordingGate::new();
@@ -901,7 +897,7 @@ fn a_document_a_route_fetched_is_judged_before_the_route_gets_it() {
 /// first navigation is admitted by the opener's gate before it leaves, and
 /// once the lease ended a call on the popup raises its lease check's error and
 /// nothing more reaches the site.
-/// Covers: event:page.popup, operation:locator.click, operation:page.goto
+/// Covers: `event:page.popup`, `operation:locator.click`, `operation:page.goto`
 #[test]
 fn a_popup_takes_its_openers_gate_and_lease_check() {
     let gate = RecordingGate::new();
@@ -953,7 +949,7 @@ fn a_popup_takes_its_openers_gate_and_lease_check() {
 /// The gate is handed the body of the document it judges only when it
 /// reads one: for a gate that reads none, the page takes no body from the
 /// browser (the audit #1884's C5-4).
-/// Covers: operation:page.goto
+/// Covers: `operation:page.goto`
 #[rstest::rstest]
 fn a_document_is_judged_with_its_body_only_by_a_gate_that_reads_it(
     #[values(false, true)] reads: bool,
@@ -988,7 +984,7 @@ const PRERENDER_HOST: &str = "8.navigation.test";
 /// prerendering passes a pending `page.wait_for_url`, consults the
 /// navigation gate for `/next` as a normal navigation (`activationStart`
 /// is 0), and is judged by `session.page_check` (ADR 0121, ticket #730).
-/// Covers: story:5-25, operation:page.wait_for_url, operation:locator.click, setting:session.page_check
+/// Covers: `story:5-25`, `operation:page.wait_for_url`, `operation:locator.click`, `setting:session.page_check`
 #[test]
 fn a_prerendered_page_passes_wait_for_url_page_check_and_the_gate() {
     let gate = RecordingGate::new();
@@ -1123,7 +1119,7 @@ async fn routed_goto(
 ///   by a route—is refused after the route ran and never reaches the site.
 /// - A route's `fulfill` ends at step 2 before step 6's gate is consulted.
 ///
-/// Covers: story:5-42, operation:page.goto, operation:page.route, operation:route.continue, operation:route.fulfill, error:site_preferences_refused
+/// Covers: `story:5-42`, `operation:page.goto`, `operation:page.route`, `operation:route.continue`, `operation:route.fulfill`, `error:site_preferences_refused`
 #[test]
 fn routes_run_before_the_navigation_gate() {
     let gate = RecordingGate::new();

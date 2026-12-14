@@ -12,10 +12,6 @@
 //! `egress.blocked_domains` refuses are answered `domain_policy`, after the
 //! scope, and never fetched; the scope alone ignores a leading `www.`; and
 //! an entry that is no host fails the start.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::{Attached, HomeLayout};
 use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv};
@@ -104,7 +100,7 @@ fn strings(texts: &[&str]) -> Vec<String> {
 /// `/news`, the subdomain's `/cart`, `/account` over `https`, the sister
 /// domain's `/sister` and the off-site `/offsite`.
 ///
-/// Covers: story:6-224, story:6-226, setting:crawl.scope.strategy, operation:crawl_request.enqueue
+/// Covers: `story:6-224`, `story:6-226`, `setting:crawl.scope.strategy`, `operation:crawl_request.enqueue`
 #[rstest]
 #[case::same_hostname(
     "same_hostname",
@@ -144,7 +140,7 @@ fn a_crawl_follows_only_the_links_its_scope_strategy_reaches(
 /// never widens it: the off-site link it matches stays out of scope;
 /// `crawl.scope.exclude` takes out a link the strategy reaches.
 ///
-/// Covers: story:6-225, setting:crawl.scope.include, setting:crawl.scope.exclude
+/// Covers: `story:6-225`, `setting:crawl.scope.include`, `setting:crawl.scope.exclude`
 #[rstest]
 #[case::include(
     json!({ "include": ["**/about", "**/offsite"] }),
@@ -182,7 +178,7 @@ fn the_scopes_patterns_narrow_its_strategy_and_never_widen_it(
 /// A `www.scope.test` seed admits `scope.test`'s pages under the default
 /// `same_hostname`, while its subdomain stays out (ADR 0120).
 ///
-/// Covers: story:6-226, setting:crawl.scope.strategy
+/// Covers: `story:6-226`, `setting:crawl.scope.strategy`
 #[test]
 fn a_www_seed_admits_its_bare_host_and_no_subdomain() {
     let crawled = crawl_scope("www.scope.test", "/news", &json!({}));
@@ -200,7 +196,7 @@ fn a_www_seed_admits_its_bare_host_and_no_subdomain() {
 /// `setting_invalid`, naming the key, before the Run begins, so a crawl
 /// never runs under a domain policy it could not read.
 ///
-/// Covers: story:4-96, setting:egress.blocked_domains, error:setting_invalid
+/// Covers: `story:4-96`, `setting:egress.blocked_domains`, `error:setting_invalid`
 #[test]
 fn a_domain_policy_entry_that_is_no_host_fails_the_start() {
     let env = TestEnv::new();
@@ -237,7 +233,7 @@ fn a_domain_policy_entry_that_is_no_host_fails_the_start() {
 /// A `crawl.scope.include` pattern the engine cannot match fails the start
 /// with `pattern_unsupported`, before the Run begins.
 ///
-/// Covers: story:6-225, setting:crawl.scope.include, error:pattern_unsupported
+/// Covers: `story:6-225`, `setting:crawl.scope.include`, `error:pattern_unsupported`
 #[test]
 fn a_scope_pattern_the_engine_cannot_match_fails_the_start() {
     let env = TestEnv::new();
@@ -275,7 +271,7 @@ fn a_scope_pattern_the_engine_cannot_match_fails_the_start() {
 /// cannot match fails the start with `pattern_unsupported`, naming the
 /// construct, before the Run begins.
 ///
-/// Covers: story:6-225, setting:crawl.scope.include, setting:crawl.scope.exclude, error:pattern_unsupported
+/// Covers: `story:6-225`, `setting:crawl.scope.include`, `setting:crawl.scope.exclude`, `error:pattern_unsupported`
 #[rstest]
 #[case::look_around_regex_include(
     json!({ "include": [{ "kind": "regex", "pattern": "/shop(?=/)"}] }),
@@ -325,9 +321,9 @@ fn a_regex_scope_pattern_the_engine_cannot_match_fails_the_start(
 /// host, which the scope admits, is refused by a policy allowing the `www`
 /// host alone, while its subdomain stays `out_of_scope`.
 ///
-/// Covers: story:4-96, operation:crawl_request.enqueue
+/// Covers: `story:4-96`, `operation:crawl_request.enqueue`
 #[rstest]
-/// Covers: setting:egress.blocked_domains
+/// Covers: `setting:egress.blocked_domains`
 #[case::blocked_off_site_host(
     "scope.test",
     "/",
@@ -335,7 +331,7 @@ fn a_regex_scope_pattern_the_engine_cannot_match_fails_the_start(
     &["added", "added", "added", "added", "added", "domain_policy"],
     &["scope-sister.test", "scope.test", "shop.scope.test", "www.scope.test"],
 )]
-/// Covers: setting:egress.allowed_domains
+/// Covers: `setting:egress.allowed_domains`
 #[case::allowed_site_and_its_subdomains(
     "scope.test",
     "/",
@@ -343,7 +339,7 @@ fn a_regex_scope_pattern_the_engine_cannot_match_fails_the_start(
     &["added", "added", "added", "added", "domain_policy", "domain_policy"],
     &["scope.test", "shop.scope.test", "www.scope.test"],
 )]
-/// Covers: setting:egress.allowed_domains
+/// Covers: `setting:egress.allowed_domains`
 #[case::scope_before_policy(
     "scope.test",
     "/",
@@ -351,7 +347,7 @@ fn a_regex_scope_pattern_the_engine_cannot_match_fails_the_start(
     &["added", "added", "out_of_scope", "added", "out_of_scope", "out_of_scope"],
     &["scope.test", "www.scope.test"],
 )]
-/// Covers: story:4-95, story:6-226, setting:egress.allowed_domains
+/// Covers: `story:4-95`, `story:6-226`, `setting:egress.allowed_domains`
 #[case::www_ignored_by_the_scope_alone(
     "www.scope.test",
     "/news",
@@ -379,7 +375,7 @@ fn a_link_the_domain_policy_refuses_is_not_added_after_the_scope_and_never_fetch
 /// engine fetches the pages, on connections it keeps and opens ahead of
 /// need, so the connection record no longer counts one per request.
 ///
-/// Covers: story:4-96, setting:egress.blocked_domains, operation:crawl.start, operation:run.seeds, operation:run.add_seed, operation:crawl_request.enqueue
+/// Covers: `story:4-96`, `setting:egress.blocked_domains`, `operation:crawl.start`, `operation:run.seeds`, `operation:run.add_seed`, `operation:crawl_request.enqueue`
 #[test]
 fn a_seed_an_added_seed_and_an_enqueue_the_domain_policy_refuses_are_not_added_and_never_fetched() {
     let env = TestEnv::new();

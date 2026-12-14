@@ -14,10 +14,6 @@
 //! the Run's Usage, its run file and its Provenance (ADR 0064): the only
 //! time the test sets is the Proving ground's hold, which keeps
 //! browser-fetch in flight past the navigation's start.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 mod scripted;
 
@@ -138,7 +134,7 @@ fn navigations_sent(env: &TestEnv, run_id: &str) -> u64 {
 /// The winner's `fetch_tier` entry names it `browser_fetch`, as its race
 /// does.
 ///
-/// Covers: story:6-263, setting:fetch.tier_race, operation:crawl.start
+/// Covers: `story:6-263`, `setting:fetch.tier_race`, `operation:crawl.start`
 #[test]
 fn browser_fetch_that_passes_first_wins_and_its_navigation_is_cancelled_both_counted() {
     let env = TestEnv::new();
@@ -247,7 +243,7 @@ fn browser_fetch_that_passes_first_wins_and_its_navigation_is_cancelled_both_cou
 /// as it starts (ADR 0020's note of #2421), and Provenance's race entry and
 /// the winner's tier entry name `http`, the tier that sent it.
 ///
-/// Covers: story:6-263, setting:fetch.tier_race, setting:fetch.http_from
+/// Covers: `story:6-263`, `setting:fetch.tier_race`, `setting:fetch.http_from`
 #[test]
 fn under_learned_a_race_of_a_label_on_http_sends_its_first_request_from_the_transport() {
     let env = TestEnv::new();
@@ -368,7 +364,7 @@ fn under_learned_a_race_of_a_label_on_http_sends_its_first_request_from_the_tran
 /// wins, its page, where the script ran, passing; the handler is given the
 /// browser's page only. The site received both, and Usage counts both.
 ///
-/// Covers: story:6-263, setting:fetch.tier_race, setting:session.page_check
+/// Covers: `story:6-263`, `setting:fetch.tier_race`, `setting:session.page_check`
 #[test]
 fn a_navigation_wins_when_browser_fetch_fails_the_page_check() {
     let env = TestEnv::new();
@@ -544,7 +540,7 @@ fn blog_races(env: &TestEnv, run_id: &str) -> Vec<Value> {
 /// discarded with that answer; the browser run's enqueue, key and Record
 /// are committed, each once.
 ///
-/// Covers: story:6-236, story:6-263, setting:fetch.tier_race, operation:crawl_request.enqueue, operation:key_value_store.set, operation:locator.wait_for_count
+/// Covers: `story:6-236`, `story:6-263`, `setting:fetch.tier_race`, `operation:crawl_request.enqueue`, `operation:key_value_store.set`, `operation:locator.wait_for_count`
 #[test]
 fn an_escalated_race_commits_what_its_browser_run_staged_once_and_nothing_of_its_http_run() {
     let env = TestEnv::new();
@@ -601,7 +597,7 @@ fn an_escalated_race_commits_what_its_browser_run_staged_once_and_nothing_of_its
 /// its handler escalates the attempt to the browser, where the handler
 /// fails for good: neither run's enqueue, key or Record is committed.
 ///
-/// Covers: story:6-236, story:6-263, setting:fetch.tier_race, operation:crawl_request.enqueue, operation:key_value_store.set, operation:locator.wait_for_count
+/// Covers: `story:6-236`, `story:6-263`, `setting:fetch.tier_race`, `operation:crawl_request.enqueue`, `operation:key_value_store.set`, `operation:locator.wait_for_count`
 #[test]
 fn an_escalated_race_that_fails_in_the_browser_commits_nothing_either_run_staged() {
     let env = TestEnv::new();
@@ -658,7 +654,7 @@ fn an_escalated_race_that_fails_in_the_browser_commits_nothing_either_run_staged
 /// case's does, and its handler never answers: the Client aborts the Run
 /// instead, then ends its input.
 ///
-/// Covers: story:6-263, setting:fetch.tier_race, operation:run.abort
+/// Covers: `story:6-263`, `setting:fetch.tier_race`, `operation:run.abort`
 #[test]
 fn an_attempt_aborted_while_its_races_browser_fetch_page_is_handled_leaves_no_page_open() {
     let env = TestEnv::new();
@@ -723,7 +719,7 @@ fn an_attempt_aborted_while_its_races_browser_fetch_page_is_handled_leaves_no_pa
 /// browser's TLS fingerprint), and an explicit `fetch.http_from: transport`
 /// on that pool is refused with `setting_locked`.
 ///
-/// Covers: story:5-63, setting:fetch.http_from, setting:session.source, error:setting_locked
+/// Covers: `story:5-63`, `setting:fetch.http_from`, `setting:session.source`, `error:setting_locked`
 #[test]
 fn a_saved_identity_pool_sends_from_the_browser_on_proving_ground_and_refuses_transport() {
     let env = TestEnv::new();

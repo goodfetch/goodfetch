@@ -100,7 +100,7 @@ fn a_build_id_with_no_major_gives_no_request() {
     );
 }
 
-/// Covers: story:5-121, setting:browser.locale
+/// Covers: `story:5-121`, `setting:browser.locale`
 #[rstest]
 #[case::single_region("fr-FR", "fr-FR")]
 #[case::language_only("de", "de")]
@@ -114,7 +114,7 @@ fn accept_language_from_locale_matches_chromium_override(
     assert_eq!(super::accept_language_from_locale(locale), expected);
 }
 
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[rstest]
 #[case::french_utf8(Some("fr_FR.UTF-8"), "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7")]
 #[case::german_modifier(Some("de_DE.UTF-8@euro"), "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7")]
@@ -148,7 +148,7 @@ fn accept_language_list_for_host_omits_q_weights(
     assert!(!list.contains(';'));
 }
 
-/// Covers: story:5-121, setting:browser.locale
+/// Covers: `story:5-121`, `setting:browser.locale`
 #[test]
 fn with_accept_language_replaces_only_accept_language_in_both_header_sets() {
     let base = DocumentRequest::of_build("141.0.7390.54-linux64", BuildPlatform::LinuxX64).unwrap();

@@ -9,10 +9,6 @@
     clippy::disallowed_types,
     reason = "integration tests use atomic flags and mutexes on no loom path"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 use std::sync::Arc;
@@ -363,7 +359,7 @@ fn independent_work_items(run_sqlite: &Path) -> Vec<(String, String)> {
 /// `/leaf` is still held; a larger threshold keeps it private until close.
 /// After close, both results are visible.
 ///
-/// Covers: setting:run_state.batch.bytes, story:3-25
+/// Covers: `setting:run_state.batch.bytes`, `story:3-25`
 #[rstest]
 #[case::threshold_1024(1_024, true)]
 #[case::threshold_2048(2_048, true)]
@@ -581,9 +577,9 @@ fn assert_staged_visibility(observed: &StagedVisibilityObserved, run_sqlite: &Pa
 /// batch forces zero syncs, zero writer transactions, and zero seals and
 /// establishes no recovery point (spec #4746, #4780; ADR 0142).
 ///
-/// Covers: operation:key_value_store.get, operation:key_value_store.keys,
-/// operation:run.add_seed, operation:run.progress, operation:run.outcomes,
-/// operation:run.failed_requests, operation:dataset.page
+/// Covers: `operation:key_value_store.get`, `operation:key_value_store.keys`,
+/// `operation:run.add_seed`, `operation:run.progress`, `operation:run.outcomes`,
+/// `operation:run.failed_requests`, `operation:dataset.page`
 #[test]
 fn staged_seed_and_key_stay_private_until_commit_while_program_write_survives_failure() {
     let env = TestEnv::new();
@@ -690,7 +686,7 @@ fn staged_seed_and_key_stay_private_until_commit_while_program_write_survives_fa
 /// A zero-record attempt with no staged work contributes 0 bytes and does not
 /// seal even at `run_state.batch.bytes = 1` (spec #4746, #4780).
 ///
-/// Covers: setting:run_state.batch.bytes, story:3-25
+/// Covers: `setting:run_state.batch.bytes`, `story:3-25`
 #[test]
 fn zero_record_attempt_contributes_zero_bytes_and_does_not_seal() {
     let env = TestEnv::new();
@@ -736,7 +732,7 @@ fn zero_record_attempt_contributes_zero_bytes_and_does_not_seal() {
 /// Staged Key-value store work crosses `run_state.batch.bytes` once on commit
 /// (spec #4746, #4780).
 ///
-/// Covers: setting:run_state.batch.bytes, story:3-25
+/// Covers: `setting:run_state.batch.bytes`, `story:3-25`
 #[test]
 fn staged_kv_work_crosses_byte_threshold_once_on_commit() {
     let env = TestEnv::new();
@@ -799,7 +795,7 @@ fn staged_kv_work_crosses_byte_threshold_once_on_commit() {
 /// (`Row::RecordSerializations` == 1 per committed Record), and a lost-lease
 /// late commit contributes zero rows and zero bytes (spec #4746, #4780).
 ///
-/// Covers: setting:run_state.batch.bytes, story:3-25
+/// Covers: `setting:run_state.batch.bytes`, `story:3-25`
 #[test]
 fn record_byte_counting_never_reserializes_and_lost_lease_contributes_zero() {
     let env = TestEnv::new();
@@ -896,7 +892,7 @@ fn record_byte_counting_never_reserializes_and_lost_lease_contributes_zero() {
 /// Page-only and coincident (page + bytes) triggers seal once with 1
 /// transaction and 1 sync and zero reader-driven flushes (spec #4746, #4780).
 ///
-/// Covers: setting:run_state.batch.pages, setting:run_state.batch.bytes
+/// Covers: `setting:run_state.batch.pages`, `setting:run_state.batch.bytes`
 #[rstest]
 #[case::page_only("page-only", json!({ "pages": 1, "interval": "none", "bytes": "none" }))]
 #[case::coincident("coincident", json!({ "pages": 1, "interval": "none", "bytes": 1_024 }))]
@@ -971,7 +967,7 @@ fn page_only_and_coincident_triggers_seal_once_without_reader_flush(
 /// Timer-only trigger keeps the batch private before its interval and seals
 /// once the interval elapses while `/leaf` is held (spec #4746, #4780).
 ///
-/// Covers: setting:run_state.batch.interval
+/// Covers: `setting:run_state.batch.interval`
 #[test]
 fn timer_only_trigger_seals_once_interval_elapses_while_leaf_is_held() {
     let env = TestEnv::new();
@@ -1016,7 +1012,7 @@ fn timer_only_trigger_seals_once_interval_elapses_while_leaf_is_held() {
 /// answering; `per_attempt: true` with zero budget and all thresholds `none`
 /// preserves both claim and outcome barriers (spec #4746, #4780).
 ///
-/// Covers: setting:run_state.batch.per_attempt, setting:run_state.memory.budget
+/// Covers: `setting:run_state.batch.per_attempt`, `setting:run_state.memory.budget`
 #[test]
 fn all_disabled_preserves_one_off_barrier_and_per_attempt_preserves_claim_and_outcome_barriers() {
     // 1. All-disabled with positive budget + one-off program write barrier.
@@ -1115,7 +1111,7 @@ fn all_disabled_preserves_one_off_barrier_and_per_attempt_preserves_claim_and_ou
 /// At positive budget with all triggers disabled, an atomic group crossing the
 /// budget succeeds and seals pending state before eviction (spec #4746, #4780).
 ///
-/// Covers: setting:run_state.memory.budget, story:3-25
+/// Covers: `setting:run_state.memory.budget`, `story:3-25`
 #[test]
 fn all_triggers_disabled_writes_pending_before_eviction_on_budget_exhaustion() {
     let env = TestEnv::new();
@@ -1164,7 +1160,7 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_budget_exhaustion() {
 /// pressure writes pending state FIRST and then evicts committed state
 /// (spec #4746, #4780; ADR 0142).
 ///
-/// Covers: setting:run_state.memory.budget, setting:governor.pressure, story:3-25
+/// Covers: `setting:run_state.memory.budget`, `setting:governor.pressure`, `story:3-25`
 #[test]
 fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
     let env = TestEnv::new();
@@ -1225,7 +1221,7 @@ fn all_triggers_disabled_writes_pending_before_eviction_on_memory_pressure() {
 /// evicts committed Frontier memory WITHOUT bringing the open batch's seal
 /// forward (spec #4746, #4780; ADR 0142).
 ///
-/// Covers: setting:run_state.memory.budget, setting:governor.pressure, story:3-25
+/// Covers: `setting:run_state.memory.budget`, `setting:governor.pressure`, `story:3-25`
 #[test]
 fn active_trigger_under_memory_pressure_evicts_committed_without_advancing_seal() {
     let env = TestEnv::new();
@@ -1285,7 +1281,7 @@ fn active_trigger_under_memory_pressure_evicts_committed_without_advancing_seal(
 /// run file and pending visits from memory without advancing the batch seal
 /// (spec #4746, #4780; ADR 0142).
 ///
-/// Covers: setting:run_state.memory.budget, story:3-25
+/// Covers: `setting:run_state.memory.budget`, `story:3-25`
 #[test]
 fn zero_budget_with_active_trigger_reads_both_committed_and_pending_state() {
     let env = TestEnv::new();
@@ -1452,7 +1448,7 @@ impl Drop for LoopbackGated {
 /// checkpoint sealing a below-threshold open batch) exceeds the bound of two
 /// (spec #4746, #4781).
 ///
-/// Covers: setting:run_state.batch.bytes, story:3-25
+/// Covers: `setting:run_state.batch.bytes`, `story:3-25`
 #[test]
 fn three_independent_real_byte_seals_reconcile_counts_and_third_early_seal_exceeds_two() {
     // Part 1: Three independent real byte seals during one crawl.
@@ -1536,7 +1532,7 @@ fn three_independent_real_byte_seals_reconcile_counts_and_third_early_seal_excee
 /// open batch during a crawl) increases `early` (`Row::RunBatches`) to 3,
 /// exceeding the bound of two (spec #4746, #4781).
 ///
-/// Covers: setting:run_state.batch.bytes, story:3-25
+/// Covers: `setting:run_state.batch.bytes`, `story:3-25`
 #[test]
 fn third_genuinely_early_seal_on_live_crawl_exceeds_bound_of_two() {
     let early_env = TestEnv::new();
@@ -1593,7 +1589,7 @@ fn third_genuinely_early_seal_on_live_crawl_exceeds_bound_of_two() {
 /// repeated empty drains (`run.checkpoint` with no open batch) commit nothing
 /// (spec #4746, #4781).
 ///
-/// Covers: setting:crawl.keep_alive, story:3-25
+/// Covers: `setting:crawl.keep_alive`, `story:3-25`
 #[test]
 fn keep_alive_shared_one_off_commit_and_repeated_empty_drain() {
     let env = TestEnv::new();
@@ -1680,7 +1676,7 @@ fn keep_alive_shared_one_off_commit_and_repeated_empty_drain() {
 /// Default `batch` reports effective sync `each` in `config.explain` and
 /// fsyncs on its planned byte seal (spec #4746, #4781).
 ///
-/// Covers: setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[test]
 fn default_batch_reports_and_enforces_effective_sync_each() {
     let each_env = TestEnv::new();
@@ -1747,7 +1743,7 @@ fn default_batch_reports_and_enforces_effective_sync_each() {
 /// effective sync `interval`, commits the planned byte seal unsynced, and
 /// syncs once `commit_interval` elapses (spec #4746, #4781).
 ///
-/// Covers: setting:run_state.batch.sync, setting:run_state.commit_interval
+/// Covers: `setting:run_state.batch.sync`, `setting:run_state.commit_interval`
 #[test]
 fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
     let int_env = TestEnv::new();
@@ -1852,8 +1848,8 @@ fn configured_interval_sync_defers_byte_seal_fsync_until_commit_interval() {
 ///    stronger durability policy (`batch`) with only B remaining and zero
 ///    repeated delivery of A (spec #4746, #4781).
 ///
-/// Covers: story:3-27, story:3-30, story:3-34, operation:run.pause,
-/// operation:run.checkpoint, operation:run.resume
+/// Covers: `story:3-27`, `story:3-30`, `story:3-34`, `operation:run.pause`,
+/// `operation:run.checkpoint`, `operation:run.resume`
 #[test]
 fn off_durability_clean_stop_abrupt_crash_and_live_checkpoint_recovery_with_delivery_reconciliation()
  {
@@ -2037,8 +2033,8 @@ fn seed_abrupt_off_crawl_with_checkpoint(
 /// independent live Checkpoint at A under `batch` runs ONLY B (spec #4746,
 /// #4781).
 ///
-/// Covers: story:3-27, story:3-30, story:3-34, operation:run.checkpoint,
-/// operation:run.resume
+/// Covers: `story:3-27`, `story:3-30`, `story:3-34`, `operation:run.checkpoint`,
+/// `operation:run.resume`
 #[test]
 fn off_durability_abrupt_exit_discards_unclean_file_and_restores_saved_live_checkpoint() {
     let seed_a = "https://shop.test/a";
@@ -2433,7 +2429,7 @@ fn run_crawl_with_observers(observers: ReaderObservers) -> (u64, u64, BatchSealC
 /// zero extra writer commits, zero writer reads, and zero early seals compared
 /// to the 0-reader baseline (spec #4746, #4781; coordinates with #4707).
 ///
-/// Covers: story:3-25, operation:run.records
+/// Covers: `story:3-25`, `operation:run.records`
 #[test]
 fn concurrent_readers_and_paused_consumer_never_block_crawl_or_force_extra_commits() {
     let (base_txs, base_writer_reads, base_seals, base_records) =
@@ -2467,7 +2463,7 @@ fn concurrent_readers_and_paused_consumer_never_block_crawl_or_force_extra_commi
 /// budget is exceeded instead of re-sealing on every subsequent attempt
 /// (ADR 0142).
 ///
-/// Covers: setting:crawl.continuous.enabled, setting:run_state.memory.budget
+/// Covers: `setting:crawl.continuous.enabled`, `setting:run_state.memory.budget`
 #[test]
 fn continuous_all_none_spills_revisits_whole_instead_of_resealing_every_attempt() {
     let env = TestEnv::new();
@@ -2550,7 +2546,7 @@ fn continuous_all_none_spills_revisits_whole_instead_of_resealing_every_attempt(
 /// write under `BatchSeal::OneOff` rather than charging an early seal on
 /// `F2.batches` (ADR 0140, #4781).
 ///
-/// Covers: operation:run.retry_failed, story:3-25
+/// Covers: `operation:run.retry_failed`, `story:3-25`
 #[test]
 fn stopped_reopened_retry_failed_counts_as_one_off_not_early() {
     let env = TestEnv::new();

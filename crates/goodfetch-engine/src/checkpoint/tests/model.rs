@@ -466,7 +466,7 @@ impl StateMachineTest for Subject {
 prop_state_machine! {
     #![proptest_config(goodfetch_test_support::proptest_config())]
 
-    /// Covers: story:3-30, story:3-34, setting:run_state.durability
+    /// Covers: `story:3-30`, `story:3-34`, `setting:run_state.durability`
     #[test]
     fn checkpoints_and_resumes_keep_every_acknowledged_commit_once_through_crashes_and_power_cuts(
         sequential 1..16 => Subject

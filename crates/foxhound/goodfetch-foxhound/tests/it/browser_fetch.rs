@@ -15,10 +15,6 @@
     clippy::disallowed_types,
     reason = "loopback HTTP fixture listens outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -117,7 +113,7 @@ fn handler(set: &mut bool) -> impl FnMut(&mut Inside<'_>, &Value) -> Value + '_ 
 /// pool Session, and never by a request of the Label `b`, whose pool is
 /// its own.
 ///
-/// Covers: story:5-123, story:5-121
+/// Covers: `story:5-123`, `story:5-121`
 #[test]
 fn a_cookie_the_browser_sample_set_is_sent_by_the_http_tiers_next_request_in_its_session_only() {
     let env = TestEnv::new();
@@ -167,7 +163,7 @@ fn a_cookie_the_browser_sample_set_is_sent_by_the_http_tiers_next_request_in_its
 /// own, and is held to its browser's limits all the same: past them, each
 /// next request goes out of a replacement browser.
 ///
-/// Covers: story:3-62, setting:governor.browser.recycle_pages, setting:governor.browser.memory_cap
+/// Covers: `story:3-62`, `setting:governor.browser.recycle_pages`, `setting:governor.browser.memory_cap`
 #[rstest]
 #[case::after_its_pages(json!({ "recycle_pages": 1 }))]
 #[case::past_its_memory_cap(json!({ "memory_cap": 1 }))]
@@ -358,7 +354,7 @@ fn assert_content_codings(
 /// nothing sent to its `Location`; and a page answering after 8 s ends at a
 /// 1 s `timeout.first_byte` with `deadline_exceeded` naming it.
 ///
-/// Covers: story:5-121, story:5-128, setting:tls.trusted_cas
+/// Covers: `story:5-121`, `story:5-128`, `setting:tls.trusted_cas`
 #[test]
 fn browser_fetch_passes_the_transport_conformance_gate() {
     let env = TestEnv::new();
@@ -535,7 +531,7 @@ fn reach_over_tls(
 /// Provenance records it as forced by the Run, and its `page.request` shows the site the browser's TLS `ClientHello`, the
 /// one a `browser` run's navigation shows.
 ///
-/// Covers: story:5-121, setting:fetch.tier, operation:page.request
+/// Covers: `story:5-121`, `setting:fetch.tier`, `operation:page.request`
 #[test]
 fn a_forced_browser_fetch_tier_sends_from_inside_the_sessions_browser() {
     let env = TestEnv::new();
@@ -597,7 +593,7 @@ fn a_forced_browser_fetch_tier_sends_from_inside_the_sessions_browser() {
 /// browser-fetch; a Session forced onto `http`, which never moves, shows
 /// reqwest's own, another.
 ///
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[test]
 fn a_session_that_may_move_shows_one_tls_fingerprint_on_the_http_and_browser_tiers() {
     let env = TestEnv::new();
@@ -681,7 +677,7 @@ fn ended(engine: &mut Attached, run_id: &str) -> BTreeMap<String, Value> {
 /// then ends `failed`, never handed to the handler. The site processed
 /// each attempt, so none is sent again: it sees two requests for each.
 ///
-/// Covers: story:5-126, setting:crawl.retry.max, error:response_truncated
+/// Covers: `story:5-126`, `setting:crawl.retry.max`, `error:response_truncated`
 #[rstest::rstest]
 #[case::browser_fetch("browser_fetch")]
 #[case::browser("browser")]
@@ -748,7 +744,7 @@ fn a_body_cut_once_the_browser_read_it_fails_each_attempt_on_the_browser_tiers(#
 /// bytes read, while an accepted HTML page's body reaches the handler whole
 /// (issue 1632).
 ///
-/// Covers: story:6-264, setting:crawl.content_types, setting:fetch.tier, setting:fetch.http_from
+/// Covers: `story:6-264`, `setting:crawl.content_types`, `setting:fetch.tier`, `setting:fetch.http_from`
 #[test]
 fn browser_fetch_skips_an_endless_refused_type_before_reading_its_body() {
     let env = TestEnv::new();
@@ -867,7 +863,7 @@ fn browser_fetch_skips_an_endless_refused_type_before_reading_its_body() {
 ///   whole) send no second GET; and
 /// - every second GET charges `requests` through `ledger::charging`.
 ///
-/// Covers: story:5-126, error:response_truncated
+/// Covers: `story:5-126`, `error:response_truncated`
 #[test]
 fn a_charset_sniffed_late_cut_fails_on_the_browser_tier() {
     let env = TestEnv::new();

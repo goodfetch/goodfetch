@@ -51,7 +51,7 @@ fn in_memory_keychain() -> Keychain {
 /// `secretfile:` fails with `secret_provider_not_shared` naming a shared
 /// Secret provider in its fix, without calling the provider.
 ///
-/// Covers: error:secret_provider_not_shared, setting:run_state.key_reference
+/// Covers: `error:secret_provider_not_shared`, `setting:run_state.key_reference`
 #[rstest]
 #[case::keychain("keychain:goodfetch/run-state-key", "keychain")]
 #[case::secretfile("secretfile:run-state-key", "secretfile")]
@@ -107,7 +107,7 @@ fn daemon_group_refuses_local_only_key_reference(#[case] raw: &str, #[case] prov
 /// `secretfile:`) fails with `secret_provider_not_shared`, both at startup
 /// validation and at resolution; a shared provider works.
 ///
-/// Covers: error:secret_provider_not_shared, setting:secrets.resolve_each_use
+/// Covers: `error:secret_provider_not_shared`, `setting:secrets.resolve_each_use`
 #[rstest]
 #[case::keychain("keychain:oauth/refresh", "keychain")]
 #[case::secretfile("secretfile:oauth-refresh", "secretfile")]

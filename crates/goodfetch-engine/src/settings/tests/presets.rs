@@ -38,9 +38,9 @@ fn sources(
         .collect()
 }
 
-/// Covers: setting:run_state.durability, setting:run_state.batch.per_attempt,
-/// setting:run_state.batch.pages, setting:run_state.batch.interval,
-/// setting:run_state.batch.bytes, setting:run_state.batch.sync
+/// Covers: `setting:run_state.durability`, `setting:run_state.batch.per_attempt`,
+/// `setting:run_state.batch.pages`, `setting:run_state.batch.interval`,
+/// `setting:run_state.batch.bytes`, `setting:run_state.batch.sync`
 #[test]
 fn a_run_that_sets_nothing_unfolds_the_batch_preset() {
     let unfolded = sources(
@@ -94,7 +94,7 @@ fn a_run_that_sets_nothing_unfolds_the_batch_preset() {
     );
 }
 
-/// Covers: setting:run_state.durability, setting:run_state.commit_interval
+/// Covers: `setting:run_state.durability`, `setting:run_state.commit_interval`
 #[test]
 fn a_level_set_in_user_configuration_unfolds_there() {
     let unfolded = sources(
@@ -139,7 +139,7 @@ fn a_level_set_in_user_configuration_unfolds_there() {
 /// A key set at the level's layer or a higher one overrides its preset; a
 /// key set at a lower layer gives way to it.
 ///
-/// Covers: setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[rstest]
 #[case::at_a_higher_layer(SettingsLayer::Run, json!("never"), SettingsLayer::Run, None)]
 #[case::at_the_same_layer(SettingsLayer::ProjectConfiguration, json!("never"), SettingsLayer::ProjectConfiguration, None)]
@@ -171,7 +171,7 @@ fn a_key_overrides_the_preset_of_a_level_set_at_its_layer_or_below(
     assert_eq!(unfolded, [(SYNC.to_owned(), value, layer, source)]);
 }
 
-/// Covers: setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[test]
 fn a_policy_lock_on_the_level_refuses_a_runs_key_of_its_preset() {
     let mut layers = Layers {
@@ -194,7 +194,7 @@ fn a_policy_lock_on_the_level_refuses_a_runs_key_of_its_preset() {
     );
 }
 
-/// Covers: setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[test]
 fn a_policy_lock_on_the_level_locks_each_key_of_its_preset() {
     let layers = Layers {
@@ -215,8 +215,8 @@ fn a_policy_lock_on_the_level_locks_each_key_of_its_preset() {
     );
 }
 
-/// Covers: setting:run_state.batch.pages, setting:run_state.batch.interval,
-/// setting:run_state.batch.bytes
+/// Covers: `setting:run_state.batch.pages`, `setting:run_state.batch.interval`,
+/// `setting:run_state.batch.bytes`
 #[rstest]
 #[case::pages("run_state.batch.pages")]
 #[case::interval("run_state.batch.interval")]
@@ -247,7 +247,7 @@ fn weakened(layers: &Layers) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// Covers: setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[rstest]
 #[case::batch("batch", &[])]
 #[case::full("full", &[])]
@@ -269,8 +269,8 @@ fn weakened_lists_off_and_a_sync_other_than_each(
     );
 }
 
-/// Covers: setting:run_state.batch.pages, setting:run_state.batch.interval,
-/// setting:run_state.batch.bytes
+/// Covers: `setting:run_state.batch.pages`, `setting:run_state.batch.interval`,
+/// `setting:run_state.batch.bytes`
 #[rstest]
 #[case::pages_above("run_state.batch.pages", json!(1_001), vec![("run_state.batch.pages".to_owned(), json!(1_001))])]
 #[case::pages_none("run_state.batch.pages", json!("none"), vec![("run_state.batch.pages".to_owned(), json!("none"))])]
@@ -289,7 +289,7 @@ fn weakened_lists_a_threshold_above_its_default_or_none(
 
 /// The source `weakened` and `config explain` give a key the preset set.
 ///
-/// Covers: setting:run_state.durability, setting:run_state.batch.sync
+/// Covers: `setting:run_state.durability`, `setting:run_state.batch.sync`
 #[test]
 fn weakened_and_explain_name_the_preset_as_the_source() {
     let effective = resolved(&only(
@@ -346,8 +346,8 @@ fn budget_and_none(budget: Option<u64>, none: &[&str]) -> Layers {
 /// Nothing would ever leave memory: no batch is sealed and nothing written
 /// may stay (spec #2138, G-11 Q9).
 ///
-/// Covers: setting:run_state.memory.budget, setting:run_state.batch.pages,
-/// setting:run_state.batch.interval, setting:run_state.batch.bytes
+/// Covers: `setting:run_state.memory.budget`, `setting:run_state.batch.pages`,
+/// `setting:run_state.batch.interval`, `setting:run_state.batch.bytes`
 #[test]
 fn a_zero_budget_with_every_threshold_none_is_refused_naming_the_four() {
     let refused = refusal(&budget_and_none(Some(0), &THRESHOLDS));
@@ -364,8 +364,8 @@ fn a_zero_budget_with_every_threshold_none_is_refused_naming_the_four() {
     }
 }
 
-/// Covers: setting:run_state.memory.budget, setting:run_state.batch.pages,
-/// setting:run_state.batch.interval, setting:run_state.batch.bytes
+/// Covers: `setting:run_state.memory.budget`, `setting:run_state.batch.pages`,
+/// `setting:run_state.batch.interval`, `setting:run_state.batch.bytes`
 #[rstest]
 #[case::zero_budget_alone(Some(0), &[])]
 #[case::thresholds_none_alone(None, &THRESHOLDS)]
@@ -396,10 +396,10 @@ fn continuous_preset(name: &str) -> SettingPreset {
 /// `crawl.continuous.preset` as the origin in `config explain` (ADR 0139,
 /// issue 1875).
 ///
-/// Covers: setting:crawl.continuous.preset, setting:revisit.policy,
-/// setting:crawl.syndication.revisit, setting:crawl.sitemap.news_revisit,
-/// setting:crawl.continuous.max_entry_age, setting:crawl.syndication.discover,
-/// setting:revisit.on_unchanged, setting:crawl.continuous.retention
+/// Covers: `setting:crawl.continuous.preset`, `setting:revisit.policy`,
+/// `setting:crawl.syndication.revisit`, `setting:crawl.sitemap.news_revisit`,
+/// `setting:crawl.continuous.max_entry_age`, `setting:crawl.syndication.discover`,
+/// `setting:revisit.on_unchanged`, `setting:crawl.continuous.retention`
 #[test]
 fn continuous_presets_unfold_expected_keys_and_name_preset_in_explain() {
     // 1. news
@@ -487,7 +487,7 @@ fn continuous_presets_unfold_expected_keys_and_name_preset_in_explain() {
 /// Every key a Continuous preset sets can be overridden at the same or higher
 /// layer, and an unknown preset answers `setting_invalid` (issue 1875).
 ///
-/// Covers: setting:crawl.continuous.preset, setting:revisit.policy
+/// Covers: `setting:crawl.continuous.preset`, `setting:revisit.policy`
 #[test]
 fn continuous_preset_keys_are_overridable_and_unknown_preset_is_invalid() {
     let mut layers = only(

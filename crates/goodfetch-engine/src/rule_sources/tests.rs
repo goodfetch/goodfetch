@@ -4,11 +4,7 @@
 //! connection, and without it the source is reached; its certificate is
 //! trusted as a site's, under the authorities listed for its own domain.
 //!
-//! Covers: story:4-16, setting:egress.no_private_endpoints
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:4-16`, `setting:egress.no_private_endpoints`
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::egress::EgressRule;
@@ -70,7 +66,7 @@ fn a_source_at_a_private_address_is_refused_under_no_private_endpoints() {
 /// A source trusts only the authorities `tls.trusted_cas` lists for its own
 /// domain beside Mozilla's roots, never another domain's (ADR 0042): its
 /// trust is a site's, read from the same settings.
-/// Covers: setting:tls.trusted_cas
+/// Covers: `setting:tls.trusted_cas`
 #[test]
 fn a_source_trusts_only_the_authorities_listed_for_its_own_domain() {
     let env = goodfetch_test_support::TestEnv::new();

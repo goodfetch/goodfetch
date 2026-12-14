@@ -99,7 +99,7 @@ async fn for_domain(
 /// A value resolved once is reused at the reference's next uses in the
 /// Run, and each use still checks the domain binding: the provider is asked
 /// once, and a domain the binding does not allow is refused.
-/// Covers: story:4-49, error:secret_domain_not_allowed
+/// Covers: `story:4-49`, `error:secret_domain_not_allowed`
 #[test]
 fn a_value_resolved_once_is_reused_and_its_domain_binding_checked_at_each_use() {
     let env = TestEnv::new();
@@ -141,7 +141,7 @@ fn a_value_resolved_once_is_reused_and_its_domain_binding_checked_at_each_use() 
 }
 
 /// Two resolutions of one reference at once make one call to its provider.
-/// Covers: story:4-49
+/// Covers: `story:4-49`
 #[test]
 fn concurrent_resolutions_of_one_reference_make_one_call() {
     let env = TestEnv::new();
@@ -204,7 +204,7 @@ fn through_busy(
 /// A provider briefly busy, as a rate limit's 429 or a 503, is asked again
 /// within `timeout.secret`, each wait drawn with full jitter under a cap
 /// that doubles from 200 ms: never more than the cap so far.
-/// Covers: story:4-60, setting:timeout.secret
+/// Covers: `story:4-60`, `setting:timeout.secret`
 #[test]
 fn a_busy_provider_is_asked_again_with_backoff_until_it_answers() {
     let (answer, gaps) = through_busy(3, None);
@@ -220,7 +220,7 @@ fn a_busy_provider_is_asked_again_with_backoff_until_it_answers() {
 }
 
 /// A busy provider's `Retry-After` is waited for before it is asked again.
-/// Covers: story:4-60, setting:timeout.secret
+/// Covers: `story:4-60`, `setting:timeout.secret`
 #[test]
 fn a_busy_providers_retry_after_is_waited_for() {
     let (answer, gaps) = through_busy(1, Some(Duration::from_secs(10)));
@@ -236,7 +236,7 @@ fn a_busy_providers_retry_after_is_waited_for() {
 
 /// A provider still busy when `timeout.secret` would pass before its next
 /// ask fails the resolution as `provider_failed`, with its fix.
-/// Covers: story:4-60, error:secret_unavailable, setting:timeout.secret
+/// Covers: `story:4-60`, `error:secret_unavailable`, `setting:timeout.secret`
 #[test]
 fn a_provider_still_busy_at_timeout_secret_fails_the_resolution() {
     let (answer, _) = through_busy(1, Some(Duration::from_secs(60)));
@@ -246,7 +246,7 @@ fn a_provider_still_busy_at_timeout_secret_fails_the_resolution() {
 
 /// A reference `secrets.resolve_each_use` lists, such as a rotating
 /// token's, is resolved again at each use.
-/// Covers: story:4-49, setting:secrets.resolve_each_use
+/// Covers: `story:4-49`, `setting:secrets.resolve_each_use`
 #[test]
 fn a_reference_listed_to_resolve_at_each_use_asks_its_provider_each_time() {
     let env = TestEnv::new();

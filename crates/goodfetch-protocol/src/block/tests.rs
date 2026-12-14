@@ -28,7 +28,7 @@ fn catalog_entry(name: &str) -> Option<Value> {
         .cloned()
 }
 
-/// Covers: block-cause:challenge, block-cause:captcha, block-cause:rate_limit, block-cause:ip_block, block-cause:payment_required, block-cause:consent_required
+/// Covers: `block-cause:challenge`, `block-cause:captcha`, `block-cause:rate_limit`, `block-cause:ip_block`, `block-cause:payment_required`, `block-cause:consent_required`
 #[rstest]
 #[case::challenge(BlockCause::Challenge, "challenge")]
 #[case::captcha(BlockCause::Captcha, "captcha")]
@@ -52,7 +52,7 @@ fn each_of_collies_block_causes_is_on_the_wire_as_written_and_in_the_catalog_as_
 }
 
 /// `decoy` is the one Block cause the catalog marks Foxhound's (ADR 0095).
-/// Covers: block-cause:decoy
+/// Covers: `block-cause:decoy`
 #[test]
 fn decoy_alone_is_foxhounds_block_cause_in_the_catalog() {
     let foxhounds: Vec<Value> = catalog()["shared_type_values"]

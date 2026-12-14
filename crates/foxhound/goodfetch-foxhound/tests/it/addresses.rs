@@ -11,10 +11,6 @@
 //! through would show in its record. A handler's own navigations and
 //! requests on a served page meet the same check first, and a sitemap seed
 //! does too.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -46,7 +42,7 @@ fn requests_to(observations: &Value, host: &str) -> usize {
 /// host's robots.txt, nothing sent to it; a redirect on the site, the
 /// positive control, is followed.
 ///
-/// Covers: story:4-98, story:4-103, setting:fetch.tier
+/// Covers: `story:4-98`, `story:4-103`, `setting:fetch.tier`
 #[test]
 fn a_redirect_to_a_name_that_resolves_to_a_private_address_ends_skipped_with_domain_policy() {
     let env = TestEnv::new();
@@ -116,7 +112,7 @@ fn a_redirect_to_a_name_that_resolves_to_a_private_address_ends_skipped_with_dom
 /// opens anything, robots.txt obeyed as by default: nothing reaches the
 /// address, and the positive control is fetched in the browser.
 ///
-/// Covers: story:4-98, setting:fetch.tier
+/// Covers: `story:4-98`, `setting:fetch.tier`
 #[test]
 fn a_browser_tier_seed_whose_name_resolves_to_a_private_address_ends_skipped_unsent() {
     let env = TestEnv::new();
@@ -181,7 +177,7 @@ fn a_browser_tier_seed_whose_name_resolves_to_a_private_address_ends_skipped_uns
     );
 }
 
-/// Covers: story:4-98, setting:fetch.tier
+/// Covers: `story:4-98`, `setting:fetch.tier`
 #[test]
 fn a_seed_whose_name_resolves_to_a_private_address_ends_skipped_with_domain_policy_unsent() {
     let env = TestEnv::new();
@@ -315,7 +311,7 @@ fn served_calls(calls: &dyn Fn(&str) -> Vec<(&'static str, Value)>) -> (Vec<Valu
 /// robots.txt included, so the code never depends on whether robots.txt is
 /// respected (spec #565; ADR 0093).
 ///
-/// Covers: story:4-98, error:egress_refused, operation:page.goto, operation:page.request
+/// Covers: `story:4-98`, `error:egress_refused`, `operation:page.goto`, `operation:page.request`
 #[test]
 fn a_served_pages_navigation_and_request_to_a_refused_address_answer_egress_refused() {
     let (answers, to_localhost) = served_calls(&|refused| {
@@ -354,7 +350,7 @@ fn a_served_pages_navigation_and_request_to_a_refused_address_answer_egress_refu
 /// an LF is refused with `header_value_invalid` before anything is sent,
 /// as Collie's is (ADR 0067; TESTING.md's hostile input).
 ///
-/// Covers: error:header_value_invalid, operation:page.request
+/// Covers: `error:header_value_invalid`, `operation:page.request`
 #[test]
 fn a_served_pages_request_with_a_hostile_header_value_is_refused_unsent() {
     let (answers, to_localhost) = served_calls(&|refused| {
@@ -380,7 +376,7 @@ fn a_served_pages_request_with_a_hostile_header_value_is_refused_unsent() {
 /// be (spec #565; #678's first criterion): the Run report's sitemap counts
 /// name the refusal.
 ///
-/// Covers: story:4-98
+/// Covers: `story:4-98`
 #[test]
 fn a_sitemap_seed_whose_name_resolves_to_a_private_address_ends_skipped_unsent() {
     let env = TestEnv::new();
@@ -430,7 +426,7 @@ fn a_sitemap_seed_whose_name_resolves_to_a_private_address_ends_skipped_unsent()
 /// same domain key is admitted immediately with no backoff wait, and the
 /// Politeness file holds no backoff on that domain key (moved from #678).
 ///
-/// Covers: story:4-98, story:4-102, setting:egress.private_ranges, setting:politeness.backoff.initial
+/// Covers: `story:4-98`, `story:4-102`, `setting:egress.private_ranges`, `setting:politeness.backoff.initial`
 #[test]
 fn a_domain_policy_refusal_does_not_back_its_domain_off() {
     let env = TestEnv::new();
@@ -524,7 +520,7 @@ fn a_domain_policy_refusal_does_not_back_its_domain_off() {
 /// `domain_policy`, unsent and never retried even when `crawl.retry.max`
 /// allows retries (moved from #678).
 ///
-/// Covers: story:4-98, story:4-102, setting:egress.private_ranges
+/// Covers: `story:4-98`, `story:4-102`, `setting:egress.private_ranges`
 #[test]
 fn a_robots_txt_sitemap_whose_name_resolves_to_a_private_address_ends_skipped_unsent_and_unretried()
 {
@@ -896,7 +892,7 @@ fn assert_frontier_sitemap_refuses_ssrf(
 /// on Foxhound's executable, paired with positive controls that reach it
 /// (ADR 0067, ADR 0094).
 ///
-/// Covers: story:4-121, story:4-98
+/// Covers: `story:4-121`, `story:4-98`
 #[test]
 fn every_case_of_the_ssrf_table_the_frontier_meets_is_refused_before_any_connection() {
     let env = TestEnv::new();
@@ -1103,7 +1099,7 @@ fn run_redirect_case(
 /// paired with positive controls that follow to an allowed page (ADR 0067,
 /// ADR 0094).
 ///
-/// Covers: story:4-121, story:4-103
+/// Covers: `story:4-121`, `story:4-103`
 #[test]
 fn every_redirect_case_of_the_ssrf_table_is_refused_on_the_http_tier() {
     let env = TestEnv::new();
@@ -1187,7 +1183,7 @@ mod linux {
 
     const CHILD: &str = "addresses::linux::in_the_namespace_a_rebinding_crawl_request_is_refused";
 
-    /// Covers: story:4-121, story:4-102
+    /// Covers: `story:4-121`, `story:4-102`
     #[test]
     fn on_linux_a_rebinding_crawl_request_is_refused_on_foxhound() {
         let env = TestEnv::new();

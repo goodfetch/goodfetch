@@ -9,10 +9,6 @@
     clippy::disallowed_types,
     reason = "the program places its order on the Proving ground from outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -84,7 +80,7 @@ pub(crate) fn orders(proving_ground: &ProvingGround) -> Vec<Value> {
 /// Proving ground holds the one order placed before the Checkpoint, which
 /// the oracle verifies; the other is `effect_uncertain`, and the Run
 /// report lists it and needs review.
-/// Covers: story:3-34, operation:run.resume, operation:effect.open, error:effect_uncertain
+/// Covers: `story:3-34`, `operation:run.resume`, `operation:effect.open`, `error:effect_uncertain`
 #[test]
 #[expect(
     clippy::disallowed_methods,

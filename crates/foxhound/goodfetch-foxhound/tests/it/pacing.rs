@@ -184,7 +184,7 @@ pub(crate) fn gaps(proving_ground: &ProvingGround) -> Vec<u64> {
 /// cover a loaded host: there a page reached the Proving ground up to
 /// about 190 ms after its engine recorded the send, fix-queue item 77.)
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst, format:politeness-file
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`, `setting:politeness.domain.burst`, `format:politeness-file`
 #[test]
 fn a_domain_rate_holds_two_runs_sharing_its_key_to_it() {
     let env = home();
@@ -219,7 +219,7 @@ fn a_domain_rate_holds_two_runs_sharing_its_key_to_it() {
 /// reserves its send at the token the rate allows and the send waits for
 /// it without a second round trip to the store (#2171).
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.sharing
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`, `setting:politeness.sharing`
 #[test]
 fn a_domain_rate_holds_a_run_whose_politeness_is_its_own_to_it() {
     let env = home();
@@ -249,7 +249,7 @@ fn a_domain_rate_holds_a_run_whose_politeness_is_its_own_to_it() {
 /// on both the HTTP and browser tiers, judged on the Proving ground's
 /// arrivals (#1621).
 ///
-/// Covers: story:6-248, setting:politeness.domain.rate, setting:politeness.domain.burst
+/// Covers: `story:6-248`, `setting:politeness.domain.rate`, `setting:politeness.domain.burst`
 #[rstest]
 #[case::http("http")]
 #[case::browser("browser")]

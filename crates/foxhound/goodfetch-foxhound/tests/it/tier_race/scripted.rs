@@ -604,7 +604,7 @@ fn seed(path: &str, label: &str) -> Value {
 /// ends once its Connection closes. Today the page stays served, and holds
 /// its Run's run-state writer open, so neither ever comes (verify-582).
 ///
-/// Covers: story:6-263
+/// Covers: `story:6-263`
 #[test]
 fn a_page_browser_fetch_served_is_closed_when_the_navigation_wins_while_it_is_judged() {
     let env = TestEnv::new();
@@ -659,7 +659,7 @@ fn a_page_browser_fetch_served_is_closed_when_the_navigation_wins_while_it_is_ju
 /// served slower than the race's delay, so a navigation, once started,
 /// would open.
 ///
-/// Covers: story:6-263
+/// Covers: `story:6-263`
 #[test]
 fn a_race_opens_no_navigation_for_a_request_a_hidden_link_reached() {
     let env = TestEnv::new();
@@ -718,7 +718,7 @@ fn forced() -> Value {
 /// else: no navigation opens and nothing is sent from inside the browser,
 /// so no browser is launched (issue 2532).
 ///
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[test]
 fn a_crawl_forced_onto_http_asks_its_browser_for_its_document_request_alone() {
     let env = TestEnv::new();
@@ -813,7 +813,7 @@ fn a_crawl_starts_reading_its_filter_lists_only_when_its_pages_may_read_a_format
 /// crawl forced onto `http`, which needs no browser, still crawls to its
 /// end (issue 2532).
 ///
-/// Covers: story:5-121
+/// Covers: `story:5-121`
 #[test]
 fn a_run_whose_browsers_version_was_not_read_is_warned_and_still_crawls() {
     let env = TestEnv::new();
@@ -858,7 +858,7 @@ fn a_run_whose_browsers_version_was_not_read_is_warned_and_still_crawls() {
 /// from what the site was asked: `/account/1`, the sample, is opened and fetched from the
 /// browser, and `/account/2` only fetched from it, on `browser_fetch`.
 ///
-/// Covers: setting:fetch.http_from, setting:session.source
+/// Covers: `setting:fetch.http_from`, `setting:session.source`
 #[test]
 fn a_login_pool_sends_from_the_browser_while_the_runs_pool_takes_the_ladder() {
     let env = TestEnv::new();
@@ -935,7 +935,7 @@ fn a_login_pool_sends_from_the_browser_while_the_runs_pool_takes_the_ladder() {
 /// delay later while that document is still on its way, in the same
 /// Session.
 ///
-/// Covers: setting:fetch.tier_race, setting:fetch.http_from, setting:session.source
+/// Covers: `setting:fetch.tier_race`, `setting:fetch.http_from`, `setting:session.source`
 #[test]
 fn a_race_of_a_label_on_browser_fetch_sends_its_first_request_from_the_navigations_session() {
     let env = TestEnv::new();
@@ -1028,7 +1028,7 @@ async fn talk_releasing_hold(
 /// actually sent (`fetched` + `sent` + raced `opened`, excluding sample
 /// browser runs).
 ///
-/// Covers: setting:fetch.tier_race
+/// Covers: `setting:fetch.tier_race`
 #[test]
 fn a_race_navigation_cancelled_during_its_charge_write_is_not_charged_in_usage() {
     let env = TestEnv::new();

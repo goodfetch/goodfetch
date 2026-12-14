@@ -4,11 +4,7 @@
 //! `egress.no_private_endpoints` holds it to globally reachable ones, and
 //! no run's domain policy judges it.
 //!
-//! Covers: story:4-16, error:egress_refused, setting:egress.no_private_endpoints
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:4-16`, `error:egress_refused`, `setting:egress.no_private_endpoints`
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::egress::EgressRule;

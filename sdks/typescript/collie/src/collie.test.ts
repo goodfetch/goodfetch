@@ -749,7 +749,6 @@ describe("Collie.connect()", () => {
     async () => {
       const path = "/nonexistent/goodfetch-collie";
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env: { GOODFETCH_COLLIE_ENGINE_PATH: path } }));
 
       expect(error).toMatchObject({
@@ -765,7 +764,6 @@ describe("Collie.connect()", () => {
     "fails when no platform package is installed and no variable is set, naming the package",
     { tags: ["story:11-2", "error:engine_not_found"] },
     async () => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env: {} }));
 
       const platformPackage = `@goodfetch/collie-${process.platform}-${process.arch}`;
@@ -781,7 +779,6 @@ describe("Collie.connect()", () => {
     "fails when its engine-path variable is set but empty, naming the variable",
     { tags: ["story:11-2", "error:setting_invalid"] },
     async () => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env: { GOODFETCH_COLLIE_ENGINE_PATH: "" } }));
 
       expect(error).toMatchObject({
@@ -796,7 +793,6 @@ describe("Collie.connect()", () => {
     "fails on a GOODFETCH_ variable off the closed list, naming the closest",
     { tags: ["story:11-73", "error:setting_unknown"] },
     async () => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env: { GOODFETCH_HOEM: "/home/goodfetch" } }));
 
       expect(error).toMatchObject({
@@ -814,7 +810,6 @@ describe("Collie.connect()", () => {
     "fails on a GOODFETCH_ variable close to none on the list, naming none",
     { tags: ["story:11-73", "error:setting_unknown"] },
     async () => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env: { GOODFETCH_TELEMETRY: "1" } }));
 
       expect(error).toMatchObject({
@@ -829,7 +824,6 @@ describe("Collie.connect()", () => {
     "fails on an empty deployment variable rather than taking it for unset",
     { tags: ["story:11-73", "error:setting_invalid"] },
     async () => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env: { GOODFETCH_URL: "" } }));
 
       expect(error).toMatchObject({
@@ -845,7 +839,6 @@ describe("Collie.connect()", () => {
     "fails on a deployment variable whose value is no well-formed Unicode",
     { tags: ["story:11-73", "error:setting_invalid"] },
     async () => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env: { GOODFETCH_HOME: "/home/\uDCFF" } }));
 
       expect(error).toMatchObject({
@@ -911,7 +904,6 @@ describe("Collie.connect()", () => {
     "fails on $name, which the engine cannot parse, as its own check does",
     { tags: ["story:11-73", "error:setting_invalid"] },
     async ({ key, value, reason, taken }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const error = await failure(Collie.connect({ env: { [key]: value } }));
 
       expect(error).toMatchObject({
@@ -944,7 +936,6 @@ describe("Collie.connect()", () => {
     },
   ])("goes on with $name, as Rust reads it", { tags: ["story:11-73"] }, async ({ key, value }) => {
     const error = await failure(
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       Collie.connect({ env: { [key]: value, GOODFETCH_COLLIE_ENGINE_PATH: "/nonexistent" } }),
     );
 
@@ -956,7 +947,6 @@ describe("Collie.connect()", () => {
     { tags: ["story:11-2", "story:11-299"] },
     async () => {
       const error = await failure(
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         Collie.connect({ env: { GOODFETCH_FOXHOUND_ENGINE_PATH: process.execPath } }),
       );
 

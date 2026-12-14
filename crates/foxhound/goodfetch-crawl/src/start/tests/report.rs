@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::{Reply, crawl, default_dependencies, dependencies, page_of, seeds};
 
-/// Covers: story:3-153, story:3-154
+/// Covers: `story:3-153`, `story:3-154`
 #[test]
 fn a_drained_crawls_report_counts_how_its_requests_ended_and_its_records() {
     let env = TestEnv::new();
@@ -62,7 +62,7 @@ fn a_drained_crawls_report_counts_how_its_requests_ended_and_its_records() {
     );
 }
 
-/// Covers: story:3-156
+/// Covers: `story:3-156`
 #[test]
 fn a_crawl_no_seed_of_which_reached_a_handler_did_nothing() {
     let env = TestEnv::new();
@@ -102,7 +102,7 @@ fn a_crawl_no_seed_of_which_reached_a_handler_did_nothing() {
 
 /// A keep-alive crawl checkpointed once drained, resumed on another
 /// machine from that Checkpoint: nothing is left to deliver.
-/// Covers: story:3-156, operation:run.resume
+/// Covers: `story:3-156`, `operation:run.resume`
 #[test]
 fn a_resume_that_found_nothing_left_did_nothing() {
     let (first, second) = (TestEnv::new(), TestEnv::new());

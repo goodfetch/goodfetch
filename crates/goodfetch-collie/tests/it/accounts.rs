@@ -34,7 +34,7 @@ fn foreground_status(env: &TestEnv) -> Value {
     status["result"].clone()
 }
 
-/// Covers: setting:accounts.enabled, format:accounts-store
+/// Covers: `setting:accounts.enabled`, `format:accounts-store`
 #[rstest]
 #[case::by_default("", true)]
 #[case::on("accounts.enabled = true\n", true)]
@@ -56,7 +56,7 @@ fn daemon_run_opens_its_accounts_store_unless_accounts_are_off(
 
 /// What the Accounts store held when `daemon run` stopped is there when it
 /// starts again.
-/// Covers: setting:accounts.enabled, format:accounts-store
+/// Covers: `setting:accounts.enabled`, `format:accounts-store`
 #[test]
 fn daemon_runs_accounts_store_survives_a_restart() {
     let env = TestEnv::new();
@@ -80,7 +80,7 @@ fn daemon_runs_accounts_store_survives_a_restart() {
     );
 }
 
-/// Covers: setting:accounts.enabled
+/// Covers: `setting:accounts.enabled`
 #[rstest]
 #[case::by_default("", false)]
 #[case::on("accounts.enabled = true\n", true)]

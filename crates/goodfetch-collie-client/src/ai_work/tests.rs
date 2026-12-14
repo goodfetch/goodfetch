@@ -1,8 +1,4 @@
-//! Covers: story:11-34, error:not_verified
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:11-34`, `error:not_verified`
 
 use goodfetch_protocol::catalog::ErrorGroup;
 use goodfetch_protocol::page::ai_work::{Claim, NotVerifiedDetails, Reported};

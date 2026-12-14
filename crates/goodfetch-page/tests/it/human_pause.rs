@@ -28,10 +28,6 @@
     reason = "real Chrome for Testing runs on wall clock against the local Proving ground (ADR 0060)"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::unwrap_used,
     reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
 )]
@@ -271,7 +267,7 @@ fn audit_pause_entries(home: &Path) -> Vec<Value> {
 }
 
 /// Non-person surface calling `page.pause_answer` is refused with `person_required`.
-/// Covers: story:5-82, operation:page.pause_answer, error:person_required
+/// Covers: `story:5-82`, `operation:page.pause_answer`, `error:person_required`
 #[test]
 fn non_person_surface_cannot_answer_human_pause() {
     let env = TestEnv::new();
@@ -317,7 +313,7 @@ fn non_person_surface_cannot_answer_human_pause() {
 /// Person answers (Done, Hand back, Decline), short `timeout.human_pause`,
 /// `timeout: 0` refusal, program cancel, `progress().pauses`, Run trace, and
 /// Audit log on real Chrome for Testing.
-/// Covers: story:5-82, operation:page.pause, operation:page.pause_answer, error:human_pause_declined, setting:timeout.human_pause, story:3-163
+/// Covers: `story:5-82`, `operation:page.pause`, `operation:page.pause_answer`, `error:human_pause_declined`, `setting:timeout.human_pause`, `story:3-163`
 #[test]
 fn human_pause_answers_decline_timeout_cancel_progress_trace_and_audit() {
     let env = TestEnv::new();
@@ -513,7 +509,7 @@ fn human_pause_answers_decline_timeout_cancel_progress_trace_and_audit() {
 /// `until` URL matcher: "Done" is rejected until `until` holds, then a real
 /// Chromium navigation resolves the pause automatically with
 /// `resolved_by: "condition"`.
-/// Covers: story:5-82, operation:page.pause, operation:page.pause_answer
+/// Covers: `story:5-82`, `operation:page.pause`, `operation:page.pause_answer`
 #[test]
 fn human_pause_until_url_gates_done_and_resolves_on_condition() {
     let env = TestEnv::new();
@@ -612,7 +608,7 @@ fn human_pause_until_url_gates_done_and_resolves_on_condition() {
 
 /// Enclosing clocks (`timeout.run`, held Gesture's `timeout.action`) stop
 /// during a pause; reads run while paused; a second pause waits for the first.
-/// Covers: story:5-82, operation:page.pause, setting:timeout.action, setting:timeout.run
+/// Covers: `story:5-82`, `operation:page.pause`, `setting:timeout.action`, `setting:timeout.run`
 #[test]
 fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_second_pause() {
     let env = TestEnv::new();
@@ -810,7 +806,7 @@ fn human_pause_stops_enclosing_clocks_holds_gestures_allows_reads_and_queues_sec
 /// Chrome) or closing the page from the program ends the pause at once with
 /// `call_cancelled` (`by: "browser"` / `"program"`, `closed: "page"`), never
 /// `human_pause_declined`, and records both Run trace and Audit log.
-/// Covers: story:5-83, operation:page.pause
+/// Covers: `story:5-83`, `operation:page.pause`
 #[test]
 fn human_pause_ends_with_call_cancelled_on_page_close_and_browser_quit() {
     // Part A: real Chromium tab closed from outside every Client via Target.closeTarget.
@@ -1053,7 +1049,7 @@ fn human_pause_ends_with_call_cancelled_on_page_close_and_browser_quit() {
 /// 3. `schedule.pause_timeout` caps the Human pause deadline ahead of `timeout.human_pause` on real Chromium.
 /// 4. Browser quit during a Human pause (`CertifiedFakeCdp` disconnect) ends it with `call_cancelled` (`by: browser`, `closed: browser`).
 ///
-/// Covers: story:5-82, operation:page.pause, setting:timeout.action, setting:timeout.wait, setting:schedule.pause_timeout
+/// Covers: `story:5-82`, `operation:page.pause`, `setting:timeout.action`, `setting:timeout.wait`, `setting:schedule.pause_timeout`
 #[test]
 fn human_pause_suspends_wait_enforces_action_respects_schedule_cap_and_handles_browser_quit() {
     // 1. Without a pause, stalled `Input.dispatchKeyEvent` exceeds `timeout.action`.
@@ -1350,7 +1346,7 @@ fn human_pause_suspends_wait_enforces_action_respects_schedule_cap_and_handles_b
 /// the pause is absent from everything the model client received (Secret
 /// canary).
 ///
-/// Covers: story:4-61, operation:page.pause, operation:page.read, operation:page.formats, operation:page.evaluate, operation:page.on
+/// Covers: `story:4-61`, `operation:page.pause`, `operation:page.read`, `operation:page.formats`, `operation:page.evaluate`, `operation:page.on`
 #[test]
 fn model_client_observes_nothing_during_human_pause_while_program_reads_normally() {
     struct Pick;

@@ -47,7 +47,6 @@ crawl.handle(page, () => undefined);
 
 const runId = "ts-unlogged-crawl";
 
-// oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
 const foxhound = await Foxhound.connect({ env, settings: siteSettings });
 try {
   const run1 = await foxhound.startCrawl(crawl, {

@@ -3,10 +3,6 @@
 //! engine forwards each `schedule.*` call to the major's Daemon, starting
 //! it when none runs. A Schedule created by one Client is read by another
 //! and survives a `daemon restart`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "Covers: declarations carry raw Feature IDs (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
@@ -50,7 +46,7 @@ fn checked(
 /// Daemon's store, which the first command starts, whether the command
 /// runs on an Attached engine or on the Daemon; both print the same.
 ///
-/// Covers: story:10-1, story:10-13, command:schedule.create, command:schedule.list, command:schedule.get, command:schedule.delete
+/// Covers: `story:10-1`, `story:10-13`, `command:schedule.create`, `command:schedule.list`, `command:schedule.get`, `command:schedule.delete`
 #[rstest::rstest]
 #[case::attached(On::Attached)]
 #[case::daemon(On::Daemon)]
@@ -97,7 +93,7 @@ fn schedule_commands_keep_the_schedule_in_the_daemon_they_start(#[case] on: On) 
 /// SDK's Connection to an Attached engine, and is still there, as it was,
 /// once the Daemon restarted.
 ///
-/// Covers: story:10-1, story:10-13, command:schedule.create, command:schedule.get, command:daemon.restart
+/// Covers: `story:10-1`, `story:10-13`, `command:schedule.create`, `command:schedule.get`, `command:daemon.restart`
 #[test]
 fn a_schedule_one_client_created_is_read_by_another_and_survives_a_daemon_restart() {
     let env = TestEnv::new();
@@ -133,7 +129,7 @@ fn a_schedule_one_client_created_is_read_by_another_and_survives_a_daemon_restar
 /// Occurrences from `now` or from `after`, matching one snapshot in both
 /// `attached` and `daemon` cases with `--json` validated against its schema.
 ///
-/// Covers: story:10-9, story:10-15, story:10-16, story:10-17, command:schedule.create, command:schedule.preview, operation:schedule.preview
+/// Covers: `story:10-9`, `story:10-15`, `story:10-16`, `story:10-17`, `command:schedule.create`, `command:schedule.preview`, `operation:schedule.preview`
 #[rstest::rstest]
 #[case::attached(On::Attached)]
 #[case::daemon(On::Daemon)]
@@ -218,7 +214,7 @@ fn schedule_create_accepts_cron_and_anchored_every_and_preview_matches_one_snaps
 /// expression, character position and stable `reason`, and exits with its
 /// declared ADR 0069 exit code (`3`, `ProgramError`) through the binary.
 ///
-/// Covers: story:10-15, error:schedule_trigger_invalid, command:schedule.preview
+/// Covers: `story:10-15`, `error:schedule_trigger_invalid`, `command:schedule.preview`
 #[test]
 fn malformed_schedule_trigger_reaches_its_exit_code_through_the_binary() {
     let env = TestEnv::new();
@@ -261,7 +257,7 @@ fn write_home_file(env: &TestEnv, file: &str, contents: &str) {
 /// `schedule_cap_exceeded` naming cap and policy, reaching ADR 0069's
 /// `RefusedError` exit code (`4`) through Collie's binary.
 ///
-/// Covers: story:10-10, error:schedule_cap_exceeded, command:schedule.create
+/// Covers: `story:10-10`, `error:schedule_cap_exceeded`, `command:schedule.create`
 #[test]
 fn schedule_cap_exceeded_reaches_its_exit_code_through_the_binary() {
     let env = TestEnv::new();
@@ -362,7 +358,7 @@ fn env_with_schedule_policy_and_user_config() -> TestEnv {
 /// `config explain schedule --json` names the layer deciding each setting
 /// across Operator policy, user configuration and defaults.
 ///
-/// Covers: story:10-10, command:config.explain
+/// Covers: `story:10-10`, `command:config.explain`
 #[test]
 fn config_explain_names_the_layer_deciding_each_schedule_setting() {
     let env = env_with_schedule_policy_and_user_config();
@@ -412,7 +408,7 @@ fn config_explain_names_the_layer_deciding_each_schedule_setting() {
 /// A Schedule's own `settings` accept per-Schedule keys within Operator
 /// policy's lock and cap.
 ///
-/// Covers: story:10-10, story:10-18, command:schedule.create
+/// Covers: `story:10-10`, `story:10-18`, `command:schedule.create`
 #[test]
 fn schedule_create_accepts_per_schedule_settings_within_policy_caps() {
     let env = env_with_schedule_policy_and_user_config();
@@ -434,7 +430,7 @@ fn schedule_create_accepts_per_schedule_settings_within_policy_caps() {
 /// Operator policy locks and caps beat a Schedule's own `settings` with
 /// `setting_locked` (exit 4).
 ///
-/// Covers: story:10-10, command:schedule.create, error:setting_locked
+/// Covers: `story:10-10`, `command:schedule.create`, `error:setting_locked`
 #[rstest]
 #[case::locked_overlap(
     r#"{"id":"locked-overlap","target":{"recipe":"shop-prices"},"trigger":{"every":3600000},"time_zone":"Europe/Paris","settings":{"schedule":{"overlap":"allow"}}}"#
@@ -452,7 +448,7 @@ fn schedule_create_refuses_settings_past_operator_policy_lock_or_cap(#[case] def
 /// Machine-only and Operator-policy-only keys in a Schedule's own `settings`
 /// answer `setting_not_applicable` (exit 3).
 ///
-/// Covers: story:10-10, command:schedule.create, error:setting_not_applicable
+/// Covers: `story:10-10`, `command:schedule.create`, `error:setting_not_applicable`
 #[rstest]
 #[case::tick(r#"{"schedule":{"tick":15000}}"#)]
 #[case::wake_threshold(r#"{"schedule":{"wake_threshold":30000}}"#)]
@@ -473,7 +469,7 @@ fn schedule_create_refuses_restricted_keys_in_schedule_settings(#[case] settings
 /// An Operator-policy-only key in user configuration answers
 /// `setting_not_applicable` (exit 3).
 ///
-/// Covers: story:10-10, command:schedule.create, error:setting_not_applicable
+/// Covers: `story:10-10`, `command:schedule.create`, `error:setting_not_applicable`
 #[test]
 fn schedule_create_refuses_operator_policy_only_key_in_user_configuration() {
     let env = TestEnv::new();
@@ -487,7 +483,7 @@ fn schedule_create_refuses_operator_policy_only_key_in_user_configuration() {
 /// Creating a Schedule with an ID already held answers `schedule_exists`
 /// even when the Daemon is already at Operator policy's `schedule.max_count`.
 ///
-/// Covers: story:10-10, command:schedule.create, error:schedule_exists
+/// Covers: `story:10-10`, `command:schedule.create`, `error:schedule_exists`
 #[test]
 fn schedule_create_of_duplicate_id_at_max_count_answers_schedule_exists() {
     let env = TestEnv::new();
@@ -509,7 +505,7 @@ fn schedule_create_of_duplicate_id_at_max_count_answers_schedule_exists() {
 
 /// `schedule info <id>` reads the stored Schedule from the Daemon.
 ///
-/// Covers: story:10-1, command:schedule.create, command:schedule.info
+/// Covers: `story:10-1`, `command:schedule.create`, `command:schedule.info`
 #[test]
 fn schedule_info_reads_the_stored_schedule() {
     let env = TestEnv::new();
@@ -534,7 +530,7 @@ fn schedule_info_reads_the_stored_schedule() {
 /// A Schedule whose target sets `cache.mode` to `replay` is refused with
 /// `replay_not_allowed` (ADRs 0036 and 0046).
 ///
-/// Covers: story:10-26, story:6-50, command:schedule.create, error:replay_not_allowed
+/// Covers: `story:10-26`, `story:6-50`, `command:schedule.create`, `error:replay_not_allowed`
 #[test]
 fn schedule_create_refuses_target_with_cache_mode_replay() {
     let env = TestEnv::new();

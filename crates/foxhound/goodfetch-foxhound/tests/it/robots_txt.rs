@@ -14,10 +14,6 @@
     clippy::disallowed_methods,
     reason = "the test measures, from outside the engine's process, how long its first page waited, and writes the Operator policy itself; its SQL statements are its own, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -115,7 +111,7 @@ fn age_the_copies(env: &TestEnv) {
 /// since it reads the copy the first left in the Politeness file rather
 /// than a copy of its own; once the copy is a day old, a third sends one.
 ///
-/// Covers: story:6-241, story:6-246, setting:fetch.tier, format:politeness-file
+/// Covers: `story:6-241`, `story:6-246`, `setting:fetch.tier`, `format:politeness-file`
 #[test]
 fn a_crawl_reads_robots_txt_once_a_day_from_the_copy_its_users_runs_share() {
     let env = TestEnv::new();
@@ -266,7 +262,7 @@ fn ended(path: &str, kind: &str, reason: Option<&str>) -> (String, Value, Value)
 /// `goodfetch-foxhound` each end `skipped` with `robots_txt`: neither is
 /// sent, and no handler is run for either.
 ///
-/// Covers: story:6-239, setting:site_preferences.respect_robots_txt
+/// Covers: `story:6-239`, `setting:site_preferences.respect_robots_txt`
 #[test]
 fn a_start_url_and_a_discovered_link_robots_txt_disallows_end_skipped_unsent() {
     let env = TestEnv::new();
@@ -313,7 +309,7 @@ fn a_start_url_and_a_discovered_link_robots_txt_disallows_end_skipped_unsent() {
 /// and the operator's token merged, and the `*` group only where neither
 /// has one; a bare `Foxhound` group is no group of the crawl's.
 ///
-/// Covers: story:6-239, setting:site_preferences.robots_txt_user_agent
+/// Covers: `story:6-239`, `setting:site_preferences.robots_txt_user_agent`
 #[test]
 fn a_crawl_request_obeys_foxhounds_group_merged_with_the_operators_before_stars() {
     let env = TestEnv::new();
@@ -355,7 +351,7 @@ fn a_crawl_request_obeys_foxhounds_group_merged_with_the_operators_before_stars(
 /// of its attempts, and once its retries ran out it ends `skipped` with
 /// `robots_txt`, so it never waits forever.
 ///
-/// Covers: story:6-242, setting:crawl.retry.max, story:6-240
+/// Covers: `story:6-242`, `setting:crawl.retry.max`, `story:6-240`
 #[test]
 fn a_request_whose_robots_txt_keeps_failing_ends_skipped_after_its_retries() {
     let env = TestEnv::new();
@@ -400,7 +396,7 @@ const REDIRECT_TO_UNREACHABLE: &str = "/redirect/unreachable-robots";
 /// `robots_txt`. The crawl's scope takes every host, so the hop leaves the
 /// seed's domain.
 ///
-/// Covers: story:6-242, setting:crawl.retry.max, setting:crawl.scope.strategy
+/// Covers: `story:6-242`, `setting:crawl.retry.max`, `setting:crawl.scope.strategy`
 #[test]
 fn a_request_whose_redirect_hops_robots_txt_keeps_failing_ends_skipped_after_its_retries() {
     let env = TestEnv::new();
@@ -444,7 +440,7 @@ fn a_request_whose_redirect_hops_robots_txt_keeps_failing_ends_skipped_after_its
 /// says nothing of the healthy domain that redirected there, which the
 /// crawl may go on asking.
 ///
-/// Covers: story:6-242, setting:politeness.backoff.initial, format:politeness-file
+/// Covers: `story:6-242`, `setting:politeness.backoff.initial`, `format:politeness-file`
 #[rstest]
 #[case::its_own(UNREACHABLE_HOST, "/catalog/1", "access-policy.test", true)]
 #[case::a_redirect_hops(EDGE_HOST, REDIRECT_TO_UNREACHABLE, EDGE_HOST, false)]
@@ -490,7 +486,7 @@ fn only_a_requests_own_unreachable_robots_txt_backs_its_domain_off(
 /// takes no start of its domain, so a request it never sent holds back no
 /// other.
 ///
-/// Covers: story:6-239, story:6-241, setting:politeness.domain.delay, format:politeness-file
+/// Covers: `story:6-239`, `story:6-241`, `setting:politeness.domain.delay`, `format:politeness-file`
 #[test]
 fn a_request_robots_txt_disallows_takes_no_start_of_its_domain() {
     let env = TestEnv::new();
@@ -527,7 +523,7 @@ fn a_request_robots_txt_disallows_takes_no_start_of_its_domain() {
 /// disallows is fetched and handled, and robots.txt itself is never
 /// fetched: off costs nothing (ADR 0138).
 ///
-/// Covers: story:6-239, setting:site_preferences.respect_robots_txt
+/// Covers: `story:6-239`, `setting:site_preferences.respect_robots_txt`
 #[test]
 fn with_robots_txt_not_respected_a_disallowed_request_is_fetched() {
     let env = TestEnv::new();
@@ -562,7 +558,7 @@ fn with_robots_txt_not_respected_a_disallowed_request_is_fetched() {
 /// is honoured (ADR 0028): a crawl that turns it off is refused at its
 /// start with `setting_locked`, and the site gets nothing.
 ///
-/// Covers: story:6-239, story:6-314, setting:site_preferences.respect_robots_txt, error:setting_locked, story:4-119
+/// Covers: `story:6-239`, `story:6-314`, `setting:site_preferences.respect_robots_txt`, `error:setting_locked`, `story:4-119`
 #[test]
 fn an_operator_policy_lock_keeps_robots_txt_respected() {
     let env = TestEnv::new();
@@ -607,7 +603,7 @@ fn an_operator_policy_lock_keeps_robots_txt_respected() {
 /// starts of 2 s, the crawl's first page goes no sooner than 2 s after its
 /// origin's robots.txt.
 ///
-/// Covers: story:6-241, setting:politeness.domain.delay
+/// Covers: `story:6-241`, `setting:politeness.domain.delay`
 #[test]
 fn the_robots_txt_fetch_counts_in_its_domains_politeness() {
     let env = TestEnv::new();
@@ -647,7 +643,7 @@ fn the_robots_txt_fetch_counts_in_its_domains_politeness() {
 /// through the wait, and the request is fetched and handled in its first
 /// attempt, which a crawl allowed no retry needs.
 ///
-/// Covers: story:6-241, setting:politeness.domain.delay, setting:timeout.handler, setting:crawl.retry.max
+/// Covers: `story:6-241`, `setting:politeness.domain.delay`, `setting:timeout.handler`, `setting:crawl.retry.max`
 #[test]
 fn a_document_waiting_for_its_delay_after_robots_txt_keeps_its_lease() {
     let env = TestEnv::new();
@@ -782,7 +778,7 @@ fn crawl_at_once(env: &TestEnv, proving_ground: &ProvingGround, host: &str, runs
 /// run's robots.txt fetch, sent before the Crawl-delay is known, may go beside
 /// the other's, so only the first counts.)
 ///
-/// Covers: story:6-243, setting:site_preferences.max_crawl_delay, format:politeness-file
+/// Covers: `story:6-243`, `setting:site_preferences.max_crawl_delay`, `format:politeness-file`
 #[test]
 fn a_crawl_delay_spaces_two_concurrent_runs_on_one_domain_key() {
     let env = TestEnv::new();
@@ -823,7 +819,7 @@ fn a_crawl_delay_spaces_two_concurrent_runs_on_one_domain_key() {
 /// that shares the Politeness file (ADR 0086). Its request is refused all
 /// the same.
 ///
-/// Covers: story:6-243, setting:site_preferences.max_crawl_delay, format:politeness-file
+/// Covers: `story:6-243`, `setting:site_preferences.max_crawl_delay`, `format:politeness-file`
 #[test]
 fn a_crawl_that_paces_nothing_records_a_crawl_delay_for_the_runs_that_share_it() {
     let env = TestEnv::new();
@@ -870,7 +866,7 @@ const FIVE_REDIRECTS_ROBOTS_HOST: &str = "five-redirects-robots.access-policy.te
 /// no rules (unavailable, not unreachable): its pages are fetched, and the
 /// Run's Provenance names the redirect limit (RFC 9309 §2.3.1.2; ADR 0086).
 ///
-/// Covers: story:6-239, setting:site_preferences.respect_robots_txt
+/// Covers: `story:6-239`, `setting:site_preferences.respect_robots_txt`
 #[test]
 fn a_robots_txt_still_redirecting_after_five_redirects_is_unavailable_and_recorded() {
     let env = TestEnv::new();
@@ -925,7 +921,7 @@ fn a_robots_txt_still_redirecting_after_five_redirects_is_unavailable_and_record
 /// today: disallowed paths end `skipped` with `robots_txt` and allowed
 /// paths are fetched.
 ///
-/// Covers: story:6-239, setting:site_preferences.respect_robots_txt
+/// Covers: `story:6-239`, `setting:site_preferences.respect_robots_txt`
 #[test]
 fn a_robots_txt_reached_within_five_redirects_is_read_as_today() {
     let env = TestEnv::new();
@@ -967,7 +963,7 @@ fn a_robots_txt_reached_within_five_redirects_is_read_as_today() {
 /// sent and no handler runs, so the crawl neither waits the host out nor
 /// ignores it.
 ///
-/// Covers: story:6-243, setting:site_preferences.max_crawl_delay
+/// Covers: `story:6-243`, `setting:site_preferences.max_crawl_delay`
 #[test]
 fn a_host_asking_for_more_than_the_max_crawl_delay_is_skipped_with_crawl_delay() {
     let env = TestEnv::new();

@@ -212,11 +212,7 @@ describe(
           "collie",
           "run/session-proxy-and-http-credentials.json",
         );
-        await playProxyAndCredentials(
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
-          (logger) => Collie.connect({ env, logger }),
-          clientCase,
-        );
+        await playProxyAndCredentials((logger) => Collie.connect({ env, logger }), clientCase);
       },
     );
 
@@ -231,7 +227,6 @@ describe(
           "socket",
         );
         await playProxyAndCredentials(
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
           (logger) => Collie.connect({ engine: "daemon", env: testEnv.env, logger }),
           clientCase,
         );
@@ -287,7 +282,6 @@ describe(
           [PROXY_PASS_ENV]: proxyPass,
           [BASIC_PASS_ENV]: BASIC_PASS_CANARY,
         };
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078).
         await using collie = await Collie.connect({ env: collieEnv, logger });
         const run = await collie.start();
 

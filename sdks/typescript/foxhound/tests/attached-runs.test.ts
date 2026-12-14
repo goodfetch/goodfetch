@@ -39,7 +39,6 @@ describe("attached runs and detached refusals", { tags: ["hermetic"] }, () => {
 
       // 1. Attached engine refuses detached code-free crawl naming `engine: daemon`.
       {
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         await using attached = await Foxhound.connect({ env, engine: "attached" });
         let refused: unknown;
         try {
@@ -71,9 +70,7 @@ describe("attached runs and detached refusals", { tags: ["hermetic"] }, () => {
       let stopExit: { readonly code: number | null } | undefined;
       try {
         daemonAttempted = true;
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         daemonClient = await Foxhound.connect({ env, engine: "daemon" });
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         observer = await Foxhound.connect({ env, engine: "daemon" });
 
         // 2a. Code-free crawl (`extraction`) starts detached and outlives closing handle + Connection.
@@ -127,7 +124,6 @@ describe("attached runs and detached refusals", { tags: ["hermetic"] }, () => {
         });
 
         // 2d. Registered `fetchBackends` (chosen by `registered`) fails naming `fetch.backend`.
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         withFetchBackend = await Foxhound.connect({
           env,
           engine: "daemon",
@@ -156,7 +152,6 @@ describe("attached runs and detached refusals", { tags: ["hermetic"] }, () => {
         });
 
         // 2e. Registered `sinks` chosen by a declaration's `settings` fails naming `sinks.own-sink`.
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078).
         withSink = await Foxhound.connect({
           env,
           engine: "daemon",

@@ -130,7 +130,6 @@ export const test: TestType<
     { auto: true },
   ],
   coversKnownFeatures: [
-    // oxlint-disable-next-line no-empty-pattern -- Playwright reads a fixture's dependencies from its first parameter's pattern; this one has none.
     async ({}, use, testInfo) => {
       await use();
       // Checked after the body, so an annotation the test added is checked too.

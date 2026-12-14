@@ -7,10 +7,6 @@
 //! Session of a Run that resolves it at each use, and a Session reopened
 //! on a resume. A Secret canary stands for the key's private bytes and is
 //! searched in every reply and every file the test's folder holds.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 
@@ -188,8 +184,8 @@ fn leaks(canaries: &Canaries, env: &TestEnv, cache: &Path, replies: &[Value]) ->
         .collect()
 }
 
-/// Covers: story:8-3, operation:run.new_page, operation:page.goto, operation:page.request
-/// Covers: setting:identified.signing_key, setting:identified.signature_agent
+/// Covers: `story:8-3`, `operation:run.new_page`, `operation:page.goto`, `operation:page.request`
+/// Covers: `setting:identified.signing_key`, `setting:identified.signature_agent`
 #[test]
 fn every_request_of_an_identified_session_is_signed_and_verified_and_no_output_holds_its_key() {
     let env = TestEnv::new();
@@ -250,8 +246,8 @@ fn every_request_of_an_identified_session_is_signed_and_verified_and_no_output_h
     );
 }
 
-/// Covers: story:8-3, operation:run.new_page, operation:page.goto, operation:page.request
-/// Covers: setting:identified.signing_key, setting:identified.signature_agent, setting:identified.signature_profile
+/// Covers: `story:8-3`, `operation:run.new_page`, `operation:page.goto`, `operation:page.request`
+/// Covers: `setting:identified.signing_key`, `setting:identified.signature_agent`, `setting:identified.signature_profile`
 #[test]
 fn an_identified_session_with_ietf_01_profile_emits_dictionary_signature_agent_and_verifies() {
     let env = TestEnv::new();
@@ -329,8 +325,8 @@ fn an_identified_session_with_ietf_01_profile_emits_dictionary_signature_agent_a
     }
 }
 
-/// Covers: story:8-3, operation:run.new_session, setting:identified.signing_key
-/// Covers: setting:secrets.resolve_each_use
+/// Covers: `story:8-3`, `operation:run.new_session`, `setting:identified.signing_key`
+/// Covers: `setting:secrets.resolve_each_use`
 #[test]
 fn a_key_rotated_in_its_secret_signs_the_runs_next_session() {
     let env = TestEnv::new();
@@ -374,7 +370,7 @@ fn a_key_rotated_in_its_secret_signs_the_runs_next_session() {
     );
 }
 
-/// Covers: story:8-3, operation:run.resume, setting:identified.signing_key
+/// Covers: `story:8-3`, `operation:run.resume`, `setting:identified.signing_key`
 #[test]
 fn a_session_reopened_on_a_resume_signs_with_its_key_as_it_reads_it_then() {
     let env = TestEnv::new();

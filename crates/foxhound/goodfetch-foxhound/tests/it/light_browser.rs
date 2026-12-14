@@ -11,10 +11,6 @@
 //! row's call in turn, forced and under `auto`. Lightpanda's bridge sends
 //! past any proxy, so a Run that sets one and allows the tier fails its
 //! start, nothing reaching the site (#1640).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache_with_lightpanda};
@@ -104,7 +100,7 @@ fn engine(env: &TestEnv) -> Attached {
 /// from its own process; a page whose text only painted pixels give
 /// differs on Lightpanda too, so its Label stays on the browser.
 ///
-/// Covers: story:5-120, story:5-114, setting:fetch.light_browser, operation:page.formats
+/// Covers: `story:5-120`, `story:5-114`, `setting:fetch.light_browser`, `operation:page.formats`
 #[test]
 fn a_label_whose_sample_matches_chromes_runs_on_lightpanda_and_one_that_differs_stays_on_the_browser()
  {
@@ -215,7 +211,7 @@ fn a_label_whose_sample_matches_chromes_runs_on_lightpanda_and_one_that_differs_
 /// escalates (ADR 0093). Under `auto`, its HTTP leaves from the browser
 /// (`fetch.http_from: browser`).
 ///
-/// Covers: story:5-120, story:5-115, error:browser_required, operation:page.evaluate, operation:locator.click
+/// Covers: `story:5-120`, `story:5-115`, `error:browser_required`, `operation:page.evaluate`, `operation:locator.click`
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -342,7 +338,7 @@ fn a_call_the_light_browser_cannot_serve_escalates_under_auto_and_fails_when_for
 /// what of the crawl request it cannot send, never as a bodiless `GET`
 /// (issue 2471).
 ///
-/// Covers: story:6-212, story:5-120, setting:fetch.light_browser, error:browser_required
+/// Covers: `story:6-212`, `story:5-120`, `setting:fetch.light_browser`, `error:browser_required`
 #[rstest::rstest]
 #[case::a_post("POST", "crawl_request.method")]
 #[case::a_get_with_a_body("GET", "crawl_request.body")]
@@ -417,7 +413,7 @@ fn a_crawl_request_with_a_method_or_body_on_a_forced_light_browser_fails_with_br
 /// escalated it (issue 2471). Its HTTP leaves from the browser
 /// (`fetch.http_from: browser`).
 ///
-/// Covers: story:6-212, story:6-259, story:5-120, setting:fetch.light_browser
+/// Covers: `story:6-212`, `story:6-259`, `story:5-120`, `setting:fetch.light_browser`
 #[test]
 fn a_post_crawl_request_on_a_label_learned_onto_the_light_browser_escalates_to_the_browser() {
     let env = TestEnv::new();
@@ -622,7 +618,7 @@ fn listing(
 /// `browser_required`, the request ending `failed` in one attempt, nothing
 /// escalating.
 ///
-/// Covers: story:6-261, story:6-259, story:5-120, setting:fetch.light_browser, error:browser_required, operation:page.formats, operation:locator.wait_for_count, operation:locator.wait_for, operation:page.wait_for_response, operation:page.evaluate, operation:locator.click, operation:page.goto, operation:page.request, operation:page.close
+/// Covers: `story:6-261`, `story:6-259`, `story:5-120`, `setting:fetch.light_browser`, `error:browser_required`, `operation:page.formats`, `operation:locator.wait_for_count`, `operation:locator.wait_for`, `operation:page.wait_for_response`, `operation:page.evaluate`, `operation:locator.click`, `operation:page.goto`, `operation:page.request`, `operation:page.close`
 #[test]
 fn under_a_forced_light_browser_each_row_is_served_as_the_table_says_or_refused() {
     let env = TestEnv::new();
@@ -682,7 +678,7 @@ fn under_a_forced_light_browser_each_row_is_served_as_the_table_says_or_refused(
 /// escalated. Its HTTP leaves from the browser (`fetch.http_from:
 /// browser`).
 ///
-/// Covers: story:6-261, story:6-259, story:5-120, story:5-115, setting:fetch.light_browser, error:attempt_ended, operation:page.formats, operation:locator.wait_for_count, operation:locator.wait_for, operation:page.wait_for_response, operation:page.evaluate, operation:locator.click, operation:page.goto, operation:page.request, operation:page.close
+/// Covers: `story:6-261`, `story:6-259`, `story:5-120`, `story:5-115`, `setting:fetch.light_browser`, `error:attempt_ended`, `operation:page.formats`, `operation:locator.wait_for_count`, `operation:locator.wait_for`, `operation:page.wait_for_response`, `operation:page.evaluate`, `operation:locator.click`, `operation:page.goto`, `operation:page.request`, `operation:page.close`
 #[test]
 fn under_auto_a_call_the_light_browser_cannot_serve_escalates_its_request_once() {
     let env = TestEnv::new();
@@ -755,7 +751,7 @@ fn under_auto_a_call_the_light_browser_cannot_serve_escalates_its_request_once()
 /// show the site the machine's own address the proxy hides (#1640). The
 /// site receives no request from Lightpanda, through the proxy or not.
 ///
-/// Covers: setting:fetch.light_browser, setting:proxy.server, error:capability_unavailable
+/// Covers: `setting:fetch.light_browser`, `setting:proxy.server`, `error:capability_unavailable`
 #[test]
 fn a_run_allowing_the_light_browser_beside_a_proxy_fails_its_start() {
     let env = TestEnv::new();
@@ -889,7 +885,7 @@ fn run_light_https(
 /// a pinned key (`trust_on_first_use` + key change -> `certificate_changed`),
 /// and a client certificate (`client-certificate.certificates.test`) (issue 1657).
 ///
-/// Covers: story:5-120, story:4-34, setting:tls.accept_invalid_certs, setting:tls.client_certificates
+/// Covers: `story:5-120`, `story:4-34`, `setting:tls.accept_invalid_certs`, `setting:tls.client_certificates`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -994,7 +990,7 @@ fn the_light_browser_bridge_applies_per_host_tls_exceptions_pins_and_client_cert
 /// loopback watched target is refused by the bridge and the target accepts no
 /// connection (#1776).
 ///
-/// Covers: story:5-120, setting:fetch.light_browser
+/// Covers: `story:5-120`, `setting:fetch.light_browser`
 #[test]
 fn the_light_browser_bridge_refuses_a_scripts_cross_host_fetch_while_serving_the_page() {
     let env = TestEnv::new();
@@ -1067,7 +1063,7 @@ fn the_light_browser_bridge_refuses_a_scripts_cross_host_fetch_while_serving_the
 /// `page.wait_for_function` and `page.reload` all answer without
 /// `browser_required` (issue 1653).
 ///
-/// Covers: story:5-120, setting:fetch.light_browser, operation:page.evaluate, operation:page.wait_for_function, operation:page.reload
+/// Covers: `story:5-120`, `setting:fetch.light_browser`, `operation:page.evaluate`, `operation:page.wait_for_function`, `operation:page.reload`
 #[test]
 fn a_forced_light_browser_serves_evaluate_wait_for_function_and_reload_on_one_process_per_session()
 {
@@ -1170,7 +1166,7 @@ fn a_forced_light_browser_serves_evaluate_wait_for_function_and_reload_on_one_pr
 /// slot never leaks and the retry on the same Session succeeds (issues 1604
 /// and 1653).
 ///
-/// Covers: story:5-120, story:5-124
+/// Covers: `story:5-120`, `story:5-124`
 #[test]
 fn light_browser_gates_redirects_and_recovers_its_page_slot_after_lease_cancellation() {
     let env = TestEnv::new();

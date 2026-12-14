@@ -7,10 +7,6 @@
 //! in time each raise `secret_unavailable` with `resolver_failed` and a fix
 //! naming `resolveSecret`; another Connection is never asked. A test
 //! operation stands for a page that uses the value and reflects it.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
@@ -154,7 +150,7 @@ fn failure(request: &Value, class: i64, code: &str) -> Value {
 /// the value, masks it in the call's result, and writes it nowhere in the
 /// Goodfetch home.
 ///
-/// Covers: story:4-59
+/// Covers: `story:4-59`
 #[test]
 fn a_callers_resolver_answers_a_caller_reference_which_is_used_masked_and_never_kept() {
     let env = TestEnv::new();
@@ -266,11 +262,11 @@ enum NoValue {
 /// `failure: "resolver_failed"`, and a fix naming `resolveSecret`; the
 /// request left unanswered is cancelled.
 #[rstest]
-/// Covers: story:4-59, error:secret_unavailable
+/// Covers: `story:4-59`, `error:secret_unavailable`
 #[case::no_resolver(NoValue::NoResolver)]
-/// Covers: story:4-59, error:secret_unavailable
+/// Covers: `story:4-59`, `error:secret_unavailable`
 #[case::threw(NoValue::Threw)]
-/// Covers: story:4-59, error:secret_unavailable, setting:timeout.secret
+/// Covers: `story:4-59`, `error:secret_unavailable`, `setting:timeout.secret`
 #[case::no_answer(NoValue::NoAnswer)]
 fn a_caller_reference_no_resolver_answers_is_resolver_failed_naming_resolve_secret(
     #[case] no_value: NoValue,
@@ -426,7 +422,7 @@ fn start_seal_and_pause(env: &TestEnv, kek: &str) -> (String, Vec<Value>) {
 /// `secrets.resolve` at `run.start` (even with no explicit `run_id`) and again
 /// at `run.resume` when unwrapping the run's data key (ADR 0092, issue 652).
 ///
-/// Covers: story:4-59, setting:run_state.key_reference, operation:run.start, operation:run.resume
+/// Covers: `story:4-59`, `setting:run_state.key_reference`, `operation:run.start`, `operation:run.resume`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -508,7 +504,7 @@ fn a_caller_run_state_key_reference_is_resolved_at_run_start_and_resume() {
 /// use of the Run's `caller:` reference asks only the opening Connection's
 /// Client, which has no resolver, and fails with `secret_unavailable`.
 ///
-/// Covers: story:4-59, error:secret_unavailable
+/// Covers: `story:4-59`, `error:secret_unavailable`
 #[test]
 fn a_connection_that_did_not_open_the_run_is_never_asked() {
     let env = TestEnv::new();

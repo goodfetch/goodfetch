@@ -121,7 +121,7 @@ fn first_group(seeds: &[String], more: &Value, reason: &str, handling: Handling)
 /// `politeness.domain.concurrency` with its value, its layer and, for the
 /// run layer, its origin (ADR 0083).
 ///
-/// Covers: story:3-162, operation:run.progress, setting:politeness.domain.concurrency
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:politeness.domain.concurrency`
 #[test]
 fn a_domain_at_its_concurrency_holds_its_due_requests_under_domain_concurrency() {
     let group = first_group(
@@ -153,7 +153,7 @@ fn a_domain_at_its_concurrency_holds_its_due_requests_under_domain_concurrency()
 /// A domain whose last request started less than its delay ago holds the
 /// next under `domain_delay`, saying when it is next admitted.
 ///
-/// Covers: story:3-162, operation:run.progress, setting:politeness.domain.delay
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:politeness.domain.delay`
 #[test]
 fn a_domain_within_its_delay_holds_its_next_request_under_domain_delay() {
     let group = first_group(
@@ -196,7 +196,7 @@ fn a_domain_within_its_delay_holds_its_next_request_under_domain_delay() {
 /// tier before its handler runs, one at a time, the `503` first, and the
 /// backoff's first wait outlasts the case.
 ///
-/// Covers: story:3-162, operation:run.progress, setting:politeness.backoff.max
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:politeness.backoff.max`
 #[test]
 fn a_domain_whose_site_answered_503_holds_its_requests_under_backoff() {
     let group = first_group(
@@ -232,7 +232,7 @@ fn a_domain_whose_site_answered_503_holds_its_requests_under_backoff() {
 /// A due request no domain holds waits under `handler_concurrency` while
 /// the handlers already run `crawl.handler.concurrency` requests.
 ///
-/// Covers: story:3-162, operation:run.progress, setting:crawl.handler.concurrency
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:crawl.handler.concurrency`
 #[test]
 fn a_due_request_waits_under_handler_concurrency_while_the_handlers_are_busy() {
     let group = first_group(
@@ -594,7 +594,7 @@ mod replacement_session_wait {
 /// `session` in `run.progress()` while the replacement Session opens (ADR
 /// 0102; #1145).
 ///
-/// Covers: story:8-225, operation:run.progress
+/// Covers: `story:8-225`, `operation:run.progress`
 #[test]
 #[expect(
     clippy::disallowed_methods,

@@ -17,10 +17,6 @@
 //! Label forces that Label's requests only, and Provenance records each
 //! attempt's tier and how it was chosen; `page.request` on the document
 //! tier goes through the navigation gate and never escalates.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -211,7 +207,7 @@ pub(crate) fn outcomes(engine: &mut Attached, run_id: &str) -> Vec<(String, Valu
 /// built-in default, and no handler is given its request alone (issue 1602).
 /// Both send their HTTP from the browser (`fetch.http_from: browser`).
 ///
-/// Covers: story:5-115, story:5-118, story:6-257, operation:locator.wait_for_count, error:attempt_ended
+/// Covers: `story:5-115`, `story:5-118`, `story:6-257`, `operation:locator.wait_for_count`, `error:attempt_ended`
 #[rstest::rstest]
 #[case::set(on_auto_from_the_browser())]
 #[case::the_built_in_default(json!({ "fetch": { "http_from": "browser" } }))]
@@ -290,7 +286,7 @@ fn one_handler_runs_a_sample_of_a_static_page_and_of_a_scripted_one_on_both_tier
 /// to the browser, and the request ends `failed` with it; Provenance
 /// records both as forced by the Run.
 ///
-/// Covers: story:5-115, story:5-118, operation:locator.wait_for_count, error:browser_required
+/// Covers: `story:5-115`, `story:5-118`, `operation:locator.wait_for_count`, `error:browser_required`
 #[test]
 fn the_same_handler_under_a_forced_http_tier_fails_the_scripted_page_with_browser_required() {
     let env = TestEnv::new();
@@ -362,7 +358,7 @@ fn the_same_handler_under_a_forced_http_tier_fails_the_scripted_page_with_browse
 /// is sampled on both tiers; Provenance records the first as forced by its
 /// Label.
 ///
-/// Covers: story:5-118, story:6-257, error:browser_required
+/// Covers: `story:5-118`, `story:6-257`, `error:browser_required`
 #[test]
 fn fetch_tier_on_a_label_forces_that_label_only_and_provenance_records_it_forced() {
     let env = TestEnv::new();
@@ -421,7 +417,7 @@ const ROBOTS_HOST: &str = "1.access-policy.test";
 /// and neither is refused as a call the tier cannot serve: no browser runs
 /// it, and it ends `succeeded`.
 ///
-/// Covers: story:5-115, operation:page.request, operation:response.body, error:site_preferences_refused
+/// Covers: `story:5-115`, `operation:page.request`, `operation:response.body`, `error:site_preferences_refused`
 #[test]
 fn page_request_on_a_document_tier_goes_through_the_gate_and_never_escalates() {
     let env = TestEnv::new();
@@ -540,7 +536,7 @@ fn carried(request: &ObservedRequest, names: &[&str]) -> (Value, Vec<bool>) {
 /// body's headers, and `Authorization` is removed once the chain reaches
 /// another origin, while a hop on the same origin keeps it.
 ///
-/// Covers: story:5-124, operation:page.request
+/// Covers: `story:5-124`, `operation:page.request`
 #[test]
 fn page_request_on_a_document_tier_drops_authorization_across_origins_and_body_headers_after_a_get()
 {
@@ -622,7 +618,7 @@ fn page_request_on_a_document_tier_drops_authorization_across_origins_and_body_h
 /// delay 12 s, in real time: a test of the binary sets short durations
 /// through settings (TESTING.md, "Time").
 ///
-/// Covers: story:5-135, setting:timeout.handler, setting:politeness.domain.delay, operation:page.request
+/// Covers: `story:5-135`, `setting:timeout.handler`, `setting:politeness.domain.delay`, `operation:page.request`
 #[test]
 fn a_served_pages_request_waiting_for_its_permit_holds_its_attempts_lease() {
     let env = TestEnv::new();
@@ -732,7 +728,7 @@ pub(crate) fn ordering(
 /// Crawlee's and scrapy-playwright's do, and the page it opens is the
 /// one that body orders (issue 2471).
 ///
-/// Covers: story:6-212, story:5-118, operation:page.evaluate
+/// Covers: `story:6-212`, `story:5-118`, `operation:page.evaluate`
 #[test]
 fn a_post_crawl_request_with_a_body_reaches_the_site_as_that_post_on_a_forced_browser_tier() {
     let env = TestEnv::new();
@@ -775,7 +771,7 @@ fn a_post_crawl_request_with_a_body_reaches_the_site_as_that_post_on_a_forced_br
 /// Usage, at its admission, and its navigation of the Collie page it
 /// opens charges none, as a program's `page.goto` does (issue 3416).
 ///
-/// Covers: story:5-118, operation:run.finish
+/// Covers: `story:5-118`, `operation:run.finish`
 #[test]
 fn a_crawl_request_on_a_forced_browser_tier_is_charged_one_request() {
     let env = TestEnv::new();
@@ -820,7 +816,7 @@ fn a_crawl_request_on_a_forced_browser_tier_is_charged_one_request() {
 /// where the page names the ordered product; Provenance records the
 /// browser run with the call that escalated it (issue 2471).
 ///
-/// Covers: story:6-212, story:6-257, story:6-259, setting:fetch.http_from, operation:page.evaluate, error:attempt_ended
+/// Covers: `story:6-212`, `story:6-257`, `story:6-259`, `setting:fetch.http_from`, `operation:page.evaluate`, `error:attempt_ended`
 #[rstest::rstest]
 #[case::from_the_browser("browser", "browser_fetch")]
 #[case::from_the_transport("transport", "http")]
@@ -963,7 +959,7 @@ fn runs(expected: &[(&str, &[&str])]) -> Vec<(String, Value)> {
 /// request succeeds, and Provenance names each run's tier and how it was
 /// chosen: a sample, the comparison's choice, or an escalation.
 ///
-/// Covers: story:6-257, story:5-115, operation:locator.wait_for_count, error:attempt_ended
+/// Covers: `story:6-257`, `story:5-115`, `operation:locator.wait_for_count`, `error:attempt_ended`
 #[test]
 fn a_label_of_static_pages_is_learned_onto_http_and_one_of_scripted_pages_onto_browser() {
     let env = TestEnv::new();
@@ -1049,7 +1045,7 @@ fn a_label_of_static_pages_is_learned_onto_http_and_one_of_scripted_pages_onto_b
 /// on each tier, a Record naming that tier, and answers none, disagree on
 /// every sample, so the Label goes on `browser`, not `http`.
 ///
-/// Covers: story:6-257, story:6-267, operation:crawl_request.push
+/// Covers: `story:6-257`, `story:6-267`, `operation:crawl_request.push`
 #[test]
 fn a_sample_compares_the_records_each_run_pushed() {
     let env = TestEnv::new();
@@ -1126,7 +1122,7 @@ fn a_sample_compares_the_records_each_run_pushed() {
 /// `/mixed`, is sampled on its own, and having disagreed stays on
 /// `browser`.
 ///
-/// Covers: story:6-258, story:6-257
+/// Covers: `story:6-258`, `story:6-257`
 #[test]
 fn a_label_whose_segments_disagree_is_split_by_first_segment_and_a_segment_that_disagrees_stays_on_browser()
  {
@@ -1222,7 +1218,7 @@ fn same_everywhere(ctx: &mut crate::site::HandlerContext<'_>, params: &Value) ->
 /// next over HTTP alone, sampling nothing again; Provenance names each as
 /// the comparison's choice.
 ///
-/// Covers: story:6-257, operation:run.resume
+/// Covers: `story:6-257`, `operation:run.resume`
 #[test]
 fn the_tier_a_label_learned_survives_a_resume() {
     let env = TestEnv::new();
@@ -1370,7 +1366,7 @@ pub(crate) fn recording(
 /// its sample's second run. Provenance records the shell's browser run as
 /// caused by `session.page_check`.
 ///
-/// Covers: story:5-137, setting:session.page_check
+/// Covers: `story:5-137`, `setting:session.page_check`
 #[test]
 fn a_page_failing_its_labels_expected_page_over_http_escalates_under_auto_and_passes_in_the_browser()
  {
@@ -1430,7 +1426,7 @@ fn a_page_failing_its_labels_expected_page_over_http_escalates_under_auto_and_pa
 /// forcing `browser`, which expects an element its script never writes.
 /// No handler runs and both end `failed` with it.
 ///
-/// Covers: story:5-137, setting:session.page_check, error:page_check_failed
+/// Covers: `story:5-137`, `setting:session.page_check`, `error:page_check_failed`
 #[test]
 fn a_page_failing_its_expected_page_fails_with_page_check_failed_under_a_forced_http_tier_and_on_the_browser_tier()
  {
@@ -1507,7 +1503,7 @@ fn reading_answers(seen: &mut Vec<String>) -> impl FnMut(&mut Inside<'_>, &Value
 /// with no second request, and a frame the browser kept is served to the
 /// `http` tier's request for it, the key of each matching (ticket 796).
 ///
-/// Covers: story:6-41, setting:cache.mode
+/// Covers: `story:6-41`, `setting:cache.mode`
 #[test]
 fn a_response_one_tier_kept_is_served_to_the_other_where_its_key_matches() {
     let env = TestEnv::new();

@@ -10,10 +10,6 @@
 //! to Untrusted, where an unsandboxed one keeps its user's Medium (or
 //! High, on a runner whose user is an administrator).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test lists processes on its own thread, never an async worker"
 )]
@@ -199,7 +195,7 @@ fn confinement_of(pid: u32) -> String {
 /// Seatbelt profile; on Windows, with its token lowered to Untrusted. The
 /// browser itself, which the OS reports unsandboxed, is the positive
 /// control, and it was started without `--no-sandbox`.
-/// Covers: story:4-85, setting:security.browser_sandbox, operation:run.new_page, operation:page.goto
+/// Covers: `story:4-85`, `setting:security.browser_sandbox`, `operation:run.new_page`, `operation:page.goto`
 #[test]
 fn every_renderer_of_a_launched_chromium_is_sandboxed() {
     let env = TestEnv::new();

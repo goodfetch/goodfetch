@@ -16,10 +16,6 @@
 //! formats cases read every Markdown page of the
 //! Proving ground's `extraction/7` on `http` and on `browser`, each judged
 //! by the oracle (ADR 0094).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::home::RUN_TRACE_CALLS;
 use goodfetch_test_client::{Attached, HomeLayout};
@@ -253,9 +249,9 @@ pub(crate) fn ended(engine: &mut Attached, run_id: &str) -> Vec<Value> {
 /// `browser` answers them, and refuses the script with `browser_required`,
 /// nothing escalating; `browser` serves the script too.
 ///
-/// Covers: story:6-259, story:5-115, operation:locator.wait_for, operation:page.wait_for_url, operation:page.wait_for_load_state, operation:page.formats, operation:page.goto, operation:page.reload, operation:page.go_back, operation:page.go_forward, operation:locator.wait_for_count, operation:page.evaluate
+/// Covers: `story:6-259`, `story:5-115`, `operation:locator.wait_for`, `operation:page.wait_for_url`, `operation:page.wait_for_load_state`, `operation:page.formats`, `operation:page.goto`, `operation:page.reload`, `operation:page.go_back`, `operation:page.go_forward`, `operation:locator.wait_for_count`, `operation:page.evaluate`
 #[rstest::rstest]
-/// Covers: error:browser_required
+/// Covers: `error:browser_required`
 #[case::http("http", served_then(json!("browser_required")), json!(["/states", "failed", "browser_required", 1]))]
 #[case::browser("browser", served_then(json!("products 2")), json!(["/states", "succeeded", null, 1]))]
 fn under_a_forced_tier_each_row_is_served_as_the_table_says_or_refused(
@@ -296,7 +292,7 @@ fn under_a_forced_tier_each_row_is_served_as_the_table_says_or_refused(
 /// where every call is served; the request ends `succeeded` in one
 /// attempt, and Provenance names the script as the call that escalated.
 ///
-/// Covers: story:6-259, story:5-115, operation:page.evaluate, error:attempt_ended
+/// Covers: `story:6-259`, `story:5-115`, `operation:page.evaluate`, `error:attempt_ended`
 #[test]
 fn under_auto_the_first_call_a_document_tier_cannot_serve_escalates_the_request_once() {
     let env = TestEnv::new();
@@ -343,11 +339,11 @@ fn under_auto_the_first_call_a_document_tier_cannot_serve_escalates_the_request_
 /// H22). Neither counts a retry. Under `auto`, its HTTP leaves from the
 /// browser (`fetch.http_from: browser`).
 ///
-/// Covers: story:6-260, story:6-259, operation:locator.wait_for_count
+/// Covers: `story:6-260`, `story:6-259`, `operation:locator.wait_for_count`
 #[rstest::rstest]
-/// Covers: error:attempt_ended
+/// Covers: `error:attempt_ended`
 #[case::auto("auto", &[("http", "attempt_ended"), ("browser", "3")], json!(["/blog/1", "succeeded", null, 1]))]
-/// Covers: error:browser_required
+/// Covers: `error:browser_required`
 #[case::forced("http", &[("http", "browser_required")], json!(["/blog/1", "failed", "browser_required", 1]))]
 fn a_script_rendered_page_never_ends_as_an_empty_success_on_http(
     #[case] tier: &str,
@@ -408,7 +404,7 @@ const MARKDOWN_TASK: &str = "extraction/7";
 /// the oracle verifies the Markdown of every page on `http` as on
 /// `browser`, so a handler reads the same Markdown on either tier.
 ///
-/// Covers: story:6-65, story:6-259, operation:page.formats
+/// Covers: `story:6-65`, `story:6-259`, `operation:page.formats`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -479,7 +475,7 @@ const CLEAN_UP_HOST: &str = "clean-up.test";
 /// out of the Markdown and the cleaned HTML as on `browser`, and
 /// Provenance records the rules' version and what they removed.
 ///
-/// Covers: story:6-10, operation:page.formats
+/// Covers: `story:6-10`, `operation:page.formats`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -548,7 +544,7 @@ const CONTENT_MODES_TASK: &str = "extraction/8";
 /// figure's image and rs-trafilatura's does not, while both keep the
 /// article's paragraph.
 ///
-/// Covers: setting:content.extractor, operation:page.formats
+/// Covers: `setting:content.extractor`, `operation:page.formats`
 #[rstest::rstest]
 #[case::http("http")]
 #[case::browser("browser")]
@@ -699,7 +695,7 @@ fn structured(inside: &mut Inside<'_>, page_id: &Value) -> serde_json::Map<Strin
 /// task's oracle verifies them on `http` as on `browser`: the HTML kinds,
 /// the text, links, images, media, tables, metadata and contacts.
 ///
-/// Covers: story:6-259, operation:page.formats
+/// Covers: `story:6-259`, `operation:page.formats`
 #[rstest::rstest]
 #[case::content_modes_on_http("extraction/8", "http", content_modes as Recording, 2)]
 #[case::content_modes_on_browser("extraction/8", "browser", content_modes as Recording, 2)]
@@ -812,7 +808,7 @@ fn catalog_fields() -> Value {
 /// a listing row keeping its other fields beside its missing blurb, and
 /// only the first row reading its lead.
 ///
-/// Covers: operation:page.read, setting:fetch.tier
+/// Covers: `operation:page.read`, `setting:fetch.tier`
 #[test]
 fn a_pages_fields_read_the_same_on_a_label_forced_to_http_and_on_one_forced_to_browser() {
     let env = TestEnv::new();
@@ -894,7 +890,7 @@ fn a_pages_fields_read_the_same_on_a_label_forced_to_http_and_on_one_forced_to_b
 /// that page's Run trace, marked raw, as one naming a browser page is
 /// (ADR 0099).
 ///
-/// Covers: story:11-181, operation:page.formats
+/// Covers: `story:11-181`, `operation:page.formats`
 #[test]
 fn a_raw_call_naming_a_served_page_is_a_line_of_its_runs_trace() {
     let env = TestEnv::new();

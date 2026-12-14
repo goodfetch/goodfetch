@@ -10,10 +10,6 @@
 //! - a page copies and pastes through keyboard shortcuts and `evaluate` under
 //!   the granted permission, and no clipboard operation exists in the catalog
 //!   (`story:5-39`).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::fmt::Write as _;
 
@@ -40,7 +36,7 @@ fn trust_proving_ground(env: &TestEnv, proving_ground: &ProvingGround, hosts: &[
 /// `browser.permissions: ["geolocation"]` with `browser.geolocation` is
 /// observed by every page of the Session.
 ///
-/// Covers: story:5-87, setting:browser.permissions, setting:browser.geolocation
+/// Covers: `story:5-87`, `setting:browser.permissions`, `setting:browser.geolocation`
 #[test]
 fn geolocation_permission_and_override_are_observed_by_every_page_of_the_session() {
     let env = TestEnv::new();
@@ -122,7 +118,7 @@ fn geolocation_permission_and_override_are_observed_by_every_page_of_the_session
 /// A headful Session (`browser.headless: false`) with a clipboard permission
 /// raises `setting_not_applicable`.
 ///
-/// Covers: story:5-39, setting:browser.permissions, error:setting_not_applicable
+/// Covers: `story:5-39`, `setting:browser.permissions`, `error:setting_not_applicable`
 #[rstest]
 #[case::clipboard_read("clipboard-read")]
 #[case::clipboard_write("clipboard-write")]
@@ -168,7 +164,7 @@ fn headful_session_refuses_clipboard_permission(#[case] permission: &str) {
 /// A headless Session accepts clipboard permissions, while `browser.permissions`
 /// per page or on a Borrowed browser raises `setting_not_applicable`.
 ///
-/// Covers: story:5-39, story:5-87, setting:browser.permissions, error:setting_not_applicable
+/// Covers: `story:5-39`, `story:5-87`, `setting:browser.permissions`, `error:setting_not_applicable`
 #[test]
 fn headless_session_allows_clipboard_permissions_while_per_page_and_borrowed_refuse() {
     let env = TestEnv::new();
@@ -246,7 +242,7 @@ fn press_field(engine: &mut goodfetch_test_client::Attached, id: i64, page_id: &
 
 /// No clipboard operation exists in the protocol catalog.
 ///
-/// Covers: story:5-39
+/// Covers: `story:5-39`
 #[test]
 fn no_clipboard_operation_exists_in_catalog() {
     let clipboard_ops: Vec<&str> = MODULES
@@ -264,7 +260,7 @@ fn no_clipboard_operation_exists_in_catalog() {
 /// A page copies and pastes through keyboard shortcuts and `evaluate` under
 /// the granted clipboard permissions.
 ///
-/// Covers: story:5-39, setting:browser.permissions
+/// Covers: `story:5-39`, `setting:browser.permissions`
 #[test]
 fn page_copies_and_pastes_via_keyboard_shortcuts_and_evaluate() {
     let env = TestEnv::new();

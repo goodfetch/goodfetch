@@ -615,7 +615,7 @@ async fn assert_vault_positive_control(
 /// a shared provider (the loopback Vault stand-in) works, and a Run sealed
 /// on one Group member and moved by Checkpoint to another opens there.
 ///
-/// Covers: story:4-63, error:secret_provider_not_shared, setting:run_state.key_reference, setting:secrets.resolve_each_use
+/// Covers: `story:4-63`, `error:secret_provider_not_shared`, `setting:run_state.key_reference`, `setting:secrets.resolve_each_use`
 #[test]
 fn daemon_group_refuses_local_only_secret_providers_and_moves_vault_sealed_run_across_members() {
     let runtime = goodfetch_runtime::current_thread()
@@ -679,7 +679,7 @@ fn daemon_group_refuses_local_only_secret_providers_and_moves_vault_sealed_run_a
 /// still defaults to the encrypted local file (when no OS keychain is
 /// present) and seals/opens/resumes normally.
 ///
-/// Covers: story:4-63, setting:run_state.key_reference
+/// Covers: `story:4-63`, `setting:run_state.key_reference`
 #[test]
 fn single_machine_still_defaults_to_encrypted_local_file_key() {
     let runtime = goodfetch_runtime::current_thread()
@@ -760,7 +760,7 @@ async fn start_attached_with_key(
 /// the same key-encryption key is supplied via `run_state.key_reference`;
 /// without the key, `run.resume` is refused with `secret_unavailable`.
 ///
-/// Covers: story:4-66
+/// Covers: `story:4-66`
 #[test]
 fn checkpoint_resumes_on_another_home_only_with_run_state_key_reference() {
     let runtime = goodfetch_runtime::current_thread()

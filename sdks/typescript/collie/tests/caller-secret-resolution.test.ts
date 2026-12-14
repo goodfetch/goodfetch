@@ -103,7 +103,6 @@ describe(
       async ({ testEnv, clientCase }) => {
         const env = scriptedEngineEnv(testEnv, "collie", "run/caller-secret-resolution.json");
         const answered = await played((resolveSecret, logger) =>
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           Collie.connect({ env, resolveSecret, logger }),
         );
 
@@ -124,7 +123,6 @@ describe(
           "socket",
         );
         const answered = await played((resolveSecret, logger) =>
-          // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
           Collie.connect({ env: testEnv.env, engine: "daemon", resolveSecret, logger }),
         );
         const exit = await daemon.exit;
@@ -147,7 +145,6 @@ describe(
           join(home ?? "", "0.0", "configuration.toml"),
           'run_state.key_reference = "caller:run_key"\n',
         );
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         await using collie = await Collie.connect({ env, engine: "attached" });
         const failed = await goodfetchFailure(collie.start());
         expect(failed).toBeInstanceOf(SecretUnavailableError);

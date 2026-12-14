@@ -8,10 +8,6 @@
 //! of its own for each headful browser, as a `stealth` Session's is by
 //! default (spec #599, ticket #1012; ADR 0035).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the test reads a process's environment and lists processes on its own thread, never an async worker"
 )]
@@ -72,7 +68,7 @@ impl Drop for VirtualDisplay {
 /// With `browser.headless: false` on a virtual display, Chromium shows the
 /// site exactly what it shows headless: every user agent and client hint
 /// its requests carry and every value its page's script reads.
-/// Covers: story:5-56, setting:browser.headless
+/// Covers: `story:5-56`, `setting:browser.headless`
 #[test]
 fn headless_and_headful_chromium_show_the_site_one_identity() {
     let headless_env = TestEnv::new();
@@ -151,7 +147,7 @@ fn servers_of(parent: u32) -> Vec<u32> {
 /// have two displays, and each display's server is gone once the Run
 /// ends.
 ///
-/// Covers: story:8-40, setting:browser.headless, setting:browser.access_mode, operation:run.new_session
+/// Covers: `story:8-40`, `setting:browser.headless`, `setting:browser.access_mode`, `operation:run.new_session`
 #[test]
 fn each_stealth_browser_is_headful_on_a_virtual_display_of_its_own() {
     let env = TestEnv::new();
@@ -238,7 +234,7 @@ fn opened_without_xvfb(browser: &Value) -> Value {
 /// with `capability_unavailable` naming `browser.headless` and a headless
 /// launch as its fix; with `browser.headless: true` it opens, headless.
 ///
-/// Covers: story:8-41, error:capability_unavailable, setting:browser.headless, operation:run.new_session
+/// Covers: `story:8-41`, `error:capability_unavailable`, `setting:browser.headless`, `operation:run.new_session`
 #[test]
 fn without_xvfb_a_headful_session_names_browser_headless_and_a_headless_one_opens() {
     let headful = opened_without_xvfb(&json!({}));

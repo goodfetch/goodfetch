@@ -2,10 +2,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::foxhound::crawl::SitemapRule;
 use rstest::rstest;
@@ -53,7 +49,7 @@ fn index_entries(locs: &[&str]) -> Vec<SitemapIndexEntry> {
 /// references read and a CDATA section kept as written; any other element
 /// is ignored, a namespace prefix too.
 ///
-/// Covers: story:6-203
+/// Covers: `story:6-203`
 #[rstest]
 #[case::a_urlset(
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n<url><loc>http://shop.test/a</loc><lastmod>2026-01-01</lastmod></url>\n<url><loc>\n  http://shop.test/b\n</loc></url>\n</urlset>\n",
@@ -91,7 +87,7 @@ fn a_sitemap_is_read_as_its_entries_or_its_sitemaps(#[case] xml: &str, #[case] r
 /// A file that is no sitemap, or whose XML breaks off, is unreadable,
 /// with why.
 ///
-/// Covers: story:6-203
+/// Covers: `story:6-203`
 #[rstest]
 #[case::no_sitemap("<html><body>Not here</body></html>")]
 #[case::broken("<urlset><url><loc>http://shop.test/a</loc></url>")]
@@ -119,7 +115,7 @@ fn rules(rules: &[(&str, &str)]) -> Rules {
 /// The first rule whose pattern matches an entry's URL gives its Label;
 /// one no rule matches has none.
 ///
-/// Covers: story:6-203
+/// Covers: `story:6-203`
 #[rstest]
 #[case::the_first_match_wins("http://shop.test/books/1", Some("book"))]
 #[case::a_later_rule("http://shop.test/authors/2", Some("author"))]
@@ -192,7 +188,7 @@ fn unreadable(read: &Result<Document, Refusal>) -> bool {
 /// A sitemap is read alike plain and gzip-compressed, a `.gz` file being
 /// told by its first bytes, whatever its URL or type.
 ///
-/// Covers: story:6-206
+/// Covers: `story:6-206`
 #[test]
 fn a_gzip_sitemap_reads_as_its_plain_form() {
     let plain = listing(2, false);
@@ -212,7 +208,7 @@ fn a_gzip_sitemap_reads_as_its_plain_form() {
 /// sitemaps.org's 50,000 URLs bound a sitemap and an index alike: one
 /// listing 50,000 is read whole, one listing 50,001 is unreadable.
 ///
-/// Covers: story:6-206
+/// Covers: `story:6-206`
 #[rstest]
 #[case::a_urlset(false)]
 #[case::an_index(true)]
@@ -240,7 +236,7 @@ fn a_sitemap_past_fifty_thousand_urls_is_unreadable(#[case] index: bool) {
 /// plain or gzip-compressed: one of exactly 50 MB is read, one byte past
 /// them it is unreadable.
 ///
-/// Covers: story:6-206
+/// Covers: `story:6-206`
 #[rstest]
 #[case::plain(false)]
 #[case::gzip(true)]
@@ -273,11 +269,7 @@ fn a_sitemap_past_fifty_megabytes_uncompressed_is_unreadable(#[case] compressed:
 /// per byte than `network.max_decompression_ratio` allows, is refused
 /// within ADR 0067's limits, naming the setting.
 ///
-/// Covers: story:6-206, setting:network.max_decompression_ratio
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+/// Covers: `story:6-206`, `setting:network.max_decompression_ratio`
 #[test]
 fn a_gzip_bomb_is_refused_by_the_decompression_ratio() {
     let bomb = gzip(&vec![b' '; 10 * 1024 * 1024]);
@@ -296,7 +288,7 @@ fn a_gzip_bomb_is_refused_by_the_decompression_ratio() {
 /// A file that opens as gzip but is no gzip stream, or is cut, is
 /// unreadable.
 ///
-/// Covers: story:6-206
+/// Covers: `story:6-206`
 #[rstest]
 #[case::corrupt(vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff, 1, 2, 3])]
 #[case::cut(gzip(listing(2, false).as_bytes())[..20].to_vec())]
@@ -429,7 +421,7 @@ fn pair(id: &str, url: &str) -> (String, String) {
 /// nested a level past it is not fetched, the seed's report keeps its URL
 /// with `max_sitemap_nesting`, and the bound leaves the Run `incomplete`.
 ///
-/// Covers: story:6-204, setting:crawl.max_sitemap_nesting
+/// Covers: `story:6-204`, `setting:crawl.max_sitemap_nesting`
 #[test]
 fn a_sitemap_nested_past_the_limit_is_not_fetched_and_its_seeds_report_names_it() {
     let mut sitemaps = Sitemaps::bounded(&Bounds::default());
@@ -470,7 +462,7 @@ fn a_sitemap_nested_past_the_limit_is_not_fetched_and_its_seeds_report_names_it(
 /// report keeps its URL with `out_of_scope`. One on the seed's host is
 /// fetched.
 ///
-/// Covers: story:6-205
+/// Covers: `story:6-205`
 #[test]
 fn an_index_does_not_fetch_a_sitemap_it_names_on_another_host() {
     let mut sitemaps = Sitemaps::bounded(&Bounds::default());
@@ -493,7 +485,7 @@ fn an_index_does_not_fetch_a_sitemap_it_names_on_another_host() {
 /// index's sitemaps, and not on a third host, since only the robots.txt
 /// cross-submits.
 ///
-/// Covers: story:6-205
+/// Covers: `story:6-205`
 #[test]
 fn a_robots_txt_seed_fetches_the_sitemap_it_cross_submits_on_another_host() {
     let mut sitemaps = Sitemaps::bounded(&Bounds::default());
@@ -527,9 +519,9 @@ fn a_robots_txt_seed_fetches_the_sitemap_it_cross_submits_on_another_host() {
 /// `crawl.max_requests` is not fetched, the seed's report keeps its URL
 /// with the bound's name, and the Run is `incomplete`.
 ///
-/// Covers: story:6-204
+/// Covers: `story:6-204`
 #[rstest]
-/// Covers: setting:crawl.max_requests
+/// Covers: `setting:crawl.max_requests`
 #[case::max_requests(
     Bounds { max_requests: Some(1), ..Bounds::default() },
     vec![pair("2", "http://shop.test/a.xml")],
@@ -537,7 +529,7 @@ fn a_robots_txt_seed_fetches_the_sitemap_it_cross_submits_on_another_host() {
     vec![pair("http://shop.test/b.xml", "max_requests"), pair("http://shop.test/c.xml", "max_requests")],
     "crawl.max_requests",
 )]
-/// Covers: setting:crawl.max_depth
+/// Covers: `setting:crawl.max_depth`
 #[case::max_depth(
     Bounds { max_depth: Some(1), ..Bounds::default() },
     vec![pair("2", "http://shop.test/a.xml"), pair("3", "http://shop.test/b.xml")],
@@ -573,7 +565,7 @@ fn a_nested_sitemaps_fetch_counts_against_the_crawls_bounds(
 /// `<priority>`, and detect Google News sitemaps by namespace or `<news:news>`
 /// elements (ADR 0139; issue 1852).
 ///
-/// Covers: setting:crawl.sitemap.read_lastmod
+/// Covers: `setting:crawl.sitemap.read_lastmod`
 #[test]
 fn sitemap_parses_lastmod_news_changefreq_and_priority() {
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -632,7 +624,7 @@ fn sitemap_parses_lastmod_news_changefreq_and_priority() {
 /// sitemap's `changed` flag triggers on a new entry or an entry updated since
 /// `previous_fetched_at` (ADR 0139; issue 1852).
 ///
-/// Covers: setting:crawl.continuous.max_entry_age, setting:crawl.sitemap.read_lastmod
+/// Covers: `setting:crawl.continuous.max_entry_age`, `setting:crawl.sitemap.read_lastmod`
 #[expect(
     clippy::too_many_lines,
     reason = "tests max_entry_age filtering, unchanged re-read, and updated-lastmod change detection in one sequence"

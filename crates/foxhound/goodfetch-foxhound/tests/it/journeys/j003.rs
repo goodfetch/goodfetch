@@ -222,7 +222,7 @@ async fn handle_item(
     Ok(())
 }
 
-/// Covers: row:SA-05, row:CO-15, row:CO-20, row:CO-21, row:SA-09
+/// Covers: `row:SA-05`, `row:CO-15`, `row:CO-20`, `row:CO-21`, `row:SA-09`
 #[test]
 #[expect(
     clippy::too_many_lines,

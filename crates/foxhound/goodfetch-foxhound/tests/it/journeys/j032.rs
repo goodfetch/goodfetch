@@ -119,7 +119,7 @@ fn pinned_key(crawled: &Crawled) -> Option<String> {
     }
 }
 
-/// Covers: story:4-35, story:4-36, story:4-104, row:SC-06, command:certs.accept
+/// Covers: `story:4-35`, `story:4-36`, `story:4-104`, `row:SC-06`, `command:certs.accept`
 #[test]
 #[expect(
     clippy::too_many_lines,

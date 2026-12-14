@@ -61,7 +61,7 @@ fn errors(replies: &[Value]) -> Vec<&Value> {
 /// A key the resume sets to another value is recorded at the run layer,
 /// with the run epoch the resume began.
 ///
-/// Covers: story:3-175, operation:run.resume
+/// Covers: `story:3-175`, `operation:run.resume`
 #[test]
 fn a_setting_a_resume_changes_is_a_line_of_the_runs_trace_with_its_layer() {
     let began = json!({ "timeout": { "wait": 4_000 } });
@@ -80,7 +80,7 @@ fn a_setting_a_resume_changes_is_a_line_of_the_runs_trace_with_its_layer() {
 /// A key the resume leaves out falls back to the layers below the run's
 /// own, the catalog default here, and is recorded at that layer.
 ///
-/// Covers: story:3-175, operation:run.resume
+/// Covers: `story:3-175`, `operation:run.resume`
 #[test]
 fn a_setting_a_resume_leaves_out_is_a_line_at_the_layer_it_falls_back_to() {
     let began = json!({ "egress": { "offline": true } });
@@ -99,7 +99,7 @@ fn a_setting_a_resume_leaves_out_is_a_line_at_the_layer_it_falls_back_to() {
 /// Each resume compares with what the one before it applied, not with
 /// what the Run began with, and its lines carry its own run epoch.
 ///
-/// Covers: story:3-175, operation:run.resume
+/// Covers: `story:3-175`, `operation:run.resume`
 #[test]
 fn each_resume_compares_with_the_settings_the_one_before_it_applied() {
     let began = json!({ "timeout": { "wait": 4_000 } });
@@ -129,7 +129,7 @@ fn each_resume_compares_with_the_settings_the_one_before_it_applied() {
 /// A resume that gives every setting the Run began with writes nothing to
 /// the Run trace's settings log.
 ///
-/// Covers: story:3-175, operation:run.resume
+/// Covers: `story:3-175`, `operation:run.resume`
 #[test]
 fn a_resume_that_changes_no_setting_writes_no_settings_line() {
     let began = json!({ "timeout": { "wait": 4_000 } });

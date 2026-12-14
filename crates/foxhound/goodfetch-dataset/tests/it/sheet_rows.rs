@@ -4,10 +4,6 @@
     clippy::disallowed_methods,
     reason = "a test's own statements, on no Shared path (ADR 0140)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_dataset::{ExportOptions, TABLES, WriteExportError, write_export};
 use goodfetch_protocol::foxhound::export::{ExportCompression, ExportFormat};
@@ -52,7 +48,7 @@ fn export_of(connection: &Connection, format: ExportFormat) -> Result<Vec<u8>, W
 /// with `sheet_capacity_exceeded`, naming the rows it would hold and the
 /// most a sheet holds; that Dataset exports as CSV.
 ///
-/// Covers: error:sheet_capacity_exceeded, format:export
+/// Covers: `error:sheet_capacity_exceeded`, `format:export`
 #[test]
 fn an_xlsx_export_of_more_records_than_a_sheet_holds_rows_is_refused() {
     // Its exercise record, which a test above the unit level leaves for the

@@ -4,10 +4,6 @@
 //! properties, a tunnelled, SOCKS or bypassed response's included; and a
 //! `CONNECT` the proxy answers, which Chromium reports as one of its
 //! network errors, against a table of its `net_error_list.h` names.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::net_error::NetError;
 use proptest::prelude::*;
@@ -126,25 +122,25 @@ fn forwarded(field: &str) -> Answer<'_> {
 proptest! {
     #![proptest_config(goodfetch_test_support::proptest_config())]
 
-    /// Covers: story:5-88, error:proxy_unavailable
+    /// Covers: `story:5-88`, `error:proxy_unavailable`
     #[test]
     fn a_forwarded_response_whose_last_proxy_status_member_names_an_error_comes_from_the_proxy(field in with_an_error()) {
         prop_assert_eq!(party(forwarded(&field)), Party::Proxy);
     }
 
-    /// Covers: story:5-88
+    /// Covers: `story:5-88`
     #[test]
     fn a_forwarded_response_whose_proxy_status_names_no_error_is_the_sites(field in without_an_error()) {
         prop_assert_eq!(party(forwarded(&field)), Party::Site);
     }
 
-    /// Covers: story:5-88
+    /// Covers: `story:5-88`
     #[test]
     fn an_error_an_intermediary_nearer_the_site_names_is_the_sites(field in with_an_error_nearer_the_site()) {
         prop_assert_eq!(party(forwarded(&field)), Party::Site);
     }
 
-    /// Covers: story:5-88
+    /// Covers: `story:5-88`
     #[test]
     fn a_tunnelled_socks_or_bypassed_response_is_the_sites_whatever_its_proxy_status(field in with_an_error()) {
         prop_assert_eq!(
@@ -153,14 +149,14 @@ proptest! {
         );
     }
 
-    /// Covers: story:5-88
+    /// Covers: `story:5-88`
     #[test]
     fn any_proxy_status_is_read_without_failing(field in any::<String>()) {
         let _ = party(forwarded(&field));
     }
 }
 
-/// Covers: story:5-88
+/// Covers: `story:5-88`
 #[test]
 fn a_response_without_proxy_status_is_the_sites() {
     assert_eq!(
@@ -172,7 +168,7 @@ fn a_response_without_proxy_status_is_the_sites() {
     );
 }
 
-/// Covers: story:5-90
+/// Covers: `story:5-90`
 #[test]
 fn the_relays_own_answer_names_the_relay() {
     assert!(
@@ -181,7 +177,7 @@ fn the_relays_own_answer_names_the_relay() {
     );
 }
 
-/// Covers: story:5-88, error:proxy_unavailable
+/// Covers: `story:5-88`, `error:proxy_unavailable`
 #[rstest]
 #[case::connect_refused("net::ERR_TUNNEL_CONNECTION_FAILED", Party::Proxy)]
 #[case::proxy_down("net::ERR_PROXY_CONNECTION_FAILED", Party::Proxy)]
@@ -207,7 +203,7 @@ fn a_failure_comes_from_the_proxy_when_chromium_names_its_answer(
     );
 }
 
-/// Covers: story:5-90
+/// Covers: `story:5-90`
 #[rstest]
 #[case::its_own_429(
     forwarded("proving-ground; error=http_request_denied"),

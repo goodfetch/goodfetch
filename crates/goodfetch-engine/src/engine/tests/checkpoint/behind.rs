@@ -68,7 +68,7 @@ fn checkpointed_over_an_unreadable_run_file(env: &TestEnv, run_id: &str, locatio
         .unwrap();
 }
 
-/// Covers: story:3-34, operation:run.resume, error:checkpoint_behind
+/// Covers: `story:3-34`, `operation:run.resume`, `error:checkpoint_behind`
 #[test]
 fn a_resume_from_a_checkpoint_behind_the_run_file_here_is_refused_and_changes_nothing() {
     let env = TestEnv::new();
@@ -112,7 +112,7 @@ fn a_resume_from_a_checkpoint_behind_the_run_file_here_is_refused_and_changes_no
     );
 }
 
-/// Covers: story:3-34, operation:run.resume
+/// Covers: `story:3-34`, `operation:run.resume`
 #[test]
 fn a_resume_that_asks_to_roll_back_replaces_the_run_file_resumes_and_is_audited() {
     let env = TestEnv::new();
@@ -174,7 +174,7 @@ fn a_resume_that_asks_to_roll_back_replaces_the_run_file_resumes_and_is_audited(
 /// A run file here that this engine cannot read cannot show it is not
 /// ahead: the resume is refused with its read's error and leaves it as it
 /// was.
-/// Covers: story:3-34, operation:run.resume, error:format_version_unsupported
+/// Covers: `story:3-34`, `operation:run.resume`, `error:format_version_unsupported`
 #[test]
 fn a_resume_from_a_checkpoint_over_an_unreadable_run_file_here_is_refused_and_changes_nothing() {
     let env = TestEnv::new();
@@ -201,7 +201,7 @@ fn a_resume_from_a_checkpoint_over_an_unreadable_run_file_here_is_refused_and_ch
 
 /// A roll-back replaces a run file here that cannot be read, and its Audit
 /// entry's `run_file` is null.
-/// Covers: story:3-34, operation:run.resume
+/// Covers: `story:3-34`, `operation:run.resume`
 #[test]
 fn a_resume_that_asks_to_roll_back_replaces_an_unreadable_run_file_and_is_audited() {
     let env = TestEnv::new();
@@ -252,7 +252,7 @@ fn rolled_back(env: &TestEnv) -> usize {
 /// A Run migrated to a second machine and back resumes over the older run
 /// file of the first, whose run epoch the second's passed: it is not behind,
 /// so it needs no roll-back and writes no Audit entry.
-/// Covers: story:3-34, operation:run.resume
+/// Covers: `story:3-34`, `operation:run.resume`
 #[test]
 fn a_resume_from_a_checkpoint_past_the_run_file_here_goes_on() {
     let (first, second) = (TestEnv::new(), TestEnv::new());
@@ -308,7 +308,7 @@ fn a_resume_from_a_checkpoint_past_the_run_file_here_goes_on() {
 
 /// A resume from the Checkpoint a pause wrote, at its run file's position,
 /// goes on with no roll-back and no Audit entry.
-/// Covers: story:3-34, operation:run.resume
+/// Covers: `story:3-34`, `operation:run.resume`
 #[test]
 fn a_resume_from_the_checkpoint_at_the_run_file_here_goes_on() {
     let env = TestEnv::new();

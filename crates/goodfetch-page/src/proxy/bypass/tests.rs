@@ -10,7 +10,7 @@ fn bypassed(bypass: Option<&str>, url: &str) -> bool {
     BypassRules::parse(bypass).matches(url)
 }
 
-/// Covers: story:5-88, setting:proxy.bypass
+/// Covers: `story:5-88`, `setting:proxy.bypass`
 #[rstest]
 #[case::its_host("shop.example", "http://shop.example/cart", true)]
 #[case::its_host_in_any_case("Shop.Example", "http://shop.example/", true)]
@@ -44,7 +44,7 @@ fn a_url_is_bypassed_when_one_of_the_rules_matches_it(
     assert_eq!(bypassed(Some(bypass), url), expected);
 }
 
-/// Covers: story:5-88
+/// Covers: `story:5-88`
 #[test]
 fn no_url_is_bypassed_without_proxy_bypass() {
     assert!(!bypassed(None, "http://shop.example/"));

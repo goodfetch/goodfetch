@@ -8,10 +8,6 @@
 //! link is fetched with its query in `Shift_JIS`, the bytes a browser sends;
 //! and a page's links resolve against its `<base href>`, or the URL it was
 //! redirected to (pitfall U08).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{ProvingGround, ReceivedRequests, TestEnv};
@@ -101,7 +97,7 @@ fn targets(observations: &Value, host: &str) -> Vec<String> {
 /// Each added page's handler reads its Payload, and the Proving ground
 /// receives no request for a link not added.
 ///
-/// Covers: story:6-232, operation:crawl_request.links, operation:crawl_request.enqueue_links
+/// Covers: `story:6-232`, `operation:crawl_request.links`, `operation:crawl_request.enqueue_links`
 #[test]
 fn enqueue_links_reports_each_matched_element_and_gives_each_link_its_payload() {
     let env = TestEnv::new();
@@ -214,7 +210,7 @@ fn enqueue_links_reports_each_matched_element_and_gives_each_link_its_payload() 
 /// selector that is no CSS are `invalid_params`, a pattern the engine
 /// cannot match `pattern_unsupported`, a page no tier serves `closed`.
 ///
-/// Covers: story:6-232, story:6-225, operation:crawl_request.enqueue_links, error:pattern_unsupported
+/// Covers: `story:6-232`, `story:6-225`, `operation:crawl_request.enqueue_links`, `error:pattern_unsupported`
 #[test]
 fn one_payload_takes_every_link_include_narrows_and_a_bad_call_adds_nothing() {
     let env = TestEnv::new();
@@ -306,7 +302,7 @@ fn one_payload_takes_every_link_include_narrows_and_a_bad_call_adds_nothing() {
 /// function skipped `skipped_by_payload`, the program's own answers.
 /// `limit: 0` adds none.
 ///
-/// Covers: story:6-232, operation:crawl_request.enqueue_links
+/// Covers: `story:6-232`, `operation:crawl_request.enqueue_links`
 #[test]
 fn limit_adds_at_most_that_many_links_and_answers_each_link_past_it() {
     let env = TestEnv::new();
@@ -380,7 +376,7 @@ fn limit_adds_at_most_that_many_links_and_answers_each_link_past_it() {
 /// in `Shift_JIS`, 한 as its percent-encoded character reference: the bytes a
 /// browser sends (ADR 0120).
 ///
-/// Covers: story:6-233, story:11-1022, operation:crawl_request.enqueue_links
+/// Covers: `story:6-233`, `story:11-1022`, `operation:crawl_request.enqueue_links`
 #[test]
 fn a_shift_jis_pages_link_is_fetched_with_its_query_in_shift_jis() {
     let env = TestEnv::new();
@@ -427,9 +423,9 @@ fn a_shift_jis_pages_link_is_fetched_with_its_query_in_shift_jis() {
 /// final URL `/new/shelf/` that `2.links.test/old/shelf` moved (`301`) to.
 /// The Proving ground records no request a wrong base made.
 ///
-/// Covers: story:6-232, operation:crawl_request.enqueue_links
+/// Covers: `story:6-232`, `operation:crawl_request.enqueue_links`
 #[rstest::rstest]
-/// Covers: story:6-231
+/// Covers: `story:6-231`
 #[case::base_href("1.links.test", "/guide/", "/library/shelves/book/")]
 #[case::redirect("2.links.test", "/old/shelf", "/new/shelf/book/")]
 fn enqueue_links_resolves_against_the_documents_base_url(
@@ -484,7 +480,7 @@ fn enqueue_links_resolves_against_the_documents_base_url(
 /// `crawl_request.enqueue_links` all refuse with `browser_required`, and an
 /// invalid regex in `steps` fails immediately with `pattern_unsupported` (#2329).
 ///
-/// Covers: operation:locator.wait_for, operation:locator.wait_for_count, operation:crawl_request.links, operation:crawl_request.enqueue_links, error:browser_required, error:pattern_unsupported
+/// Covers: `operation:locator.wait_for`, `operation:locator.wait_for_count`, `operation:crawl_request.links`, `operation:crawl_request.enqueue_links`, `error:browser_required`, `error:pattern_unsupported`
 #[test]
 fn composed_locators_refuse_on_forced_http_tier_instead_of_dropping_steps() {
     let env = TestEnv::new();
@@ -576,7 +572,7 @@ fn composed_locators_refuse_on_forced_http_tier_instead_of_dropping_steps() {
 /// Proving ground, and fails the call with `pattern_unsupported` naming the
 /// construct when a pattern uses look-around or a back-reference (#3707).
 ///
-/// Covers: operation:crawl_request.enqueue_links, error:pattern_unsupported
+/// Covers: `operation:crawl_request.enqueue_links`, `error:pattern_unsupported`
 #[test]
 fn enqueue_links_include_and_exclude_accept_regex_and_refuse_unsupported_constructs() {
     let env = TestEnv::new();

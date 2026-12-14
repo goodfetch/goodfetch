@@ -2,11 +2,7 @@
 //! seam): which hosts `judge` allows and refuses, with the rule and the
 //! setting it names, whatever spelling of a host the URL parser accepts.
 //!
-//! Covers: story:4-2, story:4-3, setting:egress.allowed_domains, setting:egress.blocked_domains
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:4-2`, `story:4-3`, `setting:egress.allowed_domains`, `setting:egress.blocked_domains`
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::egress::EgressRule;
@@ -330,7 +326,7 @@ fn private(url: &str, address: &str, setting: Option<&'static str>) -> Refused {
 
 const PRIVATE_RANGES: Option<&str> = Some("egress.private_ranges");
 
-/// Covers: story:4-8
+/// Covers: `story:4-8`
 #[rstest]
 #[case::loopback(&["127.0.0.1"], "127.0.0.1")]
 #[case::metadata(&["169.254.169.254"], "169.254.169.254")]
@@ -360,7 +356,7 @@ fn a_connection_to_public_addresses_only_is_allowed() {
     );
 }
 
-/// Covers: story:4-9
+/// Covers: `story:4-9`
 #[test]
 fn a_connection_with_a_zone_id_is_refused_whatever_the_ranges() {
     let url = "http://link.test/";
@@ -380,7 +376,7 @@ fn a_connection_with_a_zone_id_is_refused_whatever_the_ranges() {
     );
 }
 
-/// Covers: story:4-9
+/// Covers: `story:4-9`
 #[rstest]
 #[case::a_named_zone("http://[fe80::1%25eth0]/", "fe80::1")]
 #[case::a_numbered_zone("http://[fe80::1%251]:8080/path", "fe80::1")]
@@ -471,7 +467,7 @@ fn of_the_runs_private_ranges() -> Policy {
 /// opens the addresses it covers to any host, a host name opens its own
 /// connections to private addresses, and a cloud-metadata address opens
 /// by its exact address.
-/// Covers: story:4-11, setting:egress.private_ranges
+/// Covers: `story:4-11`, `setting:egress.private_ranges`
 #[rstest]
 #[case::loopback_under_its_range("http://catalog.test/", "127.0.0.1")]
 #[case::another_loopback_address_under_its_range("http://catalog.test/", "127.4.5.6")]
@@ -489,7 +485,7 @@ fn the_runs_private_ranges_open_what_they_list(#[case] url: &str, #[case] addres
 /// name opens no other host's connections, nor its subdomains', and
 /// neither a range nor a host name opens a cloud-metadata address, which
 /// only its exact address does.
-/// Covers: story:4-11, setting:egress.private_ranges
+/// Covers: `story:4-11`, `setting:egress.private_ranges`
 #[rstest]
 #[case::an_unlisted_hosts_private_answer("http://elsewhere.test/", "10.0.0.1")]
 #[case::a_listed_hosts_subdomain("http://www.intranet.test/", "10.0.0.1")]
@@ -508,7 +504,7 @@ fn the_runs_private_ranges_open_no_other_host_and_metadata_only_by_its_address(
 /// `security.resolved_ip_check` off (story 4-17): the domain policy alone
 /// applies, so the private and metadata answers the check refuses are
 /// reached; on, its default, they are refused (positive control).
-/// Covers: story:4-17, setting:security.resolved_ip_check
+/// Covers: `story:4-17`, `setting:security.resolved_ip_check`
 #[rstest]
 #[case::loopback("127.0.0.1")]
 #[case::a_private_network("10.0.0.1")]

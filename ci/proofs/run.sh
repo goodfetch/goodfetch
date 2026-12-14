@@ -195,8 +195,8 @@ fi
 # writes a cookie or storage state its page did not set.
 codes=$(pnpm exec oxlint -c ci/proofs/oxlint/proof.oxlintrc.json --format json ci/proofs/oxlint/contexts.spec.ts 2>/dev/null |
   jq -r '.diagnostics[] | select(.code == "eslint(no-restricted-properties)") | .message | capture("^.(?<name>[A-Za-z.]+). is restricted").name' | tally | tr '\n' ' ')
-if [[ "$codes" == "1 Object.defineProperties 1 Object.defineProperty 1 Reflect.defineProperty 1 addCookies 1 browser.newPage 1 connect 1 connectOverCDP 1 document.cookie 1 launch 1 launchPersistentContext 2 newContext 1 setStorageState 1 waitForTimeout " ]]; then
-  pass "oxlint refuses a test file's own browser or context, waitForTimeout, redefined properties and written cookies or storage state, and allows context.newPage()"
+if [[ "$codes" == "1 Object.defineProperties 1 Object.defineProperty 1 Reflect.defineProperty 1 browser.newPage 1 chromium.connect 1 chromium.connectOverCDP 1 chromium.launch 1 chromium.launchPersistentContext 1 context.addCookies 1 document.cookie 1 firefox.launch 2 newContext 1 setStorageState 1 waitForTimeout 1 webkit.connect " ]]; then
+  pass "oxlint refuses a test file's own browser or context, waitForTimeout, redefined properties and written cookies or storage state, and allows context.newPage(), Collie.connect(), Foxhound.connect() and session.addCookies()"
 else
   fail oxlint-contexts "findings: ${codes:-none}"
 fi

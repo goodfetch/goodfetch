@@ -3,10 +3,6 @@
 //! give, printed alone or as JSON, and a package that is not valid refused
 //! naming its path.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests write the package's files the command reads"
 )]
@@ -50,7 +46,7 @@ fn write(root: &Path, vector: &Value) {
 /// A package on disk prints its vector's digest: alone, and under `--json`
 /// with the files it covers.
 ///
-/// Covers: command:recipe.digest
+/// Covers: `command:recipe.digest`
 #[test]
 fn recipe_digest_prints_the_digest_of_the_package_on_disk() {
     let env = TestEnv::new();
@@ -87,7 +83,7 @@ fn recipe_digest_prints_the_digest_of_the_package_on_disk() {
 
 /// A folder with no manifest is refused with `recipe_invalid` naming it.
 ///
-/// Covers: command:recipe.digest, error:recipe_invalid
+/// Covers: `command:recipe.digest`, `error:recipe_invalid`
 #[test]
 fn recipe_digest_refuses_a_package_that_is_not_valid_naming_its_path() {
     let env = TestEnv::new();

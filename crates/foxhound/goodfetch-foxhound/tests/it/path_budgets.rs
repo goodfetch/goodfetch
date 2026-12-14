@@ -8,10 +8,6 @@
 //! default rule, so the shop is crawled whole unless a `crawl.scope.exclude`
 //! pattern on their parameters or `crawl.max_requests` bounds it (ADR 0120;
 //! pitfall U02).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 
@@ -124,7 +120,7 @@ fn crawl_shop(settings: &Value) -> Crawled {
 /// `out_of_scope`, still `complete`; a
 /// request cap cuts it, the Run `incomplete`.
 ///
-/// Covers: story:6-230, setting:crawl.scope.exclude, setting:crawl.max_requests
+/// Covers: `story:6-230`, `setting:crawl.scope.exclude`, `setting:crawl.max_requests`
 #[test]
 fn a_faceted_listing_is_crawled_whole_unless_an_exclude_pattern_or_the_request_cap_bounds_it() {
     let whole = crawl_shop(&json!({}));
@@ -199,7 +195,7 @@ fn a_faceted_listing_is_crawled_whole_unless_an_exclude_pattern_or_the_request_c
 /// The products, which no entry matches, are all fetched, and the Run ends
 /// `incomplete`, its reason naming the pattern and the counts.
 ///
-/// Covers: story:6-229, setting:crawl.path_budgets, operation:crawl_request.enqueue
+/// Covers: `story:6-229`, `setting:crawl.path_budgets`, `operation:crawl_request.enqueue`
 #[test]
 fn a_path_budget_refuses_past_its_count_and_the_run_ends_incomplete() {
     let crawled = crawl_shop(&json!({ "path_budgets": [
@@ -237,7 +233,7 @@ fn a_path_budget_refuses_past_its_count_and_the_run_ends_incomplete() {
 /// faceted listings and products as the equivalent globs (`/shop?*` and
 /// `/shop**`), and ends the Run `incomplete` naming the regex pattern.
 ///
-/// Covers: story:6-229, setting:crawl.path_budgets, operation:crawl_request.enqueue
+/// Covers: `story:6-229`, `setting:crawl.path_budgets`, `operation:crawl_request.enqueue`
 #[test]
 fn a_regex_path_budget_refuses_past_its_count_and_the_run_ends_incomplete() {
     let crawled = crawl_shop(&json!({ "path_budgets": [
@@ -276,7 +272,7 @@ fn a_regex_path_budget_refuses_past_its_count_and_the_run_ends_incomplete() {
 /// `crawl.path_budgets` without colliding in SQLite, keep separate caps, and
 /// report the regex entry's own cap on finish and read-back.
 ///
-/// Covers: story:6-229, setting:crawl.path_budgets, operation:crawl_request.enqueue
+/// Covers: `story:6-229`, `setting:crawl.path_budgets`, `operation:crawl_request.enqueue`
 #[test]
 fn a_json_shaped_glob_and_regex_path_budget_do_not_collide_in_storage() {
     let crawled = crawl_shop(&json!({ "path_budgets": [
@@ -310,7 +306,7 @@ fn a_json_shaped_glob_and_regex_path_budget_do_not_collide_in_storage() {
 /// A path budget whose pattern the engine cannot match fails the start
 /// with `pattern_unsupported`, before the Run begins.
 ///
-/// Covers: story:6-229, setting:crawl.path_budgets, error:pattern_unsupported
+/// Covers: `story:6-229`, `setting:crawl.path_budgets`, `error:pattern_unsupported`
 #[test]
 fn a_path_budget_pattern_the_engine_cannot_match_fails_the_start() {
     let env = TestEnv::new();
@@ -349,7 +345,7 @@ fn a_path_budget_pattern_the_engine_cannot_match_fails_the_start() {
 /// A regex path budget whose pattern the engine cannot match fails the start
 /// with `pattern_unsupported`, naming the construct, before the Run begins.
 ///
-/// Covers: story:6-229, setting:crawl.path_budgets, error:pattern_unsupported
+/// Covers: `story:6-229`, `setting:crawl.path_budgets`, `error:pattern_unsupported`
 #[rstest]
 #[case::look_around_regex(json!({ "kind": "regex", "pattern": r"^/shop(?=\?)" }), "look_around")]
 #[case::backreference_regex(json!({ "kind": "regex", "pattern": r"^/(shop)\1" }), "backreference")]

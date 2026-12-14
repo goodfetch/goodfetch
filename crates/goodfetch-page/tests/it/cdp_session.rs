@@ -14,10 +14,6 @@
     reason = "real Chrome for Testing runs in real time against the local Proving ground (ADR 0060)"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::unwrap_used,
     reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
 )]
@@ -200,11 +196,11 @@ fn real_engine(handler_pages: impl HandlerPages + 'static) -> Engine {
         .with_metrics(Metrics::none())
 }
 
-/// Covers: story:5-106
-/// Covers: error:cdp_command_refused
-/// Covers: operation:page.new_cdp_session
-/// Covers: operation:cdp_session.send
-/// Covers: operation:cdp_session.close
+/// Covers: `story:5-106`
+/// Covers: `error:cdp_command_refused`
+/// Covers: `operation:page.new_cdp_session`
+/// Covers: `operation:cdp_session.send`
+/// Covers: `operation:cdp_session.close`
 #[test]
 fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blocks_secrets() {
     let env = TestEnv::new();
@@ -415,7 +411,7 @@ fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blo
     });
 }
 
-/// Covers: story:5-106
+/// Covers: `story:5-106`
 #[test]
 fn cdp_session_raises_capability_unavailable_on_firefox_and_webkit() {
     for product in ["Firefox/135.0", "WebKit/619.1"] {
@@ -550,7 +546,7 @@ impl HandlerPages for LeasedPages {
     }
 }
 
-/// Covers: story:5-106
+/// Covers: `story:5-106`
 #[test]
 fn cdp_session_frames_are_bound_to_lease_check() {
     let env = TestEnv::new();
@@ -656,7 +652,7 @@ fn cdp_session_frames_are_bound_to_lease_check() {
     });
 }
 
-/// Covers: story:5-106, operation:cdp_session.on, event:cdp_session.event
+/// Covers: `story:5-106`, `operation:cdp_session.on`, `event:cdp_session.event`
 #[test]
 fn cdp_session_on_streams_events_and_effect_window_marks_mid_session_effect_uncertain() {
     let env = TestEnv::new();

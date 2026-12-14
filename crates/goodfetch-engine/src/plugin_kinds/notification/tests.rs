@@ -79,7 +79,7 @@ fn sample_params() -> NotificationSendParams {
 /// `SdkNotificationChannel::send_under` sends `$/cancel`, reports `UncertainCall`
 /// to the attached `UncertainReporter` once, and returns `Uncertain(DeadlineExceeded)`.
 ///
-/// Covers: story:11-269, setting:notifications.channels
+/// Covers: `story:11-269`, `setting:notifications.channels`
 #[test]
 fn sdk_notification_deadline_expiry_reports_uncertain_and_cancels() {
     goodfetch_test_support::runtime().block_on(async {
@@ -145,7 +145,7 @@ fn sdk_notification_deadline_expiry_reports_uncertain_and_cancels() {
 /// Dropping an in-flight `SdkNotificationChannel::send_under` future reports
 /// `UncertainCall` immediately to the attached `UncertainReporter`.
 ///
-/// Covers: story:11-269, setting:notifications.channels
+/// Covers: `story:11-269`, `setting:notifications.channels`
 #[test]
 fn sdk_notification_in_flight_drop_reports_uncertain_once() {
     goodfetch_test_support::runtime().block_on(async {
@@ -199,7 +199,7 @@ fn sdk_notification_in_flight_drop_reports_uncertain_once() {
 /// Dropping the Connection reply channel while an SDK `notification.send` call
 /// is in flight reports `UncertainCall` and returns `Uncertain`.
 ///
-/// Covers: story:11-269, setting:notifications.channels
+/// Covers: `story:11-269`, `setting:notifications.channels`
 #[test]
 fn sdk_notification_in_flight_connection_drop_reports_uncertain() {
     goodfetch_test_support::runtime().block_on(async {
@@ -243,7 +243,7 @@ fn sdk_notification_in_flight_connection_drop_reports_uncertain() {
 /// Clean delivery, clean answered handler errors, and pre-send closed
 /// Connections never report `UncertainCall`.
 ///
-/// Covers: story:11-269, setting:notifications.channels
+/// Covers: `story:11-269`, `setting:notifications.channels`
 #[test]
 fn sdk_notification_clean_outcomes_report_no_uncertain() {
     goodfetch_test_support::runtime().block_on(async {

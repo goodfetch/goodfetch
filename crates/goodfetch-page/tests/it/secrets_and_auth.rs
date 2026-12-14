@@ -22,10 +22,6 @@
     reason = "real Chrome for Testing and local loopback servers run in real time (ADR 0060)"
 )]
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::unwrap_used,
     reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
 )]
@@ -294,7 +290,7 @@ fn write_trusted_cas_config(home: &std::path::Path, hosts: &[&str], ca_pem: &str
     std::fs::write(config_dir.join("configuration.toml"), toml).unwrap();
 }
 
-/// Covers: story:5-84, operation:locator.fill, error:secret_domain_not_allowed
+/// Covers: `story:5-84`, `operation:locator.fill`, `error:secret_domain_not_allowed`
 #[test]
 fn secret_fill_types_on_bound_domain_and_refuses_other_origin_without_leaking_canary() {
     let env = TestEnv::new();
@@ -461,7 +457,7 @@ fn secret_fill_types_on_bound_domain_and_refuses_other_origin_without_leaking_ca
     assert!(leaks.is_empty(), "password canary leaked: {leaks:?}");
 }
 
-/// Covers: story:5-84, operation:route.continue
+/// Covers: `story:5-84`, `operation:route.continue`
 #[test]
 fn route_override_secret_headers_reach_bound_domain_and_drop_on_redirect() {
     let env = TestEnv::new();
@@ -619,7 +615,7 @@ fn route_override_secret_headers_reach_bound_domain_and_drop_on_redirect() {
     });
 }
 
-/// Covers: story:5-86, setting:session.http_credentials
+/// Covers: `story:5-86`, `setting:session.http_credentials`
 #[test]
 fn http_credentials_answers_basic_and_digest_on_listed_domain_only() {
     let env = TestEnv::new();
@@ -757,7 +753,7 @@ fn http_credentials_answers_basic_and_digest_on_listed_domain_only() {
     });
 }
 
-/// Covers: story:4-54, story:5-86, setting:session.http_credentials, error:setting_locked
+/// Covers: `story:4-54`, `story:5-86`, `setting:session.http_credentials`, `error:setting_locked`
 #[test]
 fn model_surface_setting_http_credentials_gets_setting_locked() {
     let env = TestEnv::new();
@@ -807,7 +803,7 @@ fn model_surface_setting_http_credentials_gets_setting_locked() {
 /// are typed verbatim into real Chromium rather than intercepted as Secret
 /// placeholders (ADR 0092).
 ///
-/// Covers: story:5-86, operation:locator.fill
+/// Covers: `story:5-86`, `operation:locator.fill`
 #[test]
 fn locator_fill_types_literal_percent_tokens_verbatim() {
     let env = TestEnv::new();
@@ -877,7 +873,7 @@ fn locator_fill_types_literal_percent_tokens_verbatim() {
 /// and refuses 401 challenges on hosts covered by `tls.accept_invalid_certs`
 /// or on pages other code may read (`secret_input_refused`, ADR 0092).
 ///
-/// Covers: story:5-86, setting:session.http_credentials, error:setting_invalid, error:secret_input_refused
+/// Covers: `story:5-86`, `setting:session.http_credentials`, `error:setting_invalid`, `error:secret_input_refused`
 #[test]
 fn http_credentials_validates_registrable_domains_and_refuses_tls_exception_and_other_code() {
     // 1. Subdomain in `session.http_credentials.domains` is refused as non-registrable.
@@ -1120,7 +1116,7 @@ fn http_credentials_validates_registrable_domains_and_refuses_tls_exception_and_
 /// `Fetch.enable` auth handling when `session.http_credentials` is unset
 /// (ADR 0092, issue 657).
 ///
-/// Covers: story:4-54, setting:session.http_credentials, error:secret_input_refused
+/// Covers: `story:4-54`, `setting:session.http_credentials`, `error:secret_input_refused`
 #[test]
 fn http_credentials_requires_https_masks_basic_header_and_skips_fetch_when_unset() {
     let env = TestEnv::new();

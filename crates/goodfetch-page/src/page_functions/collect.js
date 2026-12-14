@@ -19,7 +19,6 @@ function collect(read) {
         "a scroll collection's page function is a function, such as `(row, arg) => ({ key, value })`",
       );
     }
-    // oxlint-disable-next-line unicorn/consistent-function-scoping -- CDP sends `collect` alone
     const described = (row) => {
       if (row === undefined) {
         return "undefined";

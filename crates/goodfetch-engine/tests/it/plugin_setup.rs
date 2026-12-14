@@ -39,7 +39,7 @@ fn sign_bytes(signer: &AttestationSigner, identity: SignerIdentity, bytes: &[u8]
 /// and installs a non-setuid copy of the helper plus its AppArmor profile
 /// granting `userns` exclusively to the installed helper path.
 ///
-/// Covers: story:7-23, operation:plugin.setup
+/// Covers: `story:7-23`, `operation:plugin.setup`
 #[test]
 fn plugin_setup_installs_helper_and_profile_after_attestation_verifies() {
     let root = tempfile::tempdir().unwrap();
@@ -121,7 +121,7 @@ fn assert_refused(
 /// malformed attestation, or custom profile with missing/bad attestation —
 /// with `plugin_attestation_invalid` and writes nothing to disk.
 ///
-/// Covers: story:7-23, operation:plugin.setup
+/// Covers: `story:7-23`, `operation:plugin.setup`
 #[test]
 fn plugin_setup_refuses_unverified_helper_or_profile_and_writes_nothing() {
     let root = tempfile::tempdir().unwrap();
@@ -227,7 +227,7 @@ fn plugin_setup_refuses_unverified_helper_or_profile_and_writes_nothing() {
 /// with `plugin_attestation_invalid`, writing nothing to disk (ADRs 0033,
 /// 0039 and 0099; issue 879).
 ///
-/// Covers: story:7-24, operation:plugin.setup
+/// Covers: `story:7-24`, `operation:plugin.setup`
 #[test]
 fn plugin_setup_installs_windows_filter_broker_only_after_attestation_verifies() {
     let root = tempfile::tempdir().unwrap();

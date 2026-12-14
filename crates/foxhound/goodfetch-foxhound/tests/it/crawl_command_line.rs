@@ -12,10 +12,6 @@
     clippy::disallowed_methods,
     reason = "a test writes the files its commands read and reads the files they write"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{BufRead as _, BufReader};
 use std::process::Stdio;
@@ -50,7 +46,7 @@ const SIZE: u64 = 64 * 1024;
 /// prints the Run ID alone and exits `0` once the Run finished; the
 /// Records it committed hold every product the oracle knows.
 ///
-/// Covers: story:11-1132, command:crawl.start, command:run.records
+/// Covers: `story:11-1132`, `command:crawl.start`, `command:run.records`
 #[test]
 fn crawl_start_crawls_the_catalog_from_its_flags_and_prints_the_run_id() {
     let env = TestEnv::new();
@@ -117,7 +113,7 @@ fn crawl_start_crawls_the_catalog_from_its_flags_and_prints_the_run_id() {
 /// Run ID and exits `0` under `--follow --json`, and fills its declared
 /// `products` Dataset with every product the oracle verifies.
 ///
-/// Covers: story:11-1069, command:crawl.start, command:run.records
+/// Covers: `story:11-1069`, `command:crawl.start`, `command:run.records`
 #[rstest]
 #[case::from_file(false)]
 #[case::from_stdin(true)]
@@ -202,7 +198,7 @@ fn crawl_start_declaration_crawls_the_catalog_from_a_file_or_stdin(#[case] from_
 /// `crawl start --declaration` combined with `--format` or `--field` is
 /// refused by the engine with `setting_invalid` (exit `3`).
 ///
-/// Covers: story:11-1069, command:crawl.start, error:setting_invalid
+/// Covers: `story:11-1069`, `command:crawl.start`, `error:setting_invalid`
 #[rstest]
 #[case::with_format(&["--format", "markdown"])]
 #[case::with_field(&["--field", "title=h1"])]
@@ -290,13 +286,13 @@ fn printed_run_id(process: &goodfetch_test_support::Process) -> Value {
 /// finished with another Verdict: with `fetch.block_classification` off,
 /// its Verdict is `needs_review` (ADR 0029).
 ///
-/// Covers: story:11-1132, command:crawl.start
+/// Covers: `story:11-1132`, `command:crawl.start`
 #[rstest]
-/// Covers: command:run.stop, exit:run_stopped
+/// Covers: `command:run.stop`, `exit:run_stopped`
 #[case::stopped(&[], &["run", "stop"], Some(20))]
-/// Covers: command:run.finish, exit:success
+/// Covers: `command:run.finish`, `exit:success`
 #[case::finished_verified(&["--require-verified"], &["run", "finish"], Some(0))]
-/// Covers: exit:verdict_not_verified
+/// Covers: `exit:verdict_not_verified`
 #[case::finished_needing_review(
     &["--require-verified", "--set", "fetch.block_classification=false"],
     &["run", "finish"],
@@ -334,7 +330,7 @@ fn a_followed_crawl_exits_by_how_its_run_ended(
 /// the Run again while the Limit is still used up fails `limit_reached`,
 /// exit `16`, naming the Run's own Limit.
 ///
-/// Covers: story:11-1132, command:crawl.start, exit:run_stopped, exit:limit_reached
+/// Covers: `story:11-1132`, `command:crawl.start`, `exit:run_stopped`, `exit:limit_reached`
 #[test]
 fn crawl_start_with_a_limit_stops_the_crawl_and_a_restart_exits_16() {
     let env = TestEnv::new();
@@ -387,7 +383,7 @@ fn crawl_start_with_a_limit_stops_the_crawl_and_a_restart_exits_16() {
 /// A first interrupt of a followed crawl stops its Run with a Checkpoint,
 /// resumable by its Run ID, and exits `130` once it stopped.
 ///
-/// Covers: story:11-1132, command:crawl.start, command:run.report, exit:interrupted
+/// Covers: `story:11-1132`, `command:crawl.start`, `command:run.report`, `exit:interrupted`
 #[test]
 fn an_interrupt_checkpoints_a_followed_crawl_and_exits_130() {
     let env = TestEnv::new();
@@ -421,7 +417,7 @@ fn an_interrupt_checkpoints_a_followed_crawl_and_exits_130() {
 /// milliseconds, so no page holds it open, while the first interrupt's
 /// test shows that it stops the Run with its Checkpoint.
 ///
-/// Covers: story:11-1132, command:crawl.start, exit:interrupted
+/// Covers: `story:11-1132`, `command:crawl.start`, `exit:interrupted`
 #[test]
 fn a_second_interrupt_ends_the_command_while_the_first_ones_stop_waits() {
     const ARGUMENTS: [&str; 8] = [
@@ -476,7 +472,7 @@ const SECOND_INTERRUPT_DEADLINE: std::time::Duration = std::time::Duration::from
 /// cancels the call and closes the JSON array, so stdout still holds one
 /// JSON value, and exits `130`.
 ///
-/// Covers: story:11-1131, command:run.records, exit:interrupted
+/// Covers: `story:11-1131`, `command:run.records`, `exit:interrupted`
 #[cfg(unix)]
 #[test]
 fn run_records_prints_each_record_as_it_arrives() {
@@ -529,7 +525,7 @@ fn run_records_prints_each_record_as_it_arrives() {
 /// calls `run.records` with it at once, without reading the last committed
 /// number first, and ends once the call answers.
 ///
-/// Covers: story:11-1131, command:run.records
+/// Covers: `story:11-1131`, `command:run.records`
 #[test]
 fn run_records_given_through_reads_through_it_alone() {
     let env = TestEnv::new();
@@ -559,7 +555,7 @@ fn run_records_given_through_reads_through_it_alone() {
 /// command with that error, `message_too_large`, exit `1`, rather than
 /// leave it waiting for an answer that never comes.
 ///
-/// Covers: story:11-1132, command:crawl.start, exit:internal
+/// Covers: `story:11-1132`, `command:crawl.start`, `exit:internal`
 #[test]
 fn an_error_whose_id_is_null_ends_the_command_with_it() {
     let env = TestEnv::new();
@@ -600,7 +596,7 @@ fn an_error_whose_id_is_null_ends_the_command_with_it() {
 /// the bytes `--out -` streams to standard output, and leaves no other
 /// file beside it.
 ///
-/// Covers: story:11-1132, command:run.export
+/// Covers: `story:11-1132`, `command:run.export`
 #[test]
 fn run_export_writes_its_file_at_the_path_or_on_standard_output() {
     let env = TestEnv::new();
@@ -662,12 +658,12 @@ fn run_export_writes_its_file_at_the_path_or_on_standard_output() {
 /// `path_not_writable`, and to a full filesystem `14`,
 /// `file_write_failed`, each leaving the path as it was.
 ///
-/// Covers: story:11-1132, command:run.export
+/// Covers: `story:11-1132`, `command:run.export`
 #[cfg(target_os = "linux")]
 #[rstest]
-/// Covers: exit:path_not_writable
+/// Covers: `exit:path_not_writable`
 #[case::path_through_a_file(false, Some(13), "path_not_writable")]
-/// Covers: exit:file_write_failed
+/// Covers: `exit:file_write_failed`
 #[case::full_filesystem(true, Some(14), "file_write_failed")]
 fn run_export_refuses_a_path_it_cannot_write_whole(
     #[case] full: bool,
@@ -743,7 +739,7 @@ fn run_export_refuses_a_path_it_cannot_write_whole(
 /// layer that set it, the built-in default, user configuration or a flag,
 /// before any crawl starts, in either mode.
 ///
-/// Covers: story:11-1132, command:config.explain, setting:politeness.ip.concurrency
+/// Covers: `story:11-1132`, `command:config.explain`, `setting:politeness.ip.concurrency`
 #[rstest]
 #[case::attached(Mode::Attached)]
 #[case::daemon(Mode::Daemon)]
@@ -793,7 +789,7 @@ fn scripted_daemon(env: &TestEnv, script: &str) -> goodfetch_test_support::Proce
 /// stderr as one JSON line naming the call that failed,
 /// `run.progress`: `connection_lost`, exit `8` (ADR 0069).
 ///
-/// Covers: story:11-1132, command:crawl.start, error:connection_lost, exit:unavailable
+/// Covers: `story:11-1132`, `command:crawl.start`, `error:connection_lost`, `exit:unavailable`
 #[test]
 fn a_failure_after_the_run_id_goes_to_stderr_naming_the_call_that_failed() {
     let env = TestEnv::new();
@@ -838,7 +834,7 @@ fn a_failure_after_the_run_id_goes_to_stderr_naming_the_call_that_failed() {
 /// device, stops `export.stream` at its first chunk and exits `14`,
 /// `file_write_failed`, rather than ending quietly or exporting on.
 ///
-/// Covers: story:11-1132, command:run.export, error:file_write_failed, exit:file_write_failed
+/// Covers: `story:11-1132`, `command:run.export`, `error:file_write_failed`, `exit:file_write_failed`
 #[cfg(target_os = "linux")]
 #[test]
 fn run_export_to_a_full_standard_output_stops_the_call_and_exits_14() {
@@ -882,7 +878,7 @@ fn run_export_to_a_full_standard_output_stops_the_call_and_exits_14() {
 /// the Proving ground) and commits the exact same Records as the live crawl
 /// (ADR 0105, #1024).
 ///
-/// Covers: story:6-249, command:crawl.start, command:run.records, command:run.report
+/// Covers: `story:6-249`, `command:crawl.start`, `command:run.records`, `command:run.report`
 #[test]
 fn crawl_start_recording_replays_a_recorded_crawl_offline() {
     let env = TestEnv::new();
@@ -992,7 +988,7 @@ fn crawl_start_recording_replays_a_recorded_crawl_offline() {
 /// `crawl-request kept-responses` reaches the Foxhound CLI and reports a
 /// structured error when no matching Run exists.
 ///
-/// Covers: command:crawl-request.kept-responses
+/// Covers: `command:crawl-request.kept-responses`
 #[test]
 fn crawl_request_kept_responses_cli_refuses_unknown_run() {
     let env = TestEnv::new();

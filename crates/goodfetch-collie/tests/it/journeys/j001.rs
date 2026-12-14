@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "the person's wait is measured in real time, from the Daemon's start to its stop"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -28,7 +24,7 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 /// test, long enough to tell a stop on its own from one at once.
 const IDLE_TIMEOUT: u64 = 1_500;
 
-/// Covers: story:3-18, setting:daemon.idle_timeout
+/// Covers: `story:3-18`, `setting:daemon.idle_timeout`
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-001", "cli", Path::new(COLLIE), ResultDocument::journey)

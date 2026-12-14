@@ -1,8 +1,3 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use goodfetch_engine::net_error::NetError;
 use goodfetch_protocol::tls::{CertificateFailure, KnownCertificateFailure};
 use rstest::rstest;
@@ -11,7 +6,7 @@ use rstest::rstest;
 /// the relay tunnels, becomes `certificate_invalid` with the wire's name of
 /// the failure (ADR 0127's translation point): one case per known failure
 /// Chromium names apart, and an unknown one as its name in text.
-/// Covers: error:certificate_invalid
+/// Covers: `error:certificate_invalid`
 #[rstest]
 #[case::name_mismatch(
     "net::ERR_CERT_COMMON_NAME_INVALID",

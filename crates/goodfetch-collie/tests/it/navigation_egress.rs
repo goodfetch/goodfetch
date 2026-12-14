@@ -14,10 +14,6 @@
 //! `security.raw_cdp_egress_proxy` off, is held by interception alone,
 //! which resolves each host in the engine and judges every answer (#2435).
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the tests poll the Proving ground and the page on their own thread, never an async worker"
 )]
@@ -296,7 +292,7 @@ fn pages_requested(proving_ground: &ProvingGround) -> usize {
         .count()
 }
 
-/// Covers: story:4-5, error:egress_refused, operation:page.goto
+/// Covers: `story:4-5`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn a_chain_whose_third_hop_leaves_the_policy_is_refused_at_that_hop() {
     let env = TestEnv::new();
@@ -525,7 +521,7 @@ fn assert_gap_recorded(env: &TestEnv, run_ids: &[String], layer: &Layer) {
 /// The redirect cases on a launched Session with its relay: see
 /// [`redirects_are_refused_on_chromium`].
 ///
-/// Covers: story:4-5, story:4-10, story:4-89, error:egress_refused
+/// Covers: `story:4-5`, `story:4-10`, `story:4-89`, `error:egress_refused`
 #[test]
 fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_chromium() {
     redirects_are_refused_on_chromium(
@@ -539,7 +535,7 @@ fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_chromium() {
 /// `security.raw_cdp_egress_proxy` off, so no relay: see
 /// [`redirects_are_refused_on_chromium`].
 ///
-/// Covers: story:4-5, story:4-10, story:4-89, error:egress_refused, setting:security.raw_cdp_egress_proxy
+/// Covers: `story:4-5`, `story:4-10`, `story:4-89`, `error:egress_refused`, `setting:security.raw_cdp_egress_proxy`
 #[test]
 fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_a_launched_session_with_no_relay()
 {
@@ -801,9 +797,9 @@ fn navigations_are_refused_on_chromium(layer: &Layer, test: &str, egress: Egress
 /// relay, which the interception alone holds: see
 /// [`navigations_are_refused_on_chromium`].
 ///
-/// Covers: story:4-5, story:4-10, story:4-89, error:egress_refused, operation:page.goto
+/// Covers: `story:4-5`, `story:4-10`, `story:4-89`, `error:egress_refused`, `operation:page.goto`
 #[rstest]
-/// Covers: setting:security.raw_cdp_egress_proxy
+/// Covers: `setting:security.raw_cdp_egress_proxy`
 #[case::with_the_switch_off(Egress::SwitchedOff)]
 fn every_address_case_of_the_ssrf_table_is_refused_at_interception_on_a_launched_session_with_no_relay(
     #[case] egress: Egress,
@@ -818,7 +814,7 @@ fn every_address_case_of_the_ssrf_table_is_refused_at_interception_on_a_launched
 /// The encodings' and the IPv6 forms' cases as navigations: see
 /// [`navigations_are_refused_on_chromium`].
 ///
-/// Covers: story:4-5, story:4-10, story:4-89, error:egress_refused, operation:page.goto
+/// Covers: `story:4-5`, `story:4-10`, `story:4-89`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn every_encoding_and_ipv6_form_of_the_ssrf_table_is_refused_as_a_navigation_on_chromium() {
     navigations_are_refused_on_chromium(
@@ -831,7 +827,7 @@ fn every_encoding_and_ipv6_form_of_the_ssrf_table_is_refused_as_a_navigation_on_
 /// Every IANA block's case as a navigation: see
 /// [`navigations_are_refused_on_chromium`].
 ///
-/// Covers: story:4-5, story:4-10, story:4-89, error:egress_refused, operation:page.goto
+/// Covers: `story:4-5`, `story:4-10`, `story:4-89`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn every_special_purpose_block_of_the_ssrf_table_is_refused_as_a_navigation_on_chromium() {
     navigations_are_refused_on_chromium(
@@ -844,7 +840,7 @@ fn every_special_purpose_block_of_the_ssrf_table_is_refused_as_a_navigation_on_c
 /// The mixed answers', upstream proxy's and domain policy's cases as
 /// navigations: see [`navigations_are_refused_on_chromium`].
 ///
-/// Covers: story:4-2, story:4-10, story:4-12, story:4-89, error:egress_refused, operation:page.goto
+/// Covers: `story:4-2`, `story:4-10`, `story:4-12`, `story:4-89`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn every_name_and_proxy_case_of_the_ssrf_table_is_refused_as_a_navigation_on_chromium() {
     navigations_are_refused_on_chromium(
@@ -859,7 +855,7 @@ fn every_name_and_proxy_case_of_the_ssrf_table_is_refused_as_a_navigation_on_chr
 /// relay before the proxy sees a connection. See
 /// [`navigations_are_refused_on_chromium`].
 ///
-/// Covers: story:4-10, story:4-12, setting:proxy.server, error:egress_refused, operation:page.goto
+/// Covers: `story:4-10`, `story:4-12`, `setting:proxy.server`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn every_name_and_proxy_case_of_the_ssrf_table_is_refused_as_a_navigation_behind_an_https_proxy_on_chromium()
  {
@@ -888,7 +884,7 @@ fn local_file(env: &TestEnv, text: &str) -> String {
 
 const REPORT: &str = "The local report";
 
-/// Covers: story:4-6, operation:page.goto
+/// Covers: `story:4-6`, `operation:page.goto`
 #[test]
 fn the_programs_own_code_loads_a_file_url_on_a_local_engine() {
     let env = TestEnv::new();
@@ -913,7 +909,7 @@ fn the_programs_own_code_loads_a_file_url_on_a_local_engine() {
     );
 }
 
-/// Covers: story:4-6, error:egress_refused, operation:page.goto
+/// Covers: `story:4-6`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn a_client_acting_for_a_model_is_refused_a_file_url() {
     let env = TestEnv::new();
@@ -991,7 +987,7 @@ fn goto_file_on_daemon(accounts: bool) -> (Value, Value, Result<bool, Value>, St
     (status["result"]["accounts"].clone(), went, loaded, file)
 }
 
-/// Covers: story:4-6, error:egress_refused, operation:page.goto, setting:accounts.enabled
+/// Covers: `story:4-6`, `error:egress_refused`, `operation:page.goto`, `setting:accounts.enabled`
 #[test]
 fn a_daemon_with_accounts_enabled_refuses_a_file_url_from_the_programs_own_code() {
     let (accounts, went, loaded, file) = goto_file_on_daemon(true);
@@ -1010,7 +1006,7 @@ fn a_daemon_with_accounts_enabled_refuses_a_file_url_from_the_programs_own_code(
     );
 }
 
-/// Covers: story:4-6, operation:page.goto, setting:accounts.enabled
+/// Covers: `story:4-6`, `operation:page.goto`, `setting:accounts.enabled`
 #[test]
 fn a_daemon_with_accounts_disabled_loads_a_file_url_from_the_programs_own_code() {
     let (accounts, went, loaded, _file) = goto_file_on_daemon(false);
@@ -1025,7 +1021,7 @@ fn a_daemon_with_accounts_disabled_loads_a_file_url_from_the_programs_own_code()
 /// A Recipe run's page on an Attached engine is refused a `file:` URL with
 /// `egress_refused` (`rule: "scheme"`) and never loads it (ADR 0056, #2365).
 ///
-/// Covers: story:4-6, error:egress_refused, operation:page.goto
+/// Covers: `story:4-6`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn a_recipe_run_is_refused_a_file_url_on_an_attached_engine() {
     let env = TestEnv::new();
@@ -1117,7 +1113,7 @@ fn page_contains_report(client: &mut DaemonClient, id: i64, page: &str) -> Optio
 /// page's history across `page.reload`, `page.go_back`, and `page.go_forward`,
 /// even on a clean relayed page whose Fetch interception is off (#2365).
 ///
-/// Covers: story:4-6, error:egress_refused, operation:page.reload, operation:page.go_back, operation:page.go_forward
+/// Covers: `story:4-6`, `error:egress_refused`, `operation:page.reload`, `operation:page.go_back`, `operation:page.go_forward`
 #[test]
 fn a_model_client_is_refused_file_urls_via_reload_go_back_and_go_forward() {
     let env = TestEnv::new();
@@ -1210,7 +1206,7 @@ fn a_model_client_is_refused_file_urls_via_reload_go_back_and_go_forward() {
 /// `file:` URL with `egress_refused` (`rule: "scheme"`) even when the client
 /// surface is a program's SDK (ADR 0089, #2365).
 ///
-/// Covers: story:4-6, error:egress_refused, operation:page.goto
+/// Covers: `story:4-6`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn a_cloud_gateway_client_is_refused_a_file_url_on_an_attached_engine() {
     let env = TestEnv::new();
@@ -1269,7 +1265,7 @@ fn a_cloud_gateway_client_is_refused_a_file_url_on_an_attached_engine() {
 /// `egress_refused` (`rule: "scheme"`) even when `accounts.enabled = false`
 /// (ADR 0089, #2365).
 ///
-/// Covers: story:4-6, error:egress_refused, operation:page.goto, setting:accounts.enabled
+/// Covers: `story:4-6`, `error:egress_refused`, `operation:page.goto`, `setting:accounts.enabled`
 #[test]
 fn an_exposed_daemon_refuses_a_file_url_even_with_accounts_disabled() {
     let env = TestEnv::new();
@@ -1399,7 +1395,7 @@ impl HostedBrowserHost {
 /// raw CDP `Page.navigate` with `cdp_command_refused` at the Browser host
 /// boundary, even from a local non-recipe SDK (ADR 0022, ADR 0089, #2365).
 ///
-/// Covers: story:4-6, error:egress_refused, error:cdp_command_refused, command:browser-host, operation:page.goto, operation:cdp_session.send
+/// Covers: `story:4-6`, `error:egress_refused`, `error:cdp_command_refused`, `command:browser-host`, `operation:page.goto`, `operation:cdp_session.send`
 #[test]
 fn a_hosted_browser_host_refuses_a_file_url_and_raw_cdp_file_navigation() {
     let host_env = TestEnv::new();
@@ -1664,7 +1660,7 @@ fn check_cdp_and_lend_file_access(
 /// navigations over both `page.new_cdp_session` and `page.lend`, while a local
 /// non-recipe SDK still loads `file:` (ADRs 0056, 0085, 0089, #2365).
 ///
-/// Covers: story:4-6, error:cdp_command_refused, operation:page.new_cdp_session, operation:cdp_session.send, operation:page.lend
+/// Covers: `story:4-6`, `error:cdp_command_refused`, `operation:page.new_cdp_session`, `operation:cdp_session.send`, `operation:page.lend`
 #[test]
 fn cloud_gateway_and_recipe_refuse_file_url_via_cdp_session_and_lend() {
     check_cdp_and_lend_file_access(
@@ -1855,7 +1851,7 @@ fn assert_model_cannot_use_programs_cdp_session_for_file(
 /// refuse `Page.navigateToHistoryEntry` and `Page.reload` targeting the `file:`
 /// entry while allowing `Page.reload` on the `http:` entry (ADRs 0085, 0089, #2365).
 ///
-/// Covers: story:4-6, error:cdp_command_refused, operation:page.new_cdp_session, operation:cdp_session.send, operation:page.lend
+/// Covers: `story:4-6`, `error:cdp_command_refused`, `operation:page.new_cdp_session`, `operation:cdp_session.send`, `operation:page.lend`
 #[test]
 fn cdp_session_and_lend_refuse_file_history_navigation_for_model_client() {
     let env = TestEnv::new();
@@ -1923,7 +1919,7 @@ fn cdp_session_and_lend_refuse_file_history_navigation_for_model_client() {
 /// document has: the next call finds the error page whole, never the page
 /// before it nor one the browser is still loading.
 ///
-/// Covers: story:4-5, error:egress_refused, operation:page.goto, operation:page.formats
+/// Covers: `story:4-5`, `error:egress_refused`, `operation:page.goto`, `operation:page.formats`
 #[test]
 fn a_refused_navigation_answers_once_the_browsers_error_page_for_it_loaded() {
     let env = TestEnv::new();
@@ -1959,7 +1955,7 @@ const SCRIPT: &str =
 /// form does and answers as it does: the driver tells it apart as the
 /// egress check does (the deep review's 563-4).
 ///
-/// Covers: story:4-5, operation:page.goto
+/// Covers: `story:4-5`, `operation:page.goto`
 #[rstest]
 #[case::plain(SCRIPT.to_owned())]
 #[case::a_tab_in_its_scheme(SCRIPT.replacen("java", "java\t", 1))]
@@ -1996,7 +1992,7 @@ fn a_javascript_url_runs_in_a_frame_the_policy_allows_and_opens_no_connection(
     );
 }
 
-/// Covers: story:4-5, error:egress_refused, operation:page.goto
+/// Covers: `story:4-5`, `error:egress_refused`, `operation:page.goto`
 #[test]
 fn a_javascript_url_in_a_frame_whose_origin_the_policy_refuses_does_not_run() {
     let env = TestEnv::new();
@@ -2241,7 +2237,7 @@ mod linux {
         }
     }
 
-    /// Covers: story:4-5, story:4-10, story:4-89, error:egress_refused, operation:page.goto
+    /// Covers: `story:4-5`, `story:4-10`, `story:4-89`, `error:egress_refused`, `operation:page.goto`
     #[test]
     fn every_rebinding_case_of_the_ssrf_table_is_refused_as_a_navigation_on_chromium() {
         let env = TestEnv::new();

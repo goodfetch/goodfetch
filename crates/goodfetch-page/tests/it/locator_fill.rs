@@ -3,10 +3,6 @@
 //! or a range, sets its value and fires `input` and `change`, as
 //! Playwright's does; a value the input does not take raises, against real
 //! Chrome for Testing and the Proving ground.
-#![expect(
-    clippy::doc_markdown,
-    reason = "Covers: lines carry underscored feature IDs read by xtask features"
-)]
 
 use goodfetch_recording_gate::RecordingGate;
 use rstest::rstest;
@@ -26,7 +22,7 @@ const FIELD: &str = "(kind) => {
     for (const type of ['input', 'change']) field.addEventListener(type, () => fired.push(type));
 }";
 
-/// Covers: operation:locator.fill
+/// Covers: `operation:locator.fill`
 #[rstest]
 #[case::date("date", "2026-10-24")]
 #[case::time("time", "13:45")]
@@ -67,7 +63,7 @@ fn fill_sets_the_value_of_an_input_a_person_picks(#[case] kind: &str, #[case] va
 
 /// A value a date input does not take raises `invalid_params`, and the
 /// input keeps its value.
-/// Covers: operation:locator.fill
+/// Covers: `operation:locator.fill`
 #[test]
 fn fill_raises_for_a_value_a_date_input_does_not_take() {
     let gate = RecordingGate::new();
@@ -159,7 +155,7 @@ fn stealth_settings(human_input: bool) -> Map<String, serde_json::Value> {
 /// human-like `fill` and `press_sequentially` emit paired `keydown`/`keyup`
 /// events and leave the requested value verbatim.
 ///
-/// Covers: setting:stealth.human_input, operation:locator.click, operation:locator.fill, operation:locator.press_sequentially
+/// Covers: `setting:stealth.human_input`, `operation:locator.click`, `operation:locator.fill`, `operation:locator.press_sequentially`
 #[test]
 fn stealth_human_input_offsets_clicks_falls_back_to_center_and_splits_typing() {
     let gate = RecordingGate::new();
@@ -238,7 +234,7 @@ fn stealth_human_input_offsets_clicks_falls_back_to_center_and_splits_typing() {
 /// With `stealth.human_input` off, direct clicks still land on the exact
 /// geometric center without human-like offset jitter.
 ///
-/// Covers: setting:stealth.human_input, operation:locator.click
+/// Covers: `setting:stealth.human_input`, `operation:locator.click`
 #[test]
 fn stealth_human_input_off_clicks_exact_center() {
     let gate = RecordingGate::new();

@@ -94,7 +94,7 @@ fn held(connection: &Connection) -> Held {
     (work_items, visited_are_the_work_items, admitted, keys)
 }
 
-/// Covers: story:6-236, operation:run.resume
+/// Covers: `story:6-236`, `operation:run.resume`
 #[rstest]
 #[case::process(CrashKind::Process)]
 #[case::power_cut(CrashKind::PowerCut)]
@@ -222,7 +222,7 @@ fn a_kill_between_an_attempts_staging_and_its_commit_leaves_the_frontier_consist
 /// recovers the leased work item on `run.resume` and records the redone attempt
 /// count in `report.redone.attempts` (issue 2347, ADR 0024).
 ///
-/// Covers: story:6-236, operation:run.resume
+/// Covers: `story:6-236`, `operation:run.resume`
 #[rstest]
 #[case::process(CrashKind::Process)]
 #[case::power_cut(CrashKind::PowerCut)]

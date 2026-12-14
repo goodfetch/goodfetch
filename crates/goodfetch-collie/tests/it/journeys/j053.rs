@@ -1,10 +1,6 @@
 //! J-053 (Golden scenario 04), "Log in once with a secret, save the identity,
-//! reuse it headless, and report an expired login as logged_out", on the
+//! reuse it headless, and report an expired login as `logged_out`", on the
 //! `sdk-rust` surface (ADRs 0006, 0015, 0056, 0063, 0075 and 0092; ticket #747).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 #![expect(
     clippy::disallowed_methods,
     reason = "Journey test fetches task metadata from Proving ground and inspects Saved identity files on disk"
@@ -168,7 +164,7 @@ fn engine_error_code(error: &Error) -> String {
     error.code().as_str().to_owned()
 }
 
-/// Covers: story:5-56, story:5-63, story:5-79, story:5-80, story:5-81, story:5-82, story:5-84, row:CO-13, row:SA-05, row:SA-11
+/// Covers: `story:5-56`, `story:5-63`, `story:5-79`, `story:5-80`, `story:5-81`, `story:5-82`, `story:5-84`, `row:CO-13`, `row:SA-05`, `row:SA-11`
 #[test]
 #[expect(
     clippy::too_many_lines,

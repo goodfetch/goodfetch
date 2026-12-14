@@ -11,10 +11,6 @@
     clippy::disallowed_types,
     reason = "a test opens its own WebSocket to the Daemon, outside the engine (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -243,7 +239,7 @@ fn jpeg_size(data: &Value) -> (u32, u32) {
 /// device pixels and filling it on one side; the browser started its
 /// screencast.
 ///
-/// Covers: story:12-38, story:12-144, setting:live_view.enabled, setting:live_view.tier
+/// Covers: `story:12-38`, `story:12-144`, `setting:live_view.enabled`, `setting:live_view.tier`
 #[test]
 fn a_viewer_gets_frames_sized_to_its_screen() {
     let env = TestEnv::new();
@@ -283,7 +279,7 @@ fn a_viewer_gets_frames_sized_to_its_screen() {
 /// many the page draws meanwhile; once it acknowledges, it gets the newest,
 /// its number past every frame it skipped.
 ///
-/// Covers: story:12-38
+/// Covers: `story:12-38`
 #[test]
 fn a_slow_viewer_gets_only_the_newest_frame() {
     let env = TestEnv::new();
@@ -317,7 +313,7 @@ fn a_slow_viewer_gets_only_the_newest_frame() {
 /// A second and a third viewer join the Session one watches already, and
 /// each gets the Session's frames.
 ///
-/// Covers: story:12-38
+/// Covers: `story:12-38`
 #[test]
 fn more_viewers_join_a_watched_session() {
     let env = TestEnv::new();
@@ -353,7 +349,7 @@ fn more_viewers_join_a_watched_session() {
 /// naming the setting, its value and its layer, as its channel's last
 /// message, while the viewers within it keep watching.
 ///
-/// Covers: story:12-38, setting:live_view.max_viewers, error:live_view_viewer_limit
+/// Covers: `story:12-38`, `setting:live_view.max_viewers`, `error:live_view_viewer_limit`
 #[test]
 fn the_viewer_past_the_limit_is_refused_naming_the_setting() {
     let env = TestEnv::new();
@@ -394,7 +390,7 @@ fn the_viewer_past_the_limit_is_refused_naming_the_setting() {
 /// With `live_view.enabled` off, the Daemon answers a Live view handshake
 /// `404`, a closed door, and its browser never starts a screencast.
 ///
-/// Covers: story:12-144, setting:live_view.enabled
+/// Covers: `story:12-144`, `setting:live_view.enabled`
 #[test]
 fn with_the_live_view_off_no_channel_opens_and_nothing_is_captured() {
     let env = TestEnv::new();
@@ -426,7 +422,7 @@ fn with_the_live_view_off_no_channel_opens_and_nothing_is_captured() {
 /// Off, it opens none, so a connection to that address is refused, and
 /// names none (the owner's decision of 2026-11-01, ADR 0049).
 ///
-/// Covers: story:12-144, setting:live_view.enabled
+/// Covers: `story:12-144`, `setting:live_view.enabled`
 #[rstest]
 #[case::on(true)]
 #[case::off(false)]
@@ -463,7 +459,7 @@ fn a_started_daemon_listens_for_live_view_channels_only_while_the_setting_is_on(
 /// ephemeral loopback ports for Live view rather than colliding on the
 /// default `daemon.address` port (`#4496`).
 ///
-/// Covers: story:12-144, setting:daemon.address, setting:live_view.enabled
+/// Covers: `story:12-144`, `setting:daemon.address`, `setting:live_view.enabled`
 #[test]
 fn concurrent_test_daemons_bind_distinct_ephemeral_live_view_ports() {
     let first = TestEnv::new();
@@ -515,7 +511,7 @@ fn free_loopback_address() -> SocketAddr {
 /// The Live view channel, read as the endpoint table's column: it passes
 /// every row, each refusal in the Audit log with its listener and reason.
 ///
-/// Covers: story:12-38
+/// Covers: `story:12-38`
 #[test]
 fn the_live_view_channel_passes_its_endpoint_table_rows() {
     let env = TestEnv::new();

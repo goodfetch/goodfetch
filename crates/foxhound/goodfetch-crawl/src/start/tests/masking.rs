@@ -2,10 +2,6 @@
 //! (spec #564): the details a handler's error carries, here holding the
 //! Run's key-encryption key, which `run_state.key_reference` names, are
 //! kept with `%run_state.key_reference%` in its place.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::ffi::OsString;
 
@@ -37,7 +33,7 @@ fn keyed(env: &TestEnv, key: &str) -> Dependencies {
     }
 }
 
-/// Covers: story:4-56, error:handler_failed
+/// Covers: `story:4-56`, `error:handler_failed`
 #[test]
 fn a_handlers_failure_is_kept_without_a_value_the_run_resolved() {
     let env = TestEnv::new();

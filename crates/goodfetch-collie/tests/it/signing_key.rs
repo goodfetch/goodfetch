@@ -16,10 +16,6 @@
     clippy::disallowed_types,
     reason = "the agent's origin stand-in listens outside the engine, as the user's own server would (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
@@ -97,9 +93,9 @@ fn checked(proving_ground: &ProvingGround) -> Vec<(String, Value, Value, Value)>
         .collect()
 }
 
-/// Covers: story:8-3, command:signing-key.create, command:signing-key.directory
-/// Covers: operation:signing_key.create, operation:signing_key.directory
-/// Covers: setting:identified.signing_key, setting:identified.signature_agent
+/// Covers: `story:8-3`, `command:signing-key.create`, `command:signing-key.directory`
+/// Covers: `operation:signing_key.create`, `operation:signing_key.directory`
+/// Covers: `setting:identified.signing_key`, `setting:identified.signature_agent`
 #[test]
 fn a_session_signing_with_a_created_key_verifies_against_its_exported_directory() {
     let env = TestEnv::new();
@@ -194,7 +190,7 @@ fn answered(env: &TestEnv, method: &str, params: &Value) -> Value {
     answer
 }
 
-/// Covers: operation:signing_key.create, operation:signing_key.directory
+/// Covers: `operation:signing_key.create`, `operation:signing_key.directory`
 #[test]
 fn a_reference_that_cannot_hold_or_give_a_key_is_refused_without_quoting_its_item() {
     let env = TestEnv::new();

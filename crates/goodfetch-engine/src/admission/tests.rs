@@ -7,10 +7,6 @@
     clippy::disallowed_methods,
     reason = "a pure rule's readings may start from any moment (ADR 0059)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -47,7 +43,7 @@ fn admitted(cap: &mut RateCap, start: Instant, offsets: &[Duration]) -> Vec<Dura
         .collect()
 }
 
-/// Covers: story:3-51
+/// Covers: `story:3-51`
 #[test]
 fn sixty_a_minute_admit_one_request_a_second() {
     let start = Instant::now();
@@ -64,7 +60,7 @@ fn sixty_a_minute_admit_one_request_a_second() {
     );
 }
 
-/// Covers: story:3-51
+/// Covers: `story:3-51`
 #[test]
 fn a_refused_request_learns_when_the_cap_admits_again() {
     let start = Instant::now();
@@ -76,7 +72,7 @@ fn a_refused_request_learns_when_the_cap_admits_again() {
     assert_eq!(refused, Err(Some(start + Duration::from_secs(15))));
 }
 
-/// Covers: story:3-51
+/// Covers: `story:3-51`
 #[test]
 fn a_cap_of_zero_admits_nothing() {
     let start = Instant::now();
@@ -89,7 +85,7 @@ proptest! {
     /// However requests arrive, no minute admits more than the cap, and a
     /// request offered once the cap is ready is admitted.
     ///
-    /// Covers: story:3-51
+    /// Covers: `story:3-51`
     #[test]
     fn no_minute_admits_more_than_the_cap(
         per_minute in 1_u64..=600,
@@ -235,7 +231,7 @@ fn on_the_runtime<T>(test: impl AsyncFnOnce(&TaskOwner) -> T) -> T {
 /// one that admits two has (ADR 0086); a key whose delay has not passed
 /// holds it until it has.
 ///
-/// Covers: story:3-63
+/// Covers: `story:3-63`
 #[rstest]
 #[case::one_at_a_time(Rule { cap: 1, delay: None }, "full")]
 #[case::two_at_a_time(Rule { cap: 2, delay: None }, "taken")]
@@ -257,7 +253,7 @@ fn a_second_copy_takes_a_permit_of_its_key_beside_its_first(
 /// at 60 a minute, a copy sent with its first waits a second for its turn,
 /// and goes once the second passed.
 ///
-/// Covers: story:3-63
+/// Covers: `story:3-63`
 #[test]
 fn a_second_copy_takes_its_share_of_the_rate_cap() {
     let rooms = on_the_runtime(async |owner| {
@@ -290,7 +286,7 @@ fn a_second_copy_takes_its_share_of_the_rate_cap() {
 /// The room a copy took goes back once it ended, so a key that admits two
 /// requests has room for another copy beside the first.
 ///
-/// Covers: story:3-63
+/// Covers: `story:3-63`
 #[test]
 fn a_second_copy_given_back_leaves_room_for_the_next() {
     let rooms = on_the_runtime(async |owner| {
@@ -424,7 +420,7 @@ impl Gate for OneKey {
 /// again, never as a key at its concurrency, so the Run's progress names
 /// the file, not `politeness.domain.concurrency`.
 ///
-/// Covers: story:3-63
+/// Covers: `story:3-63`
 #[test]
 fn a_key_the_politeness_file_refuses_is_held_for_the_refusal() {
     let held = on_the_runtime(async |owner| {
@@ -597,7 +593,7 @@ impl Gate for InOrder {
 /// ending holds the key for nothing, and once the moment passed its
 /// requests go (ADR 0118).
 ///
-/// Covers: story:3-160, setting:politeness.retry_after.max
+/// Covers: `story:3-160`, `setting:politeness.retry_after.max`
 #[test]
 fn a_key_its_run_refuses_ends_its_requests_unsent_until_the_moment_however_late() {
     let start = SystemTime::UNIX_EPOCH + Duration::from_hours(500_000);
@@ -661,7 +657,7 @@ fn a_key_its_run_refuses_ends_its_requests_unsent_until_the_moment_however_late(
 /// wakes it meanwhile: with `politeness.delegation: false`, one request at
 /// a time costs its take and its give back (ADR 0140's E6, #1899).
 ///
-/// Covers: story:3-63, setting:politeness.domain.concurrency
+/// Covers: `story:3-63`, `setting:politeness.domain.concurrency`
 #[test]
 fn a_run_whose_grant_fills_its_keys_concurrency_keeps_its_turn_and_asks_nothing_meanwhile() {
     let work = CountedWork::default();
@@ -736,7 +732,7 @@ fn a_run_whose_grant_fills_its_keys_concurrency_keeps_its_turn_and_asks_nothing_
 /// next request is admitted while the other's still waits (ADR 0053's
 /// turns, #1899).
 ///
-/// Covers: story:3-81, setting:politeness.domain.concurrency
+/// Covers: `story:3-81`, `setting:politeness.domain.concurrency`
 #[test]
 fn a_run_whose_own_request_fills_its_key_keeps_its_turn_ahead_of_a_later_waiter() {
     let admitted = on_the_runtime(async |owner| {
@@ -820,7 +816,7 @@ fn answered(answer: &PermitAnswer, now: Instant) -> String {
 /// granted; and its next request waits for the first, as a Permit held
 /// would make it.
 ///
-/// Covers: story:3-168, setting:politeness.domain.concurrency
+/// Covers: `story:3-168`, `setting:politeness.domain.concurrency`
 #[test]
 fn a_run_with_before_request_hooks_takes_each_permit_after_its_hooks() {
     let answers = on_the_runtime(async |owner| {

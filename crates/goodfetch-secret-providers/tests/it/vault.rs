@@ -426,7 +426,7 @@ const PASSWORD: &str = "vault:secret/shop/portal#password";
 /// held for the run and is in no output; another field of the secret
 /// resolves too, and a field or a secret the server does not hold is
 /// `missing`.
-/// Covers: story:4-50, setting:secret_providers.vault.address, setting:tls.trusted_cas
+/// Covers: `story:4-50`, `setting:secret_providers.vault.address`, `setting:tls.trusted_cas`
 #[rstest]
 #[case::vault(Server::Vault)]
 #[case::openbao(Server::OpenBao)]
@@ -471,7 +471,7 @@ fn a_planted_value_resolves_through_vault_and_is_found_in_no_output(#[case] serv
 /// default, and under an Operator policy that sets
 /// `egress.no_private_endpoints` it is refused before any request, the
 /// failure naming the setting and no value.
-/// Covers: story:4-50, setting:egress.no_private_endpoints
+/// Covers: `story:4-50`, `setting:egress.no_private_endpoints`
 #[rstest]
 #[case::by_default(false)]
 #[case::under_no_private_endpoints(true)]
@@ -521,7 +521,7 @@ fn a_vault_server_on_a_private_address_is_refused_only_under_no_private_endpoint
 /// `tls.accept_invalid_certs` lists its domain, for trust on first use or
 /// with `any`; its own `tls.trusted_cas` entry trusts the authority
 /// (positive control).
-/// Covers: story:4-50, setting:tls.accept_invalid_certs, setting:tls.trusted_cas
+/// Covers: `story:4-50`, `setting:tls.accept_invalid_certs`, `setting:tls.trusted_cas`
 #[rstest]
 #[case::listed_for_trust_on_first_use(Some(json!({ "accept_invalid_certs": { HOST: null } })))]
 #[case::listed_with_any(Some(json!({ "accept_invalid_certs": { HOST: "any" } })))]
@@ -562,7 +562,7 @@ fn an_invalid_certificate_is_refused_whatever_accept_invalid_certs_lists(
 /// A token the server refuses, or a sealed server, fails with
 /// `secret_unavailable`, `provider_failed`, the message naming the
 /// reference and the fix, never a value.
-/// Covers: story:4-50, error:secret_unavailable
+/// Covers: `story:4-50`, `error:secret_unavailable`
 #[rstest]
 #[case::a_refused_token(Some("another-token"), State::Unsealed, "VAULT_TOKEN")]
 #[case::a_sealed_server(Some(TOKEN), State::Sealed, "unseal")]
@@ -602,7 +602,7 @@ fn a_refused_token_or_a_sealed_server_fails_naming_it_and_no_value(
 /// `check_config` refuses an unset or malformed address, or no token, with
 /// a fix naming what to set, and the driver answers `not_configured`
 /// before any request.
-/// Covers: story:4-50, error:secret_unavailable, setting:secret_providers.vault.address
+/// Covers: `story:4-50`, `error:secret_unavailable`, `setting:secret_providers.vault.address`
 #[rstest]
 #[case::an_unset_address(None, Some(TOKEN), "secret_providers.vault.address")]
 #[case::plain_http_off_loopback(Some("http://vault.example.com:8200"), Some(TOKEN), "https:")]

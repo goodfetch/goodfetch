@@ -1,10 +1,6 @@
 //! The start of the major's pick on the machine (ADR 0098), from
 //! fabricated versions: the Products' own are `0.y` previews, which never
 //! raise a store's lowest minor.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -55,7 +51,7 @@ fn raise_the_run_index(home: &Home, version: &ProductVersion, lowest_minor: u16)
 /// install, which exits its Error code's row, not the plain failure of a
 /// Daemon that cannot be reached.
 ///
-/// Covers: story:3-144, error:format_version_unsupported
+/// Covers: `story:3-144`, `error:format_version_unsupported`
 #[test]
 fn a_start_with_no_executable_able_to_be_the_pick_fails_with_the_version_refusal() {
     let folder = tempfile::tempdir().unwrap();
@@ -122,7 +118,7 @@ fn installed(folder: &Path, product: Product, version: &str) -> (Identity, PathB
 /// Foxhound, from fabricated versions; the handover itself is
 /// `goodfetch-engine`'s locked-out Daemon tests'.
 ///
-/// Covers: story:3-144
+/// Covers: `story:3-144`
 #[rstest]
 #[case::unraised(None, (Product::Foxhound, "1.4.0"))]
 #[case::raised_past_foxhound(Some(5), (Product::Collie, "1.5.0"))]

@@ -1,7 +1,7 @@
 //! Run-state Plugin recording and resume refusal on changed third-party
 //! digests (ADRs 0002, 0033, 0099 and 0104; issue 1036).
 //!
-//! Covers: story:7-97, story:7-98, story:7-99, error:plugin_changed
+//! Covers: `story:7-97`, `story:7-98`, `story:7-99`, `error:plugin_changed`
 
 use std::path::Path;
 
@@ -153,7 +153,7 @@ fn read_acceptances(path: &Path) -> Vec<(i64, String, String, Option<String>)> {
 /// After a run, the run state lists each Plugin with its digest and each
 /// SDK handler as `sdk_handler`.
 ///
-/// Covers: story:7-97
+/// Covers: `story:7-97`
 #[test]
 fn run_state_records_plugins_with_digest_and_sdk_handlers_as_sdk_handler() {
     let env = TestEnv::new();
@@ -265,7 +265,7 @@ fn start_record_and_pause_two_plugins(env: &TestEnv) {
 /// Plugin's digest change does not refuse; and agent surfaces cannot pass
 /// `accept_plugin_change` (ADR 0099).
 ///
-/// Covers: story:7-98, error:plugin_changed
+/// Covers: `story:7-98`, `error:plugin_changed`
 #[test]
 fn resume_refuses_changed_third_party_plugin_until_accepted_and_allows_first_party_change() {
     let env = TestEnv::new();
@@ -369,7 +369,7 @@ fn resume_refuses_changed_third_party_plugin_until_accepted_and_allows_first_par
 /// multi-platform image index pin, even when the unpacked platform binary
 /// differs.
 ///
-/// Covers: story:7-99
+/// Covers: `story:7-99`
 #[test]
 fn checkpoint_resumes_on_another_os_with_the_same_multi_platform_index_pin() {
     let env_a = TestEnv::new();
@@ -470,7 +470,7 @@ fn run_epoch_of(home: &Path, run_id: &str) -> i64 {
 /// in both `details.key` and `details.fix`; overriding the key to a built-in
 /// avoids the handler refusal (ADR 0104).
 ///
-/// Covers: story:7-75, error:detach_unsupported
+/// Covers: `story:7-75`, `error:detach_unsupported`
 #[test]
 fn detached_start_using_sdk_handler_fails_with_detach_unsupported_naming_choosing_key() {
     let env = TestEnv::new();
@@ -572,7 +572,7 @@ fn detached_start_using_sdk_handler_fails_with_detach_unsupported_naming_choosin
 /// (epoch stays unchanged); registering that handler allows the Run to resume
 /// cleanly (ADR 0104).
 ///
-/// Covers: story:7-75, error:setting_invalid
+/// Covers: `story:7-75`, `error:setting_invalid`
 #[test]
 fn resume_without_recorded_sdk_handler_is_refused_before_work_and_resumes_when_registered() {
     let env = TestEnv::new();

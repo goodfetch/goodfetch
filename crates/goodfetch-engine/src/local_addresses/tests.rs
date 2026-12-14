@@ -2,10 +2,6 @@
     clippy::disallowed_types,
     reason = "the test host's interfaces change between Sessions behind a lock no loom test reaches"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -107,7 +103,7 @@ fn v6(text: &str) -> Option<Ipv6Addr> {
 
 /// Each Session binds one address per family for its life; the next one
 /// takes the next block.
-/// Covers: story:4-44, setting:egress.local_addresses
+/// Covers: `story:4-44`, `setting:egress.local_addresses`
 #[test]
 fn each_session_holds_one_address_of_each_family_listed() {
     let host = Table::holding(&["192.0.2.10", "198.51.100.10", "2001:db8:1::10"]);
@@ -132,7 +128,7 @@ fn each_session_holds_one_address_of_each_family_listed() {
     );
 }
 
-/// Covers: story:4-46, error:local_address_unavailable
+/// Covers: `story:4-46`, `error:local_address_unavailable`
 #[rstest]
 #[case::an_address_the_host_does_not_hold(
     json!(["192.0.2.10", "192.0.2.99"]),
@@ -169,7 +165,7 @@ fn a_value_that_yields_no_usable_address_refuses_the_run(
 
 /// A prefix covers the host's own addresses inside it where the host binds
 /// no other, and any of its addresses where it does.
-/// Covers: story:4-44, story:4-47
+/// Covers: `story:4-44`, `story:4-47`
 #[test]
 fn a_prefix_gives_the_hosts_addresses_inside_it_or_any_of_them_where_bindable() {
     let assigned = Table::holding(&["2001:db8:1:5::7", "2001:db8:2::1", "192.0.2.10"]);
@@ -218,7 +214,7 @@ fn a_prefix_gives_the_hosts_addresses_inside_it_or_any_of_them_where_bindable() 
 
 /// An interface's addresses are read when each Session starts, not when
 /// the Run did.
-/// Covers: story:4-44
+/// Covers: `story:4-44`
 #[test]
 fn an_interface_resolves_to_its_current_addresses_at_each_session_start() {
     let host = Table::default().with_interface("eth1", &["192.0.2.10", "fe80::1"]);
@@ -251,7 +247,7 @@ fn an_interface_resolves_to_its_current_addresses_at_each_session_start() {
 }
 
 /// The real loopback interface, read through the OS.
-/// Covers: story:4-44
+/// Covers: `story:4-44`
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn the_loopback_interface_resolves_to_its_addresses_through_the_os() {
@@ -319,7 +315,7 @@ proptest! {
     /// New Sessions take the blocks round-robin: any run of as many
     /// consecutive Sessions as there are blocks visits every block once,
     /// with the built-in block size and with a set one.
-    /// Covers: story:4-47, setting:egress.rotation_block.ipv4, setting:egress.rotation_block.ipv6
+    /// Covers: `story:4-47`, `setting:egress.rotation_block.ipv4`, `setting:egress.rotation_block.ipv6`
     #[test]
     fn new_sessions_spread_across_every_block_round_robin(
         (addresses, block) in addresses_and_block(),
@@ -340,7 +336,7 @@ proptest! {
     /// Any address of a bindable prefix: consecutive Sessions take distinct
     /// blocks of it, each address inside the prefix and never a block's
     /// own first address.
-    /// Covers: story:4-47, setting:egress.rotation_block.ipv6
+    /// Covers: `story:4-47`, `setting:egress.rotation_block.ipv6`
     #[test]
     fn sessions_on_a_bindable_prefix_take_its_blocks_in_turn(
         length in 16_u8..=64,
@@ -373,7 +369,7 @@ proptest! {
 /// A Session drawn by its ordinal takes what the rotation gave it in turn,
 /// so a Session reopened from run state keeps its addresses, whichever
 /// Sessions were drawn since.
-/// Covers: story:4-44
+/// Covers: `story:4-44`
 #[test]
 fn a_session_drawn_again_by_its_ordinal_keeps_its_addresses() {
     let host = Table::holding(&["192.0.2.10", "198.51.100.10", "203.0.113.10"]);

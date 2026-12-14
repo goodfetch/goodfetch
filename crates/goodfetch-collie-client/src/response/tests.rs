@@ -3,11 +3,7 @@
 //! document was decoded with, any other with its BOM, its `Content-Type`
 //! charset, Chrome's `<meta>` prescan for HTML or the XML declaration for
 //! an XML type, then UTF-8; `json()` decodes UTF-8 and ignores a BOM.
-//! Covers: story:11-85
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
+//! Covers: `story:11-85`
 
 use goodfetch_protocol::error_code::ErrorCode;
 use rstest::rstest;
@@ -136,7 +132,7 @@ fn json_ignores_a_leading_bom_and_decodes_utf_8_whatever_the_charset() {
     assert_eq!(parsed, json!({ "name": "café" }));
 }
 
-/// Covers: error:response_not_json
+/// Covers: `error:response_not_json`
 #[test]
 fn json_of_a_body_that_is_no_json_fails_with_response_not_json_naming_its_url() {
     let refused = json::<Value>(b"<html></html>", URL.to_owned()).unwrap_err();

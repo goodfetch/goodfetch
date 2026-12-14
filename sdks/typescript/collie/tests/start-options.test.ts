@@ -60,7 +60,6 @@ describe(
         );
         const env = scriptedEngineEnv(testEnv, "collie", scriptPath);
         const { logger, warned } = recordingLogger();
-        // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const collie = await Collie.connect({ env, logger });
         const resumed = await collie.start({
           runId: "nightly",
@@ -133,7 +132,6 @@ describe("A start's options on the Daemon of the same commit", { tags: ["hermeti
       tags: ["client_case/start-takes-every-option", "daemon", "story:11-50", "story:11-132"],
     },
     async ({ env, testEnv, clientCase }) => {
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       await using collie = await Collie.connect({ env, engine: "daemon" });
       const timed = await collie.start({ runId: "timed", timeout: 1 });
       const timedOut = await timed.report();

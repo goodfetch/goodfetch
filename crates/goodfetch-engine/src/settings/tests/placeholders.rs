@@ -1,9 +1,5 @@
 //! Who binds a Secret placeholder, and what a binding's `domains` take
 //! (ADR 0092, spec #564's issue 654).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::settings::SettingsLayer;
@@ -34,7 +30,7 @@ fn binding(bound: &Value) -> serde_json::Map<String, Value> {
 /// again at a Session, resolves to the nearest, placeholder by
 /// placeholder, so a placeholder only the connection binds stays bound;
 /// two Sessions of one Run each use their own reference.
-/// Covers: story:4-51, setting:secrets.placeholders
+/// Covers: `story:4-51`, `setting:secrets.placeholders`
 #[test]
 fn each_placeholder_resolves_to_its_nearest_binding() {
     let connection = binding(&json!({
@@ -78,7 +74,7 @@ fn each_placeholder_resolves_to_its_nearest_binding() {
 
 /// A binding in user configuration stays beneath a project's and a Run's
 /// that bind other placeholders, and yields to the one that binds its own.
-/// Covers: story:4-51, setting:secrets.placeholders
+/// Covers: `story:4-51`, `setting:secrets.placeholders`
 #[test]
 fn configuration_and_a_run_bind_placeholder_by_placeholder() {
     let mut layers = only(SettingsLayer::UserConfiguration, PLACEHOLDERS, &aws_key());
@@ -103,7 +99,7 @@ fn configuration_and_a_run_bind_placeholder_by_placeholder() {
 /// a model never sets one, nor `proxy.server` or the proxy's credentials,
 /// which send a reference's value to a destination they also name; the
 /// program's own code and configuration bind (positive controls).
-/// Covers: story:4-55, error:setting_locked, setting:secrets.placeholders, setting:proxy.server, setting:proxy.username, setting:proxy.password
+/// Covers: `story:4-55`, `error:setting_locked`, `setting:secrets.placeholders`, `setting:proxy.server`, `setting:proxy.username`, `setting:proxy.password`
 #[rstest]
 #[case::bound_by_the_programs_own_code(PLACEHOLDERS, aws_key(), SettingsLayer::Run, false, true)]
 #[case::bound_in_user_configuration(
@@ -156,7 +152,7 @@ fn a_recipe_and_a_model_never_send_a_secret_where_they_choose(
 /// A binding's `domains` lists registrable domains only: a host below one
 /// is refused with `setting_invalid` naming the registrable domain to
 /// write, and without `domains` too, from any layer.
-/// Covers: error:setting_invalid, setting:secrets.placeholders
+/// Covers: `error:setting_invalid`, `setting:secrets.placeholders`
 #[rstest]
 #[case::a_subdomain_from_the_run(SettingsLayer::Run, json!(["www.example.com"]), "`example.com`")]
 #[case::a_subdomain_from_user_configuration(SettingsLayer::UserConfiguration, json!(["www.example.com"]), "`example.com`")]

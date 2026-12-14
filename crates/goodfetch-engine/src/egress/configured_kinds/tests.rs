@@ -6,7 +6,7 @@ use super::{CONFIGURED_KINDS, ConfiguredKind, EgressClass};
 /// Each kind of configured destination has one row of the table, the one
 /// it is classed by: every one ADR 0017 and the spec list, the Clean-up
 /// rules' sources and a browser mirror.
-/// Covers: story:4-16, setting:browser.mirror
+/// Covers: `story:4-16`, `setting:browser.mirror`
 #[rstest]
 #[case::a_model_provider(ConfiguredKind::ModelProvider)]
 #[case::a_secret_provider(ConfiguredKind::SecretProvider)]
@@ -35,7 +35,7 @@ fn each_configured_kind_has_one_row_of_the_table(#[case] kind: ConfiguredKind) {
 /// A configured destination is an Operator-configured endpoint when
 /// configuration sets it, and a `cdp_url` a run gives is an address a page
 /// can reach (ADR 0056).
-/// Covers: story:4-16
+/// Covers: `story:4-16`
 #[rstest]
 #[case::otlp_from_the_operator_policy(
     ConfiguredKind::Otlp,

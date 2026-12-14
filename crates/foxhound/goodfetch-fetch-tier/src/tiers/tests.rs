@@ -3,7 +3,7 @@
 //! Sessions on it, and dropped as soon as the last open Session holding that
 //! source closes.
 //!
-//! Covers: story:4-108
+//! Covers: `story:4-108`
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -133,7 +133,7 @@ fn loopback_browser_run_tier(
 /// the Run's transport, and keeping per-Session cookies), while preserving
 /// the Run's browser `User-Agent` (ADR 0021; issue 2533).
 ///
-/// Covers: story:5-121, setting:browser.locale
+/// Covers: `story:5-121`, `setting:browser.locale`
 #[expect(
     clippy::disallowed_methods,
     reason = "tokio::test builds a test runtime for a local loopback HTTP fixture"
@@ -218,7 +218,7 @@ async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept
 /// into bodiless GET) and keeps staged hops out of `redirects()` until
 /// committed on admission or `Duplicate` (ADR 0118, ADR 0120; issue 1604).
 ///
-/// Covers: story:5-124, story:5-125
+/// Covers: `story:5-124`, `story:5-125`
 #[test]
 fn browser_chain_tracks_post_redirect_method_body_and_commits_hops_only_on_admission() {
     use bytes::Bytes;

@@ -47,7 +47,6 @@ describe(
           );
         });
         crawl.handle(page, () => {});
-        // oxlint-disable-next-line no-restricted-properties -- `Foxhound.connect` is the SDK's own factory (ADR 0078), not a browser's.
         const foxhound = await Foxhound.connect({ env, settings: served(provingGround) });
 
         const run = await foxhound.startCrawl(crawl, { seeds: [seed(url("/answers/"), index)] });

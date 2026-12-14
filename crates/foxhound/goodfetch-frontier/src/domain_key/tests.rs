@@ -1,13 +1,8 @@
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-
 use rstest::rstest;
 
 use super::DomainKeys;
 
-/// Covers: story:3-48
+/// Covers: `story:3-48`
 #[rstest]
 #[case::subdomains_of_one_site("https://www.shop.example.co.uk/a?b#c", "example.co.uk")]
 #[case::the_registrable_domain_itself("http://example.com", "example.com")]
@@ -26,7 +21,7 @@ fn a_domain_key_is_the_registrable_domain_under_the_public_suffix_list(
     assert_eq!(DomainKeys::default().key(url), key);
 }
 
-/// Covers: story:3-48, setting:crawl.domain_keys
+/// Covers: `story:3-48`, `setting:crawl.domain_keys`
 #[rstest]
 #[case::a_host_under_an_override("https://alice.github.io/a", "github")]
 #[case::the_overridden_name_itself("https://github.io/", "github")]

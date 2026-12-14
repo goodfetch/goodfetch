@@ -11,10 +11,6 @@
 //! - A Foxhound event in a Collie engine's channel list loads in configuration
 //!   and fails `not_in_product` when used.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the Journey test binds local loopback HTTP receivers and uses real-time Tokio"
 )]
@@ -577,7 +573,7 @@ async fn step_collie_not_in_product(home: &Path) -> (bool, ErrorCode) {
 /// token expires (`sink_auth_expired`), when Records change against a Baseline
 /// (`records_changed`), and when a Foxhound event is used on a Collie engine.
 ///
-/// Covers: story:11-1142, setting:notifications.channels, error:not_in_product
+/// Covers: `story:11-1142`, `setting:notifications.channels`, `error:not_in_product`
 #[test]
 #[expect(
     clippy::too_many_lines,

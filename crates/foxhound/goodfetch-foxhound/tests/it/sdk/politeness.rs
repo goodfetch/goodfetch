@@ -8,10 +8,6 @@
 //! `fetch.tier_race` are refused at the default concurrency of 1 naming
 //! `politeness.domain.concurrency`.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_types,
     reason = "integration tests track concurrent handlers outside loom"
 )]
@@ -38,7 +34,7 @@ const SEED: u64 = 1499;
 /// Foxhound's executable, used to inspect the Audit log after a linked run.
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
-/// Covers: story:4-117, story:6-239, story:3-80, story:3-81, setting:politeness.domain.concurrency, setting:politeness.domain.delay, setting:site_preferences.respect_robots_txt
+/// Covers: `story:4-117`, `story:6-239`, `story:3-80`, `story:3-81`, `setting:politeness.domain.concurrency`, `setting:politeness.domain.delay`, `setting:site_preferences.respect_robots_txt`
 #[test]
 fn default_politeness_obeys_robots_txt_keeps_one_in_flight_and_spaces_starts_by_one_second() {
     let env = TestEnv::new();
@@ -136,7 +132,7 @@ fn default_politeness_obeys_robots_txt_keeps_one_in_flight_and_spaces_starts_by_
     });
 }
 
-/// Covers: story:4-117, setting:politeness.domain.concurrency, setting:politeness.domain.delay, setting:politeness.backoff.enabled, setting:politeness.backoff.initial, setting:politeness.backoff.max, setting:site_preferences.respect_robots_txt, setting:site_preferences.robots_txt_user_agent, error:setting_unknown
+/// Covers: `story:4-117`, `setting:politeness.domain.concurrency`, `setting:politeness.domain.delay`, `setting:politeness.backoff.enabled`, `setting:politeness.backoff.initial`, `setting:politeness.backoff.max`, `setting:site_preferences.respect_robots_txt`, `setting:site_preferences.robots_txt_user_agent`, `error:setting_unknown`
 #[test]
 fn pressed_harder_values_appear_in_weakened_and_explain_settings_and_env_is_refused() {
     let env = TestEnv::new();
@@ -232,7 +228,7 @@ fn pressed_harder_values_appear_in_weakened_and_explain_settings_and_env_is_refu
     });
 }
 
-/// Covers: story:3-63, story:6-263, setting:politeness.degraded_max, setting:fetch.tier_race, setting:fetch.hedge.enabled, error:setting_not_applicable
+/// Covers: `story:3-63`, `story:6-263`, `setting:politeness.degraded_max`, `setting:fetch.tier_race`, `setting:fetch.hedge.enabled`, `error:setting_not_applicable`
 #[test]
 fn degraded_max_is_refused_in_settings_yet_explained_and_hedges_and_tier_race_refused_at_default_concurrency()
  {

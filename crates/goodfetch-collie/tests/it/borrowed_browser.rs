@@ -18,10 +18,6 @@
 //! A `cdp_url`'s own address is judged before any connection, which a
 //! stand-in listener's count of accepted connections shows.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
     reason = "the tests start their own browser, read its port and the Run trace, and run their stand-ins on their own threads, never an async worker; its SQL statements are its own, on no Shared path (ADR 0140)"
@@ -414,7 +410,7 @@ fn provenance(env: &TestEnv, run_id: &str) -> Vec<Value> {
 /// Provenance records that interception alone holds it, and the rebinding
 /// gap.
 ///
-/// Covers: story:4-14, error:egress_refused, operation:run.new_session
+/// Covers: `story:4-14`, `error:egress_refused`, `operation:run.new_session`
 #[test]
 fn a_borrowed_browser_is_refused_a_private_address_at_interception_and_provenance_names_the_gap() {
     let env = TestEnv::new();
@@ -490,7 +486,7 @@ fn a_borrowed_browser_is_refused_a_private_address_at_interception_and_provenanc
 /// Chromium sends each CDP message as one WebSocket frame, and the
 /// connection takes one as long as the debugging pipe's (finding 563-3).
 ///
-/// Covers: operation:page.request
+/// Covers: `operation:page.request`
 #[test]
 fn a_body_past_sixteen_mebibytes_reads_on_a_borrowed_browser_and_the_session_goes_on() {
     let env = TestEnv::new();
@@ -537,7 +533,7 @@ fn project_source(url: &str) -> Value {
 /// project configuration from the program's own code opens its default
 /// Session on the browser there (positive control).
 ///
-/// Covers: story:4-15, error:cdp_url_not_allowed, operation:run.new_page
+/// Covers: `story:4-15`, `error:cdp_url_not_allowed`, `operation:run.new_page`
 #[test]
 fn a_loopback_cdp_url_in_a_models_project_configuration_is_refused() {
     let env = TestEnv::new();
@@ -596,7 +592,7 @@ fn a_loopback_cdp_url_in_a_models_project_configuration_is_refused() {
 /// network, is refused with `cdp_url_not_allowed` before any connection:
 /// the stand-in at that address accepts none.
 ///
-/// Covers: story:4-15, error:cdp_url_not_allowed, operation:run.new_session
+/// Covers: `story:4-15`, `error:cdp_url_not_allowed`, `operation:run.new_session`
 #[test]
 fn a_loopback_cdp_url_opens_for_the_programs_own_code_alone() {
     let env = TestEnv::new();
@@ -667,7 +663,7 @@ fn launched_by_the_engine(env: &TestEnv) -> usize {
 /// a Borrowed browser on that browser again: its next page opens there,
 /// and the engine launches no browser of its own in its place.
 ///
-/// Covers: story:5-60, operation:run.resume, operation:session.new_page
+/// Covers: `story:5-60`, `operation:run.resume`, `operation:session.new_page`
 #[cfg(unix)]
 #[test]
 fn a_resumed_run_reopens_a_borrowed_session_on_its_browser() {
@@ -716,7 +712,7 @@ fn data_keys(env: &TestEnv, run_id: &str) -> u32 {
 /// engine was killed. The Run made one data key for it. That a resumed Run
 /// opens it again is `a_resumed_run_reopens_a_borrowed_session_on_its_browser`.
 ///
-/// Covers: story:4-64
+/// Covers: `story:4-64`
 #[cfg(unix)]
 #[test]
 fn a_borrowed_sessions_cdp_url_is_sealed_in_run_state() {
@@ -762,7 +758,7 @@ fn a_borrowed_sessions_cdp_url_is_sealed_in_run_state() {
 /// A Run whose Sessions borrow no browser writes no secret column, so it
 /// makes no data key.
 ///
-/// Covers: story:4-64
+/// Covers: `story:4-64`
 #[test]
 fn a_run_with_no_borrowed_session_makes_no_data_key() {
     let env = TestEnv::new();
@@ -790,7 +786,7 @@ fn a_run_with_no_borrowed_session_makes_no_data_key() {
 /// reads as a quit (spec #594's decision 11), so the Session, which held
 /// no page, ends, and its new page raises `closed`.
 ///
-/// Covers: error:closed, operation:session.new_page
+/// Covers: `error:closed`, `operation:session.new_page`
 #[test]
 fn a_call_on_a_borrowed_browser_that_went_answers_without_waiting_for_its_exit() {
     let env = TestEnv::new();
@@ -819,7 +815,7 @@ fn a_call_on_a_borrowed_browser_that_went_answers_without_waiting_for_its_exit()
 /// `call_cancelled` naming the browser, the Session ends, so its new page
 /// raises `closed`, and Usage counts no page crash.
 ///
-/// Covers: story:5-28, error:call_cancelled, operation:session.new_page
+/// Covers: `story:5-28`, `error:call_cancelled`, `operation:session.new_page`
 #[test]
 fn a_borrowed_browser_that_went_under_a_call_cancels_it_naming_the_browser() {
     let env = TestEnv::new();
@@ -873,7 +869,7 @@ fn operator_policy(env: &TestEnv, url: &str, no_private: bool) {
 /// on loopback it opens the Run's default Session even for a Client acting
 /// for a model, whose page reaches a public name.
 ///
-/// Covers: story:4-15, story:4-16, operation:run.new_page
+/// Covers: `story:4-15`, `story:4-16`, `operation:run.new_page`
 #[test]
 fn a_cdp_url_in_operator_policy_opens_on_a_private_address() {
     let env = TestEnv::new();
@@ -896,7 +892,7 @@ fn a_cdp_url_in_operator_policy_opens_on_a_private_address() {
 /// same `cdp_url` on loopback is refused with `cdp_url_not_allowed` naming
 /// the setting, before any connection.
 ///
-/// Covers: story:4-15, error:cdp_url_not_allowed, setting:egress.no_private_endpoints
+/// Covers: `story:4-15`, `error:cdp_url_not_allowed`, `setting:egress.no_private_endpoints`
 #[test]
 fn a_cdp_url_in_operator_policy_is_refused_a_private_address_under_no_private_endpoints() {
     let env = TestEnv::new();
@@ -944,7 +940,7 @@ const UNRESOLVED: &str = "intranet.invalid";
 /// address, set in the Operator policy, where it is an Operator-configured
 /// endpoint.
 ///
-/// Covers: story:4-14, error:egress_refused, setting:network.resolve
+/// Covers: `story:4-14`, `error:egress_refused`, `setting:network.resolve`
 #[test]
 fn a_name_the_engine_cannot_resolve_is_refused_on_a_borrowed_browser_not_on_loopback() {
     let env = TestEnv::new();
@@ -1009,7 +1005,7 @@ fn a_name_the_engine_cannot_resolve_is_refused_on_a_borrowed_browser_not_on_loop
 /// engine launches takes the address and reaches its site (positive
 /// control).
 ///
-/// Covers: story:4-48, error:local_address_unavailable, setting:egress.local_addresses, operation:run.new_session
+/// Covers: `story:4-48`, `error:local_address_unavailable`, `setting:egress.local_addresses`, `operation:run.new_session`
 #[test]
 fn a_local_address_is_refused_on_a_borrowed_and_a_third_party_cdp_browser() {
     let env = TestEnv::new();
@@ -1072,7 +1068,7 @@ fn a_local_address_is_refused_on_a_borrowed_and_a_third_party_cdp_browser() {
 /// setting; without an exception the Borrowed browser opens and loads pages
 /// normally.
 ///
-/// Covers: story:4-42, error:certificate_exception_unsupported, setting:tls.accept_invalid_certs, setting:tls.trusted_cas, operation:run.new_session, operation:run.borrow
+/// Covers: `story:4-42`, `error:certificate_exception_unsupported`, `setting:tls.accept_invalid_certs`, `setting:tls.trusted_cas`, `operation:run.new_session`, `operation:run.borrow`
 #[test]
 fn a_certificate_exception_is_refused_on_a_borrowed_and_a_third_party_cdp_browser() {
     let env = TestEnv::new();
@@ -1287,7 +1283,7 @@ impl BorrowedTableRun {
 /// in for its target. One Run, and its Borrowed Session and page, per
 /// mapping its cases share. Positive control: the site's public name goes through.
 ///
-/// Covers: story:4-14, story:4-89, error:egress_refused
+/// Covers: `story:4-14`, `story:4-89`, `error:egress_refused`
 #[test]
 fn every_borrowed_browser_case_of_the_ssrf_table_is_refused_at_interception() {
     let env = TestEnv::new();
@@ -1370,7 +1366,7 @@ fn every_borrowed_browser_case_of_the_ssrf_table_is_refused_at_interception() {
 /// `timeout.navigation` for a `load` a restored page never fires
 /// (ADR 0121; pitfall B21).
 ///
-/// Covers: story:5-24, operation:page.go_back
+/// Covers: `story:5-24`, `operation:page.go_back`
 #[test]
 fn going_back_on_a_borrowed_browser_answers_a_page_its_cache_restored() {
     let env = TestEnv::new();
@@ -1414,7 +1410,7 @@ fn going_back_on_a_borrowed_browser_answers_a_page_its_cache_restored() {
 /// sign and the password-field sign without needing a prior password fill
 /// (ADR 0006, ticket #2447).
 ///
-/// Covers: story:5-79, error:logged_out, operation:page.goto
+/// Covers: `story:5-79`, `error:logged_out`, `operation:page.goto`
 #[test]
 fn a_borrowed_browsers_built_in_detector_raises_on_redirect_and_password_field() {
     let env = TestEnv::new();
@@ -1589,7 +1585,7 @@ fn at(target: &Value, path: &str) -> bool {
 /// person's script runs in their tab's own page, in the context the browser
 /// names once the tab's navigation is in.
 ///
-/// Covers: story:4-14, operation:run.new_session, operation:session.new_page
+/// Covers: `story:4-14`, `operation:run.new_session`, `operation:session.new_page`
 #[test]
 fn a_borrowed_browser_lets_go_of_the_persons_own_tabs() {
     let env = TestEnv::new();
@@ -1685,7 +1681,7 @@ fn a_borrowed_browser_lets_go_of_the_persons_own_tabs() {
 /// private address never reaches the site, where the browser, which
 /// resolves it to loopback, would send it.
 ///
-/// Covers: story:4-14, story:5-55, operation:locator.click, operation:session.pages
+/// Covers: `story:4-14`, `story:5-55`, `operation:locator.click`, `operation:session.pages`
 #[test]
 fn a_popup_whose_opener_went_never_runs_outside_the_interception() {
     let env = TestEnv::new();
@@ -1807,7 +1803,7 @@ fn hop_host(redirect: &Redirect) -> Option<String> {
 /// in, so its refusal is the page's next call's. Positive control: a hop to
 /// the site's public name goes through.
 ///
-/// Covers: story:4-5, story:4-14, error:egress_refused
+/// Covers: `story:4-5`, `story:4-14`, `error:egress_refused`
 #[test]
 fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_a_borrowed_browser() {
     let env = TestEnv::new();
@@ -1905,7 +1901,7 @@ fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_a_borrowed_bro
 /// warning noting that the JavaScript property is absent (ADR 0048,
 /// issue 758).
 ///
-/// Covers: story:5-103, setting:consent.gpc
+/// Covers: `story:5-103`, `setting:consent.gpc`
 #[test]
 fn borrowed_browser_gpc_on_sends_sec_gpc_header_without_js_property_and_warns() {
     let env = TestEnv::new();
@@ -2051,7 +2047,7 @@ fn start_silent_listener() -> (u16, Arc<Mutex<Vec<TcpStream>>>) {
 
 /// Reads the first `page` target's WebSocket URL from a local Chromium's
 /// `GET /json/list` endpoint (stopping at `Content-Length` because Chromium
-/// keeps HTTP/1.1 DevTools sockets open).
+/// keeps HTTP/1.1 `DevTools` sockets open).
 fn first_page_target_ws_url(chrome_port: u16) -> String {
     let mut stream = TcpStream::connect(("127.0.0.1", chrome_port)).unwrap();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -2213,7 +2209,7 @@ fn start_single_slot_cdp_proxy(chrome_cdp_url: &str) -> (u16, Arc<AtomicUsize>) 
 /// `run.new_session` and the first `run.new_page()`, never `connect()` or
 /// `run.start`.
 ///
-/// Covers: story:5-71, error:cdp_url_unreachable, error:cdp_url_not_browser, error:cdp_url_unauthorized, error:cdp_url_not_allowed, error:deadline_exceeded, error:secret_unavailable, operation:run.new_session, operation:run.new_page
+/// Covers: `story:5-71`, `error:cdp_url_unreachable`, `error:cdp_url_not_browser`, `error:cdp_url_unauthorized`, `error:cdp_url_not_allowed`, `error:deadline_exceeded`, `error:secret_unavailable`, `operation:run.new_session`, `operation:run.new_page`
 #[expect(
     clippy::too_many_lines,
     reason = "single Chromium fixture exercises every ADR 0115 probe error code and call-timing invariant together"
@@ -2473,7 +2469,7 @@ fn cdp_url_probe_error_codes_and_call_timing() {
 /// 0076, 0115; model/recipe `exclusive: true` rules are unit-tested on
 /// `cdp_url_is_exclusive`).
 ///
-/// Covers: story:5-71, operation:run.new_session, operation:locator.fill, error:secret_input_refused
+/// Covers: `story:5-71`, `operation:run.new_session`, `operation:locator.fill`, `error:secret_input_refused`
 #[expect(
     clippy::too_many_lines,
     reason = "single Chromium fixture checks HTTP discovery, guarded fill, shared secret refusal, exclusive secret typing, and model loopback refusal together"
@@ -2656,7 +2652,7 @@ fn cdp_url_http_discovery_guard_and_exclusive_secret_rules() {
 /// waits for a slot until the first Run closes its Session (ADRs 0040, 0053,
 /// 0076, 0088; #743). Uses a local 1-slot stand-in proxy over local Chromium.
 ///
-/// Covers: story:5-71, error:cdp_url_unreachable, operation:run.new_session, operation:session.close
+/// Covers: `story:5-71`, `error:cdp_url_unreachable`, `operation:run.new_session`, `operation:session.close`
 #[test]
 fn cdp_url_provider_refusal_lowers_learned_ceiling_and_second_run_waits() {
     let env = TestEnv::new();
@@ -2758,7 +2754,7 @@ fn cdp_url_provider_refusal_lowers_learned_ceiling_and_second_run_waits() {
 /// `browser_borrowed` until Run 1 finishes, after which Run 2 succeeds
 /// (ADR 0056; #743).
 ///
-/// Covers: story:5-71, error:browser_borrowed, operation:run.new_session
+/// Covers: `story:5-71`, `error:browser_borrowed`, `operation:run.new_session`
 #[test]
 fn second_run_borrowing_same_http_cdp_url_or_mixed_http_and_ws_raises_browser_borrowed() {
     let env = TestEnv::new();
@@ -2814,7 +2810,7 @@ fn second_run_borrowing_same_http_cdp_url_or_mixed_http_and_ws_raises_browser_bo
 /// (`Target.getBrowserContexts` refused -> `cdp_url_not_browser`), the engine
 /// closes the client WebSocket immediately rather than leaking it until Run end.
 ///
-/// Covers: story:5-71, error:cdp_url_not_browser, operation:run.new_session
+/// Covers: `story:5-71`, `error:cdp_url_not_browser`, `operation:run.new_session`
 #[test]
 fn cdp_url_failed_post_upgrade_verification_closes_websocket_immediately() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2877,7 +2873,7 @@ fn cdp_url_failed_post_upgrade_verification_closes_websocket_immediately() {
 /// to a different host/port, and `https://`/`wss://` against a plain-TCP
 /// listener returns `cdp_url_unreachable` with `failure: "tls_failed"`.
 ///
-/// Covers: story:5-71, error:cdp_url_not_browser, error:cdp_url_unreachable
+/// Covers: `story:5-71`, `error:cdp_url_not_browser`, `error:cdp_url_unreachable`
 #[test]
 fn cdp_url_cross_origin_secret_header_refusal_and_tls_failed() {
     // Host 2: target that must NEVER receive a connection or Secret canary.

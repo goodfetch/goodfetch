@@ -2,10 +2,6 @@
 //! have forwarded itself, by the URL's scheme, the proxy's kind and
 //! `proxy.bypass`, so a site's own `Proxy-Status` over a tunnel or a SOCKS
 //! proxy stays the site's.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::page::proxy::{PROXY_PASSWORD, PROXY_USERNAME, ProxyServer};
 use rstest::rstest;
@@ -43,7 +39,7 @@ fn proxy(server: &str, bypass: Option<&str>) -> SessionProxy {
 /// The proxy's own refusal, as a forward proxy writes it.
 const ITS_OWN: &str = "squid; error=http_request_denied";
 
-/// Covers: story:5-88, story:5-90, error:proxy_unavailable
+/// Covers: `story:5-88`, `story:5-90`, `error:proxy_unavailable`
 #[rstest]
 #[case::a_plain_url_it_forwarded(
     "http://fwd:3128",
@@ -88,7 +84,7 @@ fn only_a_response_the_proxy_forwarded_can_be_its_own(
 /// the proxy's only when the relay recorded that it answered the latest
 /// connection itself (finding 577-1): a site's own field naming the relay,
 /// with the relay having reached the proxy, stays the site's.
-/// Covers: story:5-88, error:proxy_unavailable
+/// Covers: `story:5-88`, `error:proxy_unavailable`
 #[rstest]
 #[case::the_relay_answered(crate::egress_relay::serve::Met::Unreachable, Party::Proxy)]
 #[case::the_proxy_refused_the_tunnel(crate::egress_relay::serve::Met::Refused, Party::Proxy)]
@@ -116,7 +112,7 @@ fn a_socks5_response_the_relay_wrote_belongs_to_the_proxy(
 /// a proxy that was down, and the second's failure `proxy_auth_failed`;
 /// the third's are the site's.
 ///
-/// Covers: story:5-88, error:proxy_unavailable, error:proxy_auth_failed
+/// Covers: `story:5-88`, `error:proxy_unavailable`, `error:proxy_auth_failed`
 #[test]
 fn each_concurrent_connection_is_classified_by_its_own_outcome() {
     use crate::egress_relay::serve::Met;
@@ -153,7 +149,7 @@ fn each_concurrent_connection_is_classified_by_its_own_outcome() {
     );
 }
 
-/// Covers: story:5-90, setting:proxy.bypass
+/// Covers: `story:5-90`, `setting:proxy.bypass`
 #[test]
 fn a_bypassed_host_goes_around_the_proxy() {
     let proxy = proxy("http://fwd:3128", Some("intranet.example"));
@@ -170,7 +166,7 @@ fn a_bypassed_host_goes_around_the_proxy() {
 /// The browser is handed each rule of `proxy.bypass` the engine reads, a
 /// list split on semicolons included, so the two agree on what goes
 /// around the proxy.
-/// Covers: story:5-90, setting:proxy.bypass
+/// Covers: `story:5-90`, `setting:proxy.bypass`
 #[test]
 fn the_browser_takes_each_bypass_rule_the_engine_reads() {
     let proxy = proxy("http://fwd:3128", Some("a.example; .b.example, c.example"));
@@ -181,7 +177,7 @@ fn the_browser_takes_each_bypass_rule_the_engine_reads() {
     );
 }
 
-/// Covers: story:5-90
+/// Covers: `story:5-90`
 #[test]
 fn a_tunnel_refused_is_a_refusal_of_a_proxy_without_a_relay() {
     let proxy = proxy("http://fwd:3128", None);
@@ -195,7 +191,7 @@ fn a_tunnel_refused_is_a_refusal_of_a_proxy_without_a_relay() {
     ));
 }
 
-/// Covers: story:5-88, setting:proxy.username, setting:proxy.password, error:setting_invalid
+/// Covers: `story:5-88`, `setting:proxy.username`, `setting:proxy.password`, `error:setting_invalid`
 #[rstest]
 #[case::both_fit(255, 255, None)]
 #[case::a_long_username(256, 8, Some(PROXY_USERNAME.name))]
@@ -213,7 +209,7 @@ fn credentials_longer_than_socks5_carries_name_their_setting(
     );
 }
 
-/// Covers: story:5-88, error:proxy_relay_unavailable
+/// Covers: `story:5-88`, `error:proxy_relay_unavailable`
 #[test]
 fn a_relay_that_cannot_open_raises_the_engines_own_code_never_the_proxy_code() {
     let server = ProxyServer::parse("socks5://exit.example:1080").unwrap();
@@ -287,7 +283,7 @@ fn opened_with(
 /// relayed or not, while with the switch off a proxy the browser reaches
 /// itself is left to its connection.
 ///
-/// Covers: story:4-16, setting:egress.no_private_endpoints, error:egress_refused, error:proxy_unavailable
+/// Covers: `story:4-16`, `setting:egress.no_private_endpoints`, `error:egress_refused`, `error:proxy_unavailable`
 #[rstest]
 #[case::a_rebinding_answer(
     true,
@@ -396,7 +392,7 @@ fn session_proxy_case(case: &SsrfCase, refusing: bool) -> Outcome {
 /// at the open after its answer changed, while the positive control, a
 /// proxy on loopback with the switch off, is given its address.
 ///
-/// Covers: story:4-16, story:4-89, error:egress_refused, setting:egress.no_private_endpoints
+/// Covers: `story:4-16`, `story:4-89`, `error:egress_refused`, `setting:egress.no_private_endpoints`
 #[test]
 fn every_operator_endpoint_case_of_the_ssrf_table_is_refused_at_the_sessions_open() {
     let runner = Runner::committed(
@@ -451,7 +447,7 @@ fn every_operator_endpoint_case_of_the_ssrf_table_is_refused_at_the_sessions_ope
 /// it with `setting_invalid` on `bright_data`, `apify` and `list` (spec #4615,
 /// ticket #4626).
 ///
-/// Covers: setting:proxy.providers, error:setting_invalid
+/// Covers: `setting:proxy.providers`, `error:setting_invalid`
 #[rstest]
 #[case::oxylabs("oxylabs", true)]
 #[case::bright_data("bright_data", false)]
@@ -522,7 +518,7 @@ fn configured_driver_refuses_sticky_ip_lock_on_unsupported_providers(
 /// unknown-scheme URL into either the returned `CallError` message or its
 /// `ProxyHandlerFailedDetails.exception_message` (spec #4615, ticket #4625).
 ///
-/// Covers: setting:proxy.server
+/// Covers: `setting:proxy.server`
 #[rstest]
 #[case::unknown_tls_scheme("tls://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
 #[case::unknown_ftp_scheme("ftp://alice:SUPER_SECRET_CANARY@proxy.example:8443")]
@@ -569,7 +565,7 @@ fn parse_sdk_proxy_server_never_leaks_embedded_credentials(#[case] raw: &str) {
 /// `https://` chains inside TLS (`tls = true`) as HTTP upstream, `http://`
 /// chains in plain HTTP, and `socks5://` / `socks5h://` chain as SOCKS5.
 ///
-/// Covers: story:4-10, story:4-45
+/// Covers: `story:4-10`, `story:4-45`
 #[rstest]
 #[case::http("http://fwd.example:3128", "fwd.example", 3128, false, false)]
 #[case::https("https://fwd.example:8443", "fwd.example", 8443, true, false)]

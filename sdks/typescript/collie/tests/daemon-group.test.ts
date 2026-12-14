@@ -68,7 +68,6 @@ describe("Daemon groups from the client (ADR 0055)", { tags: ["hermetic"] }, () 
       );
       const a = await startScriptedDaemon(testEnv, processes, scriptA, "websocket");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({
         env: testEnv.env,
         engine: { url: `ws://${a.address}`, token: TOKEN },
@@ -161,7 +160,6 @@ describe("Daemon groups from the client (ADR 0055)", { tags: ["hermetic"] }, () 
       );
       const a = await startScriptedDaemon(testEnv, processes, scriptA, "websocket");
 
-      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
       const collie = await Collie.connect({
         env: testEnv.env,
         engine: { url: `ws://${a.address}`, token: TOKEN },

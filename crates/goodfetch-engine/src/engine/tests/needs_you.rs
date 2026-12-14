@@ -9,10 +9,6 @@
 //! `events.resync`. A Run a Limit stopped is listed, offering a person's
 //! `usage.raise` (and `run.resume` for a Recipe's Run), until a person
 //! raises the Limit from the Kennel (ADRs 0031 and 0041).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -159,7 +155,7 @@ pub(super) fn listed(result: &Value) -> Vec<Value> {
 /// off the list, and the Run's resume takes it off too, each with a change
 /// that says it is resolved.
 ///
-/// Covers: story:12-25, story:12-32, operation:needs_you.list, event:needs_you.changed, event:events.resync
+/// Covers: `story:12-25`, `story:12-32`, `operation:needs_you.list`, `event:needs_you.changed`, `event:events.resync`
 #[test]
 fn the_storage_entries_appear_with_their_folder_and_leave_once_resolved() {
     let env = TestEnv::new();
@@ -270,7 +266,7 @@ fn the_storage_entries_appear_with_their_folder_and_leave_once_resolved() {
 /// a change that says so, while the filesystem's level, which only freeing
 /// space resolves, is not dismissed.
 ///
-/// Covers: story:12-32, operation:needs_you.dismiss
+/// Covers: `story:12-32`, `operation:needs_you.dismiss`
 #[test]
 fn a_person_dismisses_a_stopped_run_but_not_a_storage_level() {
     let env = TestEnv::new();
@@ -404,7 +400,7 @@ fn stopped_by_limit_then_raised(tags: Value) -> (Vec<Value>, Vec<Value>, Vec<Val
 /// needs, offering the person's `usage.raise`; once a person raises the
 /// Limit it leaves the list, resolved, to wait for its script.
 ///
-/// Covers: story:12-100, story:12-32, operation:usage.raise
+/// Covers: `story:12-100`, `story:12-32`, `operation:usage.raise`
 #[test]
 fn a_run_stopped_by_a_limit_is_listed_until_a_person_raises_the_limit() {
     let listed = stopped_by_limit_then_raised(json!([]));
@@ -435,7 +431,7 @@ fn a_run_stopped_by_a_limit_is_listed_until_a_person_raises_the_limit() {
 /// A Recipe's Run stopped by a Limit names its Recipe and also offers
 /// `run.resume`, which resumes it in the Daemon once the Limit is raised.
 ///
-/// Covers: story:12-100
+/// Covers: `story:12-100`
 #[test]
 fn a_recipes_run_stopped_by_a_limit_offers_its_resume_in_the_daemon() {
     let listed = stopped_by_limit_then_raised(json!(["goodfetch.recipe:nightly-prices"]));

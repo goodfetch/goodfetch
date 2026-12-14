@@ -147,7 +147,7 @@ fn body(source: &Source) -> Option<&[u8]> {
 /// The order of ADR 0046: a fulfilling route answers first, the Run's
 /// Response recording second, the cache third and the network last; an
 /// earlier answer leaves the later sources unasked.
-/// Covers: story:6-37, setting:cache.mode
+/// Covers: `story:6-37`, `setting:cache.mode`
 #[tokio::test]
 async fn a_route_then_the_recording_then_the_cache_then_the_network_answers() {
     let env = TestEnv::new();
@@ -188,7 +188,7 @@ async fn a_route_then_the_recording_then_the_cache_then_the_network_answers() {
 
 /// With `cache.mode: off`, the default, the cache is neither looked up nor
 /// written: every request goes to the network and nothing is stored.
-/// Covers: story:6-38, setting:cache.mode
+/// Covers: `story:6-38`, `setting:cache.mode`
 #[tokio::test]
 async fn with_the_cache_off_nothing_is_looked_up_or_stored() {
     let env = TestEnv::new();
@@ -228,7 +228,7 @@ async fn with_the_cache_off_nothing_is_looked_up_or_stored() {
 /// stored and served again a day later with no request, to the same JSON
 /// with its keys in another order; a POST of another body is not served,
 /// and each answer takes one lookup.
-/// Covers: story:6-36, setting:cache.mode
+/// Covers: `story:6-36`, `setting:cache.mode`
 #[tokio::test]
 async fn replay_serves_a_post_by_its_canonical_body_whatever_its_age() {
     let env = TestEnv::new();
@@ -278,7 +278,7 @@ async fn replay_serves_a_post_by_its_canonical_body_whatever_its_age() {
 
 /// Under `revalidate` the same POST is neither stored nor served, and
 /// what `replay` stored never answers `revalidate`, nor the reverse.
-/// Covers: story:6-36, setting:cache.mode
+/// Covers: `story:6-36`, `setting:cache.mode`
 #[tokio::test]
 async fn revalidate_and_replay_never_answer_each_other() {
     let env = TestEnv::new();
@@ -356,7 +356,7 @@ async fn revalidate_and_replay_never_answer_each_other() {
 
 /// A response its fetch's own outcome keeps out is never stored, under
 /// either mode, so the next request for it goes to the network.
-/// Covers: story:6-40
+/// Covers: `story:6-40`
 #[rstest]
 #[case::blocked(CacheMode::Revalidate, KeptOut::Blocked)]
 #[case::soft_blocked(CacheMode::Revalidate, KeptOut::SoftBlocked)]
@@ -402,7 +402,7 @@ async fn a_response_its_outcome_keeps_out_is_never_stored(
 /// response's body, leaves no trace in the cache's files under either
 /// mode (ADR 0067): neither the index, its write-ahead log nor a body
 /// file holds the canary, while the entry stored beside it holds its own.
-/// Covers: story:6-40
+/// Covers: `story:6-40`
 #[rstest]
 #[case::revalidate(CacheMode::Revalidate)]
 #[case::replay(CacheMode::Replay)]
@@ -468,7 +468,7 @@ async fn a_resolved_secrets_canary_is_nowhere_in_the_cache(#[case] mode: CacheMo
 /// A Paid fetch is never answered from the cache, even by a fresh entry
 /// another fetch stored, and does not look it up; the fetch that is not
 /// Paid is answered from it.
-/// Covers: story:6-40
+/// Covers: `story:6-40`
 #[tokio::test]
 async fn a_paid_fetch_is_never_served_from_the_cache() {
     let env = TestEnv::new();
@@ -496,7 +496,7 @@ async fn a_paid_fetch_is_never_served_from_the_cache() {
 /// A browser pauses a response to keep it only where one may be stored:
 /// a GET under `revalidate`, a POST too under `replay`, nothing with the
 /// cache off or for a request an outcome keeps out.
-/// Covers: story:6-41
+/// Covers: `story:6-41`
 #[rstest]
 #[case::revalidate_get(CacheMode::Revalidate, "GET", None, true)]
 #[case::revalidate_post(CacheMode::Revalidate, "POST", None, false)]
@@ -522,7 +522,7 @@ fn a_response_is_paused_only_where_it_may_be_stored(
 /// for that, only where its method may be answered or stored: a GET or a
 /// HEAD under `revalidate`, any method under `replay` or with a recording,
 /// none with the cache off and no recording.
-/// Covers: story:6-41
+/// Covers: `story:6-41`
 #[rstest]
 #[case::revalidate_get(CacheMode::Revalidate, false, "GET", true)]
 #[case::revalidate_head(CacheMode::Revalidate, false, "HEAD", true)]
@@ -660,7 +660,7 @@ async fn a_record_run_reads_no_cache_entry_but_may_store_into_the_cache(#[case] 
 /// runs is neither served from nor stored in the cache, and checking whether
 /// a body runs uses the Run's in-memory counter with zero cache lookups, file
 /// opens or spawns (`C5.file_opens`, `C5.spawns`, ADRs 0046, 0106, 0140).
-/// Covers: story:6-40
+/// Covers: `story:6-40`
 #[tokio::test]
 async fn an_active_effect_body_bypasses_replay_cache_and_never_stores_with_zero_counted_work() {
     use crate::runs::ActiveEffects;

@@ -6,10 +6,6 @@
 //! `run.crawl_requests()`. A program that does not use async does the same
 //! with `blocking::Crawl`, and a web service serves its crawl from an axum
 //! handler.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -99,7 +95,7 @@ fn tracer_crawl(empty: String) -> (Crawl<'static>, Label<Visit>) {
     (crawl, page)
 }
 
-/// Covers: story:11-1013, story:11-1014, story:11-1015, story:11-1075, story:11-1101
+/// Covers: `story:11-1013`, `story:11-1014`, `story:11-1015`, `story:11-1075`, `story:11-1101`
 #[test]
 fn a_crawl_serves_its_run_on_the_linked_engine_until_the_run_ends() {
     let env = TestEnv::new();
@@ -139,7 +135,7 @@ fn a_crawl_serves_its_run_on_the_linked_engine_until_the_run_ends() {
 /// read back from the same thread, as the Dataset's type, past `after`
 /// too, and its rejection table reads empty.
 ///
-/// Covers: story:11-1013, story:11-1104, story:11-1060
+/// Covers: `story:11-1013`, `story:11-1104`, `story:11-1060`
 #[test]
 fn a_blocking_crawl_serves_its_run_from_a_thread_with_no_runtime() {
     let env = TestEnv::new();
@@ -251,7 +247,7 @@ async fn crawl_the_book(State(service): State<WebService>) -> Result<String, Str
 /// of a multi-threaded runtime, as a web server runs them, and the Router,
 /// driven as a tower Service, answers each once its Run has ended.
 ///
-/// Covers: story:11-1013, story:11-1101
+/// Covers: `story:11-1013`, `story:11-1101`
 #[test]
 fn an_axum_handler_serves_the_tracer_crawl_on_every_call() {
     let env = TestEnv::new();
@@ -306,7 +302,7 @@ fn an_axum_handler_serves_the_tracer_crawl_on_every_call() {
     });
 }
 
-/// Covers: story:11-1025, story:11-1102
+/// Covers: `story:11-1025`, `story:11-1102`
 #[test]
 fn a_panic_in_a_handler_fails_its_request_with_handler_failed_and_serve_goes_on() {
     let env = TestEnv::new();
@@ -360,7 +356,7 @@ pub(super) fn count(counts: &[CountOf], name: &str) -> u64 {
 /// `handler_failed`, while the SDK's own `Error` keeps its code: an
 /// enqueue to another crawl's Label fails with `label_unknown`.
 ///
-/// Covers: story:11-1016, story:11-1101
+/// Covers: `story:11-1016`, `story:11-1101`
 #[test]
 fn a_handlers_error_is_handler_failed_and_an_sdk_error_keeps_its_code() {
     let env = TestEnv::new();
@@ -413,7 +409,7 @@ fn a_handlers_error_is_handler_failed_and_an_sdk_error_keeps_its_code() {
 /// call on its context fails with `attempt_ended`, which no outcome
 /// carries.
 ///
-/// Covers: story:11-1103, error:retry_requested
+/// Covers: `story:11-1103`, `error:retry_requested`
 #[test]
 fn a_skip_and_a_swallowed_retry_end_their_attempts_as_asked() {
     let env = TestEnv::new();
@@ -479,7 +475,7 @@ fn a_skip_and_a_swallowed_retry_end_their_attempts_as_asked() {
 /// times, 2 by default, then its request ends `failed` with
 /// `retry_requested`.
 ///
-/// Covers: error:retry_requested
+/// Covers: `error:retry_requested`
 #[test]
 fn a_request_retried_past_its_retries_fails_with_retry_requested() {
     let env = TestEnv::new();
@@ -525,7 +521,7 @@ fn a_request_retried_past_its_retries_fails_with_retry_requested() {
 /// back to the engine, uncounted: the next serve of the Run is handed the
 /// same request again as its first attempt, and the Run finishes with it.
 ///
-/// Covers: story:11-1075
+/// Covers: `story:11-1075`
 #[test]
 fn dropping_serve_gives_its_requests_back_uncounted() {
     let env = TestEnv::new();
@@ -573,7 +569,7 @@ fn dropping_serve_gives_its_requests_back_uncounted() {
 /// inside that task, the one task alive on the program's runtime: the SDK
 /// spawns none of its own there.
 ///
-/// Covers: story:11-1025
+/// Covers: `story:11-1025`
 #[test]
 fn a_spawned_task_serves_a_crawl() {
     let env = TestEnv::new();
@@ -620,7 +616,7 @@ fn a_spawned_task_serves_a_crawl() {
 /// first one was running, uncounted, as its first attempt, and the Run
 /// finishes with it.
 ///
-/// Covers: story:11-1075
+/// Covers: `story:11-1075`
 #[test]
 fn a_run_resumed_on_a_new_connection_continues_the_requests_given_back() {
     let env = TestEnv::new();
@@ -686,7 +682,7 @@ fn a_run_resumed_on_a_new_connection_continues_the_requests_given_back() {
 /// uncounted, and comes again as its first attempt; the stream ends once
 /// the Run ends, as `serve` returns then.
 ///
-/// Covers: story:11-1105
+/// Covers: `story:11-1105`
 #[test]
 fn a_program_answers_its_crawl_requests_itself() {
     let env = TestEnv::new();
@@ -773,7 +769,7 @@ fn serving_a_crawl_with_no_handler_fails_with_label_unhandled() {
 /// A Label without a handler, beside one with a handler, fails the start,
 /// before anything is sent.
 ///
-/// Covers: story:11-1015, story:11-1016
+/// Covers: `story:11-1015`, `story:11-1016`
 #[test]
 fn a_crawl_with_a_label_left_unhandled_is_not_started() {
     let env = TestEnv::new();
@@ -799,7 +795,7 @@ fn a_crawl_with_a_label_left_unhandled_is_not_started() {
 /// `crawl.start` sends it, so the Run explains the file's value at
 /// `project_configuration`.
 ///
-/// Covers: story:11-75
+/// Covers: `story:11-75`
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -871,7 +867,7 @@ fn a_seed_of_another_crawls_label_is_refused() {
 /// handler, fails at once with `label_duplicate`, and a handler for
 /// another crawl's Label with `label_unknown`.
 ///
-/// Covers: story:11-1013, story:11-1015, story:11-1016, error:label_duplicate, error:label_unknown
+/// Covers: `story:11-1013`, `story:11-1015`, `story:11-1016`, `error:label_duplicate`, `error:label_unknown`
 #[test]
 fn a_declaration_mistake_fails_at_once() {
     let _env = TestEnv::new();
@@ -945,7 +941,7 @@ fn payload_refusal(error: &Error) -> (String, Vec<String>, Option<String>) {
 /// naming each issue's path, and one that is not JSON fails before
 /// anything is sent.
 ///
-/// Covers: story:11-1018, error:payload_invalid, operation:crawl.start
+/// Covers: `story:11-1018`, `error:payload_invalid`, `operation:crawl.start`
 #[test]
 fn a_seed_whose_payload_its_labels_schema_refuses_fails_the_start_with_payload_invalid() {
     let env = TestEnv::new();
@@ -999,7 +995,7 @@ fn a_seed_whose_payload_its_labels_schema_refuses_fails_the_start_with_payload_i
 /// `payload_invalid`, which the handler reads, naming each issue's path
 /// or the setting, and the handler's own attempt goes on.
 ///
-/// Covers: story:11-1018, error:payload_invalid, setting:crawl.payload.max_size, operation:crawl_request.enqueue
+/// Covers: `story:11-1018`, `error:payload_invalid`, `setting:crawl.payload.max_size`, `operation:crawl_request.enqueue`
 #[test]
 fn an_enqueue_whose_payload_its_label_refuses_fails_with_payload_invalid_naming_why() {
     let env = TestEnv::new();
@@ -1092,7 +1088,7 @@ fn books(payload: Value) -> (Crawl<'static>, Label<Value>) {
 /// naming the Label, how many of its pending Payloads fail it and how, and
 /// one they all fit resumes the Run, which then serves both.
 ///
-/// Covers: story:11-1018, error:payload_schema_changed, operation:crawl.start
+/// Covers: `story:11-1018`, `error:payload_schema_changed`, `operation:crawl.start`
 #[test]
 fn a_resume_after_its_labels_payload_schema_changed_checks_the_pending_payloads() {
     let env = TestEnv::new();

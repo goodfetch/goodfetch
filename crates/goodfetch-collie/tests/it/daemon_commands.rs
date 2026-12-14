@@ -52,7 +52,7 @@ pub(crate) fn assert_transcript(name: &str, outputs: &[(&[&str], &CliOutput)]) {
 /// Daemon as `DaemonStatus`: its PID, major, Product, version and
 /// address, every field but the major `null` once it stopped.
 ///
-/// Covers: story:11-214, command:daemon.start, command:daemon.status, command:daemon.restart, command:daemon.stop
+/// Covers: `story:11-214`, `command:daemon.start`, `command:daemon.status`, `command:daemon.restart`, `command:daemon.stop`
 #[test]
 fn each_daemon_command_prints_the_majors_daemon_status() {
     let env = TestEnv::new();
@@ -91,7 +91,7 @@ fn each_daemon_command_prints_the_majors_daemon_status() {
 /// anything: a typo in the file leaves the running Daemon serving, which never
 /// needed that file again.
 ///
-/// Covers: story:11-214, command:daemon.restart
+/// Covers: `story:11-214`, `command:daemon.restart`
 #[test]
 fn a_restart_on_unreadable_settings_leaves_the_running_daemon_serving() {
     let env = TestEnv::new();
@@ -123,7 +123,7 @@ fn a_restart_on_unreadable_settings_leaves_the_running_daemon_serving() {
 /// `daemon run --json` prints the foreground Daemon's `DaemonStatus` as
 /// its first line once it listens, its logs following as JSON lines.
 ///
-/// Covers: story:11-214, command:daemon.run
+/// Covers: `story:11-214`, `command:daemon.run`
 #[test]
 fn daemon_run_json_prints_its_daemon_status_once_it_listens() {
     let env = TestEnv::new();
@@ -156,7 +156,7 @@ fn daemon_run_json_prints_its_daemon_status_once_it_listens() {
 /// and nowhere else: not on stderr, not in a log, and as the same token
 /// each time until a rotation.
 ///
-/// Covers: story:11-214, command:daemon.http-listener-token
+/// Covers: `story:11-214`, `command:daemon.http-listener-token`
 #[test]
 fn daemon_http_listener_token_prints_the_credential_on_stdout_and_nowhere_else() {
     let env = TestEnv::new();
@@ -194,7 +194,7 @@ fn daemon_http_listener_token_prints_the_credential_on_stdout_and_nowhere_else()
 /// once (608-O3): it exits by itself, and one started after it refuses a
 /// Client with the old token and opens with the new one.
 ///
-/// Covers: story:11-214, command:daemon.rotate-token, command:daemon.run
+/// Covers: `story:11-214`, `command:daemon.rotate-token`, `command:daemon.run`
 #[test]
 fn daemon_rotate_token_makes_the_old_token_refuse() {
     let env = TestEnv::new();

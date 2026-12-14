@@ -1,9 +1,5 @@
 //! Purpose and Site preferences in Provenance, and `politeness.sharing`
 //! pressing harder on Collie (ADRs 0016, 0086 and 0088; ticket 643).
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_test_client::{Attached, hello, robots_txt_read, robots_txt_readings};
@@ -28,7 +24,7 @@ const SEED: u64 = 643;
 /// Purpose and the Site preferences (`file`, `allowed`, `content_signals`)
 /// read from the host's robots.txt (ticket 643).
 ///
-/// Covers: story:4-77, setting:site_preferences.purpose, setting:site_preferences.read_robots_txt_for_navigation
+/// Covers: `story:4-77`, `setting:site_preferences.purpose`, `setting:site_preferences.read_robots_txt_for_navigation`
 #[test]
 fn a_run_records_its_purpose_and_site_preferences_in_provenance() {
     let env = TestEnv::new();
@@ -109,7 +105,7 @@ fn a_run_records_its_purpose_and_site_preferences_in_provenance() {
 /// `unavailable` (allowed, naming the five-redirect limit) in its Provenance
 /// (RFC 9309 §2.3.1.2; ADR 0086; ticket 2449).
 ///
-/// Covers: story:4-77, setting:site_preferences.read_robots_txt_for_navigation
+/// Covers: `story:4-77`, `setting:site_preferences.read_robots_txt_for_navigation`
 #[test]
 fn a_navigation_records_robots_txt_past_five_redirects_as_unavailable_in_provenance() {
     let env = TestEnv::new();
@@ -157,7 +153,7 @@ fn a_navigation_records_robots_txt_past_five_redirects_as_unavailable_in_provena
 /// `site_preferences.purpose` rejects any value outside its catalog choices
 /// with `setting_invalid` (ticket 643).
 ///
-/// Covers: story:4-77, setting:site_preferences.purpose, error:setting_invalid
+/// Covers: `story:4-77`, `setting:site_preferences.purpose`, `error:setting_invalid`
 #[test]
 fn site_preferences_purpose_rejects_an_unknown_value_with_setting_invalid() {
     let env = TestEnv::new();
@@ -191,7 +187,7 @@ fn site_preferences_purpose_rejects_an_unknown_value_with_setting_invalid() {
 /// `config explain site_preferences` shows the layer that set
 /// `site_preferences.purpose` (ticket 643).
 ///
-/// Covers: story:4-77, command:config.explain, setting:site_preferences.purpose
+/// Covers: `story:4-77`, `command:config.explain`, `setting:site_preferences.purpose`
 #[test]
 fn config_explain_site_preferences_shows_the_layer_that_set_purpose() {
     let env = TestEnv::new();
@@ -221,7 +217,7 @@ fn config_explain_site_preferences_shows_the_layer_that_set_purpose() {
 /// `politeness_weakened` Audit log entry, a `weakened` item in its Run report,
 /// and one warning; `shared` writes none (positive control; ticket 643).
 ///
-/// Covers: story:4-79, setting:politeness.sharing, story:3-92
+/// Covers: `story:4-79`, `setting:politeness.sharing`, `story:3-92`
 #[rstest]
 #[case::per_daemon("per_daemon")]
 #[case::run("run")]

@@ -10,10 +10,6 @@
     clippy::disallowed_methods,
     reason = "real Chrome for Testing runs in real time against the local Proving ground (ADR 0060)"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::transport::{self, Network};
@@ -29,7 +25,7 @@ use crate::handler_page::{
 
 const RUN: &str = "profile-directory";
 
-/// Covers: story:5-66, story:5-51, story:5-76, operation:session.save_identity, error:session_not_savable
+/// Covers: `story:5-66`, `story:5-51`, `story:5-76`, `operation:session.save_identity`, `error:session_not_savable`
 #[test]
 fn profile_directory_opens_in_place_blocks_workers_refuses_save_and_stays_intact() {
     let env = TestEnv::new();
@@ -133,7 +129,7 @@ fn profile_directory_opens_in_place_blocks_workers_refuses_save_and_stays_intact
 /// the Session source's bound `domains` with `domain_not_allowed` (ADR 0092;
 /// ticket #746).
 ///
-/// Covers: operation:page.local_storage, operation:page.session_storage, error:domain_not_allowed
+/// Covers: `operation:page.local_storage`, `operation:page.session_storage`, `error:domain_not_allowed`
 #[test]
 fn page_web_storage_refuses_origin_outside_bound_source_domains() {
     let env = TestEnv::new();

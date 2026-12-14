@@ -89,7 +89,7 @@ fn refused(arguments: &[&str], manifest: PluginManifest) -> PluginSuiteError {
     run_against(&env, &target).unwrap_err()
 }
 
-/// Covers: story:7-77, story:7-100
+/// Covers: `story:7-77`, `story:7-100`
 #[test]
 fn a_hello_claiming_a_kind_the_manifest_did_not_approve_is_refused_with_plugin_manifest_mismatch() {
     let refused = refused(&["--claim-kind", "hook"], approved("none"));
@@ -105,7 +105,7 @@ fn a_hello_claiming_a_kind_the_manifest_did_not_approve_is_refused_with_plugin_m
     );
 }
 
-/// Covers: story:7-77, story:7-100
+/// Covers: `story:7-77`, `story:7-100`
 #[test]
 fn a_hello_at_another_network_level_than_approved_is_refused_with_plugin_manifest_mismatch() {
     let refused = refused(&[], approved("proxy_tcp"));
@@ -124,7 +124,7 @@ fn a_hello_at_another_network_level_than_approved_is_refused_with_plugin_manifes
 /// A Plugin that shares no plugin protocol version with the harness says
 /// so in its reply to `hello`, which is its first message (ADR 0066).
 ///
-/// Covers: story:7-77, story:7-100
+/// Covers: `story:7-77`, `story:7-100`
 #[test]
 fn a_plugin_that_shares_no_protocol_version_answers_hello_with_plugin_protocol_unsupported_first() {
     let refused = refused(&["--protocol", "9.0", "9.1"], approved("none"));
@@ -140,7 +140,7 @@ fn a_plugin_that_shares_no_protocol_version_answers_hello_with_plugin_protocol_u
     );
 }
 
-/// Covers: story:7-77
+/// Covers: `story:7-77`
 #[test]
 fn a_plugin_that_speaks_before_its_answer_to_hello_is_refused() {
     let refused = refused(&["--speak-first"], approved("none"));
@@ -173,7 +173,7 @@ fn case_outcomes(document: &ConformanceDocument) -> Vec<(&str, CaseOutcome)> {
         .collect()
 }
 
-/// Covers: story:2-51, plugin-kind:sample_store
+/// Covers: `story:2-51`, `plugin-kind:sample_store`
 #[test]
 fn the_conforming_toy_plugin_is_proved_in_every_capability_in_a_valid_conformance_document() {
     let document = run(&[]);
@@ -219,7 +219,7 @@ fn the_conforming_toy_plugin_is_proved_in_every_capability_in_a_valid_conformanc
     );
 }
 
-/// Covers: story:2-51
+/// Covers: `story:2-51`
 #[test]
 fn a_toy_plugin_broken_in_a_declared_capability_fails_it_with_its_case_and_evidence() {
     let document = run(&["--forget"]);
@@ -274,7 +274,7 @@ fn a_toy_plugin_broken_in_a_declared_capability_fails_it_with_its_case_and_evide
     );
 }
 
-/// Covers: story:2-51
+/// Covers: `story:2-51`
 #[test]
 fn a_capability_the_toy_plugin_does_not_declare_is_never_reached_and_stays_unproved() {
     let document = run(&["--leave-out", "newer_params"]);
@@ -301,7 +301,7 @@ fn a_capability_the_toy_plugin_does_not_declare_is_never_reached_and_stays_unpro
 /// The harness gives the Plugin the plugin protocol's cookie, without which
 /// the toy Plugin, started by hand, refuses to run (ADR 0033).
 ///
-/// Covers: story:2-51
+/// Covers: `story:2-51`
 #[test]
 fn the_toy_plugin_started_without_the_cookie_refuses_to_run() {
     let started = Command::new(TOY_PLUGIN)
@@ -316,7 +316,7 @@ fn the_toy_plugin_started_without_the_cookie_refuses_to_run() {
     );
 }
 
-/// Covers: story:2-51
+/// Covers: `story:2-51`
 #[test]
 fn a_plugin_that_declares_no_implementation_of_the_suites_kind_is_refused() {
     let env = TestEnv::new();
@@ -339,7 +339,7 @@ fn a_plugin_that_declares_no_implementation_of_the_suites_kind_is_refused() {
 /// result documents as `goodfetch-conformance` for #171's conforming and
 /// broken (`--forget`) toy Plugins (ADRs 0033 and 0094; issue 212).
 ///
-/// Covers: story:2-51, story:2-77, command:plugin.test
+/// Covers: `story:2-51`, `story:2-77`, `command:plugin.test`
 #[rstest::rstest]
 #[case::conforming(&[])]
 #[case::broken(&["--forget"])]

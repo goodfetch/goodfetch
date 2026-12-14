@@ -6,10 +6,6 @@
 //! what it set, and another attempt or the program the last written value.
 //! A `key_value_store.set` outside an attempt is a barrier: it is answered
 //! once it is in the run file, with the open batch it commits.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use goodfetch_test_client::Attached;
 use goodfetch_test_support::TestEnv;
@@ -166,7 +162,7 @@ fn killed_during_b(env: &TestEnv, site: &Site, settings: &Value, barrier: bool) 
 /// attempt and the program read, the keys the run file holds, and the
 /// pages the resumed Run handles.
 ///
-/// Covers: story:6-236, setting:run_state.durability, operation:key_value_store.set, operation:key_value_store.get
+/// Covers: `story:6-236`, `setting:run_state.durability`, `operation:key_value_store.set`, `operation:key_value_store.get`
 #[rstest]
 #[case::batch_with_no_batch_written("batch", false, 0, &[("progress", "0")], &["/a", "/b"])]
 #[case::batch_once_a_barrier_wrote_the_batch(
@@ -231,7 +227,7 @@ fn an_attempts_staged_values_commit_with_the_batch_that_carries_its_outcome(
 /// attempt's staged value, at each Durability level: at `batch` and `off`,
 /// where no threshold sealed the open batch, the barrier writes it.
 ///
-/// Covers: setting:run_state.durability, operation:key_value_store.set
+/// Covers: `setting:run_state.durability`, `operation:key_value_store.set`
 #[rstest]
 fn a_set_outside_an_attempt_is_answered_once_it_is_written_at_every_level(
     #[values("batch", "full", "fast", "periodic", "off")] level: &str,

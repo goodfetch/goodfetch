@@ -44,7 +44,7 @@
   },
   "overrides": [
     {
-      "files": ["**/*.test.ts", "**/*.test.tsx", "**/tests/**/*.ts", "**/tests/**/*.tsx"],
+      "files": ["**/*.spec.ts", "website/tests/**/*.ts", "website/tests/**/*.tsx"],
       "rules": {
         "no-restricted-properties": [
           "error",
@@ -58,18 +58,62 @@
             "message": "Makes a context of its own (ADR 0068); take the page fixture, or call context.newPage()."
           },
           {
+            "object": "chromium",
             "property": "launchPersistentContext",
             "message": "Makes a browser and context of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
           },
           {
+            "object": "firefox",
+            "property": "launchPersistentContext",
+            "message": "Makes a browser and context of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "webkit",
+            "property": "launchPersistentContext",
+            "message": "Makes a browser and context of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "chromium",
             "property": "launch",
             "message": "Starts a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
           },
           {
-            "property": "connect",
-            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright. A Node socket uses net.createConnection."
+            "object": "firefox",
+            "property": "launch",
+            "message": "Starts a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
           },
           {
+            "object": "webkit",
+            "property": "launch",
+            "message": "Starts a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "chromium",
+            "property": "connect",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "firefox",
+            "property": "connect",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "webkit",
+            "property": "connect",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "chromium",
+            "property": "connectOverCDP",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "firefox",
+            "property": "connectOverCDP",
+            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
+          },
+          {
+            "object": "webkit",
             "property": "connectOverCDP",
             "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
           },
@@ -93,12 +137,46 @@
             "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
           },
           {
+            "object": "context",
             "property": "addCookies",
             "message": "Writes a cookie the page did not set (ADR 0068); a test starts with no cookie."
           },
           {
             "property": "setStorageState",
             "message": "Writes cookies and storage the page did not set (ADR 0068); a test starts with none."
+          },
+          {
+            "object": "document",
+            "property": "cookie",
+            "message": "Touches a cookie in the page (ADR 0068); a test starts with no cookie."
+          }
+        ]
+      }
+    },
+    {
+      "files": ["**/*.test.ts", "**/*.test.tsx", "**/tests/**/*.ts", "**/tests/**/*.tsx"],
+      "excludeFiles": ["**/*.spec.ts", "website/tests/**/*.ts", "website/tests/**/*.tsx"],
+      "rules": {
+        "no-restricted-properties": [
+          "error",
+          {
+            "property": "waitForTimeout",
+            "message": "Sleeps (ADR 0068); wait with a web-first assertion or expect.poll."
+          },
+          {
+            "object": "Object",
+            "property": "defineProperty",
+            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
+          },
+          {
+            "object": "Object",
+            "property": "defineProperties",
+            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
+          },
+          {
+            "object": "Reflect",
+            "property": "defineProperty",
+            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
           },
           {
             "object": "document",
@@ -114,68 +192,23 @@
       }
     },
     {
-      "files": ["**/*.spec.ts"],
+      "files": [
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.spec.ts",
+        "**/tests/**/*.ts",
+        "**/tests/**/*.tsx",
+        "test-support/typescript/src/fixtures.ts",
+        "test-support/typescript/src/playwright.ts"
+      ],
       "rules": {
-        "no-restricted-properties": [
-          "error",
-          {
-            "property": "newContext",
-            "message": "Makes a context of its own, or an API request context (ADR 0068); take the context or request fixture of @goodfetch/test-support/playwright."
-          },
-          {
-            "object": "browser",
-            "property": "newPage",
-            "message": "Makes a context of its own (ADR 0068); take the page fixture, or call context.newPage()."
-          },
-          {
-            "property": "launchPersistentContext",
-            "message": "Makes a browser and context of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
-          },
-          {
-            "property": "launch",
-            "message": "Starts a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
-          },
-          {
-            "property": "connect",
-            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright. A Node socket uses net.createConnection."
-          },
-          {
-            "property": "connectOverCDP",
-            "message": "Connects to a browser of its own (ADR 0068); take the fixtures of @goodfetch/test-support/playwright."
-          },
-          {
-            "property": "waitForTimeout",
-            "message": "Sleeps (ADR 0068); wait with a web-first assertion or expect.poll."
-          },
-          {
-            "object": "Object",
-            "property": "defineProperty",
-            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
-          },
-          {
-            "object": "Object",
-            "property": "defineProperties",
-            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
-          },
-          {
-            "object": "Reflect",
-            "property": "defineProperty",
-            "message": "Redefines a property (ADR 0068); set browser state through Playwright, or pass the value as an option."
-          },
-          {
-            "property": "addCookies",
-            "message": "Writes a cookie the page did not set (ADR 0068); a test starts with no cookie."
-          },
-          {
-            "property": "setStorageState",
-            "message": "Writes cookies and storage the page did not set (ADR 0068); a test starts with none."
-          },
-          {
-            "object": "document",
-            "property": "cookie",
-            "message": "Touches a cookie in the page (ADR 0068); a test starts with no cookie."
-          }
-        ]
+        "no-empty-pattern": "off"
+      }
+    },
+    {
+      "files": ["crates/goodfetch-page/src/**/*.js"],
+      "rules": {
+        "unicorn/consistent-function-scoping": "off"
       }
     }
   ],

@@ -2,10 +2,6 @@
 //! outcomes it is given (ADR 0118; RFC 8305): simulated attempts on Tokio's
 //! paused clock, so every moment is exact and no socket opens.
 #![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-#![expect(
     clippy::disallowed_methods,
     reason = "the race runs on the Clock's test version (ADR 0059)"
 )]
@@ -153,7 +149,7 @@ fn attempts<const N: usize>(entries: [(&str, Attempt); N]) -> BTreeMap<SocketAdd
 
 /// RFC 8305 section 5, the pitfall H07 ADR 0118 answers.
 ///
-/// Covers: story:3-148, setting:resolver.attempt_delay
+/// Covers: `story:3-148`, `setting:resolver.attempt_delay`
 #[test]
 fn an_ipv6_address_that_drops_packets_hands_over_to_ipv4_after_the_attempt_delay() {
     let run = run(
@@ -180,7 +176,7 @@ fn an_ipv6_address_that_drops_packets_hands_over_to_ipv4_after_the_attempt_delay
     );
 }
 
-/// Covers: story:3-148, setting:resolver.attempt_delay
+/// Covers: `story:3-148`, `setting:resolver.attempt_delay`
 #[test]
 fn the_attempt_delay_is_the_setting_given() {
     let run = run(
@@ -227,7 +223,7 @@ fn a_failed_attempt_starts_the_next_at_once() {
 
 /// RFC 8305 section 3.
 ///
-/// Covers: story:3-148, setting:resolver.resolution_delay
+/// Covers: `story:3-148`, `setting:resolver.resolution_delay`
 #[test]
 fn ipv4_answered_first_waits_the_resolution_delay_for_ipv6() {
     let run = run(
@@ -244,7 +240,7 @@ fn ipv4_answered_first_waits_the_resolution_delay_for_ipv6() {
     );
 }
 
-/// Covers: story:3-148, setting:resolver.resolution_delay
+/// Covers: `story:3-148`, `setting:resolver.resolution_delay`
 #[test]
 fn ipv6_answered_after_the_resolution_delay_joins_the_race_in_its_turn() {
     let run = run(
@@ -313,7 +309,7 @@ fn the_attempts_alternate_between_the_families_from_ipv6() {
 
 /// ADR 0044 through ADR 0118.
 ///
-/// Covers: story:3-148
+/// Covers: `story:3-148`
 #[test]
 fn a_session_that_holds_one_family_never_tries_the_other() {
     let run = run(
@@ -330,7 +326,7 @@ fn a_session_that_holds_one_family_never_tries_the_other() {
     assert_eq!(run.started, [(Duration::ZERO, socket("192.0.2.1"))]);
 }
 
-/// Covers: story:3-148, error:address_family_unavailable
+/// Covers: `story:3-148`, `error:address_family_unavailable`
 #[test]
 fn a_host_with_addresses_only_in_the_family_the_session_lacks_is_unavailable() {
     let run = run(
@@ -350,7 +346,7 @@ fn a_host_with_addresses_only_in_the_family_the_session_lacks_is_unavailable() {
 
 /// RFC 8305 section 9: the caller then forgets the name's answers.
 ///
-/// Covers: story:3-147
+/// Covers: `story:3-147`
 #[test]
 fn a_race_whose_every_attempt_failed_names_every_address_tried() {
     let run = run(
@@ -455,7 +451,7 @@ fn holds(families: Families, address: SocketAddr) -> bool {
 proptest! {
     #![proptest_config(goodfetch_test_support::proptest_config())]
 
-    /// Covers: story:3-148
+    /// Covers: `story:3-148`
     #[test]
     fn a_race_tries_only_held_addresses_each_once_and_connects_if_one_can(
         families in families(),
@@ -483,7 +479,7 @@ proptest! {
         prop_assert_eq!(run.outcome.is_ok(), connectable);
     }
 
-    /// Covers: story:3-148, setting:resolver.attempt_delay
+    /// Covers: `story:3-148`, `setting:resolver.attempt_delay`
     #[test]
     fn a_new_attempt_waits_the_attempt_delay_unless_one_failed_meanwhile(
         ipv6 in answer_of(IPV6),
@@ -511,7 +507,7 @@ proptest! {
         }
     }
 
-    /// Covers: story:3-148, setting:resolver.resolution_delay
+    /// Covers: `story:3-148`, `setting:resolver.resolution_delay`
     #[test]
     fn the_first_attempt_waits_for_ipv6_at_most_the_resolution_delay(
         ipv6 in answer_of(IPV6),

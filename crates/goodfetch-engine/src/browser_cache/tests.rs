@@ -8,10 +8,6 @@
     clippy::disallowed_methods,
     reason = "the tests lay out cache entries by hand, as a prepared GOODFETCH_BROWSERS_PATH copy holds them"
 )]
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -186,7 +182,7 @@ fn a_trees_digest_covers_each_files_path_and_bytes() {
     assert_eq!(digest.to_string(), BUILD_DIGEST);
 }
 
-/// Covers: row:SDK-08
+/// Covers: `row:SDK-08`
 #[test]
 fn a_build_with_its_pinned_digest_is_held_for_the_launch() {
     let env = TestEnv::new();
@@ -208,7 +204,7 @@ fn a_build_with_its_pinned_digest_is_held_for_the_launch() {
     assert_eq!(prepared.artifact.files(), folder.join("files"));
 }
 
-/// Covers: row:SDK-08, error:artifact_unavailable_offline
+/// Covers: `row:SDK-08`, `error:artifact_unavailable_offline`
 #[test]
 fn a_tampered_build_is_refused_and_removed() {
     let env = TestEnv::new();
@@ -236,7 +232,7 @@ fn a_tampered_build_is_refused_and_removed() {
 /// or a process out of file handles, is the cache's failure: it is kept,
 /// not taken for a tampered build and removed.
 ///
-/// Covers: row:SDK-08
+/// Covers: `row:SDK-08`
 #[cfg(unix)]
 #[test]
 fn a_build_that_cannot_be_read_is_kept_not_removed_as_tampered() {
@@ -268,7 +264,7 @@ fn a_build_that_cannot_be_read_is_kept_not_removed_as_tampered() {
     );
 }
 
-/// Covers: error:artifact_unavailable_offline
+/// Covers: `error:artifact_unavailable_offline`
 #[test]
 fn a_missing_build_under_offline_names_the_build_its_pin_and_the_setting() {
     let env = TestEnv::new();
@@ -301,7 +297,7 @@ fn a_missing_build_under_offline_names_the_build_its_pin_and_the_setting() {
 
 /// A missing headless shell's fix names it, since a bare `browser install`
 /// fetches only the builds a Run launches by default (#3224).
-/// Covers: error:artifact_unavailable_offline, setting:browser.headless_shell
+/// Covers: `error:artifact_unavailable_offline`, `setting:browser.headless_shell`
 #[test]
 fn a_missing_headless_shell_under_offline_names_its_own_install() {
     let env = TestEnv::new();
@@ -330,7 +326,7 @@ fn a_missing_headless_shell_under_offline_names_its_own_install() {
 
 /// A pin whose archive digest is not known yet is never downloaded, even
 /// into a cache the engine can write: only a cache that holds it serves it.
-/// Covers: error:browser_not_installed
+/// Covers: `error:browser_not_installed`
 #[test]
 fn a_missing_build_whose_pin_names_no_archive_digest_is_not_installed() {
     let env = TestEnv::new();
@@ -372,7 +368,7 @@ fn a_missing_build_whose_pin_names_no_archive_digest_is_not_installed() {
     );
 }
 
-/// Covers: error:browser_not_installed
+/// Covers: `error:browser_not_installed`
 #[cfg(unix)]
 #[test]
 fn a_missing_build_in_a_cache_the_engine_cannot_write_is_not_installed() {
@@ -449,7 +445,7 @@ fn used_at(folder: &Path) -> jiff::Timestamp {
 /// A launch records its build's use in a cache it can write, and none in
 /// [`CacheMode::ReadOnly`].
 ///
-/// Covers: setting:browser_cache.read_only
+/// Covers: `setting:browser_cache.read_only`
 #[rstest]
 #[case::read_write(CacheMode::ReadWrite, 0)]
 #[case::read_only(CacheMode::ReadOnly, 3)]
@@ -476,7 +472,7 @@ fn a_held_build_s_use_is_recorded_unless_the_cache_is_read_only(
     assert_eq!(used_at(&folder), days_before(&env, days_since_use));
 }
 
-/// Covers: setting:browser_cache.read_only
+/// Covers: `setting:browser_cache.read_only`
 #[test]
 fn a_read_only_cache_that_holds_the_pinned_build_is_left_as_it_was() {
     let env = TestEnv::new();
@@ -499,7 +495,7 @@ fn a_read_only_cache_that_holds_the_pinned_build_is_left_as_it_was() {
     assert_eq!(tree(cache.root()), before);
 }
 
-/// Covers: setting:browser_cache.read_only, error:browser_not_installed
+/// Covers: `setting:browser_cache.read_only`, `error:browser_not_installed`
 #[rstest]
 #[case::offline(offline())]
 #[case::online(Fetching::new(Clock::system()))]
@@ -543,7 +539,7 @@ fn a_read_only_cache_refuses_a_build_of_the_wrong_digest_and_leaves_it_in_place(
 /// A missing build is never downloaded into a read-only cache, nor its
 /// root created by the write check.
 ///
-/// Covers: setting:browser_cache.read_only, error:artifact_unavailable_offline, error:browser_not_installed
+/// Covers: `setting:browser_cache.read_only`, `error:artifact_unavailable_offline`, `error:browser_not_installed`
 #[rstest]
 #[case::offline(offline(), "artifact_unavailable_offline")]
 #[case::online(Fetching::new(Clock::system()), "browser_not_installed")]
@@ -570,7 +566,7 @@ fn a_read_only_cache_downloads_no_missing_build(#[case] fetching: Fetching, #[ca
     assert_eq!((refused.code(), root.exists()), (code, false));
 }
 
-/// Covers: error:browser_not_installed
+/// Covers: `error:browser_not_installed`
 #[test]
 fn a_chrome_channel_that_is_not_installed_names_where_it_was_looked_for() {
     let env = TestEnv::new();
@@ -704,7 +700,7 @@ fn an_installed_chrome_is_named_by_its_channel(
     assert_eq!(notice, None);
 }
 
-/// Covers: story:3-140, setting:browser_cache.max_unused_age
+/// Covers: `story:3-140`, `setting:browser_cache.max_unused_age`
 #[test]
 fn an_entry_counts_as_installed_while_at_its_path_or_seen_within_the_age() {
     let env = TestEnv::new();
@@ -736,7 +732,7 @@ fn an_entry_counts_as_installed_while_at_its_path_or_seen_within_the_age() {
     );
 }
 
-/// Covers: setting:browser_cache.max_unused_age
+/// Covers: `setting:browser_cache.max_unused_age`
 #[test]
 fn a_null_max_unused_age_turns_the_automatic_run_off_and_counts_with_thirty_days() {
     let null = MaxUnusedAge::new(None);
@@ -745,7 +741,7 @@ fn a_null_max_unused_age_turns_the_automatic_run_off_and_counts_with_thirty_days
     assert_eq!(null.counting(), Duration::from_hours(30 * 24));
 }
 
-/// Covers: story:3-140
+/// Covers: `story:3-140`
 #[test]
 fn the_clean_up_deletes_only_what_nothing_pins_uses_or_holds() {
     let env = TestEnv::new();
@@ -817,7 +813,7 @@ fn entry_exists(cache: &BrowserCache, id: &ArtifactId) -> bool {
         .exists()
 }
 
-/// Covers: story:3-140, format:browser-cache
+/// Covers: `story:3-140`, `format:browser-cache`
 #[rstest]
 #[case::newer_minor(json!({ "format_version": "0.2", "artifact": { "kind": "browser", "name": "chrome-for-testing", "build": "b" }, "digest": BUILD_DIGEST, "installed_at": "2025-01-01T00:00:00Z", "used_at": "2025-01-01T00:00:00Z" }))]
 #[case::newer_minor_with_a_field_it_adds(json!({ "format_version": "0.2", "artifact": { "kind": "browser", "name": "chrome-for-testing", "build": "b" }, "digest": BUILD_DIGEST, "installed_at": "2025-01-01T00:00:00Z", "used_at": "2025-01-01T00:00:00Z", "declared_by": "a Plugin" }))]
@@ -843,7 +839,7 @@ fn the_clean_up_never_deletes_an_entry_it_cannot_read(#[case] entry: serde_json:
     assert!(folder.join("entry.json").exists());
 }
 
-/// Covers: story:3-140
+/// Covers: `story:3-140`
 #[test]
 fn the_clean_up_never_enters_a_folder_of_a_kind_it_does_not_know() {
     let env = TestEnv::new();
@@ -863,7 +859,7 @@ fn the_clean_up_never_enters_a_folder_of_a_kind_it_does_not_know() {
     assert!(unknown.join("chrome").exists());
 }
 
-/// Covers: story:3-140
+/// Covers: `story:3-140`
 #[test]
 fn a_dry_run_lists_what_it_would_delete_and_deletes_nothing() {
     let env = TestEnv::new();
@@ -882,7 +878,7 @@ fn a_dry_run_lists_what_it_would_delete_and_deletes_nothing() {
 /// Each entry the clean-up deletes, or would delete, comes with the bytes
 /// its folder takes, which `browser clean` reports as freed (spec #608).
 ///
-/// Covers: story:11-296
+/// Covers: `story:11-296`
 #[rstest]
 #[case::deleting(false)]
 #[case::dry_run(true)]
@@ -904,7 +900,7 @@ fn the_clean_up_reports_the_bytes_each_entry_it_deletes_takes(#[case] dry_run: b
     );
 }
 
-/// Covers: story:3-140
+/// Covers: `story:3-140`
 #[cfg(unix)]
 #[test]
 fn a_cache_the_engine_cannot_write_is_never_cleaned() {
@@ -930,7 +926,7 @@ fn a_cache_the_engine_cannot_write_is_never_cleaned() {
     assert!(entry_exists(&cache, &old));
 }
 
-/// Covers: story:3-140
+/// Covers: `story:3-140`
 #[test]
 fn a_deletion_cut_off_after_its_rename_finishes_on_the_next_run() {
     let env = TestEnv::new();
@@ -945,7 +941,7 @@ fn a_deletion_cut_off_after_its_rename_finishes_on_the_next_run() {
     assert!(!cut_off.exists());
 }
 
-/// Covers: story:3-140, setting:browser_cache.max_unused_age
+/// Covers: `story:3-140`, `setting:browser_cache.max_unused_age`
 #[test]
 fn the_automatic_clean_up_runs_at_most_once_a_day() {
     let env = TestEnv::new();
@@ -978,7 +974,7 @@ fn the_automatic_clean_up_runs_at_most_once_a_day() {
     assert_eq!(a_day_later.map(|report| report.deleted), Some(vec![old]));
 }
 
-/// Covers: setting:browser_cache.max_unused_age
+/// Covers: `setting:browser_cache.max_unused_age`
 #[test]
 fn a_null_max_unused_age_never_runs_the_automatic_clean_up() {
     let env = TestEnv::new();
@@ -1155,7 +1151,7 @@ fn find_prepared_returns_held_entry_for_valid_cache_and_rejects_corrupt_or_locke
 /// `BrowserCache` instance (simulating a new engine process) — verifies the
 /// build by walking metadata alone and runs zero content digests (#2180).
 ///
-/// Covers: setting:browser_cache.verify
+/// Covers: `setting:browser_cache.verify`
 #[test]
 fn a_launch_with_a_matching_record_skips_content_digest_across_processes() {
     use goodfetch_counted_work::{CountedWork, Row};
@@ -1240,7 +1236,7 @@ fn a_launch_with_a_matching_record_skips_content_digest_across_processes() {
 /// its current metadata, whereas `every_launch` attempts to read it and fails
 /// with `internal_error` while keeping the build (#2180).
 ///
-/// Covers: setting:browser_cache.verify
+/// Covers: `setting:browser_cache.verify`
 #[cfg(unix)]
 #[test]
 fn a_matching_record_reads_no_file_content_and_unreadable_file_keeps_build() {
@@ -1338,7 +1334,7 @@ fn prepare_digests(
 /// Missing or corrupt digest records and `browser_cache.verify: every_launch`
 /// all trigger a content digest (#2180).
 ///
-/// Covers: setting:browser_cache.verify
+/// Covers: `setting:browser_cache.verify`
 #[test]
 fn missing_corrupt_record_and_every_launch_trigger_redigest() {
     let env = TestEnv::new();
@@ -1399,7 +1395,7 @@ fn missing_corrupt_record_and_every_launch_trigger_redigest() {
 /// Changed mtime, ctime, size, or file identity triggers a re-digest; added,
 /// removed, or tampered files fail with mismatch errors (#2180).
 ///
-/// Covers: setting:browser_cache.verify
+/// Covers: `setting:browser_cache.verify`
 #[test]
 fn stat_field_identity_and_tree_changes_trigger_redigest_and_catch_tampering() {
     let env = TestEnv::new();
@@ -1461,7 +1457,7 @@ fn stat_field_identity_and_tree_changes_trigger_redigest_and_catch_tampering() {
 
 /// Added, removed, or tampered files fail with mismatch errors (#2180).
 ///
-/// Covers: setting:browser_cache.verify
+/// Covers: `setting:browser_cache.verify`
 #[test]
 fn tree_and_byte_changes_fail_with_mismatch() {
     let env = TestEnv::new();

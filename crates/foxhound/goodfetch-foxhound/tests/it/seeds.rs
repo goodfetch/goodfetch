@@ -5,10 +5,6 @@
 //! a stream of seeds under the credits the engine grants, answering each
 //! in order; and a keep-alive crawl with nothing to do takes seeds from both.
 //! The million-seed streaming memory-bound test lives in `foxhound_heavy`.
-#![expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
 
 use std::cell::RefCell;
 use std::time::Duration;
@@ -94,7 +90,7 @@ fn outcomes(engine: &mut Attached, run_id: &str) -> Vec<(Value, Value)> {
 /// the added one while the crawl runs, and a crawl this engine does not run
 /// answers `run_not_found`.
 ///
-/// Covers: story:6-208, operation:run.add_seed
+/// Covers: `story:6-208`, `operation:run.add_seed`
 #[test]
 fn a_seed_added_to_a_running_crawl_is_committed_at_once_and_answered_as_an_enqueue_is() {
     let env = TestEnv::new();
@@ -166,7 +162,7 @@ fn a_seed_added_to_a_running_crawl_is_committed_at_once_and_answered_as_an_enque
 /// same call from an attempt that already ended fails with
 /// `attempt_ended`, adding nothing.
 ///
-/// Covers: story:6-208, operation:run.add_seed, error:attempt_ended
+/// Covers: `story:6-208`, `operation:run.add_seed`, `error:attempt_ended`
 #[test]
 fn a_seed_added_through_a_handlers_context_is_bound_to_its_attempt() {
     let env = TestEnv::new();
@@ -301,7 +297,7 @@ pub(crate) fn seed(url: &str) -> Value {
 /// each to the handler as it comes, before anything lets it finish; it
 /// finishes `complete` once `run.finish` lets it (golden scenario 12).
 ///
-/// Covers: story:6-210, story:3-128, row:RT-12, setting:crawl.keep_alive, operation:run.add_seed, operation:run.add_seeds
+/// Covers: `story:6-210`, `story:3-128`, `row:RT-12`, `setting:crawl.keep_alive`, `operation:run.add_seed`, `operation:run.add_seeds`
 #[test]
 fn a_keep_alive_crawl_with_nothing_to_do_takes_seeds_from_add_seed_and_add_seeds() {
     let env = TestEnv::new();
@@ -371,7 +367,7 @@ fn a_keep_alive_crawl_with_nothing_to_do_takes_seeds_from_add_seed_and_add_seeds
 /// the batch's order; a batch beyond the credits fails the call with
 /// `invalid_params`.
 ///
-/// Covers: story:6-209, operation:run.add_seeds
+/// Covers: `story:6-209`, `operation:run.add_seeds`
 #[test]
 fn add_seeds_answers_each_seed_in_order_under_the_credits_it_grants() {
     let env = TestEnv::new();

@@ -66,7 +66,7 @@ async fn first_showing(
 /// state, lists each in flight with its phase, attempt and start, and
 /// says how many handlers run against `crawl.handler.concurrency`.
 ///
-/// Covers: story:3-162, operation:run.progress
+/// Covers: `story:3-162`, `operation:run.progress`
 #[test]
 fn a_crawls_progress_counts_its_requests_and_lists_those_in_flight() {
     let env = TestEnv::new();
@@ -136,7 +136,7 @@ fn a_crawls_progress_counts_its_requests_and_lists_those_in_flight() {
 /// live Run. Its last value, which no Run state gives any more, is read
 /// from the file and shows it.
 ///
-/// Covers: story:3-162, operation:run.progress
+/// Covers: `story:3-162`, `operation:run.progress`
 #[test]
 fn a_live_crawls_progress_counts_its_requests_in_memory_and_its_last_value_reads_the_run_file() {
     let env = TestEnv::new();
@@ -221,7 +221,7 @@ fn committed(env: &TestEnv, run_id: &str) -> (Value, Value) {
 /// each value of its progress read once the crawl is idle again shows the
 /// counts its run file then holds.
 ///
-/// Covers: story:3-162, operation:run.progress, operation:run.add_seed, operation:run.retry_failed
+/// Covers: `story:3-162`, `operation:run.progress`, `operation:run.add_seed`, `operation:run.retry_failed`
 #[test]
 fn a_live_crawls_counts_in_memory_are_its_run_files_through_every_ending() {
     let env = TestEnv::new();
@@ -315,7 +315,7 @@ fn a_live_crawls_counts_in_memory_are_its_run_files_through_every_ending() {
 /// flight in the `run.progress` events its Run publishes: the request in
 /// its handler, as `run.progress` answers it.
 ///
-/// Covers: story:3-162, event:run.progress, operation:events.subscribe
+/// Covers: `story:3-162`, `event:run.progress`, `operation:events.subscribe`
 #[test]
 fn a_subscription_reads_a_crawls_requests_in_flight_in_its_runs_progress_events() {
     const SUBSCRIPTION: i64 = 1000;
@@ -390,7 +390,7 @@ fn a_subscription_reads_a_crawls_requests_in_flight_in_its_runs_progress_events(
 
 /// A keep-alive crawl with no work says it is idle until a seed comes.
 ///
-/// Covers: story:3-162, operation:run.progress, setting:crawl.keep_alive
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:crawl.keep_alive`
 #[test]
 fn a_keep_alive_crawl_with_no_work_says_it_is_idle() {
     let env = TestEnv::new();
@@ -430,7 +430,7 @@ fn a_keep_alive_crawl_with_no_work_says_it_is_idle() {
 /// A domain at its own concurrency holds its next request until one in
 /// flight ends, so it is next admitted at no known time.
 ///
-/// Covers: story:3-162, operation:run.progress, setting:politeness.domain.concurrency
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:politeness.domain.concurrency`
 #[test]
 fn a_domain_at_its_concurrency_holds_its_due_requests_under_domain_concurrency() {
     let env = TestEnv::new();
@@ -495,7 +495,7 @@ fn first_group(
 /// A domain whose last request started less than its delay ago holds the
 /// next until the delay has passed since that start.
 ///
-/// Covers: story:3-162, operation:run.progress, setting:politeness.domain.delay
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:politeness.domain.delay`
 #[test]
 fn a_domain_within_its_delay_holds_its_next_request_under_domain_delay_until_it_passed() {
     let group = first_group(
@@ -521,7 +521,7 @@ fn a_domain_within_its_delay_holds_its_next_request_under_domain_delay_until_it_
 /// `politeness.backoff.max`, or `politeness.retry_after.max` when the
 /// site's `Retry-After` is longer than any backoff (ADR 0118).
 ///
-/// Covers: story:3-162, operation:run.progress, setting:politeness.backoff.max, setting:politeness.retry_after.max
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:politeness.backoff.max`, `setting:politeness.retry_after.max`
 #[rstest::rstest]
 #[case::a_backoff(json!({ "status": 503 }), "politeness.backoff.max", 60_000)]
 #[case::a_retry_after_past_any_backoff(
@@ -566,7 +566,7 @@ fn a_domain_that_backs_off_holds_its_requests_under_backoff_naming_the_setting_b
 /// A due request no domain holds waits while the handlers already run
 /// `crawl.handler.concurrency` requests.
 ///
-/// Covers: story:3-162, operation:run.progress, setting:crawl.handler.concurrency
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:crawl.handler.concurrency`
 #[test]
 fn a_due_request_waits_under_handler_concurrency_while_the_handlers_are_busy() {
     let group = first_group(
@@ -593,7 +593,7 @@ fn a_due_request_waits_under_handler_concurrency_while_the_handlers_are_busy() {
 /// minute after the first started; at 0, which admits nothing, both wait
 /// with no next admission.
 ///
-/// Covers: story:3-162, operation:run.progress, setting:admission.max_requests_per_minute
+/// Covers: `story:3-162`, `operation:run.progress`, `setting:admission.max_requests_per_minute`
 #[rstest::rstest]
 #[case::one_a_minute(1, json!({
     "reason": "rate_cap",

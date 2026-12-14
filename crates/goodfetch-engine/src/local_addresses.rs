@@ -130,9 +130,6 @@ impl From<Unavailable> for CallError {
             LocalAddressFailure::NotLaunchedHere => format!(
                 "`{setting}` ({entry}) binds only the browsers this engine launches on this machine, never a Borrowed browser, a third-party CDP browser or a Browser host's: open the Session on a browser the engine launches, or leave `{setting}` unset for its Run"
             ),
-            LocalAddressFailure::ProxyNotRelayed => format!(
-                "`{setting}` ({entry}) cannot hold a Session behind an `https://` proxy, which the egress relay does not chain through, so its browser would reach the proxy from an address the OS chooses: use an `http://` or `socks5://` proxy, or leave `{setting}` unset"
-            ),
         };
         Self::new(
             &LOCAL_ADDRESS_UNAVAILABLE,

@@ -428,7 +428,7 @@ impl ErrorCode {
 
     /// `local_address_unavailable`, in the `unavailable` group, not retryable.
     ///
-    /// `egress.local_addresses` yields no address this host can send from: a listed address the host does not hold, an interface it does not have or that holds no address, or an IPv6 prefix with none of the host's addresses in it and, on Linux, not routed locally with `net.ipv6.ip_nonlocal_bind` on; or a Session whose browser this engine does not launch on this machine (a Borrowed browser, a third-party CDP browser, a Browser host's) or whose `https://` proxy the egress relay does not chain through. The binding is never ignored: assign the address, correct the value, route the prefix to the host, or open the Session on a browser the engine launches here.
+    /// `egress.local_addresses` yields no address this host can send from: a listed address the host does not hold, an interface it does not have or that holds no address, or an IPv6 prefix with none of the host's addresses in it and, on Linux, not routed locally with `net.ipv6.ip_nonlocal_bind` on; or a Session whose browser this engine does not launch on this machine (a Borrowed browser, a third-party CDP browser, a Browser host's). The binding is never ignored: assign the address, correct the value, route the prefix to the host, or open the Session on a browser the engine launches here.
     pub const LOCAL_ADDRESS_UNAVAILABLE: Self = ErrorCode::from_static("local_address_unavailable");
 
     /// `logged_out`, in the `page` group, not retryable.

@@ -92,6 +92,13 @@ fn local_address_unavailable_names_the_entry_and_why_on_the_wire() {
     );
 }
 
+/// `proxy_not_relayed` was removed once the egress relay chained `https://`
+/// upstream proxies (ADR 0044; issue #3753).
+#[test]
+fn proxy_not_relayed_is_no_longer_a_local_address_failure() {
+    assert!(serde_json::from_value::<LocalAddressFailure>(json!("proxy_not_relayed")).is_err());
+}
+
 /// A Rust program's value of `egress.local_addresses` goes on the wire as
 /// the JSON it reads back from (ADR 0083).
 #[rstest]

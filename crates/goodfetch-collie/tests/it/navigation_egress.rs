@@ -23,12 +23,16 @@
 )]
 
 use std::collections::BTreeMap;
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::net::IpAddr;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::cli::BROWSER_HOST;
 use goodfetch_protocol::connection::Surface;
+use goodfetch_protocol::page::browser_host::BrowserHostReady;
 use goodfetch_test_support::{
     Answer, BROWSERS_PATH_VARIABLE, Outcome, ProvingGround, Refusal, Route, Runner, RuntimeFile,
     SsrfCase, SsrfTable, TestEnv, browser_cache, cli,
@@ -1321,6 +1325,530 @@ fn an_exposed_daemon_refuses_a_file_url_even_with_accounts_disabled() {
         ),
         "{went}"
     );
+}
+
+/// Visibly fake non-secret token for `browser-host --token-file` egress tests.
+const BROWSER_HOST_EGRESS_TOKEN: &str = "browser-host-egress-test-token-not-a-secret";
+
+struct HostedBrowserHost {
+    address: String,
+    token_path: std::path::PathBuf,
+    child: std::process::Child,
+    stderr: std::thread::JoinHandle<String>,
+}
+
+impl HostedBrowserHost {
+    fn start(host_env: &TestEnv, cache: &Path) -> Self {
+        let token_path = host_env.folder().join("browser-host.token");
+        std::fs::write(&token_path, BROWSER_HOST_EGRESS_TOKEN).unwrap();
+        let mut child = Command::new(COLLIE)
+            .env_clear()
+            .envs(host_env.env())
+            .env(BROWSERS_PATH_VARIABLE, cache)
+            .args([BROWSER_HOST, "--listen", "127.0.0.1:0", "--token-file"])
+            .arg(&token_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        let stderr = std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr_pipe.read_to_string(&mut buf);
+            buf
+        });
+        let mut reader = BufReader::new(stdout);
+        let mut ready_line = String::new();
+        assert!(
+            reader.read_line(&mut ready_line).unwrap() > 0,
+            "browser-host exited before printing ready JSON"
+        );
+        let ready: BrowserHostReady = serde_json::from_str(ready_line.trim()).unwrap();
+        std::thread::spawn(move || {
+            let mut sink = String::new();
+            let _ = reader.read_to_string(&mut sink);
+        });
+        Self {
+            address: ready.address.to_string(),
+            token_path,
+            child,
+            stderr,
+        }
+    }
+
+    fn wait_ok(mut self, client_stderr: &str) {
+        let status = self.child.wait().unwrap();
+        let host_stderr = self.stderr.join().unwrap_or_default();
+        assert!(
+            status.success(),
+            "browser-host exited with {status}\nhost stderr:\n{host_stderr}\nclient stderr:\n{client_stderr}"
+        );
+    }
+}
+
+/// Driving a page through a hosted `browser-host --listen` refuses `file:`
+/// navigations with `egress_refused` (`rule: "scheme"`) and raw CDP
+/// `Page.navigate` with `cdp_command_refused` at the Browser host boundary,
+/// even from a local non-recipe SDK (ADR 0022, ADR 0089, #2365).
+///
+/// Covers: story:4-6, error:egress_refused, error:cdp_command_refused, command:browser-host, operation:page.goto, operation:cdp_session.send
+#[test]
+fn a_hosted_browser_host_refuses_a_file_url_and_raw_cdp_file_navigation() {
+    let host_env = TestEnv::new();
+    let client_env = TestEnv::new();
+    let cache = browser_cache(&host_env).unwrap();
+    let file = local_file(&host_env, REPORT);
+    let host = HostedBrowserHost::start(&host_env, &cache);
+
+    client_env.user_configuration(&format!(
+        "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        host.address,
+        host.token_path.display()
+    ));
+
+    let mut engine = Attached::start_with(&client_env, COLLIE, BROWSER_DEADLINE, |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+    engine.send(
+        &Hello::needing(Product::Collie)
+            .surface(Surface::SdkPython)
+            .message(),
+    );
+    let _ = engine.next();
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "browser-host-files",
+            "settings": { "egress": { "allowed_domains": ["*"] } },
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let page = opened(&engine.ask(
+        2,
+        "run.new_page",
+        &json!({ "run_id": "browser-host-files" }),
+    ))
+    .page_id
+    .0;
+
+    let went = engine.ask(3, "page.goto", &json!({ "page_id": page, "url": file }));
+    let cdp = engine.ask(4, "page.new_cdp_session", &json!({ "page_id": page }));
+    assert!(cdp.get("result").is_some(), "{cdp}");
+    let cdp_session_id = cdp["result"]["cdp_session_id"].as_str().unwrap().to_owned();
+    let cdp_nav = engine.ask(
+        5,
+        "cdp_session.send",
+        &json!({
+            "cdp_session_id": cdp_session_id,
+            "method": "Page.navigate",
+            "params": { "url": file },
+        }),
+    );
+    let _ = engine.ask(
+        6,
+        "cdp_session.close",
+        &json!({ "cdp_session_id": cdp_session_id }),
+    );
+    let read_md = engine.ask(
+        7,
+        "page.formats",
+        &json!({ "page_id": page, "formats": { "markdown": true } }),
+    );
+    let loaded = read_md["result"]["markdown"]
+        .as_str()
+        .map(|md| md.contains(REPORT));
+    let _ = engine.ask(8, "run.finish", &json!({ "run_id": "browser-host-files" }));
+    let (_, client_stderr) = engine.finish_with_stderr();
+    host.wait_ok(&client_stderr);
+
+    assert_eq!(
+        (error(&went), error(&cdp_nav).0, loaded),
+        (
+            (
+                json!("egress_refused"),
+                json!({ "url": file, "rule": "scheme" })
+            ),
+            json!("cdp_command_refused"),
+            Some(false),
+        ),
+        "went={went}\ncdp_nav={cdp_nav}"
+    );
+}
+
+fn wait_for_report_attached(engine: &mut Attached, next_id: &mut i64, page: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        *next_id += 1;
+        let read = engine.ask(
+            *next_id,
+            "page.formats",
+            &json!({ "page_id": page, "formats": { "markdown": true } }),
+        );
+        if read["result"]["markdown"]
+            .as_str()
+            .is_some_and(|md| md.contains(REPORT))
+        {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn check_lend_file_navigate(
+    engine: &mut Attached,
+    next_id: &mut i64,
+    run_id: &str,
+    page: &str,
+    file: &str,
+    expect_allowed: bool,
+) {
+    *next_id += 1;
+    let lent = engine.ask(*next_id, "page.lend", &json!({ "page_id": page }));
+    assert!(lent["error"].is_null(), "{run_id}: page.lend={lent}");
+    let ws_url = lent["result"]["url"].as_str().unwrap().to_owned();
+    let auth = lent["result"]["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut ws = crate::lending::connect_lend(&ws_url, &auth).unwrap();
+    let sid = crate::lending::attach_lent_page_session(&mut ws, 1);
+    let lend_nav = crate::lending::cdp_call(
+        &mut ws,
+        10,
+        Some(&sid),
+        "Page.navigate",
+        &json!({ "url": file }),
+    );
+    if expect_allowed {
+        assert!(lend_nav["error"].is_null(), "{run_id}: lend_nav={lend_nav}");
+        assert!(
+            wait_for_report_attached(engine, next_id, page),
+            "{run_id}: positive control page.lend Page.navigate(file) did not load report"
+        );
+    } else {
+        let msg = lend_nav["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("cdp_command_refused"),
+            "{run_id}: expected cdp_command_refused for lend Page.navigate, got {lend_nav}"
+        );
+        *next_id += 1;
+        let read_md = engine.ask(
+            *next_id,
+            "page.formats",
+            &json!({ "page_id": page, "formats": { "markdown": true } }),
+        );
+        assert_eq!(
+            read_md["result"]["markdown"]
+                .as_str()
+                .map(|md| md.contains(REPORT)),
+            Some(false),
+            "{run_id}: file report leaked via lend"
+        );
+    }
+    let _ = crate::lending::cdp_call(&mut ws, 11, None, "Browser.close", &json!({}));
+    drop(ws);
+}
+
+fn check_cdp_and_lend_file_access(
+    run_id: &str,
+    surface: Surface,
+    client_surface: Option<Surface>,
+    tags: Option<&[&str]>,
+    expect_allowed: bool,
+) {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let file = local_file(&env, REPORT);
+    let mut engine = Attached::start_with(&env, COLLIE, BROWSER_DEADLINE, |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+    let mut hello = Hello::needing(Product::Collie).surface(surface);
+    if let Some(cs) = client_surface {
+        hello = hello.with(move |params| params.client_surface = Some(cs));
+    }
+    engine.send(&hello.message());
+    let _ = engine.next();
+    let mut start_params = json!({
+        "run_id": run_id,
+        "settings": { "egress": { "allowed_domains": ["*"] } },
+    });
+    if let Some(tags) = tags {
+        start_params["tags"] = json!(tags);
+    }
+    let started = engine.ask(1, "run.start", &start_params);
+    assert!(started.get("result").is_some(), "{run_id}: {started}");
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": run_id })))
+        .page_id
+        .0;
+
+    let cdp = engine.ask(3, "page.new_cdp_session", &json!({ "page_id": page }));
+    assert!(cdp.get("result").is_some(), "{run_id}: {cdp}");
+    let cdp_session_id = cdp["result"]["cdp_session_id"].as_str().unwrap().to_owned();
+    let cdp_nav = engine.ask(
+        4,
+        "cdp_session.send",
+        &json!({
+            "cdp_session_id": cdp_session_id,
+            "method": "Page.navigate",
+            "params": { "url": file },
+        }),
+    );
+    let mut next_id = 10;
+    if expect_allowed {
+        assert!(cdp_nav.get("error").is_none(), "{run_id}: {cdp_nav}");
+        assert!(
+            wait_for_report_attached(&mut engine, &mut next_id, &page),
+            "{run_id}: positive control cdp_session Page.navigate(file) did not load report"
+        );
+    } else {
+        assert_eq!(
+            error(&cdp_nav).0,
+            json!("cdp_command_refused"),
+            "{run_id}: cdp_nav={cdp_nav}"
+        );
+    }
+    next_id += 1;
+    let _ = engine.ask(
+        next_id,
+        "cdp_session.close",
+        &json!({ "cdp_session_id": cdp_session_id }),
+    );
+
+    next_id += 1;
+    let blank = engine.ask(
+        next_id,
+        "page.goto",
+        &json!({ "page_id": page, "url": "about:blank" }),
+    );
+    assert!(blank.get("error").is_none(), "{run_id}: {blank}");
+    check_lend_file_navigate(
+        &mut engine,
+        &mut next_id,
+        run_id,
+        &page,
+        &file,
+        expect_allowed,
+    );
+
+    next_id += 1;
+    let _ = engine.ask(next_id, "run.finish", &json!({ "run_id": run_id }));
+    let _ = engine.finish();
+}
+
+/// Goodfetch Cloud gateway clients (`Surface::Cloud` + `SdkPython`) and Recipe
+/// runs (`goodfetch.recipe:*`) on an Attached engine are refused `file:`
+/// navigations over both `page.new_cdp_session` and `page.lend`, while a local
+/// non-recipe SDK still loads `file:` (ADRs 0056, 0085, 0089, #2365).
+///
+/// Covers: story:4-6, error:cdp_command_refused, operation:page.new_cdp_session, operation:cdp_session.send, operation:page.lend
+#[test]
+fn cloud_gateway_and_recipe_refuse_file_url_via_cdp_session_and_lend() {
+    check_cdp_and_lend_file_access(
+        "cloud-cdp-lend-files",
+        Surface::Cloud,
+        Some(Surface::SdkPython),
+        None,
+        false,
+    );
+    check_cdp_and_lend_file_access(
+        "recipe-cdp-lend-files",
+        Surface::SdkPython,
+        None,
+        Some(&["goodfetch.recipe:cdp-files"]),
+        false,
+    );
+    check_cdp_and_lend_file_access(
+        "local-sdk-cdp-lend-files",
+        Surface::SdkPython,
+        None,
+        None,
+        true,
+    );
+}
+
+fn assert_model_lend_refuses_file_history(
+    model: &mut DaemonClient,
+    page: &str,
+    file_entry_id: i64,
+) {
+    let lent = model.call(9, "page.lend", &json!({ "page_id": page }));
+    assert!(lent["error"].is_null(), "model page.lend={lent}");
+    let ws_url = lent["result"]["url"].as_str().unwrap().to_owned();
+    let auth = lent["result"]["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut ws = crate::lending::connect_lend(&ws_url, &auth).unwrap();
+    let sid = crate::lending::attach_lent_page_session(&mut ws, 1);
+    let reload_file_lend =
+        crate::lending::cdp_call(&mut ws, 10, Some(&sid), "Page.reload", &json!({}));
+    assert!(
+        reload_file_lend["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cdp_command_refused"),
+        "reload_file_lend={reload_file_lend}"
+    );
+    let nav_file_lend = crate::lending::cdp_call(
+        &mut ws,
+        11,
+        Some(&sid),
+        "Page.navigateToHistoryEntry",
+        &json!({ "entryId": file_entry_id }),
+    );
+    assert!(
+        nav_file_lend["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cdp_command_refused"),
+        "nav_file_lend={nav_file_lend}"
+    );
+    let _ = crate::lending::cdp_call(&mut ws, 12, None, "Browser.close", &json!({}));
+    drop(ws);
+}
+
+/// On a Daemon where a program visited `file:` then `http:`, a model client's
+/// raw CDP session (`page.new_cdp_session`) and lent endpoint (`page.lend`)
+/// refuse `Page.navigateToHistoryEntry` and `Page.reload` targeting the `file:`
+/// entry while allowing `Page.reload` on the `http:` entry (ADRs 0085, 0089, #2365).
+///
+/// Covers: story:4-6, error:cdp_command_refused, operation:page.new_cdp_session, operation:cdp_session.send, operation:page.lend
+#[test]
+fn cdp_session_and_lend_refuse_file_history_navigation_for_model_client() {
+    let env = TestEnv::new();
+    env.user_configuration("daemon.idle_timeout = 60000\naccounts.enabled = false\n");
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let file = local_file(&env, REPORT);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+    let started = cli(&env, COLLIE)
+        .env(BROWSERS_PATH_VARIABLE, &cache)
+        .args(["daemon", "start", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(started.exit, Some(0), "{}", started.stderr);
+    let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
+
+    let mut program = daemon_client(&found);
+    let mut model = DaemonClient::opened(
+        &found.endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Mcp)
+            .token(&found.token),
+    );
+    let run = program.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "cdp-history-files",
+            "settings": proving_ground_settings(&proving_ground),
+        }),
+    );
+    assert!(run.get("result").is_some(), "{run}");
+    let page = opened(&program.call(2, "run.new_page", &json!({ "run_id": "cdp-history-files" })))
+        .page_id
+        .0;
+
+    let page_a = proving_ground.url("catalog.test", "/catalog/1");
+    assert!(
+        program
+            .call(3, "page.goto", &json!({ "page_id": page, "url": file }))
+            .get("error")
+            .is_none()
+    );
+    assert!(
+        program
+            .call(4, "page.goto", &json!({ "page_id": page, "url": page_a }))
+            .get("error")
+            .is_none()
+    );
+
+    let cdp = model.call(1, "page.new_cdp_session", &json!({ "page_id": page }));
+    let cdp_sid = cdp["result"]["cdp_session_id"].as_str().unwrap().to_owned();
+    let history = model.call(
+        2,
+        "cdp_session.send",
+        &json!({
+            "cdp_session_id": cdp_sid,
+            "method": "Page.getNavigationHistory",
+            "params": {},
+        }),
+    );
+    let file_entry_id = history["result"]["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| {
+            entry["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("file:"))
+        })
+        .expect("file: entry in history")["id"]
+        .as_i64()
+        .unwrap();
+
+    let nav_file = model.call(
+        3,
+        "cdp_session.send",
+        &json!({
+            "cdp_session_id": cdp_sid,
+            "method": "Page.navigateToHistoryEntry",
+            "params": { "entryId": file_entry_id },
+        }),
+    );
+    assert_eq!(
+        error(&nav_file).0,
+        json!("cdp_command_refused"),
+        "{nav_file}"
+    );
+
+    let reload_http = model.call(
+        4,
+        "cdp_session.send",
+        &json!({ "cdp_session_id": cdp_sid, "method": "Page.reload", "params": {} }),
+    );
+    assert!(reload_http.get("error").is_none(), "{reload_http}");
+    let _ = model.call(
+        5,
+        "cdp_session.close",
+        &json!({ "cdp_session_id": cdp_sid }),
+    );
+
+    assert!(
+        program
+            .call(5, "page.go_back", &json!({ "page_id": page }))
+            .get("error")
+            .is_none()
+    );
+    let cdp2 = model.call(6, "page.new_cdp_session", &json!({ "page_id": page }));
+    let cdp_sid2 = cdp2["result"]["cdp_session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reload_file_cdp = model.call(
+        7,
+        "cdp_session.send",
+        &json!({ "cdp_session_id": cdp_sid2, "method": "Page.reload", "params": {} }),
+    );
+    assert_eq!(
+        error(&reload_file_cdp).0,
+        json!("cdp_command_refused"),
+        "{reload_file_cdp}"
+    );
+    let _ = model.call(
+        8,
+        "cdp_session.close",
+        &json!({ "cdp_session_id": cdp_sid2 }),
+    );
+
+    assert_model_lend_refuses_file_history(&mut model, &page, file_entry_id);
+
+    let _ = program.call(6, "run.finish", &json!({ "run_id": "cdp-history-files" }));
+    drop((model, program));
 }
 
 /// A navigation the policy refuses answers once the browser's error page

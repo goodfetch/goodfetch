@@ -95,6 +95,10 @@ const ENDED_CONNECTIONS: usize = 16;
 /// wait for the Daemon's loop before the next asker waits for room.
 const ASKS: usize = 1;
 
+/// Synthetic [`ConnectionId`] for internal daemon-side dispatch handles that
+/// are not client connections (forwarded group calls and the HTTP listener).
+const INTERNAL_CONNECTION_ID: ConnectionId = u64::MAX;
+
 /// What a Daemon runs with beside its engine's [`Dependencies`](crate::Dependencies).
 pub struct DaemonOptions {
     /// The per-launch token every `hello` must carry, from the OS
@@ -547,7 +551,7 @@ impl Shared {
 
     fn daemon_dispatch(self: &Arc<Self>) -> Arc<DaemonDispatch> {
         Arc::new(DaemonDispatch {
-            side: self.connection_side(0, Closing::default()),
+            side: self.connection_side(INTERNAL_CONNECTION_ID, Closing::default()),
             exposed: self.websocket.is_some(),
         })
     }
@@ -840,7 +844,7 @@ fn serve_http_listener(
     let Some(options) = options else {
         return;
     };
-    let daemon = shared.connection_side(u64::MAX, Closing::default());
+    let daemon = shared.connection_side(INTERNAL_CONNECTION_ID, Closing::default());
     let shared_for_connection = Arc::clone(shared);
     let open_connection: Arc<dyn Fn(ConnectionId, Closing) -> Arc<dyn DaemonSide> + Send + Sync> =
         Arc::new(move |connection, closing| {

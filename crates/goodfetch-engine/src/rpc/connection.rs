@@ -885,6 +885,10 @@ fn open_context(
         engine,
         daemon,
         exposed: matches!(access, Access::Exposed(..)),
+        browser_host: matches!(
+            access,
+            Access::BrowserHost(..) | Access::BrowserHostOutbound(_)
+        ),
         log,
     });
     let state = if matches!(access, Access::BrowserHostOutbound(_)) {
@@ -2546,6 +2550,7 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 engine,
                 daemon,
                 exposed,
+                browser_host: false,
                 log: ConnectionLog::none(),
             });
             let token = CancellationToken::new();
@@ -3751,6 +3756,7 @@ async fn http_connection_context(
         engine: context.engine.clone(),
         daemon: Some(Arc::clone(&context.daemon)),
         exposed: context.exposed,
+        browser_host: false,
         log: ConnectionLog::none(),
     });
     if accepted.surface.runs_outlive_connection() {

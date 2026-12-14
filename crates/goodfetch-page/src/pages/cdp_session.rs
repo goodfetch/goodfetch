@@ -200,14 +200,7 @@ impl Pages {
             .begin_external_driver(PAGE_NEW_CDP_SESSION.name)
             .await?;
 
-        let exposed = context.exposed();
-        let resolved_settings = page
-            .run
-            .identity
-            .settings()
-            .map(goodfetch_engine::settings::RunSettings::resolved);
-        let shared_host =
-            exposed || goodfetch_engine::accounts::enabled(resolved_settings, exposed);
+        let shared_host = !context.navigator(&page.run.identity).reads_files();
 
         let (cdp_session_id, open) =
             self.cdp_sessions
@@ -266,21 +259,15 @@ impl Pages {
 
         let arguments = params.params.unwrap_or_else(|| json!({}));
         let access = open.page.driver.access_info();
-        if let Some(reason) = refused_command(
+        let decision = classify_session_command(
             &params.method,
             &arguments,
             access.browser_context_id,
             access.borrowed,
             open.shared_host,
-        ) {
-            return Err(CallError::new(
-                &CDP_COMMAND_REFUSED,
-                format!("CDP command `{}` refused: {reason}", params.method),
-                &CdpCommandRefusedDetails {
-                    method: params.method,
-                    reason: reason.to_owned(),
-                },
-            ));
+        );
+        if let CommandDecision::Refuse(reason) = decision {
+            return Err(cdp_command_refused(params.method, reason));
         }
 
         if let Err(withheld) = check_lease(&open.page, CDP_SESSION_SEND.name) {
@@ -293,6 +280,18 @@ impl Pages {
         let call = Call::Action {
             operation: CDP_SESSION_SEND.name,
         };
+        if matches!(decision, CommandDecision::CheckHistory)
+            && let Err(reason) = lending::check_shared_host_history(
+                &open.page.driver,
+                crate::cdp::driver::RawCdpTarget::Page,
+                &params.method,
+                &arguments,
+                &call,
+            )
+            .await
+        {
+            return Err(cdp_command_refused(params.method, reason));
+        }
         let result = open
             .page
             .driver
@@ -419,32 +418,35 @@ impl Pages {
     }
 }
 
-/// Refuses raw CDP commands on a page CDP session using the shared ADR 0089
+/// Classifies a raw CDP command on a page CDP session using the shared ADR 0089
 /// command table (`lending/command_table.json`) plus page-only restrictions:
 /// no target management (`Target.*`), no `Page.close`, no browser/download
-/// mutation, and full `shared_host` restrictions (ADRs 0085 and 0089).
-pub(crate) fn refused_command(
+/// mutation, and full `shared_host` restrictions including history-entry checks
+/// (ADRs 0085 and 0089).
+pub(crate) fn classify_session_command(
     method: &str,
     params: &Value,
     browser_context_id: &str,
     borrowed: bool,
     shared_host: bool,
-) -> Option<&'static str> {
+) -> CommandDecision {
     if method.starts_with("Target.") {
-        return Some("a page CDP session cannot manage or attach to targets");
+        return CommandDecision::Refuse("a page CDP session cannot manage or attach to targets");
     }
     if method == "Page.close" {
-        return Some("a page CDP session cannot close its target; use `page.close`");
+        return CommandDecision::Refuse(
+            "a page CDP session cannot close its target; use `page.close`",
+        );
     }
     if matches!(
         method,
         "Browser.close" | "Browser.crash" | "Browser.crashGpuProcess"
     ) {
-        return if borrowed {
-            Some("a Borrowed browser cannot be closed or crashed from a CDP session")
+        return CommandDecision::Refuse(if borrowed {
+            "a Borrowed browser cannot be closed or crashed from a CDP session"
         } else {
-            Some("a page CDP session cannot close or crash the browser")
-        };
+            "a page CDP session cannot close or crash the browser"
+        });
     }
     match lending::classify_command(
         method,
@@ -453,16 +455,45 @@ pub(crate) fn refused_command(
         browser_context_id,
         shared_host,
     ) {
-        CommandDecision::Pass | CommandDecision::RescopeContext => None,
-        CommandDecision::EndAttach => Some("a page CDP session cannot close the browser"),
+        CommandDecision::Pass | CommandDecision::RescopeContext => CommandDecision::Pass,
+        CommandDecision::CheckHistory => CommandDecision::CheckHistory,
+        CommandDecision::EndAttach => {
+            CommandDecision::Refuse("a page CDP session cannot close the browser")
+        }
         CommandDecision::NoOp => {
-            Some("download behaviour cannot be changed from a page CDP session")
+            CommandDecision::Refuse("download behaviour cannot be changed from a page CDP session")
         }
         CommandDecision::HandleTargets => {
-            Some("target or window management is refused on a page CDP session")
+            CommandDecision::Refuse("target or window management is refused on a page CDP session")
         }
-        CommandDecision::Refuse(reason) => Some(reason),
+        CommandDecision::Refuse(reason) => CommandDecision::Refuse(reason),
     }
+}
+
+/// Refuses raw CDP commands on a page CDP session when statically disallowed.
+#[cfg(test)]
+pub(crate) fn refused_command(
+    method: &str,
+    params: &Value,
+    browser_context_id: &str,
+    borrowed: bool,
+    shared_host: bool,
+) -> Option<&'static str> {
+    match classify_session_command(method, params, browser_context_id, borrowed, shared_host) {
+        CommandDecision::Refuse(reason) => Some(reason),
+        _ => None,
+    }
+}
+
+fn cdp_command_refused(method: String, reason: &'static str) -> CallError {
+    CallError::new(
+        &CDP_COMMAND_REFUSED,
+        format!("CDP command `{method}` refused: {reason}"),
+        &CdpCommandRefusedDetails {
+            method,
+            reason: reason.to_owned(),
+        },
+    )
 }
 
 fn cdp_session_closed(id: &CdpSessionId) -> CallError {

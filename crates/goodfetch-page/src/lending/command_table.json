@@ -306,7 +306,23 @@
     },
     "Page.navigate": {
       "class": "shared_host_restricted",
-      "note": "file: navigations are refused on a Daemon with accounts, an Exposed Daemon, or a Daemon group."
+      "note": "Non-HTTP(S) navigations (including file:, chrome:, view-source:, data:, and ftp:) are refused on shared hosts, models, and recipe runs."
+    },
+    "Page.reload": {
+      "class": "shared_host_restricted",
+      "note": "Reloading a non-HTTP(S) history entry is refused on shared hosts, models, and recipe runs."
+    },
+    "Page.navigateToHistoryEntry": {
+      "class": "shared_host_restricted",
+      "note": "Navigating to a non-HTTP(S) history entry is refused on shared hosts, models, and recipe runs."
+    },
+    "Fetch.continueRequest": {
+      "class": "shared_host_restricted",
+      "note": "Rewriting a paused request to a non-HTTP(S) URL is refused on shared hosts, models, and recipe runs."
+    },
+    "Network.loadNetworkResource": {
+      "class": "shared_host_restricted",
+      "note": "Loading a non-HTTP(S) network resource is refused on shared hosts, models, and recipe runs."
     }
   }
 }

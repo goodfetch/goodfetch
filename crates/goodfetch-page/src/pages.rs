@@ -2251,17 +2251,7 @@ impl Pages {
             )
             .await?;
         span.record("run_id", page.run.identity.id().as_str());
-        let navigator = Navigator {
-            acting_for_model: context.surface().acts_for_model(),
-            recipe_run: page.run.identity.is_recipe_run(),
-            // A Daemon with accounts, an Exposed Daemon, a Daemon group member,
-            // or an engine behind Goodfetch Cloud's gateway serves people other
-            // than the program's own (ADRs 0056, 0089, 0149).
-            accounts: context.serves_accounts()
-                || context.exposed()
-                || context.behind_gateway()
-                || context.engine().in_group(),
-        };
+        let navigator = context.navigator(&page.run.identity);
         let Some(AdmittedDestination {
             reservation: request_reservation,
             going: resolved_going,

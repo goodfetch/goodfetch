@@ -395,6 +395,17 @@ pub struct RerouteAdoptedDomainRequest {
     pub excluded_partitions: Vec<u32>,
 }
 
+/// The machine running `runs adopt` can differ from the member whose
+/// volume it reads. Share the source with the Lead without changing the
+/// public request type. Older peers omit this field (ADR 0055).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AdoptionReroute {
+    #[serde(flatten)]
+    pub(crate) request: RerouteAdoptedDomainRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) from_member: Option<String>,
+}
+
 /// Response for `partition.reroute_adopted_domain` (#4501).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RerouteAdoptedDomainResponse {
@@ -1088,12 +1099,15 @@ async fn adopt_one_domain_snapshot(
             .peer
             .call_lead_extension(
                 PEER_REROUTE_ADOPTED_DOMAIN.to_owned(),
-                serde_json::to_value(RerouteAdoptedDomainRequest {
-                    crawl_id: target.crawl_id.clone(),
-                    domain_key: domain_key.clone(),
-                    excluded_partitions: excluded_partitions.clone(),
+                serde_json::to_value(AdoptionReroute {
+                    request: RerouteAdoptedDomainRequest {
+                        crawl_id: target.crawl_id.clone(),
+                        domain_key: domain_key.clone(),
+                        excluded_partitions: excluded_partitions.clone(),
+                    },
+                    from_member: Some(target.departed.to_owned()),
                 })
-                .expect("invariant: RerouteAdoptedDomainRequest encodes"),
+                .expect("invariant: AdoptionReroute encodes"),
             )
             .await?;
         let reroute: RerouteAdoptedDomainResponse =

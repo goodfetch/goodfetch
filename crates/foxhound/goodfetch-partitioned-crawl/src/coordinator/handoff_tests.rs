@@ -2598,6 +2598,22 @@ async fn withdrawn_source_recognizes_only_its_own_later_activation(
                 .await
                 .unwrap();
             assert_eq!(stale["acked"], false, "{stale}");
+
+            // A negative acknowledgement of pending work tells runs adopt
+            // to exclude this live owner and reroute to another Partition.
+            handoff
+                .snapshot
+                .pending
+                .push(make_moving_handoff_item("https://moving.test/pending"));
+            let superseded = receive
+                .handle(
+                    request.from_member.clone(),
+                    LeadEpoch::new(1),
+                    serde_json::to_value(&handoff).unwrap(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(superseded.code(), ProtocolFailure::InternalError.name());
             let delayed = receiver_activation(activate.as_ref(), &activation_for(&handoff))
                 .await
                 .unwrap();

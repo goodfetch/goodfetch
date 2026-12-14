@@ -413,12 +413,14 @@ struct FakeAdoptPeer {
     live_members: Vec<String>,
     archived: Mutex<Vec<ArchivedPartition>>,
     current_map: Mutex<PartitionMap>,
+    reroutes: Mutex<Vec<Value>>,
 }
 
 impl FakeAdoptPeer {
     fn new(new_map: PartitionMap, outcomes: BTreeMap<String, FakeHandoffOutcome>) -> Self {
         Self {
             current_map: Mutex::new(new_map.clone()),
+            reroutes: Mutex::new(Vec::new()),
             new_map,
             outcomes,
             member_outcomes: BTreeMap::new(),
@@ -434,6 +436,7 @@ impl FakeAdoptPeer {
     ) -> Self {
         Self {
             current_map: Mutex::new(new_map.clone()),
+            reroutes: Mutex::new(Vec::new()),
             new_map,
             outcomes: BTreeMap::new(),
             member_outcomes,
@@ -463,6 +466,7 @@ impl AdoptPeerClient for FakeAdoptPeer {
             return Box::pin(async { Ok(json!({ "ok": true })) });
         }
         if extension_method == PEER_REROUTE_ADOPTED_DOMAIN {
+            self.reroutes.lock().unwrap().push(payload.clone());
             let req: RerouteAdoptedDomainRequest = serde_json::from_value(payload).unwrap();
             let mut guard = self.current_map.lock().unwrap();
             let chosen = guard
@@ -680,7 +684,7 @@ async fn partition_adopt_hook_flushes_acked_domains_before_returning_mid_loop_er
 ) {
     let (_env, folder, new_map) =
         create_kept_partition_folder("kept-mid-err", "alpha.test", "beta.test");
-    let peer: Arc<dyn AdoptPeerClient> = Arc::new(FakeAdoptPeer::new(
+    let peer = Arc::new(FakeAdoptPeer::new(
         new_map,
         BTreeMap::from([
             ("alpha.test".to_owned(), FakeHandoffOutcome::Acked),
@@ -689,9 +693,14 @@ async fn partition_adopt_hook_flushes_acked_domains_before_returning_mid_loop_er
     ));
 
     let err = PartitionAdoptHook
-        .try_adopt_folder(folder.clone(), Some("member-a".to_owned()), peer)
+        .try_adopt_folder(
+            folder.clone(),
+            Some("member-a".to_owned()),
+            Arc::clone(&peer) as Arc<dyn AdoptPeerClient>,
+        )
         .await
         .unwrap_err();
+    assert!(peer.reroutes.lock().unwrap().is_empty());
     assert_eq!(err.code(), ProtocolFailure::InternalError.name());
 
     let conn = Connection::open_with_flags(
@@ -1391,6 +1400,9 @@ async fn adopt_reroutes_pending_domain_from_closed_primary_owner_to_live_partiti
         )
         .await
         .expect("rerouted adopt succeeds");
+    let reroutes = peer.reroutes.lock().unwrap();
+    assert_eq!(reroutes.len(), 1);
+    assert_eq!(reroutes[0]["from_member"], "member-a");
     let AdoptHookOutcome::Handled { adopted, skipped } = outcome else {
         panic!("expected Handled outcome, got {outcome:?}");
     };

@@ -4961,11 +4961,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_older_peer_can_reroute_without_the_departed_members_name() {
+        verify_reroute_after_concurrent_bump(None).await;
+    }
+
+    #[tokio::test]
+    async fn reroute_adopted_domain_retries_on_concurrent_epoch_bump_without_clobbering() {
+        verify_reroute_after_concurrent_bump(Some("worker-a")).await;
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "verifies RerouteAdoptedDomainHandler retry under concurrent epoch bump with inline fake GroupPeer"
     )]
-    async fn reroute_adopted_domain_retries_on_concurrent_epoch_bump_without_clobbering() {
+    async fn verify_reroute_after_concurrent_bump(from_member: Option<&str>) {
         use std::collections::{BTreeMap, BTreeSet};
 
         use goodfetch_crawl::CrawlRuntime;
@@ -5017,7 +5026,10 @@ mod tests {
             datasets: Vec::new(),
             records: BTreeMap::new(),
         };
-        let map_e2 = PartitionMap::new(2, vec![slot_lead, slot_b]);
+        let mut map_e2 = PartitionMap::new(2, vec![slot_lead, slot_b]);
+        // The closed target (0), the caller and the departed member
+        // differ. The newly selected live owner is a fourth member.
+        map_e2.domain_overrides.insert("adopted.test".to_owned(), 0);
         state.cache_record(PartitionedCrawlRecord {
             crawl_id: crawl_id.clone(),
             map: map_e2,
@@ -5035,9 +5047,18 @@ mod tests {
         let crawl_id_for_peer = crawl_id.clone();
         let slot_c_for_peer = slot_c.clone();
         let archived_a_for_peer = archived_a.clone();
+        let holds = Arc::new(Mutex::new(Vec::new()));
+        let sent = Arc::clone(&holds);
         let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::new(
             "lead",
-            |_, _| Ok(json!({ "ok": true })),
+            move |method, payload| {
+                if method == crate::handoff::PEER_PUBLISH_MAP
+                    && let Some(source) = payload["hold_incoming_from"].get("adopted.test")
+                {
+                    sent.lock().push(source.clone());
+                }
+                Ok(json!({ "ok": true }))
+            },
             move |_, _| {
                 let should_bump = {
                     let mut flag = bumped.lock();
@@ -5092,17 +5113,17 @@ mod tests {
         );
 
         let handler = RerouteAdoptedDomainHandler(Arc::clone(&state));
+        let mut payload = serde_json::to_value(RerouteAdoptedDomainRequest {
+            crawl_id: crawl_id.clone(),
+            domain_key: "adopted.test".to_owned(),
+            excluded_partitions: vec![0],
+        })
+        .unwrap();
+        if let Some(departed) = from_member {
+            payload["from_member"] = json!(departed);
+        }
         let raw = handler
-            .handle(
-                "worker-a".to_owned(),
-                LeadEpoch::new(1),
-                serde_json::to_value(RerouteAdoptedDomainRequest {
-                    crawl_id: crawl_id.clone(),
-                    domain_key: "adopted.test".to_owned(),
-                    excluded_partitions: vec![0],
-                })
-                .unwrap(),
-            )
+            .handle("adopting-member".to_owned(), LeadEpoch::new(1), payload)
             .await
             .expect("reroute succeeds after retrying on concurrent epoch bump");
         let resp: RerouteAdoptedDomainResponse = serde_json::from_value(raw).unwrap();
@@ -5132,6 +5153,8 @@ mod tests {
             "concurrently archived departed entry must NOT be clobbered"
         );
         assert_eq!(stored.departed[0].run_id, archived_a.run_id);
+        let expected = from_member.unwrap_or("lead");
+        assert_eq!(*holds.lock(), [json!(expected)]);
         owner.stop().await;
     }
 

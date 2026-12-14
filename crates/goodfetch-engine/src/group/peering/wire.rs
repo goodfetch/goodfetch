@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::BASE64;
+use goodfetch_protocol::catalog::ErrorCodeDefinition;
 use goodfetch_protocol::daemon::DaemonToken;
 use goodfetch_protocol::group::{
-    GROUP_LEAD_UNREACHABLE, GROUP_MEMBER_UNKNOWN, JOIN, LeadEpoch, PEER_PROTOCOL_VERSION,
-    PeerJoinParams, PeerJoinResult,
+    GROUP_LEAD_UNREACHABLE, GROUP_MEMBER_UNKNOWN, GROUP_MEMBER_UNREACHABLE, JOIN, LeadEpoch,
+    PEER_PROTOCOL_VERSION, PeerJoinParams, PeerJoinResult,
 };
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, ServerName};
@@ -44,6 +45,40 @@ const READ_BYTES: usize = 8 * 1024;
 /// The server name a Daemon that joins dials: its verifier checks the
 /// authority it pinned, not a name, since it knows no Group member's yet.
 const LEAD: &str = "lead-daemon";
+
+/// Which peer role an outbound dial targets, selecting its error code and
+/// prose for unreachable, revoked-certificate, and unexpected-reply failures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialTarget {
+    LeadDaemon,
+    GroupMember,
+}
+
+impl DialTarget {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::LeadDaemon => "Lead Daemon",
+            Self::GroupMember => "Group member",
+        }
+    }
+
+    const fn unreachable_error(self) -> &'static ErrorCodeDefinition {
+        match self {
+            Self::LeadDaemon => &GROUP_LEAD_UNREACHABLE,
+            Self::GroupMember => &GROUP_MEMBER_UNREACHABLE,
+        }
+    }
+}
+
+/// Parameters for opening one mutual-TLS peer link and sending one request.
+struct PeerDial<'a> {
+    target: DialTarget,
+    kept: &'a KeptIdentity,
+    peer_name: &'a str,
+    peer_address: &'a str,
+    clock: Clock,
+    timeout: Duration,
+}
 
 /// Who asks the Lead Daemon to join its group.
 pub(in crate::group) struct Asking<'a> {
@@ -89,7 +124,11 @@ pub(in crate::group) async fn ask_to_join(
     let answered = tokio::select! {
         answered = exchange(asking, identity, clock) => answered?,
         () = clock.sleep(timeout) => {
-            return Err(unreachable(asking.lead, "it gave no answer in time"));
+            return Err(unreachable(
+                DialTarget::LeadDaemon,
+                asking.lead,
+                "it gave no answer in time",
+            ));
         }
     };
     let unreadable = || {
@@ -121,7 +160,7 @@ async fn exchange(
 ) -> Result<PeerJoinResult, CallError> {
     let stream = connect_peer(asking.lead)
         .await
-        .map_err(|error| unreachable(asking.lead, &error))?;
+        .map_err(|error| unreachable(DialTarget::LeadDaemon, asking.lead, &error))?;
     let server =
         ServerName::try_from(LEAD).expect("invariant: the Lead Daemon's name is a DNS name");
     let mut stream = TlsConnector::from(Arc::new(joining(asking.pin, clock)))
@@ -135,7 +174,7 @@ async fn exchange(
             if certificate {
                 mismatch(asking.lead)
             } else {
-                unreachable(asking.lead, &error)
+                unreachable(DialTarget::LeadDaemon, asking.lead, &error)
             }
         })?;
     let params = PeerJoinParams {
@@ -147,12 +186,40 @@ async fn exchange(
         public_key: BASE64.encode(asking.public_key.raw()),
         peer_address: asking.peer_address.to_owned(),
     };
-    ask(&mut stream, asking.lead, JOIN, &params).await
+    ask_on(
+        DialTarget::LeadDaemon,
+        &mut stream,
+        asking.lead,
+        JOIN,
+        &params,
+    )
+    .await
 }
 
 /// Opens a mutual-TLS 1.3 peer link from `kept` to the Group member
 /// `peer_name` at `peer_address`, verified at `clock`.
+///
+/// # Errors
+///
+/// `group_member_unreachable` when the Group member does not answer.
 pub(super) async fn connect_peer_tls(
+    kept: &KeptIdentity,
+    peer_name: &str,
+    peer_address: &str,
+    clock: Clock,
+) -> Result<tokio_rustls::client::TlsStream<PeerStream>, CallError> {
+    connect_tls(
+        DialTarget::GroupMember,
+        kept,
+        peer_name,
+        peer_address,
+        clock,
+    )
+    .await
+}
+
+async fn connect_tls(
+    target: DialTarget,
     kept: &KeptIdentity,
     peer_name: &str,
     peer_address: &str,
@@ -163,16 +230,62 @@ pub(super) async fn connect_peer_tls(
         connecting(kept.presented(), &kept.trust(), clock).map_err(|error| internal(&error))?;
     let stream = connect_peer(peer_address)
         .await
-        .map_err(|error| unreachable(peer_address, &error))?;
+        .map_err(|error| unreachable(target, peer_address, &error))?;
     TlsConnector::from(Arc::new(config))
         .connect(name.server_name(), stream)
         .await
-        .map_err(|error| unreachable(peer_address, &error))
+        .map_err(|error| unreachable(target, peer_address, &error))
+}
+
+async fn ask_target<T: DeserializeOwned>(
+    dial: &PeerDial<'_>,
+    method: &str,
+    params: &impl Serialize,
+) -> Result<T, CallError> {
+    let asked = async {
+        let mut stream = connect_tls(
+            dial.target,
+            dial.kept,
+            dial.peer_name,
+            dial.peer_address,
+            dial.clock,
+        )
+        .await?;
+        let answered = match dial.target {
+            DialTarget::LeadDaemon => {
+                ask_on(
+                    DialTarget::LeadDaemon,
+                    &mut stream,
+                    dial.peer_address,
+                    method,
+                    params,
+                )
+                .await?
+            }
+            DialTarget::GroupMember => ask(&mut stream, dial.peer_address, method, params).await?,
+        };
+        if let Err(error) = stream.shutdown().await {
+            tracing::debug!(%error, "a peer link did not close cleanly");
+        }
+        Ok(answered)
+    };
+    tokio::select! {
+        asked = asked => asked,
+        () = dial.clock.sleep(dial.timeout) => {
+            Err(unreachable(dial.target, dial.peer_address, "it gave no answer in time"))
+        }
+    }
 }
 
 /// Sends the Group member `peer_name` at `peer_address` the one request
 /// `method` with `params`, on a peer link `kept` opens with its certificate
 /// at `clock`, and reads its answer.
+///
+/// # Errors
+///
+/// `group_member_unreachable` when the Group member gives no answer in time,
+/// `group_member_unknown` when it refuses the certificate as revoked, and
+/// its own refusal.
 pub(super) async fn ask_peer<T: DeserializeOwned>(
     kept: &KeptIdentity,
     peer_name: &str,
@@ -182,18 +295,15 @@ pub(super) async fn ask_peer<T: DeserializeOwned>(
     method: &str,
     params: &impl Serialize,
 ) -> Result<T, CallError> {
-    let asked = async {
-        let mut stream = connect_peer_tls(kept, peer_name, peer_address, clock).await?;
-        let answered = ask(&mut stream, peer_address, method, params).await?;
-        if let Err(error) = stream.shutdown().await {
-            tracing::debug!(%error, "a peer link did not close cleanly");
-        }
-        Ok(answered)
+    let dial = PeerDial {
+        target: DialTarget::GroupMember,
+        kept,
+        peer_name,
+        peer_address,
+        clock,
+        timeout,
     };
-    tokio::select! {
-        asked = asked => asked,
-        () = clock.sleep(timeout) => Err(unreachable(peer_address, "it gave no answer in time")),
-    }
+    ask_target(&dial, method, params).await
 }
 
 /// Sends the Lead Daemon of the Group member `kept` the one request
@@ -212,16 +322,15 @@ pub(super) async fn ask_lead<T: DeserializeOwned>(
     method: &str,
     params: &impl Serialize,
 ) -> Result<T, CallError> {
-    ask_peer(
+    let dial = PeerDial {
+        target: DialTarget::LeadDaemon,
         kept,
-        &kept.lead_name,
-        &kept.lead_address,
+        peer_name: &kept.lead_name,
+        peer_address: &kept.lead_address,
         clock,
         timeout,
-        method,
-        params,
-    )
-    .await
+    };
+    ask_target(&dial, method, params).await
 }
 
 /// Resolves the peer opening timeout from `home`'s machine settings for
@@ -248,15 +357,25 @@ pub(super) async fn offline_opening_timeout(
         .await
 }
 
-/// Sends the peer at `address` the one request `method` with `params` on
-/// `stream` and reads its answer.
+/// Sends the Group member at `address` the one request `method` with `params`
+/// on `stream` and reads its answer.
 ///
 /// # Errors
 ///
-/// `group_lead_unreachable` when the link closes first,
+/// `group_member_unreachable` when the link closes first,
 /// `group_member_unknown` when the peer closes it on this side's
 /// certificate as revoked, and the peer's own refusal.
 pub(super) async fn ask<T: DeserializeOwned>(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    address: &str,
+    method: &str,
+    params: &impl Serialize,
+) -> Result<T, CallError> {
+    ask_on(DialTarget::GroupMember, stream, address, method, params).await
+}
+
+async fn ask_on<T: DeserializeOwned>(
+    target: DialTarget,
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     address: &str,
     method: &str,
@@ -266,6 +385,7 @@ pub(super) async fn ask<T: DeserializeOwned>(
         request_line(&RequestId::Number(1), method, params).map_err(|error| internal(&error))?;
     if !write(stream, &request).await {
         return Err(unreachable(
+            target,
             address,
             "the link closed before the request was sent",
         ));
@@ -276,17 +396,25 @@ pub(super) async fn ask<T: DeserializeOwned>(
             return Err(CallError::new(
                 &GROUP_MEMBER_UNKNOWN,
                 format!(
-                    "The Lead Daemon at `{address}` refused this Daemon's certificate as revoked: it is no Group member any more."
+                    "The {} at `{address}` refused this Daemon's certificate as revoked: it is no Group member any more.",
+                    target.label()
                 ),
                 &(),
             ));
         }
-        return Err(unreachable(address, "the link closed before its answer"));
+        return Err(unreachable(
+            target,
+            address,
+            "the link closed before its answer",
+        ));
     };
     let unexpected = || {
         CallError::protocol(
             ProtocolFailure::InternalError,
-            format!("the Lead Daemon's answer to `{method}` is not the peer protocol's"),
+            format!(
+                "the {}'s answer to `{method}` is not the peer protocol's",
+                target.label()
+            ),
         )
     };
     match decode(reply) {
@@ -301,11 +429,12 @@ pub(super) async fn ask<T: DeserializeOwned>(
     }
 }
 
-/// `group_lead_unreachable` for the peer at `address`.
-fn unreachable(address: &str, why: impl std::fmt::Display) -> CallError {
+/// `group_lead_unreachable` or `group_member_unreachable` for `target` at
+/// `address`.
+fn unreachable(target: DialTarget, address: &str, why: impl std::fmt::Display) -> CallError {
     CallError::new(
-        &GROUP_LEAD_UNREACHABLE,
-        format!("No Lead Daemon answered at `{address}`: {why}."),
+        target.unreachable_error(),
+        format!("No {} answered at `{address}`: {why}.", target.label()),
         &(),
     )
 }
@@ -408,5 +537,176 @@ impl Lines {
             }
             self.ready.extend(frames);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, ErrorKind};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use goodfetch_protocol::group::GROUP_MEMBER_UNREACHABLE;
+    use serde_json::json;
+
+    use super::*;
+
+    enum ReadBehavior {
+        Eof,
+        RevokedAlert,
+        Bytes(Vec<u8>),
+    }
+
+    struct ScriptedStream {
+        read: Option<ReadBehavior>,
+    }
+
+    impl ScriptedStream {
+        fn new(read: ReadBehavior) -> Self {
+            Self { read: Some(read) }
+        }
+    }
+
+    impl AsyncRead for ScriptedStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.read.take() {
+                None | Some(ReadBehavior::Eof) => Poll::Ready(Ok(())),
+                Some(ReadBehavior::RevokedAlert) => Poll::Ready(Err(io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRevoked),
+                ))),
+                Some(ReadBehavior::Bytes(bytes)) => {
+                    buf.put_slice(&bytes);
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+    }
+
+    impl AsyncWrite for ScriptedStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn ask_emits_group_member_scoped_errors_on_revoked_cert_unexpected_reply_and_eof() {
+        goodfetch_test_support::runtime().block_on(async {
+            let mut revoked_stream = ScriptedStream::new(ReadBehavior::RevokedAlert);
+            let revoked = ask::<serde_json::Value>(
+                &mut revoked_stream,
+                "127.0.0.1:9999",
+                "group.rpc.forward",
+                &json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(revoked.code(), GROUP_MEMBER_UNKNOWN.name);
+            assert_eq!(
+                revoked.message(),
+                "The Group member at `127.0.0.1:9999` refused this Daemon's certificate as revoked: it is no Group member any more."
+            );
+
+            let mut unexpected_stream =
+                ScriptedStream::new(ReadBehavior::Bytes(b"not-valid-json\n".to_vec()));
+            let unexpected = ask::<serde_json::Value>(
+                &mut unexpected_stream,
+                "127.0.0.1:9999",
+                "group.rpc.forward",
+                &json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(unexpected.code(), ProtocolFailure::InternalError.name());
+            assert_eq!(
+                unexpected.message(),
+                "the Group member's answer to `group.rpc.forward` is not the peer protocol's"
+            );
+
+            let mut eof_stream = ScriptedStream::new(ReadBehavior::Eof);
+            let eof = ask::<serde_json::Value>(
+                &mut eof_stream,
+                "127.0.0.1:9999",
+                "group.rpc.forward",
+                &json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(eof.code(), GROUP_MEMBER_UNREACHABLE.name);
+            assert_eq!(
+                eof.message(),
+                "No Group member answered at `127.0.0.1:9999`: the link closed before its answer."
+            );
+        });
+    }
+
+    #[test]
+    fn ask_on_lead_daemon_keeps_lead_daemon_scoped_errors() {
+        goodfetch_test_support::runtime().block_on(async {
+            let mut revoked_stream = ScriptedStream::new(ReadBehavior::RevokedAlert);
+            let revoked = ask_on::<serde_json::Value>(
+                DialTarget::LeadDaemon,
+                &mut revoked_stream,
+                "127.0.0.1:7000",
+                "group.join",
+                &json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(revoked.code(), GROUP_MEMBER_UNKNOWN.name);
+            assert_eq!(
+                revoked.message(),
+                "The Lead Daemon at `127.0.0.1:7000` refused this Daemon's certificate as revoked: it is no Group member any more."
+            );
+
+            let mut unexpected_stream =
+                ScriptedStream::new(ReadBehavior::Bytes(b"not-valid-json\n".to_vec()));
+            let unexpected = ask_on::<serde_json::Value>(
+                DialTarget::LeadDaemon,
+                &mut unexpected_stream,
+                "127.0.0.1:7000",
+                "group.join",
+                &json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(unexpected.code(), ProtocolFailure::InternalError.name());
+            assert_eq!(
+                unexpected.message(),
+                "the Lead Daemon's answer to `group.join` is not the peer protocol's"
+            );
+
+            let mut eof_stream = ScriptedStream::new(ReadBehavior::Eof);
+            let eof = ask_on::<serde_json::Value>(
+                DialTarget::LeadDaemon,
+                &mut eof_stream,
+                "127.0.0.1:7000",
+                "group.join",
+                &json!({}),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(eof.code(), GROUP_LEAD_UNREACHABLE.name);
+            assert_eq!(
+                eof.message(),
+                "No Lead Daemon answered at `127.0.0.1:7000`: the link closed before its answer."
+            );
+        });
     }
 }

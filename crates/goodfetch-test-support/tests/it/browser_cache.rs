@@ -137,9 +137,9 @@ fn a_second_lightpanda_cache_while_lightpanda_runs_leaves_its_executable_in_plac
 
 /// A stand-in for Playwright's folder of browsers at `browsers`, holding a
 /// few small files where Playwright's revision of the pinned build
-/// (`chromium-1248`) would be: the build's files, by their path in it.
+/// (`chromium-1255`) would be: the build's files, by their path in it.
 fn stand_in_playwright(browsers: &Path) -> BTreeMap<String, String> {
-    let build = browsers.join("chromium-1248").join("chrome-linux64");
+    let build = browsers.join("chromium-1255").join("chrome-linux64");
     let files: BTreeMap<String, String> = std::iter::once("chrome".to_owned())
         .chain((0..24).map(|n| format!("locales/{n}.pak")))
         .map(|path| (path.clone(), format!("the bytes of {path}\n").repeat(64)))
@@ -325,7 +325,7 @@ fn a_build_the_tests_can_link_is_linked_with_no_copy() {
     let cache = cache_files(&cache_probe(&env, &browsers, &temporary).output().unwrap());
 
     assert_whole(&cache, &source);
-    let build = browsers.join("chromium-1248").join("chrome-linux64");
+    let build = browsers.join("chromium-1255").join("chrome-linux64");
     for path in source.keys() {
         let linked = build.join(path).metadata().unwrap().ino();
         assert_eq!(cache[path]["inode"], linked, "{path}");

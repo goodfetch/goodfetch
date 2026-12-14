@@ -322,10 +322,10 @@ impl State {
     }
 }
 
-fn once_lock_opt(value: Option<String>) -> std::sync::OnceLock<String> {
+fn once_lock_opt<T>(value: Option<T>) -> std::sync::OnceLock<T> {
     let cell = std::sync::OnceLock::new();
-    if let Some(key) = value {
-        let _ = cell.set(key);
+    if let Some(value) = value {
+        let _ = cell.set(value);
     }
     cell
 }
@@ -417,10 +417,11 @@ struct Session {
     /// Set once its Provenance records how its network is held: by its
     /// egress relay, or by interception alone.
     egress_marked: OnceCell<()>,
-    /// Why a Session reopened from run state cannot open a page, such as a
-    /// proxy that did not open: raised by each page it is asked for, while
+    /// Why a Session reopened from run state cannot open a page or use its
+    /// browser context, such as a proxy that did not open or a Borrowed
+    /// browser owned by another Run: raised by every Session operation while
     /// the Run's other Sessions go on.
-    reopen_failed: Option<CallError>,
+    reopen_failed: std::sync::OnceLock<CallError>,
     /// On a Borrowed browser, the main frames of every page it held, whose
     /// popups alone are its own; none elsewhere, where its browser context
     /// holds only its pages.
@@ -456,7 +457,11 @@ struct Session {
     /// Engine-wide borrowed browser claim key held by this Session until close
     /// (set eagerly for `running_browser` and `/devtools/browser/<id>` `cdp_url`,
     /// or lazily once an `http(s)://` `cdp_url` reaches a single browser).
-    borrowed_browser_key: std::sync::OnceLock<String>,
+    borrowed_browser_key: crate::sync::Mutex<Option<String>>,
+    /// Set once a Borrowed browser Session has verified and claimed any
+    /// underlying single browser instance (eagerly for deterministic keys, or
+    /// lazily after connecting an HTTP-discovery/provider `cdp_url`).
+    borrowed_browser_verified: std::sync::OnceLock<()>,
     /// The browser family this Session runs on (Chromium, Firefox, WebKit).
     browser_family: BrowserFamily,
     /// The Access mode this Session opened under (ADR 0035).
@@ -476,7 +481,7 @@ struct Session {
     was_lent: std::sync::OnceLock<()>,
     /// Keeps the Run's Effect window aware when this Session runs on a shared
     /// Borrowed browser (`running_browser` or non-exclusive `cdp_url`; ADR 0106).
-    external_driver: std::sync::OnceLock<goodfetch_engine::runs::ExternalDriverGuard>,
+    external_driver: tokio::sync::OnceCell<goodfetch_engine::runs::ExternalDriverGuard>,
     /// Consent-set cookies and `localStorage` entries recorded per registrable
     /// domain during this Session (ADR 0048; #2380): dropped on `save_identity`
     /// if outside the saving Run's `consent.domains` without touching login
@@ -882,7 +887,7 @@ impl Session {
                     || self.pages.find(|page| page.life.navigating()).is_some()
             }
         };
-        if let Some(failed) = &self.reopen_failed {
+        if let Some(failed) = self.reopen_failed.get() {
             return Err(failed.clone());
         }
         self.life.call().await?;
@@ -909,7 +914,39 @@ impl Session {
     /// Whether this Session serves an engine page for `value` now, with no
     /// wait: it is open and serves calls, and `value`'s lease holds.
     pub(super) fn serves_value(&self, value: &PageValue) -> bool {
-        self.reopen_failed.is_none() && self.life.serves() && lease_holds(value).is_ok()
+        self.reopen_failed.get().is_none() && self.life.serves() && lease_holds(value).is_ok()
+    }
+
+    /// Whether this Session runs on a non-exclusive Borrowed browser and
+    /// therefore requires an active external-driver guard on its Run's Effect
+    /// send window once claimed (ADR 0106).
+    fn needs_external_driver(&self) -> bool {
+        self.recorded_source_base
+            .borrowed
+            .as_ref()
+            .is_some_and(|target| !target.cdp_url.exclusive)
+    }
+
+    fn take_borrowed_browser_key(&self) -> Option<String> {
+        self.borrowed_browser_key.lock().take()
+    }
+
+    /// Ensures the Run's Effect send window holds an external-driver guard for
+    /// this non-exclusive Borrowed browser Session, coalescing concurrent
+    /// callers so `begin_external_driver` runs at most once and only after
+    /// borrowed-browser ownership has been claimed (ADR 0106).
+    async fn ensure_external_driver(&self) -> Result<(), CallError> {
+        if !self.needs_external_driver() {
+            return Ok(());
+        }
+        self.external_driver
+            .get_or_try_init(|| {
+                self.run
+                    .send_window
+                    .begin_external_driver("borrowed_browser")
+            })
+            .await
+            .map(drop)
     }
 }
 
@@ -2035,7 +2072,7 @@ impl Sessions {
                 egress_marked: OnceCell::new(),
                 relay,
                 http_credentials,
-                reopen_failed: None,
+                reopen_failed: std::sync::OnceLock::new(),
                 held_frames: borrowed.map(|_| HeldFrames::default()),
                 injections: Injections::default(),
                 fingerprint,
@@ -2046,7 +2083,10 @@ impl Sessions {
                 run_index: context.engine().run_index().clone(),
                 is_profile_directory: opened.profile().is_some(),
                 borrowed_source: borrowed.map(|target| target.source_kind),
-                borrowed_browser_key: once_lock_opt(borrowed_browser_key),
+                borrowed_browser_verified: once_lock_opt(
+                    borrowed_browser_key.is_some().then_some(()),
+                ),
+                borrowed_browser_key: crate::sync::Mutex::new(borrowed_browser_key),
                 browser_family,
                 access_mode: identity.mode,
                 identity_seed: seed,
@@ -2055,7 +2095,7 @@ impl Sessions {
                 effective_timezone,
                 machine_binding,
                 was_lent: std::sync::OnceLock::new(),
-                external_driver: std::sync::OnceLock::new(),
+                external_driver: tokio::sync::OnceCell::new(),
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
                 )),
@@ -2075,13 +2115,6 @@ impl Sessions {
             self.watch_session(session.clone(), &open);
             (session, life, open)
         };
-        if borrowed.is_some_and(|target| !target.cdp_url.exclusive) {
-            let guard = run
-                .send_window
-                .begin_external_driver("borrowed_browser")
-                .await?;
-            let _ = open.external_driver.set(guard);
-        }
         self.seat_and_record(
             (&run, &open),
             (&session, &life),
@@ -2097,27 +2130,66 @@ impl Sessions {
     }
 
     async fn claim_reached_borrowed_browser(&self, open: &Session) -> Result<(), CallError> {
-        if open.borrowed_browser_key.get().is_some() {
+        if open.borrowed_browser_verified.get().is_some() {
             return Ok(());
         }
-        let Some(reached_key) = open.seat.reached_browser_key() else {
-            return Ok(());
-        };
-        let claim = {
+        if let Some(reached_key) = open.seat.reached_browser_key() {
             let mut state = self.state.lock().await;
-            if open.borrowed_browser_key.get().is_none() {
-                Some(state.claim_borrowed_key(
+            if open.borrowed_browser_key.lock().is_none() {
+                let key = state.claim_borrowed_key(
                     open.run.identity.id(),
                     reached_key.to_owned(),
                     open.borrowed_source.unwrap_or("cdp_url"),
-                ))
-            } else {
-                None
+                )?;
+                *open.borrowed_browser_key.lock() = Some(key);
             }
-        };
-        if let Some(result) = claim {
-            let key = result?;
-            let _ = open.borrowed_browser_key.set(key);
+        }
+        let _ = open.borrowed_browser_verified.set(());
+        Ok(())
+    }
+
+    async fn release_borrowed_browser_key(&self, open: &Session) {
+        if let Some(key) = open.take_borrowed_browser_key() {
+            self.state
+                .lock()
+                .await
+                .release_borrowed_browser(open.run.identity.id(), &key);
+        }
+    }
+
+    /// Ensures a Borrowed browser Session has claimed any single browser
+    /// instance it reaches (including lazily discovered `http(s)://`
+    /// `cdp_url` endpoints) and activated its external-driver guard before any
+    /// Session operation reads or mutates `open.seat`. On `browser_borrowed`
+    /// conflict or external-driver failure, permanently fails the Session and
+    /// closes/disconnects `open.seat` so no unclaimed handle remains usable.
+    async fn ensure_borrowed_browser_claimed(&self, open: &Session) -> Result<(), CallError> {
+        if let Some(failed) = open.reopen_failed.get() {
+            return Err(failed.clone());
+        }
+        if open.recorded_source_base.borrowed.is_none() {
+            return Ok(());
+        }
+        if open.borrowed_browser_verified.get().is_none() {
+            if let Err(error) = open.seat.open().await {
+                if let Some(failed) = open.reopen_failed.get() {
+                    return Err(failed.clone());
+                }
+                return Err(open.life.settled(error).await);
+            }
+            if let Err(error) = self.claim_reached_borrowed_browser(open).await {
+                let _ = open.reopen_failed.set(error.clone());
+                open.seat.close().await;
+                open.seat.release_provider_permit().await;
+                return Err(error);
+            }
+        }
+        if let Err(error) = open.ensure_external_driver().await {
+            let _ = open.reopen_failed.set(error.clone());
+            self.release_borrowed_browser_key(open).await;
+            open.seat.close().await;
+            open.seat.release_provider_permit().await;
+            return Err(error);
         }
         Ok(())
     }
@@ -2134,12 +2206,7 @@ impl Sessions {
     ) -> Result<SessionOpened, CallError> {
         if let Err(error) = open.seat.open().await {
             life.open_failed(error.clone())?;
-            if let Some(key) = open.borrowed_browser_key.get().map(String::as_str) {
-                self.state
-                    .lock()
-                    .await
-                    .release_borrowed_browser(open.run.identity.id(), key);
-            }
+            self.release_borrowed_browser_key(open).await;
             self.index.ended(session, open);
             open.interception.close();
             open.seat.release_provider_permit().await;
@@ -2150,6 +2217,17 @@ impl Sessions {
             life.open_failed(error.clone())?;
             self.index.ended(session, open);
             open.interception.close();
+            open.seat.close().await;
+            open.seat.release_provider_permit().await;
+            open.owner.stop().await;
+            return Err(error);
+        }
+        if let Err(error) = open.ensure_external_driver().await {
+            life.open_failed(error.clone())?;
+            self.release_borrowed_browser_key(open).await;
+            self.index.ended(session, open);
+            open.interception.close();
+            open.seat.close().await;
             open.seat.release_provider_permit().await;
             open.owner.stop().await;
             return Err(error);
@@ -2448,15 +2526,6 @@ impl Sessions {
             Arc::new(Mutex::new(SavedState::seeded(carried.clone())))
         });
         let recorded_source_base = RecordedSourceBase::from_resolved(resolved);
-        let borrowed_external_driver = if borrowed.is_some_and(|target| !target.cdp_url.exclusive) {
-            Some(
-                run.send_window
-                    .begin_external_driver("borrowed_browser")
-                    .await?,
-            )
-        } else {
-            None
-        };
         let held = {
             let mut state = self.state.lock().await;
             let evicting_spares = reached(&mut state, &run.identity)?.evicting_spares.clone();
@@ -2481,7 +2550,7 @@ impl Sessions {
                 egress_marked: OnceCell::new(),
                 relay,
                 http_credentials,
-                reopen_failed: None,
+                reopen_failed: std::sync::OnceLock::new(),
                 held_frames: borrowed.map(|_| HeldFrames::default()),
                 injections: Injections::default(),
                 fingerprint,
@@ -2492,7 +2561,10 @@ impl Sessions {
                 run_index: context.engine().run_index().clone(),
                 is_profile_directory: source.profile().is_some(),
                 borrowed_source: borrowed.map(|target| target.source_kind),
-                borrowed_browser_key: once_lock_opt(borrowed_browser_key),
+                borrowed_browser_verified: once_lock_opt(
+                    borrowed_browser_key.is_some().then_some(()),
+                ),
+                borrowed_browser_key: crate::sync::Mutex::new(borrowed_browser_key),
                 browser_family: BrowserFamily::Chromium,
                 access_mode: identity.mode,
                 identity_seed: seed,
@@ -2501,13 +2573,7 @@ impl Sessions {
                 effective_timezone,
                 machine_binding,
                 was_lent: std::sync::OnceLock::new(),
-                external_driver: {
-                    let lock = std::sync::OnceLock::new();
-                    if let Some(guard) = borrowed_external_driver {
-                        let _ = lock.set(guard);
-                    }
-                    lock
-                },
+                external_driver: tokio::sync::OnceCell::new(),
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
                 )),
@@ -2527,6 +2593,15 @@ impl Sessions {
             self.watch_session(session.clone(), &held);
             held
         };
+        if held.borrowed_browser_verified.get().is_some()
+            && let Err(error) = held.ensure_external_driver().await
+        {
+            self.release_borrowed_browser_key(&held).await;
+            self.index.ended(&session, &held);
+            held.interception.close();
+            held.owner.stop().await;
+            return Err(error);
+        }
         if let Some(fingerprint) = &held.fingerprint {
             fingerprint.chosen(run, &session).await;
         }
@@ -2574,7 +2649,7 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<PageOpened, CallError> {
         let open = self.session(session, context).await?;
-        if let Some(failed) = &open.reopen_failed {
+        if let Some(failed) = open.reopen_failed.get() {
             return Err(failed.clone());
         }
         let settings = page_settings(settings, &open.run, context)?;
@@ -2582,6 +2657,7 @@ impl Sessions {
         open.lend_teardown.wait().await;
         open.life.call().await?;
         open.check_usable(session)?;
+        self.ensure_borrowed_browser_claimed(&open).await?;
         let run = Arc::clone(&open.run);
         if let Some(proxy) = &open.proxy {
             proxy.warn_if_outlived(&run.warnings, session).await;
@@ -2638,12 +2714,6 @@ impl Sessions {
                 Ok(opened) => opened,
                 Err(error) => return Err(open_session.life.settled(error).await),
             };
-        if let Err(error) = self.claim_reached_borrowed_browser(&open).await {
-            driver.close().await;
-            drop(in_browser);
-            open.seat.release_provider_permit().await;
-            return Err(error);
-        }
         let driver = driver
             .with_value(value, clock)
             .with_progress(run.progress.clone(), clock)
@@ -2787,7 +2857,7 @@ impl Sessions {
                 egress_marked: OnceCell::new(),
                 relay: None,
                 http_credentials: None,
-                reopen_failed: None,
+                reopen_failed: std::sync::OnceLock::new(),
                 held_frames: Some(HeldFrames::default()),
                 injections: Injections::default(),
                 fingerprint: None,
@@ -2798,7 +2868,8 @@ impl Sessions {
                 run_index: context.engine().run_index().clone(),
                 is_profile_directory: false,
                 borrowed_source: Some("client_browser"),
-                borrowed_browser_key: std::sync::OnceLock::new(),
+                borrowed_browser_key: crate::sync::Mutex::new(None),
+                borrowed_browser_verified: std::sync::OnceLock::new(),
                 browser_family: BrowserFamily::Chromium,
                 access_mode: crate::access_mode::AccessMode::Standard,
                 identity_seed: IdentitySeed(0),
@@ -2807,7 +2878,7 @@ impl Sessions {
                 effective_timezone: None,
                 machine_binding: None,
                 was_lent: std::sync::OnceLock::new(),
-                external_driver: std::sync::OnceLock::new(),
+                external_driver: tokio::sync::OnceCell::new(),
                 accepted_consent: Arc::new(Mutex::new(
                     crate::consent_walls::ConsentAcceptedState::default(),
                 )),
@@ -2954,7 +3025,7 @@ impl Sessions {
                 },
             ));
         }
-        if let Some(failed) = &open.reopen_failed {
+        if let Some(failed) = open.reopen_failed.get() {
             return Err(failed.clone());
         }
         let is_recipe_run = open.run.identity.is_recipe_run();
@@ -3216,10 +3287,11 @@ impl Sessions {
         let open = self.session(session_id, context).await?;
         open.lend_teardown.wait().await;
         open.life.call().await?;
-        if let Some(failed) = &open.reopen_failed {
+        if let Some(failed) = open.reopen_failed.get() {
             return Err(failed.clone());
         }
         open.check_usable(session_id)?;
+        self.ensure_borrowed_browser_claimed(&open).await?;
         open.seat.get_cookies().await
     }
 
@@ -3233,10 +3305,11 @@ impl Sessions {
         let open = self.session(session_id, context).await?;
         open.lend_teardown.wait().await;
         open.life.call().await?;
-        if let Some(failed) = &open.reopen_failed {
+        if let Some(failed) = open.reopen_failed.get() {
             return Err(failed.clone());
         }
         open.check_usable(session_id)?;
+        self.ensure_borrowed_browser_claimed(&open).await?;
         open.seat.add_cookies(cookies).await?;
         let persist = PersistContext::without_input(
             goodfetch_protocol::page::storage::SESSION_ADD_COOKIES.name,
@@ -3258,10 +3331,11 @@ impl Sessions {
         let open = self.session(session_id, context).await?;
         open.lend_teardown.wait().await;
         open.life.call().await?;
-        if let Some(failed) = &open.reopen_failed {
+        if let Some(failed) = open.reopen_failed.get() {
             return Err(failed.clone());
         }
         open.check_usable(session_id)?;
+        self.ensure_borrowed_browser_claimed(&open).await?;
         open.seat.clear_cookies(clear_all, should_delete).await?;
         let persist = PersistContext::without_input(
             goodfetch_protocol::page::storage::SESSION_CLEAR_COOKIES.name,
@@ -3290,10 +3364,11 @@ impl Sessions {
         let open = self.session(session_id, context).await?;
         open.lend_teardown.wait().await;
         open.life.call().await?;
-        if let Some(failed) = &open.reopen_failed {
+        if let Some(failed) = open.reopen_failed.get() {
             return Err(failed.clone());
         }
         open.check_usable(session_id)?;
+        self.ensure_borrowed_browser_claimed(&open).await?;
         let Some((source, layer)) = open.reimport_source.clone() else {
             return Ok(false);
         };
@@ -3315,12 +3390,25 @@ impl Sessions {
             let mut saved = open.saved_state.lock().await;
             for (origin, items) in carried.storage_map() {
                 if items.is_empty() {
-                    saved.storage.remove(&origin);
-                } else {
-                    saved.storage.insert(origin, items);
+                    continue;
+                }
+                let entry = saved.storage.entry(origin).or_default();
+                for (key, value) in items {
+                    if let Some((_, existing)) = entry.iter_mut().find(|(k, _)| k == &key) {
+                        *existing = value;
+                    } else {
+                        entry.push((key, value));
+                    }
                 }
             }
-            let mut merged = carried.clone();
+            let mut merged = crate::cdp::carried::Carried::from_captured_storage(
+                carried.clone(),
+                saved
+                    .storage
+                    .iter()
+                    .map(|(origin, items)| (origin.clone(), items.clone()))
+                    .collect(),
+            );
             merged.inherit_extra_storage_from(&saved.latest_observation);
             saved.latest_observation = merged;
         }
@@ -4218,8 +4306,8 @@ impl Sessions {
             if let Some(runs) = state.runs.get_mut(open.run.identity.id()) {
                 runs.closed.insert(open.position);
             }
-            if let Some(key) = open.borrowed_browser_key.get().map(String::as_str) {
-                state.release_borrowed_browser(open.run.identity.id(), key);
+            if let Some(key) = open.borrowed_browser_key.lock().take() {
+                state.release_borrowed_browser(open.run.identity.id(), &key);
             }
             self.index.ended(session, open);
         }
@@ -4345,6 +4433,7 @@ impl Sessions {
             .index
             .session(session)
             .ok_or_else(|| self.closed_session(session))?;
+        self.ensure_borrowed_browser_claimed(&open).await?;
         open.open_engine_page(value, work).await
     }
 
@@ -4401,6 +4490,7 @@ impl Sessions {
             .index
             .session(session)
             .ok_or_else(|| self.closed_session(session))?;
+        self.ensure_borrowed_browser_claimed(&open).await?;
         hop::hop_engine_page(&open, value, reuse).await
     }
 
@@ -5080,18 +5170,21 @@ impl Sessions {
         if state.runs.contains_key(run.identity.id()) {
             return Ok(());
         }
-        for mut open in reopened {
-            if open.reopen_failed.is_none()
+        let mut needs_external_driver = Vec::new();
+        for open in reopened {
+            let mut claimed_for_external_driver = false;
+            if open.reopen_failed.get().is_none()
                 && let Some(target) = open.recorded_source_base.borrowed.as_ref()
             {
                 match state.claim_borrowed_browser(run.identity.id(), target) {
                     Ok(Some(key)) => {
-                        let _ = open.borrowed_browser_key.set(key);
+                        *open.borrowed_browser_key.lock() = Some(key);
+                        let _ = open.borrowed_browser_verified.set(());
+                        claimed_for_external_driver = !target.cdp_url.exclusive;
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        open.reopen_failed = Some(error);
-                        drop(open.external_driver.take());
+                        let _ = open.reopen_failed.set(error);
                     }
                 }
             }
@@ -5106,9 +5199,18 @@ impl Sessions {
             }
             self.index.opened(&session, Arc::clone(&open));
             self.watch_session(session, &open);
+            if claimed_for_external_driver {
+                needs_external_driver.push(open);
+            }
         }
         state.runs.insert(run.identity.id().clone(), runs);
         drop(state);
+        for open in needs_external_driver {
+            if let Err(error) = open.ensure_external_driver().await {
+                let _ = open.reopen_failed.set(error);
+                self.release_borrowed_browser_key(&open).await;
+            }
+        }
         self.follow_losses(&run.identity, losses);
         self.leave_with(run);
         self.end_pages_past_their_cap(run);
@@ -6550,26 +6652,6 @@ async fn reopened_session(
         Ok(check) => (check.map(Arc::new), reopen_failed),
         Err(error) => (None, reopen_failed.or(Some(error))),
     };
-    let external_driver = std::sync::OnceLock::new();
-    let reopen_failed = if reopen_failed.is_none()
-        && borrowed
-            .as_ref()
-            .is_some_and(|target| !target.cdp_url.exclusive)
-    {
-        match run
-            .send_window
-            .begin_external_driver("borrowed_browser")
-            .await
-        {
-            Ok(guard) => {
-                let _ = external_driver.set(guard);
-                None
-            }
-            Err(error) => Some(error),
-        }
-    } else {
-        reopen_failed
-    };
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         pages,
@@ -6588,7 +6670,7 @@ async fn reopened_session(
         egress_marked: OnceCell::new(),
         relay,
         http_credentials,
-        reopen_failed,
+        reopen_failed: once_lock_opt(reopen_failed),
         held_frames: borrowed.as_ref().map(|_| HeldFrames::default()),
         injections: Injections::default(),
         fingerprint,
@@ -6599,7 +6681,8 @@ async fn reopened_session(
         run_index: context.engine().run_index().clone(),
         is_profile_directory: reopened_source.is_profile_directory,
         borrowed_source: borrowed.as_ref().map(|target| target.source_kind),
-        borrowed_browser_key: std::sync::OnceLock::new(),
+        borrowed_browser_key: crate::sync::Mutex::new(None),
+        borrowed_browser_verified: std::sync::OnceLock::new(),
         browser_family,
         access_mode,
         identity_seed: seed,
@@ -6608,7 +6691,7 @@ async fn reopened_session(
         effective_timezone,
         machine_binding: reopened_source.machine_binding,
         was_lent,
-        external_driver,
+        external_driver: tokio::sync::OnceCell::new(),
         accepted_consent: Arc::new(Mutex::new(reopened_source.accepted_consent)),
         window,
         reimport_source,

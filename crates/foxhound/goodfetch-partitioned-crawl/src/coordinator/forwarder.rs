@@ -2906,6 +2906,24 @@ mod tests {
         )
     }
 
+    /// A forwarder task on a fresh coordinator state and the system clock.
+    fn test_task(
+        target: ForwarderTarget,
+        peer: Arc<dyn GroupPeer>,
+        starter: TaskStarter,
+        handle: Arc<ForwarderHandle>,
+    ) -> ForwarderTask {
+        ForwarderTask {
+            target,
+            state: Arc::new(State::new(CrawlRuntime::default())),
+            runtime: CrawlRuntime::default(),
+            peer,
+            clock: Clock::system(),
+            starter,
+            handle,
+        }
+    }
+
     fn test_map(epoch: u64, slots: Vec<PartitionSlot>) -> PartitionMap {
         PartitionMap::new(epoch, slots)
     }
@@ -4659,8 +4677,8 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
         let (handle, cancel_rx) = test_handle();
         let peer = ack_all_peer();
-        let task = ForwarderTask {
-            target: ForwarderTarget {
+        let task = test_task(
+            ForwarderTarget {
                 crawl_id: RunId::parse("fwd-blocking").unwrap(),
                 local_partition: 0,
                 local_run_id: RunId::parse("fwd-blocking-p0").unwrap(),
@@ -4670,13 +4688,10 @@ mod tests {
                 durability: ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_FULL, 0),
                 delivery_deadline: Duration::from_secs(2),
             },
-            state: Arc::new(State::new(CrawlRuntime::default())),
-            runtime: CrawlRuntime::default(),
             peer,
-            clock: Clock::system(),
-            starter: starter.clone(),
-            handle: Arc::clone(&handle),
-        };
+            starter.clone(),
+            Arc::clone(&handle),
+        );
         starter.spawn(run_forwarder_task(task, rx, cancel_rx, None));
 
         // Let the forwarder task enter `open_or_recover` (`sqlite_wal::enter`),
@@ -5467,8 +5482,8 @@ mod tests {
         handle.overflow_notify.notified().await;
         drop(router);
 
-        let task = ForwarderTask {
-            target: ForwarderTarget {
+        let task = test_task(
+            ForwarderTarget {
                 crawl_id,
                 local_partition: 0,
                 local_run_id,
@@ -5478,13 +5493,10 @@ mod tests {
                 durability: ForwardDurabilityPolicy::default(),
                 delivery_deadline: Duration::from_secs(2),
             },
-            state: Arc::new(State::new(CrawlRuntime::default())),
-            runtime: CrawlRuntime::default(),
             peer,
-            clock: Clock::system(),
-            starter: (**owner).clone(),
-            handle: Arc::clone(&handle),
-        };
+            (**owner).clone(),
+            Arc::clone(&handle),
+        );
         run_forwarder_task(task, rx, cancel_rx, None).await;
         owner.stop().await;
 
@@ -5576,8 +5588,8 @@ mod tests {
             |_, _| Ok(json!({ "ok": true })),
         ));
 
-        let task = ForwarderTask {
-            target: ForwarderTarget {
+        let task = test_task(
+            ForwarderTarget {
                 crawl_id,
                 local_partition: 0,
                 local_run_id,
@@ -5587,13 +5599,10 @@ mod tests {
                 durability: policy,
                 delivery_deadline: Duration::from_secs(2),
             },
-            state: Arc::new(State::new(CrawlRuntime::default())),
-            runtime: CrawlRuntime::default(),
             peer,
-            clock: Clock::system(),
-            starter: (**owner).clone(),
-            handle: Arc::clone(&handle),
-        };
+            (**owner).clone(),
+            Arc::clone(&handle),
+        );
         run_forwarder_task(task, rx, cancel_rx, None).await;
         owner.stop().await;
 
@@ -5782,23 +5791,22 @@ mod tests {
         let map_handle = Arc::new(RwLock::new(Arc::new(map)));
         let off_policy =
             ForwardDurabilityPolicy::from_durability_and_budget(DURABILITY_OFF, MEMORY_BUDGET);
-        let mk_task = |handle: &Arc<ForwarderHandle>| ForwarderTask {
-            target: ForwarderTarget {
-                crawl_id: crawl_id.clone(),
-                local_partition: 0,
-                local_run_id: local_run_id.clone(),
-                map: Arc::clone(&map_handle),
-                domain_keys: Arc::new(DomainKeys::default()),
-                run_folder: Some(env.folder().to_path_buf()),
-                durability: off_policy,
-                delivery_deadline: Duration::from_secs(5),
-            },
-            state: Arc::new(State::new(CrawlRuntime::default())),
-            runtime: CrawlRuntime::default(),
-            peer: Arc::clone(&peer),
-            clock: Clock::system(),
-            starter: (**owner).clone(),
-            handle: Arc::clone(handle),
+        let mk_task = |handle: &Arc<ForwarderHandle>| {
+            test_task(
+                ForwarderTarget {
+                    crawl_id: crawl_id.clone(),
+                    local_partition: 0,
+                    local_run_id: local_run_id.clone(),
+                    map: Arc::clone(&map_handle),
+                    domain_keys: Arc::new(DomainKeys::default()),
+                    run_folder: Some(env.folder().to_path_buf()),
+                    durability: off_policy,
+                    delivery_deadline: Duration::from_secs(5),
+                },
+                Arc::clone(&peer),
+                (**owner).clone(),
+                Arc::clone(handle),
+            )
         };
 
         let (tx1, rx1) = mpsc::channel(1);

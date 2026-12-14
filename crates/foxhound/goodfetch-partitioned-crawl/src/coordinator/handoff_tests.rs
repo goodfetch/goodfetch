@@ -1461,11 +1461,28 @@ async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch
     owner.stop().await;
 }
 
+async fn report_failure(
+    state: &Arc<State>,
+    crawl_id: &RunId,
+    record: crate::store::ForwardingIncompleteRecord,
+) -> Result<Value, CallError> {
+    super::handoff::ReportIncompleteForwardHandler(Arc::clone(state))
+        .handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(crate::handoff::ReportIncompleteForwardRequest {
+                crawl_id: crawl_id.clone(),
+                record,
+            })
+            .unwrap(),
+        )
+        .await
+}
+
 #[tokio::test]
 async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_retry() {
     use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
 
-    use crate::handoff::ReportIncompleteForwardRequest;
     use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord};
 
     let env = TestEnv::new();
@@ -1482,17 +1499,6 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
         .await
         .unwrap();
     let pending = state.pending_added_handoffs(&crawl_id);
-    let report = |state: &Arc<State>, entry| {
-        super::handoff::ReportIncompleteForwardHandler(Arc::clone(state)).handle(
-            "lead".to_owned(),
-            LeadEpoch::new(1),
-            serde_json::to_value(ReportIncompleteForwardRequest {
-                crawl_id: crawl_id.clone(),
-                record: entry,
-            })
-            .unwrap(),
-        )
-    };
     let mut failure = ForwardingIncompleteRecord {
         code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
         message: "no live owner".to_owned(),
@@ -1512,7 +1518,10 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
         .await
         .unwrap();
     assert_eq!(
-        report(&state, failure.clone()).await.unwrap_err().code(),
+        report_failure(&state, &crawl_id, failure.clone())
+            .await
+            .unwrap_err()
+            .code(),
         ProtocolFailure::InternalError.name()
     );
     assert_eq!(state.get_known(&crawl_id).as_ref(), Some(&record));
@@ -1527,10 +1536,16 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
         .write(|db| db.execute_batch("DROP TRIGGER refuse_report"))
         .await
         .unwrap();
-    report(&state, failure.clone()).await.unwrap();
+    report_failure(&state, &crawl_id, failure.clone())
+        .await
+        .unwrap();
     failure.undelivered_count = 3;
-    report(&state, failure.clone()).await.unwrap();
-    report(&state, failure.clone()).await.unwrap();
+    report_failure(&state, &crawl_id, failure.clone())
+        .await
+        .unwrap();
+    report_failure(&state, &crawl_id, failure.clone())
+        .await
+        .unwrap();
     record.incomplete_forwards.push(failure.clone());
     assert_eq!(state.get_known(&crawl_id).as_ref(), Some(&record));
     owner.stop().await;
@@ -1542,7 +1557,7 @@ async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_ret
     assert_eq!(restarted.get_known(&crawl_id), Some(record));
     assert_eq!(restarted.pending_added_handoffs(&crawl_id), pending);
     assert!(restarted.unregister(&crawl_id, None).await.unwrap());
-    let late = report(&restarted, failure).await;
+    let late = report_failure(&restarted, &crawl_id, failure).await;
     assert_eq!(
         late.unwrap_err().code(),
         ProtocolFailure::InvalidParams.name()
@@ -1584,17 +1599,12 @@ async fn stale_forwarders_preserve_other_reports_and_cannot_recreate_a_removed_c
     };
     let first = failure(ForwardingIncompleteReason::NoLiveOwner);
     let second = failure(ForwardingIncompleteReason::ForwarderClosed);
-    lead.record_incomplete_forward(id, first.clone())
-        .await
-        .unwrap();
-    other
-        .record_incomplete_forward(id, second.clone())
-        .await
-        .unwrap();
+    report_failure(&lead, id, first.clone()).await.unwrap();
+    report_failure(&other, id, second.clone()).await.unwrap();
     let committed = load_record(&store, id).await.unwrap().unwrap();
     let cached = other.get_known(id).unwrap();
     assert!(lead.unregister(id, None).await.unwrap());
-    let late = other.record_incomplete_forward(id, second.clone()).await;
+    let late = report_failure(&other, id, second.clone()).await;
     let after = load_record(&store, id).await.unwrap();
     owner.stop().await;
 
@@ -3866,14 +3876,11 @@ async fn local_reclassified_run_busy_retries_until_unfenced() {
                 durability: policy,
                 delivery_deadline: Duration::from_secs(5),
             };
-            let (mut outbox, _) = ForwardOutbox::open_or_recover(
+            let mut outbox = ForwardOutbox::new(
                 target.run_folder.as_deref(),
                 policy,
-                &map_e2,
-                0,
                 owner.blocking_threads(),
-            )
-            .await;
+            );
             let (handle, mut cancel_rx) = ForwarderHandle::for_target(
                 target.crawl_id.clone(),
                 0,

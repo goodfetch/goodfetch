@@ -909,7 +909,9 @@ impl State {
     }
 
     fn forwarder_status(&self, run_id: &RunId) -> (usize, Option<ForwardingIncompleteRecord>) {
-        let Some(handle) = self.active_forwarders.lock().get(run_id).cloned() else {
+        // A replacement must not retire this handle between lookup and sampling.
+        let forwarders = self.active_forwarders.lock();
+        let Some(handle) = forwarders.get(run_id) else {
             return (0, None);
         };
         (handle.pending_count(), handle.terminal_error())
@@ -7399,9 +7401,8 @@ mod tests {
 
     /// Regression for #4478 (Disprove R2 #3): replacing an active forwarder on
     /// `run.resume` while links remain unacked in the outbox must hand off
-    /// cleanly via `ForwarderStop::Replaced` + exit-barrier without calling
-    /// `report_incomplete_outcome(..., "cancelled")` or poisoning Lead's
-    /// `incomplete_forwards`, while the replacement forwarder recovers and
+    /// cleanly via `ForwarderStop::Replaced` and the exit barrier without
+    /// reporting a cancellation to the Lead. The replacement recovers and
     /// delivers 100% of those links.
     #[tokio::test]
     #[expect(

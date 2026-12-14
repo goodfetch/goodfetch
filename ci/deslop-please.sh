@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Refuses Rust module structure that deslop-please flags (`just deslop-please`,
-# run by a spec's implementer at the spec's end and by the full gate, never the
-# quick gate; TESTING.md, Quality register, Floor):a cycle of modules that use each
-# other (`module-cycle`), items of a module and of its child that know each
-# other (`tangle`), a struct field used outside its owner (`field-leak`), and
-# a module whose callers use most of its functions (`shallow-module`).
+# Advisory Rust module structure check (`just deslop-please`, on-demand only;
+# never run in the implementer loop or merge gate per owner decision OD-01):
+# flags cycles of modules that use each other (`module-cycle`), items of a
+# module and of its child that know each other (`tangle`), a struct field used
+# outside its owner (`field-leak`), and a module whose callers use most of its
+# functions (`shallow-module`).
 # ci/deslop-please.allow lists the findings `main` and the spec branches open
 # on 2026-11-26 held when the check came, each by deslop-please's key, which
 # names modules and items, not lines. The check fails on a finding the list

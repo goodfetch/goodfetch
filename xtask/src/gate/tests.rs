@@ -218,7 +218,7 @@ fn reruns(plan: &[Planned]) -> (BTreeSet<&'static str>, BTreeMap<&'static str, V
 }
 
 /// The checks every run on another tree reruns, whatever the change.
-const ALWAYS: [&str; 14] = [
+const ALWAYS: [&str; 13] = [
     "dco",
     "commit-messages",
     "floor-guard",
@@ -228,7 +228,6 @@ const ALWAYS: [&str; 14] = [
     "lint",
     "feature-combinations",
     "semver-checks",
-    "deslop-please",
     "fuzz-check",
     "proofs",
     "journeys-tasks",
@@ -2204,8 +2203,8 @@ fn xtask_modules_toml_narrows_to_lint_linux_and_xtask() {
     }
 }
 
-/// `R6` (#4348): `ci/deslop-please.allow` narrows to `DeslopPlease` (plus
-/// always-run commit/floor checks), reusing unrelated crates, non-Rust
+/// `R6` (#4348) & `OD-01`: `ci/deslop-please.allow` is an on-demand advisory
+/// file narrowed to zero gate steps, reusing unrelated crates, non-Rust
 /// packages (in `T2`), formal checks, and performance steps.
 #[test]
 fn r6_deslop_allow_narrows_to_deslop_please_and_reuses_suites() {
@@ -2219,7 +2218,7 @@ fn r6_deslop_allow_narrows_to_deslop_please_and_reuses_suites() {
 
     let deslop_paths = [RepoPath::new("ci/deslop-please.allow")];
     let deslop_entry = narrowed(&deslop_paths[0]).expect("ci/deslop-please.allow is narrowed");
-    assert_eq!(deslop_entry.steps, &[Step::DeslopPlease]);
+    assert_eq!(deslop_entry.steps, &[]);
     assert_eq!(gate_input(&deslop_paths), None);
     let deslop_touched = Touched {
         gate_input: None,
@@ -2232,7 +2231,6 @@ fn r6_deslop_allow_narrows_to_deslop_please_and_reuses_suites() {
         &touched_since_earlier(deslop_touched.clone()),
     );
     for must_run in [
-        Step::DeslopPlease,
         Step::Dco,
         Step::CommitMessages,
         Step::FloorGuard,
@@ -2304,9 +2302,8 @@ fn r6_deslop_allow_narrows_to_deslop_please_and_reuses_suites() {
 }
 
 /// Planted unmapped-reader cases for `R6` (`#4348`) across `All`, `T2`, `Quick`,
-/// `Preflight`, `Docs`, and `Reach::Tree` steps (`lint`, `deslop-please`,
-/// `lint-documents`).
-const R6_PLANTED_CASES: [(Form, &str, &str, &str, &str); 11] = [
+/// `Preflight`, `Docs`, and `Reach::Tree` steps (`lint`, `lint-documents`).
+const R6_PLANTED_CASES: [(Form, &str, &str, &str, &str); 10] = [
     (
         Form::All,
         "perf",
@@ -2333,13 +2330,6 @@ const R6_PLANTED_CASES: [(Form, &str, &str, &str, &str); 11] = [
         "counts",
         "counted-rows:\n    ci/perf.sh",
         "counted-rows:\n    cat ci/egress/endpoints.toml >/dev/null",
-        "ci/egress/endpoints.toml",
-    ),
-    (
-        Form::All,
-        "deslop-please",
-        "deslop-please:\n    cat ci/deslop-please.allow >/dev/null",
-        "deslop-please:\n    cat ci/egress/endpoints.toml >/dev/null",
         "ci/egress/endpoints.toml",
     ),
     (
@@ -2389,7 +2379,7 @@ const R6_PLANTED_CASES: [(Form, &str, &str, &str, &str); 11] = [
 /// Planted break 6 (`R6`, #4348): introducing an unmapped step reader of
 /// `ci/egress/endpoints.toml` or `ci/deslop-please.allow` fails Guard v2 across
 /// `All`, `T2`, `Quick`, and `Preflight`, including for `Reach::Tree` steps
-/// (`lint`, `deslop-please`, `lint-documents`) while legitimate mapped readers
+/// (`lint`, `lint-documents`) while legitimate mapped readers
 /// pass cleanly.
 #[test]
 fn guard_v2_rejects_unmapped_readers_of_egress_endpoints_and_deslop_allow() {
@@ -2397,7 +2387,7 @@ fn guard_v2_rejects_unmapped_readers_of_egress_endpoints_and_deslop_allow() {
     let justfile_path = clean.path().join("justfile");
     let base_just = std::fs::read_to_string(&justfile_path).expect("read fixture justfile");
     let with_mapped = format!(
-        "{base_just}\nlint:\n    cat ci/egress/endpoints.toml >/dev/null\n\nlint-documents:\n    echo lint-docs\n\ndeslop-please:\n    cat ci/deslop-please.allow >/dev/null\n"
+        "{base_just}\nlint:\n    cat ci/egress/endpoints.toml >/dev/null\n\nlint-documents:\n    echo lint-docs\n"
     )
     .replacen(
         "linux:\n    echo linux",
@@ -2854,11 +2844,10 @@ fn keyed_record_hmac_binds_to_head_and_host_tag_and_coexists_with_legacy() {
 
 /// The checks a run on the tree of their green result reuses (the codegen
 /// tests too, which the full form's Pre-merge suite covers).
-const TREE_ONLY: [Step; 8] = [
+const TREE_ONLY: [Step; 7] = [
     Step::Lint,
     Step::FeatureCombinations,
     Step::SemverChecks,
-    Step::DeslopPlease,
     Step::FuzzCheck,
     Step::Proofs,
     Step::JourneysTasks,
@@ -2930,7 +2919,6 @@ fn lint_reruns_on_the_same_tree_when_what_it_reads_besides_the_tree_no_longer_ho
     for step in [
         Step::FeatureCombinations,
         Step::SemverChecks,
-        Step::DeslopPlease,
         Step::FuzzCheck,
         Step::Proofs,
     ] {
@@ -3153,7 +3141,7 @@ const BESIDE_STEPS: [&str; 8] = [
 #[case::preflight(Form::Preflight)]
 fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form) {
     const GATE_HOST: [&str; 3] = ["perf", "counts", "stress"];
-    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 16] = [
+    const TOO_LONG_FOR_A_HOSTED_JOB: [&str; 15] = [
         "cross-compile",
         "counts-fast",
         "docs-site-build",
@@ -3167,7 +3155,6 @@ fn each_entry_has_the_owner_the_table_of_owning_layers_names(#[case] form: Form)
         "fuzz-check",
         "feature-combinations",
         "semver-checks",
-        "deslop-please",
         "loom",
         "miri",
     ];

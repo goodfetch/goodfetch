@@ -398,7 +398,6 @@ fn planted_break_for_step(step: &str) -> (&'static str, &'static str, &'static [
         | "lint"
         | "feature-combinations"
         | "semver-checks"
-        | "deslop-please"
         | "fuzz-check"
         | "proofs"
         | "journeys-tasks"

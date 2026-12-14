@@ -212,10 +212,10 @@ commit-messages base="" head="HEAD":
 floor-guard base="origin/main" head="HEAD":
     {{ _xtask }} floor-guard --base "{{ base }}" --head "{{ head }}"
 
-# The module structure check (ci/deslop-please.sh, ADR 0126's note of
-# 2026-11-26): a step of the full gate alone, and an implementer's at a spec's
-# end, before code-review, as it indexes the whole workspace again after any
-# change (about 6 minutes and 10 GB; seconds on a tree it indexed).
+# On-demand advisory Rust module structure check (ci/deslop-please.sh, OD-01):
+# never wired into the implementer loop or merge gate, as it indexes the whole
+# workspace again after any change (about 6 minutes and 10 GB; seconds on a
+# tree it indexed).
 deslop-please:
     ci/tool.sh deslop-please ci/deslop-please.sh
 

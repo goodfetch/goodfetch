@@ -12,6 +12,8 @@
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
 )]
 
+pub(crate) mod sqlite_result_drops;
+
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -59,6 +61,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         visitor.visit_file(file);
     }
 
+    findings.extend(sqlite_result_drops::check(root)?);
     Ok(findings)
 }
 

@@ -2,8 +2,11 @@
 //! Products' crates that holds a writer is registered with how it meets the
 //! `Mask`, in `crates/goodfetch-engine/src/mask/writers.toml`. Each place
 //! production code opens a file (`OpenOptions::new`, `File::options`,
-//! `File::create`, `File::create_new`), writes one whole (`fs::write`), gives
-//! the `tracing` subscriber a writer (`.with_writer`), takes stdout or stderr
+//! `File::create`, `File::create_new`), writes or copies one whole
+//! (`fs::write`, `fs::copy`, `durable::replace`), creates a temporary file
+//! (`NamedTempFile::new`, `NamedTempFile::new_in`, or `tempfile::Builder`
+//! `.tempfile`/`.tempfile_in`/`.make`/`.make_in`), gives the `tracing`
+//! subscriber a writer (`.with_writer`), takes stdout or stderr
 //! (`io::stdout`, `io::stderr`), creates a SQLite table (`CREATE TABLE`), or
 //! writes a Connection's lines (`fn write_lines`) is found via `syn` AST
 //! traversal (skipping comments, doc comments, `#[cfg(test)]` /
@@ -132,8 +135,20 @@ impl Detector {
                 proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '.' => {
                     if matches!(
                         trees.get(idx + 1),
-                        Some(proc_macro2::TokenTree::Ident(method)) if method == "with_writer"
+                        Some(proc_macro2::TokenTree::Ident(method))
+                            if method == "with_writer"
+                                || method == "tempfile"
+                                || method == "tempfile_in"
                     ) {
+                        self.found = true;
+                        return;
+                    }
+                    if matches!(
+                        trees.get(idx + 1),
+                        Some(proc_macro2::TokenTree::Ident(method))
+                            if method == "make" || method == "make_in"
+                    ) && token_stream_mentions_builder_or_hidden(&trees)
+                    {
                         self.found = true;
                         return;
                     }
@@ -162,7 +177,9 @@ impl Detector {
                             (first.as_str(), second.as_str()),
                             ("OpenOptions", "new")
                                 | ("File", "options" | "create" | "create_new")
-                                | ("fs", "write")
+                                | ("fs", "write" | "copy")
+                                | ("durable", "replace")
+                                | ("NamedTempFile", "new" | "new_in")
                                 | ("io", "stdout" | "stderr")
                         ) {
                             self.found = true;
@@ -261,7 +278,13 @@ impl<'ast> Visit<'ast> for Detector {
         if self.found {
             return;
         }
-        if call.method == "with_writer" {
+        if call.method == "with_writer"
+            || call.method == "tempfile"
+            || call.method == "tempfile_in"
+            || ((call.method == "make" || call.method == "make_in")
+                && (receiver_chain_uses_tempfile_builder(&call.receiver)
+                    || call.args.iter().any(expr_is_create_hidden)))
+        {
             self.found = true;
             return;
         }
@@ -318,7 +341,143 @@ fn is_writer_call(expr: &syn::Expr) -> bool {
         slices.as_slice(),
         [.., "OpenOptions", "new"]
             | [.., "File", "options" | "create" | "create_new"]
-            | [.., "fs", "write"]
+            | [.., "fs", "write" | "copy"]
+            | [.., "durable", "replace"]
+            | [.., "NamedTempFile", "new" | "new_in"]
+            | [.., "create_hidden"]
             | [.., "io", "stdout" | "stderr"]
     )
+}
+
+fn receiver_chain_uses_tempfile_builder(expr: &syn::Expr) -> bool {
+    let mut current = expr;
+    loop {
+        match current {
+            syn::Expr::Group(group) => current = &group.expr,
+            syn::Expr::Paren(paren) => current = &paren.expr,
+            syn::Expr::Reference(reference) => current = &reference.expr,
+            syn::Expr::MethodCall(call) => current = &call.receiver,
+            syn::Expr::Call(call) => return is_tempfile_builder_new(&call.func),
+            _ => return false,
+        }
+    }
+}
+
+fn is_tempfile_builder_new(expr: &syn::Expr) -> bool {
+    let mut inner = expr;
+    loop {
+        match inner {
+            syn::Expr::Group(group) => inner = &group.expr,
+            syn::Expr::Paren(paren) => inner = &paren.expr,
+            _ => break,
+        }
+    }
+    let syn::Expr::Path(path) = inner else {
+        return false;
+    };
+    let segments: Vec<String> = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    let slices: Vec<&str> = segments.iter().map(String::as_str).collect();
+    matches!(slices.as_slice(), [.., "Builder", "new"])
+}
+
+fn expr_is_create_hidden(expr: &syn::Expr) -> bool {
+    let mut inner = expr;
+    loop {
+        match inner {
+            syn::Expr::Group(group) => inner = &group.expr,
+            syn::Expr::Paren(paren) => inner = &paren.expr,
+            _ => break,
+        }
+    }
+    let syn::Expr::Path(path) = inner else {
+        return false;
+    };
+    path.path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "create_hidden")
+}
+
+fn token_stream_mentions_builder_or_hidden(trees: &[proc_macro2::TokenTree]) -> bool {
+    trees.iter().any(|tree| match tree {
+        proc_macro2::TokenTree::Ident(ident) => ident == "Builder" || ident == "create_hidden",
+        proc_macro2::TokenTree::Group(group) => {
+            let nested: Vec<proc_macro2::TokenTree> = group.stream().into_iter().collect();
+            token_stream_mentions_builder_or_hidden(&nested)
+        }
+        proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use syn::visit::Visit as _;
+
+    use super::Detector;
+
+    fn detects(source: &str) -> bool {
+        let file = syn::parse_file(source).expect("parse fixture");
+        let mut detector = Detector { found: false };
+        detector.visit_file(&file);
+        detector.found
+    }
+
+    #[test]
+    fn durable_replace_is_detected() {
+        assert!(detects(
+            "fn save(p: &Path, b: &[u8]) { crate::durable::replace(p, b).unwrap(); }"
+        ));
+    }
+
+    #[test]
+    fn fs_copy_is_detected() {
+        assert!(detects(
+            "fn duplicate(a: &Path, b: &Path) { std::fs::copy(a, b).unwrap(); }"
+        ));
+    }
+
+    #[test]
+    fn named_temp_file_is_detected() {
+        assert!(detects(
+            "fn stage(dir: &Path) { let _ = tempfile::NamedTempFile::new_in(dir); }"
+        ));
+        assert!(detects(
+            "fn stage_default() { let _ = NamedTempFile::new(); }"
+        ));
+    }
+
+    #[test]
+    fn tempfile_builder_file_methods_are_detected_while_tempdir_is_ignored() {
+        assert!(detects(
+            "fn stage(dir: &Path) { let _ = tempfile::Builder::new().prefix(\".p\").tempfile_in(dir); }"
+        ));
+        assert!(detects(
+            "fn save(dir: &Path) { let _ = tempfile::Builder::new().make_in(dir, create_hidden); }"
+        ));
+        assert!(!detects(
+            "fn mk_dir(dir: &Path) { let _ = tempfile::Builder::new().prefix(\"d-\").tempdir_in(dir); }"
+        ));
+        assert!(!detects(
+            "fn unrelated_make(x: &BuilderLike) { let _ = x.make_in(1, 2); }"
+        ));
+    }
+
+    #[test]
+    fn durable_replace_inside_macro_is_detected() {
+        assert!(detects(
+            "async fn run(p: &Path) { tokio::select! { _ = async { let _ = durable::replace(p, b\"x\"); } => {} } }"
+        ));
+    }
+
+    #[test]
+    fn cfg_test_durable_replace_is_ignored() {
+        assert!(!detects(
+            "#[cfg(test)] mod tests { fn t(p: &Path) { let _ = durable::replace(p, b\"x\"); } }"
+        ));
+    }
 }

@@ -23,9 +23,10 @@ use crate::output;
 use crate::quiet_host::{QuietHostOptions, acquire_quiet_host};
 use crate::test_tools::{Tool, ToolManifest};
 
+use super::RssMetric;
 use super::crawl::{self, Site};
 use super::page_cache::{self, PageCache};
-use super::peak::{self, Phase, PhasePeaks, Resident, RssMetric};
+use super::peak::{self, Phase, PhasePeaks, Resident};
 use super::peaks::{self, Peak};
 use super::platform::Platform;
 use super::scenario::Scenario;

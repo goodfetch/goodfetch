@@ -1,12 +1,11 @@
-//! `xtask rss`: the resident-memory check (ADR 0071, as amended by ADRs 0094
-//! and 0134). Each scenario runs on each Product's executable it runs on, and
-//! the OS's peak resident memory of that process is the scenario's figure.
-//! `measure` appends the peaks to a peaks file; `check` holds each one to the
-//! committed ceiling for its Product, platform and scenario, in the Release
-//! suite on every OS; `propose` turns 20 runs into ceilings for the owner to
-//! approve. Until the ceilings file exists, the check reports and gates
-//! nothing. Each figure is also shown against its Performance target (ADR
-//! 0134), which never gates.
+//! `xtask rss` measures peak resident memory across each Product's process
+//! tree (ADRs 0071, 0094 and 0134). On Linux, tree PSS determines the
+//! ceiling whenever available. The highest cgroup peak is reported separately.
+//!
+//! `measure` appends one peak per trial. For each Product, platform and
+//! scenario, `check` compares the highest eligible reading with the committed
+//! ceiling and `propose` requires at least 20 eligible trials. The owner
+//! approves ceilings. Performance targets are advisory.
 
 mod ceilings;
 pub(crate) mod crawl;
@@ -22,7 +21,7 @@ pub(crate) mod scenario;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 
 use crate::check::{self, Finding};
@@ -30,6 +29,50 @@ use crate::environment::Environment;
 use crate::output;
 
 use scenario::Scenario;
+
+/// The metric shared by the process probe, its text protocol and the peaks file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RssMetric {
+    /// Simultaneous sum of `/proc/<pid>/smaps_rollup` `Pss` across live descendants.
+    SumPss,
+    /// Linux `cgroup v2` `memory.peak` fallback when no live `smaps_rollup` sample succeeded.
+    CgroupMemoryPeak,
+    /// macOS simultaneous sum of `proc_pid_rusage(RUSAGE_INFO_V4).ri_phys_footprint`.
+    PhysFootprint,
+    /// Windows simultaneous sum of per-PID working set across live descendants.
+    PrivateWorkingSet,
+    /// Unix last-resort fallback to `getrusage(RUSAGE_CHILDREN)` `ru_maxrss`.
+    GetrusageMaxRss,
+    /// Windows last-resort fallback to root child `GetProcessMemoryInfo` `PeakWorkingSetSize`.
+    GetProcessMemoryInfoPeakWorkingSet,
+}
+
+impl RssMetric {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::SumPss => "sum_pss",
+            Self::CgroupMemoryPeak => "cgroup_memory_peak",
+            Self::PhysFootprint => "phys_footprint",
+            Self::PrivateWorkingSet => "private_working_set",
+            Self::GetrusageMaxRss => "getrusage_max_rss",
+            Self::GetProcessMemoryInfoPeakWorkingSet => "get_process_memory_info_peak_working_set",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "sum_pss" => Ok(Self::SumPss),
+            "cgroup_memory_peak" => Ok(Self::CgroupMemoryPeak),
+            "phys_footprint" => Ok(Self::PhysFootprint),
+            "private_working_set" => Ok(Self::PrivateWorkingSet),
+            "getrusage_max_rss" => Ok(Self::GetrusageMaxRss),
+            "get_process_memory_info_peak_working_set" => {
+                Ok(Self::GetProcessMemoryInfoPeakWorkingSet)
+            }
+            other => bail!("unknown RSS probe metric `{other}`"),
+        }
+    }
+}
 
 /// The ceilings file, which the owner approves (ADR 0071).
 const CEILINGS_FILE: &str = "ci/rss-ceilings.toml";

@@ -47,51 +47,9 @@ use std::process::{Child, Command, Stdio};
 
 #[cfg(unix)]
 use anyhow::Context as _;
-use anyhow::{Result, bail};
+use anyhow::Result;
 
-/// The resident-memory metric that produced [`Resident::peak_bytes`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RssMetric {
-    /// Simultaneous sum of `/proc/<pid>/smaps_rollup` `Pss` across live descendants.
-    SumPss,
-    /// Linux `cgroup v2` `memory.peak` fallback when no live `smaps_rollup` sample succeeded.
-    CgroupMemoryPeak,
-    /// macOS simultaneous sum of `proc_pid_rusage(RUSAGE_INFO_V4).ri_phys_footprint`.
-    PhysFootprint,
-    /// Windows simultaneous sum of per-PID working set across live descendants.
-    PrivateWorkingSet,
-    /// Unix last-resort fallback to `getrusage(RUSAGE_CHILDREN)` `ru_maxrss`.
-    GetrusageMaxRss,
-    /// Windows last-resort fallback to root child `GetProcessMemoryInfo` `PeakWorkingSetSize`.
-    GetProcessMemoryInfoPeakWorkingSet,
-}
-
-impl RssMetric {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::SumPss => "sum_pss",
-            Self::CgroupMemoryPeak => "cgroup_memory_peak",
-            Self::PhysFootprint => "phys_footprint",
-            Self::PrivateWorkingSet => "private_working_set",
-            Self::GetrusageMaxRss => "getrusage_max_rss",
-            Self::GetProcessMemoryInfoPeakWorkingSet => "get_process_memory_info_peak_working_set",
-        }
-    }
-
-    pub(crate) fn parse(raw: &str) -> Result<Self> {
-        match raw.trim() {
-            "sum_pss" => Ok(Self::SumPss),
-            "cgroup_memory_peak" => Ok(Self::CgroupMemoryPeak),
-            "phys_footprint" => Ok(Self::PhysFootprint),
-            "private_working_set" => Ok(Self::PrivateWorkingSet),
-            "getrusage_max_rss" => Ok(Self::GetrusageMaxRss),
-            "get_process_memory_info_peak_working_set" => {
-                Ok(Self::GetProcessMemoryInfoPeakWorkingSet)
-            }
-            other => bail!("unknown RSS probe metric `{other}`"),
-        }
-    }
-}
+use super::RssMetric;
 
 /// Execution phases separated by the RSS probe (#4727).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -588,7 +546,7 @@ pub(crate) fn of(
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = (command, child_io, initial_phase, drive);
-        bail!("resident-memory probing is unsupported on this OS")
+        anyhow::bail!("resident-memory probing is unsupported on this OS")
     }
 }
 

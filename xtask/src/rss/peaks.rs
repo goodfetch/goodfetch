@@ -15,7 +15,7 @@ use goodfetch_protocol::catalog::Product;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use super::peak::RssMetric;
+use super::RssMetric;
 use super::platform::Platform;
 use super::scenario::Scenario;
 

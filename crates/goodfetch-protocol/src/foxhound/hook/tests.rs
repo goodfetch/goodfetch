@@ -3,12 +3,13 @@ use serde_json::json;
 
 use super::{
     CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandleParams, CrawlHookStage,
-    HookDuplicateDetails, HookIneffectiveDetails, HookUnknownDetails,
+    HookDuplicateDetails, HookIneffectiveDetails, HookPageRef, HookUnknownDetails,
 };
 use crate::catalog::Product;
 use crate::entries::MODULES;
 use crate::foxhound::crawl::{CrawlRequest, CrawlStartParams, PushedRecord};
 use crate::foxhound::frontier::HttpMethod;
+use crate::page::{PageId, SessionId};
 use crate::run::RunId;
 
 #[rstest]
@@ -167,7 +168,7 @@ fn a_record_stage_call_names_the_hook_its_request_and_the_record() {
         tier: None,
         previous_error: None,
         response: None,
-        page_id: None,
+        page: None,
     };
 
     assert_eq!(
@@ -188,6 +189,45 @@ fn a_record_stage_call_names_the_hook_its_request_and_the_record() {
             "record": { "dataset": "products", "data": { "name": "Kettle" } },
         })
     );
+}
+
+#[test]
+fn a_page_stage_call_pairs_page_id_and_session_id_in_hook_page_ref() {
+    let params = CrawlHookHandleParams {
+        run_id: RunId::parse("run-1").unwrap(),
+        hook: "ready".to_owned(),
+        stage: CrawlHookStage::PageReady,
+        crawl_request: CrawlRequest {
+            id: "r1".to_owned(),
+            url: "https://example.com/".to_owned(),
+            label: "detail".to_owned(),
+            payload: None,
+            depth: 0,
+            method: HttpMethod::get(),
+            body: None,
+            headers: std::collections::BTreeMap::new(),
+        },
+        attempt: 1,
+        lease_epoch: 3,
+        record: None,
+        secret_headers: std::collections::BTreeMap::new(),
+        tier: None,
+        previous_error: None,
+        response: None,
+        page: Some(HookPageRef {
+            page_id: PageId("p-1".to_owned()),
+            session_id: SessionId("s-1".to_owned()),
+        }),
+    };
+
+    let wire = serde_json::to_value(&params).unwrap();
+    assert_eq!(
+        wire["page"],
+        json!({ "page_id": "p-1", "session_id": "s-1" })
+    );
+    assert!(wire.get("page_id").is_none());
+    let round_tripped: CrawlHookHandleParams = serde_json::from_value(wire).unwrap();
+    assert_eq!(round_tripped, params);
 }
 
 /// A program keeps the stage a newer engine asks a Hook at, as received

@@ -291,7 +291,7 @@ fn a_failed_replace_is_reported_even_when_every_record_was_staged() {
         )
         .unwrap();
     assert_eq!(staged, 1);
-    assert!(rows(&database).is_empty());
+    assert_eq!(rows(&database), []);
     assert_eq!(report["result"]["sinks"][0]["status"], "failed");
     let run_db = crate::run_file(&env, "failed-swap");
     let notes = goodfetch_sink::report::list_notifications(&run_db).unwrap();

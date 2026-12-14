@@ -5,6 +5,7 @@
 //! `code-review`, which also checks the Floor.
 
 use std::collections::BTreeSet;
+use std::path::{Component, Path};
 use std::sync::LazyLock;
 
 use anyhow::Result;
@@ -29,7 +30,7 @@ fn language(path: &str) -> Option<Language> {
     let (_, extension) = path.rsplit_once('.')?;
     match extension {
         "rs" => Some(Language::Rust),
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::Script),
+        "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::Script),
         "py" => Some(Language::Python),
         "sh" => Some(Language::Shell),
         _ => None,
@@ -39,9 +40,13 @@ fn language(path: &str) -> Option<Language> {
 /// Code nobody here writes: vendored or generated, or R&D material, which sets
 /// nothing (AGENTS.md).
 fn is_scanned(path: &str) -> bool {
-    !(path.starts_with("vendor/")
-        || path.starts_with("rnd/")
-        || path.split('/').any(|folder| folder == "generated"))
+    !(path.starts_with("rnd/")
+        || Path::new(path).components().any(|component| {
+            matches!(
+                component,
+                Component::Normal(name) if name == "vendor" || name == "generated"
+            )
+        }))
 }
 
 /// A test's file, where the Floor's type-test forms hold. An SDK type test is
@@ -395,4 +400,69 @@ pub(super) fn findings(
         }
     }
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::diff::{FileChange, Line};
+    use super::findings;
+
+    fn added_file(path: &str, line: &str) -> FileChange {
+        FileChange {
+            path: path.to_owned(),
+            existed: false,
+            added: vec![Line {
+                hunk: 1,
+                text: line.to_owned(),
+            }],
+            removed: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn nested_vendor_component_is_skipped_while_similar_names_remain_scanned() {
+        let files = vec![
+            added_file("vendor/w/a.rs", "#[allow(dead_code)]"),
+            added_file(
+                "proving-ground/pages/access/detectors/vendor/creepjs.js",
+                "// @ts-ignore",
+            ),
+            added_file("crates/foo/vendor/lib.rs", "#[allow(dead_code)]"),
+            added_file("crates/foo/vendored/lib.rs", "#[allow(dead_code)]"),
+            added_file("crates/foo/my_vendor.rs", "#[allow(dead_code)]"),
+        ];
+
+        let reported = findings(&files, |_, _| Ok(None)).unwrap();
+        let subjects: Vec<&str> = reported
+            .iter()
+            .map(|finding| finding.subject.as_str())
+            .collect();
+
+        assert_eq!(
+            subjects,
+            vec!["crates/foo/vendored/lib.rs", "crates/foo/my_vendor.rs"]
+        );
+    }
+
+    #[test]
+    fn mts_scripts_are_scanned_for_suppressions() {
+        let files = vec![
+            added_file("website/scripts/check-size-limit.mts", "// @ts-ignore"),
+            added_file(
+                "website/scripts/prepare-size-limit.mts",
+                "export const ok = 1;",
+            ),
+        ];
+
+        let reported = findings(&files, |_, _| Ok(None)).unwrap();
+        let pairs: Vec<(&str, &str)> = reported
+            .iter()
+            .map(|finding| (finding.kind, finding.subject.as_str()))
+            .collect();
+
+        assert_eq!(
+            pairs,
+            vec![("suppression", "website/scripts/check-size-limit.mts")]
+        );
+    }
 }

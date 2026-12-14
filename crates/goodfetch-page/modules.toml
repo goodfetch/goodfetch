@@ -3,6 +3,7 @@
 access_mode = []
 approvals = ["browser_run", "errors", "sync"]
 aria_snapshot = ["locator"]
+bench_api = ["cdp", "egress_relay", "guard", "interception", "url_pattern"]
 blocks = []
 browser_fetch = ["cdp", "egress_relay", "errors", "interception", "page_value", "paused_body", "placeholders", "proxy", "trace"]
 browser_host = ["sessions", "sync"]
@@ -68,7 +69,7 @@ walls = ["blocks", "browser_run", "cdp", "interception", "page_owner", "page_rea
 # benches and test harnesses can drive a fake browser end below `Page`
 # without adding test-only seams to production code.
 [crates]
-goodfetch_cdp = ["cdp"]
+goodfetch_cdp = ["cdp", "bench_api"]
 
 # Which of `cdp`'s own modules may import which.
 [submodules.cdp]

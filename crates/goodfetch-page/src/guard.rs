@@ -31,7 +31,7 @@
 //! unpaused deadline tracking, and locator wait polling sharing the guard's
 //! isolated-world protocol and error builders.
 
-mod check;
+pub(crate) mod check;
 mod drag;
 mod human;
 #[cfg(test)]

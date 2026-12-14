@@ -44,21 +44,6 @@ reason = "exists for wreq, which only Foxhound uses (ADR 0124)"
 crate = "http2"
 reason = "wreq's HTTP/2 fork, which only Foxhound uses (ADR 0124)"
 
-# What wreq and wreq-util bring that nothing else uses: wreq's connection
-# cache, wreq-util's options builder, and the Brotli crate wreq-util reads
-# compressed TLS certificates with (spec #579).
-[[bans.deny]]
-crate = "lru"
-reason = "exists in the graph for wreq, which only Foxhound uses (spec #579, ADR 0124)"
-
-[[bans.deny]]
-crate = "typed-builder"
-reason = "exists in the graph for wreq-util, which only Foxhound uses (spec #579, ADR 0124)"
-
-[[bans.deny]]
-crate = "brotli"
-reason = "exists in the graph for wreq-util's certificate compression, which only Foxhound uses (spec #579, ADR 0124)"
-
 # BoringSSL, through the fork wreq uses, only for the TLS relay (ADR 0124):
 # each under the listed direct parents only. The relay is the egress relay's
 # terminating mode in `goodfetch-page`, which Collie's Rust SDK crate links
@@ -155,14 +140,6 @@ reason = "test-only adapter (ADR 0125)"
 [[bans.deny]]
 crate = "goodfetch-recording-gate"
 reason = "test-only adapter of the page's value and response observer (ADR 0125)"
-
-[[bans.deny]]
-crate = "goodfetch-scripted-engine"
-reason = "test-only executable (ADR 0069)"
-
-[[bans.deny]]
-crate = "goodfetch-test-env"
-reason = "test-only executable (ADR 0062)"
 
 [[bans.deny]]
 crate = "goodfetch-stub-gateway"

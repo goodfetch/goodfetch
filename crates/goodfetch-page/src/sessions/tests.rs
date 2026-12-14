@@ -193,6 +193,12 @@ const PROFILE_DIRECTORY_REOPEN: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+const SOURCE_IDENTITY_AND_BORROWED_EGRESS_REOPEN: Operation = Operation {
+    name: "test.source_identity_and_borrowed_egress_reopen",
+    description: "Verifies SavedIdentity/InstalledBrowser locale/timezone/user_agent and Borrowed no_local_address_on survive reopen.",
+    ..STOPPED_OPEN
+};
+
 /// The Run `run_id`, started for the test's own operation.
 async fn started(run_id: &RunId, context: &CallContext) -> Result<RunParts, CallError> {
     started_under(run_id, context, None).await
@@ -709,6 +715,10 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(
                     &PROFILE_DIRECTORY_REOPEN,
                     profile_directory_reopen,
+                ))
+                .with_handler(Handler::new(
+                    &SOURCE_IDENTITY_AND_BORROWED_EGRESS_REOPEN,
+                    source_identity_and_borrowed_egress_reopen,
                 )),
         );
     Engine::new(identity, &composition).unwrap()
@@ -3730,4 +3740,213 @@ fn profile_directory_reopen_round_trips_descriptor_and_fails_closed_when_unavail
     assert_eq!(r["missing_get"], json!("invalid_params"), "{reply}");
     assert_eq!(r["missing_add"], json!("invalid_params"), "{reply}");
     assert_eq!(r["missing_seated"], json!(false), "{reply}");
+}
+
+async fn source_identity_and_borrowed_egress_reopen(
+    params: Value,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    use goodfetch_protocol::settings::session_source::SessionSource;
+
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let (run_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({ "browser": { "headless": false } })).unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run = started_under(&run_id, &context, Some(run_settings)).await?;
+    let browser = browser_run(&run, &context);
+
+    let saved_resolved = ResolvedSource {
+        opened: super::OpenedSource::SavedIdentity(Box::new(
+            crate::saved_identity::LoadedForSession {
+                name: "tokyo-user".to_owned(),
+                access_mode: "standard".to_owned(),
+                browser_family: "chromium".to_owned(),
+                user_agent: Some("SavedCustomUA/2.0".to_owned()),
+                identity_seed: super::IdentitySeed(7),
+                locale: Some("ja-JP".to_owned()),
+                timezone_id: Some("Asia/Tokyo".to_owned()),
+                proxy_binding: None,
+                machine_binding: None,
+                carried: crate::cdp::carried::Carried::default(),
+            },
+        )),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: Some((
+            SessionSource::SavedIdentity {
+                name: "tokyo-user".to_owned(),
+            },
+            SettingsLayer::Run,
+        )),
+        source_layer: Some(SettingsLayer::Run),
+    };
+    let imported_resolved = ResolvedSource {
+        opened: super::OpenedSource::Imported(Box::new(super::ImportedSession {
+            carried: crate::cdp::carried::Carried::default(),
+            locale: Some("es-ES".to_owned()),
+            timezone_id: Some("Europe/Madrid".to_owned()),
+            machine_binding: "m1".to_owned(),
+            warnings: Vec::new(),
+        })),
+        source_domains: None,
+        login_audit: None,
+        presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: None,
+        source_layer: Some(SettingsLayer::Run),
+    };
+
+    let sessions1 = table();
+    sessions1
+        .record(
+            &browser,
+            super::SessionRow::opened(1, super::IdentitySeed(7)),
+            (&super::Values::default(), None),
+            &saved_resolved,
+            None,
+            &context,
+        )
+        .await?;
+    sessions1
+        .record(
+            &browser,
+            super::SessionRow::opened(2, super::IdentitySeed(8)),
+            (&super::Values::default(), None),
+            &imported_resolved,
+            Some("m1"),
+            &context,
+        )
+        .await?;
+    drop(sessions1);
+
+    let sessions2 = table();
+    sessions2.reach(&browser, &context).await?;
+    let s1 = super::session_id(&run_id, 1);
+    let s2 = super::session_id(&run_id, 2);
+    let open1 = sessions2.index.session(&s1).expect("s1 reopened");
+    let open2 = sessions2.index.session(&s2).expect("s2 reopened");
+    let s1_locale = open1.effective_locale.clone();
+    let s1_tz = open1.effective_timezone.clone();
+    let s1_ua = open1.effective_user_agent.clone();
+    let s2_locale = open2.effective_locale.clone();
+    let s2_tz = open2.effective_timezone.clone();
+    super::update_recorded_source_open(&open1)
+        .await
+        .expect("re-seal s1 source");
+    let sealed_s1: Option<goodfetch_engine::run_key::Sealed> = browser
+        .state
+        .read(|conn| {
+            conn.query_row(
+                "SELECT source FROM page_sessions WHERE position = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .await
+        .expect("read s1 source");
+    let s1_bytes = browser
+        .keys
+        .open(&super::SOURCE, "1", &sealed_s1.expect("sealed s1"))
+        .await
+        .expect("open sealed s1");
+    let s1_json: Value = serde_json::from_slice(&s1_bytes).expect("parse s1 JSON");
+    drop(open1);
+    drop(open2);
+    drop(sessions2);
+    let_go(&run).await;
+
+    // Run 2: Borrowed Session reopened under `egress.local_addresses` must fail closed.
+    let run2_id = RunId::parse(&format!("{}-borrowed-local-addr", run_id.as_str())).unwrap();
+    let (run2_settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            settings: serde_json::from_value(json!({
+                "browser": { "headless": false },
+                "egress": { "local_addresses": ["127.0.0.1"] }
+            }))
+            .unwrap(),
+            ..Opening::default()
+        })
+        .await
+        .unwrap();
+    let run2 = started_under(&run2_id, &context, Some(run2_settings)).await?;
+    let browser2 = browser_run(&run2, &context);
+    let sessions3 = table();
+    sessions3
+        .record(
+            &browser2,
+            super::SessionRow::opened(1, super::IdentitySeed(9)),
+            (&super::Values::default(), None),
+            &exclusive_borrowed_source(),
+            None,
+            &context,
+        )
+        .await?;
+    drop(sessions3);
+
+    let sessions4 = table();
+    sessions4.reach(&browser2, &context).await?;
+    let sb = super::session_id(&run2_id, 1);
+    let borrowed_reopen_err = sessions4
+        .index
+        .session(&sb)
+        .and_then(|open| open.reopen_failed.as_ref().map(|e| e.code().to_owned()));
+    let borrowed_get_err = sessions4
+        .get_cookies(&sb, &context)
+        .await
+        .err()
+        .map(|e| e.code().to_owned());
+    drop(sessions4);
+    let_go(&run2).await;
+
+    Ok(json!({
+        "s1_locale": s1_locale,
+        "s1_tz": s1_tz,
+        "s1_ua": s1_ua,
+        "s1_json_locale": s1_json.get("source_locale").cloned().unwrap_or(Value::Null),
+        "s1_json_tz": s1_json.get("source_timezone_id").cloned().unwrap_or(Value::Null),
+        "s1_json_ua": s1_json.get("source_user_agent").cloned().unwrap_or(Value::Null),
+        "s2_locale": s2_locale,
+        "s2_tz": s2_tz,
+        "borrowed_reopen_err": borrowed_reopen_err,
+        "borrowed_get_err": borrowed_get_err,
+    }))
+}
+
+#[test]
+fn source_identity_metadata_and_borrowed_local_address_survive_reopen() {
+    let env = TestEnv::new();
+    let reply = call(
+        &env,
+        "test.source_identity_and_borrowed_egress_reopen",
+        json!({ "run_id": "source-id-borrowed-egress" }),
+    );
+    let r = &reply["result"];
+    assert_eq!(r["s1_locale"], json!("ja-JP"), "{reply}");
+    assert_eq!(r["s1_tz"], json!("Asia/Tokyo"), "{reply}");
+    assert_eq!(r["s1_ua"], json!("SavedCustomUA/2.0"), "{reply}");
+    assert_eq!(r["s1_json_locale"], json!("ja-JP"), "{reply}");
+    assert_eq!(r["s1_json_tz"], json!("Asia/Tokyo"), "{reply}");
+    assert_eq!(r["s1_json_ua"], json!("SavedCustomUA/2.0"), "{reply}");
+    assert_eq!(r["s2_locale"], json!("es-ES"), "{reply}");
+    assert_eq!(r["s2_tz"], json!("Europe/Madrid"), "{reply}");
+    assert_eq!(
+        r["borrowed_reopen_err"],
+        json!("local_address_unavailable"),
+        "{reply}"
+    );
+    assert_eq!(
+        r["borrowed_get_err"],
+        json!("local_address_unavailable"),
+        "{reply}"
+    );
 }

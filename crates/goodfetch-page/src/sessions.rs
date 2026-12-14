@@ -740,6 +740,9 @@ struct RecordedSourceBase {
     profile_directory: Option<RecordedProfileDirectory>,
     saved_identity_name: Option<String>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
+    source_locale: Option<String>,
+    source_timezone_id: Option<String>,
+    source_user_agent: Option<String>,
 }
 
 impl Default for RecordedSourceBase {
@@ -749,6 +752,9 @@ impl Default for RecordedSourceBase {
             profile_directory: None,
             saved_identity_name: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+            source_locale: None,
+            source_timezone_id: None,
+            source_user_agent: None,
         }
     }
 }
@@ -756,6 +762,15 @@ impl Default for RecordedSourceBase {
 impl RecordedSourceBase {
     fn from_resolved(resolved: &ResolvedSource) -> Self {
         let opened = &resolved.opened;
+        let source_locale = opened
+            .saved_identity()
+            .and_then(|s| s.locale.clone())
+            .or_else(|| opened.imported().and_then(|i| i.locale.clone()));
+        let source_timezone_id = opened
+            .saved_identity()
+            .and_then(|s| s.timezone_id.clone())
+            .or_else(|| opened.imported().and_then(|i| i.timezone_id.clone()));
+        let source_user_agent = opened.saved_identity().and_then(|s| s.user_agent.clone());
         Self {
             borrowed: opened.borrowed().cloned(),
             profile_directory: opened.profile().map(|profile| RecordedProfileDirectory {
@@ -766,6 +781,9 @@ impl RecordedSourceBase {
             }),
             saved_identity_name: opened.saved_identity().map(|s| s.name.clone()),
             presented_browser: resolved.presented_browser,
+            source_locale,
+            source_timezone_id,
+            source_user_agent,
         }
     }
 }
@@ -5260,6 +5278,15 @@ fn encode_session_source_blob(
     if let Some(name) = &base.saved_identity_name {
         obj.insert("saved_identity_name".to_owned(), json!(name));
     }
+    if let Some(locale) = &base.source_locale {
+        obj.insert("source_locale".to_owned(), json!(locale));
+    }
+    if let Some(tz) = &base.source_timezone_id {
+        obj.insert("source_timezone_id".to_owned(), json!(tz));
+    }
+    if let Some(ua) = &base.source_user_agent {
+        obj.insert("source_user_agent".to_owned(), json!(ua));
+    }
     if has_non_default_presented {
         obj.insert(
             "presented_browser".to_owned(),
@@ -5701,6 +5728,9 @@ struct ReopenedSource {
     machine_binding: Option<String>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
     saved_identity_name: Option<String>,
+    source_locale: Option<String>,
+    source_timezone_id: Option<String>,
+    source_user_agent: Option<String>,
     #[expect(
         clippy::option_option,
         reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
@@ -5723,6 +5753,9 @@ impl Default for ReopenedSource {
             machine_binding: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
             saved_identity_name: None,
+            source_locale: None,
+            source_timezone_id: None,
+            source_user_agent: None,
             own_source: None,
             reimport: RecordedReimport::Legacy,
             source_domains: None,
@@ -5856,6 +5889,12 @@ fn recorded_source(
         presented_browser: Option<String>,
         #[serde(default)]
         saved_identity_name: Option<String>,
+        #[serde(default)]
+        source_locale: Option<String>,
+        #[serde(default)]
+        source_timezone_id: Option<String>,
+        #[serde(default)]
+        source_user_agent: Option<String>,
         #[expect(
             clippy::option_option,
             reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
@@ -5925,6 +5964,9 @@ fn recorded_source(
         machine_binding: recorded.machine_binding,
         presented_browser,
         saved_identity_name: recorded.saved_identity_name,
+        source_locale: recorded.source_locale,
+        source_timezone_id: recorded.source_timezone_id,
+        source_user_agent: recorded.source_user_agent,
         own_source: recorded
             .own_source
             .map(|inner| inner.map(|source| source.redacted())),
@@ -6264,6 +6306,12 @@ async fn reopened_session(
         mut emulation,
         identified,
     } = reopened;
+    if emulation.locale.is_none() {
+        emulation.locale = reopened_source.source_locale.clone();
+    }
+    if emulation.timezone_id.is_none() {
+        emulation.timezone_id = reopened_source.source_timezone_id.clone();
+    }
     if let Some(profile) = &reopened_profile
         && emulation.locale.is_none()
     {
@@ -6309,7 +6357,8 @@ async fn reopened_session(
     let effective_user_agent = fingerprint
         .as_ref()
         .and_then(FingerprintPlan::user_agent)
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| reopened_source.source_user_agent.clone());
     let access_mode = if identified {
         crate::access_mode::AccessMode::Identified
     } else if fingerprint.is_some() {
@@ -6399,6 +6448,9 @@ async fn reopened_session(
         profile_directory: reopened_source.profile_directory,
         saved_identity_name: reopened_source.saved_identity_name,
         presented_browser: reopened_source.presented_browser,
+        source_locale: reopened_source.source_locale,
+        source_timezone_id: reopened_source.source_timezone_id,
+        source_user_agent: reopened_source.source_user_agent,
     };
     let was_lent = std::sync::OnceLock::new();
     if reopened_source.was_lent {
@@ -7370,8 +7422,11 @@ async fn reopened_egress(
     Option<CallError>,
 ) {
     if let Some(source_kind) = borrowed_source {
-        let failed =
-            no_certificate_exception_on(run, settings, Source::Borrowed, source_kind).err();
+        let failed = no_local_address_on(run, settings, Source::Borrowed)
+            .and_then(|()| {
+                no_certificate_exception_on(run, settings, Source::Borrowed, source_kind)
+            })
+            .err();
         return (None, None, failed);
     }
     let proxy = match open_proxy((run, tasks), settings, context, position, None).await {

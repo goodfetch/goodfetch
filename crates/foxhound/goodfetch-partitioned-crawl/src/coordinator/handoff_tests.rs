@@ -1461,6 +1461,152 @@ async fn publish_map_retries_a_failed_commit_before_acknowledging_the_same_epoch
     owner.stop().await;
 }
 
+#[tokio::test]
+async fn incomplete_forward_commits_before_ack_and_preserves_pending_work_on_retry() {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    use crate::handoff::ReportIncompleteForwardRequest;
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let state = Arc::new(State::new(CrawlRuntime::default()));
+    state.bind_store(store.clone());
+    let mut record = registered_crawl(&state, "retry-incomplete");
+    let crawl_id = record.crawl_id.clone();
+    state.persist_record(&crawl_id).await.unwrap();
+    state
+        .commit_known_record(&crawl_id, |_, pending| {
+            pending.deferred.insert("joining".to_owned());
+        })
+        .await
+        .unwrap();
+    let pending = state.pending_added_handoffs(&crawl_id);
+    let report = |state: &Arc<State>, entry| {
+        super::handoff::ReportIncompleteForwardHandler(Arc::clone(state)).handle(
+            "lead".to_owned(),
+            LeadEpoch::new(1),
+            serde_json::to_value(ReportIncompleteForwardRequest {
+                crawl_id: crawl_id.clone(),
+                record: entry,
+            })
+            .unwrap(),
+        )
+    };
+    let mut failure = ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        message: "no live owner".to_owned(),
+        source_partition: 0,
+        source_run_id: record.map.slots[0].run_id.clone(),
+        undelivered_count: 1,
+        domains: vec!["beta.test".to_owned()],
+        reason: ForwardingIncompleteReason::NoLiveOwner,
+    };
+    store
+        .write(|db| {
+            db.execute_batch(
+                "CREATE TRIGGER refuse_report BEFORE INSERT ON partitioned_crawls
+                 BEGIN SELECT RAISE(ABORT, 'report refused'); END;",
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        report(&state, failure.clone()).await.unwrap_err().code(),
+        ProtocolFailure::InternalError.name()
+    );
+    assert_eq!(state.get_known(&crawl_id).as_ref(), Some(&record));
+    assert_eq!(
+        crate::store::load_record(&store, &crawl_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&record)
+    );
+    store
+        .write(|db| db.execute_batch("DROP TRIGGER refuse_report"))
+        .await
+        .unwrap();
+    report(&state, failure.clone()).await.unwrap();
+    failure.undelivered_count = 3;
+    report(&state, failure.clone()).await.unwrap();
+    report(&state, failure.clone()).await.unwrap();
+    record.incomplete_forwards.push(failure.clone());
+    assert_eq!(state.get_known(&crawl_id).as_ref(), Some(&record));
+    owner.stop().await;
+
+    let (new_owner, reopened) = inline_store(&env);
+    let restarted = Arc::new(State::new(CrawlRuntime::default()));
+    restarted.bind_store(reopened.clone());
+    restarted.hydrate().await.unwrap();
+    assert_eq!(restarted.get_known(&crawl_id), Some(record));
+    assert_eq!(restarted.pending_added_handoffs(&crawl_id), pending);
+    assert!(restarted.unregister(&crawl_id, None).await.unwrap());
+    let late = report(&restarted, failure).await;
+    assert_eq!(
+        late.unwrap_err().code(),
+        ProtocolFailure::InvalidParams.name()
+    );
+    assert!(restarted.get_known(&crawl_id).is_none());
+    assert!(
+        crate::store::load_record(&reopened, &crawl_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    new_owner.stop().await;
+}
+
+#[tokio::test]
+async fn stale_forwarders_preserve_other_reports_and_cannot_recreate_a_removed_crawl() {
+    use goodfetch_protocol::foxhound::crawl::PARTITION_FORWARD_INCOMPLETE;
+
+    use crate::store::{ForwardingIncompleteReason, ForwardingIncompleteRecord, load_record};
+
+    let env = TestEnv::new();
+    let (owner, store) = inline_store(&env);
+    let lead = Arc::new(State::new(CrawlRuntime::default()));
+    lead.bind_store(store.clone());
+    let record = registered_crawl(&lead, "overlap");
+    let id = &record.crawl_id;
+    lead.persist_record(id).await.unwrap();
+    let other = Arc::new(State::new(CrawlRuntime::default()));
+    other.bind_store(store.clone());
+    other.hydrate().await.unwrap();
+    let failure = |reason: ForwardingIncompleteReason| ForwardingIncompleteRecord {
+        code: PARTITION_FORWARD_INCOMPLETE.name.to_owned(),
+        message: reason.as_str().to_owned(),
+        source_partition: 0,
+        source_run_id: record.map.slots[0].run_id.clone(),
+        undelivered_count: 1,
+        domains: vec!["beta.test".to_owned()],
+        reason,
+    };
+    let first = failure(ForwardingIncompleteReason::NoLiveOwner);
+    let second = failure(ForwardingIncompleteReason::ForwarderClosed);
+    lead.record_incomplete_forward(id, first.clone())
+        .await
+        .unwrap();
+    other
+        .record_incomplete_forward(id, second.clone())
+        .await
+        .unwrap();
+    let committed = load_record(&store, id).await.unwrap().unwrap();
+    let cached = other.get_known(id).unwrap();
+    assert!(lead.unregister(id, None).await.unwrap());
+    let late = other.record_incomplete_forward(id, second.clone()).await;
+    let after = load_record(&store, id).await.unwrap();
+    owner.stop().await;
+
+    assert_eq!(committed.incomplete_forwards, [first, second]);
+    assert_eq!(cached, committed);
+    assert_eq!(
+        late.unwrap_err().code(),
+        ProtocolFailure::InvalidParams.name()
+    );
+    assert_eq!(after, None);
+}
+
 /// A queued write picks up the newest fields when its turn arrives, and
 /// a stale registry in another instance cannot overwrite a newer epoch.
 #[tokio::test]

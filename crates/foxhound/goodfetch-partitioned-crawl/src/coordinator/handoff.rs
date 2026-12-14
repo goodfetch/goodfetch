@@ -1275,9 +1275,9 @@ impl PeerExtensionHandler for ReportIncompleteForwardHandler {
                     )
                 })?;
             state.hydrate().await?;
-            if let Some(updated) = state.record_incomplete_forward(&req.crawl_id, req.record) {
-                state.persist_record(&updated.crawl_id).await?;
-            }
+            state
+                .record_incomplete_forward(&req.crawl_id, req.record)
+                .await?;
             Ok(json!({ "ok": true }))
         })
     }

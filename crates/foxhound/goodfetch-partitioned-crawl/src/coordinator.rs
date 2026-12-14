@@ -924,25 +924,25 @@ impl State {
         }
     }
 
-    fn record_incomplete_forward(
-        &self,
+    async fn record_incomplete_forward(
+        self: &Arc<Self>,
         crawl_id: &RunId,
         entry: ForwardingIncompleteRecord,
-    ) -> Option<PartitionedCrawlRecord> {
+    ) -> Result<(), CallError> {
         let error_code = entry.code.clone();
-        let updated = {
-            let mut registry = self.registry.write();
-            let record = registry.known.get_mut(crawl_id)?;
+        // A report may outlive registration. Only the writer can tell whether
+        // the crawl still exists when the report reaches its turn.
+        self.commit_known_record(crawl_id, move |record, _| {
             Self::merge_incomplete_forwards(&mut record.incomplete_forwards, vec![entry]);
-            record.clone()
-        };
+        })
+        .await?;
         tracing::trace!(
             target: goodfetch_engine::runs::outcome::OUTCOME_TARGET,
             run_id = %crawl_id,
             error_code = error_code.as_str(),
             "the run recorded an error code"
         );
-        Some(updated)
+        Ok(())
     }
 
     fn merge_incomplete_forwards(
@@ -2202,10 +2202,10 @@ impl State {
         let run_id = target.local_run_id.clone();
         let prepared = prepare_forwarder(
             target,
-            Some(Arc::clone(self)),
-            self.runtime.clone(),
+            Arc::clone(self),
             peer,
-            context,
+            context.engine().task_starter().clone(),
+            context.engine().clock(),
         );
         let router: Arc<dyn PartitionRouter> = Arc::clone(prepared.router()) as _;
         let previous = {

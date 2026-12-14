@@ -2229,10 +2229,10 @@ fn departed_origin_local_storage_survives_transient_capture_failure_chain_and_ta
                                 .get("url")
                                 .and_then(Value::as_str)
                                 .unwrap_or("about:blank");
-                            let origin = url::Url::parse(raw_url)
-                                .ok()
-                                .map(|parsed| parsed.origin().ascii_serialization())
-                                .unwrap_or_else(|| "null".to_owned());
+                            let origin = url::Url::parse(raw_url).ok().map_or_else(
+                                || "null".to_owned(),
+                                |parsed| parsed.origin().ascii_serialization(),
+                            );
                             let host = url::Url::parse(raw_url)
                                 .ok()
                                 .and_then(|parsed| parsed.host_str().map(str::to_owned))

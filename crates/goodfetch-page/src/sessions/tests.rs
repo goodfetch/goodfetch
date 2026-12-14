@@ -21,6 +21,10 @@
     clippy::disallowed_methods,
     reason = "tests run on the test Clock and Entropy (ADR 0059)"
 )]
+#![expect(
+    clippy::too_many_lines,
+    reason = "test helpers drive multi-step Session lifecycle and reopen scenarios end to end"
+)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -3883,8 +3887,9 @@ async fn source_identity_and_borrowed_egress_reopen(
     let_go(&run).await;
 
     // Run 2: Borrowed Session reopened under `egress.local_addresses` must fail closed.
-    let run2_id = RunId::parse(&format!("{}-borrowed-local-addr", run_id.as_str())).unwrap();
-    let (run2_settings, _) = context
+    let borrowed_run_id =
+        RunId::parse(&format!("{}-borrowed-local-addr", run_id.as_str())).unwrap();
+    let (borrowed_run_settings, _) = context
         .engine()
         .settings()
         .open(Opening {
@@ -3898,8 +3903,9 @@ async fn source_identity_and_borrowed_egress_reopen(
         })
         .await
         .unwrap();
-    let run2 = started_under(&run2_id, &context, Some(run2_settings)).await?;
-    let browser2 = browser_run(&run2, &context);
+    let borrowed_run =
+        started_under(&borrowed_run_id, &context, Some(borrowed_run_settings)).await?;
+    let browser2 = browser_run(&borrowed_run, &context);
     let sessions3 = table();
     sessions3
         .record(
@@ -3915,7 +3921,7 @@ async fn source_identity_and_borrowed_egress_reopen(
 
     let sessions4 = table();
     sessions4.reach(&browser2, &context).await?;
-    let sb = super::session_id(&run2_id, 1);
+    let sb = super::session_id(&borrowed_run_id, 1);
     let borrowed_reopen_err = sessions4
         .index
         .session(&sb)
@@ -3926,7 +3932,7 @@ async fn source_identity_and_borrowed_egress_reopen(
         .err()
         .map(|e| e.code().to_owned());
     drop(sessions4);
-    let_go(&run2).await;
+    let_go(&borrowed_run).await;
 
     Ok(json!({
         "s1_locale": s1_locale,
@@ -4251,7 +4257,7 @@ async fn reimport_source_off_origin_survives_resume(
     let run = started_under(&run_id, &context, Some(settings)).await?;
     let browser = browser_run(&run, &context);
 
-    let fake_state = Arc::new(std::sync::Mutex::new(FakeStorage::default()));
+    let fake_state = Arc::new(crate::sync::Mutex::new(FakeStorage::default()));
     let hook_state = Arc::clone(&fake_state);
     let fake = CertifiedFakeCdpWs::start_with_hook(
         CertifiedFakeCdp::new(),
@@ -4267,10 +4273,10 @@ async fn reimport_source_off_origin_survives_resume(
                             .get("url")
                             .and_then(Value::as_str)
                             .unwrap_or("about:blank");
-                        let origin = url::Url::parse(raw_url)
-                            .ok()
-                            .map(|parsed| parsed.origin().ascii_serialization())
-                            .unwrap_or_else(|| "null".to_owned());
+                        let origin = url::Url::parse(raw_url).ok().map_or_else(
+                            || "null".to_owned(),
+                            |parsed| parsed.origin().ascii_serialization(),
+                        );
                         let host = url::Url::parse(raw_url)
                             .ok()
                             .and_then(|parsed| parsed.host_str().map(str::to_owned))
@@ -4278,7 +4284,6 @@ async fn reimport_source_off_origin_survives_resume(
                         if let Some(sid) = cmd.session_id.as_deref() {
                             hook_state
                                 .lock()
-                                .unwrap()
                                 .session_origin
                                 .insert(sid.to_owned(), origin.clone());
                         }
@@ -4316,7 +4321,7 @@ async fn reimport_source_off_origin_survives_resume(
                     }
                     "Storage.setCookies" => {
                         if let Some(list) = cmd.params.get("cookies").and_then(Value::as_array) {
-                            let mut guard = hook_state.lock().unwrap();
+                            let mut guard = hook_state.lock();
                             for item in list {
                                 let name = item["name"].as_str().unwrap_or_default().to_owned();
                                 let domain =
@@ -4349,7 +4354,7 @@ async fn reimport_source_off_origin_survives_resume(
                         }
                     }
                     "Storage.getCookies" => {
-                        let cookies = hook_state.lock().unwrap().cookies.clone();
+                        let cookies = hook_state.lock().cookies.clone();
                         CdpPipeAction::Respond {
                             messages: vec![json!({ "id": id, "result": { "cookies": cookies } })],
                             close_transport: false,
@@ -4362,7 +4367,7 @@ async fn reimport_source_off_origin_survives_resume(
                             .and_then(Value::as_str)
                             .unwrap_or("");
                         if decl.contains("localStorage.setItem") {
-                            let mut guard = hook_state.lock().unwrap();
+                            let mut guard = hook_state.lock();
                             if let Some(origin) = cmd
                                 .session_id
                                 .as_deref()
@@ -4410,7 +4415,7 @@ async fn reimport_source_off_origin_survives_resume(
                             };
                         }
                         if decl.contains("localStorageItems") {
-                            let guard = hook_state.lock().unwrap();
+                            let guard = hook_state.lock();
                             let items = cmd
                                 .session_id
                                 .as_deref()
@@ -4433,7 +4438,7 @@ async fn reimport_source_off_origin_survives_resume(
                             };
                         }
                         if decl.contains("localStorage") {
-                            let guard = hook_state.lock().unwrap();
+                            let guard = hook_state.lock();
                             let origin = cmd
                                 .session_id
                                 .as_deref()

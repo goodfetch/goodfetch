@@ -12,6 +12,10 @@
     reason = "integration test shares fake CDP cookie state across its WS server thread outside production lock order (ADR 0060)"
 )]
 #![expect(
+    clippy::disallowed_methods,
+    reason = "real Chrome for Testing runs on wall clock and prepares temp profile fixtures on disk (ADR 0060)"
+)]
+#![expect(
     clippy::unwrap_used,
     reason = "test code, where STYLE.md allows unwrap"
 )]
@@ -1502,6 +1506,38 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
     >;
 
+    async fn approve_next_pending(person: &mut RpcClient, expected_kind: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let listed = person.call("needs_you.list", json!({})).await;
+            assert!(listed.get("result").is_some(), "needs_you.list: {listed}");
+            if let Some(item) = listed["result"]["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|i| i["kind"] == json!(expected_kind)))
+                .cloned()
+            {
+                let id = item["id"].as_str().unwrap().to_owned();
+                let answered = person
+                    .call(
+                        "needs_you.answer_approval",
+                        json!({ "id": id, "approve": true }),
+                    )
+                    .await;
+                assert_eq!(
+                    answered["result"]["accepted"],
+                    json!(true),
+                    "needs_you.answer_approval: {answered}"
+                );
+                return item;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for `{expected_kind}` in needs_you.list; last={listed}"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, 4787).expect("the Proving ground starts");
     let cache = browser_cache(&env).expect("Chrome for Testing is installed");
@@ -1611,38 +1647,6 @@ fn resumed_recipe_bound_session_pauses_for_approval_widens_domains_and_persists(
             );
         });
     };
-
-    async fn approve_next_pending(person: &mut RpcClient, expected_kind: &str) -> Value {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let listed = person.call("needs_you.list", json!({})).await;
-            assert!(listed.get("result").is_some(), "needs_you.list: {listed}");
-            if let Some(item) = listed["result"]["items"]
-                .as_array()
-                .and_then(|items| items.iter().find(|i| i["kind"] == json!(expected_kind)))
-                .cloned()
-            {
-                let id = item["id"].as_str().unwrap().to_owned();
-                let answered = person
-                    .call(
-                        "needs_you.answer_approval",
-                        json!({ "id": id, "approve": true }),
-                    )
-                    .await;
-                assert_eq!(
-                    answered["result"]["accepted"],
-                    json!(true),
-                    "needs_you.answer_approval: {answered}"
-                );
-                return item;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for `{expected_kind}` in needs_you.list; last={listed}"
-            );
-            tokio::task::yield_now().await;
-        }
-    }
 
     let sid_holder = Arc::new(Mutex::new(String::new()));
 
@@ -2220,8 +2224,8 @@ fn departed_origin_local_storage_captured_on_direct_save_identity_and_add_cookie
     // back to A -> in-page jump to B -> direct `session.add_cookies` -> pause.
     {
         let settings_p1 = settings.clone();
-        let origin_a_p1 = origin_a.clone();
-        let origin_b_p1 = origin_b.clone();
+        let first_origin = origin_a.clone();
+        let second_origin = origin_b.clone();
         let sid_out = Arc::clone(&sid_holder);
         run_real_phase(Box::new(move |mut rpc| {
             Box::pin(async move {
@@ -2247,14 +2251,14 @@ fn departed_origin_local_storage_captured_on_direct_save_identity_and_add_cookie
                     .to_owned();
 
                 let g1 = rpc
-                    .call("page.goto", json!({ "page_id": pid, "url": origin_a_p1 }))
+                    .call("page.goto", json!({ "page_id": pid, "url": first_origin }))
                     .await;
                 assert!(g1.get("result").is_some(), "goto A: {g1}");
 
                 // Mutate A and navigate in-page to B without calling `page.goto`.
                 let nav_script = format!(
                     "() => {{ localStorage.setItem('k1', 'v2-before-save'); window.location.href = {}; return true; }}",
-                    serde_json::to_string(&origin_b_p1).unwrap()
+                    serde_json::to_string(&second_origin).unwrap()
                 );
                 let _ = rpc
                     .call(
@@ -2290,12 +2294,12 @@ fn departed_origin_local_storage_captured_on_direct_save_identity_and_add_cookie
 
                 // Return to A, mutate again, jump in-page to B, then call `session.add_cookies` directly.
                 let g2 = rpc
-                    .call("page.goto", json!({ "page_id": pid, "url": origin_a_p1 }))
+                    .call("page.goto", json!({ "page_id": pid, "url": first_origin }))
                     .await;
                 assert!(g2.get("result").is_some(), "goto A second time: {g2}");
                 let nav_script2 = format!(
                     "() => {{ localStorage.setItem('k1', 'v3-before-add-cookies'); window.location.href = {}; return true; }}",
-                    serde_json::to_string(&origin_b_p1).unwrap()
+                    serde_json::to_string(&second_origin).unwrap()
                 );
                 let _ = rpc
                     .call(

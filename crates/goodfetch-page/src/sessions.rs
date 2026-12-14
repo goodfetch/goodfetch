@@ -3766,7 +3766,7 @@ async fn capture_page_and_track_departed(
     let previous_origin = {
         let mut slot = page.last_origin.lock();
         let prev = slot.clone();
-        *slot = current_origin.clone();
+        (*slot).clone_from(&current_origin);
         prev
     };
     if let Some(departed) = previous_origin
@@ -5298,6 +5298,33 @@ fn encode_recorded_source(
 /// Canonical encoder for `page_sessions.source` sealed metadata across open,
 /// dynamic updates (`was_lent`, `accepted_consent`, `source_domains`,
 /// `unconfirmed_recovery`), and `run.resume` (#4784, #4785).
+/// Writes the borrowed-browser connection fields of `target` into the
+/// serialized `page_sessions.source` JSON object.
+fn insert_borrowed_source_fields(
+    obj: &mut serde_json::Map<String, Value>,
+    target: &BorrowedTarget,
+) {
+    obj.insert("url".to_owned(), json!(target.cdp_url.url));
+    if !target.cdp_url.headers.is_empty() {
+        obj.insert("headers".to_owned(), json!(target.cdp_url.headers));
+    }
+    obj.insert("layer".to_owned(), json!(target.cdp_url.origin.layer));
+    obj.insert(
+        "acting_for_model".to_owned(),
+        json!(target.cdp_url.origin.acting_for_model),
+    );
+    if target.cdp_url.exclusive {
+        obj.insert("exclusive".to_owned(), json!(true));
+    }
+    obj.insert("source_kind".to_owned(), json!(target.source_kind));
+    if let Some(dir) = &target.running_browser_key {
+        obj.insert(
+            "running_browser_key".to_owned(),
+            json!(dir.to_string_lossy()),
+        );
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "serializes every sealed Session source attribute in one canonical blob"
@@ -5322,25 +5349,7 @@ fn encode_session_source_blob(
     // recovery (#4784).
     obj.insert("reimport_source_known".to_owned(), json!(true));
     if let Some(target) = &base.borrowed {
-        obj.insert("url".to_owned(), json!(target.cdp_url.url));
-        if !target.cdp_url.headers.is_empty() {
-            obj.insert("headers".to_owned(), json!(target.cdp_url.headers));
-        }
-        obj.insert("layer".to_owned(), json!(target.cdp_url.origin.layer));
-        obj.insert(
-            "acting_for_model".to_owned(),
-            json!(target.cdp_url.origin.acting_for_model),
-        );
-        if target.cdp_url.exclusive {
-            obj.insert("exclusive".to_owned(), json!(true));
-        }
-        obj.insert("source_kind".to_owned(), json!(target.source_kind));
-        if let Some(dir) = &target.running_browser_key {
-            obj.insert(
-                "running_browser_key".to_owned(),
-                json!(dir.to_string_lossy()),
-            );
-        }
+        insert_borrowed_source_fields(&mut obj, target);
     }
     if let Some(profile) = &base.profile_directory {
         obj.insert("profile_directory".to_owned(), json!(profile));
@@ -5932,64 +5941,68 @@ async fn opened_source(
     recorded_source(&source, run, context)
 }
 
+#[expect(
+    clippy::option_option,
+    reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
+)]
+fn deserialize_optional_session_source<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<SessionSource>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(serde::Deserialize)]
+struct RecordedSourcePayload {
+    #[serde(flatten)]
+    borrowed: RecordedBorrowedFields,
+    #[serde(flatten)]
+    flags: RecordedSessionFlags,
+    #[serde(default)]
+    profile_directory: Option<RecordedProfileDirectory>,
+    #[serde(default)]
+    machine_binding: Option<String>,
+    #[serde(default)]
+    presented_browser: Option<String>,
+    #[serde(default)]
+    saved_identity_name: Option<String>,
+    #[serde(default)]
+    source_locale: Option<String>,
+    #[serde(default)]
+    source_timezone_id: Option<String>,
+    #[serde(default)]
+    source_user_agent: Option<String>,
+    #[expect(
+        clippy::option_option,
+        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
+    )]
+    #[serde(default, deserialize_with = "deserialize_optional_session_source")]
+    own_source: Option<Option<SessionSource>>,
+    #[serde(default)]
+    reimport_source_known: bool,
+    #[serde(default)]
+    reimport_source: Option<RecordedReimportSource>,
+    #[serde(default)]
+    source_domains: Option<RecordedSourceDomains>,
+    #[serde(default)]
+    accepted_consent: BTreeMap<String, RecordedConsentItems>,
+    #[serde(default)]
+    consent_scope_verified_domains: BTreeSet<String>,
+    #[serde(default)]
+    consent_scope_unconfirmed: BTreeSet<String>,
+    #[serde(default)]
+    unconfirmed_recovery: Option<SessionRecoveryReport>,
+}
+
 /// Decodes `page_sessions.source` metadata opened from run state.
 fn recorded_source(
     recorded: &[u8],
     run: &Arc<BrowserRun>,
     context: &CallContext,
 ) -> Result<ReopenedSource, CallError> {
-    #[expect(
-        clippy::option_option,
-        reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
-    )]
-    fn some_option<'de, D>(deserializer: D) -> Result<Option<Option<SessionSource>>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        serde::Deserialize::deserialize(deserializer).map(Some)
-    }
-    #[derive(serde::Deserialize)]
-    struct Recorded {
-        #[serde(flatten)]
-        borrowed: RecordedBorrowedFields,
-        #[serde(flatten)]
-        flags: RecordedSessionFlags,
-        #[serde(default)]
-        profile_directory: Option<RecordedProfileDirectory>,
-        #[serde(default)]
-        machine_binding: Option<String>,
-        #[serde(default)]
-        presented_browser: Option<String>,
-        #[serde(default)]
-        saved_identity_name: Option<String>,
-        #[serde(default)]
-        source_locale: Option<String>,
-        #[serde(default)]
-        source_timezone_id: Option<String>,
-        #[serde(default)]
-        source_user_agent: Option<String>,
-        #[expect(
-            clippy::option_option,
-            reason = "a setting's three states (ADR 0083): left out inherits, `null` clears, a value sets"
-        )]
-        #[serde(default, deserialize_with = "some_option")]
-        own_source: Option<Option<SessionSource>>,
-        #[serde(default)]
-        reimport_source_known: bool,
-        #[serde(default)]
-        reimport_source: Option<RecordedReimportSource>,
-        #[serde(default)]
-        source_domains: Option<RecordedSourceDomains>,
-        #[serde(default)]
-        accepted_consent: BTreeMap<String, RecordedConsentItems>,
-        #[serde(default)]
-        consent_scope_verified_domains: BTreeSet<String>,
-        #[serde(default)]
-        consent_scope_unconfirmed: BTreeSet<String>,
-        #[serde(default)]
-        unconfirmed_recovery: Option<SessionRecoveryReport>,
-    }
-    let recorded: Recorded =
+    let recorded: RecordedSourcePayload =
         serde_json::from_slice(recorded).map_err(|error| unavailable(run, &error, context))?;
     let presented_browser = recorded.presented_browser.as_deref().map_or(
         crate::consent::gpc::PresentedBrowser::Chrome,

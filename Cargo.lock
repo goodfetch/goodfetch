@@ -2908,6 +2908,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "goodfetch-build-info"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-workspace-hack",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "goodfetch-cdp"
 version = "0.0.0"
 dependencies = [
@@ -3640,6 +3651,7 @@ dependencies = [
  "data-encoding",
  "flate2",
  "futures-util",
+ "goodfetch-build-info",
  "goodfetch-clean-up-rules",
  "goodfetch-collie",
  "goodfetch-collie-client",

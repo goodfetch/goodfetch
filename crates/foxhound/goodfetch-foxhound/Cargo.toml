@@ -76,6 +76,11 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "tim
 tracing.workspace = true
 goodfetch-workspace-hack.workspace = true
 
+[build-dependencies]
+# Shared compile-time `BuildInfo` JSON, PGO SHA-256 hashing, and docs-samples
+# wiring (CH-06, CD-02).
+goodfetch-build-info.workspace = true
+
 [dev-dependencies]
 # Its own executable, for the integration tests and the startup benchmarks
 # (CARGO_BIN_EXE_goodfetch-foxhound, ADRs 0059 and 0062).

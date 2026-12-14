@@ -493,7 +493,7 @@ async fn store_body(params: Value, context: CallContext) -> Result<Value, CallEr
 /// `<run_folder>/bodies/<sha256>`, so neither disk contents nor local
 /// `ClientConnection::read_body` ever observe raw or encoded Secret values
 /// (ADR 0092, BUG-05).
-/// Covers: story:4-56, setting:run_state.key_reference
+/// Covers: `story:4-56`, `setting:run_state.key_reference`
 #[test]
 #[expect(
     clippy::disallowed_methods,

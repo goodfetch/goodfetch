@@ -385,8 +385,7 @@ fn check_cargo_audit_sync(root: &Path, findings: &mut Vec<Finding>) -> Result<()
             "audit-toml-drift",
             ".cargo/audit.toml",
             format!(
-                "ignore IDs {:?} differ from deny.toml {:?}; run `xtask codegen`",
-                audit_ids, deny_ids
+                "ignore IDs {audit_ids:?} differ from deny.toml {deny_ids:?}; run `xtask codegen`"
             ),
         ));
     }

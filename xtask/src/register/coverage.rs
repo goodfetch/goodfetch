@@ -139,7 +139,7 @@ pub(crate) fn run(arguments: &Arguments, environment: &Environment) -> Result<Ex
                         "measured {figure:.2} %, below {recorded:.2} % past the {:.1} % tolerance",
                         TOLERANCE * 100.0
                     ),
-                )])
+                )]);
             }
             Some(_) => {}
         }

@@ -122,18 +122,24 @@ impl CdpPage {
                             call,
                         )
                         .await?;
-                    navigated(&going.url, answer, superseded())
+                    let outcome = navigated(&going.url, answer, superseded());
+                    if matches!(outcome, Ok(Some(_))) {
+                        self.page.cross_document_navigation_started();
+                    }
+                    outcome
                 }
                 Step::Reload => {
                     self.page
                         .command_for(&page::ReloadParams::default(), call)
                         .await?;
+                    self.page.cross_document_navigation_started();
                     Ok(Some(Expected::FirstStarted))
                 }
                 Step::Entry(entry_id) => {
                     self.page
                         .command_for(&page::NavigateToHistoryEntryParams { entry_id }, call)
                         .await?;
+                    self.page.cross_document_navigation_started();
                     Ok(Some(Expected::FirstStarted))
                 }
             })

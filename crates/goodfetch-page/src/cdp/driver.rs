@@ -88,7 +88,7 @@ use crate::sync::{AsyncMutex as Mutex, Mutex as SyncMutex};
 
 pub(crate) use self::carry::{CookieOp, Origins};
 pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};
-pub(crate) use self::gestures::GestureWatch;
+pub(crate) use self::gestures::{GestureSettled, GestureWatch};
 use self::hidden_pages::HiddenPages;
 pub(crate) use self::navigation::{Arrived, ArrivedDocument, browser_id, hop_id};
 pub(crate) use self::page_reader::{ClosedShadowDecision, ClosedShadowResync, SyncMode};
@@ -313,8 +313,31 @@ impl Deadlines {
 pub(crate) const GUARD_WORLD: &str = "goodfetch-guard";
 
 /// What the guard's world holds before the guard does: a marker, which no
-/// page script can read, as the Proving ground's CDP probe checks.
-const GUARD_MARKER: &str = "globalThis.__goodfetch_guard__ = true;";
+/// page script can read, as the Proving ground's CDP probe checks, plus an
+/// early capture hook installed on `window` before any page script runs so
+/// `check.js` can prove whether an intercepted event was suppressed before
+/// any site listener could observe it (ADR 0019, #4783).
+const GUARD_MARKER: &str = r#"globalThis.__goodfetch_guard__ = true;
+(() => {
+  const key = Symbol.for("goodfetch.guard.hook");
+  if (globalThis[key]) return;
+  const types = [
+    "pointerdown", "pointerup", "pointermove", "pointerenter",
+    "mousedown", "mouseup", "mousemove", "mouseenter",
+    "click", "auxclick", "dblclick", "contextmenu", "touchstart", "touchend",
+  ];
+  const early =
+    document.readyState === "loading" &&
+    !document.documentElement &&
+    document.scripts.length === 0;
+  const hook = { early, types, active: null };
+  const dispatch = (event) => {
+    const active = hook.active;
+    if (active) active(event);
+  };
+  for (const type of types) window.addEventListener(type, dispatch, true);
+  globalThis[key] = hook;
+})();"#;
 
 /// Whether the engine alone drives a browser or other code may also read and
 /// drive it (ADRs 0056 and 0114).
@@ -3118,6 +3141,11 @@ pub(crate) struct PageShared {
     /// How many navigations the engine started on the page, by which one
     /// the browser cancelled is known to be superseded.
     started: Arc<watch::Sender<u64>>,
+    /// How many cross-document navigations the engine confirmed with the
+    /// browser (`Page.navigate` returning a loader/download, `Page.reload`,
+    /// or `Page.navigateToHistoryEntry`), excluding same-document `#hash`,
+    /// `javascript:`, and refused `page.goto` calls (#4783).
+    cross_document_started: Arc<watch::Sender<u64>>,
     /// How many navigation calls wait on the page now: a request the
     /// navigation gate refuses raises from them, or else is recorded.
     navigating: Arc<watch::Sender<u32>>,
@@ -3183,6 +3211,7 @@ impl PageDriver {
                 context,
                 frame,
                 started: Arc::new(watch::Sender::new(0)),
+                cross_document_started: Arc::new(watch::Sender::new(0)),
                 navigating: Arc::new(watch::Sender::new(0)),
                 other_code: Arc::new(watch::Sender::new(0)),
                 value: RequestValue::new(PageValue::empty()),
@@ -4006,6 +4035,33 @@ impl PageDriver {
         self.browser.send_best_effort(Some(&self.session), params)
     }
 
+    /// Queues a zero-argument `Runtime.callFunctionOn` on `object_id` on
+    /// `session` (or the page's own target when `None`) without waiting for a
+    /// reply, for cancel-safe / post-settlement best-effort cleanup (#4783).
+    pub(crate) fn call_handle_no_args_best_effort(
+        &self,
+        session: Option<&TargetSession>,
+        object_id: &str,
+        function: &str,
+    ) -> bool {
+        let cmd =
+            world::call_handle_no_args_typed::<serde::de::IgnoredAny>(object_id, function, false);
+        self.browser
+            .send_best_effort(Some(session.unwrap_or(&self.session)), &cmd)
+    }
+
+    /// Queues `Runtime.callFunctionOn` in `context` on `session` without
+    /// waiting for a reply, for best-effort cleanup on a child frame (#4783).
+    pub(crate) fn call_in_best_effort(
+        &self,
+        session: &TargetSession,
+        context: runtime::ExecutionContextId,
+        function: &str,
+    ) -> bool {
+        let cmd = world::call_typed::<_, serde::de::IgnoredAny>(function, &(), context);
+        self.browser.send_best_effort(Some(session), &cmd)
+    }
+
     /// Sets a browser cookie on this page's Session via CDP `Network.setCookie`,
     /// used by Hook `page.set_cookie` callbacks (ADR 0088, issue 954).
     ///
@@ -4100,6 +4156,16 @@ impl PageDriver {
         });
         let started = Arc::clone(&self.started);
         move || *started.borrow() > generation
+    }
+
+    /// Marks that an engine navigation actually started a cross-document load
+    /// in the browser (never called for `#hash`, `javascript:`, or refused
+    /// `page.goto`), so `settle_gesture` only flags `superseded_before_start`
+    /// on a real superseding cross-document navigation (#4783).
+    pub(crate) fn cross_document_navigation_started(&self) {
+        self.cross_document_started.send_modify(|started| {
+            *started += 1;
+        });
     }
 
     /// A navigation call waiting on the page from now until it is dropped:

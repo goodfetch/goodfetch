@@ -876,6 +876,9 @@ async fn dial(
             ));
         }
     };
+    // Disable Nagle's algorithm so pipelined CDP commands never wait on the
+    // peer's delayed-ACK timer.
+    let _ = tcp.set_nodelay(true);
     let Some(trust) = trust else {
         return Ok(Transport::Plain(tcp));
     };
@@ -1370,6 +1373,9 @@ pub(crate) async fn open_local_ws(ws_url: &str) -> Result<WebSocketStream<TcpStr
     let stream = TcpStream::connect((ip, port))
         .await
         .map_err(|error| local_unreachable(ws_url, &error.to_string()))?;
+    // Disable Nagle's algorithm so pipelined CDP commands never wait on the
+    // peer's delayed-ACK timer.
+    let _ = stream.set_nodelay(true);
     let (socket, _) =
         tokio_tungstenite::client_async_with_config(ws_url, stream, Some(websocket_config()))
             .await
@@ -1725,20 +1731,22 @@ async fn carry_to_engine(
     }
 }
 
-/// Sends each whole message `framer` holds; false once the socket or a
-/// message failed.
+/// Sends each whole message `framer` holds, batching back-to-back frames into
+/// one socket flush; false once the socket or a message failed.
 async fn send_frames<S: Sink<Message> + Unpin>(to_browser: &mut S, framer: &mut Framer) -> bool {
+    let mut queued = false;
     loop {
         match framer.next_frame() {
             Ok(Some(frame)) => {
                 let Ok(text) = Utf8Bytes::try_from(frame) else {
                     return false;
                 };
-                if to_browser.send(Message::Text(text)).await.is_err() {
+                if to_browser.feed(Message::Text(text)).await.is_err() {
                     return false;
                 }
+                queued = true;
             }
-            Ok(None) => return true,
+            Ok(None) => return !queued || to_browser.flush().await.is_ok(),
             Err(_) => return false,
         }
     }

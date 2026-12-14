@@ -1,5 +1,7 @@
 # The Live view's WebRTC video is VP8, encoded with libvpx, not H.264
 
+Status: Amended
+
 Every video the Live view sends over WebRTC is VP8, encoded by the engine with libvpx. This covers the virtual display captured at about 25 fps (ADR 0031's tier 3) and the CDP screencast relayed over WebRTC to a remote viewer (tier 2). H.264 is declined, because encoding it needs a patent licence that Goodfetch would have to sign and keep.
 
 ADR 0031 named tier 3 "WebRTC H.264", noting that Steel moved from screencast to it, and chose no encoder. Writing the Console's spec (V1 area 12) raised the open point of H.264's patents:

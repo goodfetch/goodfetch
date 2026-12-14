@@ -1,5 +1,7 @@
 # A Session, a Page and a browser each have one owner that holds their state, a Page has one reader of its events, and one module of the page crate names CDP
 
+Status: Amended
+
 ADR 0038 already asks for a tree of owners "from the engine process … to each run, Session and page", and for state with one owner to be "an actor that receives messages rather than a value behind a shared lock". The page crate never followed it. This ADR says how it does: a Session, a Page and a browser each get a task owner that holds their state as one value; a Page's events have one reader; and CDP is named by one module of the crate. Decided by the owner in a grilling session on 2026-11-10 ([#2254](https://github.com/goodfetch/goodfetch/issues/2254)). It builds ADR 0038's rule and extends it to the browser, and it amends ADR 0140 (C1, C2, C3, C5 and B2), ADR 0085's note on `page_events_lost`, ADR 0143's note on the Session's tracker and ADR 0020's note on the hop page.
 
 What the page crate holds today:

@@ -1,5 +1,7 @@
 # Each `/implement-spec` run is one whole spec, and milestones are ticket metadata and owner checkpoints
 
+Status: Amended
+
 Each `/implement-spec` run implements one whole spec: every open ticket of that spec, whatever milestone each carries, on that spec's own integration branch. A milestone is metadata on a ticket and a checkpoint where the owner runs an owner test. It is never the scope of a run and never holds a ticket back from starting.
 
 ADR 0058 made each owner test a start gate: "no ticket of the next milestone starts until the owner closes it", and the frontier took the earliest open milestone first. ADR 0133 then limited `/implement-spec` to the current milestone's tickets, and `docs/agents/issue-tracker.md` started one run over every open ticket of the milestone, across its specs, on one branch `milestone/<milestone>`, because tickets of different specs block each other. The skill is written for one spec. The M1 Core run ([#1583](https://github.com/goodfetch/goodfetch/pull/1583)) took about 20 specs at once on `milestone/m1-core`, and it needed steps the skill does not have: start slots, a merge queue, per-spec gates and smokes, and a fix queue for what those found. On 2026-10-28 the owner set it aside: « on oublie le "M1", on oublie tout over engineering, instructions etc et contradictions qui contredisent les skills implement spec de matt pocock », and from then on « une spec à la fois, chaque spec en entier ».

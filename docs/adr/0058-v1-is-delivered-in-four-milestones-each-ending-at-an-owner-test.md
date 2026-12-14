@@ -1,5 +1,7 @@
 # V1 is delivered in four milestones, each ending at an owner test
 
+Status: Amended
+
 ADR 0037 orders the specs of V1's fourteen areas by the contracts they consume, but it orders nothing about delivery. Building in spec order would leave the owner with nothing to try until the Console, area 12, is built. V1 is therefore delivered in four milestones, each a GitHub milestone carried by every ticket. Each of the first three ends at a test the owner runs by hand before the next starts:
 
 > Amended by [ADR 0137](0137-the-console-leaves-both-products-and-the-engine-and-the-owners-monitoring-tool-is-designed-apart.md): the local Console leaves V1's Product scope and M1's contents. The person-facing capabilities ADR 0037's matrix gives the Console (run status, the Live view, replay) stay in scope through Clients; the hosted dashboard is Goodfetch Cloud's.

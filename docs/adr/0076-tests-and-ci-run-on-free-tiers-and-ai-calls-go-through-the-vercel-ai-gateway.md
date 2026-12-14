@@ -1,5 +1,7 @@
 # Tests and CI run on free tiers, and live AI calls go through the Vercel AI Gateway
 
+Status: Amended
+
 Goodfetch has no revenue, so no test, CI job or build spends money until the owner says there is revenue. Every paid resource the testing ADRs proposed is declined, and each gets a free replacement or waits switched off. Live model calls go through one Vercel AI Gateway key on its free monthly credit and free-tier models. Local secrets live in a git-ignored `.env` that `scripts/env-setup.sh` fills, and CI reads the same names from GitHub Actions secrets.
 
 The testing ADRs were written to an expert bar in which cost never counted against an option, so they proposed about $355 a month of model credits, $150 of benchmark spend per release candidate, about $7,500 a year of Chromium build runners, paid fuzzing minutes, GitHub Secret Protection, an independent assessment, a rented reference host, real SaaS and platform accounts, and a translation service, each switched off until approved. On 2026-10-14 the owner declined all of them for now ("decline paid for now, use free tier for CI and builds; for AI use Vercel AI Gateway") and asked for one place to keep the tokens implementation and testing need.

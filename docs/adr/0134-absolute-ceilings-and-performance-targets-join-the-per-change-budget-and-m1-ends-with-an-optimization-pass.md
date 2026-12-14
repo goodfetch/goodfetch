@@ -1,5 +1,7 @@
 # Absolute ceilings and Performance targets join the per-change budget, and M1 ends with an optimization pass
 
+Status: Amended
+
 ADR 0071's per-change **Performance budget** gains **absolute ceilings** on counted figures: per message, per URL in the Frontier and per crawled page. `xtask perf` checks them beside the +5% comparison, and no "Performance change" section passes a change over one. Wall time and resident memory get **Performance targets**, measured on the owner's machine and reported at each milestone's owner test. M1 ends with one **optimization pass**, which profiles the engine and cuts its top costs before the first ceilings are set from the tuned build. The resident-memory ceilings are then committed in M1 rather than M4.
 
 ADR 0071 guards against regressions only. Every figure it gates is relative to the change's base, and an increase passes with a section the owner accepts. Its one absolute check, the drift check, compares `main` with the last release ([0071](0071-performance-budgets-are-counted-per-change-and-time-is-measured-on-the-reference-host.md#relation-to-the-benchmark-and-to-releases)), so before the first release nothing anchors the figures at all: accepted steps under 5% add up unseen. It sets no absolute figure, schedules no optimization work, sets its resident-memory ceilings from the first measured build, and leaves wall time against a competitor until M4. The owner wants an extremely memory-efficient, fast and correct core engine. The facts:

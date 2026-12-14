@@ -1,5 +1,7 @@
 # A live Run is one small read-only value and one value per power, and the `Run` handle gains no method
 
+Status: Amended
+
 What a live Run offers the engine's other modules becomes two tiers: one small read-only value that says which Run this is, and one value per power, each in the owner module ADR 0140 already names. From the day this ADR is adopted, `Run` gains no method. A spec placed right after the memory-first Run state (spec #2138) removes what is left of it outside the page crate, and the page crate's rework removes the rest. Decided by the owner in two grilling sessions on 2026-11-10 ([#2253](https://github.com/goodfetch/goodfetch/issues/2253), Q1, Q2, Q10 and Q11; [#2254](https://github.com/goodfetch/goodfetch/issues/2254), Q12). It builds on ADRs 0126, 0128 and 0140.
 
 The Runs' registry is sound: one actor, one mailbox, one transition function with no wildcard arm. The handle beside it is where everything else is reached. `Run` is a cloneable record of ten fields, and its `impl` runs for about 1,230 lines. Whoever holds one can write the run file, charge Usage, set progress, write the Run trace, draw entropy, read settings and call the registry. A text count on 2026-11-10 finds 223 parameters or fields named `run` of type `Run` outside tests: 109 in the page crate, 71 in the crawl crate, 32 in the fetch tier's and 11 in the engine.

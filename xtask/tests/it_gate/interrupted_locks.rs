@@ -204,6 +204,22 @@ fn out_of_line_cfg_test_module_is_skipped() {
     "fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {\n    let recover = |e| e.into_inner();\n    m.lock().unwrap_or_else(recover)\n}\n",
     3
 )]
+#[case::match_guard_poison_recovery(
+    "fn lock(m: &std::sync::Mutex<bool>) -> bool {\n    match m.lock() {\n        Ok(guard) => *guard,\n        Err(e) if *e.into_inner() => true,\n        Err(_) => false,\n    }\n}\n",
+    4
+)]
+#[case::match_guarded_arm_body_poison_recovery(
+    "fn lock(flag: bool, m: &std::sync::Mutex<bool>) -> bool {\n    match m.lock() {\n        Ok(guard) => *guard,\n        Err(e) if flag => *e.into_inner(),\n        Err(_) => false,\n    }\n}\n",
+    4
+)]
+#[case::let_chain_poison_recovery_in_then(
+    "fn lock(flag: bool, m: &std::sync::Mutex<()>) {\n    if flag && let Err(e) = m.lock() {\n        let _ = e.into_inner();\n    }\n}\n",
+    3
+)]
+#[case::let_chain_poison_recovery_in_cond(
+    "fn lock(m: &std::sync::Mutex<bool>) {\n    if let Err(e) = m.lock() && *e.into_inner() {\n    }\n}\n",
+    2
+)]
 fn additional_poison_recovery_forms_inside_sync_fail(#[case] source: &str, #[case] line: usize) {
     let workspace = workspace(&[(SYNC, source)]);
 

@@ -141,11 +141,10 @@ fn is_command<'a>(xtask: &clap::Command, words: impl Iterator<Item = &'a str>) -
             if !has_inline_value && argument.get_action().takes_values() && words.next().is_none() {
                 return false;
             }
-        } else if !seen_positional && command.has_subcommands() {
-            match command.find_subcommand(word) {
-                Some(subcommand) => command = subcommand,
-                None => return false,
-            }
+        } else if !seen_positional && let Some(subcommand) = command.find_subcommand(word) {
+            command = subcommand;
+        } else if !seen_positional && command.is_subcommand_required_set() {
+            return false;
         } else {
             if !accepts_positional(command, positional_count) {
                 return false;
@@ -154,7 +153,7 @@ fn is_command<'a>(xtask: &clap::Command, words: impl Iterator<Item = &'a str>) -
             positional_count += 1;
         }
     }
-    !command.has_subcommands()
+    !command.is_subcommand_required_set()
 }
 
 fn accepts_positional(command: &clap::Command, seen: usize) -> bool {
@@ -170,6 +169,7 @@ mod tests {
 
     fn sample_cli() -> clap::Command {
         clap::Command::new("xtask")
+            .subcommand_required(true)
             .subcommand(
                 clap::Command::new("modules").arg(
                     clap::Arg::new("check")
@@ -178,15 +178,18 @@ mod tests {
                 ),
             )
             .subcommand(
-                clap::Command::new("register").subcommand(
-                    clap::Command::new("check").arg(
-                        clap::Arg::new("today")
-                            .long("today")
-                            .short('t')
-                            .action(clap::ArgAction::Set),
+                clap::Command::new("register")
+                    .subcommand_required(true)
+                    .subcommand(
+                        clap::Command::new("check").arg(
+                            clap::Arg::new("today")
+                                .long("today")
+                                .short('t')
+                                .action(clap::ArgAction::Set),
+                        ),
                     ),
-                ),
             )
+            .subcommand(clap::Command::new("runtimes").subcommand(clap::Command::new("export")))
             .subcommand(
                 clap::Command::new("one-pos")
                     .arg(clap::Arg::new("target").num_args(1))
@@ -323,5 +326,25 @@ mod tests {
             &justfile,
             &cli
         ));
+
+        // Optional-subcommand commands (like `xtask runtimes`) pass both bare and with subcommand,
+        // while required-subcommand commands (like `xtask register` and bare `xtask`) are rejected.
+        assert!(!exists("xtask", root, &justfile, &cli));
+        assert!(!exists("xtask register", root, &justfile, &cli));
+        assert!(exists("xtask runtimes", root, &justfile, &cli));
+        assert!(exists("xtask runtimes export", root, &justfile, &cli));
+        assert!(!exists("xtask runtimes bogus", root, &justfile, &cli));
+
+        // Verify against the real xtask CLI definition (`Runtimes { command: Option<...> }`).
+        let real_cli = <crate::Cli as clap::CommandFactory>::command();
+        assert!(exists("xtask runtimes", root, &justfile, &real_cli));
+        assert!(!exists("xtask runtimes export", root, &justfile, &real_cli));
+        assert!(exists(
+            "xtask runtimes export ids pre-merge",
+            root,
+            &justfile,
+            &real_cli
+        ));
+        assert!(!exists("xtask register", root, &justfile, &real_cli));
     }
 }

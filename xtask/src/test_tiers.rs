@@ -465,9 +465,9 @@ impl ItTarget {
 
 /// Discovers every workspace package integration test binary — both multi-module
 /// `tests/<target>/main.rs` binaries (returning each declared top-level `mod`)
-/// and standalone `tests/<target>.rs` binaries (returning the whole binary
-/// unless it declares external `mod <name>;` items) — keyed by nextest
-/// `binary_id` (`<package>::<target>`).
+/// and standalone `tests/<target>.rs` binaries (returning the whole binary so
+/// top-level `#[test]` items cannot be silently dropped by module filters) —
+/// keyed by nextest `binary_id` (`<package>::<target>`).
 fn discover_workspace_it_modules(packages: &[metadata::Package]) -> Result<BTreeSet<ItTarget>> {
     let mut targets = BTreeSet::new();
     for package in packages {
@@ -495,10 +495,11 @@ fn discover_workspace_it_modules(packages: &[metadata::Package]) -> Result<BTree
                 continue;
             }
             let binary_id = format!("{}::{}", package.name, target.name);
-            let source = std::fs::read_to_string(src)
-                .with_context(|| format!("reading {}", src.display()))?;
-            let modules = parse_mod_declarations(&source);
-            if is_it_main || !modules.is_empty() {
+            if is_it_main {
+                let source = std::fs::read_to_string(src)
+                    .with_context(|| format!("reading {}", src.display()))?;
+                let modules = parse_mod_declarations(&source)
+                    .with_context(|| format!("parsing {}", src.display()))?;
                 for module in modules {
                     targets.insert(ItTarget::Module {
                         binary_id: binary_id.clone(),
@@ -1195,80 +1196,24 @@ fn profile_default_filter<'a>(profiles: &'a Table, name: &str) -> Option<&'a str
         .and_then(Value::as_str)
 }
 
-/// Extracts every top-level `mod <ident>;` declaration from a `tests/it/main.rs`
-/// source file, ignoring line/block comments.
-pub(crate) fn parse_mod_declarations(source: &str) -> BTreeSet<String> {
+/// Extracts every top-level external `mod <ident>;` declaration from a
+/// `tests/<target>/main.rs` source file via `syn::parse_file` AST traversal,
+/// skipping `common` and inline `mod foo { ... }` blocks and remaining immune
+/// to `//` inside string literals or comments.
+pub(crate) fn parse_mod_declarations(source: &str) -> Result<BTreeSet<String>> {
+    let file = syn::parse_file(source)?;
     let mut modules = BTreeSet::new();
-    let mut in_block_comment = false;
-    let mut brace_depth: usize = 0;
-    for raw_line in source.lines() {
-        let mut line = raw_line;
-        let mut cleaned = String::new();
-        while !line.is_empty() {
-            if in_block_comment {
-                if let Some(end) = line.find("*/") {
-                    in_block_comment = false;
-                    line = &line[end + 2..];
-                } else {
-                    break;
-                }
-            } else if let Some(start) = line.find("/*") {
-                if let Some(line_comment) = line.find("//")
-                    && line_comment < start
-                {
-                    cleaned.push_str(&line[..line_comment]);
-                    break;
-                }
-                cleaned.push_str(&line[..start]);
-                in_block_comment = true;
-                line = &line[start + 2..];
-            } else if let Some(line_comment) = line.find("//") {
-                cleaned.push_str(&line[..line_comment]);
-                break;
-            } else {
-                cleaned.push_str(line);
-                break;
-            }
-        }
-        let line_depth = brace_depth;
-        for ch in cleaned.chars() {
-            match ch {
-                '{' => brace_depth += 1,
-                '}' => brace_depth = brace_depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        if line_depth != 0 {
-            continue;
-        }
-        let trimmed = cleaned.trim();
-        let rest = strip_visibility(trimmed);
-        if let Some(after_mod) = rest.strip_prefix("mod ") {
-            let after_mod = after_mod.trim();
-            if let Some(name) = after_mod.strip_suffix(';') {
-                let name = name.trim();
-                if is_ident(name) && name != "common" {
-                    modules.insert(name.to_owned());
-                }
-            }
-        }
-    }
-    modules
-}
-
-fn strip_visibility(line: &str) -> &str {
-    if let Some(after_pub) = line.strip_prefix("pub") {
-        let after_pub = after_pub.trim_start();
-        if let Some(after_paren) = after_pub.strip_prefix('(')
-            && let Some(close) = after_paren.find(')')
+    for item in &file.items {
+        if let syn::Item::Mod(item_mod) = item
+            && item_mod.content.is_none()
         {
-            return after_paren[close + 1..].trim_start();
-        }
-        if line.starts_with("pub ") || line.starts_with("pub\t") {
-            return after_pub;
+            let name = item_mod.ident.to_string();
+            if name != "common" {
+                modules.insert(name);
+            }
         }
     }
-    line
+    Ok(modules)
 }
 
 fn is_ident(s: &str) -> bool {
@@ -1967,9 +1912,10 @@ default-filter = "kind(lib) | binary_id(crate-c::it) | (binary_id(crate-a::it) &
 
     #[test]
     fn parses_mod_declarations_with_visibility_and_comments() {
-        let src = "
+        let src = r#"
 // mod commented_out;
 /* mod block_commented; */
+fn url_helper() -> &'static str { "https://example.com/" }
 mod alpha;
 pub mod beta;
 #[cfg(tokio_unstable)]
@@ -1977,11 +1923,47 @@ pub(crate) mod gamma;
 mod inline {
     mod nested;
 }
-";
-        let mods = parse_mod_declarations(src);
+"#;
+        let mods = parse_mod_declarations(src).unwrap();
         assert_eq!(
             mods,
             BTreeSet::from(["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()])
+        );
+    }
+
+    #[test]
+    fn standalone_test_with_helper_mod_and_top_level_test_requires_whole_binary_classification() {
+        let targets = BTreeSet::from([ItTarget::StandaloneBinary {
+            binary_id: "crate-e::solo".to_owned(),
+        }]);
+        let nextest_module_only = r#"
+[profile.hermetic]
+default-filter = "(binary_id(crate-e::solo) & test(/^helper::/))"
+[profile.browser]
+default-filter = "none()"
+[profile.container]
+default-filter = "none()"
+[profile.heavy]
+default-filter = "none()"
+[profile.t2]
+default-filter = "kind(lib) | (binary_id(crate-e::solo) & test(/^helper::/))"
+[profile.smoke]
+default-filter = "none()"
+[profile.t3]
+default-filter = "all()"
+"#;
+        let findings = check_workspace(nextest_module_only, &targets).unwrap();
+        let kinds: Vec<(&str, &str)> = findings
+            .iter()
+            .map(|f| (f.kind, f.subject.as_str()))
+            .collect();
+        assert!(
+            kinds.contains(&("unclassified-it-module", "crate-e::solo")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&("unknown-it-module", "crate-e::solo::helper")),
+            "{kinds:?}"
         );
     }
 

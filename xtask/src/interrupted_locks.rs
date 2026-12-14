@@ -242,6 +242,42 @@ impl Checker<'_> {
             .any(|scope| scope.contains(name))
     }
 
+    fn is_poison_let_expr(&self, expr: &syn::Expr) -> bool {
+        let syn::Expr::Let(expr_let) = strip_wrappers(expr) else {
+            return false;
+        };
+        pat_contains_error_variant(&expr_let.pat) || self.is_poison_receiver(&expr_let.expr)
+    }
+
+    fn visit_cond_chain_parts(&mut self, parts: &[&syn::Expr]) -> bool {
+        let mut entered_error_context = false;
+        for &part in parts {
+            if let syn::Expr::Let(expr_let) = part {
+                self.visit_expr(&expr_let.expr);
+                self.visit_pat(&expr_let.pat);
+                if pat_contains_error_variant(&expr_let.pat)
+                    || self.is_poison_receiver(&expr_let.expr)
+                {
+                    let bound = if pat_contains_error_variant(&expr_let.pat) {
+                        error_variant_bound_idents(&expr_let.pat)
+                    } else {
+                        all_pat_idents(&expr_let.pat)
+                    };
+                    for ident in bound {
+                        self.record_poison_binding(ident);
+                    }
+                    if !entered_error_context {
+                        self.error_context_depth += 1;
+                        entered_error_context = true;
+                    }
+                }
+            } else {
+                self.visit_expr(part);
+            }
+        }
+        entered_error_context
+    }
+
     fn is_poison_receiver(&self, expr: &syn::Expr) -> bool {
         match strip_wrappers(expr) {
             syn::Expr::Path(path) => path
@@ -306,12 +342,12 @@ impl<'ast> Visit<'ast> for Checker<'_> {
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
         if self.in_sync && pat_contains_error_variant(&arm.pat) {
-            self.visit_pat(&arm.pat);
             self.push_scope();
             for ident in error_variant_bound_idents(&arm.pat) {
                 self.record_poison_binding(ident);
             }
             self.error_context_depth += 1;
+            self.visit_pat(&arm.pat);
             self.visit_expr(&arm.body);
             self.error_context_depth -= 1;
             self.pop_scope();
@@ -321,56 +357,40 @@ impl<'ast> Visit<'ast> for Checker<'_> {
     }
 
     fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
-        if self.in_sync
-            && let syn::Expr::Let(expr_let) = strip_wrappers(&expr.cond)
-            && (pat_contains_error_variant(&expr_let.pat)
-                || self.is_poison_receiver(&expr_let.expr))
-        {
-            self.visit_expr(&expr_let.expr);
-            self.visit_pat(&expr_let.pat);
-            self.push_scope();
-            let bound = if pat_contains_error_variant(&expr_let.pat) {
-                error_variant_bound_idents(&expr_let.pat)
-            } else {
-                all_pat_idents(&expr_let.pat)
-            };
-            for ident in bound {
-                self.record_poison_binding(ident);
+        if self.in_sync {
+            let mut parts = Vec::new();
+            flatten_and_chain(&expr.cond, &mut parts);
+            if parts.iter().any(|part| self.is_poison_let_expr(part)) {
+                self.push_scope();
+                let entered_error_context = self.visit_cond_chain_parts(&parts);
+                self.visit_block(&expr.then_branch);
+                if entered_error_context {
+                    self.error_context_depth -= 1;
+                }
+                self.pop_scope();
+                if let Some((_, else_branch)) = &expr.else_branch {
+                    self.visit_expr(else_branch);
+                }
+                return;
             }
-            self.error_context_depth += 1;
-            self.visit_block(&expr.then_branch);
-            self.error_context_depth -= 1;
-            self.pop_scope();
-            if let Some((_, else_branch)) = &expr.else_branch {
-                self.visit_expr(else_branch);
-            }
-            return;
         }
         visit::visit_expr_if(self, expr);
     }
 
     fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
-        if self.in_sync
-            && let syn::Expr::Let(expr_let) = strip_wrappers(&expr.cond)
-            && (pat_contains_error_variant(&expr_let.pat)
-                || self.is_poison_receiver(&expr_let.expr))
-        {
-            self.visit_expr(&expr_let.expr);
-            self.visit_pat(&expr_let.pat);
-            self.push_scope();
-            let bound = if pat_contains_error_variant(&expr_let.pat) {
-                error_variant_bound_idents(&expr_let.pat)
-            } else {
-                all_pat_idents(&expr_let.pat)
-            };
-            for ident in bound {
-                self.record_poison_binding(ident);
+        if self.in_sync {
+            let mut parts = Vec::new();
+            flatten_and_chain(&expr.cond, &mut parts);
+            if parts.iter().any(|part| self.is_poison_let_expr(part)) {
+                self.push_scope();
+                let entered_error_context = self.visit_cond_chain_parts(&parts);
+                self.visit_block(&expr.body);
+                if entered_error_context {
+                    self.error_context_depth -= 1;
+                }
+                self.pop_scope();
+                return;
             }
-            self.error_context_depth += 1;
-            self.visit_block(&expr.body);
-            self.error_context_depth -= 1;
-            self.pop_scope();
-            return;
         }
         visit::visit_expr_while(self, expr);
     }
@@ -512,6 +532,18 @@ fn ends_with_try_lock_poisoned(segments: &[String]) -> bool {
     matches!(slices.as_slice(), [.., "TryLockError", "Poisoned"])
 }
 
+fn flatten_and_chain<'ast>(expr: &'ast syn::Expr, out: &mut Vec<&'ast syn::Expr>) {
+    let stripped = strip_wrappers(expr);
+    if let syn::Expr::Binary(bin) = stripped
+        && matches!(bin.op, syn::BinOp::And(_))
+    {
+        flatten_and_chain(&bin.left, out);
+        flatten_and_chain(&bin.right, out);
+    } else {
+        out.push(stripped);
+    }
+}
+
 fn is_self_field(expr: &syn::Expr) -> bool {
     matches!(
         expr,
@@ -543,6 +575,7 @@ fn pat_contains_error_variant(pat: &syn::Pat) -> bool {
                 .is_some_and(|seg| seg.ident == "Err" || seg.ident == "Poisoned")
                 || ts.elems.iter().any(pat_contains_error_variant)
         }
+        syn::Pat::Guard(pat_guard) => pat_contains_error_variant(&pat_guard.pat),
         syn::Pat::Or(or_pat) => or_pat.cases.iter().any(pat_contains_error_variant),
         syn::Pat::Reference(reference) => pat_contains_error_variant(&reference.pat),
         syn::Pat::Paren(paren) => pat_contains_error_variant(&paren.pat),
@@ -586,6 +619,9 @@ fn collect_error_variant_idents(pat: &syn::Pat, inside_err: bool, out: &mut Vec<
             for elem in &ts.elems {
                 collect_error_variant_idents(elem, now_err, out);
             }
+        }
+        syn::Pat::Guard(pat_guard) => {
+            collect_error_variant_idents(&pat_guard.pat, inside_err, out);
         }
         syn::Pat::Or(or_pat) => {
             for case in &or_pat.cases {

@@ -216,3 +216,71 @@ fn reintroducing_transitional_freeze_list_fails() {
     );
     assert_eq!(outcome.code, 1);
 }
+
+#[test]
+fn pub_trait_and_trait_impl_for_test_seams_fail_and_file_cfg_test_is_skipped() {
+    let workspace = workspace(
+        BASE_MANIFEST,
+        BASE_GUIDE,
+        &[
+            (
+                "crates/goodfetch-engine/src/trait_seam.rs",
+                "pub trait Backdoor {\n    fn bypass_for_test(&self);\n}\n",
+            ),
+            (
+                "crates/goodfetch-engine/src/trait_impl_seam.rs",
+                "trait Internal { fn hidden_for_test(&self); }\nstruct S;\nimpl Internal for S {\n    fn hidden_for_test(&self) {}\n}\n",
+            ),
+            (
+                "crates/goodfetch-engine/src/only_tests.rs",
+                "#![cfg(test)]\npub fn helper_for_test() {}\n",
+            ),
+        ],
+    );
+
+    let outcome = workspace.xtask(&["test-seams"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![
+            finding(
+                "unlisted-test-seam",
+                "crates/goodfetch-engine/src/trait_impl_seam.rs:4"
+            ),
+            finding(
+                "unlisted-test-seam",
+                "crates/goodfetch-engine/src/trait_seam.rs:2"
+            ),
+        ]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn scripted_token_after_url_literal_fails_and_block_comment_is_ignored() {
+    let workspace = workspace(
+        BASE_MANIFEST,
+        BASE_GUIDE,
+        &[
+            (
+                "crates/goodfetch-page/tests/it/url_and_scripted.rs",
+                "fn t() { let _ = (\"https://example.com\", Launcher::scripted(None)); }\n",
+            ),
+            (
+                "crates/goodfetch-page/tests/it/comment_only.rs",
+                "/* ScriptedBrowsers and Launcher::scripted */\nfn t() {}\n",
+            ),
+        ],
+    );
+
+    let outcome = workspace.xtask(&["test-seams"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-scripted-browsers",
+            "crates/goodfetch-page/tests/it/url_and_scripted.rs"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}

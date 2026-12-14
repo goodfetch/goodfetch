@@ -173,6 +173,37 @@ fn a_sql_create_table_in_format_macro_fails_when_unlisted() {
     assert_eq!(outcome.code, 1);
 }
 
+#[test]
+fn a_writer_call_inside_a_macro_fails_when_unlisted() {
+    let source = r#"
+async fn run(path: &std::path::Path) {
+    tokio::select! {
+        _ = async { let _ = std::fs::write(path, b"secret"); } => {}
+    }
+}
+"#;
+    let workspace = workspace("writer = []\n", &[(WRITER, source)]);
+
+    let outcome = workspace.xtask(&["mask-writers"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("mask-writer-unlisted", WRITER)]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[test]
+fn a_writer_name_as_string_literal_inside_macro_is_ignored() {
+    let source = "fn msg() -> String {\n    format!(\"use std::fs::write or File::options\")\n}\n";
+    let workspace = workspace("writer = []\n", &[(WRITER, source)]);
+
+    let outcome = workspace.xtask(&["mask-writers"]);
+
+    assert_eq!(outcome.findings(), Vec::new());
+    assert_eq!(outcome.code, 0);
+}
+
 /// What writes no Product output is left out, and so is a comment or non-SQL
 /// string literal that merely mentions a writer API.
 #[rstest]

@@ -114,27 +114,75 @@ struct Detector {
 
 impl Detector {
     fn scan_macro_tokens(&mut self, tokens: proc_macro2::TokenStream) {
-        for tree in tokens {
+        let trees: Vec<proc_macro2::TokenTree> = tokens.into_iter().collect();
+        for (idx, tree) in trees.iter().enumerate() {
             if self.found {
                 return;
             }
             match tree {
                 proc_macro2::TokenTree::Group(group) => self.scan_macro_tokens(group.stream()),
                 proc_macro2::TokenTree::Literal(literal) => {
-                    if let syn::Lit::Str(text) = syn::Lit::new(literal)
+                    if let syn::Lit::Str(text) = syn::Lit::new(literal.clone())
                         && text.value().contains("CREATE TABLE")
                     {
                         self.found = true;
                         return;
                     }
                 }
-                proc_macro2::TokenTree::Ident(_) | proc_macro2::TokenTree::Punct(_) => {}
+                proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '.' => {
+                    if matches!(
+                        trees.get(idx + 1),
+                        Some(proc_macro2::TokenTree::Ident(method)) if method == "with_writer"
+                    ) {
+                        self.found = true;
+                        return;
+                    }
+                }
+                proc_macro2::TokenTree::Ident(ident) => {
+                    if ident == "fn"
+                        && matches!(
+                            trees.get(idx + 1),
+                            Some(proc_macro2::TokenTree::Ident(name)) if name == "write_lines"
+                        )
+                    {
+                        self.found = true;
+                        return;
+                    }
+                    if matches!(
+                        trees.get(idx + 1),
+                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                    ) && matches!(
+                        trees.get(idx + 2),
+                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                    ) && let Some(proc_macro2::TokenTree::Ident(next)) = trees.get(idx + 3)
+                    {
+                        let first = ident.to_string();
+                        let second = next.to_string();
+                        if matches!(
+                            (first.as_str(), second.as_str()),
+                            ("OpenOptions", "new")
+                                | ("File", "options" | "create" | "create_new")
+                                | ("fs", "write")
+                                | ("io", "stdout" | "stderr")
+                        ) {
+                            self.found = true;
+                            return;
+                        }
+                    }
+                }
+                proc_macro2::TokenTree::Punct(_) => {}
             }
         }
     }
 }
 
 impl<'ast> Visit<'ast> for Detector {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if self.found || has_cfg_test(&file.attrs) {
+            return;
+        }
+        visit::visit_file(self, file);
+    }
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {
         // Ignore doc comments (`#[doc = "..."]`) and lint/expect attributes.
     }

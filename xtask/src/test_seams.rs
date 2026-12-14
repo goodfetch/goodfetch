@@ -21,11 +21,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::str::FromStr as _;
 
 use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use syn::visit::{self, Visit};
-use syn::{ImplItemFn, ItemFn, Visibility};
+use syn::{ImplItemFn, ItemFn, ItemImpl, ItemTrait, TraitItem, TraitItemFn, Visibility};
 
 use crate::check::Finding;
 use crate::rust_source::{
@@ -41,13 +42,6 @@ const GUIDE: &str = "docs/testing/dependencies-in-tests.md";
 
 /// Retired heading that must not return once `ScriptedBrowsers` is deleted.
 const RETIRED_FREEZE_HEADING: &str = "### Transitional ScriptedBrowsers freeze list";
-
-/// Uncertified scripted-browser tokens forbidden workspace-wide.
-const SCRIPTED_TOKENS: [&str; 3] = [
-    "ScriptedBrowsers",
-    "Launcher::scripted",
-    "Launcher::Scripted",
-];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -196,14 +190,12 @@ fn scan_crates(root: &Path) -> Result<CrateScan> {
         let source =
             std::fs::read_to_string(root.join(&path)).with_context(|| format!("reading {path}"))?;
 
-        if has_scripted_usage(&source) {
+        if has_scripted_usage(&source).with_context(|| format!("lexing {path}"))? {
             scripted.insert(path.clone());
         }
 
         if is_production_rust(&path) {
-            let Ok(file) = syn::parse_file(&source) else {
-                continue;
-            };
+            let file = syn::parse_file(&source).with_context(|| format!("parsing {path}"))?;
             out_of_line_tests.collect(&path, &file);
             parsed_prod.push((path, file));
         }
@@ -293,15 +285,57 @@ fn check_prod_for_test(
     }
 }
 
-fn has_scripted_usage(source: &str) -> bool {
-    source.lines().any(|line| {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("//") {
-            return false;
+fn has_scripted_usage(source: &str) -> Result<bool> {
+    let tokens =
+        proc_macro2::TokenStream::from_str(source).map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(token_stream_has_scripted(tokens))
+}
+
+fn token_stream_has_scripted(tokens: proc_macro2::TokenStream) -> bool {
+    let trees: Vec<proc_macro2::TokenTree> = tokens.into_iter().collect();
+    for (idx, tree) in trees.iter().enumerate() {
+        match tree {
+            proc_macro2::TokenTree::Group(group) => {
+                if token_stream_has_scripted(group.stream()) {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Ident(ident) => {
+                if ident == "ScriptedBrowsers" {
+                    return true;
+                }
+                if ident == "Launcher"
+                    && matches!(
+                        trees.get(idx + 1),
+                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                    )
+                    && matches!(
+                        trees.get(idx + 2),
+                        Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == ':'
+                    )
+                    && matches!(
+                        trees.get(idx + 3),
+                        Some(proc_macro2::TokenTree::Ident(next))
+                            if next == "scripted" || next == "Scripted"
+                    )
+                {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {}
         }
-        let code = trimmed.split("//").next().unwrap_or(trimmed);
-        SCRIPTED_TOKENS.iter().any(|token| code.contains(*token))
-    })
+    }
+    false
+}
+
+fn trait_item_attributes(item: &TraitItem) -> &[syn::Attribute] {
+    match item {
+        TraitItem::Const(item) => &item.attrs,
+        TraitItem::Fn(item) => &item.attrs,
+        TraitItem::Type(item) => &item.attrs,
+        TraitItem::Macro(item) => &item.attrs,
+        _ => &[],
+    }
 }
 
 struct ForTestFinder {
@@ -309,19 +343,30 @@ struct ForTestFinder {
 }
 
 impl ForTestFinder {
-    fn record_if_public_for_test(&mut self, vis: &Visibility, ident: &syn::Ident) {
-        if matches!(vis, Visibility::Inherited) {
-            return;
-        }
+    fn record_for_test(&mut self, ident: &syn::Ident) {
         let name = ident.to_string();
         if name.ends_with("_for_test") {
             let line = ident.span().start().line;
             self.found.push((name, line));
         }
     }
+
+    fn record_if_public_for_test(&mut self, vis: &Visibility, ident: &syn::Ident) {
+        if matches!(vis, Visibility::Inherited) {
+            return;
+        }
+        self.record_for_test(ident);
+    }
 }
 
 impl<'ast> Visit<'ast> for ForTestFinder {
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if has_cfg_test(&file.attrs) {
+            return;
+        }
+        visit::visit_file(self, file);
+    }
+
     fn visit_item(&mut self, item: &'ast syn::Item) {
         if has_cfg_test(item_attributes(item)) {
             return;
@@ -334,6 +379,39 @@ impl<'ast> Visit<'ast> for ForTestFinder {
             return;
         }
         visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast TraitItem) {
+        if has_cfg_test(trait_item_attributes(item)) {
+            return;
+        }
+        visit::visit_trait_item(self, item);
+    }
+
+    fn visit_item_trait(&mut self, item: &'ast ItemTrait) {
+        if !matches!(item.vis, Visibility::Inherited) {
+            for trait_item in &item.items {
+                if !has_cfg_test(trait_item_attributes(trait_item))
+                    && let TraitItem::Fn(func) = trait_item
+                {
+                    self.record_for_test(&func.sig.ident);
+                }
+            }
+        }
+        visit::visit_item_trait(self, item);
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast ItemImpl) {
+        if item.trait_.is_some() {
+            for impl_item in &item.items {
+                if !has_cfg_test(impl_item_attributes(impl_item))
+                    && let syn::ImplItem::Fn(func) = impl_item
+                {
+                    self.record_for_test(&func.sig.ident);
+                }
+            }
+        }
+        visit::visit_item_impl(self, item);
     }
 
     fn visit_item_fn(&mut self, item: &'ast ItemFn) {
@@ -379,6 +457,18 @@ fn has_cfg_test_fn(file: &syn::File, target: &str) -> bool {
             self.in_cfg_test = prev;
         }
 
+        fn visit_trait_item(&mut self, item: &'ast TraitItem) {
+            if self.found {
+                return;
+            }
+            let prev = self.in_cfg_test;
+            if has_cfg_test(trait_item_attributes(item)) {
+                self.in_cfg_test = true;
+            }
+            visit::visit_trait_item(self, item);
+            self.in_cfg_test = prev;
+        }
+
         fn visit_item_fn(&mut self, item: &'ast ItemFn) {
             if self.in_cfg_test && item.sig.ident == self.target {
                 self.found = true;
@@ -394,11 +484,19 @@ fn has_cfg_test_fn(file: &syn::File, target: &str) -> bool {
             }
             visit::visit_impl_item_fn(self, item);
         }
+
+        fn visit_trait_item_fn(&mut self, item: &'ast TraitItemFn) {
+            if self.in_cfg_test && item.sig.ident == self.target {
+                self.found = true;
+                return;
+            }
+            visit::visit_trait_item_fn(self, item);
+        }
     }
 
     let mut finder = CfgTestFnFinder {
         target,
-        in_cfg_test: false,
+        in_cfg_test: has_cfg_test(&file.attrs),
         found: false,
     };
     finder.visit_file(file);

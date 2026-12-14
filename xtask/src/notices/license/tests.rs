@@ -71,7 +71,7 @@ fn compiled_filter_list(#[case] stated: &str, #[case] verdict: Verdict) {
 
 #[rstest]
 #[case::gpl("GPL-3.0-only", allowed("GPL-3.0-only"))]
-#[case::cc_by_sa("CC-BY-SA-4.0", allowed("CC-BY-SA-4.0"))]
+#[case::cc_by_sa("CC-BY-SA-4.0", Verdict::Refused(Refusal::NotAllowed))]
 #[case::non_commercial("CC-BY-NC-SA-4.0", Verdict::Refused(Refusal::NotAllowed))]
 fn download_only(#[case] stated: &str, #[case] verdict: Verdict) {
     assert_eq!(judge(Some(stated), Usage::DownloadOnly), verdict);
@@ -190,4 +190,16 @@ fn cc_by_4_0_downloaded_mouse_trajectories_scope(
         judge_package(ecosystem, name, Some("CC-BY-4.0"), usage),
         verdict
     );
+}
+
+/// CC-BY-SA-4.0 under `only = "compiled-filter-lists"` is allowed solely for
+/// `Usage::CompiledFilterList`; `Unmodified`, `Modified`, and `DownloadOnly`
+/// are all refused (ADR 0018, ADR 0047).
+#[rstest]
+#[case::compiled_filter_list(Usage::CompiledFilterList, allowed("CC-BY-SA-4.0"))]
+#[case::unmodified(Usage::Unmodified, Verdict::Refused(Refusal::NotAllowed))]
+#[case::modified(Usage::Modified, Verdict::Refused(Refusal::NotAllowed))]
+#[case::download_only(Usage::DownloadOnly, Verdict::Refused(Refusal::NotAllowed))]
+fn cc_by_sa_4_0_compiled_filter_lists_only(#[case] usage: Usage, #[case] verdict: Verdict) {
+    assert_eq!(judge(Some("CC-BY-SA-4.0"), usage), verdict);
 }

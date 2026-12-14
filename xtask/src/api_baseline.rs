@@ -143,21 +143,28 @@ impl Baseline {
             .iter()
             .filter(|announcement| owns(&announcement.entry))
             .collect();
-        let mut announced: BTreeMap<&str, &Announced> = owned
-            .iter()
-            .map(|announcement| (announcement.entry.as_str(), *announcement))
-            .collect();
-        let mut findings: Vec<Finding> = owned
-            .iter()
-            .filter(|announcement| announcement.reason.trim().is_empty())
-            .map(|announcement| {
-                Finding::new(
+        let mut announced: BTreeMap<&str, &Announced> = BTreeMap::new();
+        let mut findings = Vec::new();
+        for announcement in &owned {
+            if announcement.reason.trim().is_empty() {
+                findings.push(Finding::new(
                     "announcement-without-reason",
                     &announcement.entry,
                     "an announced break says why, for the release notes",
-                )
-            })
-            .collect();
+                ));
+            }
+            if announced.contains_key(announcement.entry.as_str()) {
+                findings.push(Finding::new(
+                    "duplicate-announcement",
+                    &announcement.entry,
+                    format!(
+                        "{API} announces this entry more than once; combine the reasons into one `[[announced]]` entry"
+                    ),
+                ));
+            } else {
+                announced.insert(announcement.entry.as_str(), *announcement);
+            }
+        }
         let mut notes = Vec::new();
         for (entry, changes) in entries {
             if !changes.breaks.is_empty() {
@@ -228,5 +235,71 @@ impl Outcome {
     pub(crate) fn report(&self) -> ExitCode {
         check::note(&self.notes);
         check::report(&self.findings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    use super::{API, Announced, Api, Baseline, Changes, TYPESCRIPT};
+
+    #[test]
+    fn duplicate_announced_entry_is_rejected() {
+        let entry = "typescript @goodfetch/collie-client/generated CollieOperationTypes";
+        let baseline = Baseline {
+            commit: "0000000000000000000000000000000000000000".to_owned(),
+            announced: vec![
+                Announced {
+                    entry: entry.to_owned(),
+                    reason: "First breaking change rationale.".to_owned(),
+                },
+                Announced {
+                    entry: entry.to_owned(),
+                    reason: "Second breaking change rationale.".to_owned(),
+                },
+            ],
+        };
+        let mut entries = BTreeMap::new();
+        let mut changes = Changes::default();
+        changes.breaks("member", "added");
+        entries.insert(entry.to_owned(), changes);
+
+        let outcome = baseline.verdict(|name| name.starts_with(TYPESCRIPT), &entries);
+
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .any(|finding| finding.kind == "duplicate-announcement" && finding.subject == entry),
+            "expected duplicate-announcement finding, got: {:?}",
+            outcome
+                .findings
+                .iter()
+                .map(|finding| (finding.kind, finding.subject.as_str()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn committed_compat_api_toml_has_no_duplicate_entries() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("invariant: xtask lives one level beneath repository root");
+        let text = std::fs::read_to_string(root.join(API)).unwrap();
+        let api: Api = toml::from_str(&text).unwrap();
+        let baseline = Baseline {
+            commit: api.previous,
+            announced: api.announced,
+        };
+        let outcome = baseline.verdict(|_| true, &BTreeMap::new());
+        let duplicates: Vec<&str> = outcome
+            .findings
+            .iter()
+            .filter(|finding| finding.kind == "duplicate-announcement")
+            .map(|finding| finding.subject.as_str())
+            .collect();
+        assert_eq!(duplicates, Vec::<&str>::new());
     }
 }

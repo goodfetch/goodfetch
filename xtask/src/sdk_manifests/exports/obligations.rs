@@ -411,6 +411,65 @@ fn bind(
     }
 }
 
+/// Standard English loanwords carrying diacritics that remain valid in
+/// English documentation (ADR 0073). Matched case-insensitively on full
+/// alphabetic tokens so non-English prose (e.g. French `modèle`, `Arrête`,
+/// `Démarre`, `à`) is still rejected.
+const ENGLISH_LOANWORDS: &[&str] = &[
+    "café",
+    "cafés",
+    "cliché",
+    "clichés",
+    "coöperate",
+    "coöperation",
+    "entrée",
+    "entrées",
+    "exposé",
+    "exposés",
+    "façade",
+    "façades",
+    "naïve",
+    "naïvely",
+    "naïveté",
+    "reëntrant",
+    "reëntry",
+    "résumé",
+    "résumés",
+    "touché",
+];
+
+/// SI micro-prefix technical units (both Greek small mu U+03BC and micro sign
+/// U+00B5) allowed in English technical prose. Non-alphabetic typographic and
+/// math symbols (`–`, `—`, `×`, `≤`, `≥`) are already skipped by
+/// `char::is_alphabetic`.
+const TECHNICAL_UNITS: &[&str] = &[
+    "μs", "µs", "μm", "µm", "μg", "µg", "μl", "µl", "μL", "µL", "μa", "µa", "μA", "µA", "μv", "µv",
+    "μV", "µV", "μw", "µw", "μW", "µW", "μf", "µf", "μF", "µF", "μhz", "µhz", "μHz", "µHz", "μmol",
+    "µmol",
+];
+
+fn is_allowed_non_ascii_word(word: &str) -> bool {
+    if TECHNICAL_UNITS.contains(&word) {
+        return true;
+    }
+    let lowered = word.to_lowercase();
+    ENGLISH_LOANWORDS.contains(&lowered.as_str())
+}
+
+/// First non-ASCII alphabetic character in `text` that does not belong to an
+/// allowed English loanword or SI technical unit.
+fn first_non_english_letter(text: &str) -> Option<char> {
+    for word in text.split(|c: char| !c.is_alphabetic()) {
+        if word.is_empty() || word.is_ascii() || is_allowed_non_ascii_word(word) {
+            continue;
+        }
+        if let Some(letter) = word.chars().find(|c| !c.is_ascii()) {
+            return Some(letter);
+        }
+    }
+    None
+}
+
 /// Fails `text` when it holds a letter English does not write, once for
 /// each `subject`.
 fn english(
@@ -422,10 +481,7 @@ fn english(
     if !read_once.insert(subject.to_owned()) {
         return;
     }
-    if let Some(letter) = text
-        .chars()
-        .find(|character| character.is_alphabetic() && !character.is_ascii())
-    {
+    if let Some(letter) = first_non_english_letter(text) {
         findings.push(Finding::new(
             "not-english",
             subject,
@@ -490,7 +546,7 @@ fn schemas(root: &Path) -> Result<BTreeMap<String, String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Exported, Language, Sdk, Selector, members};
+    use super::*;
     use crate::sdk_manifests::{Member, MemberEntry};
 
     fn export(entry: &str, receiver: &str, member: &str, id: &str, doc: &str) -> Exported {
@@ -730,5 +786,45 @@ mod tests {
         members(&[selector], &sdks, &mut texts, &mut unbound);
 
         assert_eq!(unbound, vec!["Rust entry run.abort *.close"]);
+    }
+
+    fn check_english(text: &str) -> Vec<Finding> {
+        let mut read_once = BTreeSet::new();
+        let mut findings = Vec::new();
+        english("test-subject", text, &mut read_once, &mut findings);
+        findings
+    }
+
+    #[rstest::rstest]
+    #[case::naive("A naïve retry loop wastes budget.")]
+    #[case::naive_capitalized("Naïve polling is avoided.")]
+    #[case::microseconds_greek("Latency stays under 50 μs (10μs median).")]
+    #[case::microseconds_micro_sign("Latency stays under 50 µs (10µs median).")]
+    #[case::typographic_and_math("Takes 10–20 μs — 2× faster, ≤ 100 μs and ≥ 1 μs.")]
+    #[case::facade("A thin façade over the engine RPC layer.")]
+    fn english_allows_loanwords_technical_units_and_punctuation(#[case] text: &str) {
+        let findings = check_english(text);
+        let messages: Vec<&str> = findings.iter().map(|f| f.message.as_str()).collect();
+        assert!(
+            findings.is_empty(),
+            "unexpected findings for {text:?}: {messages:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::french_modele("Exige un modèle")]
+    #[case::french_arrete("Aborts the Run. Arrête le Run.")]
+    #[case::french_demarre("once it is started. Démarre.")]
+    #[case::french_preposition("Dans un service, à l'arrêt, in a service")]
+    #[case::greek_non_unit("Uses μ as an arbitrary variable name.")]
+    fn english_rejects_non_english_words(#[case] text: &str) {
+        let findings = check_english(text);
+        let messages: Vec<&str> = findings.iter().map(|f| f.message.as_str()).collect();
+        assert_eq!(
+            findings.len(),
+            1,
+            "expected 1 finding for {text:?}, got {messages:?}"
+        );
+        assert_eq!(findings[0].kind, "not-english");
     }
 }

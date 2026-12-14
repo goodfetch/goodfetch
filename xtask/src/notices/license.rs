@@ -163,8 +163,12 @@ impl Allowlist {
 fn allows(license: &license_allowlist::License, entry: &Entry) -> Result<String, Refusal> {
     match (&license.only, entry.usage) {
         (Some(Only::Use(Use::UnmodifiedFiles)), Usage::Modified) => Err(Refusal::Modified),
-        (Some(Only::Use(Use::CompiledFilterLists)), Usage::Unmodified | Usage::Modified) => {
-            Err(Refusal::NotAllowed)
+        (Some(Only::Use(Use::CompiledFilterLists)), usage) => {
+            if usage == Usage::CompiledFilterList {
+                Ok(license.id.clone())
+            } else {
+                Err(Refusal::NotAllowed)
+            }
         }
         (Some(Only::Use(Use::DownloadedMouseTrajectories)), usage) => {
             if entry.ecosystem == Ecosystem::HumanInput && usage == Usage::DownloadOnly {

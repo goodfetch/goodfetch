@@ -5051,6 +5051,7 @@ guarantees = ["executes-java-script"]
                     "stock-headful-chrome".to_owned(),
                     "puppeteer".to_owned(),
                 ],
+                exclude_competitors: Vec::new(),
                 scenarios: vec![W8_SCENARIO_NAME.to_owned()],
                 blocks: 12,
                 warmup_iterations: 0,

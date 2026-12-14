@@ -114,6 +114,9 @@ DEFAULT_MAX_PENDING_CALLS: Final = 10000
 DEFAULT_MAX_QUEUED_WRITE_BYTES: Final = 67108864
 """Bytes the Client holds waiting to write (ADR 0081)."""
 
+DEFAULT_MAX_LISTENER_QUEUE: Final = 1024
+"""Events queued for one listener (ADR 0081)."""
+
 COLLIE_ENGINE_PATH_VARIABLE: Final = "GOODFETCH_COLLIE_ENGINE_PATH"
 """The variable naming Collie's executable (ADR 0090)."""
 

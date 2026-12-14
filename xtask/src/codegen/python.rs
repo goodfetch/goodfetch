@@ -671,9 +671,10 @@ fn connection(layer: &Layer) -> String {
     if layer.product == Product::Collie {
         let _ = write!(
             text,
-            "\nDEFAULT_MAX_PENDING_CALLS: Final = {}\n\"\"\"Calls the Client holds waiting for answers (ADR 0081).\"\"\"\n\nDEFAULT_MAX_QUEUED_WRITE_BYTES: Final = {}\n\"\"\"Bytes the Client holds waiting to write (ADR 0081).\"\"\"\n",
+            "\nDEFAULT_MAX_PENDING_CALLS: Final = {}\n\"\"\"Calls the Client holds waiting for answers (ADR 0081).\"\"\"\n\nDEFAULT_MAX_QUEUED_WRITE_BYTES: Final = {}\n\"\"\"Bytes the Client holds waiting to write (ADR 0081).\"\"\"\n\nDEFAULT_MAX_LISTENER_QUEUE: Final = {}\n\"\"\"Events queued for one listener (ADR 0081).\"\"\"\n",
             (goodfetch_protocol::connection::CONNECTION_MAX_PENDING_CALLS.default)(),
             (goodfetch_protocol::connection::CONNECTION_MAX_QUEUED_WRITE_BYTES.default)(),
+            (goodfetch_protocol::connection::CONNECTION_MAX_LISTENER_QUEUE.default)(),
         );
     }
     let _ = write!(

@@ -130,10 +130,11 @@ pub(super) fn per_install(settings: Option<&Resolved>) -> bool {
 /// found went away, or handed over, before it gives up.
 const ATTEMPTS: usize = 3;
 
-/// How long a Client waits for a Daemon to stop: one that went away,
-/// before it looks again, and one it asked to stop, before that stop fails.
-/// A stop checkpoints the Daemon's Runs, each within `timeout.close`'s 30
-/// seconds.
+/// How long a Client waits for a Daemon to let its serving lock go: one
+/// that went away, before the Client looks again, and one it asked to stop,
+/// before that stop fails. It limits the Client's patience, not the Daemon,
+/// which stops its Runs and saves their Checkpoints with no limit of its
+/// own and may still be doing so when the Client gives up.
 const STOPPING: Duration = Duration::from_secs(30);
 
 /// How often a Client that waits for a stopping Daemon looks at its
@@ -793,10 +794,17 @@ impl Machine<'_> {
         }
     }
 
-    /// Asks the running Daemon to stop and waits until it has, at most
-    /// [`STOPPING`] from each ask: one that still holds its serving lock then
-    /// fails the stop as `daemon_unreachable`. `None` when none runs.
-    pub(super) fn stop(&self) -> Result<Option<DaemonStopping>, Failure> {
+    /// Asks the running Daemon to stop, then waits at most [`STOPPING`]
+    /// for its serving lock on `waiting`, the runtime the Machine's Clock
+    /// runs on: a lock still held then fails the stop as
+    /// `daemon_unreachable`. `None` when none runs. That limit covers the
+    /// serving lock alone: the `hello` and the `daemon.stop` before it, and
+    /// the wait for the start lock of a Daemon that is handing over, have
+    /// none, so a suspended Daemon still holds its Client.
+    pub(super) fn stop(
+        &self,
+        waiting: &tokio::runtime::Runtime,
+    ) -> Result<Option<DaemonStopping>, Failure> {
         let mut last_stopping: Option<DaemonStopping> = None;
         for _ in 0..ATTEMPTS {
             let Some(mut connected) = self.connect(false, Product::Collie)? else {
@@ -812,21 +820,19 @@ impl Machine<'_> {
             let stopped: Result<DaemonStopping, Failure> =
                 connected.call("daemon.stop", &serde_json::json!({}));
             connected.close();
-            match stopped {
+            let accepted = match stopped {
                 Ok(stopping) => {
                     last_stopping = Some(stopping);
+                    true
                 }
-                Err(failure) if failure.is_connection_lost() => {}
+                Err(failure) if failure.is_connection_lost() => false,
                 Err(failure) => return Err(failure),
-            }
+            };
             // The Daemon holds its serving lock until it has stopped or
             // handed off to start its replacement under `start_lock`. Poll
             // non-blockingly so a fast handover that already gave the serving
             // lock to a replacement Daemon never deadlocks on that replacement.
-            // The wait is on the Machine's Clock, on a runtime of its own as
-            // this command's other blocking steps have.
-            let waiting = runtime();
-            match self.wait_for_stopped_daemon(&waiting, &stopped_daemon)? {
+            match self.wait_for_stopped_daemon(waiting, &stopped_daemon, accepted)? {
                 StopWait::Released => {
                     // If the Daemon we connected to had already committed to a
                     // handover, `daemon.stop` either replied `live_runs: 0` without
@@ -849,15 +855,16 @@ impl Machine<'_> {
 
     /// Waits, at most [`STOPPING`], for `stopped` to release its serving
     /// lock without blocking unconditionally on a fast-handover
-    /// replacement's serving lock. Once that stop deadline passes with
-    /// `stopped` still holding the lock, it fails as `daemon_unreachable`,
-    /// so a Daemon that never stops keeps no Client waiting. The deadline
-    /// and each wait between two looks are the Machine's Clock's, on
-    /// `runtime`, the runtime that Clock runs on.
+    /// replacement's serving lock. Once that deadline passes with the lock
+    /// still held, it fails as [`Self::not_stopped`] says, `accepted` telling
+    /// whether `stopped` answered the stop. The deadline and each wait
+    /// between two looks are the Machine's Clock's, on `runtime`, the
+    /// runtime that Clock runs on.
     fn wait_for_stopped_daemon(
         &self,
         runtime: &tokio::runtime::Runtime,
         stopped: &StoppedDaemon,
+        accepted: bool,
     ) -> Result<StopWait, Failure> {
         let files = self.files();
         // The Clock reads the time of the runtime it waits on.
@@ -874,14 +881,16 @@ impl Machine<'_> {
                     return Ok(StopWait::Released);
                 }
                 ExistingLock::Held => {
-                    if let Some(current) = self.running_file()?
-                        && !stopped.matches(&current)
+                    let current = self.running_file()?;
+                    if current
+                        .as_ref()
+                        .is_some_and(|current| !stopped.matches(current))
                     {
                         return Ok(StopWait::Replaced);
                     }
                     let now = self.clock.now();
                     if now >= deadline {
-                        return Err(self.not_stopped(stopped));
+                        return Err(self.not_stopped(accepted, current.map(|current| current.pid)));
                     }
                     runtime.block_on(self.clock.sleep_until(deadline.min(now + STOP_POLL)));
                 }
@@ -889,23 +898,35 @@ impl Machine<'_> {
         }
     }
 
-    /// The failure of a stop whose Daemon, `stopped`, still held its
-    /// serving lock [`STOPPING`] after it was asked to stop:
-    /// `daemon_unreachable`, naming its process when its runtime file gave
-    /// one.
-    fn not_stopped(&self, stopped: &StoppedDaemon) -> Failure {
-        let process = stopped
-            .pid
-            .map(|pid| format!(" (PID {pid})"))
-            .unwrap_or_default();
-        Failure::of(unreachable(
-            format!(
-                "The Daemon of major {}{process} still holds its serving lock {} seconds after it was asked to stop.",
-                self.major(),
-                STOPPING.as_secs()
+    /// The failure of a stop that found the serving lock still held after
+    /// [`STOPPING`]: `daemon_unreachable`. `accepted` tells whether the
+    /// Daemon answered the stop, and `pid` is its process while the runtime
+    /// file still names it. A Daemon removes that file once its Runs ended,
+    /// just before it lets the lock go, so with the file gone the lock may be
+    /// a replacement's that published nothing yet, and no process is named.
+    fn not_stopped(&self, accepted: bool, pid: Option<u32>) -> Failure {
+        let major = self.major();
+        let limit = STOPPING.as_secs();
+        let asked = if accepted {
+            "accepted the stop"
+        } else {
+            "closed the Connection without answering the stop"
+        };
+        let (message, fix) = match pid {
+            Some(pid) => (
+                format!(
+                    "The Daemon of major {major} (PID {pid}) {asked}, but still holds its serving lock after {limit} seconds: its Runs may still be ending."
+                ),
+                "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost.",
             ),
-            "Wait for the Daemon to stop, or end its process if it does not, then run the command again.",
-        ))
+            None => (
+                format!(
+                    "The Daemon of major {major} {asked}, but its serving lock is still held after {limit} seconds, perhaps by a Daemon starting in its place."
+                ),
+                "Check `daemon status`, then run the command again.",
+            ),
+        };
+        Failure::of(unreachable(message, fix))
     }
 
     /// Waits for any in-flight start or handover holding an existing
@@ -1229,7 +1250,7 @@ pub(super) fn start(
 
 /// `daemon stop`.
 pub(super) fn stop(machine: &Machine<'_>, json: bool, human: &Human) -> ExitCode {
-    match machine.stop() {
+    match machine.stop(&runtime()) {
         Ok(stopped) => {
             report_stop(machine, json, stopped.as_ref());
             ExitCode::SUCCESS
@@ -1265,7 +1286,7 @@ pub(super) fn restart(
     if let Err(failure) = machine.settings() {
         return failure.print(json, human);
     }
-    if let Err(failure) = machine.stop() {
+    if let Err(failure) = machine.stop(&runtime()) {
         return failure.print(json, human);
     }
     start(machine, keep_alive, json, human)
@@ -1409,7 +1430,9 @@ pub(super) fn now_of(clock: Clock) -> jiff::Timestamp {
     clock.timestamp()
 }
 
-fn runtime() -> tokio::runtime::Runtime {
+/// A runtime of its own for a command's blocking step: what its system Clock
+/// waits on.
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     goodfetch_runtime::current_thread()
         .enable_all()
         .build()

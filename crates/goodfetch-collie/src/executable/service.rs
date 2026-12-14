@@ -38,7 +38,7 @@ use goodfetch_protocol::daemon::{
 };
 use goodfetch_protocol::executables::{ExecutableKind, InstalledExecutable};
 
-use super::daemon::{Failure, Machine};
+use super::daemon::{Failure, Machine, runtime};
 use super::output::{self, Human};
 
 fn unavailable(what: &str) -> impl Fn(std::io::Error) -> Failure + '_ {
@@ -146,7 +146,7 @@ fn installed(machine: &Machine<'_>) -> Result<(InstalledService, Option<DaemonSt
     let earlier = files
         .service()
         .map_err(unavailable("the installed service's record cannot be read"))?;
-    let stopped = machine.stop()?;
+    let stopped = machine.stop(&runtime())?;
     if let Some(earlier) = &earlier {
         remove(machine, earlier, true)?;
     }
@@ -212,7 +212,7 @@ fn uninstalled(machine: &Machine<'_>) -> Result<DaemonUninstallOutput, Failure> 
     else {
         return Ok(DaemonUninstallOutput { removed: None });
     };
-    machine.stop()?;
+    machine.stop(&runtime())?;
     remove(machine, &service, false)?;
     Ok(DaemonUninstallOutput {
         removed: Some(service),
@@ -252,7 +252,7 @@ fn rotated(machine: &Machine<'_>) -> Result<TokenRotated, Failure> {
     if activated || http_listener_enabled {
         // Connections that opened with the old token close with their
         // Daemon; the next connection starts one that takes the new token.
-        machine.stop()?;
+        machine.stop(&runtime())?;
     }
     Ok(TokenRotated {
         rotated_at: SystemTime::from(rotated_at),

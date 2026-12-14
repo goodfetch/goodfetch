@@ -20,7 +20,7 @@ use goodfetch_protocol::formats::RUN_INDEX;
 use rstest::rstest;
 use serde_json::Value;
 
-use super::{DaemonTarget, Machine, StopWait, StoppedDaemon};
+use super::Machine;
 
 /// Raises the lowest minor the Run index of the major of `version` in
 /// `home` records to `lowest_minor`, as a newer engine that a program links
@@ -201,7 +201,7 @@ fn stop_waits_across_start_lock_and_stops_newly_published_daemon() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             started_tx.send(()).unwrap();
-            let outcome = machine.stop();
+            let outcome = machine.stop(&super::runtime());
             let _ = result_tx.send(outcome);
         });
 
@@ -304,7 +304,7 @@ fn stop_on_empty_home_returns_none_without_creating_start_lock() {
     };
 
     let stopped = machine
-        .stop()
+        .stop(&super::runtime())
         .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
     assert_eq!(stopped, None);
     assert!(
@@ -456,7 +456,7 @@ fn stop_retries_when_handover_replacement_publishes(#[case] old_reply: Option<u6
         });
 
         let stopped = machine
-            .stop()
+            .stop(&super::runtime())
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 3 }));
     });
@@ -541,7 +541,7 @@ fn stop_does_not_deadlock_when_replacement_already_holds_serving_lock(
         });
 
         let stopped = machine
-            .stop()
+            .stop(&super::runtime())
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 4 }));
     });
@@ -621,7 +621,7 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
         });
 
         let stopped = machine
-            .stop()
+            .stop(&super::runtime())
             .unwrap_or_else(|failure| panic!("Machine::stop failed: {:?}", failure.into_error()));
         assert_eq!(stopped, Some(DaemonStopping { live_runs: 5 }));
     });
@@ -632,93 +632,165 @@ fn stop_waits_when_replacement_holds_serving_lock_before_publishing() {
     );
 }
 
-/// How the wait for a Daemon asked to stop ends (`released`, `replaced` or
-/// its failure's Error code), and how long it lasted on the Machine's
-/// Clock, when that Daemon unpublishes itself and lets its serving lock go
-/// `stops_after` being asked. The lock and the runtime file are real; the
-/// Clock is paused, and the Daemon's stand-in is a task on its runtime, so
-/// time moves only from one of the wait's looks to the next and no case
-/// waits in real time.
-fn stop_wait_on_a_daemon_that_stops_after(stops_after: Duration) -> (String, Duration) {
-    let folder = tempfile::tempdir().unwrap();
-    let home = Home::new(folder.path().to_owned());
-    let identity = Identity {
-        product: Product::Collie,
-        product_version: ProductVersion::parse("2.6.0").unwrap(),
-        channel: Channel::CratesIo,
-    };
-    let settings =
-        SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
-    let environment = BTreeMap::new();
-    let runtime = goodfetch_test_support::runtime();
-    let _on_runtime = runtime.enter();
-    let clock = Clock::paused(std::time::UNIX_EPOCH);
-    let machine = Machine {
-        identity: &identity,
-        home: &home,
-        environment: &environment,
-        executable: Some(std::env::current_exe().unwrap()),
-        clock,
-        settings: &settings,
-    };
-    let files = DaemonFiles::of(&home, &identity.product_version);
-    let serving_lock = files.serving_lock().unwrap();
-    let asked = DaemonRuntimeFile {
-        endpoint: DaemonEndpoint::Unix(folder.path().join("daemon.sock")),
-        token: DaemonToken::new("asked-token"),
-        version: identity.product_version.clone(),
-        pid: std::process::id(),
-    };
-    files.publish(&asked).unwrap();
-    let stopped = StoppedDaemon {
-        target: DaemonTarget::Plain(asked.endpoint.clone()),
-        token: asked.token.clone(),
-        pid: Some(asked.pid),
-    };
-    let daemon_files = files.clone();
-    runtime.spawn(async move {
-        clock.sleep(stops_after).await;
-        daemon_files.unpublish(asked.pid).unwrap();
-        drop(serving_lock);
-    });
-    let asked_at = clock.now();
-
-    let waited = machine.wait_for_stopped_daemon(&runtime, &stopped);
-
-    let lasted = clock.now().duration_since(asked_at);
-    let ended = match waited {
-        Ok(StopWait::Released) => "released".to_owned(),
-        Ok(StopWait::Replaced) => "replaced".to_owned(),
-        Err(failure) => failure.into_error().data.code,
-    };
-    (ended, lasted)
+/// A Daemon of major 2 that is asked to stop once and takes its time. Its
+/// runtime file, its locks and its loopback Connection are real; what it
+/// waits for is a task on the paused runtime the stop waits on, so time
+/// moves only from one of the stop's looks to the next, with no Connection
+/// open, and no test waits in real time.
+#[derive(Clone, Copy)]
+struct SlowDaemon {
+    /// The live Runs it answers `daemon.stop` with; `None` closes the
+    /// Connection instead.
+    answers: Option<u64>,
+    /// Whether its runtime file goes as it answers while the serving lock
+    /// stays held, as when a replacement took the lock and has published
+    /// nothing yet.
+    unpublishes: bool,
+    /// How long the stop waits before the serving lock is free.
+    lets_go_after: Duration,
 }
 
-/// A Daemon asked to stop that lets its serving lock go before the stop
-/// deadline ends the wait as released, once the lock is free and short of
-/// the deadline.
-#[test]
-fn stop_wait_ends_released_once_the_daemon_lets_its_serving_lock_go_before_the_stop_deadline() {
-    let (ended, lasted) = stop_wait_on_a_daemon_that_stops_after(Duration::from_secs(15));
+impl SlowDaemon {
+    /// Runs `command` on the Machine of this Daemon's home, with the
+    /// runtime its Clock waits on, and answers what it returned and how long
+    /// it waited on that Clock.
+    fn during<R>(
+        self,
+        command: impl FnOnce(&Machine<'_>, &tokio::runtime::Runtime) -> R,
+    ) -> (R, Duration) {
+        let folder = tempfile::tempdir().unwrap();
+        let home = Home::new(folder.path().to_owned());
+        let identity = Identity {
+            product: Product::Collie,
+            product_version: ProductVersion::parse("2.6.0").unwrap(),
+            channel: Channel::CratesIo,
+        };
+        let settings =
+            SettingsFiles::of(&home, &identity.product_version).machine_settings(Product::Collie);
+        let environment = BTreeMap::new();
+        let waiting = goodfetch_test_support::runtime();
+        let _on_waiting = waiting.enter();
+        let clock = Clock::paused(std::time::UNIX_EPOCH);
+        let machine = Machine {
+            identity: &identity,
+            home: &home,
+            environment: &environment,
+            executable: Some(std::env::current_exe().unwrap()),
+            clock,
+            settings: &settings,
+        };
+        let files = machine.files();
+        let serving_lock = files.serving_lock().unwrap();
+        let listener = bind_loopback_listener();
+        let pid = std::process::id();
+        files
+            .publish(&DaemonRuntimeFile {
+                endpoint: DaemonEndpoint::Tcp(listener.local_addr().unwrap()),
+                token: DaemonToken::new("slow-token"),
+                version: identity.product_version.clone(),
+                pid,
+            })
+            .unwrap();
+        let letting_go = files.clone();
+        waiting.spawn(async move {
+            clock.sleep(self.lets_go_after).await;
+            letting_go.unpublish(pid).unwrap();
+            drop(serving_lock);
+        });
+        let asked_at = clock.now();
 
-    assert_eq!(ended, "released");
+        let returned = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, stop) = accept_stop_request(&listener);
+                if self.unpublishes {
+                    files.unpublish(pid).unwrap();
+                }
+                finish_stop_request(stream, &stop, self.answers);
+            });
+            command(&machine, &waiting)
+        });
+        (returned, clock.now().duration_since(asked_at))
+    }
+}
+
+/// A stop whose Daemon lets its serving lock go within the limit succeeds
+/// as soon as the lock is free, with what that Daemon answered.
+#[test]
+fn a_stop_succeeds_once_a_slow_daemon_lets_its_serving_lock_go() {
+    let slow = SlowDaemon {
+        answers: Some(2),
+        unpublishes: false,
+        lets_go_after: Duration::from_secs(15),
+    };
+
+    let (stopped, lasted) = slow.during(|machine, waiting| machine.stop(waiting));
+
+    assert_eq!(
+        stopped.map_err(super::Failure::into_error),
+        Ok(Some(DaemonStopping { live_runs: 2 }))
+    );
     assert!(
         (Duration::from_secs(15)..Duration::from_secs(30)).contains(&lasted),
-        "the wait lasted {lasted:?}"
+        "the stop waited {lasted:?}"
     );
 }
 
-/// A Daemon asked to stop that still holds its serving lock when the stop
-/// deadline passes fails the wait at the deadline, as a Daemon that cannot
-/// be reached, instead of keeping its Client waiting. Its stand-in stops
-/// after twice the deadline, so a wait that has no deadline ends late, as
-/// released, and never hangs this test.
-#[test]
-fn stop_wait_fails_at_the_stop_deadline_while_the_daemon_holds_its_serving_lock() {
-    let (ended, lasted) = stop_wait_on_a_daemon_that_stops_after(Duration::from_secs(60));
+/// A stop whose serving lock is still held after 30 seconds fails as a
+/// Daemon that cannot be reached, and says what is known: whether the
+/// Daemon accepted the stop, its process only while the runtime file still
+/// names it, and that ending that process can cost its Runs' Checkpoints.
+/// Each Daemon lets go after twice the limit, so a stop without one ends
+/// late and never hangs this test.
+#[rstest]
+#[case::its_runs_are_still_ending(
+    Some(2),
+    false,
+    "The Daemon of major 2 (PID {pid}) accepted the stop, but still holds its serving lock after 30 seconds: its Runs may still be ending.",
+    "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
+)]
+#[case::it_never_answered(
+    None,
+    false,
+    "The Daemon of major 2 (PID {pid}) closed the Connection without answering the stop, but still holds its serving lock after 30 seconds: its Runs may still be ending.",
+    "Let its Runs finish saving their Checkpoints, then run the command again. End its process only if it never stops: Checkpoints it has not saved are lost."
+)]
+#[case::a_replacement_holds_the_lock(
+    Some(0),
+    true,
+    "The Daemon of major 2 accepted the stop, but its serving lock is still held after 30 seconds, perhaps by a Daemon starting in its place.",
+    "Check `daemon status`, then run the command again."
+)]
+fn a_stop_still_waiting_after_its_limit_says_what_holds_it(
+    #[case] answers: Option<u64>,
+    #[case] unpublishes: bool,
+    #[case] message: &str,
+    #[case] fix: &str,
+) {
+    let slow = SlowDaemon {
+        answers,
+        unpublishes,
+        lets_go_after: Duration::from_secs(60),
+    };
 
+    let (stopped, lasted) = slow.during(|machine, waiting| machine.stop(waiting));
+
+    let error = stopped
+        .map_err(super::Failure::into_error)
+        .expect_err("the stop succeeded though the serving lock was still held");
     assert_eq!(
-        (ended.as_str(), lasted),
-        ("daemon_unreachable", Duration::from_secs(30))
+        (
+            error.data.code.as_str(),
+            error.message.as_str(),
+            error.data.details["fix"].as_str(),
+            lasted,
+        ),
+        (
+            "daemon_unreachable",
+            message
+                .replace("{pid}", &std::process::id().to_string())
+                .as_str(),
+            Some(fix),
+            Duration::from_secs(30),
+        )
     );
 }

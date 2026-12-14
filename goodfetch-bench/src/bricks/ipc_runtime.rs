@@ -167,7 +167,9 @@ fn engine_dependencies(home: &std::path::Path, blocking: BlockingPolicy) -> Depe
     }
 }
 
-fn hello_line() -> String {
+/// The `hello` a benchmark opens its engine connection with, for the Collie
+/// Product, without the line end a stream transport adds.
+pub(crate) fn hello_json_line() -> String {
     json!({
         "jsonrpc": "2.0",
         "id": 0,
@@ -197,7 +199,7 @@ async fn drive_pipe_client(
         })?
         .split();
     let mut lines = BufReader::new(reader).lines();
-    let hello = format!("{}\n", hello_line());
+    let hello = format!("{}\n", hello_json_line());
     writer
         .write_all(hello.as_bytes())
         .await
@@ -376,7 +378,7 @@ async fn drive_websocket_client(
     let (mut ws_tx, mut ws_rx) = ws.split();
 
     ws_tx
-        .send(WsMessage::Text(hello_line().into()))
+        .send(WsMessage::Text(hello_json_line().into()))
         .await
         .map_err(|err| MicroError::WorkerFailed {
             brick: "ipc-runtime/transport-websocket".to_owned(),

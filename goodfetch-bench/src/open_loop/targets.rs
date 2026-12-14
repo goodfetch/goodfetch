@@ -54,7 +54,7 @@ use goodfetch_mcp::transports::serve_io;
 use goodfetch_page::blocks::{Block, BlockClassifier};
 use goodfetch_page::page_value::{BrowserPages, HandlerPages, Observer, PageOpening, PageValue};
 use goodfetch_page::{Launcher, Party};
-use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::DaemonEndpoint;
 use goodfetch_protocol::live_view::{CHANNEL_PATH, LiveViewTier};
@@ -71,6 +71,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::http;
 
+use crate::bricks::ipc_runtime::hello_json_line;
 use crate::open_loop::generator::{
     ArrivalOutcome, GeneratorHealthTuple, InFlightCounter, IsolatedGeneratorConfig,
     OpenLoopCorePlan, OpenLoopDriveOutcome, PacedArrival, PacerSummary, build_pinned_runtime,
@@ -235,21 +236,6 @@ fn bench_engine_dependencies(home: &Path, clock: Clock) -> Dependencies {
         run_state: RunStateOptions::default(),
         politeness: PolitenessOptions::default(),
     }
-}
-
-fn hello_json_line() -> String {
-    json!({
-        "jsonrpc": "2.0",
-        "id": 0,
-        "method": "hello",
-        "params": {
-            "protocol_version": PROTOCOL_VERSION.to_string(),
-            "surface": "rust",
-            "needs": "collie",
-            "product_version": "0.0.0",
-        }
-    })
-    .to_string()
 }
 
 /// Lock-free actor-backed JSON-RPC line client correlating concurrent calls by
@@ -1620,6 +1606,26 @@ mod tests {
                 .last()
                 .is_some_and(|s| s.request_index == 11),
             "final scheduled frame must always be delivered"
+        );
+    }
+
+    #[test]
+    fn benchmark_hello_requests_collie_without_transport_framing() {
+        use goodfetch_protocol::connection::{HELLO, HelloParams, Surface};
+        use goodfetch_protocol::jsonrpc::{Request, RequestId};
+
+        let message = hello_json_line();
+        assert!(!message.contains(['\n', '\r']));
+        let request: Request = serde_json::from_str(&message).expect("JSON-RPC request");
+        assert_eq!(request.id, RequestId::Number(0));
+        assert_eq!(request.method, HELLO);
+        let params: HelloParams = serde_json::from_value(request.params.unwrap()).unwrap();
+        assert_eq!(
+            params,
+            HelloParams {
+                needs: Some(Product::Collie),
+                ..HelloParams::new(Surface::Rust, ProductVersion::parse("0.0.0").unwrap())
+            }
         );
     }
 }

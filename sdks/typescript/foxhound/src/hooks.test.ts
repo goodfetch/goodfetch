@@ -4,6 +4,7 @@
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { HookFailedError, type HookFailedDetails } from "@goodfetch/collie-client";
+import { idOfSession } from "@goodfetch/collie-client/generated";
 import { connectOver as connectCollieOver } from "@goodfetch/collie/testing";
 import { protocolCounts, type PlayedMessage } from "@goodfetch/test-support";
 import type { Transport } from "@goodfetch/collie-client/runtime";
@@ -208,13 +209,15 @@ describe("Crawl Hooks in code", () => {
       );
       crawl.beforeNavigation(
         (ctx) => {
-          seen.push(`before_navigation:${ctx.stage}:${String(ctx.request.payload.shelf)}`);
+          seen.push(
+            `before_navigation:${ctx.stage}:${String(ctx.request.payload.shelf)}:${idOfSession(ctx.page.session())}`,
+          );
         },
         { labels: [book], name: "bn" },
       );
       crawl.afterNavigation(
         (ctx) => {
-          seen.push(`after_navigation:${ctx.stage}`);
+          seen.push(`after_navigation:${ctx.stage}:${idOfSession(ctx.page.session())}`);
         },
         { labels: [book], name: "an" },
       );
@@ -226,7 +229,7 @@ describe("Crawl Hooks in code", () => {
       );
       crawl.pageReady(
         (ctx) => {
-          seen.push(`page_ready:${ctx.stage}`);
+          seen.push(`page_ready:${ctx.stage}:${idOfSession(ctx.page.session())}`);
         },
         { labels: [book], name: "pr" },
       );
@@ -276,13 +279,23 @@ describe("Crawl Hooks in code", () => {
       };
       const hookCalls = [
         { id: "h1", hook: "br", stage: "before_request" },
-        { id: "h2", hook: "bn", stage: "before_navigation", page_id: "p1" },
-        { id: "h3", hook: "an", stage: "after_navigation", page_id: "p1" },
+        {
+          id: "h2",
+          hook: "bn",
+          stage: "before_navigation",
+          page: { page_id: "p1", session_id: "s1" },
+        },
+        {
+          id: "h3",
+          hook: "an",
+          stage: "after_navigation",
+          page: { page_id: "p1", session_id: "s1" },
+        },
         {
           id: "h4",
           hook: "ar",
           stage: "after_response",
-          page_id: "p1",
+          page: { page_id: "p1", session_id: "s1" },
           response: {
             url: "https://shop.test/book/1",
             status: 200,
@@ -292,7 +305,12 @@ describe("Crawl Hooks in code", () => {
             from_service_worker: false,
           },
         },
-        { id: "h5", hook: "pr", stage: "page_ready", page_id: "p1" },
+        {
+          id: "h5",
+          hook: "pr",
+          stage: "page_ready",
+          page: { page_id: "p1", session_id: "s1" },
+        },
         {
           id: "h6",
           hook: "brc",
@@ -383,10 +401,10 @@ describe("Crawl Hooks in code", () => {
       expect(hookReplies.size).toBe(6);
       expect(seen).toEqual([
         "before_request:4:browser:null",
-        "before_navigation:before_navigation:4",
-        "after_navigation:after_navigation",
+        "before_navigation:before_navigation:4:s1",
+        "after_navigation:after_navigation:s1",
         "after_response:200",
-        "page_ready:page_ready",
+        "page_ready:page_ready:s1",
         "before_record_commit:titles:Dune",
       ]);
     },
@@ -866,6 +884,8 @@ describe("Crawl Hooks in code", () => {
       },
       { labels: [page], name: "rethrow_plain" },
     );
+    crawl.afterResponse(() => undefined, { labels: [page], name: "ar_nopage" });
+    crawl.pageReady(() => undefined, { labels: [page], name: "pr_nopage" });
     crawl.handle(page, () => undefined);
 
     const encoder = new TextEncoder();
@@ -873,7 +893,16 @@ describe("Crawl Hooks in code", () => {
     let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
     let buffer = "";
     const results = new Map<string, Record<string, unknown>>();
-    const pending = new Set(["r-mut", "r-same", "r-bad", "h-nest", "h-plain", "h-unk"]);
+    const pending = new Set([
+      "r-mut",
+      "r-same",
+      "r-bad",
+      "h-nest",
+      "h-plain",
+      "h-unk",
+      "h-nopage-ar",
+      "h-nopage-pr",
+    ]);
     let resolveDone: (() => void) | undefined;
     const done = new Promise<void>((r) => {
       resolveDone = r;
@@ -992,6 +1021,32 @@ describe("Crawl Hooks in code", () => {
                 lease_epoch: 1,
               },
             });
+            send({
+              jsonrpc: "2.0",
+              id: "h-nopage-ar",
+              method: "crawl_hook.handle",
+              params: {
+                run_id: "run-reg",
+                hook: "ar_nopage",
+                stage: "after_response",
+                crawl_request: baseReq,
+                attempt: 1,
+                lease_epoch: 1,
+              },
+            });
+            send({
+              jsonrpc: "2.0",
+              id: "h-nopage-pr",
+              method: "crawl_hook.handle",
+              params: {
+                run_id: "run-reg",
+                hook: "pr_nopage",
+                stage: "page_ready",
+                crawl_request: baseReq,
+                attempt: 1,
+                lease_epoch: 1,
+              },
+            });
           } else if (typeof id === "string" && pending.has(id)) {
             results.set(id, parsed);
             pending.delete(id);
@@ -1026,5 +1081,11 @@ describe("Crawl Hooks in code", () => {
     expect(errorDataOf("h-unk")?.code).toBe("hook_failed");
     expect(errorDataOf("h-unk")?.wrapped_code).toBe("invalid_params");
     expect(errorDataOf("h-unk")?.retryable).toBe(false);
+    expect(errorDataOf("h-nopage-ar")?.code).toBe("hook_failed");
+    expect(errorDataOf("h-nopage-ar")?.wrapped_code).toBe("invalid_params");
+    expect(errorDataOf("h-nopage-ar")?.retryable).toBe(false);
+    expect(errorDataOf("h-nopage-pr")?.code).toBe("hook_failed");
+    expect(errorDataOf("h-nopage-pr")?.wrapped_code).toBe("invalid_params");
+    expect(errorDataOf("h-nopage-pr")?.retryable).toBe(false);
   });
 });

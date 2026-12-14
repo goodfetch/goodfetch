@@ -29,6 +29,46 @@ const SEED: u64 = 767;
 const HOST: &str = "catalog.test";
 const PATH: &str = "/catalog/1";
 
+fn record_hook_page_ref(params: &Value, refs: &mut Vec<(String, String, String)>) {
+    assert!(
+        params.get("page_id").is_none(),
+        "crawl_hook.handle must carry `page`, never top-level `page_id`: {params}"
+    );
+    let stage = params["stage"].as_str().unwrap_or_default();
+    if stage == "before_request" {
+        assert!(
+            params.get("page").is_none(),
+            "before_request must not carry `page`: {params}"
+        );
+        return;
+    }
+    let page_id = params["page"]["page_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing page.page_id on {stage}: {params}"))
+        .to_owned();
+    let session_id = params["page"]["session_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing page.session_id on {stage}: {params}"))
+        .to_owned();
+    assert!(!page_id.is_empty(), "empty page.page_id on {stage}");
+    assert!(!session_id.is_empty(), "empty page.session_id on {stage}");
+    refs.push((stage.to_owned(), page_id, session_id));
+}
+
+fn extract_handler_page_ref(params: &Value) -> (String, String) {
+    let page_id = params["page_id"].as_str().unwrap_or_default().to_owned();
+    let session_id = params["session"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!page_id.is_empty(), "handler must carry non-empty page_id");
+    assert!(
+        !session_id.is_empty(),
+        "handler must carry non-empty session.id"
+    );
+    (page_id, session_id)
+}
+
 /// A request on a forced `browser` tier goes through a Hook at each of the
 /// five request and page stages, two at before request, in the order
 /// declared, each seeing the site as its stage says: the request not yet
@@ -44,6 +84,8 @@ fn a_browser_requests_hooks_run_at_each_stage_in_order_around_its_navigation() {
     let hook = |name: &str, stage: &str| json!({ "name": name, "stage": stage });
 
     let mut seen = Vec::new();
+    let mut hook_page_refs = Vec::new();
+    let mut handler_page_ref = None;
     crawl_from(
         &mut engine,
         &json!({
@@ -69,16 +111,36 @@ fn a_browser_requests_hooks_run_at_each_stage_in_order_around_its_navigation() {
         &mut |_, params| {
             let sent = requests_for(&proving_ground, HOST, PATH).len();
             if params.get("hook").is_some() {
+                record_hook_page_ref(params, &mut hook_page_refs);
                 seen.push((params["stage"].clone(), params["hook"].clone(), sent));
-                json!({ "result": {} })
             } else {
+                handler_page_ref = Some(extract_handler_page_ref(params));
                 seen.push((json!("handler"), Value::Null, sent));
-                json!({ "result": {} })
             }
+            json!({ "result": {} })
         },
     );
     let ended = outcomes(&mut engine, "hooks-browser");
     assert!(engine.finished());
+
+    let (handler_page_id, handler_session_id) =
+        handler_page_ref.expect("handler ran and recorded page_id and session.id");
+    let expected_refs: Vec<_> = [
+        "before_navigation",
+        "after_response",
+        "after_navigation",
+        "page_ready",
+    ]
+    .into_iter()
+    .map(|stage| {
+        (
+            stage.to_owned(),
+            handler_page_id.clone(),
+            handler_session_id.clone(),
+        )
+    })
+    .collect();
+    assert_eq!(hook_page_refs, expected_refs);
 
     assert_eq!(
         (seen, ended),

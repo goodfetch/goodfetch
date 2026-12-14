@@ -231,6 +231,14 @@ pub(crate) trait DaemonSide: Send + Sync {
     fn serves_accounts(&self) -> bool;
 }
 
+/// The Daemon handle and `exposed` flag installed on [`EngineContext`] while
+/// `daemon::serve` runs so locally dispatched group-forwarded calls see the
+/// real Daemon state (ADRs 0055, 0089 and 0149).
+pub(crate) struct DaemonDispatch {
+    pub(crate) side: Arc<dyn DaemonSide>,
+    pub(crate) exposed: bool,
+}
+
 impl CallContext {
     /// The call `id` of `operation` on `connection`, cancelled through
     /// `token`, with `channels` when its handler streams or takes input.
@@ -433,6 +441,7 @@ impl CallContext {
             .daemon
             .as_deref()
             .is_some_and(DaemonSide::serves_accounts)
+            || self.connection.engine.daemon_serves_accounts()
     }
 
     /// The person the call acts for, as the Audit log names them: the OS

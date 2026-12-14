@@ -39,9 +39,10 @@ use serde_json::{Map, Value, json};
 use crate::COLLIE;
 use crate::daemon::{StopsTheDaemon, runtime_file};
 use crate::daemon_client;
+use crate::daemon_run::{ANY_PORT, Foreground, opened as exposed_client};
 use crate::egress_relay::provenance;
 use crate::page::{BROWSER_DEADLINE, opened};
-use goodfetch_test_client::{Attached, Hello};
+use goodfetch_test_client::{Attached, DaemonClient, Hello};
 
 /// The Proving ground's own seed for these tests.
 const SEED: u64 = 631;
@@ -940,7 +941,7 @@ fn a_client_acting_for_a_model_is_refused_a_file_url() {
 
 /// Navigates to `file` from the program's own code on a machine's Daemon whose
 /// user configuration sets `accounts.enabled = accounts`: returns
-/// `(status["accounts"], goto_answer, loaded_report)`.
+/// `(status["accounts"], goto_answer, loaded_report, file_url)`.
 fn goto_file_on_daemon(accounts: bool) -> (Value, Value, Result<bool, Value>, String) {
     let env = TestEnv::new();
     env.user_configuration(&format!(
@@ -1065,6 +1066,253 @@ fn a_recipe_run_is_refused_a_file_url_on_an_attached_engine() {
     assert_eq!(
         (error(&went), loaded),
         (
+            (
+                json!("egress_refused"),
+                json!({ "url": file, "rule": "scheme" })
+            ),
+            Ok(false),
+        ),
+        "{went}"
+    );
+}
+
+fn proving_ground_settings(proving_ground: &ProvingGround) -> Value {
+    let resolve: Map<String, Value> = proving_ground
+        .description()
+        .resolve
+        .iter()
+        .map(|(host, address)| (host.clone(), json!([address])))
+        .collect();
+    let private_ranges: Vec<String> = proving_ground
+        .description()
+        .resolve
+        .keys()
+        .cloned()
+        .collect();
+    json!({
+        "network": { "resolve": resolve },
+        "egress": {
+            "allowed_domains": ["*"],
+            "private_ranges": private_ranges,
+        },
+    })
+}
+
+fn page_contains_report(client: &mut DaemonClient, id: i64, page: &str) -> Option<bool> {
+    let read = client.call(
+        id,
+        "page.formats",
+        &json!({ "page_id": page, "formats": { "markdown": true } }),
+    );
+    read["result"]["markdown"]
+        .as_str()
+        .map(|md| md.contains(REPORT))
+}
+
+/// A Client acting for a model is refused `file:` URLs already sitting in a
+/// page's history across `page.reload`, `page.go_back`, and `page.go_forward`,
+/// even on a clean relayed page whose Fetch interception is off (#2365).
+///
+/// Covers: story:4-6, error:egress_refused, operation:page.reload, operation:page.go_back, operation:page.go_forward
+#[test]
+fn a_model_client_is_refused_file_urls_via_reload_go_back_and_go_forward() {
+    let env = TestEnv::new();
+    env.user_configuration("daemon.idle_timeout = 60000\naccounts.enabled = false\n");
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let file = local_file(&env, REPORT);
+    let _stops = StopsTheDaemon::of(&env, COLLIE);
+    let started = cli(&env, COLLIE)
+        .env(BROWSERS_PATH_VARIABLE, &cache)
+        .args(["daemon", "start", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(started.exit, Some(0), "{}", started.stderr);
+    let found = RuntimeFile::read(&runtime_file(&env)).unwrap();
+
+    let mut program = daemon_client(&found);
+    let mut model = DaemonClient::opened(
+        &found.endpoint,
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Mcp)
+            .token(&found.token),
+    );
+    let run = program.call(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "history-files",
+            "settings": proving_ground_settings(&proving_ground),
+        }),
+    );
+    assert!(run.get("result").is_some(), "{run}");
+    let page = opened(&program.call(2, "run.new_page", &json!({ "run_id": "history-files" })))
+        .page_id
+        .0;
+
+    let page_a = proving_ground.url("catalog.test", "/catalog/1");
+    let page_b = proving_ground.url("catalog.test", "/catalog/2");
+
+    // Program visits page_a -> file: (loads REPORT), then model attempts reload.
+    let first = program.call(3, "page.goto", &json!({ "page_id": page, "url": page_a }));
+    assert!(first.get("error").is_none(), "{first}");
+    let went_file = program.call(4, "page.goto", &json!({ "page_id": page, "url": file }));
+    assert!(went_file.get("error").is_none(), "{went_file}");
+    let reloaded = model.call(1, "page.reload", &json!({ "page_id": page }));
+
+    // Program moves forward to page_b, then model attempts go_back to file:.
+    let second = program.call(5, "page.goto", &json!({ "page_id": page, "url": page_b }));
+    assert!(second.get("error").is_none(), "{second}");
+    let went_back = model.call(2, "page.go_back", &json!({ "page_id": page }));
+    let loaded_after_back = page_contains_report(&mut program, 6, &page);
+
+    // Program steps back twice to page_a (history: [page_a*, file, page_b]),
+    // then model attempts go_forward to file:.
+    let step1 = program.call(7, "page.go_back", &json!({ "page_id": page }));
+    assert!(step1.get("error").is_none(), "{step1}");
+    let step2 = program.call(8, "page.go_back", &json!({ "page_id": page }));
+    assert!(step2.get("error").is_none(), "{step2}");
+    let went_forward = model.call(3, "page.go_forward", &json!({ "page_id": page }));
+    let loaded_after_forward = page_contains_report(&mut program, 9, &page);
+
+    let _ = program.call(10, "run.finish", &json!({ "run_id": "history-files" }));
+    drop((model, program));
+
+    let expected_file = url::Url::parse(&file).unwrap().to_string();
+    let expected = (
+        json!("egress_refused"),
+        json!({ "url": expected_file, "rule": "scheme" }),
+    );
+    assert_eq!(
+        (
+            error(&reloaded),
+            error(&went_back),
+            loaded_after_back,
+            error(&went_forward),
+            loaded_after_forward,
+        ),
+        (
+            expected.clone(),
+            expected.clone(),
+            Some(false),
+            expected,
+            Some(false),
+        ),
+        "reloaded={reloaded}\nwent_back={went_back}\nwent_forward={went_forward}"
+    );
+}
+
+/// An Attached engine running behind Goodfetch Cloud's gateway refuses a
+/// `file:` URL with `egress_refused` (`rule: "scheme"`) even when the client
+/// surface is a program's SDK (ADR 0089, #2365).
+///
+/// Covers: story:4-6, error:egress_refused, operation:page.goto
+#[test]
+fn a_cloud_gateway_client_is_refused_a_file_url_on_an_attached_engine() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let file = local_file(&env, REPORT);
+    let mut engine = Attached::start_with(&env, COLLIE, BROWSER_DEADLINE, |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+    engine.send(
+        &Hello::needing(Product::Collie)
+            .surface(Surface::Cloud)
+            .with(|params| params.client_surface = Some(Surface::SdkPython))
+            .message(),
+    );
+    let _ = engine.next();
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "cloud-files",
+            "settings": { "egress": { "allowed_domains": ["*"] } },
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "cloud-files" })))
+        .page_id
+        .0;
+
+    let went = engine.ask(3, "page.goto", &json!({ "page_id": page, "url": file }));
+    let read = engine.ask(
+        4,
+        "page.formats",
+        &json!({ "page_id": page, "formats": { "markdown": true } }),
+    );
+    let loaded = match read["result"]["markdown"].as_str() {
+        Some(markdown) => Ok(markdown.contains(REPORT)),
+        None => Err(read),
+    };
+    let _ = engine.ask(5, "run.finish", &json!({ "run_id": "cloud-files" }));
+    let _ = engine.finish();
+
+    assert_eq!(
+        (error(&went), loaded),
+        (
+            (
+                json!("egress_refused"),
+                json!({ "url": file, "rule": "scheme" })
+            ),
+            Ok(false),
+        ),
+        "{went}"
+    );
+}
+
+/// An Exposed Daemon (`daemon run`) refuses a `file:` URL with
+/// `egress_refused` (`rule: "scheme"`) even when `accounts.enabled = false`
+/// (ADR 0089, #2365).
+///
+/// Covers: story:4-6, error:egress_refused, operation:page.goto, setting:accounts.enabled
+#[test]
+fn an_exposed_daemon_refuses_a_file_url_even_with_accounts_disabled() {
+    let env = TestEnv::new();
+    env.user_configuration(&format!(
+        "daemon.address = \"{ANY_PORT}\"\naccounts.enabled = false\n"
+    ));
+    let cache = browser_cache(&env).unwrap();
+    let file = local_file(&env, REPORT);
+    let mut daemon = Foreground::start(
+        &env,
+        COLLIE,
+        &[(BROWSERS_PATH_VARIABLE, cache.to_str().unwrap())],
+    );
+    let endpoint = daemon.serving();
+    let mut client = exposed_client(&env, &endpoint);
+    let status = client.call(1, "daemon.status", &json!({}));
+    let run = client.call(
+        2,
+        "run.start",
+        &json!({
+            "run_id": "exposed-files",
+            "settings": { "egress": { "allowed_domains": ["*"] } },
+        }),
+    );
+    assert!(run.get("result").is_some(), "{run}");
+    let page = opened(&client.call(3, "run.new_page", &json!({ "run_id": "exposed-files" })))
+        .page_id
+        .0;
+
+    let went = client.call(4, "page.goto", &json!({ "page_id": page, "url": file }));
+    let read = client.call(
+        5,
+        "page.formats",
+        &json!({ "page_id": page, "formats": { "markdown": true } }),
+    );
+    let loaded = match read["result"]["markdown"].as_str() {
+        Some(markdown) => Ok(markdown.contains(REPORT)),
+        None => Err(read),
+    };
+    let _ = client.call(6, "run.finish", &json!({ "run_id": "exposed-files" }));
+    drop(client);
+    assert!(daemon.terminate());
+
+    assert_eq!(
+        (status["result"]["accounts"].clone(), error(&went), loaded),
+        (
+            json!(false),
             (
                 json!("egress_refused"),
                 json!({ "url": file, "rule": "scheme" })

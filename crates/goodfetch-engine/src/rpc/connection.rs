@@ -98,8 +98,8 @@ use crate::clock::Clock;
 use crate::composition::params::Arrived;
 use crate::composition::{
     Answered, CallChannels, CallContext, CallInput, CallNotifier, CallStream, Closing,
-    ConnectionContext, DaemonSide, Driver, Handler, Handlers, InputSender, RecordsCollector,
-    RunOfCall, TokenAcceptance,
+    ConnectionContext, DaemonDispatch, DaemonSide, Driver, Handler, Handlers, InputSender,
+    RecordsCollector, RunOfCall, TokenAcceptance,
 };
 use crate::crash_report;
 use crate::endpoint::{Authorities, Exposure, Termination, same_token};
@@ -2520,6 +2520,10 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 return failure_line(Some(call.id), &error, call.form);
             }
             let (client, _requests) = Client::new();
+            let (daemon, exposed) = match engine.daemon_dispatch::<DaemonDispatch>() {
+                Some(dispatch) => (Some(Arc::clone(&dispatch.side)), dispatch.exposed),
+                None => (None, engine.daemon_exposed()),
+            };
             let connection = Arc::new(ConnectionContext {
                 identity: Arc::clone(&dispatch.identity),
                 client,
@@ -2540,8 +2544,8 @@ impl LocalDispatcher for RpcLocalDispatcher {
                 runs,
                 events,
                 engine,
-                daemon: None,
-                exposed: false,
+                daemon,
+                exposed,
                 log: ConnectionLog::none(),
             });
             let token = CancellationToken::new();
@@ -4284,6 +4288,216 @@ mod tests {
             normal_reply["result"],
             json!({ "ok": true }),
             "non-recipe run must not be refused: {normal_reply}"
+        );
+    }
+
+    struct StubDaemonSide {
+        token: String,
+        accounts: bool,
+        closing: super::Closing,
+    }
+
+    impl super::DaemonSide for StubDaemonSide {
+        fn token(&self) -> &str {
+            &self.token
+        }
+
+        fn authenticates(
+            &self,
+            _token: &str,
+            _exposed: bool,
+        ) -> crate::composition::Answering<'_, super::TokenAcceptance> {
+            Box::pin(async { super::TokenAcceptance::Program })
+        }
+
+        fn requires_setup(&self) -> bool {
+            false
+        }
+
+        fn complete_setup(
+            &self,
+            _code: String,
+            _surface: Surface,
+        ) -> crate::composition::Answering<
+            '_,
+            Result<goodfetch_protocol::daemon::DaemonSetupResult, super::CallError>,
+        > {
+            Box::pin(async {
+                Err(super::CallError::protocol(
+                    super::ProtocolFailure::InvalidParams,
+                    "stub",
+                ))
+            })
+        }
+
+        fn closing(&self) -> &super::Closing {
+            &self.closing
+        }
+
+        fn opened(
+            &self,
+            _surface: Surface,
+            _holding: crate::composition::Holding,
+        ) -> Box<dyn Send + Sync> {
+            Box::new(())
+        }
+
+        fn refusing(&self) -> crate::composition::Answering<'_, bool> {
+            Box::pin(async { false })
+        }
+
+        fn status(
+            &self,
+        ) -> crate::composition::Answering<'_, goodfetch_protocol::daemon::DaemonState> {
+            Box::pin(async { unreachable!("stub daemon status unused") })
+        }
+
+        fn health(
+            &self,
+        ) -> crate::composition::Answering<'_, goodfetch_protocol::daemon::DaemonHealth> {
+            Box::pin(async { unreachable!("stub daemon health unused") })
+        }
+
+        fn stop(
+            &self,
+            _closing: super::CallError,
+        ) -> crate::composition::Answering<'_, goodfetch_protocol::daemon::DaemonStopping> {
+            Box::pin(async { unreachable!("stub daemon stop unused") })
+        }
+
+        fn live_view(&self) -> crate::live_view::LiveView {
+            unreachable!("stub daemon live_view unused")
+        }
+
+        fn serves_accounts(&self) -> bool {
+            self.accounts
+        }
+    }
+
+    static INSPECT_CONTEXT: Operation = Operation {
+        name: "test.inspect_context",
+        description: "test stub inspecting forwarded CallContext",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    fn stub_daemon_dispatch(accounts: bool, exposed: bool) -> Arc<super::DaemonDispatch> {
+        Arc::new(super::DaemonDispatch {
+            side: Arc::new(StubDaemonSide {
+                token: String::from("stub-token"),
+                accounts,
+                closing: super::Closing::default(),
+            }),
+            exposed,
+        })
+    }
+
+    /// Forwarded group calls dispatched through [`RpcLocalDispatcher`] must
+    /// inherit the owning Daemon's `DaemonSide` (`serves_accounts`) and
+    /// `exposed` state rather than dropping them to `None` / `false` (#2365).
+    #[test]
+    fn forwarded_call_propagates_daemon_accounts_and_exposed_state() {
+        let env = TestEnv::new();
+        let (attached, pre_serve, accounts_on, accounts_off) = goodfetch_test_support::runtime()
+            .block_on(async {
+                let identity = Identity {
+                    product: Product::Collie,
+                    product_version: ProductVersion::parse("0.1.0").unwrap(),
+                    channel: Channel::CratesIo,
+                };
+                let SessionParts {
+                    client: _,
+                    runs,
+                    events,
+                    engine_ctx,
+                    engine_owner,
+                    lines,
+                    writer,
+                } = start_session_parts(&env, &identity).await;
+
+                let composition = Composition::default().with(crate::contribution()).with(
+                    Contribution::new("test-fwd-daemon-ctx").with_handler(Handler::new(
+                        &INSPECT_CONTEXT,
+                        |_: Value, context: CallContext| async move {
+                            Ok(json!({
+                                "is_daemon": context.is_daemon(),
+                                "serves_accounts": context.serves_accounts(),
+                                "exposed": context.exposed(),
+                            }))
+                        },
+                    )),
+                );
+                let dispatch = Arc::new(Dispatch {
+                    identity: Arc::new(identity),
+                    handlers: composition.handlers().unwrap(),
+                    drivers: Arc::new(BTreeMap::new()),
+                    log_events: None,
+                    masks: Masks::new(),
+                    metrics: Metrics::default(),
+                    runs_of_calls: Arc::from([]),
+                    watched_sessions: Arc::from([]),
+                    attempt_stagings: Arc::from([]),
+                    http_records_operation: None,
+                });
+                let dispatcher = local_dispatcher(dispatch, runs, events, engine_ctx.clone());
+
+                let inspect = |id| {
+                    let dispatcher = Arc::clone(&dispatcher);
+                    async move {
+                        let bytes = dispatcher
+                            .dispatch(forwarded_call(id, "test.inspect_context", "{}"))
+                            .await;
+                        serde_json::from_slice::<Value>(&bytes).unwrap()["result"].clone()
+                    }
+                };
+
+                let attached = inspect(1).await;
+
+                // Before daemon::serve installs DaemonSide, pre-wired daemon flags still protect calls.
+                engine_ctx.set_daemon_flags(true, true);
+                let pre_serve = inspect(2).await;
+
+                // Once daemon::serve installs DaemonSide + exposed, forwarded calls inherit both.
+                engine_ctx.set_daemon_flags(false, false);
+                engine_ctx.set_daemon_dispatch(Some(stub_daemon_dispatch(true, true)));
+                let accounts_on = inspect(3).await;
+
+                engine_ctx.set_daemon_dispatch(Some(stub_daemon_dispatch(false, false)));
+                let accounts_off = inspect(4).await;
+
+                engine_ctx.clear_runtime_handles();
+                drop(dispatcher);
+                drop(lines);
+                drop(writer);
+                engine_owner.wait().await;
+                (attached, pre_serve, accounts_on, accounts_off)
+            });
+
+        assert_eq!(
+            attached,
+            json!({ "is_daemon": false, "serves_accounts": false, "exposed": false })
+        );
+        assert_eq!(
+            pre_serve,
+            json!({ "is_daemon": false, "serves_accounts": true, "exposed": true })
+        );
+        assert_eq!(
+            accounts_on,
+            json!({ "is_daemon": true, "serves_accounts": true, "exposed": true })
+        );
+        assert_eq!(
+            accounts_off,
+            json!({ "is_daemon": true, "serves_accounts": false, "exposed": false })
         );
     }
 }

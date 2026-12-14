@@ -35,7 +35,7 @@ const UNSOURCED_INLINE_STYLE = /^style-src-elem refused inline at :\d+$/u;
 export const WEBKIT_SCREENSHOT_INLINE_STYLE: ToolIssue = {
   id: "webkit-screenshot-inline-style",
   browser: "webkit",
-  playwright: "1.64.1",
+  playwright: "1.65.2",
   upstream:
     "not reported upstream yet: a Playwright issue (https://github.com/microsoft/playwright/issues) asking that WebKit's screenshot sync its animations without inserting a style the page's CSP refuses",
   matches: (error: PageError) => {

@@ -18,7 +18,7 @@ function findTestChromeBin() {
     return process.env.CHROME_BIN;
   }
   const candidates = [
-    "/ms-playwright/chromium-1248/chrome-linux64/chrome",
+    "/ms-playwright/chromium-1255/chrome-linux64/chrome",
     path.join(
       os.homedir(),
       ".cache",
@@ -26,7 +26,7 @@ function findTestChromeBin() {
       "browsers",
       "browser",
       "chrome-for-testing",
-      "156.0.8078.4",
+      "159.0.8154.6",
       "files",
       "chrome-linux64",
       "chrome",
@@ -35,7 +35,7 @@ function findTestChromeBin() {
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return candidate;
   }
-  throw new Error("no Chrome 156 binary found for adapter test");
+  throw new Error("no Chrome 159 binary found for adapter test");
 }
 
 function startFairnessServer() {

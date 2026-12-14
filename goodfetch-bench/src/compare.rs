@@ -34,7 +34,7 @@ use crate::adapter::{
 use crate::backend::HostBackend;
 use crate::chrome::{
     CanonicalChrome, inject_canonical_chrome_env, inject_expected_chrome_version_spec,
-    resolve_canonical_chrome, scenario_requires_canonical_chrome,
+    scenario_requires_canonical_chrome,
 };
 use crate::competitor::{
     CompetitorTier, CompileAxis, GuaranteeAxis, LifecycleKind, LoadedCompetitor,
@@ -957,10 +957,12 @@ pub(crate) fn run_competitive_campaign_with_backend_locked(
     });
     let canonical_chrome: Option<CanonicalChrome> = if needs_canonical_chrome {
         let resolved =
-            resolve_canonical_chrome(None, None).map_err(|detail| MicroError::WorkerFailed {
-                brick: "compare".to_owned(),
-                detail,
-            })?;
+            backend
+                .resolve_canonical_chrome()
+                .map_err(|detail| MicroError::WorkerFailed {
+                    brick: "compare".to_owned(),
+                    detail,
+                })?;
         let build_req = crate::witness::rendered::RenderedBuildRequirement {
             build_name: "canonical-chrome".to_owned(),
             resolved_executable: Some(resolved.executable.clone()),
@@ -3865,6 +3867,7 @@ mod tests {
         probe_calls: std::sync::atomic::AtomicUsize,
         recorded_pinned_cores: tokio::sync::Mutex<Vec<Vec<u32>>>,
         cgroup_v2_available: bool,
+        canonical_chrome_error: Option<String>,
     }
 
     impl MockCompareBackend {
@@ -3874,7 +3877,13 @@ mod tests {
                 probe_calls: std::sync::atomic::AtomicUsize::new(0),
                 recorded_pinned_cores: tokio::sync::Mutex::new(Vec::new()),
                 cgroup_v2_available: false,
+                canonical_chrome_error: None,
             }
+        }
+
+        fn with_canonical_chrome_error(mut self, detail: impl Into<String>) -> Self {
+            self.canonical_chrome_error = Some(detail.into());
+            self
         }
 
         fn quiet_probe() -> crate::types::HostProbe {
@@ -4033,6 +4042,20 @@ mod tests {
                     processes_observed: 1,
                 },
                 surviving_children: 0,
+            })
+        }
+
+        fn resolve_canonical_chrome(&self) -> Result<CanonicalChrome, String> {
+            if let Some(detail) = &self.canonical_chrome_error {
+                return Err(detail.clone());
+            }
+            Ok(CanonicalChrome {
+                executable: std::env::current_exe().map_err(|err| {
+                    format!("failed resolving current_exe for mock canonical Chrome: {err}")
+                })?,
+                version_string: crate::chrome::ambient_expected_chrome_version()
+                    .unwrap_or_else(|| "Google Chrome for Testing 0.0.0.0".to_owned()),
+                browsers_path: None,
             })
         }
     }
@@ -5339,6 +5362,51 @@ guarantees = []
         );
     }
 
+    #[test]
+    fn compare_fails_closed_when_backend_cannot_resolve_canonical_chrome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = dir.path().join("registry");
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .to_string_lossy()
+            .into_owned();
+        write_mock_competitor_with_scenarios(
+            &registry,
+            "mock-browser-only",
+            &["cold"],
+            &[exe],
+            "[scenarios.browser]\nsupported = true\nguarantees = []",
+        );
+
+        let backend = MockCompareBackend::new(vec![MockCompareBackend::quiet_probe()])
+            .with_canonical_chrome_error("pinned Chrome for Testing missing in test host");
+        let mut req = test_compare_request(
+            default_workspace_root(),
+            "mock-browser-only",
+            "browser",
+            1,
+            4725,
+        );
+        req.allow_dev_slot = false;
+        req.allow_invalidated_artifact = false;
+        req.lifecycle = LifecycleKind::Cold;
+        req.registry_dir = Some(registry);
+        req.lock_path = Some(dir.path().join("compare-missing-chrome.lock"));
+
+        let err = run_competitive_campaign_with_backend(&req, &backend)
+            .expect_err("missing canonical Chrome must fail closed");
+        match err {
+            MicroError::WorkerFailed { brick, detail } => {
+                assert_eq!(brick, "compare");
+                assert!(
+                    detail.contains("pinned Chrome for Testing missing in test host"),
+                    "unexpected failure detail: {detail}"
+                );
+            }
+            other => panic!("expected MicroError::WorkerFailed, got {other:?}"),
+        }
+    }
+
     #[cfg(unix)]
     fn write_warm_warmup_adapter_script(dir: &Path, log_file: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
@@ -6604,6 +6672,10 @@ done\n",
             spec: &crate::types::CommandSpec,
         ) -> Result<crate::types::WorkloadRun, crate::types::HostError> {
             self.inner.run_workload(spec)
+        }
+
+        fn resolve_canonical_chrome(&self) -> Result<CanonicalChrome, String> {
+            self.inner.resolve_canonical_chrome()
         }
     }
 

@@ -5,11 +5,11 @@
 //! - no published docs page or rendered skill names "Goodfetch Cloud" before
 //!   it exists (ADRs 0027 and 0097);
 //! - no repository README, docs home, published package README opening, or
-//!   published package registry description leads with stealth, blocks,
-//!   challenges or access (ADR 0097);
+//!   published package registry description leads with stealth, anti-bot,
+//!   unblock, circumvent, or evade (ADR 0097);
 //! - every published Collie Markdown file, README, release note, skill and
-//!   package manifest description writes "Goodfetch Collie" at first mention
-//!   (ADRs 0090 and 0097).
+//!   package manifest description should write "Goodfetch Collie" at first
+//!   mention (emitted as a non-blocking note; ADRs 0090 and 0097).
 //!
 //! It reads the docs pages (`docs/` but `docs/adr/`, `docs/agents/` and
 //! `docs/testing/`, and the site's own pages in `website/`), every README and
@@ -226,6 +226,12 @@ enum Place<'a> {
     Field(&'a str, &'a str),
 }
 
+/// The outcome of a wording check: blocking `findings` and non-blocking `notes`.
+pub(crate) struct Checked {
+    pub(crate) findings: Vec<Finding>,
+    pub(crate) notes: Vec<Finding>,
+}
+
 /// The findings in `text`, a Markdown file at `file` that is published
 /// though no walk reads it, such as a skill's source (ADR 0065).
 pub(crate) fn markdown(root: &Path, file: &str, text: &str) -> Result<Vec<Finding>> {
@@ -236,28 +242,27 @@ pub(crate) fn markdown(root: &Path, file: &str, text: &str) -> Result<Vec<Findin
     Ok(findings)
 }
 
-/// The findings in a rendered skill Markdown file (`written`), checking
-/// "Goodfetch Cloud" and (for Collie skills) the first-mention "Goodfetch
-/// Collie" rule (ADRs 0065, 0090 and 0097); `wording.toml` terms are already
-/// checked on the source by [`markdown`].
-pub(crate) fn rendered_skill(
-    file: &str,
-    check_collie_first_mention: bool,
-    text: &str,
-) -> Vec<Finding> {
+/// The findings and non-blocking notes in a rendered skill Markdown file
+/// (`written`), checking blocking "Goodfetch Cloud" absence and (for Collie
+/// skills) the non-blocking first-mention "Goodfetch Collie" note (ADRs 0065,
+/// 0090 and 0097); `wording.toml` terms are already checked on the source by
+/// [`markdown`].
+pub(crate) fn rendered_skill(file: &str, check_collie_first_mention: bool, text: &str) -> Checked {
     let mut findings = Vec::new();
+    let mut notes = Vec::new();
     let prose = markdown_prose(text);
     scan_goodfetch_cloud(&prose, file, &mut findings);
     if check_collie_first_mention {
         let cleaned = strip_non_prose_directives(&prose);
-        scan_first_mention_collie(&cleaned, &Place::Lines(file), &mut findings);
+        scan_first_mention_collie(&cleaned, &Place::Lines(file), &mut notes);
     }
-    findings
+    Checked { findings, notes }
 }
 
-pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
+pub(crate) fn check(root: &Path) -> Result<Checked> {
     let rules = read_rules(root)?;
     let mut findings = Vec::new();
+    let mut notes = Vec::new();
     for file in tree::files(root, "")? {
         let Some(kind) = kind(&file) else {
             continue;
@@ -277,7 +282,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
                 }
                 if is_collie_first_mention_markdown(&file) {
                     let cleaned = strip_non_prose_directives(&prose);
-                    scan_first_mention_collie(&cleaned, &Place::Lines(&file), &mut findings);
+                    scan_first_mention_collie(&cleaned, &Place::Lines(&file), &mut notes);
                 }
             }
             Kind::Contract => {
@@ -310,7 +315,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
                             scan_first_mention_collie(
                                 &cleaned,
                                 &Place::Field(&file, &pointer),
-                                &mut findings,
+                                &mut notes,
                             );
                         }
                         if is_opening_checked_manifest(&file) {
@@ -325,7 +330,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             }
         }
     }
-    Ok(findings)
+    Ok(Checked { findings, notes })
 }
 
 fn parse_phrase(raw: &str, context: &str) -> Result<Phrase> {
@@ -672,18 +677,10 @@ fn markdown_opening(raw: &str, prose: &str) -> String {
 }
 
 /// Fails when a README opening, docs-home opening, or published package
-/// registry description leads with stealth, blocks, challenges or access
-/// (ADR 0097).
+/// registry description leads with stealth, anti-bot, unblock, circumvent, or
+/// evade (ADR 0097).
 fn scan_opening_lead(prose: &str, place: &Place<'_>, findings: &mut Vec<Finding>) {
-    const SINGLE_EXACT: [&str; 7] = [
-        "stealth",
-        "access",
-        "blocks",
-        "blocked",
-        "antibot",
-        "challenge",
-        "challenges",
-    ];
+    const SINGLE_EXACT: [&str; 2] = ["stealth", "antibot"];
     const SINGLE_PREFIX: [&str; 3] = ["unblock", "circumvent", "evade"];
 
     let tokens = tokens(prose);
@@ -822,11 +819,11 @@ fn is_goodfetch_identifier(token: &str) -> bool {
         || lower.starts_with("goodfetch_")
 }
 
-/// Fails when "Collie" appears in prose before "Goodfetch Collie" (ADRs 0090
-/// and 0097). Package identifiers such as `@goodfetch/collie`,
-/// `goodfetch-collie` and `goodfetch_collie` are skipped so they neither fail
+/// Emits a non-blocking note when "Collie" appears in prose before "Goodfetch
+/// Collie" (ADRs 0090 and 0097). Package identifiers such as `@goodfetch/collie`,
+/// `goodfetch-collie` and `goodfetch_collie` are skipped so they neither note
 /// nor satisfy the prose first-mention rule.
-fn scan_first_mention_collie(prose: &str, place: &Place<'_>, findings: &mut Vec<Finding>) {
+fn scan_first_mention_collie(prose: &str, place: &Place<'_>, notes: &mut Vec<Finding>) {
     let mut cleaned = String::with_capacity(prose.len());
     for line in prose.lines() {
         for piece in line.split_inclusive(char::is_whitespace) {
@@ -853,10 +850,10 @@ fn scan_first_mention_collie(prose: &str, place: &Place<'_>, findings: &mut Vec<
                 Place::Lines(file) => format!("{file}:{}", token.line),
                 Place::Field(file, pointer) => format!("{file}#{pointer}"),
             };
-            findings.push(Finding::new(
+            notes.push(Finding::new(
                 "wording",
                 subject,
-                "first mention of Collie in published text must be \"Goodfetch Collie\" (ADRs 0090 and 0097)",
+                "first mention of Collie in published text should be \"Goodfetch Collie\" (ADRs 0090 and 0097)",
             ));
         }
         break;

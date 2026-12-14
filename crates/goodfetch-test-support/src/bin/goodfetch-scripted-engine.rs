@@ -60,6 +60,9 @@
 //! A test-only executable the Simulation never runs, it opens its own
 //! stdio and sockets and writes its own stdout, the one writer to stdout
 //! beyond `STYLE.md`'s three (ADRs 0060 and 0069).
+//!
+//! Size: one concern, the standalone `goodfetch-scripted-engine` test binary
+//! playing one JSON-RPC fault script over stdio, socket, TCP, WebSocket, or HTTP.
 #![expect(
     clippy::disallowed_types,
     reason = "the test-only Scripted engine opens its own sockets, outside `transport` (ADRs 0060 and 0069)"

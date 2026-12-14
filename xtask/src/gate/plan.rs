@@ -127,7 +127,7 @@ const ZERO_STEP_ENTRY: Narrowed = Narrowed {
 /// and non-gate helper scripts) live canonically in
 /// [`gate_narrowed::ZERO_STEP_NARROWED`] so `xtask affected` and the planner
 /// share one Guard-v2-verified source of truth.
-const NARROWED: [Narrowed; 51] = [
+const NARROWED: [Narrowed; 52] = [
     // xtask's own tests, with their fixtures. `just linux` runs some of them
     // on a host that is not Linux (ci/linux.sh).
     Narrowed {
@@ -198,6 +198,14 @@ const NARROWED: [Narrowed; 51] = [
     //   run only in hosted CI workflows.
     Narrowed {
         path: "ci/egress/endpoints.toml",
+        steps: &[Step::Lint, Step::Linux],
+        member: Some(XTASK),
+    },
+    // - `ci/test-seams.toml`: read locally by `xtask test-seams` inside
+    //   `just lint` (`Step::Lint`) and by `xtask` tests (including Linux-only
+    //   `xtask` tests under `Step::Linux`).
+    Narrowed {
+        path: "ci/test-seams.toml",
         steps: &[Step::Lint, Step::Linux],
         member: Some(XTASK),
     },

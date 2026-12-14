@@ -173,143 +173,35 @@ impl<T: Copy> TaggedMetric<T> {
     }
 }
 
-/// Explicit named cell binding `UnifiedTargetsSummary` figures to one measured cell (#4449).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UnifiedTargetsCell {
-    #[expect(
-        dead_code,
-        reason = "deserialized to enforce deny_unknown_fields against goodfetch-bench TargetsCell"
-    )]
-    family: String,
-    #[expect(
-        dead_code,
-        reason = "deserialized to enforce deny_unknown_fields against goodfetch-bench TargetsCell"
-    )]
-    compile_axis: String,
-    #[expect(
-        dead_code,
-        reason = "deserialized to enforce deny_unknown_fields against goodfetch-bench TargetsCell"
-    )]
-    guarantee_axis: String,
-    #[expect(
-        dead_code,
-        reason = "deserialized to enforce deny_unknown_fields against goodfetch-bench TargetsCell"
-    )]
-    network_profile: String,
-    site_pages: u64,
-    concurrency: u32,
-}
-
-/// One Spider size-cell point with explicit `(site_pages, concurrency)` binding (#4449).
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UnifiedSizePoint {
-    site_pages: u64,
-    concurrency: u32,
-    spider_peak_memory_bytes: TaggedMetric<u64>,
-}
-
-/// Unified `goodfetch-bench` Layer 3 competitive report (`goodfetch-bench.layer3.report.v1`).
+/// The Layer 3 fields used to evaluate targets. The benchmark owns the
+/// complete report schema, including the rest of the campaign evidence.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct UnifiedBenchReport {
     schema_version: String,
     commit: String,
-    #[expect(
-        dead_code,
-        reason = "validated as present by deny_unknown_fields against CompetitiveReport"
-    )]
-    campaign: String,
-    #[expect(
-        dead_code,
-        reason = "validated as present by deny_unknown_fields against CompetitiveReport"
-    )]
-    execution_class: String,
-    #[expect(
-        dead_code,
-        reason = "validated as present by deny_unknown_fields against CompetitiveReport"
-    )]
-    publishable: bool,
-    #[expect(
-        dead_code,
-        reason = "validated as present by deny_unknown_fields against CompetitiveReport"
-    )]
-    host: serde_json::Value,
-    #[expect(
-        dead_code,
-        reason = "validated as present by deny_unknown_fields against CompetitiveReport"
-    )]
-    axes: serde_json::Value,
-    #[expect(
-        dead_code,
-        reason = "validated as present by deny_unknown_fields against CompetitiveReport"
-    )]
-    rate_card: serde_json::Value,
-    #[expect(
-        dead_code,
-        reason = "validated as present by deny_unknown_fields against CompetitiveReport"
-    )]
-    views: serde_json::Value,
-    #[expect(
-        dead_code,
-        reason = "validated as present by deny_unknown_fields against CompetitiveReport"
-    )]
-    standings: serde_json::Value,
-    // Targets reads the measured summary independently of campaign evidence.
-    #[serde(rename = "claims_manifest")]
-    _claims_manifest: Option<serde::de::IgnoredAny>,
-    #[serde(default, rename = "unsupported_rivals")]
-    _unsupported_rivals: Vec<serde::de::IgnoredAny>,
-    #[serde(rename = "defaults_settlement")]
-    _defaults_settlement: Option<serde::de::IgnoredAny>,
-    #[serde(rename = "site_ledger")]
-    _site_ledger: Option<serde::de::IgnoredAny>,
-    #[serde(default)]
-    #[expect(
-        dead_code,
-        reason = "optional field on CompetitiveReport accepted by deny_unknown_fields"
-    )]
-    marginal_callgrind: Vec<serde_json::Value>,
     targets_summary: UnifiedTargetsSummary,
-    #[serde(default)]
-    #[expect(
-        dead_code,
-        reason = "optional field on CompetitiveReport accepted by deny_unknown_fields"
-    )]
-    collie_scenario: Option<serde_json::Value>,
-    #[expect(
-        dead_code,
-        reason = "validated as present by deny_unknown_fields against CompetitiveReport"
-    )]
-    total_trial_records: usize,
-    #[serde(default)]
-    #[expect(
-        dead_code,
-        reason = "optional #4693 warmup field on CompetitiveReport accepted by deny_unknown_fields"
-    )]
-    warmup_iterations_configured: u32,
-    #[serde(default)]
-    #[expect(
-        dead_code,
-        reason = "optional #4693 warmup field on CompetitiveReport accepted by deny_unknown_fields"
-    )]
-    warmup_iterations_discarded: u64,
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct UnifiedTargetsSummary {
     cell: UnifiedTargetsCell,
     foxhound_pages_per_sec: TaggedMetric<f64>,
     spider_pages_per_sec: TaggedMetric<f64>,
     spider_peak_memory_bytes: TaggedMetric<u64>,
-    #[expect(
-        dead_code,
-        reason = "deserialized to enforce deny_unknown_fields against goodfetch-bench TargetsSummary"
-    )]
-    foxhound_peak_memory_bytes: TaggedMetric<u64>,
     spider_size_points: Vec<UnifiedSizePoint>,
+}
+
+#[derive(Deserialize)]
+struct UnifiedTargetsCell {
+    site_pages: u64,
+    concurrency: u32,
+}
+
+#[derive(Deserialize)]
+struct UnifiedSizePoint {
+    site_pages: u64,
+    concurrency: u32,
+    spider_peak_memory_bytes: TaggedMetric<u64>,
 }
 
 impl UnifiedBenchReport {
@@ -583,59 +475,44 @@ fn json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
-    fn valid_unified_report(
-        site_pages: u64,
-        concurrency: u32,
-        spider_size_points: &serde_json::Value,
-    ) -> serde_json::Value {
+    const COMPETITIVE_REPORT: &str =
+        include_str!("../../../test-support/fixtures/competitive-report.json");
+
+    fn target_inputs(site_pages: u64, concurrency: u32, spider_size_points: &Value) -> Value {
         json!({
             "schema_version": "goodfetch-bench.layer3.report.v1",
             "commit": "0123456789abcdef0123456789abcdef01234567",
-            "campaign": "baseline-0-none",
-            "execution_class": "strict-exclusive",
-            "publishable": true,
-            "host": {},
-            "axes": [["peak", "matched"]],
-            "rate_card": {},
-            "views": [],
-            "standings": [],
             "targets_summary": {
                 "cell": {
-                    "family": "raw",
-                    "compile_axis": "peak",
-                    "guarantee_axis": "matched",
-                    "network_profile": "none",
                     "site_pages": site_pages,
                     "concurrency": concurrency,
                 },
-                "foxhound_pages_per_sec": { "status": "measured", "data": 120.5 },
-                "spider_pages_per_sec": { "status": "measured", "data": 95.0 },
+                "foxhound_pages_per_sec": { "status": "measured", "data": 120.0 },
+                "spider_pages_per_sec": { "status": "measured", "data": 100.0 },
                 "spider_peak_memory_bytes": { "status": "measured", "data": 26_214_400 },
-                "foxhound_peak_memory_bytes": { "status": "measured", "data": 20_971_520 },
                 "spider_size_points": spider_size_points,
             },
-            "total_trial_records": 10,
         })
     }
 
-    #[test]
-    fn reads_targets_from_the_serialized_competitive_report() {
+    fn read_targets(payload: &str) -> Result<Option<SpiderReport>> {
         let dir = tempfile::tempdir().unwrap();
         let report = dir.path().join("competitive-report.json");
-        std::fs::write(
-            &report,
-            include_bytes!("../../../goodfetch-bench/tests/fixtures/competitive-report.json"),
-        )
-        .unwrap();
+        std::fs::write(&report, payload).unwrap();
+        Ok(read(dir.path(), &report, &dir.path().join("gaps.toml"), &[])?.spider)
+    }
 
-        let measured = read(dir.path(), &report, &dir.path().join("gaps.toml"), &[])
-            .expect("the report written by goodfetch-bench must parse");
-
-        let spider = measured.spider.expect("expected Spider measurements");
+    fn assert_target_figures(payload: &str) {
+        let spider = read_targets(payload)
+            .unwrap()
+            .expect("expected Spider measurements");
+        assert_eq!(spider.commit, "0123456789abcdef0123456789abcdef01234567");
+        assert!((spider.tools.foxhound.pages_per_second - 120.0).abs() < f64::EPSILON);
+        assert!((spider.tools.spider.pages_per_second - 100.0).abs() < f64::EPSILON);
         let Sizes::Measured { points } = spider.sizes else {
             panic!("expected measured Spider sizes");
         };
@@ -652,158 +529,74 @@ mod tests {
     }
 
     #[test]
-    fn into_spider_report_propagates_non_default_site_pages_and_concurrency_without_fallbacks() {
-        let payload = valid_unified_report(
-            10,
-            4,
-            &json!([
-                {
-                    "site_pages": 10,
-                    "concurrency": 4,
-                    "spider_peak_memory_bytes": { "status": "measured", "data": 26_214_400 },
-                }
-            ]),
-        );
-        let parsed: UnifiedBenchReport =
-            serde_json::from_value(payload).expect("valid report parses");
-        let report = parsed
-            .into_spider_report()
-            .expect("valid report validates")
-            .expect("spider report present");
-        let Sizes::Measured { points } = report.sizes else {
-            panic!("expected Sizes::Measured");
-        };
-        assert_eq!(points.len(), 1);
-        assert_eq!(points[0].site_pages, 10);
-        assert_eq!(points[0].concurrency, 4);
-        assert!(matches!(
-            points[0].tools.get("spider"),
-            Some(SizeFigures::Measured {
-                peak_bytes: 26_214_400
-            })
-        ));
-
-        // When spider_size_points is empty, uses cell's real site_pages/concurrency (never 1_000/16).
-        let fallback_payload = valid_unified_report(10, 4, &json!([]));
-        let parsed_fallback: UnifiedBenchReport =
-            serde_json::from_value(fallback_payload).expect("valid report parses");
-        let fallback_report = parsed_fallback
-            .into_spider_report()
-            .expect("valid report validates")
-            .expect("spider report present");
-        let Sizes::Measured { points } = fallback_report.sizes else {
-            panic!("expected Sizes::Measured from cell");
-        };
-        assert_eq!(points.len(), 1);
-        assert_eq!(points[0].site_pages, 10);
-        assert_eq!(points[0].concurrency, 4);
+    fn reads_targets_from_the_serialized_competitive_report() {
+        assert_target_figures(COMPETITIVE_REPORT);
     }
 
     #[test]
-    fn unified_bench_report_rejects_unknown_and_missing_required_fields() {
-        // Unknown top-level field must fail closed.
-        let mut unknown_top = valid_unified_report(10, 4, &json!([]));
-        unknown_top["unexpected_top"] = json!(true);
-        assert!(
-            serde_json::from_value::<UnifiedBenchReport>(unknown_top).is_err(),
-            "unknown top-level field must be rejected"
-        );
+    fn campaign_evidence_does_not_change_the_target_figures() {
+        let mut payload: Value = serde_json::from_str(COMPETITIVE_REPORT).unwrap();
+        payload["campaign_evidence"] = json!({"trial": 42});
 
-        // Unknown field inside targets_summary must fail closed.
-        let mut unknown_summary = valid_unified_report(10, 4, &json!([]));
-        unknown_summary["targets_summary"]["extra_field"] = json!(123);
-        assert!(
-            serde_json::from_value::<UnifiedBenchReport>(unknown_summary).is_err(),
-            "unknown targets_summary field must be rejected"
-        );
+        assert_target_figures(&payload.to_string());
+    }
 
-        // Unknown field inside cell must fail closed.
-        let mut unknown_cell = valid_unified_report(10, 4, &json!([]));
-        unknown_cell["targets_summary"]["cell"]["bogus"] = json!("x");
-        assert!(
-            serde_json::from_value::<UnifiedBenchReport>(unknown_cell).is_err(),
-            "unknown cell field must be rejected"
+    #[test]
+    fn into_spider_report_propagates_non_default_site_pages_and_concurrency_without_fallbacks() {
+        let payload = target_inputs(
+            20,
+            8,
+            &json!([{
+                "site_pages": 10,
+                "concurrency": 4,
+                "spider_peak_memory_bytes": { "status": "measured", "data": 26_214_400 },
+            }]),
         );
+        assert_target_figures(&payload.to_string());
+    }
 
-        // Missing required field (`commit`) must fail closed.
-        let mut missing_commit = valid_unified_report(10, 4, &json!([]));
-        missing_commit.as_object_mut().unwrap().remove("commit");
-        assert!(
-            serde_json::from_value::<UnifiedBenchReport>(missing_commit).is_err(),
-            "missing commit must be rejected"
-        );
+    #[test]
+    fn a_summary_without_size_points_uses_the_reported_cell() {
+        let payload = target_inputs(10, 4, &json!([]));
+        assert_target_figures(&payload.to_string());
+    }
 
-        // Missing required field inside targets_summary (`cell`) must fail closed.
-        let mut missing_cell = valid_unified_report(10, 4, &json!([]));
-        missing_cell["targets_summary"]
-            .as_object_mut()
-            .unwrap()
-            .remove("cell");
-        assert!(
-            serde_json::from_value::<UnifiedBenchReport>(missing_cell).is_err(),
-            "missing cell must be rejected"
-        );
+    #[rstest::rstest]
+    #[case::missing_commit(|payload: &mut Value| {
+        payload.as_object_mut().unwrap().remove("commit");
+    })]
+    #[case::blank_commit(|payload: &mut Value| payload["commit"] = json!(" "))]
+    #[case::wrong_schema(|payload: &mut Value| {
+        payload["schema_version"] = json!("goodfetch-bench.layer3.report.v999");
+    })]
+    #[case::missing_cell(|payload: &mut Value| {
+        payload["targets_summary"].as_object_mut().unwrap().remove("cell");
+    })]
+    #[case::untagged(|payload: &mut Value| {
+        payload["targets_summary"]["foxhound_pages_per_sec"] = json!(120.5);
+    })]
+    #[case::zero_pages(|payload: &mut Value| {
+        payload["targets_summary"]["spider_size_points"][0]["site_pages"] = json!(0);
+    })]
+    #[case::zero_concurrency(|payload: &mut Value| {
+        payload["targets_summary"]["spider_size_points"][0]["concurrency"] = json!(0);
+    })]
+    fn unified_bench_report_rejects_missing_or_invalid_target_inputs(
+        #[case] change: fn(&mut Value),
+    ) {
+        let mut payload: Value = serde_json::from_str(COMPETITIVE_REPORT).unwrap();
+        change(&mut payload);
 
-        // Untagged raw float instead of tagged Metric must fail closed.
-        let mut untagged = valid_unified_report(10, 4, &json!([]));
-        untagged["targets_summary"]["foxhound_pages_per_sec"] = json!(120.5);
-        assert!(
-            serde_json::from_value::<UnifiedBenchReport>(untagged).is_err(),
-            "untagged scalar must be rejected"
-        );
-
-        // Wrong schema_version must fail closed in into_spider_report.
-        let mut bad_schema = valid_unified_report(10, 4, &json!([]));
-        bad_schema["schema_version"] = json!("goodfetch-bench.layer3.report.v999");
-        let parsed_bad: UnifiedBenchReport =
-            serde_json::from_value(bad_schema).expect("shape parses");
-        assert!(
-            parsed_bad.into_spider_report().is_err(),
-            "unsupported schema_version must fail closed"
-        );
+        assert!(read_targets(&payload.to_string()).is_err());
     }
 
     #[test]
     fn unified_bench_report_accepts_warmup_iteration_fields() {
-        let mut with_warmup = valid_unified_report(100, 16, &json!([]));
+        let mut with_warmup = target_inputs(10, 4, &json!([]));
         with_warmup["warmup_iterations_configured"] = json!(2);
         with_warmup["warmup_iterations_discarded"] = json!(6);
 
-        let parsed: UnifiedBenchReport = serde_json::from_value(with_warmup)
-            .expect("CompetitiveReport JSON with #4693 warmup fields must parse");
-        let report = parsed
-            .into_spider_report()
-            .expect("report with warmup fields validates")
-            .expect("spider report present");
-        assert!(
-            (report.tools.foxhound.pages_per_second - 120.5).abs() < f64::EPSILON,
-            "expected foxhound throughput 120.5, got {}",
-            report.tools.foxhound.pages_per_second
-        );
-        assert!(
-            (report.tools.spider.pages_per_second - 95.0).abs() < f64::EPSILON,
-            "expected spider throughput 95.0, got {}",
-            report.tools.spider.pages_per_second
-        );
-
-        // Wrong field types for warmup fields must still fail closed.
-        let mut bad_warmup = valid_unified_report(100, 16, &json!([]));
-        bad_warmup["warmup_iterations_configured"] = json!("two");
-        assert!(
-            serde_json::from_value::<UnifiedBenchReport>(bad_warmup).is_err(),
-            "non-numeric warmup_iterations_configured must be rejected"
-        );
-
-        // Omitting optional warmup fields remains accepted via serde(default).
-        let without_warmup = valid_unified_report(100, 16, &json!([]));
-        let parsed_default: UnifiedBenchReport = serde_json::from_value(without_warmup)
-            .expect("legacy report without warmup fields still parses");
-        assert!(
-            parsed_default
-                .into_spider_report()
-                .expect("default report validates")
-                .is_some()
-        );
+        assert_target_figures(&with_warmup.to_string());
     }
 
     #[test]

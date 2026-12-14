@@ -715,6 +715,7 @@ pub struct UnsupportedRivalRecord {
 
 /// Complete Layer 3 unified competitive report JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompetitiveReport {
     /// Schema version string (`goodfetch-bench.layer3.report.v1`).
     pub schema_version: String,
@@ -4902,6 +4903,25 @@ done\n",
         assert_eq!(inv_summary.spider_size_points, Vec::new());
     }
 
+    const COMPETITIVE_REPORT: &str =
+        include_str!("../../test-support/fixtures/competitive-report.json");
+
+    #[rstest::rstest]
+    #[case::report("", "unexpected_top")]
+    #[case::summary("/targets_summary", "extra_field")]
+    #[case::cell("/targets_summary/cell", "bogus")]
+    #[case::size_point("/targets_summary/spider_size_points/0", "bogus")]
+    #[case::warmup("", "warmup_iterations_configured")]
+    fn competitive_report_rejects_unknown_fields_and_invalid_warmup(
+        #[case] object: &str,
+        #[case] field: &str,
+    ) {
+        let mut report: serde_json::Value = serde_json::from_str(COMPETITIVE_REPORT).unwrap();
+        report.pointer_mut(object).unwrap()[field] = serde_json::json!("two");
+
+        assert!(serde_json::from_value::<CompetitiveReport>(report).is_err());
+    }
+
     #[test]
     fn targets_summary_round_trips_tagged_metrics_and_cell_parameters() {
         let mib = 1024 * 1024;
@@ -4967,10 +4987,8 @@ done\n",
         // xtask consumes this same report without linking the benchmark harness.
         assert_eq!(
             encoded,
-            serde_json::from_str::<serde_json::Value>(include_str!(
-                "../tests/fixtures/competitive-report.json"
-            ))
-            .unwrap()
+            serde_json::from_str::<serde_json::Value>(COMPETITIVE_REPORT).unwrap(),
+            "Current benchmark report\n{encoded:#}"
         );
         assert_eq!(encoded["schema_version"], COMPETITIVE_REPORT_SCHEMA_VERSION);
         assert_eq!(encoded["targets_summary"]["cell"]["site_pages"], 10);

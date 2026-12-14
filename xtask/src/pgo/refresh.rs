@@ -165,6 +165,7 @@ pub(crate) fn verify_training_manifest(path: &Path, expected_target: &str) -> Re
         bail!("PGO manifest training_workloads must not be empty");
     }
 
+    let exclusions = training::Layer3Exclusions::published()?;
     let mut train_ids = HashSet::new();
     let mut train_seeds = HashSet::new();
     for w in &manifest.training_workloads {
@@ -173,40 +174,9 @@ pub(crate) fn verify_training_manifest(path: &Path, expected_target: &str) -> Re
         }
         train_seeds.insert(w.seed);
         if !w.host.is_empty() {
-            if !w.host.ends_with(training::PGO_TRAINING_HOST_SUFFIX) {
-                bail!(
-                    "training workload `{}` host `{}` must end with `{}`",
-                    w.id,
-                    w.host,
-                    training::PGO_TRAINING_HOST_SUFFIX
-                );
-            }
-            if !w
-                .path_prefix
-                .starts_with(training::PGO_TRAINING_PATH_PREFIX)
-            {
-                bail!(
-                    "training workload `{}` path_prefix `{}` must start with `{}`",
-                    w.id,
-                    w.path_prefix,
-                    training::PGO_TRAINING_PATH_PREFIX
-                );
-            }
-            for reserved in training::LAYER3_RESERVED_HOSTS {
-                if w.host == reserved || w.host.contains(reserved) {
-                    bail!(
-                        "training workload `{}` leaks Layer 3 reserved host `{reserved}`",
-                        w.id
-                    );
-                }
-            }
-            for reserved_path in training::LAYER3_RESERVED_PATHS {
-                if w.path_prefix.starts_with(reserved_path) {
-                    bail!(
-                        "training workload `{}` leaks Layer 3 reserved path `{reserved_path}`",
-                        w.id
-                    );
-                }
+            let violations = exclusions.violations(&w.id, &w.host, &w.path_prefix);
+            if !violations.is_empty() {
+                bail!("{}", violations.join("; "));
             }
         }
     }
@@ -571,6 +541,26 @@ fn write_lines(path: &Path, lines: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_committed_training_manifest_cannot_hide_a_reserved_host_by_changing_case() {
+        let target = "x86_64-unknown-linux-musl";
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("merged.profdata");
+        std::fs::write(&profile, b"test").unwrap();
+        let mut manifest =
+            build_training_manifest(target, "merged.profdata.zst", &profile).unwrap();
+        let workload = manifest
+            .training_workloads
+            .iter_mut()
+            .find(|workload| !workload.host.is_empty())
+            .unwrap();
+        workload.host = "ACCESS.TEST.pgo-train.invalid";
+        let path = dir.path().join("manifest.json");
+        std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        assert!(verify_training_manifest(&path, target).is_err());
+    }
 
     #[test]
     fn write_training_manifest_records_real_workloads_and_profdata_sha256() {

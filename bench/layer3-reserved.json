@@ -1,0 +1,20 @@
+{
+  "hosts": [
+    "polite-",
+    "rendered.localhost",
+    "realistic.localhost",
+    "article.localhost",
+    "page-load.test",
+    "scale.test",
+    "access.test",
+    "access.localhost",
+    "challenges.test",
+    "ib.adnxs.com",
+    "ads.pubmatic.com",
+    "fastlane.rubiconproject.com",
+    "u.openx.net",
+    "js-sec.casalemedia.com",
+    "z.moatads.com"
+  ],
+  "paths": ["/sites/", "/plain", "/ads", "/assets/"]
+}

@@ -159,14 +159,6 @@ export const errorCodeExitCodes: Readonly<Record<string, number>> = {
   resources_exhausted: 15,
 };
 
-function wireDetails<Details extends object>(
-  details: Readonly<Record<string, unknown>> | undefined,
-  required: readonly (keyof Details & string)[],
-  type: string,
-): Readonly<Details> | undefined {
-  return detailsOf<Details>(details, required, { path: { type }, types: collieWire.types });
-}
-
 /**
  * The host has addresses only in an IP family the Session holds no local address of, such as IPv6 addresses for a Session bound to an IPv4 address. Add a local address of that family to the run's local addresses, or reach the host another way.
  */
@@ -193,9 +185,13 @@ export class ArtifactDownloadFailedError extends UnavailableError<"artifact_down
    */
   readonly typedDetails: Readonly<ArtifactDownloadFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ArtifactDownloadFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ArtifactDownloadFailedError", code: "artifact_download_failed", group: "unavailable", retryable: true });
-    this.typedDetails = wireDetails<ArtifactDownloadFailedDetails>(fields.details, ["artifact", "pinnedBy", "host"], "ArtifactDownloadFailedDetails");
+    this.typedDetails = detailsOf<ArtifactDownloadFailedDetails>(fields.details, ["artifact", "pinnedBy", "host"], ArtifactDownloadFailedError.detailsWire);
   }
 }
 
@@ -209,9 +205,13 @@ export class ArtifactUnavailableOfflineError extends RefusedError<"artifact_unav
    */
   readonly typedDetails: Readonly<ArtifactUnavailableOfflineDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ArtifactUnavailableOfflineDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ArtifactUnavailableOfflineError", code: "artifact_unavailable_offline", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<ArtifactUnavailableOfflineDetails>(fields.details, ["artifact", "pinnedBy", "cache"], "ArtifactUnavailableOfflineDetails");
+    this.typedDetails = detailsOf<ArtifactUnavailableOfflineDetails>(fields.details, ["artifact", "pinnedBy", "cache"], ArtifactUnavailableOfflineError.detailsWire);
   }
 }
 
@@ -241,10 +241,14 @@ export class BlockedError extends PageError<"blocked"> {
    */
   readonly typedDetails: Readonly<BlockedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "BlockedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "BlockedError", code: "blocked", group: "page", retryable: false });
     this.retryAfter = retryAfterOf(fields.details);
-    this.typedDetails = wireDetails<BlockedDetails>(fields.details, ["cause"], "BlockedDetails");
+    this.typedDetails = detailsOf<BlockedDetails>(fields.details, ["cause"], BlockedError.detailsWire);
   }
 }
 
@@ -274,9 +278,13 @@ export class BodyUnavailableError extends UnavailableError<"body_unavailable"> {
    */
   readonly typedDetails: Readonly<BodyUnavailableDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "BodyUnavailableDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "BodyUnavailableError", code: "body_unavailable", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<BodyUnavailableDetails>(fields.details, ["requestId"], "BodyUnavailableDetails");
+    this.typedDetails = detailsOf<BodyUnavailableDetails>(fields.details, ["requestId"], BodyUnavailableError.detailsWire);
   }
 }
 
@@ -331,9 +339,13 @@ export class BrowserHandlerFailedError extends ProgramError<"browser_handler_fai
    */
   readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "BrowserHandlerFailedError", code: "browser_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PluginHandlerFailedDetails>(fields.details, ["handler"], "PluginHandlerFailedDetails");
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], BrowserHandlerFailedError.detailsWire);
   }
 }
 
@@ -397,9 +409,13 @@ export class BrowserNotInstalledError extends UnavailableError<"browser_not_inst
    */
   readonly typedDetails: Readonly<BrowserNotInstalledDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "BrowserNotInstalledDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "BrowserNotInstalledError", code: "browser_not_installed", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<BrowserNotInstalledDetails>(fields.details, ["missing"], "BrowserNotInstalledDetails");
+    this.typedDetails = detailsOf<BrowserNotInstalledDetails>(fields.details, ["missing"], BrowserNotInstalledError.detailsWire);
   }
 }
 
@@ -493,9 +509,13 @@ export class CDPURLNotBrowserError extends ProgramError<"cdp_url_not_browser"> {
    */
   readonly typedDetails: Readonly<CdpUrlNotBrowserDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "CdpUrlNotBrowserDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CDPURLNotBrowserError", code: "cdp_url_not_browser", group: "program", retryable: false });
-    this.typedDetails = wireDetails<CdpUrlNotBrowserDetails>(fields.details, ["layer"], "CdpUrlNotBrowserDetails");
+    this.typedDetails = detailsOf<CdpUrlNotBrowserDetails>(fields.details, ["layer"], CDPURLNotBrowserError.detailsWire);
   }
 }
 
@@ -541,9 +561,13 @@ export class CertificateChangedError extends RefusedError<"certificate_changed">
    */
   readonly typedDetails: Readonly<CertificateChangedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "CertificateChangedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CertificateChangedError", code: "certificate_changed", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<CertificateChangedDetails>(fields.details, ["host", "presentedSpkiSha256"], "CertificateChangedDetails");
+    this.typedDetails = detailsOf<CertificateChangedDetails>(fields.details, ["host", "presentedSpkiSha256"], CertificateChangedError.detailsWire);
   }
 }
 
@@ -589,9 +613,13 @@ export class ChallengeHandlerFailedError extends ProgramError<"challenge_handler
    */
   readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ChallengeHandlerFailedError", code: "challenge_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PluginHandlerFailedDetails>(fields.details, ["handler"], "PluginHandlerFailedDetails");
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], ChallengeHandlerFailedError.detailsWire);
   }
 }
 
@@ -621,9 +649,13 @@ export class ChallengeUnsolvedError extends PageError<"challenge_unsolved"> {
    */
   readonly typedDetails: Readonly<ChallengeUnsolvedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ChallengeUnsolvedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ChallengeUnsolvedError", code: "challenge_unsolved", group: "page", retryable: false });
-    this.typedDetails = wireDetails<ChallengeUnsolvedDetails>(fields.details, ["blockCause", "status"], "ChallengeUnsolvedDetails");
+    this.typedDetails = detailsOf<ChallengeUnsolvedDetails>(fields.details, ["blockCause", "status"], ChallengeUnsolvedError.detailsWire);
   }
 }
 
@@ -637,9 +669,13 @@ export class CheckpointBehindError extends RefusedError<"checkpoint_behind"> {
    */
   readonly typedDetails: Readonly<CheckpointBehindDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "CheckpointBehindDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CheckpointBehindError", code: "checkpoint_behind", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<CheckpointBehindDetails>(fields.details, ["checkpoint", "runFile"], "CheckpointBehindDetails");
+    this.typedDetails = detailsOf<CheckpointBehindDetails>(fields.details, ["checkpoint", "runFile"], CheckpointBehindError.detailsWire);
   }
 }
 
@@ -662,9 +698,13 @@ export class CodeHandlerFailedError extends ProgramError<"code_handler_failed"> 
    */
   readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "CodeHandlerFailedError", code: "code_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PluginHandlerFailedDetails>(fields.details, ["handler"], "PluginHandlerFailedDetails");
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], CodeHandlerFailedError.detailsWire);
   }
 }
 
@@ -776,9 +816,13 @@ export class DecisionHandlerFailedError extends ProgramError<"decision_handler_f
    */
   readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DecisionHandlerFailedError", code: "decision_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PluginHandlerFailedDetails>(fields.details, ["handler"], "PluginHandlerFailedDetails");
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], DecisionHandlerFailedError.detailsWire);
   }
 }
 
@@ -824,9 +868,13 @@ export class DialogAlreadyHandledError extends ProgramError<"dialog_already_hand
    */
   readonly typedDetails: Readonly<DialogAlreadyHandledDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "DialogAlreadyHandledDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "DialogAlreadyHandledError", code: "dialog_already_handled", group: "program", retryable: false });
-    this.typedDetails = wireDetails<DialogAlreadyHandledDetails>(fields.details, ["dialogId"], "DialogAlreadyHandledDetails");
+    this.typedDetails = detailsOf<DialogAlreadyHandledDetails>(fields.details, ["dialogId"], DialogAlreadyHandledError.detailsWire);
   }
 }
 
@@ -856,9 +904,13 @@ export class EdgeHandlersUnsupportedError extends ProgramError<"edge_handlers_un
    */
   readonly typedDetails: Readonly<EdgeHandlersUnsupportedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "EdgeHandlersUnsupportedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "EdgeHandlersUnsupportedError", code: "edge_handlers_unsupported", group: "program", retryable: false });
-    this.typedDetails = wireDetails<EdgeHandlersUnsupportedDetails>(fields.details, ["handlerKind", "runtime"], "EdgeHandlersUnsupportedDetails");
+    this.typedDetails = detailsOf<EdgeHandlersUnsupportedDetails>(fields.details, ["handlerKind", "runtime"], EdgeHandlersUnsupportedError.detailsWire);
   }
 }
 
@@ -899,9 +951,13 @@ export class EffectUncertainError extends PageError<"effect_uncertain"> {
    */
   readonly typedDetails: Readonly<UncertainEffect> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "UncertainEffect" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "EffectUncertainError", code: "effect_uncertain", group: "page", retryable: false });
-    this.typedDetails = wireDetails<UncertainEffect>(fields.details, ["entry", "reason", "since"], "UncertainEffect");
+    this.typedDetails = detailsOf<UncertainEffect>(fields.details, ["entry", "reason", "since"], EffectUncertainError.detailsWire);
   }
 }
 
@@ -931,9 +987,13 @@ export class EngineExitedError extends UnavailableError<"engine_exited"> {
    */
   readonly typedDetails: Readonly<EngineExitedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "EngineExitedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "EngineExitedError", code: "engine_exited", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<EngineExitedDetails>(fields.details, ["stderrTail"], "EngineExitedDetails");
+    this.typedDetails = detailsOf<EngineExitedDetails>(fields.details, ["stderrTail"], EngineExitedError.detailsWire);
   }
 }
 
@@ -965,9 +1025,13 @@ export class EnginePanickedError extends InternalError<"engine_panicked"> {
    */
   readonly typedDetails: Readonly<EnginePanickedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "EnginePanickedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "EnginePanickedError", code: "engine_panicked", group: "internal", retryable: false });
-    this.typedDetails = wireDetails<EnginePanickedDetails>(fields.details, ["ended"], "EnginePanickedDetails");
+    this.typedDetails = detailsOf<EnginePanickedDetails>(fields.details, ["ended"], EnginePanickedError.detailsWire);
   }
 }
 
@@ -1006,9 +1070,13 @@ export class ExtractHandlerFailedError extends ProgramError<"extract_handler_fai
    */
   readonly typedDetails: Readonly<ExtractHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ExtractHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ExtractHandlerFailedError", code: "extract_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<ExtractHandlerFailedDetails>(fields.details, ["extractor"], "ExtractHandlerFailedDetails");
+    this.typedDetails = detailsOf<ExtractHandlerFailedDetails>(fields.details, ["extractor"], ExtractHandlerFailedError.detailsWire);
   }
 }
 
@@ -1038,9 +1106,13 @@ export class FileWriteFailedError extends UnavailableError<"file_write_failed"> 
    */
   readonly typedDetails: Readonly<FileWriteFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "FileWriteFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "FileWriteFailedError", code: "file_write_failed", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<FileWriteFailedDetails>(fields.details, ["reason", "side"], "FileWriteFailedDetails");
+    this.typedDetails = detailsOf<FileWriteFailedDetails>(fields.details, ["reason", "side"], FileWriteFailedError.detailsWire);
   }
 }
 
@@ -1172,9 +1244,13 @@ export class HookFailedError extends ProgramError<"hook_failed"> {
    */
   readonly typedDetails: Readonly<HookFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "HookFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "HookFailedError", code: "hook_failed", group: "program", retryable: true });
-    this.typedDetails = wireDetails<HookFailedDetails>(fields.details, ["stage", "hook", "exceptionType", "exceptionMessage", "exceptionStack"], "HookFailedDetails");
+    this.typedDetails = detailsOf<HookFailedDetails>(fields.details, ["stage", "hook", "exceptionType", "exceptionMessage", "exceptionStack"], HookFailedError.detailsWire);
   }
 }
 
@@ -1222,9 +1298,13 @@ export class LeadEpochStaleError extends RefusedError<"lead_epoch_stale"> {
    */
   readonly typedDetails: Readonly<LeadEpochStaleDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "LeadEpochStaleDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "LeadEpochStaleError", code: "lead_epoch_stale", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<LeadEpochStaleDetails>(fields.details, ["leadEpoch", "highestLeadEpoch"], "LeadEpochStaleDetails");
+    this.typedDetails = detailsOf<LeadEpochStaleDetails>(fields.details, ["leadEpoch", "highestLeadEpoch"], LeadEpochStaleError.detailsWire);
   }
 }
 
@@ -1256,9 +1336,13 @@ export class LimitNotUnderstoodError extends RefusedError<"limit_not_understood"
    */
   readonly typedDetails: Readonly<LimitNotUnderstoodDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "LimitNotUnderstoodDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "LimitNotUnderstoodError", code: "limit_not_understood", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<LimitNotUnderstoodDetails>(fields.details, ["limit"], "LimitNotUnderstoodDetails");
+    this.typedDetails = detailsOf<LimitNotUnderstoodDetails>(fields.details, ["limit"], LimitNotUnderstoodError.detailsWire);
   }
 }
 
@@ -1272,9 +1356,13 @@ export class LimitRaiseRefusedError extends RefusedError<"limit_raise_refused"> 
    */
   readonly typedDetails: Readonly<LimitRaiseRefusedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "LimitRaiseRefusedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "LimitRaiseRefusedError", code: "limit_raise_refused", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<LimitRaiseRefusedDetails>(fields.details, ["usageKind", "given", "standing"], "LimitRaiseRefusedDetails");
+    this.typedDetails = detailsOf<LimitRaiseRefusedDetails>(fields.details, ["usageKind", "given", "standing"], LimitRaiseRefusedError.detailsWire);
   }
 }
 
@@ -1288,9 +1376,13 @@ export class LimitReachedError extends RefusedError<"limit_reached"> {
    */
   readonly typedDetails: Readonly<ReachedLimit> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ReachedLimit" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "LimitReachedError", code: "limit_reached", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<ReachedLimit>(fields.details, ["scope", "usageKind"], "ReachedLimit");
+    this.typedDetails = detailsOf<ReachedLimit>(fields.details, ["scope", "usageKind"], LimitReachedError.detailsWire);
   }
 }
 
@@ -1361,9 +1453,13 @@ export class LoggedOutError extends PageError<"logged_out"> {
    */
   readonly typedDetails: Readonly<LoggedOutDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "LoggedOutDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "LoggedOutError", code: "logged_out", group: "page", retryable: false });
-    this.typedDetails = wireDetails<LoggedOutDetails>(fields.details, ["status", "judgedBy"], "LoggedOutDetails");
+    this.typedDetails = detailsOf<LoggedOutDetails>(fields.details, ["status", "judgedBy"], LoggedOutError.detailsWire);
   }
 }
 
@@ -1377,9 +1473,13 @@ export class ModelHandlerFailedError extends ProgramError<"model_handler_failed"
    */
   readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ModelHandlerFailedError", code: "model_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PluginHandlerFailedDetails>(fields.details, ["handler"], "PluginHandlerFailedDetails");
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], ModelHandlerFailedError.detailsWire);
   }
 }
 
@@ -1400,10 +1500,14 @@ export class ModelUnavailableError extends UnavailableError<"model_unavailable">
    */
   readonly typedDetails: Readonly<ModelUnavailableDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ModelUnavailableDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ModelUnavailableError", code: "model_unavailable", group: "unavailable", retryable: true });
     this.retryAfter = retryAfterDurationOf(fields.details);
-    this.typedDetails = wireDetails<ModelUnavailableDetails>(fields.details, ["reason"], "ModelUnavailableDetails");
+    this.typedDetails = detailsOf<ModelUnavailableDetails>(fields.details, ["reason"], ModelUnavailableError.detailsWire);
   }
 }
 
@@ -1433,9 +1537,13 @@ export class NameNotResolvedError extends UnavailableError<"name_not_resolved"> 
    */
   readonly typedDetails: Readonly<NameNotResolvedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "NameNotResolvedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "NameNotResolvedError", code: "name_not_resolved", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<NameNotResolvedDetails>(fields.details, ["name", "resolver", "multicastDnsName"], "NameNotResolvedDetails");
+    this.typedDetails = detailsOf<NameNotResolvedDetails>(fields.details, ["name", "resolver", "multicastDnsName"], NameNotResolvedError.detailsWire);
   }
 }
 
@@ -1506,9 +1614,13 @@ export class NotInProductError extends UnavailableError<"not_in_product"> {
    */
   readonly typedDetails: Readonly<NotInProductDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "NotInProductDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "NotInProductError", code: "not_in_product", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<NotInProductDetails>(fields.details, ["product", "productVersion", "needs"], "NotInProductDetails");
+    this.typedDetails = detailsOf<NotInProductDetails>(fields.details, ["product", "productVersion", "needs"], NotInProductError.detailsWire);
   }
 }
 
@@ -1531,9 +1643,13 @@ export class NotVerifiedError extends PageError<"not_verified"> {
    */
   readonly typedDetails: Readonly<NotVerifiedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "NotVerifiedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "NotVerifiedError", code: "not_verified", group: "page", retryable: false });
-    this.typedDetails = wireDetails<NotVerifiedDetails>(fields.details, ["verdict", "reasons"], "NotVerifiedDetails");
+    this.typedDetails = detailsOf<NotVerifiedDetails>(fields.details, ["verdict", "reasons"], NotVerifiedError.detailsWire);
   }
 }
 
@@ -1563,9 +1679,13 @@ export class NotificationHandlerFailedError extends ProgramError<"notification_h
    */
   readonly typedDetails: Readonly<NotificationHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "NotificationHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "NotificationHandlerFailedError", code: "notification_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<NotificationHandlerFailedDetails>(fields.details, ["channel", "eventId"], "NotificationHandlerFailedDetails");
+    this.typedDetails = detailsOf<NotificationHandlerFailedDetails>(fields.details, ["channel", "eventId"], NotificationHandlerFailedError.detailsWire);
   }
 }
 
@@ -1595,9 +1715,13 @@ export class PageCrashedError extends UnavailableError<"page_crashed"> {
    */
   readonly typedDetails: Readonly<PageCrashedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PageCrashedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PageCrashedError", code: "page_crashed", group: "unavailable", retryable: true });
-    this.typedDetails = wireDetails<PageCrashedDetails>(fields.details, [], "PageCrashedDetails");
+    this.typedDetails = detailsOf<PageCrashedDetails>(fields.details, [], PageCrashedError.detailsWire);
   }
 }
 
@@ -1652,9 +1776,13 @@ export class PageMemoryExceededError extends UnavailableError<"page_memory_excee
    */
   readonly typedDetails: Readonly<PageMemoryExceededDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PageMemoryExceededDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PageMemoryExceededError", code: "page_memory_exceeded", group: "unavailable", retryable: true });
-    this.typedDetails = wireDetails<PageMemoryExceededDetails>(fields.details, ["pageId", "memory"], "PageMemoryExceededDetails");
+    this.typedDetails = detailsOf<PageMemoryExceededDetails>(fields.details, ["pageId", "memory"], PageMemoryExceededError.detailsWire);
   }
 }
 
@@ -1668,9 +1796,13 @@ export class PageNavigatedDuringCallError extends PageError<"page_navigated_duri
    */
   readonly typedDetails: Readonly<PageNavigatedDuringCallDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PageNavigatedDuringCallDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PageNavigatedDuringCallError", code: "page_navigated_during_call", group: "page", retryable: true });
-    this.typedDetails = wireDetails<PageNavigatedDuringCallDetails>(fields.details, ["navigatedTo"], "PageNavigatedDuringCallDetails");
+    this.typedDetails = detailsOf<PageNavigatedDuringCallDetails>(fields.details, ["navigatedTo"], PageNavigatedDuringCallError.detailsWire);
   }
 }
 
@@ -1700,9 +1832,13 @@ export class PathNotWritableError extends ProgramError<"path_not_writable"> {
    */
   readonly typedDetails: Readonly<PathNotWritableDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PathNotWritableDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PathNotWritableError", code: "path_not_writable", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PathNotWritableDetails>(fields.details, ["reason", "path"], "PathNotWritableDetails");
+    this.typedDetails = detailsOf<PathNotWritableDetails>(fields.details, ["reason", "path"], PathNotWritableError.detailsWire);
   }
 }
 
@@ -1773,9 +1909,13 @@ export class PluginAttestationInvalidError extends RefusedError<"plugin_attestat
    */
   readonly typedDetails: Readonly<PluginAttestationInvalidDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginAttestationInvalidDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PluginAttestationInvalidError", code: "plugin_attestation_invalid", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<PluginAttestationInvalidDetails>(fields.details, ["name", "digest", "reason"], "PluginAttestationInvalidDetails");
+    this.typedDetails = detailsOf<PluginAttestationInvalidDetails>(fields.details, ["name", "digest", "reason"], PluginAttestationInvalidError.detailsWire);
   }
 }
 
@@ -1798,9 +1938,13 @@ export class PluginChangedError extends RefusedError<"plugin_changed"> {
    */
   readonly typedDetails: Readonly<PluginChangedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginChangedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PluginChangedError", code: "plugin_changed", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<PluginChangedDetails>(fields.details, ["plugin", "recordedDigest"], "PluginChangedDetails");
+    this.typedDetails = detailsOf<PluginChangedDetails>(fields.details, ["plugin", "recordedDigest"], PluginChangedError.detailsWire);
   }
 }
 
@@ -1848,9 +1992,13 @@ export class PluginIndexStaleError extends RefusedError<"plugin_index_stale"> {
    */
   readonly typedDetails: Readonly<PluginIndexStaleDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginIndexStaleDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PluginIndexStaleError", code: "plugin_index_stale", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<PluginIndexStaleDetails>(fields.details, ["reason"], "PluginIndexStaleDetails");
+    this.typedDetails = detailsOf<PluginIndexStaleDetails>(fields.details, ["reason"], PluginIndexStaleError.detailsWire);
   }
 }
 
@@ -2005,9 +2153,13 @@ export class PluginSignerChangedError extends RefusedError<"plugin_signer_change
    */
   readonly typedDetails: Readonly<PluginSignerChangedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginSignerChangedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "PluginSignerChangedError", code: "plugin_signer_changed", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<PluginSignerChangedDetails>(fields.details, ["name", "previousSigner", "foundSigner", "digest"], "PluginSignerChangedDetails");
+    this.typedDetails = detailsOf<PluginSignerChangedDetails>(fields.details, ["name", "previousSigner", "foundSigner", "digest"], PluginSignerChangedError.detailsWire);
   }
 }
 
@@ -2064,9 +2216,13 @@ export class ProtocolVersionUnsupportedError extends UnavailableError<"protocol_
    */
   readonly typedDetails: Readonly<ProtocolVersionUnsupportedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ProtocolVersionUnsupportedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ProtocolVersionUnsupportedError", code: "protocol_version_unsupported", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<ProtocolVersionUnsupportedDetails>(fields.details, ["engineProtocolVersion", "clientProtocolVersion"], "ProtocolVersionUnsupportedDetails");
+    this.typedDetails = detailsOf<ProtocolVersionUnsupportedDetails>(fields.details, ["engineProtocolVersion", "clientProtocolVersion"], ProtocolVersionUnsupportedError.detailsWire);
   }
 }
 
@@ -2096,9 +2252,13 @@ export class ProxyHandlerFailedError extends ProgramError<"proxy_handler_failed"
    */
   readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ProxyHandlerFailedError", code: "proxy_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PluginHandlerFailedDetails>(fields.details, ["handler"], "PluginHandlerFailedDetails");
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], ProxyHandlerFailedError.detailsWire);
   }
 }
 
@@ -2210,9 +2370,13 @@ export class ResourcesExhaustedError extends UnavailableError<"resources_exhaust
    */
   readonly typedDetails: Readonly<ResourcesExhaustedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ResourcesExhaustedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ResourcesExhaustedError", code: "resources_exhausted", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<ResourcesExhaustedDetails>(fields.details, ["resource"], "ResourcesExhaustedDetails");
+    this.typedDetails = detailsOf<ResourcesExhaustedDetails>(fields.details, ["resource"], ResourcesExhaustedError.detailsWire);
   }
 }
 
@@ -2283,9 +2447,13 @@ export class RouteAlreadyHandledError extends ProgramError<"route_already_handle
    */
   readonly typedDetails: Readonly<RouteAlreadyHandledDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "RouteAlreadyHandledDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "RouteAlreadyHandledError", code: "route_already_handled", group: "program", retryable: false });
-    this.typedDetails = wireDetails<RouteAlreadyHandledDetails>(fields.details, ["routeId"], "RouteAlreadyHandledDetails");
+    this.typedDetails = detailsOf<RouteAlreadyHandledDetails>(fields.details, ["routeId"], RouteAlreadyHandledError.detailsWire);
   }
 }
 
@@ -2395,9 +2563,13 @@ export class RunKeyMismatchError extends UnavailableError<"run_key_mismatch"> {
    */
   readonly typedDetails: Readonly<RunKeyMismatchDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "RunKeyMismatchDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "RunKeyMismatchError", code: "run_key_mismatch", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<RunKeyMismatchDetails>(fields.details, ["setting", "reference", "wrappedBy"], "RunKeyMismatchDetails");
+    this.typedDetails = detailsOf<RunKeyMismatchDetails>(fields.details, ["setting", "reference", "wrappedBy"], RunKeyMismatchError.detailsWire);
   }
 }
 
@@ -2566,9 +2738,13 @@ export class ScheduleCapExceededError extends RefusedError<"schedule_cap_exceede
    */
   readonly typedDetails: Readonly<ScheduleCapExceededDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ScheduleCapExceededDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ScheduleCapExceededError", code: "schedule_cap_exceeded", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<ScheduleCapExceededDetails>(fields.details, ["cap", "policy"], "ScheduleCapExceededDetails");
+    this.typedDetails = detailsOf<ScheduleCapExceededDetails>(fields.details, ["cap", "policy"], ScheduleCapExceededError.detailsWire);
   }
 }
 
@@ -2582,9 +2758,13 @@ export class ScheduleExistsError extends ProgramError<"schedule_exists"> {
    */
   readonly typedDetails: Readonly<ScheduleExistsDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ScheduleExistsDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ScheduleExistsError", code: "schedule_exists", group: "program", retryable: false });
-    this.typedDetails = wireDetails<ScheduleExistsDetails>(fields.details, ["scheduleId"], "ScheduleExistsDetails");
+    this.typedDetails = detailsOf<ScheduleExistsDetails>(fields.details, ["scheduleId"], ScheduleExistsError.detailsWire);
   }
 }
 
@@ -2598,9 +2778,13 @@ export class ScheduleNotFoundError extends ProgramError<"schedule_not_found"> {
    */
   readonly typedDetails: Readonly<ScheduleNotFoundDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "ScheduleNotFoundDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "ScheduleNotFoundError", code: "schedule_not_found", group: "program", retryable: false });
-    this.typedDetails = wireDetails<ScheduleNotFoundDetails>(fields.details, ["scheduleId"], "ScheduleNotFoundDetails");
+    this.typedDetails = detailsOf<ScheduleNotFoundDetails>(fields.details, ["scheduleId"], ScheduleNotFoundError.detailsWire);
   }
 }
 
@@ -2630,9 +2814,13 @@ export class SchemaValidatorFailedError extends ProgramError<"schema_validator_f
    */
   readonly typedDetails: Readonly<SchemaValidatorFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "SchemaValidatorFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SchemaValidatorFailedError", code: "schema_validator_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<SchemaValidatorFailedDetails>(fields.details, ["exceptionType", "exceptionMessage"], "SchemaValidatorFailedDetails");
+    this.typedDetails = detailsOf<SchemaValidatorFailedDetails>(fields.details, ["exceptionType", "exceptionMessage"], SchemaValidatorFailedError.detailsWire);
   }
 }
 
@@ -2646,9 +2834,13 @@ export class SearchHandlerFailedError extends ProgramError<"search_handler_faile
    */
   readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SearchHandlerFailedError", code: "search_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PluginHandlerFailedDetails>(fields.details, ["handler"], "PluginHandlerFailedDetails");
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], SearchHandlerFailedError.detailsWire);
   }
 }
 
@@ -2694,9 +2886,13 @@ export class SecretHandlerFailedError extends ProgramError<"secret_handler_faile
    */
   readonly typedDetails: Readonly<PluginHandlerFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "PluginHandlerFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SecretHandlerFailedError", code: "secret_handler_failed", group: "program", retryable: false });
-    this.typedDetails = wireDetails<PluginHandlerFailedDetails>(fields.details, ["handler"], "PluginHandlerFailedDetails");
+    this.typedDetails = detailsOf<PluginHandlerFailedDetails>(fields.details, ["handler"], SecretHandlerFailedError.detailsWire);
   }
 }
 
@@ -2838,9 +3034,13 @@ export class SessionPersistenceFailedError extends UnavailableError<"session_per
    */
   readonly typedDetails: Readonly<SessionPersistenceFailedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "SessionPersistenceFailedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SessionPersistenceFailedError", code: "session_persistence_failed", group: "unavailable", retryable: false });
-    this.typedDetails = wireDetails<SessionPersistenceFailedDetails>(fields.details, ["sessionId", "stage", "inputDispatched", "recoveryConfirmed"], "SessionPersistenceFailedDetails");
+    this.typedDetails = detailsOf<SessionPersistenceFailedDetails>(fields.details, ["sessionId", "stage", "inputDispatched", "recoveryConfirmed"], SessionPersistenceFailedError.detailsWire);
   }
 }
 
@@ -2854,9 +3054,13 @@ export class SessionReservedError extends RefusedError<"session_reserved"> {
    */
   readonly typedDetails: Readonly<SessionReservedDetails> | undefined;
 
+  static get detailsWire(): NonNullable<ErrorClass["detailsWire"]> {
+    return { path: { type: "SessionReservedDetails" }, types: collieWire.types };
+  }
+
   constructor(message: string, fields: ErrorFields = {}) {
     super(message, { ...fields, name: "SessionReservedError", code: "session_reserved", group: "refused", retryable: false });
-    this.typedDetails = wireDetails<SessionReservedDetails>(fields.details, ["sessionId"], "SessionReservedDetails");
+    this.typedDetails = detailsOf<SessionReservedDetails>(fields.details, ["sessionId"], SessionReservedError.detailsWire);
   }
 }
 

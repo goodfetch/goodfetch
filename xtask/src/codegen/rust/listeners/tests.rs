@@ -59,3 +59,29 @@ fn each_listened_event_is_named_as_the_engine_spells_it() {
         .collect();
     assert_eq!(differing, Vec::new());
 }
+
+/// The modules table guards direct sibling imports. The crate root also
+/// re-exports `events` for programs. Referring to that path in the handle
+/// definitions would restore the cycle through the public name (ADR 0126).
+#[test]
+fn handles_do_not_reach_their_event_markers_through_the_crate_root() {
+    struct Check;
+    impl<'ast> syn::visit::Visit<'ast> for Check {
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            let mut segments = path.segments.iter();
+            if let (Some(root), Some(module)) = (segments.next(), segments.next()) {
+                assert!(
+                    root.ident != "crate" || module.ident != "events",
+                    "the event module implements the listener on the handle"
+                );
+            }
+            syn::visit::visit_path(self, path);
+        }
+    }
+
+    let handles = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/goodfetch-collie-client/src/generated/handles.rs"
+    ));
+    syn::visit::visit_file(&mut Check, &syn::parse_file(handles).unwrap());
+}

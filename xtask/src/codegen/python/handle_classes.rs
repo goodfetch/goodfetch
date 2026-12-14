@@ -75,16 +75,16 @@ use super::super::handles::{
 };
 use super::super::layer::{Layer, Stability};
 use super::super::naming::{pascal, snake};
-use super::super::settings_tree::SETTINGS;
+use super::super::settings_tree::{SETTINGS, scope_settings};
 use super::settings::{
     DEPRECATED_SETTINGS, SETTINGS_ON_WIRE, SETTINGS_ON_WIRE_MODULE, WARN_DEPRECATED_SETTINGS,
-    scope_settings,
 };
 use super::{CALLER_MODULE, deprecated_decorator, docstring, header, markers_import, warnings};
 
 mod answered;
 mod holders;
 mod listeners;
+pub(in crate::codegen) use listeners::listener_declaration;
 mod setting_values;
 
 use answered::{Returned, answered, returned};
@@ -660,7 +660,7 @@ fn member(
     id: &HandleId,
     mode: Mode,
     imports: &mut Imports,
-) -> Result<String> {
+) -> Result<super::super::Method> {
     let operation = member.operation;
     let (params, result) = (&operation.params.0, &operation.result.0);
     let typed = CatalogTyped {
@@ -704,6 +704,10 @@ fn member(
         imports.deprecated = true;
         text.push_str(&deprecated_decorator(deprecated));
     }
+    let declaration = format!(
+        "{asynchronous}def {}(self{}) -> {returns}",
+        member.name, signature.declared
+    );
     if !member.deprecated_forms.is_empty() {
         imports.typing.insert("overload");
         imports.deprecated = true;
@@ -723,17 +727,9 @@ fn member(
                 deprecated.declared
             );
         }
-        let _ = write!(
-            text,
-            "    @overload\n    {asynchronous}def {}(self{}) -> {returns}: ...\n\n",
-            member.name, signature.declared
-        );
+        let _ = writeln!(text, "    @overload\n    {declaration}: ...\n");
     }
-    let _ = writeln!(
-        text,
-        "    {asynchronous}def {}(self{}) -> {returns}:",
-        member.name, signature.declared
-    );
+    let _ = writeln!(text, "    {declaration}:");
     text.push_str(&docstring(
         "        ",
         &description(layer, member)?,
@@ -759,7 +755,18 @@ fn member(
         awaits,
         &sent,
     ));
-    Ok(text)
+    Ok(super::super::Method {
+        declaration,
+        source: text,
+    })
+}
+
+pub(in crate::codegen) fn member_declaration(
+    layer: &Layer,
+    held: &Member<'_>,
+    id: &HandleId,
+) -> Result<String> {
+    Ok(member(layer, held, id, ASYNC, &mut Imports::default())?.declaration)
 }
 
 /// The sentence that gives the default of `setting`, the Duration setting
@@ -841,10 +848,14 @@ fn builder(
     Ok(text)
 }
 
+pub(in crate::codegen) fn read_declaration(layer: &Layer, held: &Read<'_>) -> Result<String> {
+    Ok(read(layer, held, &mut Imports::default())?.declaration)
+}
+
 /// One read, the same in both modes since it sends nothing: a property, or
 /// a method for a yes or no (`is_`) or a conversion (`as_`), which
 /// answers the value of the answer that opened its handle (issue 2798).
-fn read(layer: &Layer, read: &Read<'_>, imports: &mut Imports) -> Result<String> {
+fn read(layer: &Layer, read: &Read<'_>, imports: &mut Imports) -> Result<super::super::Method> {
     let operation = read.operation;
     let property = layer
         .definitions
@@ -868,7 +879,8 @@ fn read(layer: &Layer, read: &Read<'_>, imports: &mut Imports) -> Result<String>
         imports.deprecated = true;
         text.push_str(&deprecated_decorator(deprecated));
     }
-    let _ = writeln!(text, "    def {}(self) -> {returns}:", read.name);
+    let signature = format!("def {}(self) -> {returns}", read.name);
+    let _ = writeln!(text, "    {signature}:");
     text.push_str(&docstring(
         "        ",
         &operation.description,
@@ -882,7 +894,10 @@ fn read(layer: &Layer, read: &Read<'_>, imports: &mut Imports) -> Result<String>
         &mut imports.markers,
     ));
     let _ = writeln!(text, "        return self._opened.{}", read.property);
-    Ok(text)
+    Ok(super::super::Method {
+        declaration: format!("{}{signature}", decorator.trim_start()),
+        source: text,
+    })
 }
 
 fn explain_member(
@@ -981,7 +996,7 @@ fn classes(
             docstring(
                 "        ",
                 &format!("Its `{name}`."),
-                sub_object_stability(sub_object),
+                sub_object.stability(),
                 None,
             ),
         );
@@ -989,7 +1004,7 @@ fn classes(
     text.push_str(&holders::members(handle, mode, imports));
     for held in &handle.members {
         text.push('\n');
-        text.push_str(&member(layer, held, &handle.id, mode, imports)?);
+        text.push_str(&member(layer, held, &handle.id, mode, imports)?.source);
     }
     if let Some(explain) = handle.explains {
         text.push('\n');
@@ -997,7 +1012,7 @@ fn classes(
     }
     for held in handle.reads() {
         text.push('\n');
-        text.push_str(&read(layer, held, imports)?);
+        text.push_str(&read(layer, held, imports)?.source);
     }
     if handle.listener.is_some() || handle.published_listener.is_some() {
         text.push('\n');
@@ -1047,29 +1062,16 @@ fn sub_object_classes(
                     "The `{}` of a `{}` (ADR 0099).",
                     sub_object.name, handle.namespace
                 ),
-                sub_object_stability(sub_object),
+                sub_object.stability(),
                 None,
             ),
         );
         for held in &sub_object.members {
             text.push('\n');
-            text.push_str(&member(layer, held, &handle.id, mode, imports)?);
+            text.push_str(&member(layer, held, &handle.id, mode, imports)?.source);
         }
     }
     Ok(text)
-}
-
-fn sub_object_stability(sub_object: &crate::codegen::handles::SubObject<'_>) -> Stability {
-    if !sub_object.members.is_empty()
-        && sub_object
-            .members
-            .iter()
-            .all(|member| member.operation.stability == Stability::Experimental)
-    {
-        Stability::Experimental
-    } else {
-        Stability::Stable
-    }
 }
 
 /// The base class for a handle, importing the locator mixin for `page` and `locator`.

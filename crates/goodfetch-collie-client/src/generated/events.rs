@@ -104,6 +104,33 @@ impl sealed::SessionEvent for Page {
     }
 }
 
+impl super::handles::Session {
+    /// Listens to one of the Session's events, armed when the call arrives: the call stays in flight, and the engine publishes that event of the Session on its event stream, lossless, which `events.subscribe` reads under its credits. Cancelling the call removes the listener; it answers when the Session closes or its Run ends.
+    ///
+    /// In Rust, the marker type of `event`, from [`crate::events`], names the event read, and the stream answered, its call already sent, hands its events in order. It reads them from the Connection's own Subscription, which the first such stream sends before its call and the last one dropped cancels; an event it has not read holds one of the Subscription's credits. Dropping the stream cancels its call without blocking and without a warning.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Its stream hands `closed` when its handle or the Connection is closed, the engine's error, and `internal` for an event that does not fit its type.
+    pub fn events<E: crate::events::SessionEvent>(&self, _event: E) -> crate::EventStream<E::Data> {
+        crate::markers::warn("session.on", true, None);
+        <E as crate::events::sealed::SessionEvent>::warn();
+        let host = self.host.clone();
+        self.host.listen_published(
+            "session.on",
+            ::goodfetch_protocol::page::session_pages::SessionOnParams {
+                session_id: self.host.id().clone(),
+                event: <E as crate::events::sealed::SessionEvent>::EVENT,
+            },
+            <E as crate::events::sealed::SessionEvent>::NAME,
+            "session_id",
+            move |data| <E as crate::events::sealed::SessionEvent>::build(&host, data),
+        )
+    }
+}
+
 /// An event a handle's `events` reads by its marker, such as
 /// [`Console`]; only this module's markers implement it.
 ///
@@ -478,5 +505,28 @@ impl sealed::PageEvent for Popup {
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::session_pages::PagePopup> {
         host.listen("page.on", params, Self::NAME)
+    }
+}
+
+impl super::handles::Page {
+    /// Listens to one of the page's events, armed when the call arrives: the call stays in flight, and the engine sends that event of the page on the call itself, in `$/events` batches naming it, never more than the credits granted it with `$/credit`, its positions counting the call's own events from 1. Only the Connection that armed it gets them, never the engine's shared event stream. Lossless: past 1,024 events unsent, as when its Client grants too few credits, the call raises `page_events_lost` once it sent those. Cancelling the call, as closing its `Subscription` does, removes the listener; it answers when the page closes or its Run ends, once it sent the events it holds. The page's console and uncaught exceptions, its out-of-process frames' included, are read only while a call listens to `console` or `page_error`.
+    ///
+    /// In Rust, the marker type of `event`, from [`crate::events`], names the event read, and the stream answered, already sent, hands its events in order; dropping the stream cancels the call without blocking and without a warning. An event that opens a value hands that value, whose own `events` hand the events of its own the same call carries, in order, its close last; dropping that stream passes over them, and the call goes on.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Its stream hands `closed` when its handle or the Connection is closed, the engine's error, such as `page_events_lost`, and `internal` for an event that does not fit its type.
+    pub fn events<E: crate::events::PageEvent>(&self, _event: E) -> crate::EventStream<E::Data> {
+        crate::markers::warn("page.on", true, None);
+        <E as crate::events::sealed::PageEvent>::warn();
+        <E as crate::events::sealed::PageEvent>::listen(
+            &self.host,
+            ::goodfetch_protocol::page::events::PageOnParams {
+                page_id: self.host.id().clone(),
+                event: <E as crate::events::sealed::PageEvent>::EVENT,
+            },
+        )
     }
 }

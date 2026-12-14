@@ -34,6 +34,7 @@ mod errors;
 mod holders;
 mod intersections;
 mod listeners;
+pub(super) use listeners::listener_declaration;
 mod markers;
 mod mcp_tools;
 mod operation;
@@ -351,16 +352,10 @@ fn connection(layer: &Layer) -> String {
 fn operations(layer: &Layer) -> String {
     let product = layer.product.name();
     let types: BTreeSet<String> = layer
-        .operations
-        .iter()
+        .operations()
         .flat_map(|operation| [operation.params.0.clone(), operation.result.0.clone()])
         .collect();
-    // A read sends nothing, so it has no method of the class (issue 2798).
-    let sending: Vec<_> = layer
-        .operations
-        .iter()
-        .filter(|operation| operation.sends())
-        .collect();
+    let sending: Vec<_> = layer.sending_operations().collect();
     // A run layer taken as raw JSON is checked for deprecated keys as a
     // typed member's settings are (ADR 0099).
     let raw_settings_import = if sending
@@ -412,7 +407,7 @@ fn operations(layer: &Layer) -> String {
         text,
         "\n/** The params and result of each of {product}'s operations. */\nexport interface {product}OperationTypes {{\n"
     );
-    for operation in &layer.operations {
+    for operation in layer.operations() {
         text.push_str(&doc(
             "  ",
             &operation.description,
@@ -444,12 +439,10 @@ fn operations(layer: &Layer) -> String {
 /// The registry of each operation's stability and deprecation markers.
 fn operation_markers(text: &mut String, layer: &Layer, product: &str) {
     let has_stable = layer
-        .operations
-        .iter()
+        .operations()
         .any(|op| op.stability == Stability::Stable && op.deprecated.is_none());
     let has_experimental = layer
-        .operations
-        .iter()
+        .operations()
         .any(|op| op.stability == Stability::Experimental && op.deprecated.is_none());
     if has_stable {
         text.push_str(
@@ -469,7 +462,7 @@ fn operation_markers(text: &mut String, layer: &Layer, product: &str) {
         "/** The registry of {product}'s operations, with their markers, which a hand-written member serving one warns of through `warnEntry` (ADR 0099). */\nexport const {}Operations: Readonly<Record<keyof {product}OperationTypes, EntryMarkers>> = {{\n",
         product.to_lowercase()
     );
-    for operation in &layer.operations {
+    for operation in layer.operations() {
         let markers = if operation.deprecated.is_some() {
             entry_markers(operation.stability, operation.deprecated.as_ref())
         } else if operation.stability == Stability::Experimental {
@@ -496,7 +489,7 @@ fn operation_names(text: &mut String, layer: &Layer, product: &str) {
         text,
         "/** The name of each of {product}'s operations in TypeScript form, which the runtime's own errors head a call with (ADR 0079's note of 2026-11-19). */\nexport const {lower}OperationNames: Readonly<Record<keyof {product}OperationTypes, string>> = {{\n",
     );
-    for operation in &layer.operations {
+    for operation in layer.operations() {
         let _ = writeln!(
             text,
             "  {:?}: {:?},",
@@ -519,13 +512,8 @@ fn operation_classes(text: &mut String, layer: &Layer, product: &str) {
         "/** The class of each of {product}'s operations (ADR 0011): after a reconnect, a call in flight is sent again only when it is a read or an idempotent write (ADR 0079). */\nexport const {}OperationClasses: Readonly<Record<keyof {product}OperationTypes, \"read\" | \"idempotent_write\" | \"effect\">> = {{\n",
         product.to_lowercase()
     );
-    for operation in &layer.operations {
-        let _ = writeln!(
-            text,
-            "  {:?}: {:?},",
-            operation.name,
-            operation.class.as_str()
-        );
+    for (name, class) in layer.operation_classes() {
+        let _ = writeln!(text, "  {:?}: {:?},", name, class.as_str());
     }
     text.push_str("};\n\n");
 }
@@ -802,11 +790,11 @@ fn overloads(
 }
 
 /// One member, a method of the class that holds `host`.
-fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
+pub(super) fn member(member: &Member<'_>, id: &HandleId) -> Result<super::Method> {
     let operation = member.operation;
     let (params, result) = (&operation.params.0, &operation.result.0);
     let typed = member.typed_by.as_ref();
-    let settings_type = settings::scope_settings(member)?;
+    let settings_type = super::settings_tree::scope_settings(member)?;
     let signature_of = |overload: Overload<'_>| {
         signature(
             &member.parameters,
@@ -890,12 +878,13 @@ fn member(member: &Member<'_>, id: &HandleId) -> Result<String> {
             ),
         ),
     };
-    let mut text = overloads(member, &name, &generics, &returns, signature_of);
-    let _ = write!(
-        text,
-        "  async {name}{generics}({declared}): {returns} {{\n{warn}{body}  }}\n"
-    );
-    Ok(text)
+    let mut source = overloads(member, &name, &generics, &returns, signature_of);
+    let declaration = format!("async {name}{generics}({declared}): {returns}");
+    let _ = write!(source, "  {declaration} {{\n{warn}{body}  }}\n");
+    Ok(super::Method {
+        declaration,
+        source,
+    })
 }
 
 /// The handles module's header and imports: the field values' types only
@@ -1012,6 +1001,11 @@ fn explain_member(operation: &super::layer::Operation, id: &handles::HandleId) -
     )
 }
 
+pub(super) fn read_declaration(read: &handles::Read<'_>, opened: &str) -> String {
+    let property = camel(&read.property);
+    format!("{}(): types.{opened}[{property:?}]", camel(read.name))
+}
+
 /// `read`, a sync method that answers its value of the answer that opened
 /// its handle, `opened`, which the handle holds: it sends nothing (issue
 /// 2798).
@@ -1019,14 +1013,14 @@ fn read_member(read: &handles::Read<'_>, opened: &str) -> String {
     let operation = read.operation;
     let property = camel(&read.property);
     format!(
-        "{}  {}(): types.{opened}[{property:?}] {{\n{}    return this.#opened.{property};\n  }}\n",
+        "{}  {} {{\n{}    return this.#opened.{property};\n  }}\n",
         doc(
             "  ",
             &operation.description,
             operation.stability,
             operation.deprecated.as_ref(),
         ),
-        camel(read.name),
+        read_declaration(read, opened),
         warnings(operation)
     )
 }
@@ -1037,7 +1031,7 @@ fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<St
     let mut text = String::new();
     for sub_object in &handle.sub_objects {
         let sub_class = format!("{class}{}", pascal(sub_object.name));
-        let stability = sub_object_stability(sub_object);
+        let stability = sub_object.stability();
         let summary = format!(
             "The `{}` of a `{class}` (ADR 0099).",
             camel(sub_object.name)
@@ -1050,25 +1044,11 @@ fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<St
         );
         for held in &sub_object.members {
             text.push('\n');
-            text.push_str(&member(held, &handle.id)?);
+            text.push_str(&member(held, &handle.id)?.source);
         }
         text.push_str("}\n");
     }
     Ok(text)
-}
-
-/// A sub-object is Experimental when every operation it groups is Experimental.
-fn sub_object_stability(sub_object: &handles::SubObject<'_>) -> Stability {
-    if !sub_object.members.is_empty()
-        && sub_object
-            .members
-            .iter()
-            .all(|member| member.operation.stability == Stability::Experimental)
-    {
-        Stability::Experimental
-    } else {
-        Stability::Stable
-    }
 }
 
 /// What [`mark_experimental_helpers`] does to `json-schema-to-typescript`'s
@@ -1285,7 +1265,7 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
             text.push_str(&doc(
                 "  ",
                 &format!("Its `{name}`."),
-                sub_object_stability(sub_object),
+                sub_object.stability(),
                 None,
             ));
             let _ = writeln!(
@@ -1320,7 +1300,7 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         text.push_str(&holders::members(handle, &operation_types));
         for held in &handle.members {
             text.push('\n');
-            text.push_str(&member(held, &handle.id)?);
+            text.push_str(&member(held, &handle.id)?.source);
         }
         if let Some(explain) = handle.explains {
             text.push('\n');

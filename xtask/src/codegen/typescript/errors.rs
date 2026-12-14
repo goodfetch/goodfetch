@@ -150,12 +150,6 @@ pub(super) fn errors(layer: &Layer) -> Result<String> {
             );
         }
     }
-    if let Some(table) = wire_table {
-        let _ = write!(
-            text,
-            "\nfunction wireDetails<Details extends object>(\n  details: Readonly<Record<string, unknown>> | undefined,\n  required: readonly (keyof Details & string)[],\n  type: string,\n): Readonly<Details> | undefined {{\n  return detailsOf<Details>(details, required, {{ path: {{ type }}, types: {table}.types }});\n}}\n"
-        );
-    }
     let mut registry = Vec::new();
     let mut group_codes = Vec::new();
     // Each code's class with its code as a literal, which `code` narrows
@@ -266,10 +260,14 @@ fn error_class(
             field,
             "{TYPED_DETAILS_DOC}  readonly typedDetails: Readonly<{name}> | undefined;\n\n"
         );
-        if typed.through.is_some() {
+        if let Some(table) = &typed.through {
+            let _ = write!(
+                field,
+                "  static get detailsWire(): NonNullable<ErrorClass[\"detailsWire\"]> {{\n    return {{ path: {{ type: {name:?} }}, types: {table}.types }};\n  }}\n\n"
+            );
             let _ = write!(
                 set,
-                "\n    this.typedDetails = wireDetails<{name}>(fields.details, [{}], {name:?});",
+                "\n    this.typedDetails = detailsOf<{name}>(fields.details, [{}], {class}.detailsWire);",
                 required.join(", ")
             );
         } else {

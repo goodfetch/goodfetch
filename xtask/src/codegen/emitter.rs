@@ -21,7 +21,7 @@ pub(super) struct Emitted {
 }
 
 /// The workspace this `xtask` was built from.
-const BUILT_FROM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+pub(super) const BUILT_FROM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 
 pub(super) fn emit(cargo: &OsStr, root: &Path) -> Result<Emitted> {
     if built_from(root) {

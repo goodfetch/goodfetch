@@ -1,9 +1,8 @@
-//! The members the generators write on Collie's handles, for `xtask
-//! sdk-manifests` (ADR 0099): read from the committed bundle and Collie's
-//! projection by the same rules each generator applies, so a manifest line
-//! is checked against the generators rather than a copy of their rules.
+//! Handle members for the SDK manifests and reference pages (ADR 0099).
+//! The manifest check reads the committed bundle and projection. The docs
+//! renderer uses the linked catalog and the generators' own declarations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
@@ -11,11 +10,88 @@ use goodfetch_protocol::catalog::Product;
 use serde_json::Value;
 
 use super::{
-    PROTOCOL_GENERATED, handles,
+    PROTOCOL_GENERATED, emit, emitter, handles,
     layer::{Layer, input_name},
-    naming,
+    naming, projection, python, rust, typescript,
 };
 use crate::tree;
+
+/// Members of async handles as the generators declare them. A sub-object is
+/// the receiver of its methods. Both Products use Collie's handles.
+#[derive(Clone)]
+pub(crate) struct SdkSignatures {
+    pub(crate) typescript: String,
+    pub(crate) python: String,
+    pub(crate) rust: String,
+}
+
+pub(crate) fn sdk_signatures(root: &Path) -> Result<BTreeMap<String, SdkSignatures>> {
+    let emitted = emit::emit();
+    let collie = projection::project(&emitted.catalog, &emitted.bundle, Product::Collie)?;
+    let layer = Layer::new(&emitted.bundle, &collie, &Value::Null, Product::Collie, "")?;
+    let handles = handles::handles(&layer)?;
+    // Docs-only trees have no protocol source. Use the same crate as
+    // the linked catalog in that case, without spawning a child build.
+    let protocol_root = if root.join("crates/goodfetch-protocol/src/lib.rs").is_file() {
+        root
+    } else {
+        Path::new(emitter::BUILT_FROM)
+    };
+    let mut declarations = rust::declarations(protocol_root, &layer, &handles)?;
+    let mut signatures = BTreeMap::new();
+    let mut record = |name: &str, receiver: &str, ts: String, py: String| -> Result<()> {
+        let rs = declarations
+            .remove(name)
+            .with_context(|| format!("no Rust declaration of {name}"))?;
+        signatures.insert(
+            name.to_owned(),
+            SdkSignatures {
+                typescript: format!("// {receiver}\n{ts}"),
+                python: format!("# Async{receiver}\n{py}"),
+                rust: format!("// {receiver}\n{rs}"),
+            },
+        );
+        Ok(())
+    };
+    for handle in handles {
+        let class = naming::pascal(handle.namespace);
+        let receivers = std::iter::once((class.clone(), &handle.members)).chain(
+            handle
+                .sub_objects
+                .iter()
+                .map(|sub| (format!("{class}{}", naming::pascal(sub.name)), &sub.members)),
+        );
+        for (receiver, members) in receivers {
+            for member in members {
+                record(
+                    &member.operation.name,
+                    &receiver,
+                    typescript::member(member, &handle.id)?.declaration,
+                    python::member_declaration(&layer, member, &handle.id)?,
+                )?;
+            }
+        }
+        if let Some(reads) = &handle.reads {
+            for read in &reads.members {
+                record(
+                    &read.operation.name,
+                    &class,
+                    typescript::read_declaration(read, &reads.opened),
+                    python::read_declaration(&layer, read)?,
+                )?;
+            }
+        }
+        for listener in handle.listener.iter().chain(&handle.published_listener) {
+            record(
+                &listener.operation.name,
+                &class,
+                typescript::listener_declaration(&class),
+                python::listener_declaration(&layer, listener)?,
+            )?;
+        }
+    }
+    Ok(signatures)
+}
 
 /// A member a generator writes on a handle.
 pub(crate) struct HandleMember {

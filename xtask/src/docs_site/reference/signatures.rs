@@ -32,7 +32,7 @@ pub(super) struct SchemaField {
     pub(super) description: String,
 }
 
-/// Whether `op` has generated SDK methods (TypeScript, Python, Rust).
+/// Whether an SDK may offer `op`. A handle still needs its own declaration.
 pub(super) fn is_sdk_eligible(op: &Operation) -> bool {
     op.reach != Reach::PersonOnly
 }
@@ -484,10 +484,6 @@ impl OpBinding {
     fn method(&self, form: Form) -> String {
         naming::parameter(form, &self.member)
     }
-
-    fn handle_pascal(&self) -> String {
-        naming::pascal(&self.namespace)
-    }
 }
 
 fn unwrapped_result(op: &Operation, result: &SchemaSummary, lang: TypeLang) -> String {
@@ -564,24 +560,14 @@ pub(super) fn format_ts_signature(
     let receiver = binding.receiver(Form::Typescript);
     let header = format!("// {receiver}");
 
-    if op.kind == OperationKind::Event {
-        let events = format!("{}Events", binding.handle_pascal());
-        return format!(
-            "{header}\non<Name extends keyof {events}>(event: Name, listener: Listener<{events}[Name]>): Subscription"
-        );
-    }
-
     let method = binding.method(Form::Typescript);
     let ret = unwrapped_result(op, result, TypeLang::TypeScript);
-    let (async_kw, ret_type) = match op.kind {
-        OperationKind::Read => ("", ret),
-        OperationKind::Sequence | OperationKind::Followed => ("", format!("AsyncIterable<{ret}>")),
-        OperationKind::RoundTrip
-        | OperationKind::Query
-        | OperationKind::Opener
-        | OperationKind::Waiter
-        | OperationKind::Event => ("async ", format!("Promise<{ret}>")),
-    };
+    let (async_kw, ret_type) =
+        if matches!(op.kind, OperationKind::Sequence | OperationKind::Followed) {
+            ("", format!("AsyncIterable<{ret}>"))
+        } else {
+            ("async ", format!("Promise<{ret}>"))
+        };
 
     if params.is_empty {
         return format!("{header}\n{async_kw}{method}(): {ret_type}");
@@ -637,24 +623,13 @@ pub(super) fn format_py_signature(
     let receiver = binding.receiver(Form::Python);
     let header = format!("# {receiver}");
 
-    if op.kind == OperationKind::Event {
-        return format!(
-            "{header}\ndef on(self, event: str, listener: AsyncListener[Any]) -> Subscription"
-        );
-    }
-
     let method = binding.method(Form::Python);
     let ret = unwrapped_result(op, result, TypeLang::Python);
-    let (def_kw, ret_type) = match op.kind {
-        OperationKind::Read => ("def", ret),
-        OperationKind::Sequence | OperationKind::Followed => {
-            ("def", format!("AsyncIterator[{ret}]"))
-        }
-        OperationKind::RoundTrip
-        | OperationKind::Query
-        | OperationKind::Opener
-        | OperationKind::Waiter
-        | OperationKind::Event => ("async def", ret),
+    let (def_kw, ret_type) = if matches!(op.kind, OperationKind::Sequence | OperationKind::Followed)
+    {
+        ("def", format!("AsyncIterator[{ret}]"))
+    } else {
+        ("async def", ret)
     };
 
     if params.is_empty {
@@ -701,22 +676,12 @@ pub(super) fn format_rust_signature(
     let receiver = binding.receiver(Form::Rust);
     let header = format!("// {receiver}");
 
-    if op.kind == OperationKind::Event {
-        return format!(
-            "{header}\npub fn events<E: Event>(&self, event: E) -> EventStream<E::Payload>"
-        );
-    }
-
     let method = binding.method(Form::Rust);
     let inner_type = unwrapped_result(op, result, TypeLang::Rust);
     let return_type = match op.kind {
-        OperationKind::Read => inner_type,
         OperationKind::Sequence | OperationKind::Followed => format!("EventStream<{inner_type}>"),
         OperationKind::Query => format!("Query<Answer<{inner_type}>, {}>", params.type_name),
-        OperationKind::RoundTrip
-        | OperationKind::Opener
-        | OperationKind::Waiter
-        | OperationKind::Event => format!("Call<Answer<{inner_type}>, {}>", params.type_name),
+        _ => format!("Call<Answer<{inner_type}>, {}>", params.type_name),
     };
 
     let (positional, options) = sdk_params(&binding, params);

@@ -91,8 +91,17 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::{daemon, naming};
 pub(crate) use inputs::{is_input, matching_stdin};
 use layer::Layer;
-pub(crate) use members::{HandleMember, handle_entries, handle_members};
+pub(crate) use members::{
+    HandleMember, SdkSignatures, handle_entries, handle_members, sdk_signatures,
+};
 pub(crate) use naming::{camel, pascal, rust_snake, rust_type, snake};
+
+/// A generated method and the public declaration shown in the API reference.
+/// Python properties and listener overloads retain their decorators.
+struct Method {
+    declaration: String,
+    source: String,
+}
 
 /// The paragraph a Rust or Python member's doc ends with when it serves an
 /// Experimental entry (ADR 0030); TypeScript's carries `@experimental`.

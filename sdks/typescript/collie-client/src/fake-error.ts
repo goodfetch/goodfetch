@@ -2,12 +2,7 @@
 // with its group, retryable flag and typed details for a program's own unit
 // tests, with no engine.
 import { isRecord } from "./framing.ts";
-import {
-  detailsWireOf,
-  type ErrorClass,
-  type ErrorFields,
-  type GoodfetchError,
-} from "./goodfetch-error.ts";
+import type { ErrorClass, ErrorFields, GoodfetchError } from "./goodfetch-error.ts";
 import { toWireJson } from "./wire.ts";
 
 /** The typed details property of error class `E`, or a plain object when it has none. */
@@ -51,7 +46,7 @@ function detailsRecordToWire(
   ErrorCtor: ErrorClass,
   details: object,
 ): Readonly<Record<string, unknown>> {
-  const wire = detailsWireOf(ErrorCtor);
+  const wire = ErrorCtor.detailsWire;
   if (wire === undefined) {
     return copyDefined(details);
   }

@@ -213,8 +213,9 @@ fn render(environment: &Environment) -> Result<ExitCode> {
     if !findings.is_empty() {
         return Ok(check::report(&findings));
     }
-    let collie_ref = reference::generate(Product::Collie);
-    let foxhound_ref = reference::generate(Product::Foxhound);
+    let signatures = crate::codegen::sdk_signatures(root)?;
+    let collie_ref = reference::generate(Product::Collie, &signatures);
+    let foxhound_ref = reference::generate(Product::Foxhound, &signatures);
     files.extend(collie_ref.files);
     files.extend(foxhound_ref.files);
     let target = root.join(OUTPUT);

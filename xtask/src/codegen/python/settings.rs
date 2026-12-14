@@ -20,13 +20,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use goodfetch_protocol::catalog::{SettingScope, ValueKind};
+use goodfetch_protocol::catalog::ValueKind;
 use serde_json::{Map, Value};
 
-use super::super::handles::Member;
 use super::super::layer::{Setting, Stability};
 use super::super::naming::{pascal, snake};
-use super::super::settings_tree::{Node, opened_scope, tree};
+use super::super::settings_tree::{
+    COLLIE_SCOPES, FOXHOUND_SCOPES, Node, ScopeType, is_link_pattern_schema, tree,
+};
 use super::{docstring, docstring_header};
 
 /// The hand-written function that sends a scope's settings as the wire
@@ -50,69 +51,6 @@ pub(super) const WARN_DEPRECATED_SETTINGS: &str = "warn_deprecated_settings";
 pub(super) fn raw_settings_check() -> String {
     format!("        {WARN_DEPRECATED_SETTINGS}(params.settings, {DEPRECATED_SETTINGS})\n")
 }
-
-/// A scope's settings type: the scope, its type's name, the prefix of its
-/// areas' classes and its docstring's summary.
-struct ScopeType {
-    scope: SettingScope,
-    name: &'static str,
-    areas: &'static str,
-    doc: &'static str,
-}
-
-/// The scopes a Collie program's code opens with its own `settings`,
-/// outermost first, which Collie's client package types.
-const COLLIE_SCOPES: [ScopeType; 4] = [
-    ScopeType {
-        scope: SettingScope::Connection,
-        name: "Settings",
-        areas: "Connection",
-        doc: "The settings of a Connection, which every Run it starts inherits (ADR 0083).",
-    },
-    ScopeType {
-        scope: SettingScope::Run,
-        name: "RunSettings",
-        areas: "Run",
-        doc: "The settings starting a Run takes, which its Sessions and pages inherit (ADR 0083).",
-    },
-    ScopeType {
-        scope: SettingScope::Session,
-        name: "SessionSettings",
-        areas: "Session",
-        doc: "The settings opening a Session takes, over its Run's, which its pages inherit (ADR 0083).",
-    },
-    ScopeType {
-        scope: SettingScope::Page,
-        name: "PageSettings",
-        areas: "Page",
-        doc: "The settings opening a page takes, over its Session's and its Run's (ADR 0083).",
-    },
-];
-
-/// The scopes a Foxhound program's code opens with its own `settings`,
-/// outermost first, which Foxhound's package types: its Connection's and
-/// its crawl's Run's, Collie's and Foxhound's keys, and each Label's (ADR
-/// 0093).
-const FOXHOUND_SCOPES: [ScopeType; 3] = [
-    ScopeType {
-        scope: SettingScope::Connection,
-        name: "FoxhoundSettings",
-        areas: "Connection",
-        doc: "The settings of a Foxhound Connection, Collie's and Foxhound's, which every Run it starts inherits (ADR 0083).",
-    },
-    ScopeType {
-        scope: SettingScope::Run,
-        name: "CrawlSettings",
-        areas: "Run",
-        doc: "The settings starting a crawl takes, Collie's and Foxhound's, which its Labels and requests inherit (ADRs 0083 and 0093).",
-    },
-    ScopeType {
-        scope: SettingScope::Label,
-        name: "LabelSettings",
-        areas: "Label",
-        doc: "The settings a crawl's Label takes, over its Run's, which its requests inherit (ADR 0093); a Label is refused every other key.",
-    },
-];
 
 /// What each scope's type says of the three states.
 const THREE_STATES: &str = "A key left out inherits, `None` clears a setting that can be cleared,\nand a value sets it; durations are `timedelta`s (ADR 0083).";
@@ -264,21 +202,6 @@ fn class_name(scope: &ScopeType, path: &str) -> String {
     } else {
         format!("{}{}Settings", scope.areas, pascal(path))
     }
-}
-
-/// The type name of the settings `opened`'s option takes.
-fn scope_type(opened: &str) -> Result<&'static str> {
-    COLLIE_SCOPES
-        .iter()
-        .find(|scope| scope.scope.as_str() == opened)
-        .map(|scope| scope.name)
-        .with_context(|| format!("`{opened}` opens no scope that takes settings"))
-}
-
-/// The settings type of the scope `member` opens, when it takes `settings`;
-/// an error when the scope it opens takes none.
-pub(super) fn scope_settings(member: &Member<'_>) -> Result<Option<&'static str>> {
-    opened_scope(member).map(scope_type).transpose()
 }
 
 /// The classes of the settings module that `setting`'s value is one of,
@@ -643,18 +566,6 @@ fn literal(value: &Value) -> Arm {
         Value::Bool(false) => Arm::Literal("False".to_owned()),
         other => Arm::Literal(other.to_string()),
     }
-}
-
-/// Whether `schema` is the JSON Schema of a `LinkPattern` or `KeptResponseUrl`
-/// (a glob string or a tagged `UrlMatcher`), which Python callers may also
-/// pass as a `re.Pattern[str]` translated to the engine's syntax (ADRs 0081
-/// and 0120).
-fn is_link_pattern_schema(schema: &Value) -> bool {
-    let link = (goodfetch_protocol::foxhound::frontier::LINK_PATTERN_SHAPE.schema)();
-    let kept = (goodfetch_protocol::foxhound::fetch::KEPT_RESPONSE_URL_SHAPE.schema)();
-    let same_any_of =
-        |other: &Value| schema.get("anyOf").is_some() && schema.get("anyOf") == other.get("anyOf");
-    same_any_of(&link) || same_any_of(&kept)
 }
 
 #[cfg(test)]

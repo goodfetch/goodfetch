@@ -10,7 +10,7 @@
 //!   (`clap-markdown`);
 //! - `<product>/reference/operations/<slug>.mdx`: one page per Operation carried
 //!   by that Product, with `<Tabs>` / `<TabItem>` for eligible surfaces only,
-//!   real schema-derived signatures, parameter tables, and "Added in" /
+//!   generated handle signatures, parameter tables, and "Added in" /
 //!   "Deprecated in" badges;
 //! - `<product>/reference/settings/<slug>.md`: one page per Setting honoured by
 //!   that Product (Foxhound-only settings appear only in Foxhound's section),
@@ -25,14 +25,15 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use goodfetch_protocol::catalog::{
-    Authority, Instrument, Metric, Operation, Product as ProtocolProduct, Setting, Stability,
-    ValueKind,
+    Authority, Instrument, Metric, Operation, OperationKind, Product as ProtocolProduct, Setting,
+    Stability, ValueKind,
 };
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::entries::MODULES;
 use goodfetch_protocol::naming;
 use serde_json::{Value, json};
 
+use crate::codegen::SdkSignatures;
 use crate::products::Product;
 
 use self::signatures::{
@@ -51,7 +52,10 @@ pub(crate) struct ProductReference {
 
 /// Generates all reference pages, native API reference pages, and sidebar
 /// entries for `product`.
-pub(crate) fn generate(product: Product) -> ProductReference {
+pub(crate) fn generate(
+    product: Product,
+    generated: &BTreeMap<String, SdkSignatures>,
+) -> ProductReference {
     let key = product.key();
     let mut operations: BTreeMap<String, (ProtocolProduct, &'static Operation)> = BTreeMap::new();
     let mut settings: BTreeMap<String, (ProtocolProduct, &'static Setting)> = BTreeMap::new();
@@ -73,6 +77,17 @@ pub(crate) fn generate(product: Product) -> ProductReference {
         }
     }
 
+    let sdk = operations
+        .values()
+        .filter(|(_, op)| is_sdk_eligible(op))
+        .filter_map(|(_, op)| {
+            let signature = generated
+                .get(op.name)
+                .cloned()
+                .or_else(|| other_signatures(op))?;
+            Some((op.name, signature))
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut files = Vec::with_capacity(4 + operations.len() + settings.len() + metrics.len());
     files.push((
         format!("{key}/reference/index.md"),
@@ -80,11 +95,11 @@ pub(crate) fn generate(product: Product) -> ProductReference {
     ));
     files.push((
         format!("{key}/api/typescript/index.md"),
-        render_ts_api(product, &operations),
+        render_ts_api(product, &sdk),
     ));
     files.push((
         format!("{key}/api/python/index.md"),
-        render_py_api(product, &operations),
+        render_py_api(product, &sdk),
     ));
     files.push((
         format!("{key}/api/cli/index.md"),
@@ -95,7 +110,10 @@ pub(crate) fn generate(product: Product) -> ProductReference {
     for (owner, op) in operations.values() {
         let slug = slug_of(op.name);
         let id = format!("{key}/reference/operations/{slug}");
-        files.push((format!("{id}.mdx"), render_operation(product, *owner, op)));
+        files.push((
+            format!("{id}.mdx"),
+            render_operation(product, *owner, op, sdk.get(op.name)),
+        ));
         op_ids.push(Value::String(id));
     }
 
@@ -115,7 +133,17 @@ pub(crate) fn generate(product: Product) -> ProductReference {
         metric_ids.push(Value::String(id));
     }
 
-    let sidebar = json!({
+    let sidebar = reference_sidebar(key, &op_ids, &setting_ids, &metric_ids);
+    ProductReference { files, sidebar }
+}
+
+fn reference_sidebar(
+    key: &str,
+    op_ids: &[Value],
+    setting_ids: &[Value],
+    metric_ids: &[Value],
+) -> Value {
+    json!({
         "type": "category",
         "label": "Reference",
         "link": { "type": "doc", "id": format!("{key}/reference/index") },
@@ -145,9 +173,7 @@ pub(crate) fn generate(product: Product) -> ProductReference {
                 "items": metric_ids,
             },
         ],
-    });
-
-    ProductReference { files, sidebar }
+    })
 }
 
 fn carried_by(entry_product: ProtocolProduct, section_product: Product) -> bool {
@@ -192,10 +218,23 @@ fn render_index(product: Product, ops: usize, settings: usize, metrics: usize) -
     )
 }
 
-fn render_ts_api(
-    product: Product,
-    operations: &BTreeMap<String, (ProtocolProduct, &'static Operation)>,
-) -> String {
+/// Connection operations and streams have their own surface forms.
+/// A local read or event listener needs a generated handle declaration.
+fn other_signatures(op: &Operation) -> Option<SdkSignatures> {
+    if matches!(op.kind, OperationKind::Read | OperationKind::Event) {
+        return None;
+    }
+    let base_pascal = naming::pascal(&op.name.replace('.', "_"));
+    let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
+    let result = inspect_schema(op.result, &format!("{base_pascal}Result"));
+    Some(SdkSignatures {
+        typescript: format_ts_signature(op, &params, &result),
+        python: format_py_signature(op, &params, &result),
+        rust: format_rust_signature(op, &params, &result),
+    })
+}
+
+fn render_ts_api(product: Product, signatures: &BTreeMap<&str, SdkSignatures>) -> String {
     let names = product.names();
     let mut out = String::new();
     let _ = writeln!(out, "---");
@@ -207,32 +246,18 @@ fn render_ts_api(
         "TypeDoc-aligned API reference for **`{}`** (`{}`).\n",
         names.npm, names.product_full
     );
-    for (_, op) in operations.values() {
-        if !is_sdk_eligible(op) {
-            continue;
-        }
-        let base_pascal = naming::pascal(&op.name.replace('.', "_"));
-        let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
-        let result = inspect_schema(op.result, &format!("{base_pascal}Result"));
-        let slug = slug_of(op.name);
+    for (name, signature) in signatures {
+        let slug = slug_of(name);
         let _ = writeln!(
             out,
-            "## [`{}`](../../reference/operations/{slug}.mdx)\n",
-            op.name
-        );
-        let _ = writeln!(
-            out,
-            "```text\n{}\n```\n",
-            format_ts_signature(op, &params, &result)
+            "## [`{name}`](../../reference/operations/{slug}.mdx)\n\n```text\n{}\n```\n",
+            signature.typescript
         );
     }
     out
 }
 
-fn render_py_api(
-    product: Product,
-    operations: &BTreeMap<String, (ProtocolProduct, &'static Operation)>,
-) -> String {
+fn render_py_api(product: Product, signatures: &BTreeMap<&str, SdkSignatures>) -> String {
     let names = product.names();
     let mut out = String::new();
     let _ = writeln!(out, "---");
@@ -244,23 +269,12 @@ fn render_py_api(
         "Griffe-aligned API reference for **`{}`** (package `{}`).\n",
         names.import, names.executable
     );
-    for (_, op) in operations.values() {
-        if !is_sdk_eligible(op) {
-            continue;
-        }
-        let base_pascal = naming::pascal(&op.name.replace('.', "_"));
-        let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
-        let result = inspect_schema(op.result, &format!("{base_pascal}Result"));
-        let slug = slug_of(op.name);
+    for (name, signature) in signatures {
+        let slug = slug_of(name);
         let _ = writeln!(
             out,
-            "## [`{}`](../../reference/operations/{slug}.mdx)\n",
-            op.name
-        );
-        let _ = writeln!(
-            out,
-            "```text\n{}\n```\n",
-            format_py_signature(op, &params, &result)
+            "## [`{name}`](../../reference/operations/{slug}.mdx)\n\n```text\n{}\n```\n",
+            signature.python
         );
     }
     out
@@ -343,12 +357,17 @@ fn code_table_cell(text: &str) -> String {
     }
 }
 
-fn render_operation(section: Product, owner: ProtocolProduct, op: &Operation) -> String {
+fn render_operation(
+    section: Product,
+    owner: ProtocolProduct,
+    op: &Operation,
+    sdk: Option<&SdkSignatures>,
+) -> String {
     let base_pascal = naming::pascal(&op.name.replace('.', "_"));
     let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
     let result = inspect_schema(op.result, &format!("{base_pascal}Result"));
     let field_minors = op.param_field_minors();
-    let has_tabs = is_sdk_eligible(op) || is_cli_eligible(op) || is_mcp_surface_eligible(op);
+    let has_tabs = sdk.is_some() || is_cli_eligible(op) || is_mcp_surface_eligible(op);
 
     let mut out = String::new();
     let _ = writeln!(out, "---");
@@ -376,7 +395,7 @@ fn render_operation(section: Product, owner: ProtocolProduct, op: &Operation) ->
     }
     let _ = writeln!(out, "\n{}\n", mdx_escape(op.description));
 
-    write_surface_tabs(&mut out, section, op, &params, &result, has_tabs);
+    write_surface_tabs(&mut out, section, op, &params, &result, sdk);
     write_operation_tables(&mut out, op, &params, &result, &field_minors);
 
     out
@@ -388,41 +407,31 @@ fn write_surface_tabs(
     op: &Operation,
     params: &SchemaSummary,
     result: &SchemaSummary,
-    has_tabs: bool,
+    sdk: Option<&SdkSignatures>,
 ) {
     let _ = writeln!(out, "## Surfaces\n");
-    if !has_tabs {
-        let _ = writeln!(
-            out,
-            "Offered only in the Kennel and the interactive CLI prompt; no generated SDK method, CLI command, or MCP tool.\n"
-        );
+    if sdk.is_none() && !is_cli_eligible(op) && !is_mcp_surface_eligible(op) {
+        let message = if is_sdk_eligible(op) {
+            "The SDKs do not generate a handle member for this operation."
+        } else {
+            "Only a person can answer this request. It has no generated SDK method, CLI command or MCP tool."
+        };
+        let _ = writeln!(out, "{message}\n");
         return;
     }
 
     let _ = writeln!(out, "<Tabs groupId=\"surface\">");
-    if is_sdk_eligible(op) {
+    if let Some(signature) = sdk {
         let _ = writeln!(out, "<TabItem value=\"typescript\" label=\"TypeScript\">\n");
-        let _ = writeln!(
-            out,
-            "```text\n{}\n```\n",
-            format_ts_signature(op, params, result)
-        );
+        let _ = writeln!(out, "```text\n{}\n```\n", signature.typescript);
         let _ = writeln!(out, "</TabItem>");
 
         let _ = writeln!(out, "<TabItem value=\"python\" label=\"Python\">\n");
-        let _ = writeln!(
-            out,
-            "```text\n{}\n```\n",
-            format_py_signature(op, params, result)
-        );
+        let _ = writeln!(out, "```text\n{}\n```\n", signature.python);
         let _ = writeln!(out, "</TabItem>");
 
         let _ = writeln!(out, "<TabItem value=\"rust\" label=\"Rust\">\n");
-        let _ = writeln!(
-            out,
-            "```text\n{}\n```\n",
-            format_rust_signature(op, params, result)
-        );
+        let _ = writeln!(out, "```text\n{}\n```\n", signature.rust);
         let _ = writeln!(out, "</TabItem>");
     }
 

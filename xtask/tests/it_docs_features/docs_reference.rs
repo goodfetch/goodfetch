@@ -51,6 +51,7 @@ fn docs_site_render_generates_scoped_reference_pages_for_each_product() {
     }
 
     assert_operation_reference_pages(&docs);
+    assert_handle_signatures(&docs);
 
     // Foxhound-only setting (`crawl.max_requests`) appears ONLY in Foxhound's reference,
     // with type, authority, and per-language spellings.
@@ -225,8 +226,8 @@ fn assert_operation_reference_pages(docs: &Path) {
 
     let wait_url =
         fs::read_to_string(docs.join("collie/reference/operations/page-wait-for-url.mdx")).unwrap();
-    assert!(wait_url.contains("Promise<Reached>"), "{wait_url}");
-    assert!(wait_url.contains("-> Reached"), "{wait_url}");
+    assert!(wait_url.contains("Promise<types.Reached>"), "{wait_url}");
+    assert!(wait_url.contains("-> models.Reached"), "{wait_url}");
     assert!(wait_url.contains("Call<Answer<Reached>"), "{wait_url}");
     assert!(!wait_url.contains("pageId"), "{wait_url}");
     assert!(!wait_url.contains("label=\"CLI\""), "{wait_url}");
@@ -272,6 +273,214 @@ fn assert_operation_reference_pages(docs: &Path) {
             );
         }
     }
+}
+
+/// Compare the public async handles shipped with both Products. Only
+/// this independent test reads the checked-in SDKs. The docs-site
+/// fixture itself contains neither a catalog nor a generated SDK.
+fn assert_handle_signatures(docs: &Path) {
+    let source = |file: &str| {
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(file)).unwrap()
+    };
+    let ts = source("sdks/typescript/collie-client/src/generated/handles.ts");
+    let py = source("sdks/python/collie-client/src/goodfetch_collie_client/generated/handles.py");
+    let rs = source("crates/goodfetch-collie-client/src/generated/handles.rs");
+    let events = source("crates/goodfetch-collie-client/src/generated/events.rs");
+    let signatures = handle_signatures(&ts, &py, &rs, &events);
+    for product in ["collie", "foxhound"] {
+        let root = docs.join(product);
+        let operations = root.join("reference/operations");
+        let ts_api = fs::read_to_string(root.join("api/typescript/index.md")).unwrap();
+        let py_api = fs::read_to_string(root.join("api/python/index.md")).unwrap();
+        for expected in &signatures {
+            let operation = expected.operation;
+            let receiver = expected.receiver;
+            let slug = operation.replace(['.', '_'], "-");
+            let page = fs::read_to_string(operations.join(format!("{slug}.mdx"))).unwrap();
+            let header = format!("## [`{operation}`](../../reference/operations/{slug}.mdx)");
+            for (language, api, class, actual) in [
+                (
+                    "typescript",
+                    &ts_api,
+                    format!("// {receiver}"),
+                    expected.typescript,
+                ),
+                (
+                    "python",
+                    &py_api,
+                    format!("# Async{receiver}"),
+                    expected.python,
+                ),
+            ] {
+                let tab = tab_signature(&page, language);
+                let section = between(api, &header, "\n## ");
+                assert_eq!(text_block(section), tab, "{product} {operation} {language}");
+                let (owner, declaration) = tab.split_once('\n').unwrap();
+                assert_eq!(owner, class, "{product} {operation} {language}");
+                assert_eq!(
+                    compact(declaration),
+                    compact(actual),
+                    "{product} {operation} {language}"
+                );
+            }
+            let rust = tab_signature(&page, "rust");
+            let (owner, declaration) = rust.split_once('\n').unwrap();
+            assert_eq!(owner, format!("// {receiver}"), "{product} {operation}");
+            let declaration = declaration.split("\n//").next().unwrap();
+            assert_eq!(
+                compact(declaration),
+                compact(expected.rust),
+                "{product} {operation} Rust"
+            );
+            for builder in expected.builders {
+                assert!(
+                    compact(rust).contains(*builder),
+                    "{product} {operation} {rust}"
+                );
+            }
+        }
+
+        // All three SDK manifests list this listener as unreached.
+        // The catalog entry and its wire fields still have a reference page.
+        let cdp = fs::read_to_string(operations.join("cdp-session-on.mdx")).unwrap();
+        let surfaces = between(&cdp, "## Surfaces\n", "\n## ");
+        assert!(cdp.contains("| `cdp_session_id` |"), "{product} {cdp}");
+        assert!(!surfaces.contains("<Tabs"), "{product} {surfaces}");
+        assert!(!surfaces.contains("person"), "{product} {surfaces}");
+
+        let pause = fs::read_to_string(operations.join("page-pause-answer.mdx")).unwrap();
+        let surfaces = between(&pause, "## Surfaces\n", "\n## ");
+        assert!(
+            surfaces.to_ascii_lowercase().contains("person"),
+            "{product} {surfaces}"
+        );
+        assert!(
+            !surfaces.contains("Kennel") && !surfaces.contains("CLI prompt"),
+            "{product} {surfaces}"
+        );
+        assert!(!surfaces.contains("<Tabs"), "{product} {surfaces}");
+        for index in [&ts_api, &py_api] {
+            assert!(!index.contains("## [`cdp_session.on`]"), "{product}");
+            assert!(!index.contains("## [`page.pause_answer`]"), "{product}");
+        }
+    }
+}
+
+struct HandleSignature<'a> {
+    operation: &'static str,
+    receiver: &'static str,
+    typescript: &'a str,
+    python: &'a str,
+    rust: &'a str,
+    builders: &'static [&'static str],
+}
+
+fn handle_signatures<'a>(
+    ts: &'a str,
+    py: &'a str,
+    rs: &'a str,
+    events: &'a str,
+) -> [HandleSignature<'a>; 5] {
+    let typescript = |receiver: &str| between(ts, &format!("export class {receiver} "), "\n}");
+    let python = |receiver: &str| between(py, &format!("class Async{receiver}("), "\nclass ");
+    let rust = |receiver: &str| between(rs, &format!("impl {receiver} {{"), "\n}");
+    let listener = |receiver: &str| {
+        let handle = between(
+            events,
+            &format!("impl super::handles::{receiver} {{"),
+            "\n}",
+        );
+        sdk_method(handle, "pub fn events<", "{")
+    };
+    [
+        HandleSignature {
+            operation: "run.new_page",
+            receiver: "Run",
+            typescript: sdk_method(typescript("Run"), "async newPage(", " {\n"),
+            python: sdk_method(python("Run"), "async def new_page(", ":\n"),
+            rust: sdk_method(rust("Run"), "pub fn new_page(", "{"),
+            builders: &[".settings(Settings)"],
+        },
+        HandleSignature {
+            operation: "page.goto",
+            receiver: "Page",
+            typescript: sdk_method(typescript("Page"), "async goto(", " {\n"),
+            python: sdk_method(python("Page"), "async def goto(", ":\n"),
+            rust: sdk_method(rust("Page"), "pub fn goto(", "{"),
+            builders: &[".timeout(Duration)", ".wait_until(WaitUntil)"],
+        },
+        HandleSignature {
+            operation: "run.started_as",
+            receiver: "Run",
+            typescript: sdk_method(typescript("Run"), "startedAs(", " {\n"),
+            python: sdk_method(python("Run"), "@property\n    def started_as(", ":\n"),
+            rust: sdk_method(rust("Run"), "pub fn started_as(", "{"),
+            builders: &[],
+        },
+        HandleSignature {
+            operation: "session.on",
+            receiver: "Session",
+            typescript: sdk_method(typescript("Session"), "on<Name", " {\n"),
+            python: sdk_method(python("Session"), "def on(", ":\n"),
+            rust: listener("Session"),
+            builders: &[],
+        },
+        HandleSignature {
+            operation: "page.on",
+            receiver: "Page",
+            typescript: sdk_method(typescript("Page"), "on<Name", " {\n"),
+            python: sdk_method(
+                python("Page"),
+                "@overload\n    def on(",
+                "\n    def on(self, event: str",
+            ),
+            rust: listener("Page"),
+            builders: &[],
+        },
+    ]
+}
+
+fn between<'a>(text: &'a str, start: &str, end: &str) -> &'a str {
+    let (_, rest) = text
+        .split_once(start)
+        .unwrap_or_else(|| panic!("missing {start:?}"));
+    rest.split_once(end)
+        .unwrap_or_else(|| panic!("missing {end:?} after {start:?}"))
+        .0
+}
+
+fn sdk_method<'a>(owner: &'a str, method: &str, body: &str) -> &'a str {
+    let start = owner
+        .find(method)
+        .unwrap_or_else(|| panic!("missing {method}"));
+    owner[start..].split_once(body).unwrap().0
+}
+
+fn tab_signature<'a>(page: &'a str, language: &str) -> &'a str {
+    text_block(between(
+        page,
+        &format!("<TabItem value=\"{language}\""),
+        "</TabItem>",
+    ))
+}
+
+fn text_block(section: &str) -> &str {
+    between(section, "```text\n", "\n```").trim()
+}
+
+/// Ignore layout, trailing separators and Rust paths the docs shorten.
+fn compact(declaration: &str) -> String {
+    declaration
+        .split_whitespace()
+        .collect::<String>()
+        .replace("::goodfetch_protocol::page::", "")
+        .replace("::goodfetch_protocol::run::", "")
+        .replace("crate::events::", "")
+        .replace("crate::", "")
+        .replace("settings::Settings", "Settings")
+        .replace("std::time::Duration", "Duration")
+        .replace(",)", ")")
+        .replace(";}", "}")
 }
 
 fn write_json(path: &Path, value: &Value) {

@@ -16,12 +16,14 @@
     reason = "the cache's files are read and written on the tasks module's blocking policy, never on an async worker"
 )]
 
+use std::ffi::OsStr;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, BrowserCacheEntry};
 use goodfetch_protocol::formats::{BROWSER_CACHE, Compatibility};
+use goodfetch_saved_file::{PartialSave, sync_folder};
 
 const ENTRY: &str = "entry.json";
 const LOCK: &str = "lock";
@@ -128,17 +130,16 @@ pub(super) fn read_entry(folder: &Path, id: &ArtifactId) -> Read {
     }
 }
 
-/// Writes `entry` into `folder`, replacing what was there in one rename.
+/// Writes `entry` into `folder`, replacing what was there in one rename that
+/// survives a power cut. Launches of one build write it at the same time, so
+/// each writes a temporary file of its own.
 pub(super) fn write_entry(folder: &Path, entry: &BrowserCacheEntry) -> io::Result<()> {
     let mut bytes = serde_json::to_vec_pretty(entry).map_err(io::Error::other)?;
     bytes.push(b'\n');
-    let staged = folder.join(".entry.json.new");
-    {
-        let mut file = File::create(&staged)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    fs::rename(staged, folder.join(ENTRY))
+    let mut saving = PartialSave::create(folder, OsStr::new(ENTRY))?;
+    saving.write(&bytes)?;
+    saving.install(|error, _| error)?;
+    sync_folder(folder)
 }
 
 /// A lock on an entry, released when it drops.

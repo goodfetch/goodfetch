@@ -250,3 +250,184 @@ fn excluded_generated_type_files_contain_zero_runtime_declarations() {
         "expected compiled ESM dist entry in collie-client size-limit config"
     );
 }
+
+fn experimental_types_collie_fixture() -> Value {
+    json!({
+        "protocol_version": "0.1",
+        "operations": [
+            {
+                "name": "daemon.health",
+                "product": "collie",
+                "description": "Reports daemon health.",
+                "class": "read",
+                "kind": "round_trip",
+                "reach": "all_surfaces",
+                "params": { "$ref": "#/$defs/SharedId" },
+                "result": { "$ref": "#/$defs/DaemonHealth" },
+                "cancellable": false,
+                "stability": "stable",
+                "deprecated": null,
+            },
+            {
+                "name": "run.abort",
+                "product": "collie",
+                "description": "Aborts a Run.",
+                "class": "idempotent_write",
+                "kind": "round_trip",
+                "reach": "all_surfaces",
+                "params": { "$ref": "#/$defs/RunAbortParams" },
+                "result": { "$ref": "#/$defs/SharedId" },
+                "cancellable": false,
+                "stability": "experimental",
+                "deprecated": null,
+            }
+        ],
+        "events": [],
+        "error_groups": [],
+        "error_codes": [],
+        "plugin_kinds": [],
+        "$defs": {
+            "SharedId": { "type": "string", "description": "A shared identifier." },
+            "DaemonHealth": { "type": "object", "description": "Daemon health." },
+            "RunAbortParams": {
+                "type": "object",
+                "description": "What `run.abort` takes.",
+                "properties": {
+                    "run_id": { "$ref": "#/$defs/SharedId" },
+                    "reason": { "$ref": "#/$defs/AbortDetail" }
+                },
+                "oneOf": [
+                    { "type": "object", "properties": { "kind": { "const": "now" } } },
+                    { "type": "object", "properties": { "kind": { "const": "later" } } }
+                ]
+            },
+            "AbortDetail": { "type": "string", "description": "Why the Run stopped." }
+        },
+    })
+}
+
+#[test]
+fn experimental_types_and_operation_fields_carry_tsdoc_experimental_marker() {
+    let collie = experimental_types_collie_fixture();
+    let foxhound = json!({
+        "protocol_version": "0.1",
+        "operations": [],
+        "events": [],
+        "error_groups": [],
+        "error_codes": [],
+        "plugin_kinds": [],
+        "$defs": {},
+    });
+    let bundle = json!({ "$defs": {} });
+    let layer = Layer::new(&bundle, &collie, &foxhound, Product::Collie, "0.0.0").unwrap();
+
+    let generated = super::generate(&layer).unwrap();
+    let defs = &generated.types.input["$defs"];
+    let desc = |name: &str| defs[name]["description"].as_str().unwrap_or("");
+    assert!(
+        desc("RunAbortParams").contains("@experimental"),
+        "RunAbortParams missing @experimental: {}",
+        desc("RunAbortParams")
+    );
+    let hoisted_branch = defs["RunAbortParams"]["allOf"][1]["description"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        hoisted_branch.contains("@experimental"),
+        "RunAbortParams hoisted allOf union branch missing @experimental: {hoisted_branch}"
+    );
+    assert!(
+        desc("AbortDetail").contains("@experimental"),
+        "nested experimental type AbortDetail missing @experimental: {}",
+        desc("AbortDetail")
+    );
+    assert!(
+        !desc("DaemonHealth").contains("@experimental"),
+        "stable DaemonHealth must not be @experimental: {}",
+        desc("DaemonHealth")
+    );
+    assert!(
+        !desc("SharedId").contains("@experimental"),
+        "shared SharedId must not be @experimental: {}",
+        desc("SharedId")
+    );
+
+    let ops = generated
+        .files
+        .iter()
+        .find_map(|(name, text)| (*name == "operations.ts").then_some(text.as_str()))
+        .unwrap();
+    assert!(
+        ops.contains("@experimental\n   */\n  \"run.abort\":"),
+        "CollieOperationTypes missing @experimental on run.abort:\n{ops}"
+    );
+    assert!(
+        !ops.contains("@experimental\n   */\n  \"daemon.health\":"),
+        "CollieOperationTypes must not mark stable daemon.health @experimental:\n{ops}"
+    );
+}
+
+#[test]
+fn experimental_listener_marks_events_interface_experimental() {
+    let generated =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/goodfetch-protocol/generated");
+    let read = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(generated.join(name)).unwrap()).unwrap()
+    };
+    let (bundle, collie, foxhound) = (
+        read("bundle.json"),
+        read("collie.json"),
+        read("foxhound.json"),
+    );
+    let layer = Layer::new(&bundle, &collie, &foxhound, Product::Collie, "0.0.0").unwrap();
+    let files = super::generate(&layer).unwrap().files;
+    let handles = files
+        .iter()
+        .find_map(|(name, text)| (*name == "handles.ts").then_some(text.as_str()))
+        .unwrap();
+    assert!(
+        handles.contains("@experimental\n */\nexport interface SessionEvents {"),
+        "SessionEvents missing @experimental:\n{handles}"
+    );
+    assert!(
+        handles.contains("@experimental\n */\nexport interface PageEvents {"),
+        "PageEvents missing @experimental:\n{handles}"
+    );
+}
+
+#[test]
+fn experimental_hoisted_numbered_helper_types_carry_tsdoc_marker_while_stable_do_not() {
+    let source = "\
+/**
+ * An Experimental intersection type.
+ *
+ * @experimental
+ */
+export type FieldFilter = {
+  field: string;
+} & FieldFilter1;
+export type FieldFilter1 =
+  | { op: \"equals\"; value: unknown }
+  | { op: \"contains\"; text: string };
+/**
+ * A Stable union type.
+ */
+export type BlockCause = BlockCause2;
+export type BlockCause2 = \"captcha\" | \"waf\";
+";
+    let rewritten =
+        super::mark_experimental_helpers(source).expect("FieldFilter1 should be marked");
+    assert!(
+        rewritten.contains("/**\n * @experimental\n */\nexport type FieldFilter1 ="),
+        "FieldFilter1 missing @experimental:\n{rewritten}"
+    );
+    assert!(
+        !rewritten.contains("/**\n * @experimental\n */\nexport type BlockCause2 ="),
+        "stable BlockCause2 must not be marked @experimental:\n{rewritten}"
+    );
+    assert_eq!(
+        super::mark_experimental_helpers(&rewritten),
+        None,
+        "mark_experimental_helpers must be idempotent"
+    );
+}

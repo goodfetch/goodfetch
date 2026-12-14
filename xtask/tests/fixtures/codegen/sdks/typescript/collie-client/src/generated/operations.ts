@@ -9,6 +9,12 @@ export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
 
 /** The params and result of each of Collie's operations. */
 export interface CollieOperationTypes {
+  /**
+   * Repeats a text back to the caller.
+   *
+   * @experimental
+   * @deprecated Since 0.1, removed no earlier than 1.0: A sample entry, which the real catalog replaces.
+   */
   "sample.echo": { params: SampleEchoParams; result: SampleEchoResult };
 }
 

@@ -322,7 +322,7 @@ inputs = [
   "special_purpose",
 ]
 launch_args = []
-layer = []
+layer = ["projection"]
 lent_commands = ["cdp"]
 members = ["handles", "layer"]
 names = []

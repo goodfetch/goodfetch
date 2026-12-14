@@ -82,6 +82,8 @@ class AbortedDiscoveryRequest1(BaseModel):
     """
     A request with an unsafe HTTP method was aborted before leaving the
     browser so discovery clicks never place an order or mutate a site.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -95,10 +97,14 @@ class AbortedDiscoveryRequest1(BaseModel):
 
 
 class AbortedDiscoveryRequest(RootModel[AbortedDiscoveryRequest1]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: AbortedDiscoveryRequest1
     """
     An unsafe network request aborted unsent during a discovery click (issue
     1087): any method other than `GET`, `HEAD` or `OPTIONS`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -106,6 +112,8 @@ class AttemptEffect(BaseModel):
     """
     One declared Effect observed during a `crawl.run_handler` attempt
     (ADRs 0105 and 0106).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -127,7 +135,11 @@ class AttemptEffect(BaseModel):
 
 
 class AttemptEnd1(BaseModel):
-    """The handler returned normally."""
+    """
+    The handler returned normally.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -136,7 +148,11 @@ class AttemptEnd1(BaseModel):
 
 
 class AttemptEnd2(BaseModel):
-    """The attempt ended skipped (by handler or site rule)."""
+    """
+    The attempt ended skipped (by handler or site rule).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -150,7 +166,11 @@ class AttemptEnd2(BaseModel):
 
 
 class AttemptEnd3(BaseModel):
-    """The handler requested a retry via `ctx.retry(...)`."""
+    """
+    The handler requested a retry via `ctx.retry(...)`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -161,7 +181,11 @@ class AttemptEnd3(BaseModel):
 
 
 class AttemptEnd4(BaseModel):
-    """A browser-only call escalated the attempt under `fetch.tier: auto`."""
+    """
+    A browser-only call escalated the attempt under `fetch.tier: auto`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -172,7 +196,11 @@ class AttemptEnd4(BaseModel):
 
 
 class AttemptEnd5(BaseModel):
-    """The document or handler ended blocked with a Block cause."""
+    """
+    The document or handler ended blocked with a Block cause.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -184,7 +212,11 @@ class AttemptEnd5(BaseModel):
 
 
 class AttemptEnd7(UnknownMember):
-    """A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079)."""
+    """
+    A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -195,7 +227,11 @@ class AttemptEnd7(UnknownMember):
 
 
 class AttemptEndError(BaseModel):
-    """The error carried by [`AttemptEnd::Failed`] (ADR 0105)."""
+    """
+    The error carried by [`AttemptEnd::Failed`] (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -234,7 +270,11 @@ class AttemptEndedDetails(BaseModel):
 
 
 class AttemptError(BaseModel):
-    """The error an attempt failed with."""
+    """
+    The error an attempt failed with.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -257,6 +297,8 @@ class AutoPartitions(StrEnum):
     """
     The `"auto"` value of `partitions` (ADR 0054): one Partition per eligible
     Group member.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     auto = "auto"
@@ -315,7 +357,11 @@ class CertificateExceptionMark(BaseModel):
 
 
 class CountOf(BaseModel):
-    """How many requests ended for one reason, code or cause."""
+    """
+    How many requests ended for one reason, code or cause.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -327,20 +373,36 @@ class CountOf(BaseModel):
 
 
 class CrawlConcurrency(BaseModel):
-    """A crawl's concurrency (ADRs 0040 and 0102)."""
+    """
+    A crawl's concurrency (ADRs 0040 and 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
         arbitrary_types_allowed=True,
     )
     allowance_set_by: AllowanceSource | None = None
-    """What set the Memory allowance behind it."""
+    """
+    What set the Memory allowance behind it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     governor: GovernorLevel | None = None
-    """The Resource governor's level, once it sampled."""
+    """
+    The Resource governor's level, once it sampled.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     handler_concurrency: Annotated[int, Field(ge=0)]
     """`crawl.handler.concurrency`, per serving Connection."""
     handler_concurrency_layer: SettingsLayer | None = None
-    """The settings layer that set `crawl.handler.concurrency` (ADR 0102)."""
+    """
+    The settings layer that set `crawl.handler.concurrency` (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     handlers: Annotated[int, Field(ge=0)]
     """How many handlers run."""
     open_pages: Annotated[int | None, Field(ge=0)] = None
@@ -377,6 +439,8 @@ class CrawlHookEnding1(BaseModel):
     """
     A `before_request` Hook's `skip(message)`: ends the request `skipped`
     with reason `hook`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -391,6 +455,8 @@ class CrawlHookEnding2(BaseModel):
     """
     An `after_response` Hook's `block(cause, message?)`: ends the attempt
     `blocked` with that Block cause.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -408,6 +474,8 @@ class CrawlHookEnding3(BaseModel):
     """
     An `after_response` Hook's `retry(message)`: ends the attempt with
     `retry_requested`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -422,6 +490,8 @@ class CrawlHookEnding4(BaseModel):
     """
     A `before_record_commit` Hook's `drop(reason)`: drops the Record,
     counted by reason in the outcome and Run report, never stored.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -436,6 +506,8 @@ class CrawlHookEnding5(BaseModel):
     """
     A `before_record_commit` Hook's `reject(reason)`: writes the Record
     into the Dataset's rejection table naming this Hook and `reason`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -455,6 +527,8 @@ class CrawlHookEnding(
         | CrawlHookEnding5
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         CrawlHookEnding1
         | CrawlHookEnding2
@@ -465,6 +539,8 @@ class CrawlHookEnding(
     """
     How a Hook ended the work with a non-returning call in place of returning
     a change (ADRs 0103, 0104 and 0109).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -488,6 +564,8 @@ class CrawlRequestKeptResponseParams(BaseModel):
     What `crawl_request.kept_response` takes: the attempt and the URL matcher
     to wait for among the responses kept for the request's navigation
     (ADR 0110).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -514,6 +592,8 @@ class CrawlRequestKeptResponses(BaseModel):
     """
     What `crawl_request.kept_responses` answers: the matching responses kept
     so far for the attempt, in arrival order (ADR 0110).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -528,6 +608,8 @@ class CrawlRequestKeptResponsesParams(BaseModel):
     """
     What `crawl_request.kept_responses` takes: the attempt and an optional URL
     matcher filtering the responses kept so far (ADR 0110).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -544,6 +626,8 @@ class CrawlRequestKeptResponsesParams(BaseModel):
     """
     Optional URL matcher; when absent, every kept response so far is
     returned.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -551,6 +635,8 @@ class CrawlRequestLinksParams(BaseModel):
     """
     What `crawl_request.links` takes: the locator whose elements an
     attempt's `enqueueLinks` reads before its Payload function runs.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -571,6 +657,8 @@ class CrawlRequestPushParams(BaseModel):
     """
     What `crawl_request.push` takes: the Records of one push of an
     attempt into one of its crawl's Datasets, one or several (ADR 0147).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -593,7 +681,11 @@ class CrawlRequestPushParams(BaseModel):
 
 
 class CrawlRequestPushed(BaseModel):
-    """What `crawl_request.push` answers once every Record is staged."""
+    """
+    What `crawl_request.push` answers once every Record is staged.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -605,6 +697,8 @@ class DatasetDeclaration(BaseModel):
     One Dataset a crawl declares (ADR 0103): its name, the JSON Schema its
     Records are checked against, and the top-level fields that identify one
     Record.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -676,7 +770,11 @@ class DatasetKeyInvalidDetails(
 
 
 class DatasetListParams(BaseModel):
-    """What `dataset.list` takes."""
+    """
+    What `dataset.list` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -687,7 +785,11 @@ class DatasetListParams(BaseModel):
 
 
 class DatasetQueryParams(BaseModel):
-    """What `dataset.query` takes."""
+    """
+    What `dataset.query` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -707,12 +809,15 @@ class DatasetQueryParams(BaseModel):
 DroppedByReasonAdditionalProperty = TypeAliasType(
     "DroppedByReasonAdditionalProperty", Annotated[int, Field(ge=0)]
 )
+"""Experimental: outside semver until it is promoted (ADR 0030)."""
 
 
 class DatasetRecords(BaseModel):
     """
     What a succeeded request's commit did with its Records in one Dataset
     (ADR 0103).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -734,7 +839,11 @@ class DatasetRecords(BaseModel):
 
 
 class DatasetSearchParams(BaseModel):
-    """What `dataset.search` takes."""
+    """
+    What `dataset.search` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -759,7 +868,11 @@ class DatasetSearchParams(BaseModel):
 
 
 class DatasetSummary(BaseModel):
-    """One Dataset a crawl declares, with what its crawl kept of it."""
+    """
+    One Dataset a crawl declares, with what its crawl kept of it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -799,6 +912,8 @@ class DeclaredExtract(BaseModel):
     `fields`, read as `extraction`'s are and written in the order declared;
     a field name repeats across one Label's extracts only as one field,
     read once for them all.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -812,7 +927,11 @@ class DeclaredExtract(BaseModel):
 
 
 class DiscoveryClickRefusal(BaseModel):
-    """A matched element whose discovery click the guard refused (issue 1087)."""
+    """
+    A matched element whose discovery click the guard refused (issue 1087).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -826,7 +945,11 @@ class DiscoveryClickRefusal(BaseModel):
 
 
 class DomainFreshness(BaseModel):
-    """Freshness metrics for one domain in a Continuous crawl (ADR 0139)."""
+    """
+    Freshness metrics for one domain in a Continuous crawl (ADR 0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -839,9 +962,17 @@ class DomainFreshness(BaseModel):
     gone: Annotated[int, Field(ge=0)]
     """How many URLs on this domain ended `gone`."""
     largest_lag: Duration | None = None
-    """Largest lag across overdue revisits on this domain; absent when none are overdue."""
+    """
+    Largest lag across overdue revisits on this domain; absent when none are overdue.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     median_lag: Duration | None = None
-    """Median lag across overdue revisits on this domain; absent when none are overdue."""
+    """
+    Median lag across overdue revisits on this domain; absent when none are overdue.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     overdue: Annotated[int, Field(ge=0)]
     """How many scheduled revisits on this domain are currently overdue."""
     trusted_lastmod_hosts: list[str] | None = None
@@ -909,7 +1040,11 @@ class Enqueued(RootModel[Enqueued1 | Enqueued2]):
 
 
 class EnqueuedLink1(BaseModel):
-    """The Frontier admitted its link as a crawl request."""
+    """
+    The Frontier admitted its link as a crawl request.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -922,7 +1057,11 @@ class EnqueuedLink1(BaseModel):
 
 
 class EnqueuedLink2(BaseModel):
-    """The Frontier did not admit its link."""
+    """
+    The Frontier did not admit its link.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -936,7 +1075,11 @@ class EnqueuedLink2(BaseModel):
 
 
 class EnqueuedLink3(BaseModel):
-    """The element has no `href`."""
+    """
+    The element has no `href`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -945,7 +1088,11 @@ class EnqueuedLink3(BaseModel):
 
 
 class EnqueuedLink4(BaseModel):
-    """The program's Payload function skipped it, returning `null`."""
+    """
+    The program's Payload function skipped it, returning `null`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -958,14 +1105,22 @@ class EnqueuedLink4(BaseModel):
 class EnqueuedLink(
     RootModel[EnqueuedLink1 | EnqueuedLink2 | EnqueuedLink3 | EnqueuedLink4]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: EnqueuedLink1 | EnqueuedLink2 | EnqueuedLink3 | EnqueuedLink4
-    """What became of one element an `enqueueLinks` locator matched."""
+    """
+    What became of one element an `enqueueLinks` locator matched.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class EnqueuedLinks(BaseModel):
     """
     What `crawl_request.enqueue_links` answers: what became of each element
     its locator matched, in document order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -980,6 +1135,8 @@ class EnqueuedLinksByClickingElements(BaseModel):
     What `crawl_request.enqueue_links_by_clicking_elements` answers: what
     became of each discovered link, each unsafe request aborted unsent, and
     any matched element whose click the guard refused (issue 1087).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1005,6 +1162,8 @@ class EquivalentForm(StrEnum):
     (ADR 0120), each learned on evidence: a redirect from one to the
     other, pairs of pages of matching signatures, or pages whose
     `rel=canonical` differs from their URL only by it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     www = "www"
@@ -1023,6 +1182,8 @@ class ExportCompression(StrEnum):
     """
     How an Export's bytes are compressed: the whole file, once written in
     its format.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     none = "none"
@@ -1034,7 +1195,11 @@ class ExportCompression(StrEnum):
 
 
 class ExportFormat(StrEnum):
-    """An Export's format, named, never inferred from a file name (ADR 0103)."""
+    """
+    An Export's format, named, never inferred from a file name (ADR 0103).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     json = "json"
     """
@@ -1106,6 +1271,8 @@ class ExportFormat(StrEnum):
 
 
 class ExportId(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: str
     """
     An Export of a Run, named by the engine when its file is whole:
@@ -1113,11 +1280,17 @@ class ExportId(RootModel[str]):
     state it was written from (ADR 0003) and the SHA-256 of its bytes in
     lowercase hexadecimal, so two Exports of the same bytes under one run
     epoch are one file.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class ExportSaveAsParams(BaseModel):
-    """What `export.save_as` takes."""
+    """
+    What `export.save_as` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1133,7 +1306,11 @@ class ExportSaveAsParams(BaseModel):
 
 
 class ExportSaved(BaseModel):
-    """What `export.save_as` answers once the file is whole."""
+    """
+    What `export.save_as` answers once the file is whole.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1153,7 +1330,11 @@ class ExportSaved(BaseModel):
 
 
 class ExportStreamParams(BaseModel):
-    """What `export.stream` takes."""
+    """
+    What `export.stream` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1163,7 +1344,11 @@ class ExportStreamParams(BaseModel):
 
 
 class ExportStreamed(BaseModel):
-    """What `export.stream` answers once it sent every byte."""
+    """
+    What `export.stream` answers once it sent every byte.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1177,7 +1362,11 @@ class ExportStreamed(BaseModel):
 
 
 class ExtractionFollow(StrEnum):
-    """Which pages a code-free crawl fetches beyond its seeds."""
+    """
+    Which pages a code-free crawl fetches beyond its seeds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     scope = "scope"
     """
@@ -1232,7 +1421,11 @@ class FetchHandlerFailedDetails(BaseModel):
 
 
 class FieldFilter1(BaseModel):
-    """The field equals this JSON value."""
+    """
+    The field equals this JSON value.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1248,6 +1441,8 @@ class FieldFilter2(BaseModel):
     """
     The field is text holding this text, compared code point by code
     point, case included.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1261,8 +1456,14 @@ class FieldFilter2(BaseModel):
 
 
 class FieldFilter(RootModel[FieldFilter1 | FieldFilter2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: FieldFilter1 | FieldFilter2
-    """A condition on one top-level field of a Record."""
+    """
+    A condition on one top-level field of a Record.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class ForcedBy(StrEnum):
@@ -1275,7 +1476,11 @@ class ForcedBy(StrEnum):
 
 
 class FoundRecord(BaseModel):
-    """One Record `record.search` found."""
+    """
+    One Record `record.search` found.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1294,6 +1499,7 @@ class FoundRecord(BaseModel):
 NewsFalseClaimsAdditionalProperty = TypeAliasType(
     "NewsFalseClaimsAdditionalProperty", Annotated[int, Field(ge=0)]
 )
+"""Experimental: outside semver until it is promoted (ADR 0030)."""
 
 
 class GuaranteeClass(StrEnum):
@@ -1339,7 +1545,11 @@ class HandlerFailedDetails(BaseModel):
 
 
 class HandlerSkip(BaseModel):
-    """A handler's skip of its request: `ctx.skip(message)` (ADR 0093)."""
+    """
+    A handler's skip of its request: `ctx.skip(message)` (ADR 0093).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1349,7 +1559,11 @@ class HandlerSkip(BaseModel):
 
 
 class HeldDomain(BaseModel):
-    """A domain a reason holds."""
+    """
+    A domain a reason holds.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1361,13 +1575,19 @@ class HeldDomain(BaseModel):
     names another.
     """
     next_admitted_at: PointInTime | None = None
-    """When it is next admitted; none until a request in flight ends."""
+    """
+    When it is next admitted; none until a request in flight ends.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class HookEnd2(BaseModel):
     """
     A `before_request` Hook called `skip(message)` or rewrote the URL out
     of scope or domain policy.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1382,7 +1602,11 @@ class HookEnd2(BaseModel):
 
 
 class HookEnd3(BaseModel):
-    """An `after_response` Hook called `retry(message)`."""
+    """
+    An `after_response` Hook called `retry(message)`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1393,7 +1617,11 @@ class HookEnd3(BaseModel):
 
 
 class HookEnd4(BaseModel):
-    """A `before_record_commit` Hook called `drop(reason)`."""
+    """
+    A `before_record_commit` Hook called `drop(reason)`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1407,6 +1635,8 @@ class HookEnd5(BaseModel):
     """
     A `before_record_commit` Hook called `reject(reason)`, or returned a
     replacement Record that failed its Dataset's schema.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1418,7 +1648,11 @@ class HookEnd5(BaseModel):
 
 
 class HookEnd6(BaseModel):
-    """An `after_response` Hook called `block(cause, message?)`."""
+    """
+    An `after_response` Hook called `block(cause, message?)`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1435,6 +1669,8 @@ class HookEnd7(BaseModel):
     """
     The Hook failed (its own exception or a Goodfetch error wrapped in
     `hook_failed`, or `deadline_exceeded`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1446,7 +1682,11 @@ class HookEnd7(BaseModel):
 
 
 class HookEnd8(UnknownMember):
-    """A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079)."""
+    """
+    A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1507,7 +1747,11 @@ class HttpMethod(RootModel[str]):
 
 
 class InFlightPhase(StrEnum):
-    """Where a request in flight is."""
+    """
+    Where a request in flight is.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     fetching = "fetching"
     """Its document is being fetched."""
@@ -1531,6 +1775,8 @@ class InFlightWait(BaseModel):
     """
     Why an in-flight request is waiting for a permit (ADRs 0093 and 0102):
     the reason and the setting behind it, as a [`WaitGroup`] carries them.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1548,6 +1794,8 @@ class InFlightWait(BaseModel):
     The setting behind the wait, with its value and the layer that set
     it, as a [`WaitGroup`]'s `setting` names one; none when no setting
     sets it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -1555,6 +1803,8 @@ class LabelDeclaration(BaseModel):
     """
     One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema
     and the settings its requests take over the Run's.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1591,6 +1841,8 @@ class LastmodTrustHost(BaseModel):
     """
     Per-host `<lastmod>` trust counts in a Continuous crawl's Freshness report
     (ADR 0139, spec #1836).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1614,7 +1866,11 @@ class LastmodTrustHost(BaseModel):
 
 
 class LearnedRuleKind(StrEnum):
-    """What a learned URL rule learned (ADRs 0005 and 0120)."""
+    """
+    What a learned URL rule learned (ADRs 0005 and 0120).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     no_effect_parameter = "no_effect_parameter"
     """
@@ -1656,6 +1912,8 @@ class MatchedLink(BaseModel):
     """
     One element an `enqueueLinks` locator matched, as its Payload function
     reads it (ADR 0093).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1676,12 +1934,22 @@ class MatchedLink(BaseModel):
 
 
 class NetFetchBody(RootModel[str]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Annotated[str, Field(json_schema_extra={"contentEncoding": "base64"})]
-    """The bytes of a `net.fetch` body, in Base64 (RFC 4648, with padding)."""
+    """
+    The bytes of a `net.fetch` body, in Base64 (RFC 4648, with padding).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class NetFetchHeader(BaseModel):
-    """One header of a `net.fetch` request or response."""
+    """
+    One header of a `net.fetch` request or response.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1703,6 +1971,8 @@ class NotAddedAtCommit(BaseModel):
     stands, and another attempt's commit may have added the request
     meanwhile, or a rule learned since refuses it. Its ID names no crawl
     request.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -1723,7 +1993,11 @@ class NotAddedAtCommit(BaseModel):
 
 
 class NothingCommitted(StrEnum):
-    """Why a succeeded request committed no Record (ADR 0103)."""
+    """
+    Why a succeeded request committed no Record (ADR 0103).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     none_pushed = "none_pushed"
     """Its handler pushed none."""
@@ -1737,14 +2011,22 @@ class NothingCommitted(StrEnum):
 
 
 class Now(StrEnum):
-    """The word `now`: from the next commit on."""
+    """
+    The word `now`: from the next commit on.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     now = "now"
     """From the next commit on."""
 
 
 class OutcomeRequest(BaseModel):
-    """The crawl request an outcome ends."""
+    """
+    The crawl request an outcome ends.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1760,25 +2042,47 @@ class OutcomeRequest(BaseModel):
 
 
 class OutcomesAfter1(RootModel[int]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Annotated[int, Field(ge=0)]
-    """After the outcome at this position, which a reader last read."""
+    """
+    After the outcome at this position, which a reader last read.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class OutcomesAfter(RootModel[OutcomesAfter1 | Now]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: OutcomesAfter1 | Now
-    """Where `run.outcomes` starts: after a position, or from the next commit."""
+    """
+    Where `run.outcomes` starts: after a position, or from the next commit.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class Partitions1(RootModel[int]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Annotated[int, Field(ge=1)]
-    """A fixed count of Partitions (at least 1)."""
+    """
+    A fixed count of Partitions (at least 1).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class Partitions(RootModel[Partitions1 | AutoPartitions]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: Partitions1 | AutoPartitions
     """
     How many Partitions a Partitioned crawl runs as (ADR 0054): a positive
     integer count or `"auto"` for one per eligible Group member.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -1832,7 +2136,11 @@ class PaymentMark(BaseModel):
 
 
 class PriorEffectAnswer1(BaseModel):
-    """Previously committed output from the Effect journal."""
+    """
+    Previously committed output from the Effect journal.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1843,7 +2151,11 @@ class PriorEffectAnswer1(BaseModel):
 
 
 class PriorEffectAnswer2(BaseModel):
-    """Previously reconciled by a person as having happened."""
+    """
+    Previously reconciled by a person as having happened.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1852,7 +2164,11 @@ class PriorEffectAnswer2(BaseModel):
 
 
 class PriorEffectAnswer3(BaseModel):
-    """Previously left uncertain."""
+    """
+    Previously left uncertain.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1868,10 +2184,14 @@ class PriorEffectAnswer3(BaseModel):
 class PriorEffectAnswer(
     RootModel[PriorEffectAnswer1 | PriorEffectAnswer2 | PriorEffectAnswer3]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: PriorEffectAnswer1 | PriorEffectAnswer2 | PriorEffectAnswer3
     """
     A prior Effect journal answer seeded before a `crawl.run_handler` attempt
     runs (ADRs 0105 and 0106).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -1880,6 +2200,8 @@ class ProxyTier(StrEnum):
     A proxy tier of ADR 0021's ladder, from the cheapest up: a Session
     binds one proxy of its tier, and a block that escalates moves its
     domain one tier up, its replacement opening there.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     none = "none"
@@ -1895,7 +2217,11 @@ class ProxyTier(StrEnum):
 
 
 class PushedRecord(BaseModel):
-    """One Record a handler pushed into a Dataset (ADR 0103)."""
+    """
+    One Record a handler pushed into a Dataset (ADR 0103).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1907,7 +2233,11 @@ class PushedRecord(BaseModel):
 
 
 class QueryColumn(BaseModel):
-    """One column of a query's result."""
+    """
+    One column of a query's result.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1954,7 +2284,11 @@ class RecordIssue(BaseModel):
 
 
 class RecordSearchParams(BaseModel):
-    """What `record.search` takes."""
+    """
+    What `record.search` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -1974,7 +2308,11 @@ class RecordSearchParams(BaseModel):
 
 
 class RecordSearchResult(BaseModel):
-    """What `record.search` answers."""
+    """
+    What `record.search` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -1990,6 +2328,8 @@ class RecordsRead(BaseModel):
     """
     What `run.records` answers once it sent the last Record: how many it
     sent, and the number of the last, which a later call's `after` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2005,7 +2345,11 @@ class RecordsRead(BaseModel):
 
 
 class RejectedRecord(BaseModel):
-    """One entry of a Dataset's rejection table."""
+    """
+    One entry of a Dataset's rejection table.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2036,7 +2380,11 @@ class RejectedRecord(BaseModel):
 
 
 class RejectedRecords(BaseModel):
-    """One page of `run.rejected_records`."""
+    """
+    One page of `run.rejected_records`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2053,7 +2401,11 @@ class RejectedRecords(BaseModel):
 
 
 class RequestCounts(BaseModel):
-    """How a crawl's requests ended (ADR 0079)."""
+    """
+    How a crawl's requests ended (ADR 0079).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2081,7 +2433,11 @@ class RequestCounts(BaseModel):
 
 
 class RequestProgress(BaseModel):
-    """A crawl's requests by state (ADR 0102)."""
+    """
+    A crawl's requests by state (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2240,7 +2596,11 @@ class ResponsesNotKeptDetails(BaseModel):
 
 
 class RetriedFailed(BaseModel):
-    """What `run.retry_failed` answers."""
+    """
+    What `run.retry_failed` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2264,20 +2624,32 @@ class RobotsTxtMark(StrEnum):
 
 
 class RunExportParams(BaseModel):
-    """What `run.export` takes."""
+    """
+    What `run.export` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
         arbitrary_types_allowed=True,
     )
     compression: ExportCompression | None = None
-    """The compression; absent, `none`."""
+    """
+    The compression; absent, `none`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     dataset: str
     """The Dataset's name."""
     format: ExportFormat
     """The format."""
     project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     run_id: RunId
     """The crawl's Run."""
     settings: dict[str, Any] | None = None
@@ -2293,7 +2665,11 @@ class RunExportParams(BaseModel):
 
 
 class RunFailedRequestsParams(BaseModel):
-    """What `run.failed_requests` takes."""
+    """
+    What `run.failed_requests` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2306,7 +2682,11 @@ class RunFailedRequestsParams(BaseModel):
 
 
 class RunOutcomesParams(BaseModel):
-    """What `run.outcomes` takes."""
+    """
+    What `run.outcomes` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2316,6 +2696,8 @@ class RunOutcomesParams(BaseModel):
     """
     Where to start: after this position, or `now` for the next commit
     on; absent, from the first outcome.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     codes: list[str] | None = None
     """
@@ -2334,6 +2716,8 @@ class RunRecordsParams(BaseModel):
     """
     What `run.records` takes: a crawl's Run, one of its Datasets, and where
     to start.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2365,7 +2749,11 @@ class RunRecordsParams(BaseModel):
 
 
 class RunRejectedRecordsParams(BaseModel):
-    """What `run.rejected_records` takes."""
+    """
+    What `run.rejected_records` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2392,7 +2780,11 @@ class RunRejectedRecordsParams(BaseModel):
 
 
 class RunRetryFailedParams(BaseModel):
-    """What `run.retry_failed` takes."""
+    """
+    What `run.retry_failed` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2404,6 +2796,8 @@ class RunRetryFailedParams(BaseModel):
     """
     The project configuration the Client found, layer 3 (ADR 0083),
     read as `settings` is.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     run_id: RunId
     """The crawl's Run."""
@@ -2416,7 +2810,11 @@ class RunRetryFailedParams(BaseModel):
 
 
 class RunSeeds(BaseModel):
-    """What `run.seeds` answers."""
+    """
+    What `run.seeds` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2432,6 +2830,8 @@ class RunSeedsAdded(BaseModel):
     """
     What `run.add_seeds` answers once its stream ended: how many of the
     seeds it took were added, and how many were not.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2444,7 +2844,11 @@ class RunSeedsAdded(BaseModel):
 
 
 class RunSeedsParams(BaseModel):
-    """What `run.seeds` takes."""
+    """
+    What `run.seeds` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2492,7 +2896,11 @@ class SampleCrawled(BaseModel):
 
 
 class SamplePageFilterAdmitParams(BaseModel):
-    """What a sample page filter is asked about a page."""
+    """
+    What a sample page filter is asked about a page.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2502,7 +2910,11 @@ class SamplePageFilterAdmitParams(BaseModel):
 
 
 class SamplePageFilterAdmitResult(BaseModel):
-    """What a sample page filter answers about a page."""
+    """
+    What a sample page filter answers about a page.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2515,6 +2927,8 @@ class SavedResponse(BaseModel):
     """
     A saved HTTP response handed directly to `crawl.run_handler` (ADR 0105),
     shaped like `route.fulfill`: no request leaves the engine.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2536,6 +2950,8 @@ class SeedAttempt(BaseModel):
     """
     The attempt a seed is added from: a handler's `ctx.run`, which is bound
     to its attempt (ADR 0093).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2548,7 +2964,11 @@ class SeedAttempt(BaseModel):
 
 
 class ServingSession(BaseModel):
-    """The Session of the crawl's Session pool that serves one attempt."""
+    """
+    The Session of the crawl's Session pool that serves one attempt.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2606,6 +3026,8 @@ class SinkDeliverAction1(BaseModel):
     """
     Redelivers one delivery by its `delivery_id`, carrying the same
     delivery ID so the destination can deduplicate it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2620,6 +3042,8 @@ class SinkDeliverAction2(BaseModel):
     """
     Recovers failed deliveries (dead letters) committed at or after `since`
     (RFC 3339 in UTC).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2635,6 +3059,8 @@ class SinkDeliverAction3(BaseModel):
     """
     Replays committed Records of the Run that were never delivered to the
     Sink.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2647,6 +3073,8 @@ class SinkDeliverAction4(BaseModel):
     """
     Backfills every committed Record of a past Run to any configured Sink,
     including a Sink added after the Run ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2663,6 +3091,8 @@ class SinkDeliverAction(
         | SinkDeliverAction4
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         SinkDeliverAction1
         | SinkDeliverAction2
@@ -2672,11 +3102,17 @@ class SinkDeliverAction(
     """
     What `sink.deliver` does against a Run's committed Records or dead letters
     (ADR 0026).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class SinkDeliverParams(BaseModel):
-    """What `sink.deliver` takes (ADRs 0026 and 0099)."""
+    """
+    What `sink.deliver` takes (ADRs 0026 and 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2688,7 +3124,11 @@ class SinkDeliverParams(BaseModel):
     `backfill`).
     """
     project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     run_id: RunId
     """The Run whose Records or dead letters to deliver."""
     settings: dict[str, Any] | None = None
@@ -2721,6 +3161,8 @@ class SinkListParams(BaseModel):
     What `sink.list` takes: optionally one Run to read each Sink's status
     from, or settings over the connection's to probe and summarize every
     configured Sink (ADRs 0026 and 0099).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2728,7 +3170,11 @@ class SinkListParams(BaseModel):
         arbitrary_types_allowed=True,
     )
     project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     run_id: RunId | None = None
     """
     When set, lists the Sinks that applied to this Run with its
@@ -2736,6 +3182,8 @@ class SinkListParams(BaseModel):
     deduplication window. When absent, lists the Sinks configured in
     `settings` and aggregates their dead letters and late deliveries
     across Runs.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     settings: dict[str, Any] | None = None
     """
@@ -2748,6 +3196,8 @@ class SinkPluginFinishParams(BaseModel):
     """
     What `sink.finish` hands a Sink Plugin or SDK handler at the end of a Run
     (ADRs 0026 and 0033).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2765,7 +3215,11 @@ class SinkPluginFinishParams(BaseModel):
 
 
 class SinkPluginFinishResult(BaseModel):
-    """What a Sink Plugin or SDK handler answers to `sink.finish` (ADR 0026)."""
+    """
+    What a Sink Plugin or SDK handler answers to `sink.finish` (ADR 0026).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2779,10 +3233,15 @@ class SinkPluginFinishResult(BaseModel):
 DeliveredAdditionalProperty = TypeAliasType(
     "DeliveredAdditionalProperty", Annotated[int, Field(ge=0)]
 )
+"""Experimental: outside semver until it is promoted (ADR 0030)."""
 
 
 class SinkPluginProbeResult(BaseModel):
-    """What a Sink Plugin or SDK handler answers to `sink.probe` (ADR 0026)."""
+    """
+    What a Sink Plugin or SDK handler answers to `sink.probe` (ADR 0026).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2800,6 +3259,8 @@ class SinkPluginRecord(BaseModel):
     """
     One committed Record handed to a Sink Plugin or SDK handler inside
     [`SinkPluginDeliverParams`] (ADRs 0008, 0026 and 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2824,7 +3285,11 @@ class SinkPluginRecord(BaseModel):
 
 
 class SinkPluginRejectedRecord(BaseModel):
-    """One Record the destination rejected inside a `sink.deliver` answer."""
+    """
+    One Record the destination rejected inside a `sink.deliver` answer.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -2838,7 +3303,11 @@ class SinkPluginRejectedRecord(BaseModel):
 
 
 class SinkProbeOutcome1(BaseModel):
-    """Its destination proved a Guarantee class."""
+    """
+    Its destination proved a Guarantee class.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2849,7 +3318,11 @@ class SinkProbeOutcome1(BaseModel):
 
 
 class SinkProbeOutcome2(BaseModel):
-    """Its probe failed: its destination did not resolve, open or answer."""
+    """
+    Its probe failed: its destination did not resolve, open or answer.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2860,14 +3333,22 @@ class SinkProbeOutcome2(BaseModel):
 
 
 class SinkProbeOutcome(RootModel[SinkProbeOutcome1 | SinkProbeOutcome2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: SinkProbeOutcome1 | SinkProbeOutcome2
-    """What a Sink's probe found."""
+    """
+    What a Sink's probe found.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class SinkProbeParams(BaseModel):
     """
     What `sink.probe` takes: the Sink, by its name among the `sinks` the
     settings resolve to as a crawl's Run would.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2875,7 +3356,11 @@ class SinkProbeParams(BaseModel):
         arbitrary_types_allowed=True,
     )
     project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     settings: dict[str, Any] | None = None
     """
     Settings over the connection's, nested by key, as a crawl's Run
@@ -2886,7 +3371,11 @@ class SinkProbeParams(BaseModel):
 
 
 class SinkStatus(StrEnum):
-    """A Sink's delivery status (ADRs 0026 and 0103)."""
+    """
+    A Sink's delivery status (ADRs 0026 and 0103).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     complete = "complete"
     """Everything was delivered."""
@@ -2901,7 +3390,11 @@ class SinkStatus(StrEnum):
 
 
 class SitemapFailure(BaseModel):
-    """A sitemap a sitemap seed could not read (ADR 0102; pitfall U19)."""
+    """
+    A sitemap a sitemap seed could not read (ADR 0102; pitfall U19).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -2927,6 +3420,8 @@ class SitemapReport(BaseModel):
     A sitemap seed's sitemaps (ADR 0102): those it read, those it could
     not, and its entries added and not added, counted, never listed, since
     a sitemap holds up to 50,000.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -2999,7 +3494,11 @@ class SitemapSeed(BaseModel):
 
 
 class SortDirection(StrEnum):
-    """A sort's direction."""
+    """
+    A sort's direction.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     ascending = "ascending"
     """Smallest first."""
@@ -3008,7 +3507,11 @@ class SortDirection(StrEnum):
 
 
 class SourceFailure(BaseModel):
-    """Why a syndication source could not be read (ADRs 0102 and 0139)."""
+    """
+    Why a syndication source could not be read (ADRs 0102 and 0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3033,6 +3536,8 @@ class SourceReport(BaseModel):
     A syndication source's reads, failures and entry counts (ADRs 0102 and
     0139): entries are counted rather than listed, since a feed can hold up to
     50,000.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3043,7 +3548,11 @@ class SourceReport(BaseModel):
     failed: Annotated[int, Field(ge=0)]
     """How many times reading the feed failed."""
     failure: SourceFailure | None = None
-    """The latest failure when the feed could not be read, if any."""
+    """
+    The latest failure when the feed could not be read, if any.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     not_added: Annotated[int, Field(ge=0)]
     """How many of its entries were not added."""
     not_added_by_reason: list[CountOf]
@@ -3058,7 +3567,11 @@ class SourceReport(BaseModel):
 
 
 class StagedEnqueue1(BaseModel):
-    """The Frontier admitted its link as a crawl request."""
+    """
+    The Frontier admitted its link as a crawl request.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3077,7 +3590,11 @@ class StagedEnqueue1(BaseModel):
 
 
 class StagedEnqueue2(BaseModel):
-    """The Frontier did not admit its link."""
+    """
+    The Frontier did not admit its link.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3097,7 +3614,11 @@ class StagedEnqueue2(BaseModel):
 
 
 class StagedEnqueue3(BaseModel):
-    """The element has no `href`."""
+    """
+    The element has no `href`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3112,7 +3633,11 @@ class StagedEnqueue3(BaseModel):
 
 
 class StagedEnqueue4(BaseModel):
-    """The program's Payload function skipped it, returning `null`."""
+    """
+    The program's Payload function skipped it, returning `null`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3131,15 +3656,23 @@ class StagedEnqueue4(BaseModel):
 class StagedEnqueue(
     RootModel[StagedEnqueue1 | StagedEnqueue2 | StagedEnqueue3 | StagedEnqueue4]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: StagedEnqueue1 | StagedEnqueue2 | StagedEnqueue3 | StagedEnqueue4
     """
     One enqueue or `enqueueLinks` entry recorded during a `crawl.run_handler`
     attempt (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class StagedKeyValueWrite1(BaseModel):
-    """A JSON value write (`set`)."""
+    """
+    A JSON value write (`set`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3152,7 +3685,11 @@ class StagedKeyValueWrite1(BaseModel):
 
 
 class StagedKeyValueWrite2(BaseModel):
-    """A raw byte write (`setBytes`)."""
+    """
+    A raw byte write (`setBytes`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3167,7 +3704,11 @@ class StagedKeyValueWrite2(BaseModel):
 
 
 class StagedKeyValueWrite3(BaseModel):
-    """A deletion (`delete`)."""
+    """
+    A deletion (`delete`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3180,15 +3721,23 @@ class StagedKeyValueWrite3(BaseModel):
 class StagedKeyValueWrite(
     RootModel[StagedKeyValueWrite1 | StagedKeyValueWrite2 | StagedKeyValueWrite3]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: StagedKeyValueWrite1 | StagedKeyValueWrite2 | StagedKeyValueWrite3
     """
     One Key-value store write staged during a `crawl.run_handler` attempt
     (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class StagedSeed1(BaseModel):
-    """The Frontier admitted it as a crawl request."""
+    """
+    The Frontier admitted it as a crawl request.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3208,7 +3757,11 @@ class StagedSeed1(BaseModel):
 
 
 class StagedSeed2(BaseModel):
-    """The Frontier did not admit it."""
+    """
+    The Frontier did not admit it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3226,10 +3779,14 @@ class StagedSeed2(BaseModel):
 
 
 class StagedSeed(RootModel[StagedSeed1 | StagedSeed2]):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: StagedSeed1 | StagedSeed2
     """
     One live seed (`addSeed` / `addSeeds`) recorded during a `crawl.run_handler`
     attempt (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -3252,6 +3809,8 @@ class StartedPartition(BaseModel):
     """
     One Partition of a started Partitioned crawl (ADR 0054): its index, its
     own Run ID, and the Group member it was placed on.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3358,7 +3917,11 @@ class ValueTransform(StrEnum):
 
 
 class WaitGroup(BaseModel):
-    """The due requests one reason holds (ADR 0102)."""
+    """
+    The due requests one reason holds (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3380,11 +3943,17 @@ class WaitGroup(BaseModel):
     The setting behind the wait, with its value and the layer that set
     it, as `deadline_exceeded`'s `limit` names one; none when no setting
     sets it, as for the governor.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class WallFilter(StrEnum):
-    """Which Records a page takes by a Wall read past (ADR 0052)."""
+    """
+    Which Records a page takes by a Wall read past (ADR 0052).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     with_ = "with"
     """
@@ -3425,6 +3994,8 @@ class WriteMode(StrEnum):
     """
     How a Sink writes the Records it receives (ADR 0026), keyed on its own
     `key` or else each Dataset's (ADR 0103).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     append = "append"
@@ -3440,7 +4011,11 @@ class WriteMode(StrEnum):
 
 
 class AttemptEnd6(BaseModel):
-    """The attempt failed with a typed error."""
+    """
+    The attempt failed with a typed error.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3461,6 +4036,8 @@ class AttemptEnd(
         | AttemptEnd7
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         AttemptEnd1
         | AttemptEnd2
@@ -3470,7 +4047,11 @@ class AttemptEnd(
         | AttemptEnd6
         | AttemptEnd7
     )
-    """How a `crawl.run_handler` attempt ended (ADRs 0079 and 0105)."""
+    """
+    How a `crawl.run_handler` attempt ended (ADRs 0079 and 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class CrawlExtraction(BaseModel):
@@ -3484,6 +4065,8 @@ class CrawlExtraction(BaseModel):
     `status` and `fetched_at`, when the engine read it, and its named
     `fields`, each read by a locator and given by a Value transform (ADR
     0123).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3513,6 +4096,8 @@ class CrawlHookHandled(BaseModel):
     at `after_response`, optional replacement `body`, or `block`/`retry`; at
     `before_record_commit`, optional replacement `record`, or `drop`/`reject`;
     at page stages, empty.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3522,11 +4107,15 @@ class CrawlHookHandled(BaseModel):
     """
     Replacement response body returned by an `after_response` Hook, in
     Base64 (ADR 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     ending: CrawlHookEnding | None = None
     """
     How the Hook ended the work with a non-returning call (`skip`, `block`,
     `retry`, `drop`, `reject`) in place of returning a change (ADR 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     headers: dict[str, Any] | None = None
     """
@@ -3560,13 +4149,21 @@ class CrawlHookHandled(BaseModel):
 
 
 class CrawlRequest(BaseModel):
-    """One work item of a crawl as its handler receives it (ADR 0093)."""
+    """
+    One work item of a crawl as its handler receives it (ADR 0093).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
     )
     body: HttpBody | None = None
-    """The body it is sent with, if any."""
+    """
+    The body it is sent with, if any.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     depth: Annotated[int | None, Field(ge=0)] = 0
     """
     Its depth in the crawl: `0` for a seed, `parent + 1` for an enqueued
@@ -3591,6 +4188,8 @@ class CrawlRequestEnqueueLinksByClickingElementsParams(BaseModel):
     What `crawl_request.enqueue_links_by_clicking_elements` takes: a locator on
     the attempt's browser page whose matched elements are clicked in document
     order through the guard to discover script-only links (ADR 0093; issue 1087).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3637,6 +4236,8 @@ class CrawlRequestEnqueueLinksParams(BaseModel):
     """
     What `crawl_request.enqueue_links` takes: every link a locator matches,
     to add from one attempt under one Label (ADR 0093).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3690,6 +4291,8 @@ class CrawlRequestEnqueueParams(BaseModel):
     """
     What `crawl_request.enqueue` takes: one request to add, from one attempt
     of a crawl request.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3697,7 +4300,11 @@ class CrawlRequestEnqueueParams(BaseModel):
         arbitrary_types_allowed=True,
     )
     body: HttpBody | None = None
-    """The body it is sent with, if any."""
+    """
+    The body it is sent with, if any.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     crawl_request_id: str
     """The ID of the crawl request whose attempt enqueues."""
     forefront: bool | None = False
@@ -3733,6 +4340,8 @@ class CrawlRequestEnqueueParams(BaseModel):
     itself. Absent, for an attempt given no page, the crawl request's
     own URL is the base. A page no fetch tier serves fails a relative
     `url` with `closed`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     payload: Any | None = None
     """The data the program attaches for its handler."""
@@ -3761,6 +4370,8 @@ class CrawlRequestHandleParams(BaseModel):
     """
     What `crawl_request.handle` gives the handler: one attempt of one work
     item, under its lease.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3785,6 +4396,8 @@ class CrawlRequestHandleParams(BaseModel):
     them, the encoding its document was decoded with, and the
     `request_id` whose body `response.body` reads (ADRs 0093 and 0119).
     None when the browser's navigation answered none.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     run_id: RunId
     """The crawl's Run."""
@@ -3803,6 +4416,8 @@ class CrawlRequestHandled(BaseModel):
     declared expected Record total (ADR 0020); Records reach the engine
     through `crawl_request.push` (ADR 0103) and commit once with the
     attempt under its lease (ADR 0003).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3819,6 +4434,8 @@ class CrawlRequestHandled(BaseModel):
     """
     Its handler's skip: the request ends `skipped` with the reason
     `handler`, and the attempt's Records are discarded.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -3826,6 +4443,8 @@ class CrawlRequestLinks(BaseModel):
     """
     What `crawl_request.links` answers: each element its locator matched,
     in document order.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3836,7 +4455,11 @@ class CrawlRequestLinks(BaseModel):
 
 
 class CrawlRequestOutcome1(BaseModel):
-    """Its handler returned, and what it staged was committed."""
+    """
+    Its handler returned, and what it staged was committed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3862,7 +4485,11 @@ class CrawlRequestOutcome1(BaseModel):
     seeds answered `added` that the commit did not add, in order.
     """
     nothing_committed: NothingCommitted | None = None
-    """Why it committed no Record, when it committed none."""
+    """
+    Why it committed no Record, when it committed none.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     records: list[DatasetRecords]
     """
     Per Dataset its handler pushed into, the Records committed,
@@ -3871,7 +4498,11 @@ class CrawlRequestOutcome1(BaseModel):
 
 
 class CrawlRequestOutcome2(BaseModel):
-    """Its last attempt failed, and no retry is left."""
+    """
+    Its last attempt failed, and no retry is left.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3896,7 +4527,11 @@ class CrawlRequestOutcome2(BaseModel):
 
 
 class CrawlRequestOutcome3(BaseModel):
-    """A decision ended it."""
+    """
+    A decision ended it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3923,7 +4558,11 @@ class CrawlRequestOutcome3(BaseModel):
 
 
 class CrawlRequestOutcome4(BaseModel):
-    """The site refused it."""
+    """
+    The site refused it.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -3951,6 +4590,8 @@ class CrawlRequestOutcome5(BaseModel):
     """
     A Continuous crawl revisit found the page unchanged and ran no handler
     (ADR 0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -3977,6 +4618,8 @@ class CrawlRequestOutcome6(BaseModel):
     """
     A Continuous crawl URL answered 404 or 410 on `revisit.gone_after`
     revisits in a row and will not be revisited (ADR 0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4000,7 +4643,11 @@ class CrawlRequestOutcome6(BaseModel):
 
 
 class CrawlRequestOutcome7(UnknownMember):
-    """A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079)."""
+    """
+    A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4035,6 +4682,8 @@ class CrawlRequestOutcome(
         | CrawlRequestOutcome7
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         CrawlRequestOutcome1
         | CrawlRequestOutcome2
@@ -4048,11 +4697,17 @@ class CrawlRequestOutcome(
     How one crawl request ended (ADRs 0079 and 0102). A request that
     `run.retry_failed` re-admits ends again, and its later outcome
     supersedes this one: a reader keys outcomes by `request.id`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class CrawlRequestOutcomes(BaseModel):
-    """One page of `run.outcomes`."""
+    """
+    One page of `run.outcomes`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4069,7 +4724,11 @@ class CrawlRequestOutcomes(BaseModel):
 
 
 class CrawlRunHandlerParams(BaseModel):
-    """What `crawl.run_handler` takes (ADR 0105)."""
+    """
+    What `crawl.run_handler` takes (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4096,6 +4755,8 @@ class CrawlRunHandlerParams(BaseModel):
     """
     Optional Response recording replayed for any further requests the
     handler makes, and for the document when `response` is absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     recording_bytes: str | None = None
     """
@@ -4112,6 +4773,8 @@ class CrawlRunHandlerParams(BaseModel):
     """
     Inline saved document response; when absent, the document is looked up
     in `recording`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     settings: dict[str, Any] | None = None
     """Optional Run settings layered beneath Label settings."""
@@ -4119,13 +4782,19 @@ class CrawlRunHandlerParams(BaseModel):
     """
     The fetch tier to serve the document on (`http` by default, or the
     Label's forced `fetch.tier`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     url: str
     """The request URL."""
 
 
 class CrawlRunHandlerResult(BaseModel):
-    """What `crawl.run_handler` answers (ADR 0105)."""
+    """
+    What `crawl.run_handler` answers (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4156,7 +4825,11 @@ class CrawlRunHandlerResult(BaseModel):
 
 
 class CrawlRunHookParams(BaseModel):
-    """What `crawl.run_hook` takes (ADRs 0104 and 0105)."""
+    """
+    What `crawl.run_hook` takes (ADRs 0104 and 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4165,7 +4838,11 @@ class CrawlRunHookParams(BaseModel):
     attempt: Annotated[int | None, Field(ge=0)] = None
     """Which attempt number this is (1 by default)."""
     body: HttpBody | None = None
-    """Request body for `before_request`."""
+    """
+    Request body for `before_request`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     dataset: str | None = None
     """Target Dataset name for `before_record_commit`."""
     datasets: dict[str, DatasetDeclaration] | None = None
@@ -4183,7 +4860,11 @@ class CrawlRunHookParams(BaseModel):
     labels: dict[str, LabelDeclaration] | None = None
     """The crawl's declared Labels, by name."""
     method: HttpMethod | None = None
-    """HTTP method for `before_request` (`GET` by default)."""
+    """
+    HTTP method for `before_request` (`GET` by default).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     payload: Any | None = None
     """
     The request Payload, required when the Label declares a payload schema
@@ -4193,6 +4874,8 @@ class CrawlRunHookParams(BaseModel):
     """
     Error of the previous attempt for `before_request`; absent on a first
     attempt.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     record: Any | None = None
     """Staged Record data for `before_record_commit`."""
@@ -4201,6 +4884,8 @@ class CrawlRunHookParams(BaseModel):
     Optional Response recording replayed for anything else the Hook reaches,
     and for the document when `response` is absent on `after_response` or a
     page stage.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     recording_bytes: str | None = None
     """
@@ -4217,6 +4902,8 @@ class CrawlRunHookParams(BaseModel):
     """
     Inline saved document response for `after_response` and the page stages;
     when absent on those stages, looked up from `recording`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     secret_headers: dict[str, SecretHeader] | None = None
     """
@@ -4226,7 +4913,11 @@ class CrawlRunHookParams(BaseModel):
     settings: dict[str, Any] | None = None
     """Optional Run settings layered beneath Label settings."""
     tier: FetchTier | None = None
-    """The fetch tier (`http` by default, or the Label's forced `fetch.tier`)."""
+    """
+    The fetch tier (`http` by default, or the Label's forced `fetch.tier`).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     url: str
     """The request URL."""
 
@@ -4236,6 +4927,8 @@ class CrawlStarted(BaseModel):
     What `crawl.start` answers: the Run it started or reopened, and each
     seed's original answer in order, so `run.seeds()` answers with no round
     trip, including after a resume (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4263,7 +4956,11 @@ class CrawlStarted(BaseModel):
 
 
 class DatasetList(BaseModel):
-    """What `dataset.list` answers."""
+    """
+    What `dataset.list` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4273,7 +4970,11 @@ class DatasetList(BaseModel):
 
 
 class DatasetQueryResult(BaseModel):
-    """What `dataset.query` answers."""
+    """
+    What `dataset.query` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4308,7 +5009,11 @@ class EncodingProvenance(BaseModel):
 
 
 class Export(BaseModel):
-    """What `run.export` answers once the Export's file is whole (ADR 0103)."""
+    """
+    What `run.export` answers once the Export's file is whole (ADR 0103).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4342,7 +5047,11 @@ class Export(BaseModel):
 
 
 class FailedRequests(BaseModel):
-    """What `run.failed_requests` answers."""
+    """
+    What `run.failed_requests` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4357,6 +5066,8 @@ class FetchRequestParams(BaseModel):
     hop to send after the engine's page-class and domain-policy checks (ADRs
     0033, 0104 and 0129). Fields a newer engine adds are ignored by the
     receiver (ADRs 0077 and 0082).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4366,6 +5077,8 @@ class FetchRequestParams(BaseModel):
     """
     The request's body, in Base64 (RFC 4648, with padding), when it has
     one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     handler: str | None = None
     """
@@ -4395,6 +5108,8 @@ class FetchRequestResult(BaseModel):
     HTTP response, a 3xx returned as an answer so the engine checks and asks
     for its redirect target as a new request (ADRs 0033 and 0129). Any unknown
     field is refused and becomes `fetch_handler_failed`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4413,6 +5128,8 @@ class FollowRule(BaseModel):
     The links a page of a declared Label enqueues, as `enqueueLinks` takes
     them: each `links` matches, under `label`, narrowed by `include` and
     `exclude`, at most `limit` of them.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4439,6 +5156,8 @@ class FreshnessReport(BaseModel):
     median and largest lag across overdue revisits, counts of `unchanged`,
     `gone` and changed revisits, and trusted `<lastmod>` hosts, overall
     and per domain.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4452,14 +5171,22 @@ class FreshnessReport(BaseModel):
     gone: Annotated[int, Field(ge=0)]
     """How many URLs ended `gone`."""
     largest_lag: Duration | None = None
-    """Largest lag across overdue revisits; absent when none are overdue."""
+    """
+    Largest lag across overdue revisits; absent when none are overdue.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     lastmod_trust: list[LastmodTrustHost] | None = None
     """
     Per-host `<lastmod>` trust ledger entries (confirmed, false claims,
     misses, and current trust status), sorted by host (ADR 0139, spec #1836).
     """
     median_lag: Duration | None = None
-    """Median lag across overdue revisits; absent when none are overdue."""
+    """
+    Median lag across overdue revisits; absent when none are overdue.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     news_false_claims: dict[str, NewsFalseClaimsAdditionalProperty] | None = None
     """
     False claims per host from unlearned freshness hints
@@ -4474,7 +5201,11 @@ class FreshnessReport(BaseModel):
 
 
 class HookEnd1(BaseModel):
-    """The Hook returned normally, with its stage-specific change (if any)."""
+    """
+    The Hook returned normally, with its stage-specific change (if any).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4483,6 +5214,8 @@ class HookEnd1(BaseModel):
     """
     Replacement response body returned by an `after_response` Hook, if
     any.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     headers: dict[str, Any] | None = None
     """Plain header edits returned by a `before_request` Hook, if any."""
@@ -4513,6 +5246,8 @@ class HookEnd(
         | HookEnd8
     ]
 ):
+    """Experimental: outside semver until it is promoted (ADR 0030)."""
+
     root: (
         HookEnd1
         | HookEnd2
@@ -4523,11 +5258,19 @@ class HookEnd(
         | HookEnd7
         | HookEnd8
     )
-    """How a `crawl.run_hook` call ended (ADRs 0079, 0104 and 0105)."""
+    """
+    How a `crawl.run_hook` call ended (ADRs 0079, 0104 and 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class InFlightRequest(BaseModel):
-    """A request being fetched or handled (ADR 0102)."""
+    """
+    A request being fetched or handled (ADR 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4550,6 +5293,8 @@ class InFlightRequest(BaseModel):
     While the request waits for a navigation gate's permit, why it waits
     and the setting behind it, as a [`WaitGroup`] carries them (ADRs 0093
     and 0102).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -4573,6 +5318,8 @@ class LearnedRule(BaseModel):
     A URL rule the Frontier learned from the pages it fetched (ADRs 0005
     and 0120), on one host and so never across a registrable domain, with
     its evidence and every URL it merged, so each merge can be audited.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4587,7 +5334,11 @@ class LearnedRule(BaseModel):
     evidence: str
     """What it was learned from, naming the URLs."""
     form: EquivalentForm | None = None
-    """The form it merges, for an `equivalent_form`."""
+    """
+    The form it merges, for an `equivalent_form`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     host: str
     """The host it holds on."""
     kind: LearnedRuleKind
@@ -4650,7 +5401,11 @@ class QueryInvalidDetails(BaseModel):
 
 
 class RecordFilter(BaseModel):
-    """Which Records a page takes: those that meet every condition."""
+    """
+    Which Records a page takes: those that meet every condition.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -4658,7 +5413,11 @@ class RecordFilter(BaseModel):
     fields: list[FieldFilter] | None = None
     """Conditions on the Records' fields, every one met."""
     wall: WallFilter | None = None
-    """The Wall marker a Record carries or not; absent takes both."""
+    """
+    The Wall marker a Record carries or not; absent takes both.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class RecordInvalidDetails(BaseModel):
@@ -4683,6 +5442,8 @@ class RecordSort(BaseModel):
     """
     The order of a page's Records: by one top-level field, Records that
     lack it last, then by number.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4698,6 +5459,8 @@ class RunAddSeedsParams(BaseModel):
     """
     What `run.add_seeds` takes: the running crawl its Client streams seeds
     to.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4709,6 +5472,8 @@ class RunAddSeedsParams(BaseModel):
     The attempt that adds them, when a handler streams seeds through its
     context's `run`; absent, the program streams them from outside any
     attempt.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     run_id: RunId
     """The crawl's Run."""
@@ -4723,14 +5488,26 @@ class Seed(RootModel[RequestSeed | SitemapSeed | SyndicationSeed]):
 
 
 class Seeds(RootModel[list[Seed]]):
-    """A crawl's seeds, at least one."""
+    """
+    A crawl's seeds, at least one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     root: Annotated[list[Seed], Field(min_length=1)]
-    """A crawl's seeds, at least one."""
+    """
+    A crawl's seeds, at least one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
 
 class SinkDeliver(BaseModel):
-    """What `sink.deliver` answers (ADR 0026)."""
+    """
+    What `sink.deliver` answers (ADR 0026).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4749,7 +5526,11 @@ class SinkDeliver(BaseModel):
 
 
 class SinkListEntry(BaseModel):
-    """One Sink in `sink.list`'s answer (ADR 0026)."""
+    """
+    One Sink in `sink.list`'s answer (ADR 0026).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4760,6 +5541,8 @@ class SinkListEntry(BaseModel):
     """
     Its Guarantee class, when probed or recorded on a Run; none when
     probing failed outside any Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     name: str
     """The Sink's name, its key under `sinks`."""
@@ -4774,6 +5557,8 @@ class SinkListEntry(BaseModel):
     """
     Its delivery status on the named Run; absent when listing
     configured Sinks outside a single Run.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
@@ -4783,6 +5568,8 @@ class SinkPluginDeliverParams(BaseModel):
     batch of Records from one Dataset, carrying ADR 0008's delivery ID and run
     epoch (ADRs 0008, 0026, 0033 and 0104). Fields a newer engine adds are
     ignored by the receiver (ADRs 0077 and 0082).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4821,6 +5608,8 @@ class SinkPluginDeliverResult(BaseModel):
     """
     What a Sink Plugin or SDK handler answers to `sink.deliver` (ADRs 0026, 0033
     and 0104). Unknown fields are refused and become `sink_handler_failed`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4841,6 +5630,8 @@ class SinkPluginProbeParams(BaseModel):
     """
     What `sink.probe` hands a Sink Plugin or SDK handler (ADRs 0026 and 0033).
     Fields a newer engine adds are ignored by the receiver (ADRs 0077 and 0082).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4865,7 +5656,11 @@ class SinkPluginProbeParams(BaseModel):
 
 
 class SinkProbe(BaseModel):
-    """What `sink.probe` answers."""
+    """
+    What `sink.probe` answers.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4877,7 +5672,11 @@ class SinkProbe(BaseModel):
 
 
 class SinkReport(BaseModel):
-    """A Sink that applies to a crawl's Run (ADRs 0026 and 0103)."""
+    """
+    A Sink that applies to a crawl's Run (ADRs 0026 and 0103).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -4932,6 +5731,8 @@ class CrawlHookHandleParams(BaseModel):
     """
     What `crawl_hook.handle` gives the program: one call of one Hook, for
     one attempt of a work item, under its lease.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -4950,19 +5751,29 @@ class CrawlHookHandleParams(BaseModel):
     """
     At `before_navigation`, `after_navigation` and `page_ready`, Collie's
     page ID for this attempt (ADR 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     previous_error: AttemptError | None = None
     """
     At `before_request`, the error of the attempt before; absent on the
     first attempt (ADR 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     record: PushedRecord | None = None
     """
     At `before_record_commit`, the Record about to commit and its
     Dataset.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     response: PageResponse | None = None
-    """At `after_response`, the final response after redirects (ADR 0104)."""
+    """
+    At `after_response`, the final response after redirects (ADR 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     run_id: RunId
     """The crawl's Run."""
     secret_headers: dict[str, SecretHeader] | None = None
@@ -4977,11 +5788,17 @@ class CrawlHookHandleParams(BaseModel):
     """
     The Fetch tier running this attempt (`before_request`, and the page
     stages when known; ADR 0104).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
 
 class CrawlRunHookResult(BaseModel):
-    """What `crawl.run_hook` answers (ADRs 0104 and 0105)."""
+    """
+    What `crawl.run_hook` answers (ADRs 0104 and 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -5001,6 +5818,8 @@ class CrawlRunProgress(RunProgress):
     """
     A crawl's progress (ADR 0102): what a crawl adds to every Run's, a part
     no area supplied being absent.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5010,9 +5829,17 @@ class CrawlRunProgress(RunProgress):
     at: PointInTime
     """When the engine read it."""
     checkpoint_at: PointInTime | None = None
-    """When its last Checkpoint was written, once one was."""
+    """
+    When its last Checkpoint was written, once one was.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     concurrency: CrawlConcurrency | None = None
-    """Its handlers running and the Resource governor's level."""
+    """
+    Its handlers running and the Resource governor's level.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     epoch: Annotated[int, Field(ge=0)]
     """Its run epoch (ADR 0003), which a resume or a migration advances."""
     idle: bool | None = None
@@ -5032,9 +5859,17 @@ class CrawlRunProgress(RunProgress):
     lifecycle: Lifecycle
     """Where the Run is."""
     message: ProgressMessage | None = None
-    """The program's own status line, once it set one."""
+    """
+    The program's own status line, once it set one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     next_due_at: PointInTime | None = None
-    """When a Continuous crawl's next revisit is due while idle (ADR 0139)."""
+    """
+    When a Continuous crawl's next revisit is due while idle (ADR 0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     pauses: list[HumanPause]
     """Each Human pause waiting (ADR 0092)."""
     position: Annotated[int, Field(ge=0)]
@@ -5043,7 +5878,11 @@ class CrawlRunProgress(RunProgress):
     `run.progress`'s `after` takes it.
     """
     requests: RequestProgress | None = None
-    """Its requests by state."""
+    """
+    Its requests by state.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     run_id: RunId
     """The Run's ID."""
     sitemaps: list[SitemapReport] | None = None
@@ -5051,11 +5890,17 @@ class CrawlRunProgress(RunProgress):
     sources: list[SourceReport] | None = None
     """Each syndication source's reads, failures and entry counts (ADR 0139)."""
     stop_reason: StopReason | None = None
-    """Why it stopped, once it did."""
+    """
+    Why it stopped, once it did.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     storage: RunStorage | None = None
     """
     The worst storage level among the filesystems the Run writes to,
     once one is above `normal` (ADR 0122).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     waiting: list[WaitGroup] | None = None
     """Why its due requests wait, one group per reason."""
@@ -5063,6 +5908,8 @@ class CrawlRunProgress(RunProgress):
     """
     Current non-fatal warning on the Run, such as `lead_unreachable` when a
     Daemon group's Lead Daemon cannot be reached (ADR 0055).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     writer: RunWriter
     """Whether an engine works it."""
@@ -5074,6 +5921,8 @@ class CrawlRunReport(RunReport):
     report, a part no area supplied being absent. On the wire, a crawl's
     parts sit beside every Run's, which a reader of [`RunReport`] keeps among
     its `kind_parts`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5086,12 +5935,18 @@ class CrawlRunReport(RunReport):
     absent otherwise.
     """
     checkpoint: Checkpoint | None = None
-    """The last Checkpoint written of it in this engine, when one was."""
+    """
+    The last Checkpoint written of it in this engine, when one was.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     clean_up_rules: CleanUpRulesReport | None = None
     """
     The Clean-up rules version and publication date the Run held to, and
     any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
     0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     completeness: Completeness
     """Whether its results cover its scope."""
@@ -5104,21 +5959,33 @@ class CrawlRunReport(RunReport):
     The error the call that ends it raises: the one that failed a
     `failed` Run, or a write at its end that failed, such as its Plan
     file's (ADR 0116).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     freshness: FreshnessReport | None = None
     """
     Freshness metrics of a Continuous crawl: revisits overdue, lag,
     revisit outcome counts and trusted `<lastmod>` hosts, overall and
     per domain (ADR 0139). Absent on a batch crawl.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     learned_rules: list[LearnedRule] | None = None
     """Its Frontier's learned URL rules (ADR 0005)."""
     lifecycle: Lifecycle
     """Where it ended."""
     nothing_done: NothingDone | None = None
-    """Why the call that answered it did nothing, when it did nothing."""
+    """
+    Why the call that answered it did nothing, when it did nothing.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     plan: PlanReport | None = None
-    """What it did with its Plan file (ADR 0091)."""
+    """
+    What it did with its Plan file (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     plugins: list[PluginRun] | None = None
     """Each Plugin that ran (ADRs 0016 and 0033)."""
     policy_version: str | None = None
@@ -5127,7 +5994,11 @@ class CrawlRunReport(RunReport):
     (ADR 0031).
     """
     recording: RecordingReport | None = None
-    """What it did with the Response recording its start named (ADR 0105)."""
+    """
+    What it did with the Response recording its start named (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     records: list[DatasetRecords] | None = None
     """Its Records, per Dataset (ADR 0103)."""
     redone: RedoneReport | None = None
@@ -5135,9 +6006,15 @@ class CrawlRunReport(RunReport):
     How much work a resumed Run redid after its prior epoch stopped with
     uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
     and 0142). Absent when nothing was redone.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     requests: RequestCounts | None = None
-    """How its requests ended."""
+    """
+    How its requests ended.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     revisits_at_min: list[str] | None = None
     """
     URLs in a Continuous crawl changing faster than their Revisit policy's
@@ -5159,7 +6036,11 @@ class CrawlRunReport(RunReport):
     started_at: PointInTime
     """When it started."""
     stop_reason: StopReason | None = None
-    """Why it stopped, when it did."""
+    """
+    Why it stopped, when it did.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     uncertain_effects: list[UncertainEffect] | None = None
     """
     Each Effect it left uncertain, until a person reconciles it (ADR
@@ -5181,7 +6062,11 @@ class CrawlRunReport(RunReport):
 
 
 class DatasetPageParams(BaseModel):
-    """What `dataset.page` takes."""
+    """
+    What `dataset.page` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -5198,13 +6083,21 @@ class DatasetPageParams(BaseModel):
     dataset: str
     """The Dataset's name."""
     filter: RecordFilter | None = None
-    """Which Records to take; absent, every one."""
+    """
+    Which Records to take; absent, every one.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     limit: Annotated[int | None, Field(ge=0)] = None
     """The most Records the page carries, from 1 to 1000; absent, 100."""
     run_id: RunId
     """The crawl's Run."""
     sort: RecordSort | None = None
-    """Their order; absent, by number."""
+    """
+    Their order; absent, by number.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     through: Annotated[int | None, Field(ge=0)] = None
     """
     The previous page's `through`, so every page reads the Records
@@ -5217,6 +6110,8 @@ class DeclaredLabel(BaseModel):
     """
     One Label of a [`CrawlDeclaration`]: as `crawl.start`'s `labels` declare
     one, with what each of its pages follows and extracts.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5310,7 +6205,11 @@ class RecordProvenance(BaseModel):
 
 
 class RunAddSeedParams(BaseModel):
-    """What `run.add_seed` takes: one seed for a running crawl."""
+    """
+    What `run.add_seed` takes: one seed for a running crawl.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -5321,6 +6220,8 @@ class RunAddSeedParams(BaseModel):
     The attempt that adds it, when a handler adds it through its
     context's `run`; absent, the program adds it from outside any
     attempt.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     run_id: RunId
     """The crawl's Run."""
@@ -5333,6 +6234,8 @@ class RunReportSoFar(BaseModel):
     What `run.report_so_far` answers for a Continuous crawl while it runs
     (ADR 0139): built from the same parts as the Run report, with no Verdict
     and no Completeness.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5340,25 +6243,47 @@ class RunReportSoFar(BaseModel):
         arbitrary_types_allowed=True,
     )
     checkpoint: Checkpoint | None = None
-    """The last Checkpoint written of it in this engine, when one was."""
+    """
+    The last Checkpoint written of it in this engine, when one was.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     clean_up_rules: CleanUpRulesReport | None = None
     """
     The Clean-up rules version and publication date the Run holds to, and
     any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
     0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     error: EndingError | None = None
-    """The error that ended it, if it already ended failed."""
+    """
+    The error that ended it, if it already ended failed.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     freshness: FreshnessReport | None = None
-    """Freshness metrics overall and per domain (ADR 0139)."""
+    """
+    Freshness metrics overall and per domain (ADR 0139).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     learned_rules: list[LearnedRule] | None = None
     """Its Frontier's learned URL rules so far (ADR 0005)."""
     lifecycle: Lifecycle
     """Where it stands in its lifecycle (`running` while live)."""
     nothing_done: NothingDone | None = None
-    """Why the Run did nothing, if applicable."""
+    """
+    Why the Run did nothing, if applicable.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     plan: PlanReport | None = None
-    """What it did with its Plan file (ADR 0091)."""
+    """
+    What it did with its Plan file (ADR 0091).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     plugins: list[PluginRun] | None = None
     """Each Plugin that ran (ADRs 0016 and 0033)."""
     policy_version: str | None = None
@@ -5367,11 +6292,19 @@ class RunReportSoFar(BaseModel):
     (ADR 0031).
     """
     recording: RecordingReport | None = None
-    """What it did with the Response recording its start named (ADR 0105)."""
+    """
+    What it did with the Response recording its start named (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     records: list[DatasetRecords] | None = None
     """Its Records so far, per Dataset (ADR 0103)."""
     requests: RequestCounts | None = None
-    """How its requests ended so far."""
+    """
+    How its requests ended so far.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     revisits_at_min: list[str] | None = None
     """URLs changing faster than their Revisit policy's `min` interval allows (ADR 0139)."""
     run_id: RunId
@@ -5387,7 +6320,11 @@ class RunReportSoFar(BaseModel):
     started_at: PointInTime
     """When it started."""
     stop_reason: StopReason | None = None
-    """Why it stopped, if it already ended stopped."""
+    """
+    Why it stopped, if it already ended stopped.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     uncertain_effects: list[UncertainEffect] | None = None
     """Each Effect left uncertain so far (ADR 0106)."""
     usage: RunUsage
@@ -5402,7 +6339,11 @@ class RunReportSoFar(BaseModel):
 
 
 class SinkList(BaseModel):
-    """What `sink.list` answers (ADR 0026)."""
+    """
+    What `sink.list` answers (ADR 0026).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -5418,6 +6359,8 @@ class CrawlDeclaration(BaseModel):
     it declares no Label and no Dataset of its own, else it fails with
     `invalid_params`, and never with `extraction` too, else it fails with
     `setting_invalid`; `extraction` is its one-Label shorthand.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
 
     model_config = ConfigDict(
@@ -5445,7 +6388,11 @@ class CrawlDeclaration(BaseModel):
 
 
 class CrawlStartParams(BaseModel):
-    """What `crawl.start` takes."""
+    """
+    What `crawl.start` takes.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="forbid",
@@ -5475,6 +6422,8 @@ class CrawlStartParams(BaseModel):
     shorthand. Such a start declares no Label and no Dataset of its own,
     else it fails with `invalid_params`, and names no `extraction`, else
     it fails with `setting_invalid`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     detached: bool | None = None
     """
@@ -5491,6 +6440,8 @@ class CrawlStartParams(BaseModel):
     declares no Dataset of its own, else it fails with
     `invalid_params`. None for a crawl whose program handles its
     requests.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     group_member: str | None = None
     """Optional Group member pin in a Daemon group (ADR 0055)."""
@@ -5521,11 +6472,21 @@ class CrawlStartParams(BaseModel):
     """
     Partition count for a Partitioned crawl (ADR 0054): a positive integer
     or `"auto"` for one Partition per eligible Group member.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
     """
     project: ProjectSettings | None = None
-    """The project configuration the Client found, layer 3 (ADR 0083)."""
+    """
+    The project configuration the Client found, layer 3 (ADR 0083).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recording: Recording | None = None
-    """The Response recording the crawl replays or records (ADR 0105)."""
+    """
+    The Response recording the crawl replays or records (ADR 0105).
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
     recording_bytes: str | None = None
     """
     The Response recording's bytes in Base64, when the SDK read the file on
@@ -5574,7 +6535,11 @@ class DatasetRecord(BaseModel):
 
 
 class DatasetSearchPage(BaseModel):
-    """One page of `dataset.search`."""
+    """
+    One page of `dataset.search`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",
@@ -5586,7 +6551,11 @@ class DatasetSearchPage(BaseModel):
 
 
 class DatasetPage(BaseModel):
-    """One page of `dataset.page`."""
+    """
+    One page of `dataset.page`.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
 
     model_config = ConfigDict(
         extra="allow",

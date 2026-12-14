@@ -78,6 +78,7 @@ pub(super) fn generate(layer: &Layer) -> Result<Generated> {
     super::open_values::typescript_input(&mut input);
     super::open_values::unknown_members(&mut input, None)?;
     intersections::fields_beside_members_as_intersections(&mut input);
+    mark_experimental_definitions(&mut input, &layer.experimental_types);
     // The header comes first, then the imports, then the generator's
     // output, which has no banner of its own.
     let prefix = if replaced.is_empty() {
@@ -412,6 +413,12 @@ fn operations(layer: &Layer) -> String {
         "\n/** The params and result of each of {product}'s operations. */\nexport interface {product}OperationTypes {{\n"
     );
     for operation in &layer.operations {
+        text.push_str(&doc(
+            "  ",
+            &operation.description,
+            operation.stability,
+            operation.deprecated.as_ref(),
+        ));
         let _ = writeln!(
             text,
             "  {:?}: {{ params: {}; result: {} }};",
@@ -636,7 +643,7 @@ pub(super) fn plugins(layer: &Layer) -> String {
                     if index > 0 {
                         text.push('\n');
                     }
-                    text.push_str(&doc("  ", &method.description, Stability::Stable, None));
+                    text.push_str(&doc("  ", &method.description, kind.stability, None));
                     let _ = writeln!(
                         text,
                         "  {}(request: {}, options: CallOptions): {} | Promise<{}>;",
@@ -1030,10 +1037,16 @@ fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<St
     let mut text = String::new();
     for sub_object in &handle.sub_objects {
         let sub_class = format!("{class}{}", pascal(sub_object.name));
+        let stability = sub_object_stability(sub_object);
+        let summary = format!(
+            "The `{}` of a `{class}` (ADR 0099).",
+            camel(sub_object.name)
+        );
+        text.push('\n');
+        text.push_str(&doc("", &summary, stability, None));
         let _ = write!(
             text,
-            "\n/** The `{}` of a `{class}` (ADR 0099). */\nexport class {sub_class} {{\n  readonly #host: {host};\n\n  /** @internal A `{class}` holds its own; a program never constructs one. */\n  constructor(host: {host}) {{\n    this.#host = host;\n  }}\n",
-            camel(sub_object.name)
+            "export class {sub_class} {{\n  readonly #host: {host};\n\n  /** @internal A `{class}` holds its own; a program never constructs one. */\n  constructor(host: {host}) {{\n    this.#host = host;\n  }}\n",
         );
         for held in &sub_object.members {
             text.push('\n');
@@ -1042,6 +1055,152 @@ fn sub_object_classes(class: &str, host: &str, handle: &Handle<'_>) -> Result<St
         text.push_str("}\n");
     }
     Ok(text)
+}
+
+/// A sub-object is Experimental when every operation it groups is Experimental.
+fn sub_object_stability(sub_object: &handles::SubObject<'_>) -> Stability {
+    if !sub_object.members.is_empty()
+        && sub_object
+            .members
+            .iter()
+            .all(|member| member.operation.stability == Stability::Experimental)
+    {
+        Stability::Experimental
+    } else {
+        Stability::Stable
+    }
+}
+
+/// What [`mark_experimental_helpers`] does to `json-schema-to-typescript`'s
+/// output, part of each output's recipe so a change here makes committed
+/// files stale.
+pub(super) const EXPERIMENTAL_HELPERS_REWRITE: &str =
+    "experimental-helpers: TSDoc @experimental on hoisted numbered helper types";
+
+/// Adds `/**\n * @experimental\n */` to every top-level numbered helper type
+/// (`Foo1`, `Foo2`, …) that `json-schema-to-typescript` hoists out of an
+/// Experimental top-level type (`Foo`) without copying its `TSDoc` tag
+/// (ADRs 0030 and 0099); `None` when nothing changed.
+pub(super) fn mark_experimental_helpers(source: &str) -> Option<String> {
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let mut experimental_bases = BTreeSet::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(name) = exported_type_name(line) else {
+            continue;
+        };
+        if preceding_jsdoc_has_experimental(&lines, index) {
+            experimental_bases.insert(name);
+        }
+    }
+    if experimental_bases.is_empty() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(source.len());
+    let mut changed = false;
+    for (index, line) in lines.iter().enumerate() {
+        if let Some(name) = exported_type_name(line) {
+            let base = name.trim_end_matches(|ch: char| ch.is_ascii_digit());
+            if base.len() < name.len()
+                && experimental_bases.contains(base)
+                && !preceding_jsdoc_has_experimental(&lines, index)
+            {
+                if index > 0 && lines[index - 1].trim() == "*/" {
+                    let close = lines[index - 1];
+                    let trim_len = out.len().saturating_sub(close.len());
+                    out.truncate(trim_len);
+                    out.push_str(" *\n * @experimental\n");
+                    out.push_str(close);
+                } else {
+                    out.push_str("/**\n * @experimental\n */\n");
+                }
+                changed = true;
+            }
+        }
+        out.push_str(line);
+    }
+    changed.then_some(out)
+}
+
+fn exported_type_name(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("export type ")
+        .or_else(|| line.strip_prefix("export interface "))?;
+    let name: &str = rest
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .next()?;
+    (!name.is_empty()).then_some(name)
+}
+
+fn preceding_jsdoc_has_experimental(lines: &[&str], index: usize) -> bool {
+    if index == 0 || !lines[index - 1].trim().ends_with("*/") {
+        return false;
+    }
+    let mut cursor = index;
+    while cursor > 0 {
+        cursor -= 1;
+        let trimmed = lines[cursor].trim();
+        if trimmed.contains("@experimental") {
+            return true;
+        }
+        if trimmed.starts_with("/**") {
+            return false;
+        }
+    }
+    false
+}
+
+/// Appends `TSDoc`'s `@experimental` tag to every definition in `input["$defs"]`
+/// that belongs only to Experimental catalog entries (ADRs 0030 and 0099),
+/// including `allOf` union branches hoisted by `intersections.rs`.
+fn mark_experimental_definitions(input: &mut serde_json::Value, experimental: &BTreeSet<String>) {
+    let Some(definitions) = input
+        .get_mut("$defs")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for name in experimental {
+        let Some(object) = definitions
+            .get_mut(name)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        append_experimental_description(object);
+        if let Some(branches) = object
+            .get_mut("allOf")
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for branch in branches {
+                if let Some(branch_object) = branch.as_object_mut()
+                    && (branch_object.contains_key("oneOf") || branch_object.contains_key("anyOf"))
+                {
+                    append_experimental_description(branch_object);
+                }
+            }
+        }
+    }
+}
+
+fn append_experimental_description(object: &mut serde_json::Map<String, serde_json::Value>) {
+    let description = object
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim_end();
+    if description
+        .lines()
+        .any(|line| line.trim() == "@experimental")
+    {
+        return;
+    }
+    let marked = if description.is_empty() {
+        "@experimental".to_owned()
+    } else {
+        format!("{description}\n\n@experimental")
+    };
+    object.insert("description".to_owned(), serde_json::Value::String(marked));
 }
 
 /// The methods of `handle` that build a value without a call (ADR 0099).
@@ -1122,11 +1281,17 @@ fn handle_classes(layer: &Layer, handles: &[Handle<'_>]) -> Result<String> {
         }
         text.push_str(&holders::fields(handle, &operation_types));
         for sub_object in &handle.sub_objects {
+            let name = camel(sub_object.name);
+            text.push_str(&doc(
+                "  ",
+                &format!("Its `{name}`."),
+                sub_object_stability(sub_object),
+                None,
+            ));
             let _ = writeln!(
                 text,
-                "  /** Its `{name}`. */\n  readonly {name}: {class}{};",
-                pascal(sub_object.name),
-                name = camel(sub_object.name)
+                "  readonly {name}: {class}{};",
+                pascal(sub_object.name)
             );
         }
         let opened_param = format!(

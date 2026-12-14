@@ -118,6 +118,8 @@ impl Session {
 }
 
 /// The `keyboard` of a `page` (ADR 0099).
+///
+/// Experimental: outside semver until it is promoted (ADR 0030).
 #[derive(Clone, Debug)]
 pub struct PageKeyboard {
     pub(crate) host: crate::host::Host<::goodfetch_protocol::forms::PageId>,
@@ -185,6 +187,8 @@ impl Page {
     }
 
     /// Its `keyboard`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
     #[must_use]
     pub fn keyboard(&self) -> PageKeyboard {
         PageKeyboard {

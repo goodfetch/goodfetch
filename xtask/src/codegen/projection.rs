@@ -97,7 +97,7 @@ const CLIENT_READ_FORMATS: &[&str] = &["notification-payload"];
 
 /// The schemas of the bundle's [`CLIENT_READ_FORMATS`]; a bundle without
 /// one, such as a test fixture's, gives none.
-fn client_read_formats(bundle: &Value) -> impl Iterator<Item = &Value> {
+pub(super) fn client_read_formats(bundle: &Value) -> impl Iterator<Item = &Value> {
     bundle
         .get("formats")
         .and_then(Value::as_array)

@@ -628,6 +628,24 @@ fn arm_diverges(expr: &syn::Expr) -> bool {
     )
 }
 
+struct IntoInnerParamFinder<'a> {
+    params: &'a BTreeSet<String>,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for IntoInnerParamFinder<'_> {
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        if call.method == "into_inner"
+            && let syn::Expr::Path(path) = strip_wrappers(&call.receiver)
+            && let Some(ident) = path.path.get_ident()
+            && self.params.contains(&ident.to_string())
+        {
+            self.found = true;
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+}
+
 fn closure_calls_into_inner_on_param(expr: &syn::Expr) -> bool {
     let syn::Expr::Closure(closure) = strip_wrappers(expr) else {
         return false;
@@ -636,23 +654,7 @@ fn closure_calls_into_inner_on_param(expr: &syn::Expr) -> bool {
     if params.is_empty() {
         return false;
     }
-    struct Finder<'a> {
-        params: &'a BTreeSet<String>,
-        found: bool,
-    }
-    impl<'ast> Visit<'ast> for Finder<'_> {
-        fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-            if call.method == "into_inner"
-                && let syn::Expr::Path(path) = strip_wrappers(&call.receiver)
-                && let Some(ident) = path.path.get_ident()
-                && self.params.contains(&ident.to_string())
-            {
-                self.found = true;
-            }
-            visit::visit_expr_method_call(self, call);
-        }
-    }
-    let mut finder = Finder {
+    let mut finder = IntoInnerParamFinder {
         params: &params,
         found: false,
     };

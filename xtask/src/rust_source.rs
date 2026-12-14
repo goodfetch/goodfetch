@@ -277,12 +277,11 @@ fn normalize_relative(base: &str, rel: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     for component in Path::new(base).join(rel).components() {
         match component {
-            Component::CurDir => {}
             Component::ParentDir => {
                 parts.pop();
             }
             Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            Component::RootDir | Component::Prefix(_) => {}
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
     }
     parts.join("/")
@@ -536,7 +535,7 @@ mod tests {
     #[test]
     fn out_of_line_test_mods_tracks_cfg_test_and_cfg_all_test_modules() {
         let lib_file = syn::parse_file(
-            r#"
+            r"
             mod prod;
             #[cfg(test)]
             mod metamorphic;
@@ -544,7 +543,7 @@ mod tests {
                 #[cfg(all(test, unix))]
                 mod nested_test;
             }
-            "#,
+            ",
         )
         .unwrap();
         let bridge_file = syn::parse_file(

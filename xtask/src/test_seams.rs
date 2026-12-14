@@ -88,23 +88,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         ));
     }
 
-    let guide_path = root.join(GUIDE);
-    if guide_path.is_file() {
-        let guide_text =
-            std::fs::read_to_string(&guide_path).with_context(|| format!("reading {GUIDE}"))?;
-        if guide_text
-            .lines()
-            .any(|line| line.trim() == RETIRED_FREEZE_HEADING)
-        {
-            findings.push(Finding::new(
-                "retired-scripted-browsers-freeze-list",
-                GUIDE,
-                format!(
-                    "{GUIDE} still contains `{RETIRED_FREEZE_HEADING}`: `ScriptedBrowsers` is retired (spec #4190 / #4225) and no transitional freeze list is permitted"
-                ),
-            ));
-        }
-    }
+    check_retired_guide_heading(root, &mut findings)?;
 
     let mut allowed_prod_for_test: BTreeSet<(String, String)> = BTreeSet::new();
     let mut symbol_entries: Vec<&SeamEntry> = Vec::new();
@@ -130,8 +114,53 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         }
     }
 
-    // 1. Verify governed stand-ins and non-`*_for_test` production seams exist.
-    for entry in symbol_entries {
+    check_symbol_entries(root, &symbol_entries, &mut findings);
+    let scan = scan_crates(root)?;
+    check_cfg_test_entries(root, &cfg_test_entries, &scan.for_test, &mut findings);
+    check_prod_for_test(&allowed_prod_for_test, &scan.for_test, &mut findings);
+
+    // Enforce zero `ScriptedBrowsers` / `Launcher::scripted` / `Launcher::Scripted` usage workspace-wide.
+    for path in &scan.scripted {
+        findings.push(Finding::new(
+            "forbidden-scripted-browsers",
+            path,
+            "uncertified `ScriptedBrowsers` / `Launcher::scripted` is retired (spec #4190 / #4225); use pinned Chrome for Testing or `CertifiedFakeCdp` instead",
+        ));
+    }
+
+    Ok(findings)
+}
+
+struct CrateScan {
+    for_test: BTreeMap<(String, String), usize>,
+    scripted: BTreeSet<String>,
+}
+
+fn check_retired_guide_heading(root: &Path, findings: &mut Vec<Finding>) -> Result<()> {
+    let guide_path = root.join(GUIDE);
+    if !guide_path.is_file() {
+        return Ok(());
+    }
+    let guide_text =
+        std::fs::read_to_string(&guide_path).with_context(|| format!("reading {GUIDE}"))?;
+    if guide_text
+        .lines()
+        .any(|line| line.trim() == RETIRED_FREEZE_HEADING)
+    {
+        findings.push(Finding::new(
+            "retired-scripted-browsers-freeze-list",
+            GUIDE,
+            format!(
+                "{GUIDE} still contains `{RETIRED_FREEZE_HEADING}`: `ScriptedBrowsers` is retired (spec #4190 / #4225) and no transitional freeze list is permitted"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify governed stand-ins and non-`*_for_test` production seams exist.
+fn check_symbol_entries(root: &Path, entries: &[&SeamEntry], findings: &mut Vec<Finding>) {
+    for entry in entries {
         let full = root.join(&entry.file);
         match std::fs::read_to_string(&full) {
             Ok(source) if source.contains(entry.seam.as_str()) => {}
@@ -153,11 +182,13 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             )),
         }
     }
+}
 
-    // 2. Scan `crates/` for production `*_for_test` seams and `ScriptedBrowsers` usage.
+/// Scan `crates/` for production `*_for_test` seams and `ScriptedBrowsers` usage.
+fn scan_crates(root: &Path) -> Result<CrateScan> {
     let mut parsed_prod: Vec<(String, syn::File)> = Vec::new();
     let mut out_of_line_tests = OutOfLineTestMods::default();
-    let mut found_scripted: BTreeSet<String> = BTreeSet::new();
+    let mut scripted: BTreeSet<String> = BTreeSet::new();
     for path in tree::files(root, "crates")? {
         if Path::new(&path).extension().is_none_or(|ext| ext != "rs") {
             continue;
@@ -166,7 +197,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             std::fs::read_to_string(root.join(&path)).with_context(|| format!("reading {path}"))?;
 
         if has_scripted_usage(&source) {
-            found_scripted.insert(path.clone());
+            scripted.insert(path.clone());
         }
 
         if is_production_rust(&path) {
@@ -178,7 +209,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         }
     }
 
-    let mut found_for_test: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut for_test: BTreeMap<(String, String), usize> = BTreeMap::new();
     for (path, file) in &parsed_prod {
         if out_of_line_tests.contains(path) {
             continue;
@@ -186,12 +217,20 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         let mut finder = ForTestFinder { found: Vec::new() };
         finder.visit_file(file);
         for (name, line) in finder.found {
-            found_for_test.insert((path.clone(), name), line);
+            for_test.insert((path.clone(), name), line);
         }
     }
+    Ok(CrateScan { for_test, scripted })
+}
 
-    // Check `#[cfg(test)]` seams listed in the manifest still exist and stay gated.
-    for entry in cfg_test_entries {
+/// Check `#[cfg(test)]` seams listed in the manifest still exist and stay gated.
+fn check_cfg_test_entries(
+    root: &Path,
+    entries: &[&SeamEntry],
+    found_for_test: &BTreeMap<(String, String), usize>,
+    findings: &mut Vec<Finding>,
+) {
+    for entry in entries {
         if found_for_test.contains_key(&(entry.file.clone(), entry.seam.clone())) {
             // Unguarded production seam: reported below as `unlisted-test-seam`.
             continue;
@@ -222,9 +261,15 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             )),
         }
     }
+}
 
-    // Check production `*_for_test` seams against allowlist.
-    for ((path, name), line) in &found_for_test {
+/// Check production `*_for_test` seams against the allowlist.
+fn check_prod_for_test(
+    allowed_prod_for_test: &BTreeSet<(String, String)>,
+    found_for_test: &BTreeMap<(String, String), usize>,
+    findings: &mut Vec<Finding>,
+) {
+    for ((path, name), line) in found_for_test {
         if !allowed_prod_for_test.contains(&(path.clone(), name.clone())) {
             findings.push(Finding::new(
                 "unlisted-test-seam",
@@ -235,7 +280,7 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             ));
         }
     }
-    for (path, name) in &allowed_prod_for_test {
+    for (path, name) in allowed_prod_for_test {
         if !found_for_test.contains_key(&(path.clone(), name.clone())) {
             findings.push(Finding::new(
                 "stale-test-seam",
@@ -246,17 +291,6 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             ));
         }
     }
-
-    // Enforce zero `ScriptedBrowsers` / `Launcher::scripted` / `Launcher::Scripted` usage workspace-wide.
-    for path in &found_scripted {
-        findings.push(Finding::new(
-            "forbidden-scripted-browsers",
-            path,
-            "uncertified `ScriptedBrowsers` / `Launcher::scripted` is retired (spec #4190 / #4225); use pinned Chrome for Testing or `CertifiedFakeCdp` instead",
-        ));
-    }
-
-    Ok(findings)
 }
 
 fn has_scripted_usage(source: &str) -> bool {

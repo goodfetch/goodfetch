@@ -97,7 +97,7 @@ fn cfg_test_items_and_out_of_line_test_mods_are_ignored() {
         &[
             (
                 "crates/goodfetch-page/src/lib.rs",
-                r#"
+                r"
 #[cfg(test)]
 mod out_of_line;
 
@@ -108,7 +108,7 @@ mod inline_tests {
 
 #[cfg(all(test, unix))]
 pub fn unix_helper_for_test() {}
-"#,
+",
             ),
             (
                 "crates/goodfetch-page/src/out_of_line.rs",

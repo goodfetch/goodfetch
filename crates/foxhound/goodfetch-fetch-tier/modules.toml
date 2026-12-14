@@ -1,6 +1,7 @@
 # Which of goodfetch-fetch-tier's top-level modules may import which (ADR 0126).
 [modules]
 backend = ["driver", "headers", "proxied", "transports"]
+bench_api = ["charset"]
 cached = ["driver", "headers", "sync"]
 canonical = ["headers"]
 chain = ["driver", "headers", "pending_bytes", "redirects", "refresh"]

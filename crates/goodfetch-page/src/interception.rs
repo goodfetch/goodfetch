@@ -89,7 +89,7 @@ mod lookups;
 mod navigations;
 mod pipeline;
 mod routes;
-mod steps;
+pub(crate) mod steps;
 #[cfg(test)]
 pub(crate) mod tests;
 

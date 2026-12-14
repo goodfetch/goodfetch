@@ -30,10 +30,6 @@
     clippy::disallowed_methods,
     reason = "the filter broker service runs blocking Win32 I/O outside any async engine runtime"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "Windows service control callbacks and pipe handler threads run outside loom-tested engine concurrency (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -969,6 +965,45 @@ pub fn current_user_sid() -> io::Result<String> {
     Ok(result)
 }
 
+fn create_broker_pipe_instance(
+    pipe_name: &str,
+    pipe_wide: &[u16],
+    sd: PSECURITY_DESCRIPTOR,
+    first: bool,
+) -> Result<HANDLE, String> {
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
+            .expect("invariant: SECURITY_ATTRIBUTES fits in u32"),
+        lpSecurityDescriptor: sd,
+        bInheritHandle: FALSE,
+    };
+    let open_mode = if first {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
+    // SAFETY: creates one duplex byte-mode named pipe instance rejecting remote clients.
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            pipe_wide.as_ptr(),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            64 * 1024,
+            64 * 1024,
+            0,
+            &raw const sa,
+        )
+    };
+    if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
+        return Err(format!(
+            "CreateNamedPipeW({pipe_name}) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    Ok(pipe)
+}
+
 /// Serves the named pipe at `pipe_name` (restricted by `allowed_user_sid`'s
 /// SDDL DACL) until `stop_flag` becomes `true`, reconciling orphan filters on
 /// startup and coordinating engine drain on stop.
@@ -1024,37 +1059,8 @@ pub fn serve_pipe_loop(
     let active_clients = Arc::new(AtomicUsize::new(0));
     let mut first = true;
     while !stop_flag.load(Ordering::Acquire) {
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
-                .expect("invariant: SECURITY_ATTRIBUTES fits in u32"),
-            lpSecurityDescriptor: sd,
-            bInheritHandle: FALSE,
-        };
-        let open_mode = if first {
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
-        } else {
-            PIPE_ACCESS_DUPLEX
-        };
+        let pipe = create_broker_pipe_instance(pipe_name, &pipe_wide, sd, first)?;
         first = false;
-        // SAFETY: creates one duplex byte-mode named pipe instance rejecting remote clients.
-        let pipe = unsafe {
-            CreateNamedPipeW(
-                pipe_wide.as_ptr(),
-                open_mode,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                64 * 1024,
-                64 * 1024,
-                0,
-                &raw const sa,
-            )
-        };
-        if pipe == INVALID_HANDLE_VALUE || pipe.is_null() {
-            return Err(format!(
-                "CreateNamedPipeW({pipe_name}) failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
         // SAFETY: waits for one client connection.
         let connected = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
         if connected == FALSE {

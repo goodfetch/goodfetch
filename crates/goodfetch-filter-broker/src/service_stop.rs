@@ -33,11 +33,13 @@ impl ServiceStopCoordinator {
     /// stop request that arrived before the run started.
     #[must_use]
     pub fn begin_run(&self) -> Arc<AtomicBool> {
-        let flag = Arc::new(AtomicBool::new(self.stop_requested.load(Ordering::Acquire)));
+        let flag = Arc::new(AtomicBool::new(false));
         if let Some(mut slot) = self.active_flag.lock_if_live() {
+            if self.stop_requested.load(Ordering::Acquire) {
+                flag.store(true, Ordering::Release);
+            }
             *slot = Some(Arc::clone(&flag));
-        }
-        if self.stop_requested.load(Ordering::Acquire) {
+        } else if self.stop_requested.load(Ordering::Acquire) {
             flag.store(true, Ordering::Release);
         }
         flag
@@ -46,11 +48,13 @@ impl ServiceStopCoordinator {
     /// Signals stop to both the pending latch and any currently active service
     /// run immediately.
     pub fn request_stop(&self) {
-        self.stop_requested.store(true, Ordering::Release);
-        if let Some(slot) = self.active_flag.lock_if_live()
-            && let Some(flag) = slot.as_ref()
-        {
-            flag.store(true, Ordering::Release);
+        if let Some(slot) = self.active_flag.lock_if_live() {
+            self.stop_requested.store(true, Ordering::Release);
+            if let Some(flag) = slot.as_ref() {
+                flag.store(true, Ordering::Release);
+            }
+        } else {
+            self.stop_requested.store(true, Ordering::Release);
         }
     }
 
@@ -59,8 +63,10 @@ impl ServiceStopCoordinator {
     pub fn end_run(&self) {
         if let Some(mut slot) = self.active_flag.lock_if_live() {
             *slot = None;
+            self.stop_requested.store(false, Ordering::Release);
+        } else {
+            self.stop_requested.store(false, Ordering::Release);
         }
-        self.stop_requested.store(false, Ordering::Release);
     }
 }
 

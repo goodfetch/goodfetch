@@ -60,7 +60,8 @@ impl RunFiles {
     ///
     /// # Errors
     ///
-    /// When the file cannot be written.
+    /// When the engine's masks have been interrupted (refusing to store an
+    /// unmasked body) or the file cannot be written.
     ///
     /// # Cancel safety
     ///

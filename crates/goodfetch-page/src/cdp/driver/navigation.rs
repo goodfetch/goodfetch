@@ -143,6 +143,26 @@ pub(crate) enum Ended {
     Crashed,
 }
 
+/// How a gesture-requested main-frame navigation ended, once it did (#4783).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RequestedEnd {
+    /// A new document committed in the main frame (`Page.frameNavigated`), so
+    /// the caller must complete the `Runtime.getIsolateId` active-page barrier.
+    Committed,
+    /// Ended cleanly without committing a new document (same-document
+    /// navigation, download, or dismissed `beforeunload` dialog).
+    EndedWithoutDocument,
+    /// Stopped or aborted without being superseded (e.g. HTTP 204 or
+    /// `window.stop()`): probe the renderer via `Runtime.getIsolateId` so a
+    /// delayed `Inspector.targetCrashed` or superseding start is still seen.
+    AbortedOrStopped,
+    /// Another navigation superseded the requested navigation before its
+    /// document committed (`navigation_interrupted`).
+    Interrupted,
+    /// The page's renderer crashed (`page_crashed`).
+    Crashed,
+}
+
 /// How a navigation's command and the main frame's events left it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Followed {
@@ -466,35 +486,70 @@ impl Navigation {
         self.crashed
     }
 
+    /// Whether the main frame showed any navigation signal since the watch
+    /// began: a navigation request, start, commit, same-document navigation,
+    /// or download (#4783).
+    pub(crate) fn has_navigated(&self) -> bool {
+        self.requested.is_some()
+            || !self.started.is_empty()
+            || !self.committed.is_empty()
+            || self.within_document
+            || self.download.is_some()
+    }
+
     /// The URL the main frame was asked to navigate to in its own tab, as a
     /// gesture's input asks it to when it follows a link or submits a form.
     pub(super) fn requested(&self) -> Option<&str> {
         self.requested.as_deref()
     }
 
-    /// Whether the navigation the main frame was asked for reached a
-    /// document that committed, or ended without one: within its document,
-    /// as a download, cancelled, by the page's `beforeunload` dialog
-    /// dismissed, with the main frame stopped loading once it started, or
-    /// with its renderer crashed. One the browser failed otherwise ends once
-    /// its error page committed under its loader. A stop read before the
-    /// browser started a navigation to another document belongs to an
-    /// earlier load, whatever came between: the browser's start comes after
-    /// the renderer's request (#1766).
-    pub(super) fn requested_ended(&self) -> bool {
-        self.crashed
-            || self.within_document
-            || self.download.is_some()
-            || self.unload == Unload::Stayed
-            || (self.stopped && self.started.iter().any(|(_, within)| !within))
-            || self.started.iter().any(|(loader, within)| {
-                !within
-                    && (self.committed.contains(loader)
-                        || self
-                            .failed
-                            .get(loader)
-                            .is_some_and(|error| *error == NetError::Aborted))
-            })
+    /// Whether the main frame has already started a cross-document navigation.
+    pub(super) fn has_started_cross_document(&self) -> bool {
+        self.started.iter().any(|(_, within)| !within)
+    }
+
+    /// How the gesture-requested navigation ended, once it did (#4783):
+    /// committed, ended cleanly without a document, aborted/stopped without
+    /// supersession, superseded (`navigation_interrupted`), or crashed.
+    pub(super) fn requested_end(
+        &self,
+        superseded_by_engine: bool,
+        superseded_before_start: bool,
+    ) -> Option<RequestedEnd> {
+        if self.crashed {
+            return Some(RequestedEnd::Crashed);
+        }
+        if self.download.is_some() || self.unload == Unload::Stayed {
+            return Some(RequestedEnd::EndedWithoutDocument);
+        }
+        let mut cross = self
+            .started
+            .iter()
+            .filter(|(_, within)| !within)
+            .map(|(loader, _)| loader);
+        let Some(first) = cross.next() else {
+            return self
+                .within_document
+                .then_some(RequestedEnd::EndedWithoutDocument);
+        };
+        if self.committed.contains(first) {
+            return Some(RequestedEnd::Committed);
+        }
+        if superseded_before_start {
+            return Some(RequestedEnd::Interrupted);
+        }
+        let has_later = cross.next().is_some();
+        let first_aborted = self
+            .failed
+            .get(first)
+            .is_some_and(|error| *error == NetError::Aborted);
+        if has_later || (superseded_by_engine && (first_aborted || self.stopped)) {
+            return Some(RequestedEnd::Interrupted);
+        }
+        if first_aborted || self.stopped {
+            return Some(RequestedEnd::AbortedOrStopped);
+        }
+        None
     }
 
     /// How the `expected` navigation ended, once it did: where it arrived,

@@ -12,10 +12,13 @@
 //! that navigation's document committed, or once it ended without one
 //! (ADR 0085), within `timeout.navigation`, the page's turn, and the pointer
 //! with it, let go of meanwhile. Each check and the arming of the interception
-//! listener are one round trip into the guard's isolated world, and stability
-//! is waited for only while an animation or a transition runs. The locator is
-//! resolved again at every check, so a re-render that replaces its element
-//! changes nothing. A target live hiding hid has its rule lifted for the
+//! listener are one round trip into the guard's isolated world, requiring
+//! independent observations of stable geometry and semantic identity even
+//! without CSS animations or transitions, and rechecking identity at input.
+//! The locator is resolved again before verification, so a re-render that
+//! replaces its element can establish fresh stability while a post-verification
+//! material change in role, action name or control type never activates the
+//! substitute. A target live hiding hid has its rule lifted for the
 //! Session, and is looked at again at once (ADR 0047). At the deadline the
 //! last observation decides: still ambiguous raises `target_not_unique` with
 //! every match, anything else `deadline_exceeded` naming the step it waited
@@ -42,7 +45,8 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::runs::{PauseWatcher, Progress, RunSendWindow};
-use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form};
+use goodfetch_engine::sync::{AtomicBool, Ordering};
+use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form, WaitedFor};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::actions::{InputFile, SelectOption};
 use goodfetch_protocol::page::input::MouseButton;
@@ -58,17 +62,214 @@ use tokio::time::Instant;
 
 use self::check::{
     CALL_CHECK, CHECK, CLICK_EVENTS, CheckExtras, DISARM, GUARD_BUNDLE, HOVER_EVENTS, Seen, Step,
-    TAP_EVENTS, Target,
+    TAP_EVENTS, Target, TargetIdentity,
 };
-use crate::cdp::driver::PageDriver;
+use crate::cdp::driver::{GestureSettled, GestureWatch, PageDriver};
 use crate::cdp::{CdpPage, ExecutionContextId, KeyPress, Press, SyncMode, TargetSession, keys};
 use crate::errors::{Call, Unanswered};
 use crate::hiding::Hidden;
 use crate::human_input::{PageHumanInput, Point, Viewport};
 use crate::locator::{self, LocatorRef};
 use crate::page_owner::PageOwner;
-use crate::page_reads::Turn;
+use crate::page_reads::{ActiveGuardTarget, Turn};
 use crate::placeholders::{BoundSecret, PendingCodePause, ResolvedSecret};
+
+tokio::task_local! {
+    /// Whether the currently active forced gesture has dispatched real input to
+    /// the page, so Provenance still marks `forced_action` (`"unguarded": true`)
+    /// when the call subsequently fails or is cancelled (#4783).
+    static FORCED_DISPATCHED: Arc<AtomicBool>;
+}
+
+/// Marks that the current forced action has actually dispatched input to the
+/// page (ADR 0085, #4783).
+pub(super) fn mark_forced_dispatch(forced: bool) {
+    set_forced_dispatch(forced, true);
+}
+
+/// Sets whether the current forced action has dispatched input or page
+/// mutation (ADR 0085, #4783).
+pub(super) fn set_forced_dispatch(forced: bool, dispatched: bool) {
+    if forced {
+        let _ = FORCED_DISPATCHED.try_with(|flag| flag.store(dispatched, Ordering::Release));
+    }
+}
+
+/// Tracks whether the current action attempt has dispatched input or a
+/// page-mutating script, keeping `act`'s atomic `dispatched` flag and the
+/// task-local `FORCED_DISPATCHED` flag in lockstep (#4783).
+///
+/// Once [`Self::mark_irrevocable`] is called (for an irreversible input
+/// dispatch or an unconfirmed mutating check such as `WorldGone` or a
+/// child-frame probe failure), [`Self::clear_tentative`] becomes a no-op so
+/// later pre-mutation checks can never clear either flag.
+pub(super) struct DispatchTracker<'a> {
+    dispatched: &'a AtomicBool,
+    forced: bool,
+    irrevocable: bool,
+}
+
+impl<'a> DispatchTracker<'a> {
+    pub(super) const fn new(dispatched: &'a AtomicBool, forced: bool) -> Self {
+        Self {
+            dispatched,
+            forced,
+            irrevocable: false,
+        }
+    }
+
+    /// Marks input or a potentially-mutating check in flight; reversible via
+    /// [`Self::clear_tentative`] only if the operation later proves no
+    /// mutation occurred and nothing earlier was marked irrevocable.
+    pub(super) fn mark_tentative(&self) {
+        self.dispatched.store(true, Ordering::Release);
+        mark_forced_dispatch(self.forced);
+    }
+
+    /// Permanently marks that input or a possibly-mutating command was sent,
+    /// latching both flags so no later check can clear them.
+    pub(super) fn mark_irrevocable(&mut self) {
+        self.irrevocable = true;
+        self.dispatched.store(true, Ordering::Release);
+        mark_forced_dispatch(self.forced);
+    }
+
+    /// Clears both dispatch flags after an operation proved no mutation
+    /// occurred, unless an earlier irrevocable dispatch already latched them.
+    pub(super) fn clear_tentative(&self) {
+        if !self.irrevocable {
+            self.dispatched.store(false, Ordering::Release);
+            set_forced_dispatch(self.forced, false);
+        }
+    }
+
+    /// Returns whether input or a page mutation is currently considered
+    /// dispatched.
+    pub(super) fn is_dispatched(&self) -> bool {
+        self.dispatched.load(Ordering::Acquire)
+    }
+
+    /// Routes `error` through [`post_dispatch_error`] whenever input or a page
+    /// mutation is currently considered dispatched.
+    pub(super) fn map_error(
+        &self,
+        error: CallError,
+        request: &Request<'_>,
+        spent: Duration,
+    ) -> CallError {
+        if self.is_dispatched() {
+            post_dispatch_error(error, asked_of(request), spent + request.window.spent)
+        } else {
+            error
+        }
+    }
+
+    /// Builds the deadline error for `request`, upgrading to non-retryable
+    /// uncertain delivery with `observed` whenever a mutating check or input
+    /// dispatch may already have run.
+    pub(super) fn deadline_error(
+        &self,
+        request: &Request<'_>,
+        last: Seen,
+        spent: Duration,
+    ) -> CallError {
+        if self.is_dispatched() {
+            uncertain_at(
+                asked_of(request),
+                WaitedFor::BROWSER_ANSWER,
+                "the page mutation may already have run before the action's deadline passed without confirming whether it completed".to_owned(),
+                spent + request.window.spent,
+            )
+        } else {
+            deadline_error(request, last, spent)
+        }
+    }
+}
+
+/// Whether `seen` proves a `mutates_in_check` invocation returned before
+/// mutating the page.
+const fn is_pre_mutation_seen(seen: &Seen) -> bool {
+    matches!(
+        seen,
+        Seen::Waiting { .. }
+            | Seen::Unsupported { .. }
+            | Seen::Invalid { .. }
+            | Seen::Scroll { .. }
+    )
+}
+
+/// Cancel-safe guard returned by [`track_forced_dispatch`] that runs its
+/// `on_cancel` callback if dropped after forced input/mutation was dispatched
+/// (including while awaiting `trace::provenance`), and stops doing so once
+/// [`Self::disarm`] is called after provenance has finished recording (#4783).
+pub(crate) struct ForcedDispatchGuard<C: FnOnce()> {
+    flag: Option<Arc<AtomicBool>>,
+    on_cancel: Option<C>,
+}
+
+impl<C: FnOnce()> ForcedDispatchGuard<C> {
+    /// Returns whether forced input or page mutation was marked dispatched.
+    pub(crate) fn dispatched(&self) -> bool {
+        self.flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    /// Marks the guard as dispatched so cancellation while recording
+    /// provenance still runs `on_cancel`.
+    pub(crate) fn mark_dispatched(&self) {
+        if let Some(flag) = &self.flag {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Disarms the cancel callback once provenance has finished recording.
+    pub(crate) fn disarm(mut self) {
+        self.on_cancel = None;
+    }
+}
+
+impl<C: FnOnce()> Drop for ForcedDispatchGuard<C> {
+    fn drop(&mut self) {
+        if self.dispatched()
+            && let Some(on_cancel) = self.on_cancel.take()
+        {
+            on_cancel();
+        }
+    }
+}
+
+/// Runs `future` while tracking whether a forced gesture actually dispatched
+/// input or page mutation; returns the output alongside a
+/// [`ForcedDispatchGuard`] that stays armed until the caller calls
+/// [`ForcedDispatchGuard::disarm`] after Provenance has been recorded (#4783).
+pub(crate) async fn track_forced_dispatch<F, T, C>(
+    forced: bool,
+    future: F,
+    on_cancel: C,
+) -> (T, ForcedDispatchGuard<C>)
+where
+    F: Future<Output = T>,
+    C: FnOnce(),
+{
+    if !forced {
+        let output = future.await;
+        return (
+            output,
+            ForcedDispatchGuard {
+                flag: None,
+                on_cancel: None,
+            },
+        );
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let guard = ForcedDispatchGuard {
+        flag: Some(Arc::clone(&flag)),
+        on_cancel: Some(on_cancel),
+    };
+    let output = FORCED_DISPATCHED.scope(flag, future).await;
+    (output, guard)
+}
 
 /// Standalone check function used strictly on fallback isolated-frame probes
 /// (closed shadow roots / child frames / OOPIFs).
@@ -375,12 +576,198 @@ impl SentMark<'_> {
     }
 }
 
-/// Where a gesture landed.
+/// Where a gesture landed as reported by `disarm.js`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-enum Landed {
+enum DisarmOutcome {
     Landed,
-    Intercepted { observed: String },
+    Suppressed { observed: String },
+    Uncertain { observed: String },
+    Missing,
+}
+
+/// Cancel-safe guard that queues a best-effort `mouseReleased` if an action
+/// future is dropped, timed out, or fails while the primary pointer button is
+/// depressed, without leaving a pending CDP entry.
+pub(super) struct HeldPointer {
+    cdp: CdpPage,
+    at: Point,
+    armed: bool,
+}
+
+impl HeldPointer {
+    pub(super) fn arm(cdp: CdpPage, at: Point) -> Self {
+        Self {
+            cdp,
+            at,
+            armed: true,
+        }
+    }
+
+    pub(super) fn move_to(&mut self, at: Point) {
+        self.at = at;
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub(super) fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    pub(super) fn position(&self) -> Point {
+        self.at
+    }
+}
+
+impl Drop for HeldPointer {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cdp.pointer_up_best_effort(self.at.x, self.at.y);
+        }
+    }
+}
+
+/// Kept guard target (`objectId` bundle or child-frame context) whose
+/// `hook.active` listener remained armed when `during_epilogue` yielded early
+/// on a started cross-document navigation (#4783).
+///
+/// Dropping it while still armed queues a best-effort `disarm()` without
+/// waiting for a reply (zero `CdpPendingOrphans`); [`Self::disarm_now`] awaits
+/// `disarm()` once a non-replacing navigation ends on the same document;
+/// [`Self::forget`] suppresses disarm once a new document committed or the
+/// renderer crashed.
+pub(super) struct PendingDisarm {
+    page: PageDriver,
+    target: Option<ActiveGuardTarget>,
+}
+
+impl PendingDisarm {
+    pub(super) fn new(page: PageDriver, target: ActiveGuardTarget) -> Self {
+        Self {
+            page,
+            target: Some(target),
+        }
+    }
+
+    /// Suppresses disarm once a new document committed or the renderer crashed.
+    pub(super) fn forget(&mut self) {
+        self.target = None;
+    }
+
+    /// Awaits `disarm()` on the same document so subsequent non-guard input is
+    /// never cancelled after a non-replacing navigation (download, HTTP 204,
+    /// `window.stop()`).
+    async fn disarm_now(mut self) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        match target {
+            ActiveGuardTarget::Bundle {
+                session: None,
+                object_id,
+            } => {
+                let _ = CdpPage::of(&self.page)
+                    .call_on_handle_no_args::<serde::de::IgnoredAny>(&object_id, CALL_DISARM, false)
+                    .await;
+            }
+            ActiveGuardTarget::Bundle {
+                session: Some(session),
+                object_id,
+            } => {
+                let _ = self
+                    .page
+                    .call_handle_no_args_in_typed::<serde::de::IgnoredAny>(
+                        &session,
+                        &object_id,
+                        CALL_DISARM,
+                        false,
+                    )
+                    .await;
+            }
+            ActiveGuardTarget::Context { session, context } => {
+                let _ = self
+                    .page
+                    .call_in_typed::<_, serde::de::IgnoredAny>(&session, context, DISARM, &())
+                    .await;
+            }
+        }
+    }
+}
+
+impl Drop for PendingDisarm {
+    fn drop(&mut self) {
+        let Some(target) = self.target.take() else {
+            return;
+        };
+        match target {
+            ActiveGuardTarget::Bundle { session, object_id } => {
+                self.page.call_handle_no_args_best_effort(
+                    session.as_ref(),
+                    &object_id,
+                    CALL_DISARM,
+                );
+            }
+            ActiveGuardTarget::Context { session, context } => {
+                self.page.call_in_best_effort(&session, context, DISARM);
+            }
+        }
+    }
+}
+
+/// Post-action navigation watch plus any armed guard target to disarm if the
+/// navigation settles on the same document or fails without crashing (#4783).
+pub(super) struct PendingSettle {
+    pub(super) watch: Box<GestureWatch>,
+    pub(super) disarm: Option<PendingDisarm>,
+}
+
+/// Resolved post-dispatch gesture outcome after checking navigation/crash
+/// signals when the guard witness disappeared (#4783).
+enum ResolvedOutcome {
+    Landed,
+    Suppressed(String),
+    Uncertain(String),
+}
+
+/// Resolves a raw [`DisarmOutcome`] answer from `disarm.js` (or `WorldGone`
+/// mapped to `Missing`) against the gesture's navigation watch: a missing
+/// witness is treated as `Landed` only when the main frame recorded a
+/// navigation signal, as `page_crashed` when the renderer crashed, and
+/// fail-closed as `Uncertain` otherwise (#4783).
+fn resolve_landed(
+    landed: DisarmOutcome,
+    watch: &GestureWatch,
+) -> Result<ResolvedOutcome, CallError> {
+    match landed {
+        DisarmOutcome::Landed => Ok(ResolvedOutcome::Landed),
+        DisarmOutcome::Suppressed { observed } => Ok(ResolvedOutcome::Suppressed(observed)),
+        DisarmOutcome::Uncertain { observed } => Ok(ResolvedOutcome::Uncertain(observed)),
+        DisarmOutcome::Missing => {
+            if watch.crashed() {
+                Err(crate::errors::renderer_crashed().non_retryable())
+            } else if watch.has_navigated() {
+                Ok(ResolvedOutcome::Landed)
+            } else {
+                Ok(ResolvedOutcome::Uncertain(
+                    "the guard's witness disappeared before confirming whether the gesture landed"
+                        .to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+/// Outcome of disarming the guard on a consent [`Element`] click (#4783).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ElementLanded {
+    /// Confirmed landed on the element, or its frame disappeared with the click.
+    Landed,
+    /// Proved suppressed before reaching the page; safe to retry.
+    Suppressed,
+    /// Outcome could not be confirmed; do not retry automatically.
+    Uncertain,
 }
 
 /// What an action completed through the guard observed of its target.
@@ -597,28 +984,68 @@ pub(crate) async fn act(
         form: request.form,
         limit: request.window.limit.clone(),
     };
+    // Every command the attempt and its post-gesture navigation settlement send
+    // counts on its kind's row (`C3.commands`, ADR 0140).
+    let operation = request.operation;
+    let counted_page = page.counting(request.action.commands(request.human_input.is_some()));
     // A check answers within its slice of the deadline, so the guard's own
     // loop reports what it saw last; past that, the page is not answering.
     let left = request.window.left();
     let total = request.window.duration;
     let progress = request.window.progress.clone();
-    tokio::select! {
+    let dispatched = AtomicBool::new(false);
+    let (acted, settle) = tokio::select! {
         biased;
-        acted = Box::pin(attempt(page, request, clock)) => acted,
-        () = sleep_window(clock, progress.as_ref(), left + SLICE) => Err(at_deadline(
-            asked,
-            Seen::Waiting {
-                step: Step::Attached,
-                observed: "the page answered none of the action's checks in time: its main thread is busy, or another action holds its turn".to_owned(),
-                matches: Vec::new(),
-            },
-            total + SLICE,
-        )),
+        acted = Box::pin(attempt(&counted_page, request, clock, &dispatched)) => acted?,
+        () = sleep_window(clock, progress.as_ref(), left + SLICE) => {
+            return if dispatched.load(Ordering::Acquire) {
+                Err(uncertain_at(
+                    asked,
+                    WaitedFor::BROWSER_ANSWER,
+                    "input was dispatched before the action's deadline passed without confirming whether it landed".to_owned(),
+                    total + SLICE,
+                ))
+            } else {
+                Err(at_deadline(
+                    asked,
+                    Seen::Waiting {
+                        step: Step::Attached,
+                        observed: "the page answered none of the action's checks in time: its main thread is busy, or another action holds its turn".to_owned(),
+                        matches: Vec::new(),
+                    },
+                    total + SLICE,
+                ))
+            };
+        }
+    };
+    if let Some(PendingSettle { watch, mut disarm }) = settle {
+        match Box::pin(counted_page.settle_gesture(*watch, operation)).await {
+            Ok(GestureSettled::Committed) => {
+                if let Some(disarm) = disarm.as_mut() {
+                    disarm.forget();
+                }
+            }
+            Ok(GestureSettled::SameDocument) => {
+                if let Some(disarm) = disarm.take() {
+                    disarm.disarm_now().await;
+                }
+            }
+            Err(error) => {
+                if error.code() == goodfetch_protocol::page::PAGE_CRASHED.name
+                    && let Some(disarm) = disarm.as_mut()
+                {
+                    disarm.forget();
+                }
+                return Err(error);
+            }
+        }
     }
+    Ok(acted)
 }
 
 /// Performs `request` on `page` through the guard, as [`act`] does, until
-/// it lands, fails or its deadline passes between two checks.
+/// it lands, fails or its deadline passes between two checks, returning any
+/// navigation watch to settle outside [`act`]'s action deadline (`#4783`).
 #[expect(
     clippy::too_many_lines,
     reason = "actionability check-and-act state loop across scroll, armed, focused, unsupported, and waiting states"
@@ -627,10 +1054,8 @@ async fn attempt(
     page: &PageDriver,
     request: Request<'_>,
     clock: &Clock,
-) -> Result<Acted, CallError> {
-    // Every command the attempt sends counts on its kind's row: its checks,
-    // its input, its disarm and its wait for a navigation it started alike.
-    let page = &page.counting(request.action.commands(request.human_input.is_some()));
+    dispatched: &AtomicBool,
+) -> Result<(Acted, Option<PendingSettle>), CallError> {
     let left = request.window.left();
     let progress = request.window.progress.clone();
     let mut budget = ActionBudget::new(*clock, left, progress.as_ref());
@@ -645,8 +1070,18 @@ async fn attempt(
         request.operation,
         turn_guard,
     );
+    let mut tracker = DispatchTracker::new(dispatched, request.force);
     if let Action::DragTo(ref target) = request.action {
-        return drag::run(page, &request, target, turn, &mut budget, clock).await;
+        return drag::run(
+            page,
+            &request,
+            target,
+            turn,
+            &mut budget,
+            clock,
+            &mut tracker,
+        )
+        .await;
     }
     let mut human_scrolled = false;
     let mut answered_any = false;
@@ -661,12 +1096,14 @@ async fn attempt(
     } else {
         None
     };
+    let mutates_in_check = request.action.mutates_in_check();
     // Actions whose `check.js` mutates the page directly mark the send window
     // before the first check can mutate it.
-    if request.action.mutates_in_check() {
+    if mutates_in_check {
         request.sent.mark(request.operation).await?;
     }
     let mut isolated_probed = false;
+    let mut verified_identity: Option<TargetIdentity> = None;
     loop {
         // The pointer is the turn's from the check that arms the listener
         // to the disarm, and lent between two checks to the Consent prompt
@@ -676,11 +1113,11 @@ async fn attempt(
             .await
             .is_none()
         {
-            return Err(deadline_error(&request, last, budget.spent()));
+            return Err(tracker.deadline_error(&request, last, budget.spent()));
         }
         let remaining = budget.remaining();
         if remaining.is_zero() {
-            return Err(deadline_error(&request, last, budget.spent()));
+            return Err(tracker.deadline_error(&request, last, budget.spent()));
         }
         let target = request.handle.map_or_else(
             || {
@@ -695,8 +1132,7 @@ async fn attempt(
         let human_scroll = request.human_input.is_some()
             && !human_scrolled
             && !request.force
-            && (!request.action.mutates_in_check()
-                || matches!(request.action, Action::ScrollIntoViewIfNeeded));
+            && (!mutates_in_check || matches!(request.action, Action::ScrollIntoViewIfNeeded));
         let slice = remaining.min(SLICE);
         let extras = CheckExtras {
             force: request.force,
@@ -710,6 +1146,10 @@ async fn attempt(
                 _ => None,
             },
             click_offsets: click_offsets.as_ref().map(AsRef::as_ref),
+            expected_identity: (!request.force)
+                .then_some(verified_identity.as_ref())
+                .flatten(),
+            fast_miss: false,
         };
         let argument = check::argument(
             target,
@@ -719,19 +1159,38 @@ async fn attempt(
             request.test_id_attribute,
             extras,
         );
-        let mut seen = match check_once(
+        if mutates_in_check {
+            tracker.mark_tentative();
+        }
+        let check_outcome = match check_once(
             &mut turn,
             &argument,
             &mut budget,
             (clock, progress.as_ref(), remaining),
             &mut answered_any,
         )
-        .await?
+        .await
         {
-            CheckOutcome::Seen(seen) => seen,
-            CheckOutcome::WorldGone => continue,
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Err(tracker.map_error(error, &request, budget.spent()));
+            }
+        };
+        let mut seen = match check_outcome {
+            CheckOutcome::Seen(seen) => {
+                if mutates_in_check && is_pre_mutation_seen(&seen) {
+                    tracker.clear_tentative();
+                }
+                seen
+            }
+            CheckOutcome::WorldGone => {
+                if mutates_in_check {
+                    tracker.mark_irrevocable();
+                }
+                continue;
+            }
             CheckOutcome::TimedOut => {
-                return Err(deadline_error(&request, last, budget.spent()));
+                return Err(tracker.deadline_error(&request, last, budget.spent()));
             }
         };
         if request.handle.is_none()
@@ -743,6 +1202,10 @@ async fn attempt(
                 }
             )
         {
+            let probe_slice = budget.remaining().min(SLICE);
+            if probe_slice.is_zero() {
+                return Err(tracker.deadline_error(&request, seen, budget.spent()));
+            }
             let sync_mode = SyncMode::from_probed(isolated_probed);
             isolated_probed = true;
             let Some(isolated) = budget
@@ -752,26 +1215,40 @@ async fn attempt(
                     &request,
                     human_scroll,
                     extras,
-                    sync_mode,
+                    (probe_slice, sync_mode),
+                    &mut tracker,
                 )))
                 .await
             else {
-                return Err(deadline_error(&request, seen, budget.spent()));
+                return Err(tracker.deadline_error(&request, seen, budget.spent()));
             };
-            if let Some(isolated) = isolated {
-                seen = isolated;
+            let isolated = match isolated {
+                Ok(isolated) => isolated,
+                Err(error) => {
+                    return Err(tracker.map_error(error, &request, budget.spent()));
+                }
+            };
+            if let Some(found) = isolated {
+                seen = found;
             }
         }
         match seen {
             Seen::Unsupported { accepts, found } => {
-                return Err(target_unsupported(request.operation, accepts, found));
+                return Err(tracker.map_error(
+                    target_unsupported(request.operation, accepts, found),
+                    &request,
+                    budget.spent(),
+                ));
             }
-            Seen::Done => return Ok(Acted::default()),
+            Seen::Done => return Ok((Acted::default(), None)),
             Seen::Selected { values } => {
-                return Ok(Acted {
-                    selected_values: values,
-                    ..Acted::default()
-                });
+                return Ok((
+                    Acted {
+                        selected_values: values,
+                        ..Acted::default()
+                    },
+                    None,
+                ));
             }
             Seen::Scroll {
                 dx,
@@ -781,13 +1258,18 @@ async fn attempt(
             } => {
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
                 human_scrolled = true;
                 if let Some(input) = &request.human_input {
-                    request.sent.mark(request.operation).await?;
-                    budget
+                    if let Err(error) = request.sent.mark(request.operation).await {
+                        return Err(tracker.map_error(error, &request, budget.spent()));
+                    }
+                    if mutates_in_check {
+                        tracker.mark_irrevocable();
+                    }
+                    if let Err(error) = budget
                         .track(human::scroll(
                             &turn,
                             input,
@@ -795,7 +1277,10 @@ async fn attempt(
                             Viewport { width, height },
                             (clock, step_end),
                         ))
-                        .await?;
+                        .await
+                    {
+                        return Err(tracker.map_error(error, &request, budget.spent()));
+                    }
                 }
             }
             Seen::Armed {
@@ -804,34 +1289,49 @@ async fn attempt(
                 width,
                 height,
                 forced,
+                identity,
             } => {
+                if !forced && verified_identity.is_none() {
+                    verified_identity = identity;
+                }
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
                 let (target, viewport) = (Point { x, y }, Viewport { width, height });
-                match budget
+                let outcome = match budget
                     .track(perform_pointer(
                         page,
                         &mut turn,
                         &request,
                         (target, viewport, forced),
                         (clock, step_end),
+                        &mut tracker,
                     ))
-                    .await?
+                    .await
                 {
-                    PointerOutcome::Landed(watch) => {
-                        drop(turn);
-                        if request.handle.is_none()
-                            && let Some(watch) = watch
-                        {
-                            Box::pin(page.settle_gesture(*watch)).await;
-                        }
-                        return Ok(Acted::default());
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        return Err(tracker.map_error(error, &request, budget.spent()));
                     }
-                    PointerOutcome::Intercepted(observed) => {
+                };
+                match outcome {
+                    PointerOutcome::Landed(settle) => {
+                        drop(turn);
+                        let settle = if request.handle.is_none() {
+                            settle
+                        } else {
+                            None
+                        };
+                        return Ok((Acted::default(), settle));
+                    }
+                    PointerOutcome::Suppressed(observed) => {
+                        tracker.clear_tentative();
                         last = Seen::waiting(Step::ReceivesEvents, observed);
+                    }
+                    PointerOutcome::Uncertain(observed) => {
+                        return Err(uncertain_error(&request, observed, budget.spent()));
                     }
                 }
             }
@@ -842,10 +1342,10 @@ async fn attempt(
             } => {
                 let remaining_after = budget.remaining();
                 if remaining_after.is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
                 let step_end = clock.now() + remaining_after;
-                match budget
+                let outcome = match budget
                     .track(Box::pin(perform_focused(
                         page,
                         &mut turn,
@@ -853,26 +1353,52 @@ async fn attempt(
                         (set_value, password),
                         frame_url,
                         (clock, step_end),
+                        &mut tracker,
                     )))
-                    .await?
+                    .await
                 {
-                    FocusedOutcome::Done(acted) => return Ok(acted),
-                    FocusedOutcome::Retry => {}
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        return Err(tracker.map_error(error, &request, budget.spent()));
+                    }
+                };
+                match outcome {
+                    FocusedOutcome::Done(acted) => return Ok((acted, None)),
+                    FocusedOutcome::Retry => {
+                        tracker.clear_tentative();
+                    }
+                    FocusedOutcome::Uncertain(observed) => {
+                        return Err(uncertain_at(
+                            asked_of(&request),
+                            WaitedFor::BROWSER_ANSWER,
+                            observed,
+                            budget.spent() + request.window.spent,
+                        ));
+                    }
                     FocusedOutcome::Settle(watch) => {
                         drop(turn);
-                        Box::pin(page.settle_gesture(*watch)).await;
-                        return Ok(Acted::default());
+                        return Ok((
+                            Acted::default(),
+                            Some(PendingSettle {
+                                watch,
+                                disarm: None,
+                            }),
+                        ));
                     }
                 }
             }
             Seen::Scrolled if matches!(request.action, Action::Scroll) => {
-                return Ok(Acted::default());
+                return Ok((Acted::default(), None));
             }
             Seen::Ready { .. } | Seen::Answer { .. } | Seen::Count { .. } | Seen::Scrolled => {
-                return Err(mismatched(&seen));
+                return Err(tracker.map_error(mismatched(&seen), &request, budget.spent()));
             }
             Seen::Invalid { selector, message } => {
-                return Err(locator::unparsed(selector.as_deref(), &message));
+                return Err(tracker.map_error(
+                    locator::unparsed(selector.as_deref(), &message),
+                    &request,
+                    budget.spent(),
+                ));
             }
             Seen::Waiting {
                 step: Step::Visible,
@@ -880,14 +1406,16 @@ async fn attempt(
             } => {
                 last = seen;
                 if budget.remaining().is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
-                budget.track(lift_hiding(&request, &mut turn)).await?;
+                if let Err(error) = budget.track(lift_hiding(&request, &mut turn)).await {
+                    return Err(tracker.map_error(error, &request, budget.spent()));
+                }
             }
             waiting @ Seen::Waiting { .. } => {
                 last = waiting;
                 if budget.remaining().is_zero() {
-                    return Err(deadline_error(&request, last, budget.spent()));
+                    return Err(tracker.deadline_error(&request, last, budget.spent()));
                 }
             }
         }
@@ -997,6 +1525,7 @@ async fn lift_hiding_for(
 enum FocusedOutcome {
     Done(Acted),
     Retry,
+    Uncertain(String),
     Settle(Box<crate::cdp::driver::GestureWatch>),
 }
 
@@ -1009,12 +1538,15 @@ async fn perform_focused(
     (set_value, password): (bool, bool),
     frame_url: &str,
     timing: (&Clock, tokio::time::Instant),
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
     match &request.action {
         Action::Fill(value) => {
-            perform_fill(turn, request, value, (set_value, password), timing).await
+            perform_fill(turn, request, value, (set_value, password), timing, tracker).await
         }
-        Action::Clear => perform_fill(turn, request, "", (set_value, password), timing).await,
+        Action::Clear => {
+            perform_fill(turn, request, "", (set_value, password), timing, tracker).await
+        }
         Action::FillSecret(bound) => {
             bound.admit(page, frame_url)?;
             match bound.resolve(frame_url).await? {
@@ -1025,6 +1557,7 @@ async fn perform_focused(
                         value.expose_secret(),
                         (set_value, password),
                         timing,
+                        tracker,
                     )
                     .await
                 }
@@ -1040,31 +1573,18 @@ async fn perform_focused(
             events,
             delay,
         } => {
-            request.sent.mark(request.operation).await?;
-            let mut watch = page.watch_gesture();
-            let call = Call::Action {
-                operation: request.operation,
-            };
-            Box::pin(watch.during(async {
-                if delay.is_zero() {
-                    turn.press_keys(events).await?;
-                } else {
-                    let cdp = CdpPage::of(page);
-                    cdp.keys_going((Press::Down, keys), turn.devices(), &call)
-                        .await?;
-                    timing.0.sleep(*delay).await;
-                    let mut reversed = keys.clone();
-                    reversed.reverse();
-                    cdp.keys_going((Press::Up, &reversed), turn.devices(), &call)
-                        .await?;
-                }
-                settled(turn).await
-            }))
-            .await?;
-            Ok(FocusedOutcome::Settle(Box::new(watch)))
+            dispatch_press(
+                page,
+                turn,
+                request,
+                (keys, events, *delay),
+                timing.0,
+                tracker,
+            )
+            .await
         }
         Action::PressSequentially { text, delay } => {
-            type_sequentially(page, turn, request, text, *delay, password, timing).await
+            type_sequentially(page, turn, request, text, *delay, password, timing, tracker).await
         }
         Action::PressSequentiallySecret { bound, delay } => {
             bound.admit(page, frame_url)?;
@@ -1078,6 +1598,7 @@ async fn perform_focused(
                         *delay,
                         password,
                         timing,
+                        tracker,
                     )
                     .await
                 }
@@ -1092,9 +1613,51 @@ async fn perform_focused(
     }
 }
 
+/// Dispatches a focused key press and runs its post-input epilogue under a
+/// [`GestureWatch`] so any started cross-document navigation settles outside
+/// `timeout.action` (#4783).
+async fn dispatch_press(
+    page: &PageDriver,
+    turn: &mut Turn,
+    request: &Request<'_>,
+    (keys, events, delay): (&[keys::Key], &KeyPress, Duration),
+    clock: &Clock,
+    tracker: &mut DispatchTracker<'_>,
+) -> Result<FocusedOutcome, CallError> {
+    request.sent.mark(request.operation).await?;
+    tracker.mark_irrevocable();
+    let mut watch = page.watch_gesture();
+    let call = Call::Action {
+        operation: request.operation,
+    };
+    Box::pin(watch.during(async {
+        if delay.is_zero() {
+            turn.press_keys(events).await
+        } else {
+            let cdp = CdpPage::of(page);
+            cdp.keys_going((Press::Down, keys), turn.devices(), &call)
+                .await?;
+            clock.sleep(delay).await;
+            let mut reversed = keys.to_vec();
+            reversed.reverse();
+            cdp.keys_going((Press::Up, &reversed), turn.devices(), &call)
+                .await
+        }
+    }))
+    .await?;
+    if let Some(res) = Box::pin(watch.during_epilogue(settled(turn))).await {
+        res?;
+    }
+    Ok(FocusedOutcome::Settle(Box::new(watch)))
+}
+
 /// Types `text` character by character as trusted keyboard input with optional
 /// per-key `delay`, or human-like split `keyDown`/`keyUp` dwell when
 /// `stealth.human_input` is active and `delay` is zero.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sequential keyboard dispatch passes page, turn, request, payload, timing, and dispatch tracker"
+)]
 async fn type_sequentially(
     page: &PageDriver,
     turn: &mut Turn,
@@ -1103,8 +1666,10 @@ async fn type_sequentially(
     delay: Duration,
     password: bool,
     timing: (&Clock, tokio::time::Instant),
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
+    tracker.mark_irrevocable();
     if delay.is_zero()
         && !request.force
         && let Some(input) = &request.human_input
@@ -1163,22 +1728,33 @@ async fn type_sequentially(
     }))
 }
 
-/// Completes a focused fill; returns `Retry` when setting a picked control's
-/// value needs another check.
+/// Completes a focused fill; returns `Retry` only when setting a picked
+/// control's value proved the element disconnected before mutation, and
+/// `Uncertain` when its execution context vanished mid-`setValue` (#4783).
 async fn perform_fill(
     turn: &mut Turn,
     request: &Request<'_>,
     value: &str,
     (set_value, password): (bool, bool),
     timing: (&Clock, tokio::time::Instant),
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<FocusedOutcome, CallError> {
     request.sent.mark(request.operation).await?;
     if set_value {
-        if set_picked(turn, value).await? {
-            return Ok(FocusedOutcome::Done(Acted::default()));
-        }
-        return Ok(FocusedOutcome::Retry);
+        tracker.mark_tentative();
+        return match set_picked(turn, value).await? {
+            PickedOutcome::Set => Ok(FocusedOutcome::Done(Acted::default())),
+            PickedOutcome::GoneBeforeMutation => Ok(FocusedOutcome::Retry),
+            PickedOutcome::WorldGone => {
+                tracker.mark_irrevocable();
+                Ok(FocusedOutcome::Uncertain(
+                    "the execution context disappeared before confirming whether the picked value was set"
+                        .to_owned(),
+                ))
+            }
+        };
     }
+    tracker.mark_irrevocable();
     match &request.human_input {
         Some(input) if !value.is_empty() && !request.force => {
             human::fill(turn, input, value, timing).await?;
@@ -1194,14 +1770,39 @@ async fn perform_fill(
 
 /// What a pointer action produced before settling any navigation it started.
 enum PointerOutcome {
-    Landed(Option<Box<crate::cdp::driver::GestureWatch>>),
-    Intercepted(String),
+    Landed(Option<PendingSettle>),
+    Suppressed(String),
+    Uncertain(String),
+}
+
+/// Maps a resolved gesture outcome onto a [`PointerOutcome`], keeping `watch`
+/// only when it landed and may have started a navigation.
+fn pointer_outcome(
+    (landed, mut pending_disarm): (DisarmOutcome, Option<PendingDisarm>),
+    watch: GestureWatch,
+    settle: bool,
+) -> Result<PointerOutcome, CallError> {
+    match resolve_landed(landed, &watch) {
+        Ok(ResolvedOutcome::Landed) => Ok(PointerOutcome::Landed(settle.then(|| PendingSettle {
+            watch: Box::new(watch),
+            disarm: pending_disarm,
+        }))),
+        Ok(ResolvedOutcome::Suppressed(observed)) => Ok(PointerOutcome::Suppressed(observed)),
+        Ok(ResolvedOutcome::Uncertain(observed)) => Ok(PointerOutcome::Uncertain(observed)),
+        Err(error) => {
+            if let Some(disarm) = pending_disarm.as_mut() {
+                disarm.forget();
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Runs a ready pointer action (`Click`, `Tap`, `Hover`, `Check`, or
 /// `PressAndHold`) inside a navigation watch when it can navigate. Returns
 /// `Landed(watch)` so the caller drops `turn` before settling any navigation
-/// (ADR 0085), or `Intercepted(observed)` so the guard retries.
+/// (ADR 0085), `Suppressed(observed)` when proved neutralized so the guard may
+/// retry, or `Uncertain(observed)` when delivery cannot be ruled out (#4783).
 #[expect(
     clippy::too_many_lines,
     reason = "dispatches all guarded pointer action variants (Click, Check, Tap, Hover, PressAndHold) inside navigation watch"
@@ -1212,22 +1813,31 @@ async fn perform_pointer(
     request: &Request<'_>,
     (target, viewport, forced): (Point, Viewport, bool),
     timing: (&Clock, tokio::time::Instant),
+    tracker: &mut DispatchTracker<'_>,
 ) -> Result<PointerOutcome, CallError> {
     let call = Call::Action {
         operation: request.operation,
     };
+    let mark_pointer_dispatch = |tracker: &mut DispatchTracker<'_>| {
+        if forced {
+            tracker.mark_irrevocable();
+        } else {
+            tracker.mark_tentative();
+        }
+    };
     match &request.action {
         Action::Click(opts) => {
             request.sent.mark(request.operation).await?;
+            mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let single_left = opts.button == MouseButton::Left && opts.click_count == 1;
-            let landed = if single_left
+            if single_left
                 && !forced
                 && let Some(input) = &request.human_input
             {
                 if opts.delay.is_zero() {
                     let clicked = human::click(turn, input, (target, viewport), timing);
-                    Box::pin(watch.during(clicked)).await?
+                    Box::pin(watch.during(clicked)).await?;
                 } else {
                     let held = human::press_and_hold(
                         turn,
@@ -1235,45 +1845,33 @@ async fn perform_pointer(
                         (target, viewport, opts.delay),
                         timing,
                     );
-                    Box::pin(watch.during(held)).await?
+                    Box::pin(watch.during(held)).await?;
                 }
             } else {
-                let clicked = dispatch_click(
-                    page,
-                    turn,
-                    (target.x, target.y),
-                    *opts,
-                    forced,
-                    timing.0,
-                    &call,
-                );
-                Box::pin(watch.during(clicked)).await?
-            };
-            Ok(match landed {
-                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+                let clicked =
+                    dispatch_click(page, turn, (target.x, target.y), *opts, timing.0, &call);
+                Box::pin(watch.during(clicked)).await?;
+            }
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
+            pointer_outcome(outcome, watch, true)
         }
         Action::Check(_) => {
             request.sent.mark(request.operation).await?;
+            mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let clicked = dispatch_click(
                 page,
                 turn,
                 (target.x, target.y),
                 ClickOptions::default(),
-                forced,
                 timing.0,
                 &call,
             );
-            let landed = Box::pin(watch.during(clicked)).await?;
-            Ok(match landed {
-                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+            Box::pin(watch.during(clicked)).await?;
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
+            pointer_outcome(outcome, watch, true)
         }
         Action::Tap => {
-            request.sent.mark(request.operation).await?;
             let contact = if !forced && let Some(input) = &request.human_input {
                 input
                     .touch_contact()
@@ -1286,42 +1884,29 @@ async fn perform_pointer(
             } else {
                 None
             };
+            request.sent.mark(request.operation).await?;
+            mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
-            let tapped = async {
-                CdpPage::of(page)
-                    .touch_tap_with_contact((target.x, target.y), contact, turn.devices(), &call)
-                    .await?;
-                if forced {
-                    settled(turn).await?;
-                    Ok(Landed::Landed)
-                } else {
-                    landed(turn).await
-                }
-            };
-            let outcome = Box::pin(watch.during(tapped)).await?;
-            Ok(match outcome {
-                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+            let cdp = CdpPage::of(page);
+            let tapped =
+                cdp.touch_tap_with_contact((target.x, target.y), contact, turn.devices(), &call);
+            Box::pin(watch.during(tapped)).await?;
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
+            pointer_outcome(outcome, watch, true)
         }
         Action::Hover => {
             request.sent.mark(request.operation).await?;
-            CdpPage::of(page)
-                .mouse_move(((target.x, target.y), 1), turn.devices(), &call)
-                .await?;
-            let outcome = if forced {
-                settled(turn).await?;
-                Landed::Landed
-            } else {
-                landed(turn).await?
-            };
-            Ok(match outcome {
-                Landed::Landed => PointerOutcome::Landed(None),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+            mark_pointer_dispatch(tracker);
+            let mut watch = page.watch_gesture();
+            let cdp = CdpPage::of(page);
+            let hovered = cdp.mouse_move(((target.x, target.y), 1), turn.devices(), &call);
+            Box::pin(watch.during(hovered)).await?;
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
+            pointer_outcome(outcome, watch, false)
         }
         Action::PressAndHold(hold) => {
             request.sent.mark(request.operation).await?;
+            mark_pointer_dispatch(tracker);
             let mut watch = page.watch_gesture();
             let action = human::press_and_hold(
                 turn,
@@ -1329,27 +1914,51 @@ async fn perform_pointer(
                 (target, viewport, *hold),
                 timing,
             );
-            let landed = Box::pin(watch.during(action)).await?;
-            Ok(match landed {
-                Landed::Landed => PointerOutcome::Landed(Some(Box::new(watch))),
-                Landed::Intercepted { observed } => PointerOutcome::Intercepted(observed),
-            })
+            Box::pin(watch.during(action)).await?;
+            let outcome = finish_pointer(page, &mut watch, turn, forced).await?;
+            pointer_outcome(outcome, watch, true)
         }
         _ => Err(mismatched(&"armed")),
     }
 }
 
-/// Dispatches a pointer click with `opts` at `(x, y)` and reads where it
-/// landed (or settles without disarming when `forced`).
+/// Runs the post-input epilogue (`settled` for forced gestures, `landed` for
+/// guarded gestures) under [`GestureWatch::during_epilogue`], yielding early
+/// with [`DisarmOutcome::Missing`] plus a [`PendingDisarm`] handle if a
+/// requested cross-document navigation has already started and Chromium is
+/// holding renderer commands (#4783).
+async fn finish_pointer(
+    page: &PageDriver,
+    watch: &mut GestureWatch,
+    turn: &mut Turn,
+    forced: bool,
+) -> Result<(DisarmOutcome, Option<PendingDisarm>), CallError> {
+    if forced {
+        if let Some(res) = Box::pin(watch.during_epilogue(settled(turn))).await {
+            res?;
+        }
+        Ok((DisarmOutcome::Landed, None))
+    } else {
+        match Box::pin(watch.during_epilogue(landed(turn))).await {
+            Some(res) => Ok((res?, None)),
+            None => Ok((
+                DisarmOutcome::Missing,
+                turn.active_guard_target()
+                    .map(|target| PendingDisarm::new(page.clone(), target)),
+            )),
+        }
+    }
+}
+
+/// Dispatches a pointer click with `opts` at `(x, y)`.
 async fn dispatch_click(
     page: &PageDriver,
     turn: &mut Turn,
     (x, y): (f64, f64),
     opts: ClickOptions,
-    forced: bool,
     clock: &Clock,
     call: &Call,
-) -> Result<Landed, CallError> {
+) -> Result<(), CallError> {
     if opts.button == MouseButton::Left && opts.click_count == 1 && opts.delay.is_zero() {
         turn.pointer_click(x, y).await?;
     } else if opts.delay.is_zero() {
@@ -1374,12 +1983,7 @@ async fn dispatch_click(
                 .await?;
         }
     }
-    if forced {
-        settled(turn).await?;
-        Ok(Landed::Landed)
-    } else {
-        landed(turn).await
-    }
+    Ok(())
 }
 
 /// An element another engine script handed the guard, by its handle in the
@@ -1473,26 +2077,29 @@ pub(crate) async fn check_element(
     }
 }
 
-/// Whether the click just sent at a ready [`Element`] landed on it: the
-/// guard's listener disarmed; a document gone with the click means it
-/// landed, since nothing was left to cancel it.
-pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> bool {
+/// Whether the click just sent at a ready [`Element`] landed on it, was proved
+/// suppressed before reaching the page, or ended uncertain: a frame gone with
+/// the click means it dismissed/navigated, while a missing or uncertain
+/// witness prevents automatic retries (#4783).
+pub(crate) async fn landed_on(page: &PageDriver, element: &Element<'_>) -> ElementLanded {
     let bundle = match element_bundle(page, element).await {
         Ok(bundle) => bundle,
-        Err(Unanswered::WorldGone) => return true,
-        Err(Unanswered::Failed(_)) => return false,
+        Err(Unanswered::WorldGone) => return ElementLanded::Landed,
+        Err(Unanswered::Failed(_)) => return ElementLanded::Uncertain,
     };
     match page
-        .call_handle_no_args_in_typed::<Landed>(element.session, &bundle, CALL_DISARM, false)
+        .call_handle_no_args_in_typed::<DisarmOutcome>(element.session, &bundle, CALL_DISARM, false)
         .await
     {
-        Ok(Some(Landed::Landed)) => true,
+        Ok(Some(DisarmOutcome::Landed)) => ElementLanded::Landed,
+        Ok(Some(DisarmOutcome::Suppressed { .. })) => ElementLanded::Suppressed,
         Err(Unanswered::WorldGone) => {
             page.worlds()
                 .forget_guard(&element.session.0, element.frame, element.context);
-            true
+            ElementLanded::Landed
         }
-        Ok(_) | Err(Unanswered::Failed(_)) => false,
+        Ok(Some(DisarmOutcome::Uncertain { .. } | DisarmOutcome::Missing) | None)
+        | Err(Unanswered::Failed(_)) => ElementLanded::Uncertain,
     }
 }
 
@@ -1511,16 +2118,17 @@ async fn settled(turn: &mut Turn) -> Result<(), CallError> {
     }
 }
 
-/// Where the gesture just sent landed; a document gone with it means it
-/// landed, since nothing was left to cancel it.
-async fn landed(turn: &mut Turn) -> Result<Landed, CallError> {
+/// Where the gesture just sent landed; a gone execution context maps to
+/// [`DisarmOutcome::Missing`] so the caller resolves it against navigation/crash
+/// signals (#4783).
+async fn landed(turn: &mut Turn) -> Result<DisarmOutcome, CallError> {
     match turn
-        .call_guard_no_args::<Landed>(&GUARD_BUNDLE, CALL_DISARM, false)
+        .call_guard_no_args::<DisarmOutcome>(&GUARD_BUNDLE, CALL_DISARM, false)
         .await
     {
         Ok(Some(landed)) => Ok(landed),
         Ok(None) => Err(no_value()),
-        Err(Unanswered::WorldGone) => Ok(Landed::Landed),
+        Err(Unanswered::WorldGone) => Ok(DisarmOutcome::Missing),
         Err(Unanswered::Failed(error)) => Err(error),
     }
 }
@@ -1544,28 +2152,35 @@ struct ValueSet {
     gone: bool,
 }
 
+/// Outcome of `set_value.js` on a picked input (`<input type="date">`,
+/// `color`, `range`, etc.), distinguishing pre-mutation disconnection from a
+/// vanished execution context that may follow `input`/`change` (#4783).
+enum PickedOutcome {
+    Set,
+    GoneBeforeMutation,
+    WorldGone,
+}
+
 /// Sets `value` on the input the check made ready, as a person picks it,
-/// firing `input` and `change`; answers whether it was set, or `false`
-/// when the input went with its document or a re-render, so the guard
-/// checks again.
+/// firing `input` and `change`.
 ///
 /// # Errors
 ///
 /// `invalid_params` for a value the input does not take, which keeps its
 /// own.
-async fn set_picked(turn: &mut Turn, value: &str) -> Result<bool, CallError> {
+async fn set_picked(turn: &mut Turn, value: &str) -> Result<PickedOutcome, CallError> {
     let answer = match turn
         .call_guard::<_, ValueSet>(&GUARD_BUNDLE, CALL_SET_VALUE, &value, false)
         .await
     {
         Ok(Some(answer)) => answer,
         Ok(None) => return Err(no_value()),
-        Err(Unanswered::WorldGone) => return Ok(false),
+        Err(Unanswered::WorldGone) => return Ok(PickedOutcome::WorldGone),
         Err(Unanswered::Failed(error)) => return Err(error),
     };
     match answer {
-        ValueSet { set: true, .. } => Ok(true),
-        ValueSet { gone: true, .. } => Ok(false),
+        ValueSet { set: true, .. } => Ok(PickedOutcome::Set),
+        ValueSet { gone: true, .. } => Ok(PickedOutcome::GoneBeforeMutation),
         ValueSet { .. } => Err(CallError::protocol(
             ProtocolFailure::InvalidParams,
             format!("`{value}` is not a value the input takes, so it keeps its own"),
@@ -1915,6 +2530,118 @@ fn wait_deadline_error(wait: &Wait<'_>, last: Seen) -> CallError {
     at_deadline(asked, last, window.duration)
 }
 
+/// Invokes `CHECK_SCRIPT` once on child frame `(session, frame_id, ctx)`,
+/// updating `tracker` when `mutates_in_check` is true so `WorldGone`,
+/// `Unanswered::Failed`, and missing replies latch irrevocable dispatch while
+/// proved pre-mutation `Seen` answers clear tentative dispatch (#4783).
+async fn call_child_frame_action<A: Serialize + Sync>(
+    page: &PageDriver,
+    cdp: &CdpPage,
+    (session, frame_id, ctx): (&TargetSession, &str, ExecutionContextId),
+    probe_arg: &A,
+    mutates_in_check: bool,
+    tracker: &mut DispatchTracker<'_>,
+) -> Option<Seen> {
+    if mutates_in_check {
+        tracker.mark_tentative();
+    }
+    match page
+        .call_in_typed::<_, Seen>(session, ctx, &CHECK_SCRIPT, probe_arg)
+        .await
+    {
+        Ok(Some(seen)) => {
+            if mutates_in_check && is_pre_mutation_seen(&seen) {
+                tracker.clear_tentative();
+            }
+            Some(seen)
+        }
+        Err(Unanswered::WorldGone) => {
+            cdp.forget_guard_world_on((session, frame_id), ctx);
+            if mutates_in_check {
+                tracker.mark_irrevocable();
+            }
+            None
+        }
+        Ok(None) | Err(Unanswered::Failed(_)) => {
+            if mutates_in_check {
+                tracker.mark_irrevocable();
+            }
+            None
+        }
+    }
+}
+
+/// Probes one child frame (and its closed author shadow roots) for an action,
+/// returning any matched [`Seen`] (with viewport offset applied for `Armed`)
+/// and updating `tracker` at every `CHECK_SCRIPT` call site.
+async fn probe_child_frame_action<A: Serialize + Sync>(
+    page: &PageDriver,
+    cdp: &CdpPage,
+    (session, frame_id, owner_chain): (TargetSession, String, &[(TargetSession, String)]),
+    turn: &mut Turn,
+    probe_arg: &A,
+    (sync_mode, mutates_in_check): (SyncMode, bool),
+    tracker: &mut DispatchTracker<'_>,
+) -> Option<Seen> {
+    let Ok(ctx) = cdp.guard_world_on((&session, &frame_id)).await else {
+        return None;
+    };
+    let mut child_seen = call_child_frame_action(
+        page,
+        cdp,
+        (&session, &frame_id, ctx),
+        probe_arg,
+        mutates_in_check,
+        tracker,
+    )
+    .await;
+    if matches!(
+        child_seen,
+        Some(Seen::Waiting {
+            step: Step::Attached,
+            ..
+        })
+    ) && cdp.sync_closed_shadow_roots(&session, ctx, sync_mode).await
+    {
+        child_seen = call_child_frame_action(
+            page,
+            cdp,
+            (&session, &frame_id, ctx),
+            probe_arg,
+            mutates_in_check,
+            tracker,
+        )
+        .await;
+    }
+    let mut seen = child_seen?;
+    if matches!(
+        seen,
+        Seen::Waiting {
+            step: Step::Attached,
+            ..
+        }
+    ) {
+        return None;
+    }
+    if let Seen::Armed {
+        ref mut x,
+        ref mut y,
+        ..
+    } = seen
+    {
+        let Some((ox, oy)) = cdp.child_frame_offset(owner_chain).await else {
+            let _ = page
+                .call_in_typed::<_, DisarmOutcome>(&session, ctx, DISARM, &())
+                .await;
+            return None;
+        };
+        *x += ox;
+        *y += oy;
+    }
+    turn.focus_child_frame(session, frame_id, ctx);
+    Some(seen)
+}
+
 /// Fallback probe when the main frame's light DOM and open shadow roots found
 /// no match for an action: resolves closed author shadow roots in the main
 /// frame, then probes same-origin iframes and cross-origin OOPIFs (including
@@ -1925,19 +2652,22 @@ async fn probe_isolated_action(
     turn: &mut Turn,
     request: &Request<'_>,
     human_scroll: bool,
-    extras: CheckExtras<'_>,
-    sync_mode: SyncMode,
-) -> Option<Seen> {
+    mut extras: CheckExtras<'_>,
+    (slice, sync_mode): (Duration, SyncMode),
+    tracker: &mut DispatchTracker<'_>,
+) -> Result<Option<Seen>, CallError> {
     let cdp = CdpPage::of(page);
+    let mutates_in_check = request.action.mutates_in_check();
     let target = Target::Locator(
         request.locator.selector,
         request.locator.by,
         request.locator.steps,
     );
+    extras.fast_miss = true;
     let probe_arg = check::argument(
         target,
         request.action.kind(),
-        Duration::ZERO,
+        slice,
         human_scroll,
         request.test_id_attribute,
         extras,
@@ -1946,88 +2676,64 @@ async fn probe_isolated_action(
     // 1. Closed author shadow roots in the main frame.
     if let Ok(main_ctx) = turn.main_guard_world().await
         && cdp.sync_main_closed_shadow_roots(main_ctx, sync_mode).await
-        && let Ok(Some(seen)) = turn.call_typed::<_, Seen>(&CHECK_SCRIPT, &probe_arg).await
-        && !matches!(
-            seen,
-            Seen::Waiting {
-                step: Step::Attached,
-                ..
-            }
-        )
     {
-        return Some(seen);
+        if mutates_in_check {
+            tracker.mark_tentative();
+        }
+        match turn.call_typed::<_, Seen>(&CHECK_SCRIPT, &probe_arg).await {
+            Ok(Some(seen)) => {
+                if mutates_in_check && is_pre_mutation_seen(&seen) {
+                    tracker.clear_tentative();
+                }
+                if !matches!(
+                    seen,
+                    Seen::Waiting {
+                        step: Step::Attached,
+                        ..
+                    }
+                ) {
+                    return Ok(Some(seen));
+                }
+            }
+            Ok(None) => {
+                if mutates_in_check {
+                    tracker.mark_irrevocable();
+                }
+                return Err(no_value());
+            }
+            Err(Unanswered::WorldGone) => {
+                if mutates_in_check {
+                    tracker.mark_irrevocable();
+                }
+                return Ok(None);
+            }
+            Err(Unanswered::Failed(error)) => {
+                if mutates_in_check {
+                    tracker.mark_irrevocable();
+                }
+                return Err(error);
+            }
+        }
     }
 
     // 2. Child frames (same-origin iframes and cross-origin OOPIFs) and any
     //    closed author shadow roots inside them.
     for child in cdp.child_frames().await {
-        let Ok(ctx) = cdp.guard_world_on((&child.session, &child.frame_id)).await else {
-            continue;
-        };
-        let mut child_seen = match page
-            .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
-            .await
+        if let Some(seen) = probe_child_frame_action(
+            page,
+            &cdp,
+            (child.session, child.frame_id, &child.owner_chain),
+            turn,
+            &probe_arg,
+            (sync_mode, mutates_in_check),
+            tracker,
+        )
+        .await
         {
-            Ok(seen) => seen,
-            Err(Unanswered::WorldGone) => {
-                cdp.forget_guard_world_on((&child.session, &child.frame_id), ctx);
-                continue;
-            }
-            Err(Unanswered::Failed(_)) => continue,
-        };
-        if matches!(
-            child_seen,
-            Some(Seen::Waiting {
-                step: Step::Attached,
-                ..
-            })
-        ) && cdp
-            .sync_closed_shadow_roots(&child.session, ctx, sync_mode)
-            .await
-        {
-            child_seen = match page
-                .call_in_typed::<_, Seen>(&child.session, ctx, &CHECK_SCRIPT, &probe_arg)
-                .await
-            {
-                Ok(seen) => seen,
-                Err(Unanswered::WorldGone) => {
-                    cdp.forget_guard_world_on((&child.session, &child.frame_id), ctx);
-                    continue;
-                }
-                Err(Unanswered::Failed(_)) => continue,
-            };
+            return Ok(Some(seen));
         }
-        let Some(mut seen) = child_seen else {
-            continue;
-        };
-        if matches!(
-            seen,
-            Seen::Waiting {
-                step: Step::Attached,
-                ..
-            }
-        ) {
-            continue;
-        }
-        if let Seen::Armed {
-            ref mut x,
-            ref mut y,
-            ..
-        } = seen
-        {
-            let Some((ox, oy)) = cdp.child_frame_offset(&child.owner_chain).await else {
-                let _ = page
-                    .call_in_typed::<_, Landed>(&child.session, ctx, DISARM, &())
-                    .await;
-                continue;
-            };
-            *x += ox;
-            *y += oy;
-        }
-        turn.focus_child_frame(child.session, child.frame_id, ctx);
-        return Some(seen);
     }
-    None
+    Ok(None)
 }
 
 /// Calls `CHECK_SCRIPT` on the page's main frame for an isolated wait probe,
@@ -2277,6 +2983,73 @@ pub(crate) fn target_not_unique_at_deadline(
             elapsed,
         },
     )
+}
+
+/// Builds the [`Asked`] descriptor for `request`.
+fn asked_of<'a>(request: &'a Request<'a>) -> Asked<'a> {
+    Asked {
+        locator: request.locator,
+        form: request.form,
+        limit: request.window.limit.clone(),
+    }
+}
+
+/// Builds a non-retryable `deadline_exceeded` error reporting uncertain
+/// delivery after input may already have reached the site (#4783).
+fn uncertain_error(request: &Request<'_>, observed: String, spent: Duration) -> CallError {
+    uncertain_at(
+        asked_of(request),
+        Step::ReceivesEvents.waited_for(),
+        observed,
+        spent + request.window.spent,
+    )
+}
+
+/// Builds a non-retryable `deadline_exceeded` error carrying `observed` for an
+/// action whose input may already have reached the site (#4783).
+fn uncertain_at(
+    asked: Asked<'_>,
+    waited_for: WaitedFor,
+    observed: String,
+    elapsed: Duration,
+) -> CallError {
+    let elapsed = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let target = locator::render(asked.form, asked.locator, None);
+    let limit = asked.limit;
+    CallError::new(
+        &DEADLINE_EXCEEDED,
+        format!(
+            "input for {target} may already have reached the site and could not be confirmed: {observed}."
+        ),
+        &DeadlineExceededDetails {
+            limit,
+            elapsed,
+            waited_for,
+            ended_by: None,
+            observed: Some(observed),
+        },
+    )
+    .non_retryable()
+}
+
+/// Marks a post-dispatch failure non-retryable, preserving cancellation and
+/// link/crash error codes while ensuring a deadline/lost-reply carries
+/// `observed` (#4783).
+fn post_dispatch_error(error: CallError, asked: Asked<'_>, elapsed: Duration) -> CallError {
+    if error.code() == DEADLINE_EXCEEDED.name
+        && error
+            .details()
+            .and_then(|details| details.get("observed"))
+            .is_none_or(serde_json::Value::is_null)
+    {
+        return uncertain_at(
+            asked,
+            WaitedFor::BROWSER_ANSWER,
+            "input was dispatched before the browser stopped answering without confirming whether it landed".to_owned(),
+            elapsed,
+        );
+    }
+    error.non_retryable()
 }
 
 /// The error of an action or a locator wait whose deadline passed with

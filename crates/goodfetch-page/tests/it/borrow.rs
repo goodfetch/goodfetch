@@ -227,10 +227,17 @@ impl RealChromeBrowser {
     }
 
     async fn send_setup(&self, method: &str, params: Value) -> Value {
+        self.send_setup_on(None, method, params).await
+    }
+
+    async fn send_setup_on(&self, session_id: Option<&str>, method: &str, params: Value) -> Value {
         let mut state = self.state.lock().await;
         let id = state.next_setup_id;
         state.next_setup_id += 1;
-        let req = json!({ "id": id, "method": method, "params": params });
+        let mut req = json!({ "id": id, "method": method, "params": params });
+        if let Some(session_id) = session_id {
+            req["sessionId"] = json!(session_id);
+        }
         state
             .ws
             .send(Message::Text(req.to_string().into()))
@@ -250,6 +257,49 @@ impl RealChromeBrowser {
                 }
             }
         }
+    }
+
+    /// Deterministically waits until `expression` evaluates to `true` on
+    /// `target_id` (using a temporary flat CDP session that is detached before
+    /// returning), avoiding blind wall-clock sleeps.
+    async fn wait_for_eval_true(&self, target_id: &str, expression: &str) {
+        let attached = self
+            .send_setup(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )
+            .await;
+        let session_id = attached["result"]["sessionId"]
+            .as_str()
+            .expect("setup attach sessionId")
+            .to_owned();
+        let _ = self
+            .send_setup_on(Some(&session_id), "Page.enable", json!({}))
+            .await;
+        loop {
+            let eval = self
+                .send_setup_on(
+                    Some(&session_id),
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expression,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                )
+                .await;
+            if eval["result"]["result"]["value"] == json!(true) {
+                break;
+            }
+            let mut state = self.state.lock().await;
+            let _ = state.ws.next().await.expect("Chrome WS open");
+        }
+        let _ = self
+            .send_setup(
+                "Target.detachFromTarget",
+                json!({ "sessionId": session_id }),
+            )
+            .await;
     }
 
     async fn handle_command(&self, raw: &str) -> String {
@@ -962,4 +1012,180 @@ fn run_borrow_refuses_firefox_and_webkit_and_holds_stream_without_credits() {
         let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver,);
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
     });
+}
+
+/// On a Borrowed pre-loaded page whose scripts ran before Goodfetch attached
+/// (`early === false`), an intercepted gesture fails closed with a
+/// non-retryable `deadline_exceeded` carrying `observed` and never retries
+/// automatically (#4783).
+/// Covers: story:5-70, operation:run.borrow, operation:locator.click, error:deadline_exceeded
+#[test]
+fn borrowed_preloaded_page_fails_closed_without_retry_on_interception() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).expect("Chrome for Testing is installed");
+    let profile_dir = env.home().join("borrow-preloaded-profile");
+    std::fs::create_dir_all(&profile_dir).expect("borrow profile dir");
+    let debugged = chrome_for_testing_debugged(&env, &cache, &profile_dir, &[] as &[&str])
+        .expect("debugged Chrome for Testing starts");
+    let chrome_url = debugged.url.clone();
+    let eng = engine(Metrics::none(), Launcher::Executable);
+
+    let preloaded_url = "data:text/html,%3C!doctype%20html%3E%3Cbody%3E%3Cbutton%20id%3D%22btn%22%20style%3D%22position%3Afixed%3Bleft%3A40px%3Btop%3A40px%3Bwidth%3A160px%3Bheight%3A48px%22%3ESave%3C%2Fbutton%3E%3Cscript%3Ewindow.earlyDowns%3D0%3Bwindow.addEventListener(%27pointerdown%27%2C()%3D%3E%7Bwindow.earlyDowns%2B%3D1%3B%7D%2Ctrue)%3Bdocument.getElementById(%27btn%27).addEventListener(%27pointerover%27%2C()%3D%3E%7Bconst%20c%3Ddocument.createElement(%27div%27)%3Bc.style%3D%27position%3Afixed%3Bleft%3A0%3Btop%3A0%3Bwidth%3A300px%3Bheight%3A200px%3Bz-index%3A9999%27%3Bdocument.body.appendChild(c)%3BsetTimeout(()%3D%3Ec.remove()%2C120)%3B%7D%2C%7Bonce%3Atrue%7D)%3B%3C%2Fscript%3E%3C%2Fbody%3E";
+
+    live_runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = BorrowRpcClient::connect(&dialer).await;
+            let started = client
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": { "timeout.action": 1_200 },
+                    }),
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+
+            let browser = RealChromeBrowser::connect(&chrome_url).await;
+            let created = browser
+                .send_setup("Target.createTarget", json!({ "url": preloaded_url }))
+                .await;
+            let target_id = created["result"]["targetId"].as_str().unwrap().to_owned();
+            // Deterministically wait for the pre-loaded page to finish parsing
+            // and register its earlier capture listener before Goodfetch
+            // borrows it.
+            browser
+                .wait_for_eval_true(
+                    &target_id,
+                    "(() => {
+                        if (location.protocol !== 'data:') return false;
+                        if (document.readyState === 'complete' && window.earlyDowns !== undefined) return true;
+                        return new Promise((resolve) => {
+                            window.addEventListener('load', () => resolve(window.earlyDowns !== undefined), { once: true });
+                        });
+                    })()",
+                )
+                .await;
+
+            let (borrow_id, ready) = client
+                .start_borrow(
+                    json!({
+                        "run_id": RUN,
+                        "browser": "chromium",
+                        "target_id": target_id,
+                    }),
+                    browser.clone(),
+                )
+                .await;
+            let page_id = ready["page_id"].as_str().unwrap().to_owned();
+
+            let clicked = client
+                .call(
+                    "locator.click",
+                    json!({ "locator": { "page_id": page_id, "selector": "#btn" } }),
+                )
+                .await;
+            let downs = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": page_id, "function": "() => window.earlyDowns" }),
+                )
+                .await;
+            assert_eq!(
+                (
+                    clicked["error"]["data"]["code"].as_str(),
+                    clicked["error"]["data"]["retryable"].as_bool(),
+                    clicked["error"]["data"]["observed"].is_string(),
+                ),
+                (Some("deadline_exceeded"), Some(false), true),
+                "pre-loaded borrowed page must fail closed without retrying: {clicked} {downs}"
+            );
+            assert!(
+                downs["result"]["value"].as_u64().unwrap_or(99) <= 1,
+                "must never replay after possible earlier-listener delivery: {downs}"
+            );
+
+            client.cancel(borrow_id).await;
+            let _ = client.wait_reply(borrow_id).await;
+
+            // Also verify an already-live `about:blank` page with zero `<script>`
+            // elements and an earlier capture listener (e.g. installed by an
+            // opener before attach) fails closed (`early = false`) without
+            // retrying (#4783).
+            let blank_created = browser
+                .send_setup("Target.createTarget", json!({ "url": "about:blank" }))
+                .await;
+            let blank_target_id = blank_created["result"]["targetId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            browser
+                .wait_for_eval_true(
+                    &blank_target_id,
+                    "(() => {
+                        if (!document.body) return false;
+                        document.body.innerHTML = '<button id=\"btn\" style=\"position:fixed;left:40px;top:40px;width:160px;height:48px\">Save</button>';
+                        window.earlyDowns = 0;
+                        window.addEventListener('pointerdown', () => { window.earlyDowns += 1; }, true);
+                        document.getElementById('btn').addEventListener('pointerover', () => {
+                            const c = document.createElement('div');
+                            c.style = 'position:fixed;left:0;top:0;width:300px;height:200px;z-index:9999';
+                            document.body.appendChild(c);
+                            setTimeout(() => c.remove(), 120);
+                        }, { once: true });
+                        return document.scripts.length === 0 && location.href === 'about:blank';
+                    })()",
+                )
+                .await;
+            let (blank_borrow_id, blank_ready) = client
+                .start_borrow(
+                    json!({
+                        "run_id": RUN,
+                        "browser": "chromium",
+                        "target_id": blank_target_id,
+                    }),
+                    browser.clone(),
+                )
+                .await;
+            let blank_page_id = blank_ready["page_id"].as_str().unwrap().to_owned();
+            let blank_clicked = client
+                .call(
+                    "locator.click",
+                    json!({ "locator": { "page_id": blank_page_id, "selector": "#btn" } }),
+                )
+                .await;
+            let blank_downs = client
+                .call(
+                    "page.evaluate",
+                    json!({ "page_id": blank_page_id, "function": "() => window.earlyDowns" }),
+                )
+                .await;
+            assert_eq!(
+                (
+                    blank_clicked["error"]["data"]["code"].as_str(),
+                    blank_clicked["error"]["data"]["retryable"].as_bool(),
+                    blank_clicked["error"]["data"]["observed"].is_string(),
+                ),
+                (Some("deadline_exceeded"), Some(false), true),
+                "already-live about:blank with zero scripts must fail closed without retrying: {blank_clicked} {blank_downs}"
+            );
+            assert!(
+                blank_downs["result"]["value"].as_u64().unwrap_or(99) <= 1,
+                "must never replay on about:blank after possible opener-listener delivery: {blank_downs}"
+            );
+
+            client.cancel(blank_borrow_id).await;
+            let _ = client.wait_reply(blank_borrow_id).await;
+            let _ = client.call("run.finish", json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::system(),
+            ..dependencies(env.home())
+        };
+        let (ended, ()) = tokio::join!(eng.run_attached(Network::InMemory(network), deps), driver);
+        assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+    let _ = debugged.process.stop();
 }

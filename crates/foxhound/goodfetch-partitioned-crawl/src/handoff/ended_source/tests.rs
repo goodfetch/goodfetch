@@ -849,6 +849,40 @@ async fn adopt_recovers_wal_includes_visited_only_and_is_idempotent() {
 }
 
 #[test]
+fn adoption_preserves_declared_keys_for_redirected_pending_and_leased_requests() {
+    let (_env, folder, _) =
+        create_kept_partition_folder("kept-redirects", "alpha.test", "beta.test");
+    Connection::open(folder.join(RUN_FILE))
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO visited (identity, crawl_request) VALUES
+             ('key:first', 'w1'), ('GET https://alpha.test/a', 'w1'),
+             ('GET https://alpha.test/b', 'w2'), ('key:second', 'w2'),
+             ('GET https://beta.test/c', 'w4');",
+        )
+        .unwrap();
+
+    let export = crate::handoff::read_kept_partition_for_adopt(&folder)
+        .unwrap()
+        .unwrap();
+
+    let keys: BTreeMap<_, _> = export
+        .snapshots
+        .iter()
+        .flat_map(|snapshot| &snapshot.pending)
+        .map(|item| (item.url.as_str(), item.key.as_deref()))
+        .collect();
+    assert_eq!(
+        keys,
+        BTreeMap::from([
+            ("https://alpha.test/1", Some("first")),
+            ("https://alpha.test/2", Some("second")),
+            ("https://beta.test/1", None),
+        ])
+    );
+}
+
+#[test]
 fn read_kept_partition_for_adopt_propagates_sqlite_and_json_errors() {
     let (_env, folder, _new_map) =
         create_kept_partition_folder("kept-bad-json", "alpha.test", "beta.test");

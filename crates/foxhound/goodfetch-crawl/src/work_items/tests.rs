@@ -1570,6 +1570,26 @@ fn purge_seen_pending_work_items_minimal_schema_checks_all_visited_rows() {
     );
 }
 
+#[test]
+fn exporting_a_domain_refuses_corrupt_attached_state() {
+    let (conn, _invariants) = open_handoff_purge_fixture();
+    conn.execute_batch(
+        "CREATE TABLE partition_domain_state (
+            domain_key TEXT NOT NULL, area TEXT NOT NULL, state_json TEXT NOT NULL,
+            PRIMARY KEY (domain_key, area)
+         ) STRICT;
+         INSERT INTO partition_domain_state VALUES ('moving.test', 'wall', '{');",
+    )
+    .unwrap();
+
+    let result = super::export_domains(&conn, &["moving.test".to_owned()]);
+
+    assert!(matches!(
+        result,
+        Err(rusqlite::Error::FromSqlConversionFailure(..))
+    ));
+}
+
 /// Regression for #4512 (Disprove R4 #663): `export_domains` preserves a
 /// pending item's declared `key:` even when a redirect+retry also wrote an
 /// earlier-sorting `visited` row (`GET .../a-target` < `key:k1`) for the same

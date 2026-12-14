@@ -16,14 +16,12 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_crawl::partition::{
-    ADOPTED_DOMAIN_STATE_AREA, ARCHIVED_DOMAIN_STATE_AREA, DomainHandoffItem,
-    DomainHandoffSnapshot, PARTITION_SENTINEL_DOMAIN_KEY, collect_domain_seen_fingerprints,
-    distinct_handoff_visited_domains,
+    ADOPTED_DOMAIN_STATE_AREA, ARCHIVED_DOMAIN_STATE_AREA, DomainHandoffSnapshot, HandoffSource,
+    PARTITION_SENTINEL_DOMAIN_KEY, distinct_handoff_visited_domains, read_domain_handoff_snapshot,
 };
 use goodfetch_engine::{
     AdoptHookOutcome, AdoptPeerClient, CallError, RefetchStopped, RunAdoptHook,
 };
-use goodfetch_protocol::foxhound::frontier::{HttpBody, HttpMethod};
 use goodfetch_protocol::home::RUN_FILE;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{AdoptedRun, RunId};
@@ -958,7 +956,11 @@ fn read_kept_partition_in_txn(
     let has_payloads = has_sqlite_table(conn, "payloads")?;
     let mut snapshots = Vec::with_capacity(domains.len());
     for domain_key in domains {
-        snapshots.push(read_kept_domain_snapshot(conn, domain_key, has_payloads)?);
+        snapshots.push(read_domain_handoff_snapshot(
+            conn,
+            &domain_key,
+            HandoffSource::Kept { has_payloads },
+        )?);
     }
 
     Ok(Some(KeptPartitionExport {
@@ -970,94 +972,6 @@ fn read_kept_partition_in_txn(
         refetch_stops,
         already_archived,
     }))
-}
-
-fn read_kept_domain_snapshot(
-    conn: &Connection,
-    domain_key: String,
-    has_payloads: bool,
-) -> Result<DomainHandoffSnapshot, AdoptReadError> {
-    let mut pending = Vec::new();
-    let rows = conn
-        .prepare_cached(
-            "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
-                    (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
-             FROM work_items AS w
-             WHERE w.domain_key = ?1 AND w.status IN ('pending', 'leased')
-             ORDER BY w.position",
-        )?
-        .query_map([domain_key.as_str()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<Vec<u8>>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, url, method_str, body_bytes, label, depth, priority, forefront, visited_identity) in
-        rows
-    {
-        let payload = if has_payloads {
-            goodfetch_frontier::payload::of_request(conn, &id)?
-        } else {
-            None
-        };
-        let method = HttpMethod::parse(&method_str).unwrap_or_else(|_| HttpMethod::get());
-        let body = body_bytes.map(HttpBody::new);
-        let key = visited_identity
-            .as_deref()
-            .and_then(goodfetch_frontier::declared_key_of)
-            .map(str::to_owned);
-        pending.push(DomainHandoffItem {
-            url,
-            label,
-            payload,
-            method,
-            body,
-            key,
-            priority,
-            forefront: forefront.is_some(),
-            depth: u32::try_from(depth).unwrap_or(0),
-            domain_key: domain_key.clone(),
-        });
-    }
-
-    let seen = collect_domain_seen_fingerprints(conn, &domain_key)?;
-
-    let mut domain_state = BTreeMap::new();
-    let state_rows = conn
-        .prepare_cached(
-            "SELECT area, state_json FROM partition_domain_state
-             WHERE domain_key = ?1 AND substr(area, 1, 12) <> '__goodfetch_'",
-        )?
-        .query_map([domain_key.as_str()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (area, json_str) in state_rows {
-        let val = serde_json::from_str::<Value>(&json_str).map_err(|error| {
-            AdoptReadError::Call(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!(
-                    "invalid `partition_domain_state.state_json` for domain `{domain_key}` area `{area}`: {error}"
-                ),
-            ))
-        })?;
-        domain_state.insert(area, val);
-    }
-
-    Ok(DomainHandoffSnapshot {
-        domain_key,
-        pending,
-        seen_fingerprints: seen.into_iter().collect(),
-        domain_state,
-    })
 }
 
 /// [`RunAdoptHook`] registered by `goodfetch-partitioned-crawl`: completes any

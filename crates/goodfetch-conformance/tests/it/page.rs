@@ -53,7 +53,8 @@ const NAVIGATION: Part = (
 );
 const FORMATS: Part = ("formats", &["formats"]);
 const FORMATS_EXTRACTOR: Part = ("formats-extractor", &["formats.extractor"]);
-const LAUNCH: Part = ("launch", &["launch", "launch.stealth"]);
+const LAUNCH: Part = ("launch", &["launch"]);
+const LAUNCH_STEALTH: Part = ("launch-stealth", &["launch.stealth"]);
 const LOCATORS: Part = (
     "locators",
     &[
@@ -102,13 +103,14 @@ const RESPONSE_CACHE: Part = ("response-cache", &["response_cache"]);
 const RESPONSE_RECORDING: Part = ("response-recording", &["response_recording"]);
 
 /// Every part.
-const PARTS: [Part; 23] = [
+const PARTS: [Part; 24] = [
     SESSIONS,
     PROXY_LIMITS,
     NAVIGATION,
     FORMATS,
     FORMATS_EXTRACTOR,
     LAUNCH,
+    LAUNCH_STEALTH,
     LOCATORS,
     ROUTES,
     CLEAN_UP_BLOCKING,
@@ -226,11 +228,6 @@ fn the_page_suite_proves_proxy_limits_against_collies_attached_engine() {
 /// Covers: story:5-61, story:5-23, story:5-24, story:5-26, operation:run.new_page, operation:page.goto, operation:page.reload, operation:page.go_back, operation:page.go_forward, operation:page.wait_for_url, operation:page.wait_for_response, error:navigation_failed, error:navigation_interrupted, story:5-29, story:5-30, story:5-31, error:too_many_redirects, error:response_truncated, event:page.download, story:3-52, setting:timeout.navigation, error:deadline_exceeded
 #[test]
 fn the_page_suite_proves_navigation_against_collies_attached_engine() {
-    if skipped_without_gui_session(
-        "its download case needs a navigation to a PDF to be a download, which the headless shell does not make it",
-    ) {
-        return;
-    }
     prove(NAVIGATION);
 }
 
@@ -271,15 +268,21 @@ fn the_page_suite_proves_the_extractor_against_collies_attached_engine() {
     prove(FORMATS_EXTRACTOR);
 }
 
-/// Covers: story:5-56, story:5-11, story:8-1, story:8-13, story:8-101, setting:browser.access_mode, setting:stealth.fingerprint_method, setting:stealth.allow_runtime, operation:run.new_page, operation:page.goto, operation:page.lend, operation:cdp_endpoint.close
+/// Covers: story:5-56, story:5-11, operation:run.new_page, operation:page.goto
 #[test]
 fn the_page_suite_proves_launch_against_collies_attached_engine() {
+    prove(LAUNCH);
+}
+
+/// Covers: story:8-1, story:8-13, story:8-101, setting:browser.access_mode, setting:stealth.fingerprint_method, setting:stealth.allow_runtime, operation:run.new_page, operation:page.goto, operation:page.lend, operation:cdp_endpoint.close
+#[test]
+fn the_page_suite_proves_launch_stealth_against_collies_attached_engine() {
     if skipped_without_gui_session(
-        "its headless identity case reads the full build's identity, where the headless shell shows `HeadlessChrome`",
+        "stealth Access mode launches the full build and is refused under browser.headless_shell: true (ADR 0092)",
     ) {
         return;
     }
-    prove(LAUNCH);
+    prove(LAUNCH_STEALTH);
 }
 
 /// Covers: story:5-2, story:5-3, story:5-7, story:5-9, story:5-10, story:5-18, operation:locator.click, operation:locator.fill, operation:locator.press, operation:page.read, operation:page.keyboard.down, operation:page.keyboard.up, operation:page.keyboard.press, operation:page.keyboard.type, operation:page.keyboard.insert_text, operation:page.mouse.move, operation:page.mouse.down, operation:page.mouse.up, operation:page.mouse.click, operation:page.mouse.dblclick, operation:page.mouse.wheel, operation:page.touchscreen.tap
@@ -327,11 +330,6 @@ fn the_page_suite_proves_events_against_collies_attached_engine() {
 /// Covers: operation:run.new_session, operation:page.route, operation:session.route, event:page.request, event:page.response, story:5-25, story:5-49, story:5-50, setting:browser.service_workers, operation:page.wait_for_response, operation:page.wait_for_load_state, operation:page.wait_for_url, operation:locator.click, setting:session.page_check, error:logged_out, story:5-56, setting:browser.headless, operation:page.goto
 #[test]
 fn the_page_suite_proves_page_states_against_collies_attached_engine() {
-    if skipped_without_gui_session(
-        "its service-worker case reads the full build's window identity, where the headless shell shows `HeadlessChrome`",
-    ) {
-        return;
-    }
     prove(PAGE_STATES);
 }
 

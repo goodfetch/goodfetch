@@ -93,10 +93,10 @@ fn reports_once(
 }
 
 /// A Run under `browser.headless_shell: true` launches the pinned
-/// release's headless shell, not the full build, and its page loads,
-/// showing the site the shell's own identity: the build that starts where
-/// the full build's headless mode cannot, as on macOS with no GUI session
-/// (#3224).
+/// release's headless shell, not the full build, and its page loads with
+/// the full Chromium build's reduced user agent and client hints (never
+/// `HeadlessChrome`): the build that starts where the full build's headless
+/// mode cannot, as on macOS with no GUI session (#3224, #3297).
 ///
 /// Covers: setting:browser.headless_shell
 #[test]
@@ -109,24 +109,45 @@ fn a_run_under_the_headless_shell_setting_launches_the_headless_shell() {
     let mut engine = started_with(&env, &cache, &proving_ground, "shell", &settings, |_| {});
 
     let page = opened(&engine.ask(2, "run.new_page", &json!({ "run_id": "shell" })));
-    let went = engine.ask(3,
+    let went = engine.ask(
+        3,
         "page.goto",
         &json!({ "page_id": page.page_id, "url": proving_ground.url("access.localhost", "/identity") }),
     );
+    let languages_eval = engine.ask(
+        4,
+        "page.evaluate",
+        &json!({
+            "page_id": page.page_id,
+            "function": "() => ({ languages: Array.from(navigator.languages), locales: Array.from(navigator.languages).map((tag) => new Intl.Locale(tag).toString()) })",
+        }),
+    );
     let browsers = launched(&env);
-    let _ = engine.ask(4, "run.finish", &json!({ "run_id": "shell" }));
+    let _ = engine.ask(5, "run.finish", &json!({ "run_id": "shell" }));
     let _ = engine.finish();
 
     let shell = chrome_headless_shell(&cache).display().to_string();
-    let user_agents: BTreeSet<String> = proving_ground
-        .received_requests()
-        .unwrap()
-        .every()
-        .filter(|request| request.host.starts_with("access.localhost"))
-        .flat_map(|request| request.headers.clone())
-        .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
-        .map(|(_, value)| value)
-        .collect();
+    let received = proving_ground.received_requests().unwrap();
+    let headers_named = |target: &str| -> BTreeSet<String> {
+        received
+            .every()
+            .filter(|request| request.host.starts_with("access.localhost"))
+            .flat_map(|request| request.headers.clone())
+            .filter(|(name, _)| name.eq_ignore_ascii_case(target))
+            .map(|(_, value)| value)
+            .collect()
+    };
+    let user_agents = headers_named("user-agent");
+    let sec_ch_ua = headers_named("sec-ch-ua");
+    let accept_languages = headers_named("accept-language");
+    let nav_languages: Vec<&str> = languages_eval["result"]["value"]["languages"]
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let intl_locales: Vec<&str> = languages_eval["result"]["value"]["locales"]
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
     assert_eq!(
         (
             went["result"]["response"]["status"].clone(),
@@ -135,10 +156,137 @@ fn a_run_under_the_headless_shell_setting_launches_the_headless_shell() {
             !user_agents.is_empty()
                 && user_agents
                     .iter()
-                    .all(|agent| agent.contains("HeadlessChrome/")),
+                    .all(|agent| agent.contains("Chrome/") && !agent.contains("HeadlessChrome")),
+            !sec_ch_ua.is_empty()
+                && sec_ch_ua
+                    .iter()
+                    .all(|brands| brands.contains("\"Chromium\"")
+                        && !brands.contains("HeadlessChrome")),
+            !accept_languages.is_empty()
+                && accept_languages.iter().all(|value| value.contains("en-US")
+                    && value.contains("en")
+                    && !value.contains(";q=")),
+            !nav_languages.is_empty()
+                && nav_languages.contains(&"en-US")
+                && nav_languages.contains(&"en")
+                && nav_languages.iter().all(|tag| !tag.contains(';'))
+                && intl_locales.len() == nav_languages.len(),
         ),
-        (json!(200), 1, true, true),
-        "{went}\n{browsers:#?}\n{user_agents:?}"
+        (json!(200), 1, true, true, true, true, true),
+        "{went}\n{languages_eval}\n{browsers:#?}\nua={user_agents:?}\nsec-ch-ua={sec_ch_ua:?}\naccept-language={accept_languages:?}"
+    );
+}
+
+/// A Run under `browser.headless_shell: true` turns a PDF navigation into a
+/// download without writing to disk: `page.goto` answers `{ "response": null }`,
+/// emits `page.download` with `suggested_filename: "report.pdf"`, and leaves
+/// the page on its prior document (#3298).
+///
+/// Covers: setting:browser.headless_shell, event:page.download
+#[test]
+fn a_run_under_the_headless_shell_emits_page_download_for_a_pdf_navigation() {
+    let env = TestEnv::new();
+    let cache = browser_cache_with_headless_shell(&env).unwrap();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut settings = Map::new();
+    settings.insert("browser".to_owned(), json!({ "headless_shell": true }));
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "shell-pdf",
+        &settings,
+        |_| {},
+    );
+
+    engine.send(
+        &json!({ "jsonrpc": "2.0", "id": "events", "method": "events.subscribe", "params": {} }),
+    );
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "$/credit",
+        "params": { "id": "events", "credits": 64 },
+    }));
+
+    let mut downloads = Vec::new();
+    let mut ask = |id: u64, method: &str, params: &Value| -> Value {
+        engine.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        loop {
+            let message = engine.next().expect("engine responds before exit");
+            if message.get("method").and_then(Value::as_str) == Some("$/events") {
+                if let Some(events) = message["params"]["events"].as_array() {
+                    for event in events {
+                        if event["event"] == "page.download" {
+                            downloads.push(event["data"].clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            if message.get("id") == Some(&json!(id)) {
+                return message;
+            }
+        }
+    };
+
+    let page = opened(&ask(2, "run.new_page", &json!({ "run_id": "shell-pdf" })));
+    let document = proving_ground.url("access.localhost", "/identity");
+    let pdf_url = proving_ground.url("files.test", "/files/report.pdf");
+    let first = ask(
+        3,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": document }),
+    );
+    assert_eq!(first["result"]["response"]["status"], json!(200), "{first}");
+
+    let goto_pdf = ask(
+        4,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": pdf_url }),
+    );
+    assert_eq!(
+        goto_pdf.get("result"),
+        Some(&json!({ "response": null })),
+        "{goto_pdf}"
+    );
+
+    let reloaded = ask(5, "page.reload", &json!({ "page_id": page.page_id }));
+    assert_eq!(
+        (
+            reloaded["result"]["response"]["status"].clone(),
+            reloaded["result"]["response"]["url"].clone(),
+        ),
+        (json!(200), json!(document)),
+        "{reloaded}"
+    );
+
+    let _ = ask(6, "run.finish", &json!({ "run_id": "shell-pdf" }));
+    let (rest, _) = engine.finish();
+    for message in rest {
+        if message.get("method").and_then(Value::as_str) == Some("$/events")
+            && let Some(events) = message["params"]["events"].as_array()
+        {
+            for event in events {
+                if event["event"] == "page.download" {
+                    downloads.push(event["data"].clone());
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        downloads,
+        vec![json!({
+            "page_id": page.page_id,
+            "url": pdf_url,
+            "suggested_filename": "report.pdf",
+        })],
+        "{downloads:#?}"
     );
 }
 

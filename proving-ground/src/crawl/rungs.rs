@@ -8,7 +8,8 @@
 //! - `/identity/<n>`, **browser identity:** the same markup, answered only
 //!   on a connection whose TLS fingerprint is the pinned browser's
 //!   ([`PINNED_BROWSER_JA4`]), or that browser's as the engine's egress
-//!   relay mirrors it ([`RELAYED_BROWSER_JA4`]); any other client, and any
+//!   relay mirrors it ([`RELAYED_BROWSER_JA4`], [`RELAYED_HEADLESS_SHELL_JA4`]);
+//!   any other client, and any
 //!   request over plain text, gets a `403` that holds no Record. No script
 //!   is needed, so a request sent from inside that browser reads it.
 //! - `/scripted/<n>`, **script-rendered:** an empty `article.item` its
@@ -95,12 +96,25 @@ const PINNED_BROWSER_JA4: [&str; 2] = [
 /// samples of the identity pages (Foxhound's `code_free` tests).
 const RELAYED_BROWSER_JA4: &str = "t13d1517h2_8daaf6152771_dcad5a053991";
 
+/// The JA4, without what a resumed handshake adds, of the pinned
+/// `chrome-headless-shell` build's ClientHello as the engine's egress
+/// relay mirrors it: the shell omits extension `0xca34` (`51764`,
+/// `TLSTrustAnchorIDs`) beside the full build's (`16` extensions instead
+/// of `17`), while remaining distinct from the HTTP tier's rustls
+/// fingerprint, so rung and guarded-list tier-learning tests verify
+/// `browser_fetch` selection under `browser.headless_shell: true`
+/// ([#3297](https://github.com/goodfetch/goodfetch/issues/3297)). Moves
+/// with the pin as [`RELAYED_BROWSER_JA4`] does.
+const RELAYED_HEADLESS_SHELL_JA4: &str = "t13d1516h2_8daaf6152771_d8a2da3f94cd";
+
 /// Whether a connection's TLS fingerprint is the pinned browser's, sent by
 /// the browser itself or mirrored by the engine's egress relay; the
 /// `tiers` family's guarded list asks it too.
 pub(super) fn of_the_pinned_browser(hello: &ClientHello) -> bool {
     let ja4 = hello.ja4_base.as_str();
-    PINNED_BROWSER_JA4.contains(&ja4) || ja4 == RELAYED_BROWSER_JA4
+    PINNED_BROWSER_JA4.contains(&ja4)
+        || ja4 == RELAYED_BROWSER_JA4
+        || ja4 == RELAYED_HEADLESS_SHELL_JA4
 }
 
 /// Where the manifest is served.

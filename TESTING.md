@@ -289,12 +289,12 @@ Ratcheted and trend rows (`tier = "telemetry"`) tracked pre-`0.1.0`.
 | `E1.allocations_large.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 25.13 | must not grow | 0.5 % | — |
 | `E1.bytes_allocated.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 2337.88 | must not grow | 0.5 % | — |
 | `E1.bytes_allocated_large.websocket` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the WebSocket figure (#3629, ADR 0134) | 449037.13 | must not grow | 0.5 % | — |
-| `E1.instructions.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 101915.08 | must not grow | 0.5 % | — |
-| `E1.instructions_large.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 1123177.32 | must not grow | 0.5 % | — |
-| `E1.allocations.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 74.08 | must not grow | 0.5 % | — |
-| `E1.allocations_large.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 62.61 | must not grow | 0.5 % | — |
-| `E1.bytes_allocated.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 32518.54 | must not grow | 0.5 % | — |
-| `E1.bytes_allocated_large.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 506657.06 | must not grow | 0.5 % | — |
+| `E1.instructions.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 100980.44 | must not grow | 0.5 % | — |
+| `E1.instructions_large.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 1269458.66 | must not grow | 0.5 % | — |
+| `E1.allocations.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 72.04 | must not grow | 0.5 % | — |
+| `E1.allocations_large.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 76.14 | must not grow | 0.5 % | — |
+| `E1.bytes_allocated.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 31820.11 | must not grow | 0.5 % | — |
+| `E1.bytes_allocated_large.http_rpc` | E1 | B3 | `marginal_slope` | `counts_deep` | 1.10 × the HTTP RPC figure (#4056, ADR 0134) | 427301.21 | must not grow | 0.5 % | — |
 | `E2.prepares` | E2 | B3 | `marginal_slope` | `counts_deep` | 0 | 0 | must not grow | 0 | — |
 | `E2.prunes` | E2 | B3 | `marginal_slope` | `counts_fast` | 0 | 0 | must not grow | 0 | — |
 | `E2.transactions` | E2 | B3 | `marginal_slope` | `counts_fast` | 1 | 1 | must not grow | 0 | — |

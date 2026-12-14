@@ -1834,7 +1834,7 @@ tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
-today = { value = 101915.08 }
+today = { value = 100980.44 }
 tolerance = 0.005
 checked_by = "`just counts --deep`"
 
@@ -1848,7 +1848,7 @@ tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
-today = { value = 1123177.32 }
+today = { value = 1269458.66 }
 tolerance = 0.005
 checked_by = "`just counts --deep`"
 
@@ -1862,7 +1862,7 @@ tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
-today = { value = 74.08 }
+today = { value = 72.04 }
 tolerance = 0.005
 checked_by = "`just counts --deep`"
 
@@ -1876,7 +1876,7 @@ tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
-today = { value = 62.61 }
+today = { value = 76.14 }
 tolerance = 0.005
 checked_by = "`just counts --deep`"
 
@@ -1890,7 +1890,7 @@ tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
-today = { value = 32518.54 }
+today = { value = 31820.11 }
 tolerance = 0.005
 checked_by = "`just counts --deep`"
 
@@ -1904,7 +1904,7 @@ tier = "telemetry"
 runs_at = "counts_deep"
 scaling = "marginal_slope"
 contract = { text = "1.10 × the HTTP RPC figure (#4056, ADR 0134)" }
-today = { value = 506657.06 }
+today = { value = 427301.21 }
 tolerance = 0.005
 checked_by = "`just counts --deep`"
 

@@ -149,6 +149,23 @@ impl Traffic {
     /// What ends it: the `$/cancel` of the subscription.
     const CLOSING: usize = 1;
 
+    /// What opens and ends an HTTP RPC run: `run.start` and `run.finish`.
+    const HTTP_RPC_FRAMING: usize = 2;
+
+    /// Large-payload calls sent over [`Carriage::HttpRpc`]: `large + 3 * plugin`
+    /// so [`LARGE_PARAMS`] sends [`MESSAGES`] calls above [`NO_MESSAGES`],
+    /// matching `B3.valgrind.units` and stdio/WebSocket.
+    pub(crate) const fn http_rpc_large_calls(self) -> usize {
+        self.large + 3 * self.plugin
+    }
+
+    /// Total HTTP requests sent for `self` over [`Carriage::HttpRpc`]:
+    /// `run.start`, `small`, [`Self::http_rpc_large_calls`] (with one reserved
+    /// for the HTTP Records route when non-zero), and `run.finish`.
+    pub(crate) const fn http_rpc_requests(self) -> usize {
+        Self::HTTP_RPC_FRAMING + self.small + self.http_rpc_large_calls()
+    }
+
     /// The messages the Client sends, what opens and ends the run included.
     pub(crate) const fn incoming(self) -> usize {
         Self::OPENING + self.small + self.large + 3 * self.plugin + 4 * self.bodies + Self::CLOSING
@@ -581,8 +598,14 @@ fn request_lines(traffic: Traffic, logs: Logs, carriage: Carriage) -> Vec<u8> {
         "protocol_version": "0.1", "surface": "rust", "needs": "collie",
         "product_version": "0.0.0", "log_level": log_level,
     } });
-    if matches!(carriage, Carriage::WebSocket | Carriage::UnixSocket) {
-        hello["params"]["token"] = json!(TOKEN);
+    match carriage {
+        Carriage::Stdio => {}
+        Carriage::WebSocket | Carriage::UnixSocket => {
+            hello["params"]["token"] = json!(TOKEN);
+        }
+        Carriage::HttpRpc => {
+            unreachable!("HTTP RPC builds its own requests in `send_http_rpc_traffic`")
+        }
     }
     let mut lines = format!(
         "{}\n{}\n{}\n",
@@ -896,7 +919,7 @@ async fn send_http_rpc_traffic(
     let protocol = PROTOCOL_VERSION.to_string();
     let mut outgoing = 0;
     let large_body = "QUJD".repeat(LARGE_BYTES / 4);
-    let large_count = traffic.large + 2 * traffic.plugin;
+    let large_count = traffic.http_rpc_large_calls();
     // Reserve one of the large calls for a 1,000-Record HTTP Records route
     // answer (`GET /v1/runs/b3-http/datasets/records/records?from=1&to=1000`,
     // ADR 0140's E1, issue 1525) so B3 holds it to the same register figures.
@@ -1124,7 +1147,6 @@ pub(crate) fn run(
         .expect("invariant: one handler each")
         .with_metrics(metrics)
         .with_log_events(log_events);
-    let lines = request_lines(traffic, logs, carriage);
     tracing::subscriber::with_default(subscriber, || {
         goodfetch_test_support::runtime().block_on(async {
             let dependencies = Dependencies {
@@ -1153,6 +1175,7 @@ pub(crate) fn run(
                     .1
                 }
                 Carriage::UnixSocket => {
+                    let lines = request_lines(traffic, logs, carriage);
                     let socket_dir = transport::socket_folder("b3-", "b3.sock")
                         .expect("invariant: OS gives a short temporary socket folder");
                     let socket_path = socket_dir.path().join("b3.sock");
@@ -1188,6 +1211,7 @@ pub(crate) fn run(
                     sent
                 }
                 Carriage::Stdio | Carriage::WebSocket => {
+                    let lines = request_lines(traffic, logs, carriage);
                     let (network, dialer) = transport::in_memory();
                     tokio::join!(
                         serve(&engine, carriage, network, dependencies),

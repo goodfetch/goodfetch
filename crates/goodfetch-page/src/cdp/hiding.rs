@@ -59,16 +59,21 @@ impl CdpPage {
     ///
     /// The code of opening a page when the browser refuses.
     pub(crate) async fn take_styles_opening(&self) -> Result<(), CallError> {
-        let dom = self
-            .page
-            .start_opening_command(&dom::EnableParams::default())
-            .await?;
-        let css = self
-            .page
-            .start_opening_command(&css::EnableParams {})
-            .await?;
-        self.page.finish_opening_command(dom).await?;
-        self.page.finish_opening_command(css).await?;
+        let dom_params = dom::EnableParams::default();
+        let css_params = css::EnableParams {};
+        let dom = self.page.start_opening_command(&dom_params).await?;
+        let css = self.page.start_opening_command(&css_params).await?;
+        let (_, dom_retried) = self.page.finish_opening_command(dom, &dom_params).await?;
+        if dom_retried {
+            // `DOM.enable` only took effect after a `PageNotActive` retry, so
+            // drop the pipelined `CSS.enable` answer (which Chromium may have
+            // rejected because the DOM agent was not enabled yet) and send it
+            // cleanly now that DOM is enabled (#2328, #4054).
+            drop(css);
+            self.page.opening_command(&css_params).await?;
+        } else {
+            self.page.finish_opening_command(css, &css_params).await?;
+        }
         Ok(())
     }
 

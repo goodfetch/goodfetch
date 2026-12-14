@@ -339,19 +339,59 @@ pub(crate) const GUARD_MARKER: &str = r#"globalThis.__goodfetch_guard__ = true;
   globalThis[key] = hook;
 })();"#;
 
-/// Pending CDP answer for one pipelined emulation command started by
-/// [`Browser::start_emulation`].
+/// A pipelined command already queued in submission order by [`Browser::start`],
+/// carrying its start instant and deadline so [`Browser::finish`] can run
+/// `#2328`'s [`Refusal::PageNotActive`] retry within the same caller budget.
+pub(crate) struct Started<T> {
+    answer: Answer<T>,
+    at: tokio::time::Instant,
+    limit: Duration,
+}
+
+/// Pending CDP answer paired with its params for one pipelined emulation
+/// command started by [`Browser::start_emulation`], so [`Browser::finish_emulation`]
+/// can retry on [`Refusal::PageNotActive`] (#2328, #4054).
 enum EmulationAnswer {
-    SetDeviceMetricsOverride(Answer<cdp_emulation::SetDeviceMetricsOverrideReturns>),
-    ClearDeviceMetricsOverride(Answer<cdp_emulation::ClearDeviceMetricsOverrideReturns>),
-    SetTouchEmulationEnabled(Answer<cdp_emulation::SetTouchEmulationEnabledReturns>),
-    SetEmulatedMedia(Answer<cdp_emulation::SetEmulatedMediaReturns>),
-    SetScriptExecutionDisabled(Answer<cdp_emulation::SetScriptExecutionDisabledReturns>),
-    SetLocaleOverride(Answer<cdp_emulation::SetLocaleOverrideReturns>),
-    SetTimezoneOverride(Answer<cdp_emulation::SetTimezoneOverrideReturns>),
-    SetGeolocationOverride(Answer<cdp_emulation::SetGeolocationOverrideReturns>),
-    ClearGeolocationOverride(Answer<cdp_emulation::ClearGeolocationOverrideReturns>),
-    EmulateNetworkConditions(Answer<network::EmulateNetworkConditionsReturns>),
+    SetDeviceMetricsOverride(
+        Box<cdp_emulation::SetDeviceMetricsOverrideParams>,
+        Started<cdp_emulation::SetDeviceMetricsOverrideReturns>,
+    ),
+    ClearDeviceMetricsOverride(
+        cdp_emulation::ClearDeviceMetricsOverrideParams,
+        Started<cdp_emulation::ClearDeviceMetricsOverrideReturns>,
+    ),
+    SetTouchEmulationEnabled(
+        cdp_emulation::SetTouchEmulationEnabledParams,
+        Started<cdp_emulation::SetTouchEmulationEnabledReturns>,
+    ),
+    SetEmulatedMedia(
+        cdp_emulation::SetEmulatedMediaParams,
+        Started<cdp_emulation::SetEmulatedMediaReturns>,
+    ),
+    SetScriptExecutionDisabled(
+        cdp_emulation::SetScriptExecutionDisabledParams,
+        Started<cdp_emulation::SetScriptExecutionDisabledReturns>,
+    ),
+    SetLocaleOverride(
+        cdp_emulation::SetLocaleOverrideParams,
+        Started<cdp_emulation::SetLocaleOverrideReturns>,
+    ),
+    SetTimezoneOverride(
+        cdp_emulation::SetTimezoneOverrideParams,
+        Started<cdp_emulation::SetTimezoneOverrideReturns>,
+    ),
+    SetGeolocationOverride(
+        cdp_emulation::SetGeolocationOverrideParams,
+        Started<cdp_emulation::SetGeolocationOverrideReturns>,
+    ),
+    ClearGeolocationOverride(
+        cdp_emulation::ClearGeolocationOverrideParams,
+        Started<cdp_emulation::ClearGeolocationOverrideReturns>,
+    ),
+    EmulateNetworkConditions(
+        network::EmulateNetworkConditionsParams,
+        Started<network::EmulateNetworkConditionsReturns>,
+    ),
 }
 
 /// Whether the engine alone drives a browser or other code may also read and
@@ -844,16 +884,16 @@ impl Browser {
         Err(last)
     }
 
-    /// Starts `params` on `session` without waiting for its reply, checking
-    /// the lease and counting the command synchronously so back-to-back calls
-    /// pipeline onto the CDP wire in exact order
-    /// ([`Connection::start`](goodfetch_cdp::Connection::start)).
+    /// Queues `params` on `session` in strict wire order without waiting for
+    /// its reply, checking the lease and counting the command before awaiting
+    /// room in the driver's queue
+    /// ([`Connection::start_ordered`](goodfetch_cdp::Connection::start_ordered)).
     async fn start<C>(
         &self,
         session: Option<&TargetSession>,
         params: &C,
         call: &Call,
-    ) -> Result<Answer<C::Returns>, CallError>
+    ) -> Result<Started<C::Returns>, CallError>
     where
         C: Command,
         C::Returns: Send + 'static,
@@ -862,15 +902,49 @@ impl Browser {
             return Err(self.failed(call, &failure).await);
         }
         self.counted();
+        let at = self.clock.now();
         let limit = self.deadlines.command_limit(call);
-        Ok(self.connection.start(session, params, limit))
+        match self.connection.start_ordered(session, params, limit).await {
+            Ok(answer) => Ok(Started { answer, at, limit }),
+            Err(failure) => Err(self.failed(call, &failure).await),
+        }
     }
 
-    /// Awaits a command started with [`Self::start`], translating any CDP
-    /// failure as `call`'s error.
-    async fn finish<T>(&self, answer: Answer<T>, call: &Call) -> Result<T, CallError> {
-        match answer.await {
-            Ok(returned) => Ok(returned),
+    /// Awaits a command queued with [`Self::start`], preserving `#2328`'s
+    /// [`Refusal::PageNotActive`] retry via [`Self::retry_when_active`] on
+    /// page-session commands. Returns `(returned, retried)`.
+    async fn finish<C>(
+        &self,
+        session: Option<&TargetSession>,
+        params: &C,
+        started: Started<C::Returns>,
+        call: &Call,
+    ) -> Result<(C::Returns, bool), CallError>
+    where
+        C: Command,
+    {
+        match started.answer.await {
+            Ok(returned) => Ok((returned, false)),
+            Err(
+                failure @ Failure::Refused {
+                    refusal: Refusal::PageNotActive,
+                    ..
+                },
+            ) => match session {
+                Some(target) => match Box::pin(self.retry_when_active(
+                    target,
+                    params,
+                    started.limit,
+                    started.at,
+                    failure,
+                ))
+                .await
+                {
+                    Ok(returned) => Ok((returned, true)),
+                    Err(retry_failure) => Err(self.failed(call, &retry_failure).await),
+                },
+                None => Err(self.failed(call, &failure).await),
+            },
             Err(failure) => Err(self.failed(call, &failure).await),
         }
     }
@@ -1086,54 +1160,44 @@ impl Browser {
         for command in self::emulation::page_commands(emulation, force_all) {
             let answer = match command {
                 self::emulation::PageCommand::SetDeviceMetricsOverride(params) => {
-                    EmulationAnswer::SetDeviceMetricsOverride(
-                        self.start(Some(session), &*params, call).await?,
-                    )
+                    let started = self.start(Some(session), &*params, call).await?;
+                    EmulationAnswer::SetDeviceMetricsOverride(params, started)
                 }
                 self::emulation::PageCommand::ClearDeviceMetricsOverride(params) => {
-                    EmulationAnswer::ClearDeviceMetricsOverride(
-                        self.start(Some(session), &params, call).await?,
-                    )
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::ClearDeviceMetricsOverride(params, started)
                 }
                 self::emulation::PageCommand::SetTouchEmulationEnabled(params) => {
-                    EmulationAnswer::SetTouchEmulationEnabled(
-                        self.start(Some(session), &params, call).await?,
-                    )
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetTouchEmulationEnabled(params, started)
                 }
                 self::emulation::PageCommand::SetEmulatedMedia(params) => {
-                    EmulationAnswer::SetEmulatedMedia(
-                        self.start(Some(session), &params, call).await?,
-                    )
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetEmulatedMedia(params, started)
                 }
                 self::emulation::PageCommand::SetScriptExecutionDisabled(params) => {
-                    EmulationAnswer::SetScriptExecutionDisabled(
-                        self.start(Some(session), &params, call).await?,
-                    )
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetScriptExecutionDisabled(params, started)
                 }
                 self::emulation::PageCommand::SetLocaleOverride(params) => {
-                    EmulationAnswer::SetLocaleOverride(
-                        self.start(Some(session), &params, call).await?,
-                    )
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetLocaleOverride(params, started)
                 }
                 self::emulation::PageCommand::SetTimezoneOverride(params) => {
-                    EmulationAnswer::SetTimezoneOverride(
-                        self.start(Some(session), &params, call).await?,
-                    )
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetTimezoneOverride(params, started)
                 }
                 self::emulation::PageCommand::SetGeolocationOverride(params) => {
-                    EmulationAnswer::SetGeolocationOverride(
-                        self.start(Some(session), &params, call).await?,
-                    )
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::SetGeolocationOverride(params, started)
                 }
                 self::emulation::PageCommand::ClearGeolocationOverride(params) => {
-                    EmulationAnswer::ClearGeolocationOverride(
-                        self.start(Some(session), &params, call).await?,
-                    )
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::ClearGeolocationOverride(params, started)
                 }
                 self::emulation::PageCommand::EmulateNetworkConditions(params) => {
-                    EmulationAnswer::EmulateNetworkConditions(
-                        self.start(Some(session), &params, call).await?,
-                    )
+                    let started = self.start(Some(session), &params, call).await?;
+                    EmulationAnswer::EmulateNetworkConditions(params, started)
                 }
             };
             answers.push(answer);
@@ -1141,43 +1205,45 @@ impl Browser {
         Ok(answers)
     }
 
-    /// Awaits pipelined emulation answers in the order they were started.
+    /// Awaits pipelined emulation answers in the order they were started,
+    /// retrying any command refused with [`Refusal::PageNotActive`] (#2328).
     async fn finish_emulation(
         &self,
+        session: &TargetSession,
         answers: Vec<EmulationAnswer>,
         call: &Call,
     ) -> Result<(), CallError> {
         for answer in answers {
             match answer {
-                EmulationAnswer::SetDeviceMetricsOverride(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::SetDeviceMetricsOverride(params, ans) => {
+                    self.finish(Some(session), &*params, ans, call).await?;
                 }
-                EmulationAnswer::ClearDeviceMetricsOverride(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::ClearDeviceMetricsOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
                 }
-                EmulationAnswer::SetTouchEmulationEnabled(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::SetTouchEmulationEnabled(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
                 }
-                EmulationAnswer::SetEmulatedMedia(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::SetEmulatedMedia(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
                 }
-                EmulationAnswer::SetScriptExecutionDisabled(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::SetScriptExecutionDisabled(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
                 }
-                EmulationAnswer::SetLocaleOverride(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::SetLocaleOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
                 }
-                EmulationAnswer::SetTimezoneOverride(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::SetTimezoneOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
                 }
-                EmulationAnswer::SetGeolocationOverride(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::SetGeolocationOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
                 }
-                EmulationAnswer::ClearGeolocationOverride(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::ClearGeolocationOverride(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
                 }
-                EmulationAnswer::EmulateNetworkConditions(ans) => {
-                    self.finish(ans, call).await?;
+                EmulationAnswer::EmulateNetworkConditions(params, ans) => {
+                    self.finish(Some(session), &params, ans, call).await?;
                 }
             }
         }
@@ -1549,42 +1615,51 @@ impl Browser {
         emulation: &SessionEmulation,
     ) -> Result<(), CallError> {
         let opening = self.opening();
-        let focus = self
-            .start(
-                Some(session),
-                &cdp_emulation::SetFocusEmulationEnabledParams { enabled: true },
-                &opening,
-            )
-            .await?;
-        let identity = match self.identity_locale_command(emulation, false) {
-            Some(params) => Some(self.start(Some(session), &params, &opening).await?),
+        let focus_params = cdp_emulation::SetFocusEmulationEnabledParams { enabled: true };
+        let identity_params = self.identity_locale_command(emulation, false);
+        let page_enable_params = page::EnableParams::default();
+        let lifecycle_params = page::SetLifecycleEventsEnabledParams { enabled: true };
+        let network_params = network::EnableParams::default();
+
+        let focus = self.start(Some(session), &focus_params, &opening).await?;
+        let identity = match &identity_params {
+            Some(params) => Some(self.start(Some(session), params, &opening).await?),
             None => None,
         };
         let page_enable = self
-            .start(Some(session), &page::EnableParams::default(), &opening)
+            .start(Some(session), &page_enable_params, &opening)
             .await?;
         let lifecycle = self
-            .start(
-                Some(session),
-                &page::SetLifecycleEventsEnabledParams { enabled: true },
-                &opening,
-            )
+            .start(Some(session), &lifecycle_params, &opening)
             .await?;
-        let network = self
-            .start(Some(session), &network::EnableParams::default(), &opening)
-            .await?;
+        let network = self.start(Some(session), &network_params, &opening).await?;
         let emulation_answers = self
             .start_emulation(session, emulation, &opening, false)
             .await?;
 
-        self.finish(focus, &opening).await?;
-        if let Some(identity) = identity {
-            self.finish(identity, &opening).await?;
+        self.finish(Some(session), &focus_params, focus, &opening)
+            .await?;
+        if let (Some(params), Some(ans)) = (&identity_params, identity) {
+            self.finish(Some(session), params, ans, &opening).await?;
         }
-        self.finish(page_enable, &opening).await?;
-        self.finish(lifecycle, &opening).await?;
-        self.finish(network, &opening).await?;
-        self.finish_emulation(emulation_answers, &opening).await?;
+        let (_, page_retried) = self
+            .finish(Some(session), &page_enable_params, page_enable, &opening)
+            .await?;
+        if page_retried {
+            // `Page.enable` only succeeded after a `PageNotActive` retry, so
+            // drop the pipelined `Page.setLifecycleEventsEnabled` answer and
+            // re-issue it cleanly now that the Page agent is enabled.
+            drop(lifecycle);
+            self.send(Some(session), &lifecycle_params, &opening)
+                .await?;
+        } else {
+            self.finish(Some(session), &lifecycle_params, lifecycle, &opening)
+                .await?;
+        }
+        self.finish(Some(session), &network_params, network, &opening)
+            .await?;
+        self.finish_emulation(session, emulation_answers, &opening)
+            .await?;
         Ok(())
     }
 
@@ -4169,13 +4244,14 @@ impl PageDriver {
             .await
     }
 
-    /// Starts `params` on the page's target as one of the commands that open
-    /// the page without waiting for its reply, so back-to-back opening
-    /// commands pipeline onto the CDP wire in exact order (#4054).
+    /// Queues `params` on the page's target in strict wire order as one of the
+    /// commands that open the page without waiting for its reply, so
+    /// back-to-back opening commands pipeline in order even under queue
+    /// backpressure (#4054).
     pub(crate) async fn start_opening_command<C>(
         &self,
         params: &C,
-    ) -> Result<Answer<C::Returns>, CallError>
+    ) -> Result<Started<C::Returns>, CallError>
     where
         C: Command,
         C::Returns: Send + 'static,
@@ -4186,12 +4262,24 @@ impl PageDriver {
     }
 
     /// Awaits a pipelined opening command started with
-    /// [`Self::start_opening_command`].
-    pub(crate) async fn finish_opening_command<T>(
+    /// [`Self::start_opening_command`], retrying on [`Refusal::PageNotActive`]
+    /// (#2328) and returning `(returned, retried)`.
+    pub(crate) async fn finish_opening_command<C>(
         &self,
-        answer: Answer<T>,
-    ) -> Result<T, CallError> {
-        self.browser.finish(answer, &self.browser.opening()).await
+        started: Started<C::Returns>,
+        params: &C,
+    ) -> Result<(C::Returns, bool), CallError>
+    where
+        C: Command,
+    {
+        self.browser
+            .finish(
+                Some(&self.session),
+                params,
+                started,
+                &self.browser.opening(),
+            )
+            .await
     }
 
     /// Sends `commands` on the page's target as one burst, which goes out

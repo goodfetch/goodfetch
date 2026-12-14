@@ -8,6 +8,7 @@
 //! sharing one credit-window and sequence-tracking invariant.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -878,29 +879,18 @@ impl OutboxDb {
         let Some(conn) = self.conn.as_ref() else {
             return Ok(Vec::new());
         };
-        let mut stmt = conn
-            .prepare_cached("SELECT seq, link_json FROM pending_forwards ORDER BY seq ASC")
-            .map_err(|e| format!("prepare forward outbox scan: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|e| format!("query forward outbox scan: {e}"))?;
         let mut out = Vec::with_capacity(limit);
-        for row in rows {
-            let (seq_i64, json) = row.map_err(|e| format!("read forward outbox row: {e}"))?;
-            let seq = u64::try_from(seq_i64)
-                .map_err(|_| format!("invalid negative outbox seq `{seq_i64}`"))?;
+        for_each_row(conn, |seq, json| {
             if loaded_seqs.contains(&seq) {
-                continue;
+                return Ok(ControlFlow::Continue(()));
             }
-            let link = serde_json::from_str::<ForwardedLink>(&json)
-                .map_err(|e| format!("decode forward outbox row {seq}: {e}"))?;
-            out.push((seq, link));
-            if out.len() >= limit {
-                break;
-            }
-        }
+            out.push((seq, decode_row(seq, json)?));
+            Ok(if out.len() >= limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })?;
         Ok(out)
     }
 
@@ -910,32 +900,52 @@ impl OutboxDb {
         &self,
         target_filter: Option<(u32, &PartitionMap)>,
         accepted: &BTreeSet<u64>,
-    ) -> BTreeSet<String> {
+    ) -> Result<BTreeSet<String>, String> {
         let mut domains = BTreeSet::new();
         let Some(conn) = self.conn.as_ref() else {
-            return domains;
+            return Ok(domains);
         };
-        if let Ok(mut stmt) =
-            conn.prepare_cached("SELECT seq, link_json FROM pending_forwards ORDER BY seq ASC")
-            && let Ok(rows) = stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-        {
-            for (seq, json) in rows.flatten() {
-                if u64::try_from(seq).is_ok_and(|seq| accepted.contains(&seq)) {
-                    continue;
-                }
-                if let Ok(link) = serde_json::from_str::<ForwardedLink>(&json)
-                    && target_filter.is_none_or(|(target, map)| {
-                        map.owner_of(&link.domain_key).partition == target
-                    })
-                {
-                    domains.insert(link.domain_key);
-                }
+        for_each_row(conn, |seq, json| {
+            if accepted.contains(&seq) {
+                return Ok(ControlFlow::Continue(()));
             }
-        }
-        domains
+            let link = decode_row(seq, json)?;
+            if target_filter
+                .is_none_or(|(target, map)| map.owner_of(&link.domain_key).partition == target)
+            {
+                domains.insert(link.domain_key);
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(domains)
     }
+}
+
+/// Visits each stored link in seq order until `visit` breaks.
+fn for_each_row(
+    conn: &Connection,
+    mut visit: impl FnMut(u64, &str) -> Result<ControlFlow<()>, String>,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare_cached("SELECT seq, link_json FROM pending_forwards ORDER BY seq ASC")
+        .map_err(|e| format!("prepare forward outbox scan: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|e| format!("query forward outbox scan: {e}"))?;
+    for row in rows {
+        let (seq, json) = row.map_err(|e| format!("read forward outbox row: {e}"))?;
+        let seq = u64::try_from(seq).map_err(|_| format!("invalid negative outbox seq `{seq}`"))?;
+        if visit(seq, &json)?.is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn decode_row(seq: u64, json: &str) -> Result<ForwardedLink, String> {
+    serde_json::from_str(json).map_err(|e| format!("decode forward outbox row {seq}: {e}"))
 }
 
 /// Async facade running all [`OutboxDb`] SQLite and filesystem calls on the
@@ -995,7 +1005,7 @@ impl OutboxStore {
         &self,
         target_filter: Option<(u32, PartitionMap)>,
         accepted: BTreeSet<u64>,
-    ) -> BTreeSet<String> {
+    ) -> Result<BTreeSet<String>, String> {
         let db = Arc::clone(&self.db);
         self.blocking
             .run(move || {
@@ -1405,7 +1415,7 @@ impl ForwardOutbox {
     /// Re-inserts items whose local admission failed (e.g. because
     /// `local_partition` itself ended before `admit_forwarded` ran) back into
     /// `outbox` under `local_partition` so `total_unacked_count()`,
-    /// `domains_for_target()`, and `all_unacked_domains()` remain exact and
+    /// `domains_for_target()`, and `collect_unacked_domains()` remain exact and
     /// ownership can be re-resolved off the ended local Partition (#4478).
     /// Persists any `CreditWindow` overflow to SQLite (even on `durability=off`)
     /// or returns a terminal [`SpillFailure`].
@@ -1511,7 +1521,11 @@ impl ForwardOutbox {
 
     /// Distinct domain keys among all unacked (in-memory and spilled) links
     /// currently targeting `target` under `map`.
-    pub(super) async fn domains_for_target(&self, target: u32, map: &PartitionMap) -> Vec<String> {
+    pub(super) async fn domains_for_target(
+        &self,
+        target: u32,
+        map: &PartitionMap,
+    ) -> Result<Vec<String>, String> {
         let mut domains = BTreeSet::new();
         if let Some(queue) = self.windows.get(&target) {
             for seq in queue.in_flight_seqs.iter().chain(queue.pending_seqs.iter()) {
@@ -1527,22 +1541,26 @@ impl ForwardOutbox {
             domains.extend(
                 store
                     .scan_domains(Some((target, map.clone())), accepted)
-                    .await,
+                    .await?,
             );
         }
-        domains.into_iter().collect()
+        Ok(domains.into_iter().collect())
     }
 
-    /// Distinct domain keys across every unacked (in-memory and spilled) link.
-    pub(super) async fn all_unacked_domains(&self) -> Vec<String> {
-        let mut domains: BTreeSet<String> = self.in_memory_domains.values().cloned().collect();
+    /// Adds the domain key of every unacked link to `domains`, the in-memory
+    /// ones first, so they are there even when the spilled ones cannot be read.
+    pub(super) async fn collect_unacked_domains(
+        &self,
+        domains: &mut BTreeSet<String>,
+    ) -> Result<(), String> {
+        domains.extend(self.in_memory_domains.values().cloned());
         if self.spilled_count > 0
             && let Some(store) = self.store.as_ref()
         {
             let accepted = self.accepted_rows_kept.clone();
-            domains.extend(store.scan_domains(None, accepted).await);
+            domains.extend(store.scan_domains(None, accepted).await?);
         }
-        domains.into_iter().collect()
+        Ok(())
     }
 
     /// Flushes any unpersisted in-memory outbox links and buffered inbox/channel
@@ -1785,7 +1803,16 @@ async fn refresh_ownership_for_target(
     current_map: &PartitionMap,
     ctx: &ForwarderDrainContext<'_>,
 ) -> RefreshOutcome {
-    let domains = outbox.domains_for_target(target, current_map).await;
+    // Asking about a partial list could settle the crawl for links whose
+    // domain is unknown here.
+    let domains = match outbox.domains_for_target(target, current_map).await {
+        Ok(domains) => domains,
+        Err(error) => {
+            return RefreshOutcome::Retryable(format!(
+                "cannot read the domains to refresh: {error}"
+            ));
+        }
+    };
     if domains.is_empty() {
         return RefreshOutcome::Refreshed;
     }
@@ -2124,7 +2151,10 @@ async fn remaining_links(
     let mut count = dropped.saturating_add(buffered.len());
     domains.extend(buffered.into_iter().map(|item| item.domain_key));
     count = count.saturating_add(outbox.total_unacked_count());
-    domains.extend(outbox.all_unacked_domains().await);
+    if let Err(error) = outbox.collect_unacked_domains(&mut domains).await {
+        // The count stays exact, so the report goes out without those names.
+        tracing::warn!(%error, "some domains of undelivered forwarded links are unknown");
+    }
     (count, domains)
 }
 
@@ -3783,7 +3813,12 @@ mod tests {
         let local = recovered.refill_from_spill(&map, 0).await.unwrap();
         assert_eq!(local.len(), 0);
         assert_eq!(recovered.total_unacked_count(), count);
-        assert_eq!(recovered.all_unacked_domains().await, ["beta.test"]);
+        let mut domains = BTreeSet::new();
+        recovered
+            .collect_unacked_domains(&mut domains)
+            .await
+            .unwrap();
+        assert_eq!(domains, BTreeSet::from(["beta.test".to_owned()]));
     }
 
     #[test]
@@ -4342,6 +4377,59 @@ mod tests {
         let reason = ForwardingIncompleteReason::OverflowInboxFull;
         assert_single_report(&reports, reason, 4226, &["delta.test", "gamma.test"]);
         assert_warned(&log, "delete refused");
+    }
+
+    #[test]
+    fn unreadable_spilled_domain_holds_the_ownership_refresh_until_the_deadline() {
+        let env = TestEnv::new();
+        let runtime = goodfetch_test_support::runtime();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let methods = Arc::clone(&asked);
+        let peer: Arc<dyn GroupPeer> = Arc::new(ScriptedPeer::with_lead(
+            "part-0",
+            |_, _| {
+                Err(CallError::new(
+                    &RUN_NOT_FOUND,
+                    "partition 1 ended",
+                    &json!({}),
+                ))
+            },
+            move |method, _| {
+                methods.lock().push(method.to_owned());
+                Ok(serde_json::to_value(ResolveForwardOwnerResponse {
+                    map: None,
+                    owner: None,
+                    reason: Some(ResolveForwardOwnerReason::NoLiveOwner),
+                })
+                .unwrap())
+            },
+            |_, _| unreachable!("forwarding uses only peer extensions"),
+        ));
+        let refresh_with_an_unreadable_row = async {
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let fixture = stopping_forwarder(&env, &owner).await;
+            let mut links = forwarded_items(64, "beta.test", 1);
+            links.extend(forwarded_items(1, "gamma.test", 1));
+            let folder = env.folder();
+            let exited =
+                durable_links_with_refused_delete(folder, &owner, fixture.prepared, links).await;
+            let unreadable = "UPDATE pending_forwards SET link_json = '{' WHERE seq = 65";
+            edit_outbox(&env, &owner, unreadable).await;
+            let handle = run_successor(&env, &owner, &fixture.state, &peer, exited).await;
+            fixture.store_owner.stop().await;
+            handle.terminal_error().unwrap()
+        };
+        let (failure, log) =
+            goodfetch_test_support::logged(|| runtime.block_on(refresh_with_an_unreadable_row));
+
+        // Asking the Lead about `beta.test` alone would settle the crawl on
+        // a partial list. The worker retries the read instead.
+        let reason = ForwardingIncompleteReason::DeadlineExceeded;
+        assert_incomplete(&failure, reason, 65, &["beta.test"]);
+        let unreadable = "decode forward outbox row 65";
+        assert!(failure.message.contains(unreadable), "{}", failure.message);
+        assert_eq!(*asked.lock(), [PEER_REPORT_INCOMPLETE_FORWARD]);
+        assert_warned(&log, unreadable);
     }
 
     #[rstest::rstest]

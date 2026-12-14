@@ -269,7 +269,9 @@ fn duckdb_sink_conformance_fenced_write_modes_and_unicode() {
     )
     .keyed(Some(vec!["item".to_owned()]));
     assert_eq!(r_driver_e1.deliver(&r_recs_e1).unwrap(), Status::Complete);
+    assert_eq!(r_driver_e1.delivered_count(), 0);
     assert_eq!(r_driver_e1.finish(), Status::Complete);
+    assert_eq!(r_driver_e1.delivered_count(), 1);
 
     let r_sink = DuckDbSink::open(
         &dsn,
@@ -291,7 +293,9 @@ fn duckdb_sink_conformance_fenced_write_modes_and_unicode() {
     )
     .keyed(Some(vec!["item".to_owned()]));
     assert_eq!(r_driver.deliver(&r_recs).unwrap(), Status::Complete);
+    assert_eq!(r_driver.delivered_count(), 0);
     assert_eq!(r_driver.finish(), Status::Complete);
+    assert_eq!(r_driver.delivered_count(), 2);
 
     let zombie = DuckDbSink::open(
         &dsn,
@@ -833,7 +837,9 @@ async fn mysql_mariadb_sink_conformance_against_mariadb_container() {
         .with_masks(masks.clone())
         .keyed(Some(vec!["item".to_owned()]));
         assert_eq!(r_driver_e1.deliver(&r_recs_e1).unwrap(), Status::Complete);
+        assert_eq!(r_driver_e1.delivered_count(), 0);
         assert_eq!(r_driver_e1.finish(), Status::Complete);
+        assert_eq!(r_driver_e1.delivered_count(), 1);
 
         let r_sink = MySqlSink::new(
             &dsn_clone,
@@ -856,7 +862,9 @@ async fn mysql_mariadb_sink_conformance_against_mariadb_container() {
         .with_masks(masks)
         .keyed(Some(vec!["item".to_owned()]));
         assert_eq!(r_driver.deliver(&r_recs).unwrap(), Status::Complete);
+        assert_eq!(r_driver.delivered_count(), 0);
         assert_eq!(r_driver.finish(), Status::Complete);
+        assert_eq!(r_driver.delivered_count(), 2);
 
         let zombie = MySqlSink::new(
             &dsn_clone,

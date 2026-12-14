@@ -340,11 +340,14 @@ fn replace_swaps_a_finished_runs_records_in_at_its_end_once() {
     .keyed(None);
     let delivered = driver.deliver(&second).unwrap();
     let before_finish = held(&file);
+    let staged = driver.delivered_count();
     let finished = [driver.finish(), driver.finish()];
 
     assert_eq!((stopped, delivered), (Status::Complete, Status::Complete));
     assert_eq!(before_finish, first_held());
+    assert_eq!(staged, 0);
     assert_eq!(finished, [Status::Complete, Status::Complete]);
+    assert_eq!(driver.delivered_count(), 1);
     assert_eq!(
         held(&file),
         [(
@@ -353,6 +356,116 @@ fn replace_swaps_a_finished_runs_records_in_at_its_end_once() {
             json!({"sku": "a", "price": 3})
         )]
     );
+}
+
+/// Covers: story:6-286
+#[test]
+fn replace_counts_only_the_last_record_of_each_key_in_the_swap() {
+    let (_folder, file) = destination();
+    let records = run_file(&[(
+        "products",
+        vec![
+            json!({"sku": "a", "price": 1}),
+            json!({"sku": "a", "price": 2}),
+        ],
+    )]);
+    let mut driver = Driver::new(
+        SINK,
+        sink(&file).with_mode(WriteMode::Replace),
+        copy_of("run-1", 1),
+        vec!["products".to_owned()],
+    )
+    .keyed(Some(vec!["sku".to_owned()]));
+
+    assert_eq!(driver.deliver(&records).unwrap(), Status::Complete);
+    assert_eq!(driver.finish(), Status::Complete);
+
+    assert_eq!(driver.delivered_count(), 1);
+    assert_eq!(
+        held(&file),
+        [(
+            "run-1".to_owned(),
+            "products".to_owned(),
+            json!({"sku": "a", "price": 2})
+        )]
+    );
+}
+
+/// Covers: story:6-286, story:6-292
+#[test]
+fn only_the_driver_that_commits_a_replacement_counts_the_staged_records() {
+    let (_folder, file) = destination();
+    let (records, _) = two_runs();
+    let open = || {
+        Driver::new(
+            SINK,
+            sink(&file).with_mode(WriteMode::Replace),
+            copy_of("run-1", 1),
+            vec!["products".to_owned()],
+        )
+        .keyed(None)
+    };
+    let mut first = open();
+    assert_eq!(first.deliver(&records).unwrap(), Status::Complete);
+    let destination = Connection::open(&file).unwrap();
+    destination
+        .execute_batch(
+            "CREATE TRIGGER refuse_swap BEFORE INSERT ON _goodfetch_swaps
+             BEGIN SELECT RAISE(ABORT, 'refuse after insertion'); END;",
+        )
+        .unwrap();
+
+    assert!(matches!(first.finish(), Status::Failed(_)));
+    assert_eq!(held(&file), Vec::new());
+    let rolled_back = first.delivered_count();
+    drop(first);
+    destination
+        .execute_batch("DROP TRIGGER refuse_swap")
+        .unwrap();
+    let mut resumed = open();
+    assert_eq!(resumed.deliver(&records).unwrap(), Status::Complete);
+    assert_eq!(resumed.finish(), Status::Complete);
+    let mut replay = open();
+    assert_eq!(replay.deliver(&records).unwrap(), Status::Complete);
+    assert_eq!(replay.finish(), Status::Complete);
+
+    assert_eq!(held(&file).len(), 2);
+    assert_eq!(rolled_back, 0);
+    assert_eq!(resumed.delivered_count(), 2);
+    assert_eq!(replay.delivered_count(), 0);
+}
+
+/// Covers: story:6-286
+#[test]
+fn an_empty_replacement_fences_the_earlier_copy_without_counting_its_staged_records() {
+    let (_folder, file) = destination();
+    let (first, second) = two_runs();
+    let empty = declared(&[("products", &["sku"])]);
+    let open = |run| {
+        Driver::new(
+            SINK,
+            sink(&file).with_mode(WriteMode::Replace),
+            run,
+            vec!["products".to_owned()],
+        )
+        .keyed(None)
+    };
+    let mut previous = open(copy_of("run-1", 1));
+    assert_eq!(previous.deliver(&first).unwrap(), Status::Complete);
+    assert_eq!(previous.finish(), Status::Complete);
+    let mut stale = open(copy_of("run-2", 1));
+    assert_eq!(stale.deliver(&second).unwrap(), Status::Complete);
+    assert_eq!(held(&file).len(), 2);
+
+    let mut current = open(copy_of("run-2", 2));
+    assert_eq!(current.deliver(&empty).unwrap(), Status::Complete);
+    assert_eq!(current.finish(), Status::Complete);
+    let refused = stale.finish();
+
+    assert_eq!(refused, Status::Superseded { run_epoch: 2 });
+    assert_eq!(stale.delivered_count(), 0);
+    assert_eq!(current.delivered_count(), 0);
+    assert_eq!(held(&file), Vec::new());
 }
 
 /// A Sink fed two Datasets keyed differently keeps each Record of each

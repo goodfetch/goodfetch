@@ -34,7 +34,9 @@ use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_SINK_WRITE};
 use goodfetch_protocol::usage::LIMIT_REACHED;
 use serde::Serialize;
 
-use crate::contract::{Batch, Failure, FailureKind, Primitives, Probe, RunCopy, Written};
+use crate::contract::{
+    Batch, Failure, FailureKind, Primitives, Probe, RunCopy, SwappedRecords, Written,
+};
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
 /// Errors returned by [`PluginSink`] before mapping to [`Failure`].
@@ -140,6 +142,8 @@ pub struct PluginSink {
     name: String,
     resolved: RunKindPlugin,
     mode: WriteMode,
+    staged_records: u64,
+    swaps: SwappedRecords,
     key: Option<Vec<String>>,
     clock: Clock,
     accounts: Option<SinkAccounts>,
@@ -162,6 +166,8 @@ impl PluginSink {
             name: name.into(),
             resolved,
             mode,
+            staged_records: 0,
+            swaps: SwappedRecords::default(),
             key,
             clock,
             accounts: None,
@@ -246,7 +252,7 @@ impl PluginSink {
     /// Dropping the future sends `$/cancel` to the Plugin or SDK handler;
     /// `sink.deliver` is idempotent-write class under ADR 0008's delivery ID.
     pub async fn deliver_async(
-        &self,
+        &mut self,
         batch: &Batch,
         timeout: Duration,
     ) -> Result<Written, PluginSinkError> {
@@ -312,6 +318,11 @@ impl PluginSink {
                 Some(&delivery_id),
             )));
         }
+        if self.mode == WriteMode::Replace {
+            self.staged_records = self
+                .staged_records
+                .saturating_add(u64::try_from(batch.records.len()).unwrap_or(u64::MAX));
+        }
         Ok(Written::Delivered)
     }
 
@@ -324,7 +335,7 @@ impl PluginSink {
     /// # Cancel safety
     ///
     /// Dropping the future cancels any in-flight `sink.finish` call.
-    pub async fn finish_async(&self, run: &RunCopy) -> Result<Written, PluginSinkError> {
+    pub async fn finish_async(&mut self, run: &RunCopy) -> Result<Written, PluginSinkError> {
         let params = SinkPluginFinishParams {
             run_id: run.run_id.clone(),
             run_epoch: run.run_epoch,
@@ -347,6 +358,10 @@ impl PluginSink {
         if !result.delivered {
             return Err(PluginSinkError::Call(handler_failed(&self.name, None)));
         }
+        // The Plugin confirms whole batches without reporting a row count.
+        // Only batches accepted by this instance can be credited here.
+        self.swaps
+            .committed(std::mem::take(&mut self.staged_records));
         Ok(Written::Delivered)
     }
 
@@ -462,6 +477,10 @@ impl PluginSink {
 
 impl Primitives for PluginSink {
     type Error = PluginSinkError;
+
+    fn published_records(&self) -> Option<u64> {
+        self.swaps.published(self.mode)
+    }
 
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error> {
         let handle =
@@ -747,7 +766,7 @@ mod tests {
         let clock = Clock::paused(SystemTime::UNIX_EPOCH);
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let instance = start_in_memory_sink(&owner, clock, |_msg| None);
-        let sink = PluginSink::from_resolved(
+        let mut sink = PluginSink::from_resolved(
             "toy-sink",
             RunKindPlugin::Process {
                 instance,
@@ -760,14 +779,16 @@ mod tests {
         .with_write_timeout(Duration::from_secs(30), SettingsLayer::Run);
 
         let batch = sample_batch();
-        let deliver = sink.deliver_async(&batch, Duration::from_secs(30));
-        tokio::pin!(deliver);
-        tokio::select! {
-            _ = &mut deliver => panic!("hung delivery must not finish before timeout"),
-            () = tokio::task::yield_now() => {}
-        }
-        tokio::time::advance(Duration::from_secs(30)).await;
-        let err = deliver.await.expect_err("hung delivery must time out");
+        let err = {
+            let deliver = sink.deliver_async(&batch, Duration::from_secs(30));
+            tokio::pin!(deliver);
+            tokio::select! {
+                _ = &mut deliver => panic!("hung delivery must not finish before timeout"),
+                () = tokio::task::yield_now() => {}
+            }
+            tokio::time::advance(Duration::from_secs(30)).await;
+            deliver.await.expect_err("hung delivery must time out")
+        };
         let call_err = err.call_error().expect("timeout returns CallError");
         assert_eq!(call_err.code(), DEADLINE_EXCEEDED.name);
         let details = call_err
@@ -793,7 +814,7 @@ mod tests {
         let owner = TaskOwner::root(BlockingPolicy::Inline);
         let instance = start_in_memory_sink(&owner, clock, |_msg| None);
         let lease: Arc<dyn LeaseCheck> = Arc::new(EndedLease);
-        let sink = PluginSink::from_resolved(
+        let mut sink = PluginSink::from_resolved(
             "toy-sink",
             RunKindPlugin::Process {
                 instance,
@@ -830,7 +851,7 @@ mod tests {
             })),
             _ => None,
         });
-        let sink = PluginSink::from_resolved(
+        let mut sink = PluginSink::from_resolved(
             "toy-sink",
             RunKindPlugin::Process {
                 instance,

@@ -15,7 +15,7 @@ use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{CallContext, CallError, named};
 use goodfetch_protocol::foxhound::report::SinkStatus;
 use goodfetch_protocol::foxhound::sink::{
-    SINKS, SinkDeliver, SinkDeliverAction, SinkDeliverParams, WriteMode,
+    SINKS, SinkDeliver, SinkDeliverAction, SinkDeliverParams,
 };
 use goodfetch_protocol::point_in_time;
 use goodfetch_protocol::run::Lifecycle;
@@ -394,16 +394,10 @@ pub(super) async fn deliver_op(
         return Ok(failed_delivery(params.run_id, sink_name));
     };
 
-    // Replacement writes stay staged until a successful swap. Other
-    // destinations may have published part of the selection before failure.
-    let delivered = if !delivers_records {
-        u64::try_from(output.redelivered.len()).unwrap_or(u64::MAX)
-    } else if entry.mode.unwrap_or_default() == WriteMode::Replace
-        && (!should_finish || !matches!(pass.next, Next::Wait))
-    {
-        0
-    } else {
+    let delivered = if delivers_records {
         driver.lock().delivered_count()
+    } else {
+        u64::try_from(output.redelivered.len()).unwrap_or(u64::MAX)
     };
     let (remaining_dead_letters, final_status) =
         persist_action_output(&context, &params.run_id, output, pass, masks).await?;

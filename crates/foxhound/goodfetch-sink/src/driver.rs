@@ -397,8 +397,8 @@ impl<S: Primitives> Driver<S> {
         self.report_status
     }
 
-    /// Records written successfully, counting Files-mode Records only
-    /// once the destination has accepted their part.
+    /// Records published by this driver. Files count once their part
+    /// lands and replacements count once their swap commits.
     #[must_use]
     pub fn delivered_count(&self) -> u64 {
         self.sink

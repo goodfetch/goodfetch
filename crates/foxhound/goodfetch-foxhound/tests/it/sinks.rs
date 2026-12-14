@@ -328,24 +328,20 @@ fn manual_delivery_excludes_records_whose_swap_failed(#[case] action: &str) {
     );
     assert_eq!(records.len(), 1, "{started}");
 
-    let answer = engine.ask(
-        "deliver",
-        "sink.deliver",
-        &json!({
-            "run_id": "past",
-            "sink": "mine",
-            "action": { "kind": action },
-            "settings": { "sinks": { "mine": {
-                "type": "sqlite",
-                "mode": "replace",
-                "datasets": ["pages"],
-                "destination": format!("env:{DESTINATION}"),
-            } } },
-        }),
-    );
+    let delivery = json!({
+        "run_id": "past",
+        "sink": "mine",
+        "action": { "kind": action },
+        "settings": { "sinks": { "mine": {
+            "type": "sqlite",
+            "mode": "replace",
+            "datasets": ["pages"],
+            "destination": format!("env:{DESTINATION}"),
+        } } },
+    });
 
+    let answer = engine.ask("deliver", "sink.deliver", &delivery);
     let report = engine.ask("report", "run.report", &json!({ "run_id": "past" }));
-    assert!(engine.finished());
     let staged: i64 = destination
         .query_row(
             "SELECT count(*) FROM records__goodfetch_staging",
@@ -358,6 +354,18 @@ fn manual_delivery_excludes_records_whose_swap_failed(#[case] action: &str) {
     assert_eq!(report["result"]["sinks"][0]["status"], "failed", "{report}");
     assert_eq!(answer["result"]["status"], "failed", "{answer}");
     assert_eq!(answer["result"]["delivered"], 0, "{answer}");
+
+    destination
+        .execute_batch("DROP TRIGGER refuse_swap")
+        .unwrap();
+    let resumed = engine.ask("resume", "sink.deliver", &delivery);
+    let repeated = engine.ask("repeat", "sink.deliver", &delivery);
+    assert!(engine.finished());
+    assert_eq!(resumed["result"]["status"], "complete", "{resumed}");
+    assert_eq!(resumed["result"]["delivered"], 1, "{resumed}");
+    assert_eq!(repeated["result"]["status"], "complete", "{repeated}");
+    assert_eq!(repeated["result"]["delivered"], 0, "{repeated}");
+    assert_eq!(rows(&database).len(), 1);
 }
 
 /// A Sink of a `type` this engine does not deliver to yet refuses the

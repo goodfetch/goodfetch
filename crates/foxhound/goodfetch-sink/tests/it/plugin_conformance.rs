@@ -243,6 +243,7 @@ fn start_plugin_sink(
     owner: &TaskOwner,
     clock: Clock,
     state: Arc<Mutex<PluginDestinationState>>,
+    mode: WriteMode,
 ) -> PluginSink {
     let settings = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
     let fetch =
@@ -278,7 +279,7 @@ fn start_plugin_sink(
         instance,
         confinement: PluginConfinement::Full,
     };
-    PluginSink::from_resolved(SINK, resolved, WriteMode::Append, None, clock).with_write_timeout(
+    PluginSink::from_resolved(SINK, resolved, mode, None, clock).with_write_timeout(
         Duration::from_secs(30),
         goodfetch_protocol::settings::SettingsLayer::Run,
     )
@@ -303,7 +304,7 @@ async fn plugin_sink_conformance_ordered_multi_dataset_and_finish() {
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
     let clock = Clock::system();
     let state = Arc::new(Mutex::new(PluginDestinationState::default()));
-    let sink = start_plugin_sink(&owner, clock, Arc::clone(&state));
+    let sink = start_plugin_sink(&owner, clock, Arc::clone(&state), WriteMode::Append);
     let records = run_file(&[("products", items("p", 7)), ("reviews", items("r", 4))]);
 
     let (deliver_status, class, finish_status) = owner
@@ -332,6 +333,39 @@ async fn plugin_sink_conformance_ordered_multi_dataset_and_finish() {
     owner.stop().await;
 }
 
+/// A Plugin acknowledges batches individually and confirms the replacement
+/// on finish. A fenced-out driver cannot claim its staged batches.
+///
+/// Covers: story:6-285, story:6-286
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacement_counts_only_batches_whose_plugin_confirmed_the_swap() {
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let clock = Clock::system();
+    let destination = Arc::new(Mutex::new(PluginDestinationState::default()));
+    let previous = start_plugin_sink(&owner, clock, Arc::clone(&destination), WriteMode::Replace);
+    let next = start_plugin_sink(&owner, clock, Arc::clone(&destination), WriteMode::Replace);
+    let earlier = run_file(&[("products", items("before-", 2))]);
+    let current = run_file(&[("products", items("after-", 5))]);
+
+    owner
+        .blocking(move || {
+            let mut stale = driver(previous, 1, &["products"]);
+            let mut active = driver(next, 2, &["products"]);
+            assert_eq!(stale.deliver(&earlier).unwrap(), Status::Complete);
+            assert_eq!(active.deliver(&current).unwrap(), Status::Complete);
+            assert_eq!(active.delivered_count(), 0);
+
+            assert_eq!(stale.finish(), Status::Superseded { run_epoch: 2 });
+            assert_eq!(stale.delivered_count(), 0);
+            assert_eq!(active.finish(), Status::Complete);
+            assert_eq!(active.delivered_count(), 5);
+            assert_eq!(active.finish(), Status::Complete);
+            assert_eq!(active.delivered_count(), 5);
+        })
+        .await;
+    owner.stop().await;
+}
+
 /// Mid-delivery kills (before or after the write landed) followed by restart
 /// or resume on the next run epoch deliver every Record once with zero loss or
 /// duplication.
@@ -350,8 +384,8 @@ async fn plugin_sink_conformance_kill_retry_and_resume_across_epochs(
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
     let clock = Clock::system();
     let state = Arc::new(Mutex::new(PluginDestinationState::default()));
-    let first_sink = start_plugin_sink(&owner, clock, Arc::clone(&state));
-    let second_sink = start_plugin_sink(&owner, clock, Arc::clone(&state));
+    let first_sink = start_plugin_sink(&owner, clock, Arc::clone(&state), WriteMode::Append);
+    let second_sink = start_plugin_sink(&owner, clock, Arc::clone(&state), WriteMode::Append);
     let records = run_file(&[("products", items("p", 8)), ("reviews", items("r", 5))]);
 
     let (killed_status, resumed_status) = owner
@@ -407,8 +441,8 @@ async fn plugin_sink_conformance_zombie_suppression(#[case] zombie_count: u32) {
     let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
     let clock = Clock::system();
     let state = Arc::new(Mutex::new(PluginDestinationState::default()));
-    let zombie_sink = start_plugin_sink(&owner, clock, Arc::clone(&state));
-    let current_sink = start_plugin_sink(&owner, clock, Arc::clone(&state));
+    let zombie_sink = start_plugin_sink(&owner, clock, Arc::clone(&state), WriteMode::Append);
+    let current_sink = start_plugin_sink(&owner, clock, Arc::clone(&state), WriteMode::Append);
     let zombie_records = run_file(&[("products", items("zombie-", zombie_count))]);
     let current_records = run_file(&[("products", items("current-", 6))]);
 
@@ -460,7 +494,7 @@ async fn plugin_sink_conformance_rejections_land_in_dead_letters() {
         reject_item: Some("p2".to_owned()),
         ..Default::default()
     }));
-    let sink = start_plugin_sink(&owner, clock, Arc::clone(&state));
+    let sink = start_plugin_sink(&owner, clock, Arc::clone(&state), WriteMode::Append);
     let records = run_file(&[("products", items("p", 3))]);
 
     let (status, dead) = owner

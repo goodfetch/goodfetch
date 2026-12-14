@@ -1957,6 +1957,23 @@ async fn successive_additions_resume_in_source_order_after_restart(#[case] refus
     replay.expect("the second join must finish after recovery");
 }
 
+async fn start_competing_additions(peer: ScriptedPeer) -> Addition {
+    let addition = start_member_addition(
+        "publish",
+        "publish-p0",
+        Arc::new(peer.with_joining_worker()),
+    )
+    .await;
+    PartitionMembershipHook(Arc::clone(&addition.state))
+        .on_member_added(
+            "worker-e".to_owned(),
+            "worker-e:9671".to_owned(),
+            addition.ctx.clone(),
+        )
+        .await;
+    addition
+}
+
 #[tokio::test(start_paused = true)]
 async fn unrelated_additions_can_proceed_while_a_deferred_member_leaves() {
     // D ranks below B and can join without disturbing the outstanding
@@ -1984,22 +2001,15 @@ async fn unrelated_additions_can_proceed_while_a_deferred_member_leaves() {
             return Ok(json!({"handed_off":["moving.test"]}));
         }
         Ok(json!({"ok":true}))
-    })
-    .with_joining_worker();
+    });
     let Addition {
         state,
         owner,
         ctx,
         env: _env,
         ..
-    } = start_member_addition("publish", "publish-p0", Arc::new(peer)).await;
+    } = start_competing_additions(peer).await;
     let hook = PartitionMembershipHook(state);
-    hook.on_member_added(
-        "worker-e".to_owned(),
-        "worker-e:9671".to_owned(),
-        ctx.clone(),
-    )
-    .await;
     hook.on_member_added(
         "worker-d".to_owned(),
         "worker-d:9671".to_owned(),
@@ -2048,22 +2058,15 @@ async fn removing_a_source_retries_activation_until_the_snapshot_arrives(
             return Ok(json!({"handed_off":["moving.test"]}));
         }
         Ok(json!({"ok":true}))
-    })
-    .with_joining_worker();
+    });
     let Addition {
         state,
         owner,
         ctx,
         env: _env,
         ..
-    } = start_member_addition("publish", "publish-p0", Arc::new(peer)).await;
+    } = start_competing_additions(peer).await;
     let hook = PartitionMembershipHook(state);
-    hook.on_member_added(
-        "worker-e".to_owned(),
-        "worker-e:9671".to_owned(),
-        ctx.clone(),
-    )
-    .await;
     hook.on_member_removed("worker-a".to_owned(), ctx).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     owner.stop().await;

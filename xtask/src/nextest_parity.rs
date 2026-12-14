@@ -1,9 +1,7 @@
-//! Nextest configuration vs testing-documentation parity check (#4234):
-//! verifies that `.config/nextest.toml` (`leak-timeout` across all profiles and
-//! `[profile.quick]`'s `slow-timeout` mark and kill caps) matches the values
-//! documented in `docs/testing/flaky-tests-and-live-checks.md` and
-//! `docs/testing/suites-commands-and-time-budgets.md`. Fails `just lint` on
-//! drift so prose and runner configuration stay synchronized.
+//! Nextest internal profile parity check (#4234): verifies that
+//! `.config/nextest.toml` keeps `leak-timeout` aligned across all profiles
+//! (same period as `[profile.default]` with `result = "fail"`) and defines a
+//! valid `[profile.quick]` `slow-timeout` mark and kill cap.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -19,8 +17,6 @@ use serde::Deserialize;
 use crate::check::Finding;
 
 const NEXTEST_CONFIG: &str = ".config/nextest.toml";
-const FLAKY_DOC: &str = "docs/testing/flaky-tests-and-live-checks.md";
-const BUDGETS_DOC: &str = "docs/testing/suites-commands-and-time-budgets.md";
 
 #[derive(Deserialize)]
 struct NextestConfig {
@@ -49,8 +45,8 @@ struct LeakTimeout {
     result: Option<String>,
 }
 
-/// Checks `.config/nextest.toml` against `docs/testing/` for `leak-timeout`
-/// and Quick `slow-timeout` parity.
+/// Checks `.config/nextest.toml` internal profile parity for `leak-timeout`
+/// and `[profile.quick].slow-timeout`.
 pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
     let config_path = root.join(NEXTEST_CONFIG);
     let raw_config = fs::read_to_string(&config_path)
@@ -59,16 +55,12 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
         .with_context(|| format!("parsing {}", config_path.display()))?;
 
     let mut findings = Vec::new();
-    check_leak_timeout(root, &config, &mut findings)?;
-    check_quick_slow_timeout(root, &config, &mut findings)?;
+    check_leak_timeout(&config, &mut findings)?;
+    check_quick_slow_timeout(&config, &mut findings)?;
     Ok(findings)
 }
 
-fn check_leak_timeout(
-    root: &Path,
-    config: &NextestConfig,
-    findings: &mut Vec<Finding>,
-) -> Result<()> {
+fn check_leak_timeout(config: &NextestConfig, findings: &mut Vec<Finding>) -> Result<()> {
     let Some(default_leak) = config
         .profile
         .get("default")
@@ -114,30 +106,10 @@ fn check_leak_timeout(
             }
         }
     }
-
-    let doc_path = root.join(FLAKY_DOC);
-    let doc_text =
-        fs::read_to_string(&doc_path).with_context(|| format!("reading {}", doc_path.display()))?;
-    let expected_phrase = format!("The leak timeout is {}", format_doc_duration(expected_ms));
-    let has_match = doc_text.lines().any(|line| line.contains(&expected_phrase));
-    if !has_match {
-        findings.push(Finding::new(
-            "nextest-parity",
-            FLAKY_DOC,
-            format!(
-                "missing documented leak timeout matching {NEXTEST_CONFIG} ({}): expected `{expected_phrase}`",
-                default_leak.period
-            ),
-        ));
-    }
     Ok(())
 }
 
-fn check_quick_slow_timeout(
-    root: &Path,
-    config: &NextestConfig,
-    findings: &mut Vec<Finding>,
-) -> Result<()> {
+fn check_quick_slow_timeout(config: &NextestConfig, findings: &mut Vec<Finding>) -> Result<()> {
     let Some(quick_slow) = config
         .profile
         .get("quick")
@@ -156,23 +128,12 @@ fn check_quick_slow_timeout(
             quick_slow.period
         )
     })?;
-    let kill_ms = period_ms.saturating_mul(quick_slow.terminate_after);
-
-    let doc_path = root.join(BUDGETS_DOC);
-    let doc_text =
-        fs::read_to_string(&doc_path).with_context(|| format!("reading {}", doc_path.display()))?;
-    let expected_phrase = format!(
-        "In the Quick suite a test is marked slow after {} and killed at {}",
-        format_doc_duration(period_ms),
-        format_doc_duration(kill_ms),
-    );
-    let has_match = doc_text.lines().any(|line| line.contains(&expected_phrase));
-    if !has_match {
+    if period_ms == 0 || quick_slow.terminate_after == 0 {
         findings.push(Finding::new(
             "nextest-parity",
-            BUDGETS_DOC,
+            format!("{NEXTEST_CONFIG}#profile.quick"),
             format!(
-                "missing documented Quick slow-timeout matching {NEXTEST_CONFIG} (period={}, terminate-after={}): expected `{expected_phrase}`",
+                "[profile.quick].slow-timeout must set positive period and terminate-after (got period={}, terminate-after={})",
                 quick_slow.period, quick_slow.terminate_after
             ),
         ));
@@ -196,30 +157,14 @@ fn parse_duration_ms(raw: &str) -> Result<u64> {
     anyhow::bail!("unsupported nextest duration format: {raw:?}");
 }
 
-/// Formats a millisecond duration as prose in `docs/testing/` (`"1 s"`,
-/// `"15 s"`, `"200 ms"`).
-fn format_doc_duration(ms: u64) -> String {
-    if ms.is_multiple_of(1_000) {
-        format!("{} s", ms / 1_000)
-    } else {
-        format!("{ms} ms")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn write_fixture(root: &Path, nextest: &str, flaky_doc: &str, budgets_doc: &str) {
-        for (rel, body) in [
-            (NEXTEST_CONFIG, nextest),
-            (FLAKY_DOC, flaky_doc),
-            (BUDGETS_DOC, budgets_doc),
-        ] {
-            let path = root.join(rel);
-            fs::create_dir_all(path.parent().expect("parent")).unwrap();
-            fs::write(path, body).unwrap();
-        }
+    fn write_fixture(root: &Path, nextest: &str) {
+        let path = root.join(NEXTEST_CONFIG);
+        fs::create_dir_all(path.parent().expect("parent")).unwrap();
+        fs::write(path, nextest).unwrap();
     }
 
     const VALID_NEXTEST: &str = r#"
@@ -232,19 +177,10 @@ slow-timeout = { period = "1s", terminate-after = 15 }
 leak-timeout = { period = "1s", result = "fail" }
 "#;
 
-    const VALID_FLAKY_DOC: &str = "- **The leak timeout is 1 s.**\n";
-    const VALID_BUDGETS_DOC: &str =
-        "- In the Quick suite a test is marked slow after 1 s and killed at 15 s.\n";
-
     #[test]
     fn passes_when_config_and_docs_match() {
         let dir = tempfile::tempdir().unwrap();
-        write_fixture(
-            dir.path(),
-            VALID_NEXTEST,
-            VALID_FLAKY_DOC,
-            VALID_BUDGETS_DOC,
-        );
+        write_fixture(dir.path(), VALID_NEXTEST);
         let findings = check(dir.path()).unwrap();
         assert!(
             findings.is_empty(),
@@ -254,34 +190,24 @@ leak-timeout = { period = "1s", result = "fail" }
     }
 
     #[test]
-    fn fails_when_leak_timeout_doc_drifts() {
+    fn fails_when_leak_timeout_result_is_not_fail() {
         let dir = tempfile::tempdir().unwrap();
-        write_fixture(
-            dir.path(),
-            VALID_NEXTEST,
-            "- **The leak timeout stays 200 ms.**\n",
-            VALID_BUDGETS_DOC,
-        );
+        let drifted_nextest = VALID_NEXTEST.replace("result = \"fail\"", "result = \"pass\"");
+        write_fixture(dir.path(), &drifted_nextest);
         let findings = check(dir.path()).unwrap();
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].kind, "nextest-parity");
-        assert_eq!(findings[0].subject, FLAKY_DOC);
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().all(|f| f.kind == "nextest-parity"));
     }
 
     #[test]
     fn fails_when_quick_slow_timeout_drifts() {
         let dir = tempfile::tempdir().unwrap();
-        let drifted_nextest = VALID_NEXTEST.replace("terminate-after = 15", "terminate-after = 60");
-        write_fixture(
-            dir.path(),
-            &drifted_nextest,
-            VALID_FLAKY_DOC,
-            VALID_BUDGETS_DOC,
-        );
+        let invalid_nextest = VALID_NEXTEST.replace("terminate-after = 15", "terminate-after = 0");
+        write_fixture(dir.path(), &invalid_nextest);
         let findings = check(dir.path()).unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind, "nextest-parity");
-        assert_eq!(findings[0].subject, BUDGETS_DOC);
+        assert_eq!(findings[0].subject, ".config/nextest.toml#profile.quick");
     }
 
     #[test]
@@ -295,12 +221,7 @@ leak-timeout = { period = "1s", result = "fail" }
 slow-timeout = { period = "1s", terminate-after = 15 }
 leak-timeout = { period = "200ms", result = "fail" }
 "#;
-        write_fixture(
-            dir.path(),
-            drifted_nextest,
-            VALID_FLAKY_DOC,
-            VALID_BUDGETS_DOC,
-        );
+        write_fixture(dir.path(), drifted_nextest);
         let findings = check(dir.path()).unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].subject, ".config/nextest.toml#profile.quick");

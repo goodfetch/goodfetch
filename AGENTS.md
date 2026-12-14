@@ -35,13 +35,13 @@ High-cost traps (full rules and exceptions in [`STYLE.md`](STYLE.md)):
 - **Contracts & codegen:** change contracts in `goodfetch-protocol` Rust types, run `xtask codegen`, and commit generated output in the same change; never hand-edit `generated/` folders, the JSON Schema bundle, or the catalog file.
 - **Tasks & panics:** spawn tasks through the owner's tracker (`TaskTracker`); return typed errors outside tests rather than panicking on input (`STYLE.md` details Clippy-enforced rules).
 - **Settings & crate boundary:** make every capability a setting (sensible default, zero-cost off state), never a Cargo feature. Outside `crates/foxhound/`, only `xtask` and `goodfetch-bench` may depend on crates inside it (ADR 0087, 2026-11-30 amendment).
-- **Vocabulary:** name identifiers with [`GLOSSARY.md`](GLOSSARY.md) terms, never their `_Avoid_` terms.
+- **Vocabulary:** name public contract, CLI, MCP, SDK identifiers and user-facing docs with [`GLOSSARY.md`](GLOSSARY.md) terms, never their `_Avoid_` terms (internal variables and standard Rust/TS/Python terminology are exempt).
 
 ## Merging
 
 When merging a PR, running a gate, or changing gate/CI settings, read [`docs/testing/merging.md`](docs/testing/merging.md).
 
-- **Implementer vs gate split:** implementers run touched-package quick checks (or `just test-slice`) plus `just counts --fast` on Shared paths ([Checks by role](docs/testing/checks-by-role.md)); `.githooks/pre-push` runs static checks only on non-`main` branches, leaving full-workspace gates to `just merge`. `just deslop-please` is on-demand only (`GOODFETCH_RUN_DESLOP=1`).
+- **Implementer vs gate split:** implementers run touched-package quick checks (or `just test-slice`) plus `just counts --fast` on Shared paths ([Checks by role](docs/testing/checks-by-role.md)); `.githooks/pre-push` runs static checks only on non-`main` branches, leaving full-workspace gates to `just merge`. `just deslop-please` is on-demand only when the owner asks, never in the implementer loop or merge gate.
 - **One spec = one branch (`spec/<n>`) = one PR = one gate:** commit each ticket locally on `spec/<n>` (push on `[relay]` or end-of-PR), run `code-review` + fresh `disprove` at end-of-spec (plus mid-spec every ~8–10 tickets on `15+` ticket specs), and split into two PRs only when another spec actively needs the code now. On the coordinator host, an active owner-directed campaign (such as a Merge Train) may override batching in `.claude/handoff/owner-standing-rules.md`.
 - **Merge only via `just merge <number>`:** merge stacked PRs bottom-first; `--full` (`T3`) and `--quick` (`T1` override) are owner-only (`--past-cap` is an advisory compatibility note only). Event-driven `T3` safety net (`just t3-run` / `just t3-triage`, zero server crons) tracks merges since last green `T3`.
 - **Closing keywords:** keep closing keywords out of commit messages; put every closed issue on its own `Closes #<n>` line in the PR body (`just merge` refuses mismatches before locking).

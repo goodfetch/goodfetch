@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from goodfetch_collie_client._internal import handle_id_of, register_handle_id
 from goodfetch_collie_client.generated.errors import ProgramError
 from goodfetch_collie_client.handle import NotGiven, not_given, whole_milliseconds
 
@@ -142,6 +143,7 @@ class AsyncHandle:
         self._raw_host = host
         self._namespaces = (namespace,)
         self._param = param
+        register_handle_id(self, host.id)
 
     async def call(
         self,
@@ -174,6 +176,7 @@ class Handle:
         self._raw_host = host
         self._namespaces = (namespace,)
         self._param = param
+        register_handle_id(self, host.id)
 
     def call(
         self,
@@ -197,5 +200,4 @@ def carried_id(handle: AsyncHandle | Handle) -> object:
     (ADR 0093); never for programs. TypeScript's `idOf<Name>` functions are
     its twins.
     """
-    # Python has no friend access: the handle's host is its own.
-    return handle._raw_host.id  # pyright: ignore[reportPrivateUsage]
+    return handle_id_of(handle)

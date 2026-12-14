@@ -50,6 +50,8 @@ from goodfetch_collie_client.run_view import RunView
 from goodfetch_collie_client.schedules import AsyncSchedules, Schedules
 from goodfetch_collie_client.secrets import sync_secret_resolver
 
+from goodfetch_collie._internal import register_connection
+
 if TYPE_CHECKING:
     import os
     from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
@@ -105,6 +107,7 @@ class AsyncCollie(AsyncConnection):
         self._connection = connection
         self._schedules = AsyncSchedules(connection)
         self._identities = AsyncIdentities(connection)
+        register_connection(self, connection)
 
     @property
     def schedules(self) -> AsyncSchedules:
@@ -523,6 +526,7 @@ class Collie(Connection):
         self._close_lock = threading.Lock()
         self._closed = False
         self._close_failure: Exception | None = None
+        register_connection(self, connection)
 
     @property
     def schedules(self) -> Schedules:

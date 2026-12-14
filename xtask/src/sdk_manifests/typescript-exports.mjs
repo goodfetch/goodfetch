@@ -16,12 +16,10 @@
 // carries `library`, a line may name it and none has to. A member is
 // generated when every declaration of it is under a `generated/` folder.
 // Each member carries `id`, the same for one declaration however many
-// entries export it, `home`, the folder of the package whose entry exports
-// it, `package`, the folder of the package declaring it, `doc`, its TSDoc
-// text without its tags, and `markers`, its tags' names, such as
-// `experimental` and `deprecated`.
+// entries export it, `doc`, its TSDoc text without its tags, and `markers`,
+// its tags' names, such as `experimental` and `deprecated`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, relative, resolve, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { API, SymbolFlags } from "typescript/unstable/sync";
 
 // SyntaxKind's numbers of the nodes read here.
@@ -36,7 +34,6 @@ const sdk = resolve(process.argv[process.argv.length - 1]);
 const inSdk = (path) => path.startsWith(sdk + sep) && !path.split(sep).includes("node_modules");
 const generated = (paths) => paths.every((path) => path.split(sep).includes("generated"));
 const idOf = (declarations) => declarations.map((d) => `${d.path}#${d.index}`).join(",");
-const packageOf = (path) => relative(sdk, path).split(sep)[0];
 const isPublic = (node) =>
   node.name?.kind !== PRIVATE_IDENTIFIER &&
   ![...(node.modifiers ?? [])].some(
@@ -73,8 +70,6 @@ try {
             receiver,
             member,
             id: memberId,
-            home: folder.name,
-            package: library ? undefined : packageOf(memberPaths[0]),
             generated: !library && generated(memberPaths),
             library,
             doc: documented?.getDocumentationComment(checker) ?? "",

@@ -74,14 +74,12 @@ const CONSTANT: &str = "constant";
 const BLOCKING: &str = "blocking::";
 /// The prefix of a Python receiver's async twin (ADR 0081).
 const ASYNC: &str = "Async";
-/// The prefix of a Python package's import name.
-const PYTHON_PREFIX: &str = "goodfetch_";
 /// The receiver of a member at a TypeScript module's top level; a Rust
 /// crate's root is `(crate)`, which the Rust exports reader writes.
 const MODULE: &str = "(module)";
 const CRATE: &str = "(crate)";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Language {
     TypeScript,
     Rust,
@@ -208,44 +206,27 @@ impl Member {
         self.words.join("_")
     }
 
-    /// Its package and receiver as every SDK names them, the line being
-    /// `language`'s: `collie-client` for `@goodfetch/collie-client`,
-    /// `goodfetch-collie-client` and `goodfetch_collie_client`, and
-    /// `collie/testing` for `goodfetch_collie.testing`; `Run` for Rust's
-    /// `blocking::Run` and Python's `AsyncRun` (ADR 0081).
-    fn shared_receiver(&self, language: Language) -> (String, &str) {
-        let package = match language {
-            Language::Python => {
-                let module = self
-                    .package
-                    .strip_prefix(PYTHON_PREFIX)
-                    .unwrap_or(&self.package);
-                let mut path = module.split('.');
-                let first = path.next().unwrap_or_default().replace('_', "-");
-                std::iter::once(first)
-                    .chain(path.map(str::to_owned))
-                    .collect::<Vec<_>>()
-                    .join("/")
-            }
-            Language::TypeScript | Language::Rust => self
-                .package
-                .strip_prefix("@goodfetch/")
-                .or_else(|| self.package.strip_prefix("goodfetch-"))
-                .unwrap_or(&self.package)
-                .to_owned(),
-        };
-        let receiver = match language {
-            Language::Rust => self.receiver.strip_prefix(BLOCKING),
-            Language::Python => self
-                .receiver
-                .strip_prefix(ASYNC)
-                .filter(|name| name.starts_with(|first: char| first.is_ascii_uppercase())),
-            Language::TypeScript => None,
-        }
-        .unwrap_or(&self.receiver);
-        let receiver = if receiver == CRATE { MODULE } else { receiver };
-        (package, receiver)
+    /// Its receiver as every SDK names it, the line being `language`'s: `Run`
+    /// for Rust's `blocking::Run` and Python's `AsyncRun` (ADR 0081), and
+    /// `(module)` for Rust's `(crate)`.
+    fn shared_receiver(&self, language: Language) -> &str {
+        shared_receiver(language, &self.receiver)
     }
+}
+
+/// A receiver as every SDK names it, `receiver` being `language`'s: `Run` for
+/// Rust's `blocking::Run` and Python's `AsyncRun` (ADR 0081), and `(module)`
+/// for Rust's `(crate)`.
+fn shared_receiver(language: Language, receiver: &str) -> &str {
+    let receiver = match language {
+        Language::Rust => receiver.strip_prefix(BLOCKING),
+        Language::Python => receiver
+            .strip_prefix(ASYNC)
+            .filter(|name| name.starts_with(|first: char| first.is_ascii_uppercase())),
+        Language::TypeScript => None,
+    }
+    .unwrap_or(receiver);
+    if receiver == CRATE { MODULE } else { receiver }
 }
 
 struct Listed {
@@ -382,7 +363,7 @@ fn check_entries(
             ));
             continue;
         }
-        let (_, receiver) = member.shared_receiver(manifest.language);
+        let receiver = member.shared_receiver(manifest.language);
         for entry in entries {
             match reach.get(entry.as_str()) {
                 None => findings.push(Finding::new(

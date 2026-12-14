@@ -56,7 +56,6 @@ class Module:
     """One module of a package, parsed."""
 
     name: str
-    package: str
     generated: bool
     is_package: bool
     tree: ast.Module
@@ -91,7 +90,6 @@ def read_modules(sdk: Path) -> dict[str, Module]:
                 parts = parts[:-1]
             modules[".".join(parts)] = Module(
                 name=".".join(parts),
-                package=parts[0],
                 generated=GENERATED in parts,
                 is_package=is_package,
                 tree=ast.parse(path.read_text(encoding="utf-8"), filename=str(path)),
@@ -359,8 +357,6 @@ def row(
         "receiver": receiver,
         "member": member,
         "id": identity,
-        "home": entry.package,
-        "package": declared.module.package if isinstance(declared, Declared) else None,
         "generated": isinstance(declared, Declared) and declared.module.generated,
         "library": library,
         "doc": doc,

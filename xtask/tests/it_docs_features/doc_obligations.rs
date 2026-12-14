@@ -258,3 +258,79 @@ fn check_fails_without_its_obligations() {
     assert!(outcome.stderr.contains(OBLIGATIONS), "{}", outcome.stderr);
     assert_eq!(outcome.code, 2);
 }
+
+/// A non-operation doc obligation (`entry` omitted) reads every SDK's real
+/// hand-written exports directly: dropping the member's `entry = "none"` row
+/// from one SDK's manifest and stripping its doc still fails, even while
+/// another SDK keeps the row and doc.
+#[test]
+fn check_refuses_a_non_op_member_dropped_from_one_sdk_manifest_with_stripped_doc() {
+    let workspace = workspace();
+    workspace.edit(
+        COLLIE,
+        "  close(): void {",
+        "  /** Closes the connection. */\n  close(): void {",
+    );
+    workspace.edit(
+        "sdks/python/manifest.toml",
+        "[[member]]\npackage = \"goodfetch_collie\"\nreceiver = \"Collie\"\nmember = \"close\"\nentry = \"none\"\nreason = \"Closes the Connection.\"\nwords = [\"close\"]\nform = \"closer\"\n",
+        "",
+    );
+    workspace.append(
+        OBLIGATIONS,
+        "\n[[obligation]]\ntext = \"Closes the connection.\"\nmembers = [{ receiver = \"Collie\", member = \"close\" }]\n",
+    );
+
+    let outcome = workspace.xtask(&["sdk-exports"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "missing-obligation",
+            "sdks/python/manifest.toml Collie.close"
+        )],
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+/// Dropping a non-op member from one SDK's exported API while that SDK still
+/// exports the receiver and another SDK still exports the member fails with
+/// `unbound`.
+#[test]
+fn check_refuses_a_non_op_member_dropped_from_one_sdk_export_while_receiver_remains() {
+    let workspace = workspace();
+    workspace.edit(
+        COLLIE,
+        "  close(): void {",
+        "  /** Closes the connection. */\n  close(): void {",
+    );
+    workspace.edit(
+        "sdks/python/manifest.toml",
+        "[[member]]\npackage = \"goodfetch_collie\"\nreceiver = \"Collie\"\nmember = \"close\"\nentry = \"none\"\nreason = \"Closes the Connection.\"\nwords = [\"close\"]\nform = \"closer\"\n",
+        "",
+    );
+    workspace.edit(
+        PYTHON_COLLIE,
+        "    def close(self) -> None:\n        \"\"\"Closes it.\"\"\"\n\n",
+        "",
+    );
+    workspace.append(
+        OBLIGATIONS,
+        "\n[[obligation]]\ntext = \"Closes the connection.\"\nmembers = [{ receiver = \"Collie\", member = \"close\" }]\n",
+    );
+
+    let outcome = workspace.xtask(&["sdk-exports"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "unbound",
+            "sdks/doc-obligations.toml sdks/python/manifest.toml Collie.close"
+        )],
+        "{}",
+        outcome.stdout
+    );
+    assert_eq!(outcome.code, 1);
+}

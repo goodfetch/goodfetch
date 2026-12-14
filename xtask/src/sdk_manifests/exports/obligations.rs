@@ -2,9 +2,11 @@
 //! each listed once in [`OBLIGATIONS`] with the texts that state it. An
 //! obligation's text is in each text it binds, however that text wraps its
 //! lines, and at its start when it `opens` it:
-//! - `members`: the hand-written members each SDK's manifest lists, chosen
-//!   by their entry, their receiver as every SDK names it and their words
-//!   joined by `_`, each with the doc text [`super::exports`] reads;
+//! - `members`: hand-written members across SDKs, each with the doc text
+//!   [`super::exports`] reads: selectors with `entry` choose manifest members
+//!   serving that catalog operation, while non-operation selectors (`entry`
+//!   omitted) match hand-written public exports directly by normalized receiver
+//!   and member name across every SDK exporting that receiver;
 //! - `operations` and `settings`: the catalog's description, which the
 //!   generator copies into every SDK's doc text and an MCP tool's
 //!   description (ADR 0038);
@@ -26,9 +28,10 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use super::{Exported, flattened, listed_export};
+use super::{Exported, LANGUAGES, flattened, listed_export};
 use crate::check::Finding;
-use crate::sdk_manifests::{Catalog, Language, Member};
+use crate::codegen;
+use crate::sdk_manifests::{Catalog, Language, Member, shared_receiver};
 use crate::tree::{BUNDLE, CATALOG};
 
 /// Where the obligations are listed.
@@ -90,7 +93,7 @@ struct Selector {
 
 impl Selector {
     fn chooses(&self, language: Language, member: &Member) -> bool {
-        let (_, receiver) = member.shared_receiver(language);
+        let receiver = member.shared_receiver(language);
         self.entry
             .as_deref()
             .is_none_or(|entry| member.entries().iter().any(|e| e == entry))
@@ -100,6 +103,43 @@ impl Selector {
                 .as_deref()
                 .is_none_or(|name| name == member.joined())
     }
+
+    fn chooses_export(&self, language: Language, found: &Exported) -> bool {
+        let receiver = shared_receiver(language, &found.receiver);
+        self.receiver.as_deref().is_none_or(|name| name == receiver)
+            && self
+                .member
+                .as_deref()
+                .is_none_or(|name| matches_member_name(language, &found.member, name))
+    }
+}
+
+/// Whether `exported`, a hand-written public member name in `language`, spells
+/// the canonical `snake_case` `canonical` words joined by `_` under ADR 0099.
+fn matches_member_name(language: Language, exported: &str, canonical: &str) -> bool {
+    if exported == canonical.to_uppercase() {
+        return true;
+    }
+    match language {
+        Language::TypeScript => {
+            exported == codegen::camel(canonical) || exported == codegen::pascal(canonical)
+        }
+        Language::Rust => {
+            codegen::rust_snake(canonical).as_deref() == Some(exported)
+                || codegen::rust_type(canonical).as_deref() == Some(exported)
+        }
+        Language::Python => {
+            exported == codegen::snake(canonical) || exported == codegen::pascal(canonical)
+        }
+    }
+}
+
+/// Whether `sdk` publicly exports any member on `receiver` (normalized across
+/// `blocking::` and `Async` twins).
+fn exports_receiver(sdk: &Sdk<'_>, receiver: &str) -> bool {
+    sdk.exported
+        .iter()
+        .any(|found| !found.library && shared_receiver(sdk.language, &found.receiver) == receiver)
 }
 
 impl fmt::Display for Selector {
@@ -248,8 +288,9 @@ fn pending(
     }
 }
 
-/// The doc of each listed member a selector chooses, in every SDK, as a
-/// text to read, or the selector as unbound when it chooses none.
+/// The doc of each member a selector chooses, in every SDK, as a text to read,
+/// or the selector as unbound when it chooses none (or misses an SDK exporting
+/// its receiver).
 fn members(
     selectors: &[Selector],
     sdks: &[Sdk<'_>],
@@ -257,7 +298,12 @@ fn members(
     unbound: &mut Vec<String>,
 ) {
     for selector in selectors {
+        if selector.entry.is_none() {
+            exported_members(selector, sdks, texts, unbound);
+            continue;
+        }
         let mut chosen = false;
+        let mut languages = BTreeSet::new();
         for sdk in sdks {
             for member in sdk
                 .members
@@ -265,6 +311,7 @@ fn members(
                 .filter(|member| selector.chooses(sdk.language, member))
             {
                 chosen = true;
+                languages.insert(sdk.language);
                 if let Some(found) = listed_export(member, sdk.exported) {
                     texts.push((
                         crate::sdk_manifests::subject(sdk.manifest, member),
@@ -275,7 +322,57 @@ fn members(
         }
         if !chosen {
             unbound.push(selector.to_string());
+        } else if selector.member.is_some() {
+            for language in LANGUAGES {
+                if sdks.iter().any(|sdk| sdk.language == language) && !languages.contains(&language)
+                {
+                    unbound.push(format!("{} {selector}", language.name()));
+                }
+            }
         }
+    }
+}
+
+/// Binds a non-operation selector (`entry` omitted) directly against every
+/// SDK's real hand-written exports, deduplicated by declaration `id` per SDK.
+/// Every SDK exporting the selector's receiver must bind at least one matching
+/// member.
+fn exported_members(
+    selector: &Selector,
+    sdks: &[Sdk<'_>],
+    texts: &mut Vec<(String, String)>,
+    unbound: &mut Vec<String>,
+) {
+    let mut chosen = false;
+    let mut missing_in_sdk = false;
+    for sdk in sdks {
+        let mut seen = BTreeSet::new();
+        let mut sdk_chosen = false;
+        for found in sdk.exported.iter().filter(|found| {
+            !found.generated && !found.library && selector.chooses_export(sdk.language, found)
+        }) {
+            if !seen.insert(found.id.as_str()) {
+                continue;
+            }
+            sdk_chosen = true;
+            chosen = true;
+            texts.push((
+                format!("{} {}.{}", sdk.manifest, found.receiver, found.member),
+                found.doc.clone(),
+            ));
+        }
+        if !sdk_chosen
+            && selector
+                .receiver
+                .as_deref()
+                .is_some_and(|receiver| exports_receiver(sdk, receiver))
+        {
+            missing_in_sdk = true;
+            unbound.push(format!("{} {selector}", sdk.manifest));
+        }
+    }
+    if !chosen && !missing_in_sdk {
+        unbound.push(selector.to_string());
     }
 }
 
@@ -389,4 +486,249 @@ fn schemas(root: &Path) -> Result<BTreeMap<String, String>> {
             (name, description)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Exported, Language, Sdk, Selector, members};
+    use crate::sdk_manifests::{Member, MemberEntry};
+
+    fn export(entry: &str, receiver: &str, member: &str, id: &str, doc: &str) -> Exported {
+        Exported {
+            entry: entry.to_owned(),
+            receiver: receiver.to_owned(),
+            member: member.to_owned(),
+            id: id.to_owned(),
+            generated: false,
+            library: false,
+            doc: doc.to_owned(),
+            markers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn non_op_selector_reads_exported_docs_even_when_omitted_from_manifest() {
+        const DOC: &str = "decoded with the response's own encoding (ADR 0119)";
+        let ts_exported = vec![
+            export(
+                "@goodfetch/collie-client",
+                "Response",
+                "text",
+                "ts:text",
+                DOC,
+            ),
+            export("@goodfetch/collie", "Response", "text", "ts:text", DOC),
+        ];
+        let rust_exported = vec![
+            export(
+                "goodfetch-collie-client",
+                "Response",
+                "text",
+                "rs:text",
+                DOC,
+            ),
+            export(
+                "goodfetch-collie-client",
+                "blocking::Response",
+                "text",
+                "rs:blocking:text",
+                "stripped doc",
+            ),
+        ];
+        let py_exported = vec![
+            export(
+                "goodfetch_collie",
+                "Response",
+                "text",
+                "py:text",
+                "stripped doc",
+            ),
+            export(
+                "goodfetch_collie",
+                "AsyncResponse",
+                "text",
+                "py:async:text",
+                DOC,
+            ),
+        ];
+        let sdks = [
+            Sdk {
+                manifest: "sdks/typescript/manifest.toml",
+                language: Language::TypeScript,
+                members: &[],
+                exported: &ts_exported,
+            },
+            Sdk {
+                manifest: "crates/goodfetch-collie-client/manifest.toml",
+                language: Language::Rust,
+                members: &[],
+                exported: &rust_exported,
+            },
+            Sdk {
+                manifest: "sdks/python/manifest.toml",
+                language: Language::Python,
+                members: &[],
+                exported: &py_exported,
+            },
+        ];
+        let selector = Selector {
+            entry: None,
+            receiver: Some("Response".to_owned()),
+            member: Some("text".to_owned()),
+        };
+
+        let mut texts = Vec::new();
+        let mut unbound = Vec::new();
+        members(&[selector], &sdks, &mut texts, &mut unbound);
+
+        assert!(unbound.is_empty(), "unexpected unbound: {unbound:?}");
+        let expected: Vec<(String, String)> = [
+            ("sdks/typescript/manifest.toml Response.text", DOC),
+            (
+                "crates/goodfetch-collie-client/manifest.toml Response.text",
+                DOC,
+            ),
+            (
+                "crates/goodfetch-collie-client/manifest.toml blocking::Response.text",
+                "stripped doc",
+            ),
+            ("sdks/python/manifest.toml Response.text", "stripped doc"),
+            ("sdks/python/manifest.toml AsyncResponse.text", DOC),
+        ]
+        .into_iter()
+        .map(|(subject, doc)| (subject.to_owned(), doc.to_owned()))
+        .collect();
+        assert_eq!(texts, expected);
+    }
+
+    #[test]
+    fn non_op_selector_fails_unbound_when_one_sdk_drops_member_from_exported_receiver() {
+        let ts_exported = vec![export(
+            "@goodfetch/collie-client",
+            "Response",
+            "text",
+            "ts:Response.text",
+            "decoded with the response's own encoding (ADR 0119)",
+        )];
+        let py_exported = vec![export(
+            "goodfetch_collie",
+            "Response",
+            "status",
+            "py:Response.status",
+            "HTTP status.",
+        )];
+        let sdks = [
+            Sdk {
+                manifest: "sdks/typescript/manifest.toml",
+                language: Language::TypeScript,
+                members: &[],
+                exported: &ts_exported,
+            },
+            Sdk {
+                manifest: "sdks/python/manifest.toml",
+                language: Language::Python,
+                members: &[],
+                exported: &py_exported,
+            },
+        ];
+        let selector = Selector {
+            entry: None,
+            receiver: Some("Response".to_owned()),
+            member: Some("text".to_owned()),
+        };
+
+        let mut texts = Vec::new();
+        let mut unbound = Vec::new();
+        members(&[selector], &sdks, &mut texts, &mut unbound);
+
+        assert_eq!(unbound, vec!["sdks/python/manifest.toml Response.text"]);
+    }
+
+    #[test]
+    fn non_op_selector_matches_camel_and_snake_spellings_across_sdks() {
+        let ts_exported = vec![export(
+            "@goodfetch/collie-client",
+            "Page",
+            "waitForURL",
+            "ts:Page.waitForURL",
+            "waits",
+        )];
+        let py_exported = vec![export(
+            "goodfetch_collie",
+            "AsyncPage",
+            "wait_for_url",
+            "py:AsyncPage.wait_for_url",
+            "waits",
+        )];
+        let sdks = [
+            Sdk {
+                manifest: "sdks/typescript/manifest.toml",
+                language: Language::TypeScript,
+                members: &[],
+                exported: &ts_exported,
+            },
+            Sdk {
+                manifest: "sdks/python/manifest.toml",
+                language: Language::Python,
+                members: &[],
+                exported: &py_exported,
+            },
+        ];
+        let selector = Selector {
+            entry: None,
+            receiver: Some("Page".to_owned()),
+            member: Some("wait_for_url".to_owned()),
+        };
+
+        let mut texts = Vec::new();
+        let mut unbound = Vec::new();
+        members(&[selector], &sdks, &mut texts, &mut unbound);
+
+        assert!(unbound.is_empty(), "unexpected unbound: {unbound:?}");
+        assert_eq!(texts.len(), 2);
+    }
+
+    #[test]
+    fn op_selector_with_member_fails_when_one_language_omits_manifest_row() {
+        let ts_member = Member {
+            package: "@goodfetch/collie-client".to_owned(),
+            receiver: "Run".to_owned(),
+            name: "close".to_owned(),
+            entry: MemberEntry::One("run.abort".to_owned()),
+            words: vec!["close".to_owned()],
+            form: "closer".to_owned(),
+        };
+        let ts_exported = vec![export(
+            "@goodfetch/collie-client",
+            "Run",
+            "close",
+            "ts:Run.close",
+            "stops",
+        )];
+        let sdks = [
+            Sdk {
+                manifest: "sdks/typescript/manifest.toml",
+                language: Language::TypeScript,
+                members: std::slice::from_ref(&ts_member),
+                exported: &ts_exported,
+            },
+            Sdk {
+                manifest: "crates/goodfetch-collie-client/manifest.toml",
+                language: Language::Rust,
+                members: &[],
+                exported: &[],
+            },
+        ];
+        let selector = Selector {
+            entry: Some("run.abort".to_owned()),
+            receiver: None,
+            member: Some("close".to_owned()),
+        };
+
+        let mut texts = Vec::new();
+        let mut unbound = Vec::new();
+        members(&[selector], &sdks, &mut texts, &mut unbound);
+
+        assert_eq!(unbound, vec!["Rust entry run.abort *.close"]);
+    }
 }

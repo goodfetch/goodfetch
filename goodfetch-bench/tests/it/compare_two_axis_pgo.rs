@@ -1730,6 +1730,7 @@ fn make_stub_compare_request(
         campaign: "it-4725".to_owned(),
         tier: goodfetch_bench::compare::CampaignTier::Core,
         competitors,
+        exclude_competitors: Vec::new(),
         scenarios,
         blocks: 1,
         warmup_iterations: 0,

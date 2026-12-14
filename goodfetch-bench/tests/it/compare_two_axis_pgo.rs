@@ -319,6 +319,9 @@ fn first_party_foxhound_and_collie_adapters_pass_validate_against_proving_ground
         "supported rendered scenario must omit not_supported_reason"
     );
 
+    let test_env = goodfetch_test_support::TestEnv::new();
+    let isolated_browsers_path = goodfetch_test_support::browser_cache(&test_env).ok();
+
     // Keep this hermetic test strictly on Foxhound's static HTTP scenarios;
     // live Chromium `rendered` validation runs in `browser_cdp.rs` (`[profile.browser]`).
     for scenario in [
@@ -334,6 +337,7 @@ fn first_party_foxhound_and_collie_adapters_pass_validate_against_proving_ground
         fx_req.registry_dir = Some(registry.clone());
         fx_req.smoke_pages = 5;
         fx_req.scenario_filter = Some(scenario.to_owned());
+        fx_req.browsers_path = isolated_browsers_path.clone();
         let fx_report = validate_competitor(&fx_req).expect("foxhound validate run");
         assert!(
             fx_report.passed,
@@ -342,12 +346,13 @@ fn first_party_foxhound_and_collie_adapters_pass_validate_against_proving_ground
         );
     }
 
-    // Validate Collie live across `extraction` (and `browser` when pinned Chrome is present).
+    // Validate Collie live across `extraction` using the isolated pinned Chrome cache.
     let mut co_req = ValidateRequest::for_target("collie");
     co_req.workspace_root = Some(ws);
     co_req.registry_dir = Some(registry);
     co_req.smoke_pages = 5;
     co_req.scenario_filter = Some("extraction".to_owned());
+    co_req.browsers_path = isolated_browsers_path;
     let co_report = validate_competitor(&co_req).expect("collie validate run");
     assert!(
         co_report.passed,
@@ -1553,6 +1558,17 @@ impl goodfetch_bench::HostBackend for ExtractionCompareMockBackend {
         _mode: goodfetch_bench::types::PageCacheMode,
     ) -> Result<(), goodfetch_bench::types::HostError> {
         Ok(())
+    }
+
+    fn resolve_canonical_chrome(&self) -> Result<goodfetch_bench::chrome::CanonicalChrome, String> {
+        Ok(goodfetch_bench::chrome::CanonicalChrome {
+            executable: std::env::current_exe().map_err(|err| {
+                format!("failed resolving current_exe for mock canonical Chrome: {err}")
+            })?,
+            version_string: goodfetch_bench::chrome::ambient_expected_chrome_version()
+                .unwrap_or_else(|| "Google Chrome for Testing 0.0.0.0".to_owned()),
+            browsers_path: None,
+        })
     }
 
     fn run_workload(
